@@ -25,13 +25,24 @@ pub const MAX_SERVICE_KEYS: usize = 256;
 /// The record age limit when `identity.json` sets none: 90 days, in seconds (Dispatch wire 3.3).
 pub const DEFAULT_RECORD_MAX_AGE_S: u64 = 90 * 86_400;
 
-/// The admission mode (Dispatch wire 3.3): `peer_list` is the only one.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// The admission mode a reader applies (Dispatch wire 3.3). An unknown mode in
+/// `identity.json` reads as `peer_list` and stays in the signed bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub enum Admission {
     /// Peers with a kept or reply reason are admitted (Dispatch spec 7).
     #[default]
     #[serde(rename = "peer_list")]
     PeerList,
+}
+
+impl<'de> Deserialize<'de> for Admission {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        // Every mode uses the peer list at this reader (Dispatch spec 7).
+        String::deserialize(deserializer)?;
+        Ok(Self::PeerList)
+    }
 }
 
 /// The connect request settings of the policy (Dispatch wire 3.3): every member required and
@@ -374,6 +385,7 @@ pub enum VersionOrder {
 pub struct IdentityDoc {
     body: IdentityBody,
     signed: SignedDoc,
+    unknown_admission: bool,
     hash: [u8; 32],
     body_hash: [u8; 32],
 }
@@ -394,6 +406,7 @@ impl IdentityDoc {
         Ok(Self {
             body,
             signed,
+            unknown_admission: false,
             hash,
             body_hash,
         })
@@ -409,11 +422,16 @@ impl IdentityDoc {
     pub fn verify(signed: &SignedDoc, identity: &[u8; 32]) -> Result<Self> {
         let value = open_value(signed, identity, labels::sig::IDENTITY)?;
         check_tag(&value, IDENTITY_KIND, "Dispatch wire 3.3")?;
+        // Remember whether a signer can reproduce the mode before applying the
+        // reader's fallback (Dispatch wire 3.3).
+        let unknown_admission =
+            value.pointer("/policy/admission").and_then(Value::as_str) != Some("peer_list");
         let body: IdentityBody = decode(value)?;
         body.check(identity)?;
         Ok(Self {
             body,
             signed: signed.clone(),
+            unknown_admission,
             hash: signed.doc_hash()?,
             body_hash: hash(&signed.body_bytes()?),
         })
@@ -433,23 +451,25 @@ impl IdentityDoc {
         Self::verify(signed, &crate::enc::pubky_key(id)?)
     }
 
-    /// The members as read. A next version starts from [`IdentityDoc::next_base`] instead.
+    /// The members as read, with the admission mode this reader applies. Forward
+    /// [`IdentityDoc::signed`] unchanged. A next version starts from [`IdentityDoc::next_base`].
     pub fn body(&self) -> &IdentityBody {
         &self.body
     }
 
     /// The body a signer builds the next version on: this document's, refused when it was
-    /// signed with a member this version doesn't read, which the next version would drop
+    /// signed with a member or admission mode this version doesn't read
     /// (Dispatch wire 3.3 "Written by a later version"). Every next version starts here,
     /// whoever signed this one.
     ///
     /// # Errors
     ///
-    /// [`Error::LaterVersion`] for such a member, at any depth and whatever its value.
+    /// [`Error::LaterVersion`] for an unknown admission mode or an unknown member at any depth.
     pub fn next_base(&self) -> Result<IdentityBody> {
-        if self.holds_unread_members()? {
+        if self.unknown_admission || self.holds_unread_members()? {
             return Err(Error::LaterVersion(
-                "Dispatch wire 3.3: identity.json carries a member this version doesn't read"
+                "Dispatch wire 3.3: identity.json carries a member or an admission mode this \
+                 version doesn't read"
                     .into(),
             ));
         }
@@ -910,8 +930,16 @@ mod tests {
             assert!(b.check(&identity().public()).is_err());
         }
         let mut v: serde_json::Value = serde_json::from_slice(&body().to_json().unwrap()).unwrap();
-        v["policy"]["admission"] = serde_json::json!("everyone");
+        v["policy"].as_object_mut().unwrap().remove("admission");
         assert!(IdentityDoc::verify(&resign(&v), &identity().public()).is_err());
+        for bad in [
+            Value::Null,
+            Value::from(1),
+            serde_json::json!({"peer_list": null}),
+        ] {
+            v["policy"]["admission"] = bad;
+            assert!(IdentityDoc::verify(&resign(&v), &identity().public()).is_err());
+        }
         // Every connect_requests member is required, and none is null.
         let mut v: serde_json::Value = serde_json::from_slice(&body().to_json().unwrap()).unwrap();
         IdentityDoc::verify(&resign(&v), &identity().public()).unwrap();

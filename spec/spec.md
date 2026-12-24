@@ -572,6 +572,8 @@ These rules make a service a **consistent Dispatch**, the condition of the guara
 
 ## 7. Admission
 
+An app or Dispatch that doesn't know the `admission` string in `identity.json` applies `peer_list` and keeps the signed bytes unchanged. A signer that doesn't know the mode refuses to build the next version on that document, as for an unknown member (Section 12.8).
+
 A write to an identity's inbox is accepted when one of these holds:
 
 1. **Kept peer:** a managing app explicitly kept this peer.
@@ -1290,7 +1292,7 @@ Each operation is a signed document (Section 13.2) whose body names its type in 
 
 ### 13.6 Chain and transition proofs
 
-- **Chain items:** every signed operation, every `identity.json` delivery and every service transition. Inbox entries and cursor moves are not chained.
+- **Chain items:** every signed operation, every `identity.json` delivery and every service transition. Chain version 1 keeps exactly these three item types, with new operations under `op` and new transitions under `service`, so an older app skips what it doesn't know and still checks the stubs. Inbox entries and cursor moves are not chained.
 - **Item hash:** `item_hash = BLAKE3(lp("pubky-dispatch/v1/item", item type, item bytes))`. The item type is `op`, `identity` or `service`; the item bytes are the signed document bytes (Section 13.2).
 - **Chain envelope** for each chain item, built by the service: `{ chain_version, generation, seq, prev_chain_hash, server_time, item_type, item_hash, batch_id, batch_count }`, with `chain_version` 1, where `prev_chain_hash` is the chain hash of the previous chain item, and the batch fields are those of the operation's batch, or absent for other items. It is sent and stored as exact bytes: `{ "envelope": "<base64url of the exact JSON bytes>", "chain_hash": "<base64url>" }`.
 - **Chain hash:** `chain_hash = BLAKE3(lp("pubky-dispatch/v1/chain", prev_chain_hash, chain envelope bytes))`, with 32 zero bytes before the first item of a chain. An export that starts from a checkpoint starts from the checkpoint head's chain hash instead (Section 8.3). A chain stub is the chain envelope plus its chain hash.

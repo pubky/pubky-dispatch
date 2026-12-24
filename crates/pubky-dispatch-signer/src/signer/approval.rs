@@ -410,7 +410,7 @@ impl Signer {
             .listed_cert(&body.app_id)
             .and_then(|hash| listed.iter().find(|cert| cert.hash() == hash))
         {
-            super::renewal::check_reads_permissions(held)?;
+            super::renewal::check_renewable(held)?;
         }
         // A protocol adds its paths for reading and writing: one asked for read only is the
         // app's own choice (Dispatch wire 3.9 step 3).
