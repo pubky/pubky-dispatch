@@ -157,8 +157,8 @@ pub use send::{
     AppendDecision, Delivery, DeliveryOrigin, DeliveryView, MAX_APPEND_RECORDS,
     MAX_CARRIED_OUTBOX_BYTES, OUTBOX_TRIES_PER_FLUSH, OutboxDelivery, OutboxReport,
     OutgoingMessage, QueuedMessage, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage,
-    SignedMessage, UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_TRIES,
-    UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
+    SignedMessage, UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_QUICK_MS,
+    UNDELIVERABLE_RETRY_MS, UNDELIVERABLE_TRIES, UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -981,6 +981,11 @@ pub struct App {
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
+    /// The messages whose last try was refused as not admitted or not current, each with its
+    /// recipient and the time, app clock, for as long as the passes over the outbox may leave
+    /// it out ([`UNDELIVERABLE_RETRY_MS`]). Kept in memory only: an app just loaded tries each
+    /// once.
+    refused: HashMap<String, ([u8; 32], u64)>,
     /// The recipients just looked up, with whether their `identity.json` couldn't be read from
     /// their Homeservers: a send doesn't read such a one again, and there is no other lookup,
     /// while the [`LookedUpRecipient`] is held, by the flush under way or by the host. So it
@@ -1395,6 +1400,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: peer::PeerRequests::default(),
@@ -1613,6 +1619,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: peer::PeerRequests::default(),
@@ -3624,6 +3631,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: peer::PeerRequests::default(),
