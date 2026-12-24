@@ -119,7 +119,7 @@ pub(super) fn test_vectors_history() {
     let file_json = file.to_json().unwrap();
     assert_eq!(HistoryFile::read(&file_json).unwrap(), file);
     let file_name = store(0, file_json);
-    let update = Index::with_files(None, &[file.listed(file_name)], None)
+    let update = Index::with_files(None, &[file.listed(file_name).unwrap()], None)
         .unwrap()
         .expect("a first index");
     let page_json = update.pages[0].to_json().unwrap();

@@ -132,7 +132,11 @@ impl HistoryFile {
     }
 
     /// The entry an index page has for this file, stored under `name`.
-    pub fn listed(&self, name: [u8; 32]) -> ListedFile {
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for a file without a record.
+    pub fn listed(&self, name: [u8; 32]) -> Result<ListedFile> {
         ListedFile::new(name, self.records.iter().map(|record| &record.key))
     }
 
