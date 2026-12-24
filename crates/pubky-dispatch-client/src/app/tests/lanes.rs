@@ -521,10 +521,11 @@ async fn test_lanes_unread_own_entry_leaves_the_message_queued() {
 /// A Dispatch that gives no answer is asked once a flush, not once for each message, whatever
 /// its lane asks for: what every message to its account needs, or the messages themselves,
 /// sealed before or not. Each of them counts a try, and is told as one to a contact out of
-/// reach.
+/// reach. The lane remembers it past the message a call sends by itself.
 #[tokio::test]
 async fn test_lanes_dispatch_without_an_answer_is_asked_once_for_all_messages() {
-    for (part, route) in [("peers", "PUT "), ("directory", "GET "), ("inbox", "POST ")] {
+    let asked_for = [("peers", "PUT "), ("directory", "GET "), ("inbox", "POST ")];
+    for ((part, route), by_itself) in asked_for.into_iter().flat_map(|a| [(a, false), (a, true)]) {
         let s = Setup::new(false);
         let (mut app, _) = latent_app(&s).await;
         let carol = Contact::new(&s, "carol");
@@ -542,6 +543,9 @@ async fn test_lanes_dispatch_without_an_answer_is_asked_once_for_all_messages() 
         let before = tries(&app, &ids).await;
         carol.dispatch.set_down(true);
         let requests = s.router.log().len();
+        if by_itself {
+            app.flush_message_apart(&ids[3]).await.unwrap();
+        }
         app.flush_outbox().await.unwrap();
         let log = s.router.log()[requests..].to_vec();
         let asked = log.iter().filter(|line| line.contains("carol.example"));

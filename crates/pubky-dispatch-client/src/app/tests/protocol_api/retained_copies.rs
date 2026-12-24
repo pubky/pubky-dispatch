@@ -331,6 +331,33 @@ async fn test_resend_after_a_loss_queues_nothing_before_a_copy_a_kept_batch_disa
     Box::pin(resend_after_a_loss_with(Wrong::KeptBatch)).await;
 }
 
+/// A kept batch that queues `signed`, changed to disagree with every other copy, by its key. The
+/// store holds it no more: what it queued is in the outbox.
+async fn wrong_kept_batch(p: &Pair, wallet: &mut App, signed: &SignedMessage) -> (String, Value) {
+    kept_with(p, wallet, signed).await;
+    let (id, _) = wallet.kept_batches().await.unwrap().pop().unwrap();
+    let key = format!("opq/{}", pubky_dispatch_core::enc::b64(&id));
+    let mut pending: Value = wallet.reader().get(&key).await.unwrap().unwrap();
+    pending["queued"][0]["origin"] = json!("Reconstructed");
+    wallet.receive(None).await.unwrap();
+    (key, pending)
+}
+
+#[tokio::test]
+async fn test_outbox_delivery_refuses_a_copy_a_kept_batch_disagrees_with() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let signed = wallet.sign_message(Pair::note(&p.bob, "one")).unwrap();
+    let (key, kept) = wrong_kept_batch(&p, &mut wallet, &signed).await;
+    let owed = wallet.outbox_delivery(signed.msg_id()).await.unwrap();
+    assert!(owed.is_some());
+    let mut tx = wallet.tx().unwrap();
+    tx.put(&key, &kept).unwrap();
+    wallet.commit(tx).await.unwrap();
+    assert_corrupt(wallet.outbox_delivery(signed.msg_id()).await, &key);
+}
+
 /// A re-send after a provider loss checks every copy it is about before its first write: a
 /// good message before the wrong one isn't queued.
 async fn resend_after_a_loss_with(wrong: Wrong) {
@@ -345,13 +372,7 @@ async fn resend_after_a_loss_with(wrong: Wrong) {
     let last = signed[1].msg_id().to_owned();
     let mut kept = None;
     if matches!(wrong, Wrong::KeptBatch) {
-        kept_with(&p, &mut wallet, &signed[1]).await;
-        let (id, _) = wallet.kept_batches().await.unwrap().pop().unwrap();
-        let key = format!("opq/{}", pubky_dispatch_core::enc::b64(&id));
-        let mut pending: Value = wallet.reader().get(&key).await.unwrap().unwrap();
-        pending["queued"][0]["origin"] = json!("Reconstructed");
-        wallet.receive(None).await.unwrap();
-        kept = Some((key, pending));
+        kept = Some(wrong_kept_batch(&p, &mut wallet, &signed[1]).await);
     }
     for message in &signed {
         wallet.queue_signed(message.clone()).await.unwrap();
