@@ -1815,15 +1815,9 @@ async fn test_record_current_conflict_respects_read_scope() {
     let (key, _, _) = create(&replay, 1, b"privacy", "tasks_people").await;
     let path = format!("records/{}", b64(&key));
     let before = body(&get_as(&replay, "wallet", &path).await);
-    let expected = RecordVersion::new(1, before["version"].as_u64().expect("version"));
-    let put = record_put(
-        TASK_ITEMS,
-        b"privacy",
-        "tasks_people",
-        expected,
-        b"{\"n\":2}",
-    );
-    // Both apps can write under tasks. Only the wallet can read tasks_people.
+    // Both apps can write this record. Only the wallet can read tasks_people, the scope of
+    // the record its write is guarded on.
+    let put = record_put(TASK_ITEMS, b"open", "tasks", RecordVersion::NONE, b"{}");
     let mut stale = current_guard(key, &before);
     if let pubky_dispatch_core::ops::Condition::RecordCurrent { revision, .. } = &mut stale {
         revision.seq += 1;

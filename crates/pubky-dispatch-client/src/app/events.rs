@@ -1056,8 +1056,8 @@ pub enum AppEvent {
         item_hash: [u8; 32],
     },
     /// The replacement of a deleted record was permanently refused, or its wait ended: the
-    /// app lost the write scope (`permission_missing`), left (`left`), the generation was
-    /// declared lost (`provider_loss`), or the app followed a move or a key change in place
+    /// app lost a scope the write needs (`permission_missing`), left (`left`), the generation
+    /// was declared lost (`provider_loss`), or the app followed a move or a key change in place
     /// past the delete's generation (`generation_changed`) (Dispatch spec 10.3). Its protocol
     /// reads the record and decides how to recover, such as by writing it again under the
     /// current generation. A duty kept with the release of the feed position. After a
