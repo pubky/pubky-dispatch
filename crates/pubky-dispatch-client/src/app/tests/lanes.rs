@@ -293,7 +293,7 @@ async fn test_lanes_answer_of_another_lane_changes_nothing() {
 /// nothing, and the message goes to the new one with all it needs.
 #[tokio::test]
 async fn test_lanes_contact_that_moved_meanwhile_is_asked_at_its_new_dispatch() {
-    for answered in 1..APPEND {
+    for (answered, read_meanwhile) in [(1, false), (1, true), (2, false), (2, true)] {
         let s = Setup::new(false);
         let (mut app, _) = latent_app(&s).await;
         let old = Contact::new(&s, "carol");
@@ -302,8 +302,8 @@ async fn test_lanes_contact_that_moved_meanwhile_is_asked_at_its_new_dispatch() 
         let (work, ask) = lane_after(&mut app, &old.pubky, answered).await;
         let new = Contact::at(&s, "carol", "https://new.example");
         app.know(&new.pubky).await;
-        if answered == 2 {
-            // A newer directory read meanwhile stands too.
+        if read_meanwhile {
+            // What the new one answered meanwhile stands too.
             app.directory_of(&new.pubky, None).await.unwrap();
         }
         finish(&mut app, &work, ask).await;
