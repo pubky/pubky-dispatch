@@ -236,6 +236,60 @@ async fn test_claim_list_tells_what_single_reads_tell() {
     }
 }
 
+/// What the list shows, and what it no longer does, tells the app whether a claim is gone and
+/// whether the service that showed its view is lost.
+#[tokio::test]
+async fn test_claim_list_tells_a_claim_gone_or_its_service_lost() {
+    // Whether each claim is gone and its view lost, after a call that read `singly` of them
+    // one by one.
+    async fn read(app: &mut App, router: &Router, singly: usize) -> [(bool, bool); 4] {
+        let asked = [2, 3, 4, 5].map(|key| [key; 32]);
+        let from = router.log().len();
+        app.read_claims(&asked).await.unwrap();
+        assert_eq!(reads(router, from), (1, singly));
+        assert_eq!(app.alarm(), None);
+        let mut told = [(false, false); 4];
+        for (told, key) in told.iter_mut().zip(&asked) {
+            let kept = app.claim_evidence(key).await.unwrap().unwrap();
+            *told = (kept.gone, kept.view_lost);
+        }
+        told
+    }
+    let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+    for (key, wrote, deadline) in [
+        (2, Wrote::Done, EARLY),
+        (3, Wrote::Failed, EARLY),
+        (4, Wrote::Done, DEADLINE),
+        (5, Wrote::Open, DEADLINE),
+    ] {
+        leave(&w, &w.dispatch, &phone, key, wrote, deadline);
+    }
+    app.refresh_identity().await.unwrap();
+    let (there, deleted, lost) = ((false, false), (true, false), (true, true));
+    assert_eq!(read(&mut app, &router, 2).await, [there; 4]);
+    // The service has deleted the first two.
+    w.clock.set_ms(LATER);
+    assert_eq!(
+        read(&mut app, &router, 3).await,
+        [deleted, deleted, there, there]
+    );
+
+    // The next service holds none of them, not even from an upload.
+    let next = lose(&w, &router, &phone);
+    follow(&mut app).await;
+    next.lock().shared.claims.clear();
+    assert_eq!(read(&mut app, &router, 4).await, [lost; 4]);
+    // Then it shows the first settled, the second open, and the third only failed.
+    for (key, wrote) in [(2, Wrote::Done), (3, Wrote::Open), (4, Wrote::Failed)] {
+        leave(&w, &next, &phone, key, wrote, LATER + DAY_MS);
+    }
+    let settled_before = (false, true);
+    assert_eq!(
+        read(&mut app, &router, 3).await,
+        [there, there, settled_before, lost]
+    );
+}
+
 /// A thousand finished claims take one request, no read of a claim, and one commit; and a
 /// request and a commit for each page.
 #[tokio::test]
