@@ -615,6 +615,7 @@ impl OwnAnswer {
 #[derive(Default)]
 struct CallTimes {
     own: Option<OwnAnswer>,
+    refused_at: Option<u64>,
     latest: Option<u64>,
     compared: Option<ComparedTimes>,
 }
@@ -835,6 +836,16 @@ impl DispatchClient {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .compared
+    }
+
+    /// The generation the verified head names on the refusal of this client's latest call to
+    /// its own account. `None` for a refusal without the head, for any other outcome and after
+    /// a public read.
+    pub(crate) fn refused_at(&self) -> Option<u64> {
+        self.call_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refused_at
     }
 
     /// Consume only the evidence from the own signed request just taken by the app.
@@ -1464,10 +1475,19 @@ impl DispatchClient {
                 checked.as_ref().map_err(|failure| &failure.error),
                 &response,
             );
-            self.call_times
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .own = observation;
+            let refused_at = checked
+                .as_ref()
+                .err()
+                .and_then(|failure| failure.head.as_ref())
+                .map(|head| head.generation);
+            {
+                let mut times = self
+                    .call_times
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                times.own = observation;
+                times.refused_at = refused_at;
+            }
             if let (Some((reads, order)), Some(answer)) = (ordered, observation) {
                 reads.observe(order.order, answer, self.clock.now_ms());
             }

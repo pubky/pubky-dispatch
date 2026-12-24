@@ -1013,6 +1013,9 @@ pub struct App {
     listing_waits: bool,
     /// Whether the read under way made its listing for every protocol. In memory only.
     listed_every: bool,
+    /// The lowest position a page of that listing was read at, in this read or an earlier
+    /// one, `None` when it asked for no page (`records::ListProgress`). In memory only.
+    listed_since: Option<(u64, u64)>,
     /// Whether the last listing step found no own app record in the directory that verifies,
     /// but one that doesn't (`records/page_reader.rs`). In memory only.
     listing_record_unread: bool,
@@ -1408,6 +1411,7 @@ impl App {
                 listed_before_items: false,
                 listing_waits: false,
                 listed_every: false,
+                listed_since: None,
                 listing_record_unread: false,
                 reopen_failures: 0,
                 retained_floor: None,
@@ -1627,6 +1631,7 @@ impl App {
                 listed_before_items: false,
                 listing_waits: false,
                 listed_every: false,
+                listed_since: None,
                 listing_record_unread: false,
                 reopen_failures: 0,
                 retained_floor: None,
@@ -3639,6 +3644,7 @@ impl App {
                 listed_before_items: false,
                 listing_waits: false,
                 listed_every: false,
+                listed_since: None,
                 listing_record_unread: false,
                 reopen_failures: 0,
                 retained_floor: None,
@@ -5397,10 +5403,7 @@ impl App {
             }
             Err(error) => return Err(error),
         }
-        let (result, refused_at) = match self.client.leave_with_head().await {
-            Ok(answer) => (Ok(answer), None),
-            Err(failure) => (Err(failure.error), failure.head.map(|head| head.generation)),
-        };
+        let result = self.client.leave().await;
         match self.take(result).await {
             Ok(answer) => match self.note_answer_head(answer.head, &answer.proofs) {
                 Ok(()) => Ok(true),
@@ -5408,7 +5411,7 @@ impl App {
             },
             Err(error) => match error.code() {
                 Some(code @ (ErrorCode::NotCurrent | ErrorCode::CertExpired)) => {
-                    self.out_already(code, refused_at).await
+                    self.out_already(code).await
                 }
                 _ => Err(error),
             },
@@ -5416,18 +5419,14 @@ impl App {
     }
 
     /// Whether the app is out of the identity already, once the service refused its leave
-    /// with `code` at the generation `refused_at` its head names: the newest `identity.json`
-    /// lists it no more, or explains `403 not_current` as
-    /// [`NotCurrent::Out`](provider::NotCurrent::Out), as after a leave
-    /// whose answer was lost. The head counts only at the generation the document names, since
-    /// the service key is the same for every generation (Dispatch wire 7.2), and not while the
-    /// app still owes the service a record, which the refusal may be for. After any other
-    /// refusal, or without the newest document, the App ID may stay in use.
-    async fn out_already(
-        &mut self,
-        code: ErrorCode,
-        refused_at: Option<u64>,
-    ) -> Result<bool, AppError> {
+    /// with `code`: the newest `identity.json` lists it no more, or explains `403 not_current`
+    /// as [`NotCurrent::Out`](provider::NotCurrent::Out), as after a leave whose answer was
+    /// lost. That one doesn't count while the app still owes the service a record, which the
+    /// refusal may be for. After any other refusal, or without the newest document, the App ID
+    /// may stay in use.
+    async fn out_already(&mut self, code: ErrorCode) -> Result<bool, AppError> {
+        // Before the next call replaces it.
+        let refused_at = self.client.refused_at();
         let Some(doc) = self.newest_own_doc(refused_at.is_some()).await? else {
             return Ok(false);
         };
