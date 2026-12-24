@@ -431,10 +431,10 @@ impl App {
     /// deletions and the records to put back, the feed and the rereads. Once it is spent each
     /// of them starts no further unit after its first, a kept batch, a listing page, a stored
     /// entry, a deletion, a record, a page or a reread, which it makes whatever the time with
-    /// the requests that unit needs (a kept batch's time sample, its send again after `409
-    /// stale_generation`, and its attempts' checks, the claim reads and, for a proof of another
-    /// state, the `failed` write; a stored entry's own requests, as a feed item's), so no step
-    /// waits for ever behind a slow one. It doesn't bound the whole read:
+    /// the requests that unit needs (a kept batch's time sample, its send again after
+    /// `409 stale_generation`, and its attempts' checks, the claim reads and, for a proof of
+    /// another state, the `failed` write; a stored entry's own requests, as a feed item's), so
+    /// no step waits for ever behind a slow one. It doesn't bound the whole read:
     /// - an item processed after it still makes its own requests, such as its effect's batch;
     /// - the read's other steps take no budget and make their requests whatever the time,
     ///   among them the admission lists' refresh, the kept effect, the owed record
