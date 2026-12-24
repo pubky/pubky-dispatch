@@ -25,8 +25,9 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_core::time::rfc3339;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
-    Alert, CertChange, KeyRecoveryConfirmed, KeyRecoveryStop, ReceivingApp, Refusal,
-    RestoredSigner, Signer, SignerEnv, SignerError, SignerStatus, UserAction, UserConfirmed,
+    Alert, CertChange, FirstEnrollmentRestore, KeyRecoveryConfirmed, KeyRecoveryStop, ReceivingApp,
+    Refusal, RestoredSigner, Signer, SignerEnv, SignerError, SignerStatus, UserAction,
+    UserConfirmed,
 };
 use serde_json::Value;
 
@@ -555,6 +556,196 @@ async fn test_restore_own_refused_past_a_key_recovery_says_who_signs() {
     says_who_signs(world, &store, other_id, "ended").await;
     let mut taken = Call::TakeOver.on(world, &store).await.unwrap();
     case.signs_with_kept(&mut taken).await;
+}
+
+/// What a first setup held for the account of another install shows its host: its status and
+/// alerts, the service it chose, the restore bound to its signed creation, and whether a
+/// recovery with the key alone finds the account.
+async fn held_setup(
+    world: &World,
+    store: &Arc<MemoryStore>,
+) -> (
+    SignerStatus,
+    Vec<Alert>,
+    Option<String>,
+    Result<FirstEnrollmentRestore, SignerError>,
+    bool,
+) {
+    let env = world.env(store.clone());
+    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+    let survey = signer.survey_first_enrollment_restore(DISPATCH_ORIGIN);
+    let bound = Box::pin(survey).await;
+    let found = signer.survey_key_recovery().await.is_ok();
+    let origin = signer.first_enrollment_origin().unwrap();
+    (
+        signer.status(),
+        signer.alerts().to_vec(),
+        origin.map(str::to_owned),
+        bound,
+        found,
+    )
+}
+
+#[tokio::test]
+async fn test_restore_own_refused_keeps_a_first_setup_that_is_held() {
+    // A first setup is held for the account another install set up: after it signed its
+    // creation, whose answer never came, or before it signed one. Its records locate the
+    // account, also where the Homeserver holds nothing, and keep the signed creation, which
+    // the restore the user confirms is bound to. A refused restore takes none of that.
+    for signed in [true, false] {
+        for files in [true, false] {
+            let label = format!("signed {signed}, files {files}");
+            let world = World::new();
+            let store = empty();
+            if !signed {
+                drop(world.enrolled().await);
+                Gone::NotHosted.lose(&world).await;
+            }
+            let env = world.env(store.clone());
+            let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+                .await
+                .unwrap();
+            let other = if signed {
+                world.dispatch.fail_next(Fault::Unreachable {
+                    path: "/enroll".into(),
+                    after: 0,
+                });
+                signer.resume().await.unwrap_err();
+                world.enrolled().await.0.install_id()
+            } else {
+                signer.resume().await.unwrap_err();
+                start_again(&world).await.1
+            };
+            let held = Refusal::FirstEnrollmentHeld.into();
+            assert_eq!(signer.resume().await.unwrap_err(), held, "{label}");
+            drop(signer);
+            if !files {
+                remove(&world, IDENTITY_PATH);
+                remove(&world, SIGNER_BACKUP_PATH);
+            }
+
+            let before = held_setup(&world, &store).await;
+            let (status, alerts, origin, bound, found) = before.clone();
+            assert_eq!(status, SignerStatus::FirstEnrollmentHeld, "{label}");
+            assert_eq!(alerts, [Alert::FirstEnrollmentHeld], "{label}");
+            assert_eq!(origin.as_deref(), Some(DISPATCH_ORIGIN), "{label}");
+            assert!(found, "{label}");
+            let records = snapshot(&world, &store);
+            for _ in 0..2 {
+                let refused = Call::Own(OTHER).on(&world, &store).await.unwrap_err();
+                assert_eq!(refused, not_named(other), "{label}");
+                assert_eq!(snapshot(&world, &store), records, "{label}");
+            }
+            assert_eq!(held_setup(&world, &store).await, before, "{label}");
+
+            // The restore the user confirmed before the refused call goes on after it, and so
+            // does the take-over.
+            let taken = copy_of(&world, &store);
+            if signed {
+                let env = world.env(store);
+                let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+                let confirmed = UserConfirmed::shown_and_confirmed();
+                let shown = bound.unwrap();
+                let restore = signer.restore_first_enrollment(&shown, &[], confirmed);
+                Box::pin(restore).await.expect(&label);
+                signs_on(&world, &mut signer).await;
+            } else {
+                let none = Refusal::FirstEnrollmentUnavailable.into();
+                assert_eq!(bound.unwrap_err(), none, "{label}");
+            }
+            let mut taken = Call::TakeOver.on(&world, &taken).await.expect(&label);
+            signs_on(&world, &mut taken.signer).await;
+        }
+    }
+}
+
+/// Where a recovery with the key alone starts: on an empty store, on the records of an install
+/// that signed, or on those of a first setup that found the account.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum StartsOn {
+    Empty,
+    Records,
+    FirstSetup,
+}
+
+#[tokio::test]
+async fn test_restore_own_refused_keeps_a_key_recovery_whose_enrollment_isnt_settled() {
+    // The enrollment of a recovery with the key alone was sent and its answer lost, and another
+    // install takes over meanwhile. The service answers it under another key since, which its
+    // discovery doesn't show, so the recovery can't end yet: the refused call leaves it to the
+    // calls that settle it, which bring back what was there before.
+    for on in [StartsOn::Empty, StartsOn::Records, StartsOn::FirstSetup] {
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        let store = match on {
+            StartsOn::Records => copy_of(world, &case.store),
+            _ => empty(),
+        };
+        let mut found = None;
+        match on {
+            StartsOn::Empty => {}
+            // Behind the version its install signs next, so a restore is what goes on.
+            StartsOn::Records => case.signs_ahead().await,
+            StartsOn::FirstSetup => {
+                let env = world.env(store.clone());
+                let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
+                    .await
+                    .unwrap();
+                signer.resume().await.unwrap_err();
+                found = Some(SignerStatus::FirstAccountPresent);
+                assert_eq!(Some(signer.status()), found);
+            }
+        }
+        case.lose_backup("missing");
+        let start = snapshot(world, &store);
+        world.dispatch.fail_next(Fault::LoseAnswer {
+            path: "/enroll".into(),
+        });
+        let own = Call::Own(case.install);
+        let stopped = own.on(world, &store).await.unwrap_err();
+        assert!(matches!(stopped, SignerError::Dispatch(_)), "{on:?}");
+        let other = Call::TakeOver.on(world, &empty()).await.unwrap();
+        let other_id = other.signer.install_id();
+        drop(other);
+
+        let pending = snapshot(world, &store);
+        assert_ne!(pending, start, "{on:?}");
+        let mut env = world.env(store.clone());
+        env.transport = other_enrollment_key(world, true);
+        let refused = own.with(world, env).await.unwrap_err();
+        assert_eq!(refused, not_named(other_id), "{on:?}");
+        assert_eq!(snapshot(world, &store), pending, "{on:?}");
+
+        // The user's take-over goes on with it at once.
+        let taken = copy_of(world, &store);
+        // The holder stops it, now that the service answers under the key it selected.
+        let env = world.env(store.clone());
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        assert_eq!(signer.pending_key_recovery(), Some(DISPATCH_ORIGIN));
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        signer.cancel_key_recovery(confirmed).await.unwrap();
+        assert_eq!(signer.pending_key_recovery(), None, "{on:?}");
+        drop(signer);
+        if on == StartsOn::Empty {
+            assert_eq!(snapshot(world, &store), [], "{on:?}");
+        } else {
+            let env = world.env(store.clone());
+            let signer = Signer::open(env, world.keyring()).await.unwrap();
+            if let Some(found) = found {
+                assert_eq!(signer.status(), found, "{on:?}");
+            }
+            drop(signer);
+            // Nothing pending is left to keep: the next refused call has the records say it,
+            // but for the first setup's, which hold what it found.
+            let refused = own.on(world, &store).await.unwrap_err();
+            assert_eq!(refused, not_named(other_id), "{on:?}");
+            if on == StartsOn::Records {
+                says_who_signs(world, &store, other_id, "stopped").await;
+            }
+        }
+        let mut taken = Call::TakeOver.on(world, &taken).await.unwrap();
+        case.signs_with_kept(&mut taken).await;
+    }
 }
 
 #[tokio::test]
@@ -2124,8 +2315,9 @@ impl Enrolled {
 #[tokio::test]
 async fn test_role_account_started_again_replaces_what_the_records_still_held() {
     // Nothing the records still had to do for the account that is gone holds the take-over
-    // back, whatever backup is there. The call an app makes by itself has the records say who
-    // signs, and asks for nothing they held.
+    // back, whatever backup is there. The call an app makes by itself asks for nothing they
+    // held, and has the records say who signs, but for a provider loss whose enrollment has no
+    // answer yet: that one stays.
     for gone in GONE {
         for held in HELD {
             for shown in SHOWN {
@@ -2141,13 +2333,36 @@ async fn test_role_account_started_again_replaces_what_the_records_still_held() 
                     assert_eq!(own().await.unwrap_err(), ended.into(), "{label}");
                 }
                 let at_service = case.held();
+                let records = snapshot(world, &store);
                 let (sent, asked) = (world.sent_docs().len(), world.transport.requests().len());
                 assert_eq!(own().await.unwrap_err(), not_named(other), "{label}");
-                if held == "a key recovery" {
+                match held {
                     // It started on an empty store.
-                    assert_eq!(snapshot(world, &store), [], "{label}");
-                } else {
-                    says_who_signs(world, &store, other, &label).await;
+                    "a key recovery" => assert_eq!(snapshot(world, &store), [], "{label}"),
+                    // Its enrollment may have been applied: only its answer or the user ends it.
+                    "a provider loss not enrolled" => {
+                        assert_eq!(snapshot(world, &store), records, "{label}");
+                        let env = world.env(store.clone());
+                        let signer = Signer::open(env, world.keyring()).await.unwrap();
+                        let origin = DISPATCH_ORIGIN.to_owned();
+                        let status = SignerStatus::Recovering { origin };
+                        assert_eq!(signer.status(), status, "{label}");
+                        drop(signer);
+                        // Going on with it finds who signs, where the Homeserver shows it.
+                        let copy = copy_of(world, &store);
+                        let env = world.env(copy.clone());
+                        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+                        let stopped = signer.resume().await.unwrap_err();
+                        drop(signer);
+                        if shown == "neither" {
+                            assert!(names_another_account(&stopped), "{label}: {stopped:?}");
+                            assert_eq!(snapshot(world, &copy), records, "{label}");
+                        } else {
+                            assert_eq!(stopped, not_named(other), "{label}");
+                            says_who_signs(world, &copy, other, &label).await;
+                        }
+                    }
+                    _ => says_who_signs(world, &store, other, &label).await,
                 }
                 world.assert_request_attempts(asked, "POST", "/revoke", 0);
                 if held != "a provider loss not enrolled" {
