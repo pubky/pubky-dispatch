@@ -955,7 +955,7 @@ pub enum AppEvent {
     PushRemoved,
     /// The recipient's inbox accepted a message: its delivery is complete (Dispatch spec 11).
     /// Kept in memory only: after a restart, [`super::App::delivery`] tells the acceptance
-    /// while the sent message is kept.
+    /// while the sent message is kept, and [`super::App::sent_to`] also while a re-send waits.
     MessageAccepted {
         /// The message ID.
         msg_id: String,
