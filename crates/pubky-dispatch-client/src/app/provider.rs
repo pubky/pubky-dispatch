@@ -218,9 +218,10 @@ pub(super) enum NotCurrent {
     Elsewhere,
     /// The document lists the app with another certificate than the one it holds, a renewal.
     Renewed,
-    /// The service only holds no record of the app: the refusal came without the head, before
-    /// the request verified (Dispatch wire 7.1 "`Dispatch-Head` on refusals").
-    NoRecord,
+    /// Nothing about the app itself: the refusal came without the head, before the request
+    /// verified, from a service that holds no record of the app (Dispatch wire 7.1
+    /// "`Dispatch-Head` on refusals"), or its head names another generation than the document.
+    Unexplained,
     /// The app is revoked, departed or dropped: listed in `removed` or not listed, with the
     /// head or without, or listed with its own certificate and refused with the head.
     Out,
@@ -665,18 +666,19 @@ impl App {
                 code: ErrorCode::NotCurrent,
                 ..
             }) => {
-                // Before the next call replaces it: whether the refusal carries the head. An
-                // app never registered there gets it without, and so does one purged after its
-                // revocation or departure.
-                let headed = self.client.latest_server_time().is_some();
+                // Before the next call replaces it: the generation the refusal's head names. An
+                // app never registered there gets it without the head, and so does one purged
+                // after its revocation or departure.
+                let refused_at = self.client.refused_at();
                 self.reload_now().await?;
                 if self.state.leave.is_some() {
                     return Ok(TakeOver::Done(Err(error)));
                 }
                 // Without the newest identity.json the answer stands for now.
-                let Some(doc) = self.newest_own_doc(headed).await? else {
+                let Some(doc) = self.newest_own_doc(refused_at.is_some()).await? else {
                     return Ok(TakeOver::Done(Err(error)));
                 };
+                let headed = refused_at == Some(doc.generation());
                 match self.read_not_current(&doc, headed) {
                     NotCurrent::Elsewhere => return Ok(TakeOver::ReadAgain),
                     NotCurrent::Renewed => {
@@ -686,7 +688,7 @@ impl App {
                         self.renewal_looked_ms = None;
                         return Ok(TakeOver::Done(Err(error)));
                     }
-                    NotCurrent::NoRecord => return Ok(TakeOver::Done(Err(error))),
+                    NotCurrent::Unexplained => return Ok(TakeOver::Done(Err(error))),
                     NotCurrent::Out => {}
                 }
                 self.mark_gone(GoneReason::NotCurrent).await?;
@@ -784,7 +786,9 @@ impl App {
     }
 
     /// What a `403 not_current` says about the app by `doc`, the newest own `identity.json`
-    /// ([`App::newest_own_doc`]). `headed`: whether it carries the account's head.
+    /// ([`App::newest_own_doc`]). `headed`: whether it carries the account's head at the
+    /// document's generation, the only one it counts at, since the service key is the same for
+    /// every generation.
     pub(super) fn read_not_current(&self, doc: &IdentityDoc, headed: bool) -> NotCurrent {
         let me = self.state.meta.app_id;
         if self.identity_elsewhere(doc) {
@@ -796,7 +800,7 @@ impl App {
         } else if headed {
             NotCurrent::Out
         } else {
-            NotCurrent::NoRecord
+            NotCurrent::Unexplained
         }
     }
 
@@ -1336,10 +1340,10 @@ impl App {
             }
             let mut tx = self.tx()?;
             self.keep_list_placements(&checked, &mut tx).await?;
-            // The deny list's history has the same gap (Dispatch spec 8.3).
+            // The records written there never come, and the deny list's history has the same
+            // gap (Dispatch spec 8.3).
             if let Some((verified_seq, _)) = checked.gap {
-                self.note_deny_gap(self.state.cursor.generation, verified_seq, &mut tx)
-                    .await?;
+                self.note_chain_gap(verified_seq, true, &mut tx).await?;
             }
             if let Some(chain) = self.state.chain.as_mut() {
                 chain.write(&mut tx)?;
@@ -1581,13 +1585,7 @@ impl App {
         }
         self.commit_effect(&pending, &batch, &[], Some(lists))
             .await?;
-        self.events.push(AppEvent::MessageReceived {
-            receipt: pending.entry.receipt,
-            seq: pending.seq,
-            kind: pending.kind,
-            msg_id: pending.msg_id,
-            sender: pending.sender,
-        });
+        self.effect_received(pending);
         Ok(())
     }
 

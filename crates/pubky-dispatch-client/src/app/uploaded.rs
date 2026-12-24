@@ -157,6 +157,22 @@ impl App {
             .map(|mark| mark.upload))
     }
 
+    /// Mark record `key` for reading again once an answer covers `at`, in `tx`: a listing
+    /// left it out, and its delete may never come in the feed ([`App::note_unlisted`]).
+    pub(super) async fn mark_unlisted(
+        &self,
+        key: &[u8; 32],
+        at: FeedPosition,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        let upload = match self.record_upload_in(key, tx).await? {
+            Some(prior) => self.latest_upload(at, prior)?,
+            None => at,
+        };
+        let marked_ms = self.now();
+        tx.put(&record_reread_key(key), &RecordReread { marked_ms, upload })
+    }
+
     /// A replay before the cursor can revisit an earlier upload. Retain the higher
     /// verified position when individual obligations or listings are combined.
     pub(super) fn latest_upload(
@@ -317,7 +333,7 @@ impl App {
                 {
                     Some((record.view, record.at))
                 }
-                Ok(RecordAnswer::Absent) => None,
+                Ok(RecordAnswer::Absent(_)) => None,
                 Ok(
                     RecordAnswer::Inconclusive | RecordAnswer::NotHosted(_) | RecordAnswer::View(_),
                 ) => {

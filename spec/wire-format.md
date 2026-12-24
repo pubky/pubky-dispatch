@@ -1695,7 +1695,7 @@ A signed head is a JSON object (not a signed document):
 | `sig` | `b64(64)` | service key, label `pubky-dispatch/v1/head`, over `lp(label, identity, u64(chain_version), u64(generation), u64(seq), chain hash)` |
 
 - In a header (`Dispatch-Head`) the head travels as base64url of its JSON bytes.
-- An app keeps the newest head it has seen. A head with a lower `seq` must match the chain hash the app verified at that `seq`; a head beyond the chain verified so far is kept until the stubs reach it, and is a rollback if a read that reaches the end of the feed still hasn't reached it (spec 10.1).
+- An app keeps the newest head it has seen. A head with a lower `seq` must match the chain hash the app verified at that `seq`; a head beyond the chain verified so far is kept until the stubs reach it, and is a rollback if a read that reaches the end of the feed still hasn't reached it (spec 10.1). Two heads of one `seq` with different chain hashes are a rollback at once.
 
 ```json
 {
@@ -2306,7 +2306,7 @@ A reply grant carries `written_by`, optional `code_hash`, `at` and optional `las
 
 - **`GET /records/{key}`** needs the `read_scope` of the record's own signed policy. The usual sub-scope rule applies (3.1). A caller without the scope gets `403 permission_missing`. An unknown key gives `404`. A deleted record is returned with `deleted: true`.
 - **`GET /records?collection=<collection ID>&after=<key>&limit=<n>`** matches the 32 stored bytes of the collection ID. It returns each live record whose own signed `read_scope` the caller holds. A writer can create records with different policies under the same ID. Using another collection's ID with a different policy gives a different key and no access to the intended record. Results are ordered by the base64url text of their keys compared as ASCII. `after` is exclusive; `limit` is 1 to 1000, default 1000. A page also ends before a record view that would take the bytes of its `records` past `max_page_bytes`, 8 MiB (9.2); its first record view is shown whatever its size, so a page with records to show holds at least one. Answer `{ "records": [record view], "seq": int, "next": key | null }`: `seq` is the newest `seq` when the page was read; `next` is the last key of a page that has more after it, whether `limit` or the byte budget ended it, to pass as `after`. `collection` is required (`400`).
-- An app catching up lists every collection it may read, then follows the feed from its starting point; a record write it then sees applies only if it is newer (spec 8.3). An app that was lagging, or that finds a `missed` item, lists again (7.4.4).
+- An app catching up lists every collection it may read, then follows the feed from its starting point; a record write it then sees applies only if it is newer (spec 8.3). An app that was lagging, that finds a `missed` item, or that continues from a checkpoint past its position (spec 8.3), lists again (7.4.4).
 - A forgotten key (6.2) is `404`, like a key that never existed.
 - **Readers** take nothing from a record view on trust: the writer, the version, `deleted` and the content come from the checks of 6.2 (Accepting a write). A view without `proof`, or with an earlier service's, gives an unauthenticated version. The `409` answer's `record_view` (6.2) is a record view too, with `cert`.
 

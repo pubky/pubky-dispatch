@@ -60,6 +60,9 @@ pub(crate) struct ChainView {
     pub(crate) newest: Option<SignedHead>,
     /// Continuity since `.0` is unverified: the app continued from the checkpoint at `.1`.
     pub(crate) gap: Option<(u64, u64)>,
+    /// The checkpoint of the last such gap, 0 before any, also once the gap is over:
+    /// nothing links an item before it to the chain the app verified.
+    pub(crate) unlinked_through: u64,
     held: BTreeMap<u64, u64>,
     pub(crate) restore: Option<RestorePending>,
 }
@@ -67,7 +70,8 @@ pub(crate) struct ChainView {
 /// What reading one page did to the view.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PageCheck {
-    /// The verified envelope of each stub the page carried, by `seq`, re-reads included.
+    /// The verified envelope of each stub the page carried, by `seq`, re-reads included, but
+    /// none from before the checkpoint of a gap: the app takes nothing of those items.
     pub(crate) envelopes: BTreeMap<u64, ChainEnvelope>,
     /// Continuity became unverified on this page.
     pub(crate) gap: Option<(u64, u64)>,
@@ -100,6 +104,7 @@ impl ChainView {
             saved: VerifierState::default(),
             newest: None,
             gap: None,
+            unlinked_through: 0,
             held: BTreeMap::new(),
             restore: None,
         }
@@ -222,6 +227,12 @@ impl ChainView {
         let mut broken = None;
         for stub in &stubs {
             match push_onto(&mut trial, stub) {
+                // Read again from before the checkpoint of a gap: only the stub's own hash
+                // is checked, and what the app holds since, a listing and the deny list, is
+                // newer (Dispatch spec 8.3).
+                Ok(envelope)
+                    if envelope.seq <= self.unlinked_through
+                        && trial.chain_hash_at(envelope.seq).is_none() => {}
                 Ok(envelope) => {
                     check.envelopes.insert(envelope.seq, envelope);
                 }
@@ -265,6 +276,7 @@ impl ChainView {
                 }
                 self.verifier = from;
                 self.gap = Some((position, cp.seq));
+                self.unlinked_through = cp.seq;
                 check.gap = self.gap;
             }
         }
@@ -362,6 +374,7 @@ impl ChainView {
             highest_time: state.highest_time,
             newest: self.newest.as_ref().map(SignedHead::to_value),
             gap: self.gap,
+            unlinked_through: self.unlinked_through,
             held: self.held.clone(),
             restore: self.restore,
         }
@@ -419,6 +432,7 @@ impl ChainView {
             saved: state,
             newest: record.newest.as_ref().map(head).transpose()?,
             gap: record.gap,
+            unlinked_through: record.unlinked_through,
             held: record.held,
             restore: record.restore,
         })
@@ -630,6 +644,23 @@ mod tests {
         let check = view.feed_page(&p, START + 40 * DAY_MS, false).unwrap();
         assert_eq!(check.gap, Some((2, 5)));
         assert_eq!(view.verified_seq(), 6);
+        // Read again from before the checkpoint, the stubs up to it are linked to nothing the
+        // app verified and none is taken, also once the gap is over and after a reload. The
+        // checkpoint's own item is the one it signed.
+        view.gap = None;
+        let (record, at, batches) = view.export();
+        let mut view = ChainView::import(
+            record,
+            at.into_iter().collect(),
+            batches.into_iter().collect(),
+        )
+        .unwrap();
+        let mut again = page(&stubs[2..], 2, head(&tips[6]), false);
+        again.checkpoint = Some(head(&tips[5]));
+        let now = START + 40 * DAY_MS;
+        let check = view.feed_page(&again, now, false).unwrap();
+        assert_eq!(check.envelopes.into_keys().collect::<Vec<_>>(), [5, 6]);
+        assert_eq!(check.gap, None);
         // A held head in the gap, from a recent answer, makes it a rollback after all.
         let mut view = ChainView::from_start(1);
         view.feed_page(&page(&stubs[..2], 0, head(&tips[2]), false), START, false)
