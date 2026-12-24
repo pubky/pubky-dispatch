@@ -236,6 +236,7 @@ struct Enrolled {
     store: Arc<MemoryStore>,
     install: [u8; 16],
     kept: [u8; 16],
+    kept_keys: AppKeys,
     lost: App,
     lost_cert: AppCert,
     /// The backup from before either app.
@@ -253,6 +254,7 @@ impl Enrolled {
         Self {
             install: signer.install_id(),
             kept: kept.keys.app_id_bytes(),
+            kept_keys: kept.keys,
             lost,
             lost_cert,
             older_backup,
@@ -1368,8 +1370,8 @@ struct Pending {
     world: World,
     store: Arc<MemoryStore>,
     install: [u8; 16],
-    /// The receiving app, where an app takes over.
-    app: Option<ReceivingApp>,
+    /// Whether the records are those of a take-over.
+    taking: bool,
 }
 
 impl Pending {
@@ -1401,7 +1403,7 @@ impl Pending {
                 world,
                 store: copy,
                 install,
-                app: None,
+                taking: false,
             };
         }
         let (mut signer, store) = world.enrolled().await;
@@ -1426,14 +1428,17 @@ impl Pending {
                 signer.close_account(confirmed()).await.unwrap_err();
             }
             _ => {
-                let to_app = app.cert.app_id();
-                signer.hand_over_to(to_app, confirmed()).await.unwrap();
+                signer
+                    .hand_over_to(&asks(&app.keys), confirmed())
+                    .await
+                    .unwrap();
             }
         }
         if taking {
             unreachable("/identity");
             let env = world.env(received.clone());
-            let taken = Signer::receive_hand_over(env, &app, world.vault.clone()).await;
+            let taken =
+                Signer::receive_hand_over(env, &app, one_time_vault(), world.vault.clone()).await;
             taken.map(|_| ()).unwrap_err();
         }
         let copy = copy_of(&world, if taking { &received } else { &store });
@@ -1455,7 +1460,8 @@ impl Pending {
                 _ => {
                     let env = world.env(received.clone());
                     let (identity, vault) = (world.key.public(), world.vault.clone());
-                    let taken = Signer::resume_take_over(env, identity, &app.keys, vault).await;
+                    let taken =
+                        Signer::resume_take_over(env, identity, one_time_vault(), vault).await;
                     signer = taken.unwrap();
                 }
             }
@@ -1467,7 +1473,7 @@ impl Pending {
             install: opened.unwrap().install_id(),
             world,
             store: copy,
-            app: taking.then_some(app),
+            taking,
         }
     }
 
@@ -1475,9 +1481,9 @@ impl Pending {
     async fn end(&self, operation: Operation) -> Option<SignerError> {
         let world = &self.world;
         let env = world.env(self.store.clone());
-        if let Some(app) = &self.app {
+        if self.taking {
             let (identity, vault) = (world.key.public(), world.vault.clone());
-            let taken = Signer::resume_take_over(env, identity, &app.keys, vault).await;
+            let taken = Signer::resume_take_over(env, identity, one_time_vault(), vault).await;
             return taken.err();
         }
         let mut signer = Signer::open(env, world.keyring()).await.unwrap();
@@ -2761,7 +2767,10 @@ impl Enrolled {
             "a run with everything due" => ordinary(self, signer, "run").await,
             "a full bundle" => signer.serve_full_bundles().await.map(drop),
             "an erasure" => signer.close_account(confirmed()).await,
-            "a hand-over" => signer.hand_over_to(self.kept, confirmed()).await.map(drop),
+            "a hand-over" => signer
+                .hand_over_to(&asks(&self.kept_keys), confirmed())
+                .await
+                .map(drop),
             "a provider loss" | "a provider loss with a removal pending" => signer
                 .declare_provider_loss(DISPATCH_ORIGIN, confirmed())
                 .await
@@ -3174,7 +3183,10 @@ async fn test_run_due_ends_at_a_conflict_that_raises_the_alarm() {
     let confirmed = UserConfirmed::shown_and_confirmed;
     let env = world.env(case.store.clone());
     let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-    signer.hand_over_to(case.kept, confirmed()).await.unwrap();
+    signer
+        .hand_over_to(&asks(&case.kept_keys), confirmed())
+        .await
+        .unwrap();
     signer.abort_hand_over(confirmed()).await.unwrap();
     world.dispatch.fail_next(Fault::Unreachable {
         path: "/revoke".into(),

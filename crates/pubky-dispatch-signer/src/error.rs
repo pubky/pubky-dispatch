@@ -16,8 +16,12 @@ use crate::protocol::ProtocolError;
 #[non_exhaustive]
 pub enum SignerError {
     /// The identity key couldn't be loaded, stored or used.
-    #[error(transparent)]
+    #[error("identity key: {0}")]
     Key(#[from] KeyError),
+    /// The one-time key of a take-over couldn't be loaded or deleted, or isn't the one the
+    /// hand-over is sealed to (Dispatch wire 3.12).
+    #[error("one-time hand-over key: {0}")]
+    HandoverKey(#[source] KeyError),
     /// A rule refused what was asked: the signer shows the user why.
     #[error(transparent)]
     Refused(#[from] Refusal),
@@ -326,6 +330,11 @@ pub enum Refusal {
     /// until that has won (Dispatch wire 3.12).
     #[error("refused: the identity is being taken over")]
     TakingOver,
+    /// The app request shown for a hand-over names no one-time key to seal it to (Dispatch wire
+    /// 3.9, 3.12). The new signer makes a request that asks for one
+    /// ([`crate::new_handover_key`]).
+    #[error("refused: the app request asks for no hand-over")]
+    NoHandOverAsked,
     /// The target of a hand-over isn't current at the Dispatch with the certificate the newest
     /// `identity.json` lists for it (Dispatch wire 3.12, 7.4.17).
     #[error("refused: the hand-over's target isn't current")]

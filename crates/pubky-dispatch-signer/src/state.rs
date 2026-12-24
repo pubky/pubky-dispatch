@@ -7,8 +7,8 @@
 //! it is the crate's own, versioned by [`SCHEMA_VERSION`].
 //!
 //! The records hold no secret of the identity: its key stays in the host's vault. A take-over's
-//! flow holds the hand-over as the Dispatch served it, sealed to the new signer's bundle key,
-//! until the secret it carries is in the vault (Dispatch wire 3.12). A saved approval holds the
+//! flow holds the hand-over as the Dispatch served it, sealed to the install's one-time
+//! key, until the secret it carries is in the vault (Dispatch wire 3.12). A saved approval holds the
 //! app's sign-in link, whose secret protects only that sign-in, until its grant is attempted
 //! (Dispatch wire 3.10.1).
 
@@ -559,8 +559,8 @@ pub(crate) struct HandingOver {
     pub(crate) account: Service,
     /// The version handed over, as signed: the newest the Dispatch accepted from this install.
     pub(crate) doc: SignedDoc,
-    /// The hand-over, sealed to the new signer's bundle key and signed once, and sent again
-    /// with the same bytes. It is ciphertext only that app opens.
+    /// The hand-over, sealed to the new signer's one-time key and signed once, and sent again
+    /// with the same bytes. It is ciphertext only the holder of that key opens.
     pub(crate) handover: SignerHandover,
     /// Where its `PUT /handover` is.
     pub(crate) sent: HandOverSent,
@@ -1309,9 +1309,9 @@ pub(crate) enum Flow {
     /// Taking the identity over from a hand-over (Dispatch wire 3.12), until the first
     /// delivery has won and the secret is in the vault.
     TakingOver {
-        /// The hand-over as the Dispatch served it, sealed to this app's bundle key: the secret
-        /// is opened from it in memory, to sign and to send, and goes to the vault only once
-        /// the delivery has won.
+        /// The hand-over as the Dispatch served it, sealed to this install's one-time key: the
+        /// secret is opened from it in memory, to sign and to send, and goes to the vault only
+        /// once the delivery has won.
         handover: SignerHandover,
         /// This app's App ID, the hand-over's target.
         app_id: [u8; 16],

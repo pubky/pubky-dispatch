@@ -19,7 +19,6 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{KeyValue, MemoryStore};
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault};
 use pubky_dispatch_core::envelope::{Recipient, seal_framed};
-use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::labels::sig;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
@@ -427,7 +426,9 @@ async fn test_later_version_header_that_does_not_decode_is_damage() {
 async fn handed_over(world: &World) -> (Signer, ReceivingApp) {
     let (mut old, _) = world.enrolled().await;
     let (app, cert): (App, AppCert) = joined(world, &mut old, 3).await;
-    old.hand_over_to(cert.app_id(), confirmed()).await.unwrap();
+    old.hand_over_to(&asks(&app.keys), confirmed())
+        .await
+        .unwrap();
     let target = ReceivingApp {
         keys: app.keys,
         cert,
@@ -438,18 +439,16 @@ async fn handed_over(world: &World) -> (Signer, ReceivingApp) {
 }
 
 /// The hand-over the Dispatch holds, sealed again as a later version writes it.
-fn seal_later_hand_over(world: &World, keys: &AppKeys, how: &str) {
+fn seal_later_hand_over(world: &World, how: &str) {
     let (app_id, mut body) = world.dispatch.stored_handover_body().unwrap();
     let identity = world.key.public();
     let handover: SignerHandover = serde_json::from_value(body["handover"].clone()).unwrap();
-    let records = handover
-        .open(&identity, &app_id, &keys.bundle_secret())
-        .unwrap();
+    let records = handover.open(&identity, &app_id, &one_time_key()).unwrap();
     let mut json = records.to_json().unwrap().to_vec();
     if how != "suite" {
         json = later_records(world, how, &json, records.identity_doc());
     }
-    let recipient = Recipient::new(keys.bundle_public());
+    let recipient = Recipient::new(one_time_key().public());
     let mut envelope = seal_framed(&identity, &recipient, &json).unwrap();
     if how == "suite" {
         envelope[5] = 2;
@@ -469,13 +468,18 @@ async fn test_later_version_hand_over_is_refused_before_anything_is_kept() {
     for how in RECORDS.into_iter().chain(["suite"]) {
         let world = World::new();
         let (old, target) = handed_over(&world).await;
-        seal_later_hand_over(&world, &target.keys, how);
+        seal_later_hand_over(&world, how);
         let before = held(&world);
         let offered = world.dispatch.stored_handover_body();
         let store = empty();
         let vault = Arc::new(Vault(Mutex::new(None)));
-        let refused =
-            Signer::receive_hand_over(world.env(store.clone()), &target, vault.clone()).await;
+        let refused = Signer::receive_hand_over(
+            world.env(store.clone()),
+            &target,
+            one_time_vault(),
+            vault.clone(),
+        )
+        .await;
         assert_eq!(refused.unwrap_err(), REFUSED, "{how}");
         assert_eq!(held(&world), before, "{how}");
         assert_eq!(world.dispatch.stored_handover_body(), offered, "{how}");
@@ -518,7 +522,7 @@ async fn test_later_version_backup_of_the_new_signer_keeps_the_old_signers_key()
         let world = World::new();
         let (mut old, target) = handed_over(&world).await;
         let vault = Arc::new(Vault(Mutex::new(None)));
-        let new = Signer::receive_hand_over(world.env(empty()), &target, vault)
+        let new = Signer::receive_hand_over(world.env(empty()), &target, one_time_vault(), vault)
             .await
             .unwrap();
         let readable = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
@@ -957,7 +961,9 @@ async fn test_later_version_permission_is_carried_through_a_hand_over() {
         cert,
         other: _other,
     } = later_certificate(&world).await;
-    old.hand_over_to(cert.app_id(), confirmed()).await.unwrap();
+    old.hand_over_to(&asks(&app.keys), confirmed())
+        .await
+        .unwrap();
     let target = ReceivingApp {
         keys: app.keys.clone(),
         cert: cert.clone(),
@@ -965,7 +971,7 @@ async fn test_later_version_permission_is_carried_through_a_hand_over() {
         service_key: world.dispatch.service_key(),
     };
     let vault = Arc::new(Vault(Mutex::new(None)));
-    let mut new = Signer::receive_hand_over(world.env(empty()), &target, vault)
+    let mut new = Signer::receive_hand_over(world.env(empty()), &target, one_time_vault(), vault)
         .await
         .unwrap();
     assert_carried(&world, &new, &cert);

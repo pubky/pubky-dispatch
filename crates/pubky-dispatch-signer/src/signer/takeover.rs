@@ -1,18 +1,19 @@
 //! Taking the identity over from a hand-over: the new signer's side (Dispatch spec 12.8;
 //! Dispatch wire 3.12, 7.4.17).
 //!
-//! The app the old signer handed over to fetches the hand-over with its own credentials
+//! The app taking over makes a one-time key ([`crate::new_handover_key`]) and names it in the
+//! app request the user shows the old signer. It fetches the hand-over with its own credentials
 //! (`GET /handover`), and checks it as wire 3.12 says:
 //!
-//! 1. the count and the signature over its App ID, and every envelope opens with its bundle
-//!    secret into records whose secret is the identity's;
+//! 1. the count and the signature over its App ID, and every envelope opens with its one-time
+//!    key into records whose secret is the identity's;
 //! 2. `identity_doc` verifies, lists this app, and every certificate it references is held;
 //! 3. the Dispatch holds `identity_doc` itself, and the Homeserver nothing newer nor another
 //!    document at its version. An older Dispatch copy, or none, fails it too: the Dispatch went
 //!    back, and a delivery built on the version handed over would be refused. Nothing has been
 //!    sent then, so nothing received is kept, and the hand-over is still at the Dispatch.
 //!
-//! It commits a take-over flow holding the hand-over as received, sealed to its bundle key,
+//! It commits a take-over flow holding the hand-over as received, sealed to its one-time key,
 //! never the opened secret. The secret is opened in memory, from that flow only, to sign and to
 //! send ([`crate::IdentityKeyring`]'s received form), at the start and on each resume
 //! ([`Signer::resume_take_over`]). Its first delivery is the version handed over plus 1, naming
@@ -20,15 +21,15 @@
 //!
 //! - **It won**, a `2xx`, or a `409 stale_identity` whose copy is that delivery itself, or a
 //!   later version naming this install, as after a lost answer or a resend of stale bytes.
-//!   The secret goes into the vault, is read back and checked, and only then is the flow,
-//!   with the hand-over, dropped. A vault that fails keeps the flow with
-//!   [`crate::Alert::KeyNotInstalled`], and nothing is sent again. The backup is written next,
+//!   The secret goes into the vault, is read back and checked, and only then is the one-time
+//!   key deleted and the flow, with the hand-over, dropped. A vault that fails keeps the flow
+//!   with [`crate::Alert::KeyNotInstalled`], and nothing is sent again. The backup is written next,
 //!   and the version is published only once it is: the old signer's deletion relies on that
 //!   order (Dispatch wire 3.12). Once it has won, nothing cancels the take-over.
 //! - **It lost**, a `409 stale_identity` whose copy verifies for the identity, is at or above
 //!   the delivery's version, and names another install: an abort, or another signer, got
-//!   ahead. The records and the flow are deleted, and the secret, never in the vault, goes
-//!   with the keyring.
+//!   ahead. The one-time key, the records and the flow are deleted, and the secret, never in
+//!   the vault, goes with the keyring.
 //! - Anything else decides nothing and deletes nothing: a refusal of the caller, a rate limit,
 //!   a server error, or a `409` whose copy is missing, older or doesn't verify. The delivery
 //!   is sent again. A refusal for good, a `400`, a `403` or a `409 conflict`, also raises
@@ -38,6 +39,11 @@
 //! install held before: an install that signs for the identity refuses another take-over
 //! (`AlreadySetUp`), and a vault already holding the key keeps it.
 //!
+//! A take-over whose one-time key is lost, or was replaced by a new start's, can't go on: no
+//! other key opens its hand-over. The next hand-over, asked for with a new key, replaces it. It
+//! never signs a version twice: the old signer hands over again only after its abort or a
+//! take-back, both above every version the earlier take-over could have signed.
+//!
 //! It takes the records as a restore does: the tombstones those of the hand-over, its
 //! `identity_doc`'s `removed` and the Dispatch's revoked or departed apps; the epoch floor; and
 //! the removed apps' records left for the routine run to check.
@@ -46,27 +52,27 @@ use std::sync::Arc;
 
 use pubky_dispatch_client::ClientError;
 use pubky_dispatch_core::http::{ErrorCode, IdentityDelivery};
-use pubky_dispatch_core::keys::AppKeys;
+use pubky_dispatch_core::keys::{AppKeys, HandoverKey};
 use pubky_dispatch_core::records::{
     AppCert, IDENTITY_PATH, IdentityDoc, SignerRecords, check_handover_copies, revoked_after,
     take_over_body,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::Value;
-use zeroize::Zeroizing;
 
 use super::clients::{AppClient, Target};
 use super::restore::removed_at_dispatch;
 use super::{Signer, SignerEnv, gate};
 use crate::alert::Alert;
-use crate::error::{Refusal, Result, SignerError};
-use crate::key::{BackupView, IdentityKeyring, SecretVault};
+use crate::error::{RecordsFault, Refusal, Result, SignerError};
+use crate::handover_key::HandoverKeyVault;
+use crate::key::{BackupView, IdentityKeyring, KeyError, SecretVault};
 use crate::state::{self, Flow, Newest, Service, SignerState, TakeOverDelivery};
 
 /// The app taking the identity over: its keys and certificate, and the Dispatch it reaches the
 /// identity's account at.
 pub struct ReceivingApp {
-    /// The app's signing and bundle keys.
+    /// The app's signing and bundle keys, for its calls to the Dispatch.
     pub keys: AppKeys,
     /// The app's certificate, which the newest `identity.json` lists.
     pub cert: AppCert,
@@ -101,14 +107,18 @@ enum Answer409 {
 impl Signer {
     /// Take the identity over from the hand-over the Dispatch holds for `app` (Dispatch spec
     /// 12.8, Dispatch wire 3.12), on an install whose store holds no records for it, with the
+    /// one-time key of the app request the old signer was shown, in `handover_vault`, and the
     /// host's `vault` for the identity secret, which must be empty. Checks 1 to 3, then the
-    /// first delivery; the secret goes into `vault` once it has won.
+    /// first delivery; the secret goes into `vault` once it has won, and the one-time key is
+    /// deleted then, or when the take-over is refused or cancelled.
     ///
     /// The user's prompts, before the take-over and after it, are the host's.
     ///
     /// # Errors
     ///
-    /// [`Refusal::AlreadySetUp`] when the store holds records for the identity;
+    /// [`SignerError::HandoverKey`] when `handover_vault` holds no key, or fails;
+    /// [`Refusal::AlreadySetUp`] when the store holds records for the identity, except those
+    /// of a take-over whose hand-over that key doesn't open, which this one replaces;
     /// [`crate::KeyError::Occupied`] when `vault` holds another identity's secret;
     /// [`Refusal::WrittenByLaterVersion`] for a hand-over a later version of the signer sealed;
     /// [`SignerError::InvalidData`] for one that fails check 1 or 2, or names another
@@ -120,20 +130,28 @@ impl Signer {
     pub async fn receive_hand_over(
         env: SignerEnv,
         app: &ReceivingApp,
+        handover_vault: Arc<dyn HandoverKeyVault>,
         vault: Arc<dyn SecretVault>,
     ) -> Result<Self> {
+        let handover_key = load_handover_key(handover_vault.as_ref())?
+            .ok_or(SignerError::HandoverKey(KeyError::Missing))?;
         let identity = app.cert.identity();
         let mut store = env
             .store
             .acquire(&state::signer_namespace(&identity))
             .await?;
         let app_id = app.cert.app_id();
-        if state::set_up(&store, &identity).await? {
-            return Err(Refusal::AlreadySetUp.into());
+        match state::load(&store, &identity).await? {
+            Some((_, Some(Flow::TakingOver { handover, .. })))
+                if !handover.is_sealed_to(&handover_key) => {}
+            Some((state, _)) if state.handed_over_to.is_none() => {
+                return Err(Refusal::AlreadySetUp.into());
+            }
+            _ => {}
         }
         // A vault that holds another secret could never take this one: found before anything
         // is sent, not once the delivery has won.
-        IdentityKeyring::vault_takes(vault.as_ref(), &identity)?;
+        IdentityKeyring::vault_holds(vault.as_ref(), &identity)?;
         let target = Target {
             origin: &app.origin,
             pinned: Some(app.service_key),
@@ -148,8 +166,7 @@ impl Signer {
         }
         // Checks 1 and 2 before anything is kept.
         let (limits, account_created) = {
-            let bundle_secret = Zeroizing::new(app.keys.bundle_secret());
-            let records = stored.handover.open(&identity, &app_id, &bundle_secret)?;
+            let records = stored.handover.open(&identity, &app_id, &handover_key)?;
             let inbox = records.identity_doc().inbox();
             if inbox.url != app.origin || inbox.service_key != app.service_key {
                 return Err(invalid(
@@ -173,29 +190,34 @@ impl Signer {
             delivery: None,
         };
         state::save(&mut store, &mut state, Some(&flow)).await?;
-        let (mut signer, records) = Self::taking_over(env, store, state, flow, vault, &app.keys)?;
+        let (mut signer, records) =
+            Self::taking_over(env, store, state, flow, vault, handover_key, handover_vault)?;
         signer.prepare_take_over(records).await?;
         signer.resume().await?;
         Ok(signer)
     }
 
     /// The signer of a take-over the store holds in progress for `identity`, the identity
-    /// secret opened again from the hand-over it holds with `keys`, the receiving app's,
-    /// and its next step taken (Dispatch wire 3.12). A store with no take-over gives none. A
-    /// take-over that has won, whose secret is in `vault`, is opened with the vault's keyring
-    /// and resumed, as [`Signer::open`] would.
+    /// secret opened again from the hand-over it holds with the one-time key in
+    /// `handover_vault`, and its next step taken (Dispatch wire 3.12). A store with no
+    /// take-over gives none. A take-over that has won, whose secret is in `vault`, is opened
+    /// with the vault's keyring and resumed, as [`Signer::open`] would, and a one-time key
+    /// still in `handover_vault` is deleted.
     ///
     /// # Errors
     ///
     /// [`Refusal::NotSetUp`] when the store holds no records for the identity,
-    /// [`Refusal::NotTakingOver`] when it holds no take-over; otherwise as
-    /// [`Signer::receive_hand_over`].
+    /// [`Refusal::NotTakingOver`] when it holds no take-over; [`SignerError::HandoverKey`]
+    /// with [`KeyError::Missing`] or [`KeyError::Mismatch`] when the key its hand-over is
+    /// sealed to is gone, and it can't go on: the user starts again with a new request, and
+    /// [`Signer::receive_hand_over`] replaces it; otherwise as [`Signer::receive_hand_over`].
     pub async fn resume_take_over(
         env: SignerEnv,
         identity: [u8; 32],
-        keys: &AppKeys,
+        handover_vault: Arc<dyn HandoverKeyVault>,
         vault: Arc<dyn SecretVault>,
     ) -> Result<Self> {
+        let handover_key = load_handover_key(handover_vault.as_ref())?;
         let store = env
             .store
             .acquire(&state::signer_namespace(&identity))
@@ -203,17 +225,32 @@ impl Signer {
         let (state, flow) = state::load(&store, &identity)
             .await?
             .ok_or(Refusal::NotSetUp)?;
-        let Some(flow @ Flow::TakingOver { .. }) = flow else {
-            // Won already: the secret is in the vault, and the routine steps go on.
-            if state.taking_over || state.handed_over_to.is_some() {
+        let pending = match flow {
+            Some(Flow::TakingOver {
+                delivery: Some(TakeOverDelivery { won: true, .. }),
+                ..
+            }) if IdentityKeyring::vault_holds(vault.as_ref(), &identity)? => None,
+            Some(flow @ Flow::TakingOver { .. }) => Some(flow),
+            _ if state.taking_over || state.handed_over_to.is_some() => {
                 return Err(Refusal::NotTakingOver.into());
+            }
+            _ => None,
+        };
+        let Some(flow) = pending else {
+            // Won already: the secret is in the vault, and the routine steps go on.
+            if let Some(leftover) = handover_key {
+                handover_vault
+                    .delete(&leftover)
+                    .map_err(|error| SignerError::HandoverKey(error.into()))?;
             }
             let keyring = IdentityKeyring::open(vault)?;
             let mut signer = Self::open_owned(env, keyring, store).await?;
             signer.resume().await?;
             return Ok(signer);
         };
-        let (mut signer, records) = Self::taking_over(env, store, state, flow, vault, keys)?;
+        let handover_key = handover_key.ok_or(SignerError::HandoverKey(KeyError::Missing))?;
+        let (mut signer, records) =
+            Self::taking_over(env, store, state, flow, vault, handover_key, handover_vault)?;
         let unsigned = matches!(signer.flow, Some(Flow::TakingOver { delivery: None, .. }));
         if unsigned {
             signer.prepare_take_over(records).await?;
@@ -225,14 +262,15 @@ impl Signer {
     }
 
     /// The signer of the take-over `flow`, with the received keyring opened from its
-    /// hand-over, and the records it carries.
+    /// hand-over with `handover_key`, held in `handover_vault`, and the records it carries.
     fn taking_over(
         env: SignerEnv,
         store: pubky_dispatch_client::store::OwnedStoreHandle,
         state: SignerState,
         flow: Flow,
         vault: Arc<dyn SecretVault>,
-        keys: &AppKeys,
+        handover_key: HandoverKey,
+        handover_vault: Arc<dyn HandoverKeyVault>,
     ) -> Result<(Self, SignerRecords)> {
         let Flow::TakingOver {
             handover, app_id, ..
@@ -240,21 +278,23 @@ impl Signer {
         else {
             return Err(Refusal::NotTakingOver.into());
         };
-        let bundle_secret = Zeroizing::new(keys.bundle_secret());
-        let (keyring, records) =
-            IdentityKeyring::received(vault, handover, &state.identity, app_id, &bundle_secret)?;
-        let account = state
-            .service
-            .as_ref()
-            .ok_or(crate::error::RecordsFault::Invariant(
-                "the hand-over has no original account",
-            ))?;
+        if !handover.is_sealed_to(&handover_key) {
+            return Err(SignerError::HandoverKey(KeyError::Mismatch));
+        }
+        let (keyring, records) = IdentityKeyring::received(
+            vault,
+            handover,
+            &state.identity,
+            app_id,
+            handover_key,
+            handover_vault,
+        )?;
+        let account = state.service.as_ref().ok_or(RecordsFault::Invariant(
+            "the hand-over has no original account",
+        ))?;
         account.check_document(records.identity_doc())?;
         if account.created != records.account_created() {
-            return Err(crate::error::RecordsFault::Invariant(
-                "the hand-over names another creation",
-            )
-            .into());
+            return Err(RecordsFault::Invariant("the hand-over names another creation").into());
         }
         let signer = Self {
             store,
@@ -298,7 +338,7 @@ impl Signer {
         if !at_handed || check_handover_copies(&records, &copies).is_err() {
             // Nothing was sent: the old signer still holds the identity.
             drop(records);
-            self.keyring.forget_held();
+            self.keyring.forget_held()?;
             self.delete_records().await?;
             self.flow = None;
             self.state.taking_over = false;
@@ -401,12 +441,15 @@ impl Signer {
             }
             self.commit(self.state.clone(), flow).await?;
         }
-        // Into the vault, read back and checked, and only then the hand-over dropped.
+        // Into the vault, read back and checked, then the one-time key deleted, and only then
+        // the hand-over dropped.
         if let Err(error) = self.keyring.install_held() {
-            let mut state = self.state.clone();
-            state.alert(Alert::KeyNotInstalled);
-            self.commit(state, self.flow.clone()).await?;
-            return Err(error.into());
+            if matches!(error, SignerError::Key(_)) {
+                let mut state = self.state.clone();
+                state.alert(Alert::KeyNotInstalled);
+                self.commit(state, self.flow.clone()).await?;
+            }
+            return Err(error);
         }
         let mut state = self.state.clone();
         state.taking_over = false;
@@ -463,16 +506,23 @@ impl Signer {
         })
     }
 
-    /// The take-over lost to `install`'s version: delete the records and the flow, with the
-    /// hand-over, and drop the received secret, never in the vault.
+    /// The take-over lost to `install`'s version: delete the one-time key, drop the received
+    /// secret, never in the vault, and delete the records and the flow, with the hand-over.
     async fn take_over_lost(&mut self, install: [u8; 16]) -> Result<()> {
+        self.keyring.forget_held()?;
         self.delete_records().await?;
-        self.keyring.forget_held();
         self.flow = None;
         self.state.taking_over = false;
         self.state.managed_by = Some(install);
         Err(Refusal::TakeOverCancelled.into())
     }
+}
+
+/// The one-time key `vault` holds, if any.
+fn load_handover_key(vault: &dyn HandoverKeyVault) -> Result<Option<HandoverKey>> {
+    vault
+        .load()
+        .map_err(|error| SignerError::HandoverKey(error.into()))
 }
 
 fn invalid(why: &str) -> SignerError {

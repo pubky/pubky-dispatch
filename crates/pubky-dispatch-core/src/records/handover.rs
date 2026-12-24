@@ -6,8 +6,8 @@
 //! identity key; a backup doesn't, since only a holder of the key opens it. Their JSON is split
 //! into 1 to 128 parts, each sealed in its own envelope:
 //!
-//! - a hand-over to the new signer's certified bundle key, signed over `lp(label, identity,
-//!   the new signer's App ID, u32_be(n), envelope_1, ..., envelope_n)`;
+//! - a hand-over to the one-time key the new signer's app request names, signed over
+//!   `lp(label, identity, the new signer's App ID, u32_be(n), envelope_1, ..., envelope_n)`;
 //! - a backup to the identity's backup key, which only a holder of the identity key derives,
 //!   signed over `lp(label, identity, u32_be(n), envelope_1, ..., envelope_n)`.
 //!
@@ -23,12 +23,12 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use super::{AppCert, IdentityBody, IdentityDoc, Limits, RemovedApp, StoredPart, fmt};
+use super::{AppCert, AppRequest, IdentityBody, IdentityDoc, Limits, RemovedApp, StoredPart, fmt};
 use crate::enc::{b64, kid, serde_b64, unb64, unb64_array, zbase32_encode};
 use crate::envelope::{self, MAX_FRAMED_JSON_LEN, Recipient};
 use crate::error::{Error, Result, invalid};
 use crate::json::{Names, parse_json};
-use crate::keys::IdentityKey;
+use crate::keys::{HandoverKey, IdentityKey};
 use crate::labels;
 use crate::sig::{self, SignedDoc};
 
@@ -690,47 +690,55 @@ fn fields<'a>(
 }
 
 /// A signer hand-over (Dispatch wire 3.12): the signer's records, sealed in parts to the new
-/// signer's certified bundle key and signed for its App ID. It travels through the Dispatch
+/// signer's one-time key and signed for its App ID. It travels through the Dispatch
 /// (`PUT` and `GET /v1/{id}/handover`, Dispatch wire 7.4.17).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SignerHandover(SealedParts);
 
 impl SignerHandover {
-    /// Seal `records` to `new_signer`, the certificate of the app taking over (Dispatch wire
-    /// 3.12). The old signer seals only to an app its newest `identity.json` lists as current
-    /// with that certificate; that the version is delivered, that no closing delivery is
-    /// owed and that no move is under way are the caller's to check. From then on it is
-    /// handing over: it signs nothing for the identity but an abort ([`abort_body`]).
+    /// Seal `records` to the one-time key that `request`, the app request of the app taking
+    /// over, names (Dispatch wire 3.12). The old signer seals only to an app its newest
+    /// `identity.json` lists as current, with exactly the keys the request names; that the
+    /// version is delivered, that no closing delivery is owed and that no move is under way are
+    /// the caller's to check. From then on it is handing over: it signs nothing for the
+    /// identity but an abort ([`abort_body`]).
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] when `records` or `new_signer` are of another identity, the
-    /// records' `identity_doc` doesn't list `new_signer`, or the JSON needs more than [`MAX_HANDOVER_ENVELOPES`]
-    /// envelopes; [`Error::Crypto`] as [`envelope::seal`].
-    pub fn seal(key: &IdentityKey, new_signer: &AppCert, records: &SignerRecords) -> Result<Self> {
-        let identity = key.public();
-        if records.key.public() != identity || new_signer.identity() != identity {
-            return invalid(
-                "Dispatch wire 3.12: the records or the new signer are of another identity",
-            );
+    /// [`Error::Invalid`] when `records` are of another identity, `request` names no
+    /// `handover_key`, the records' `identity_doc` doesn't list its app with its keys, or the
+    /// JSON needs more than [`MAX_HANDOVER_ENVELOPES`] envelopes; [`Error::Crypto`] as
+    /// [`envelope::seal`].
+    pub fn seal(key: &IdentityKey, request: &AppRequest, records: &SignerRecords) -> Result<Self> {
+        if records.key.public() != key.public() {
+            return invalid("Dispatch wire 3.12: the records are of another identity");
         }
-        if records.identity_doc.listed_cert(&new_signer.app_id()) != Some(new_signer.hash()) {
+        let body = request.body();
+        let Some(handover_key) = body.handover_key else {
+            return invalid("Dispatch wire 3.12: the app request names no handover_key");
+        };
+        let listed = records.identity_doc.listed_cert(&body.app_id);
+        if !records
+            .certs
+            .iter()
+            .any(|cert| Some(cert.hash()) == listed && request.has_keys_of(cert))
+        {
             return invalid(
-                "Dispatch wire 3.12: the new signer isn't a current app with this certificate",
+                "Dispatch wire 3.12: the new signer isn't a current app with the request's keys",
             );
         }
         let json = records.to_json()?;
         SealedParts::seal(
             key,
-            Some(&new_signer.app_id()),
-            &Recipient::new(new_signer.bundle_key()),
+            Some(&body.app_id),
+            &Recipient::new(handover_key),
             &json,
         )
         .map(Self)
     }
 
-    /// Seal the given parts of a JSON, in order, to `bundle_key` for the app `target`, with
+    /// Seal the given parts of a JSON, in order, to `handover_key` for the app `target`, with
     /// fixed randomness per part, and sign them, to rebuild the shared vectors. Test builds
     /// only.
     ///
@@ -741,14 +749,14 @@ impl SignerHandover {
     pub fn seal_parts_with(
         key: &IdentityKey,
         target: &[u8; 16],
-        bundle_key: &[u8; 32],
+        handover_key: &[u8; 32],
         parts: &[&[u8]],
         randomness: &[envelope::FixedRandomness],
     ) -> Result<Self> {
         SealedParts::seal_with(
             key,
             Some(target),
-            &Recipient::new(*bundle_key),
+            &Recipient::new(*handover_key),
             parts,
             randomness,
         )
@@ -783,8 +791,9 @@ impl SignerHandover {
 
     /// The Dispatch's checks when the signer stores the hand-over for `target`, a current app,
     /// without opening anything (Dispatch wire 7.4.17): 1 to 128 envelopes, each passing the
-    /// inbox's checks (Dispatch wire 4.4) with one recipient, the kid of `target`'s certified
-    /// bundle key, and the signature over `target`, the count and the bytes.
+    /// inbox's checks (Dispatch wire 4.4) with one recipient, the same in all and never
+    /// `target`'s certified bundle key, and the signature over `target`, the count and the
+    /// bytes. Whose key the recipient is, the Dispatch can't tell.
     ///
     /// # Errors
     ///
@@ -797,20 +806,37 @@ impl SignerHandover {
     ) -> Result<()> {
         check_count(self.0.envelopes.len())?;
         let bundle_kid = kid(target_bundle_key);
+        let mut sealed_to = None;
         for envelope in &self.0.envelopes {
             let header = envelope::check_at_inbox(envelope)?;
-            if header.kids().ne([bundle_kid]) {
+            let mut kids = header.kids();
+            let (Some(recipient), None) = (kids.next(), kids.next()) else {
+                return invalid("Dispatch wire 7.4.17: an envelope with more than one recipient");
+            };
+            if recipient == bundle_kid {
                 return invalid(
-                    "Dispatch wire 7.4.17: an envelope isn't for the target's certified bundle key alone",
+                    "Dispatch wire 7.4.17: an envelope for the target's certified bundle key",
                 );
+            }
+            if *sealed_to.get_or_insert(recipient) != recipient {
+                return invalid("Dispatch wire 7.4.17: envelopes for different recipients");
             }
         }
         self.verify(identity, target)
     }
 
+    /// Whether every envelope is for the one-time key `handover_key` alone. A new signer that
+    /// made another key since can't open the hand-over (Dispatch wire 3.12).
+    pub fn is_sealed_to(&self, handover_key: &HandoverKey) -> bool {
+        let recipient = kid(&handover_key.public());
+        self.0.envelopes.iter().all(|envelope| {
+            envelope::check_at_inbox(envelope).is_ok_and(|header| header.kids().eq([recipient]))
+        })
+    }
+
     /// The new signer's checks 1 and 2 (Dispatch wire 3.12), refusing at the first failure:
     /// the count and the signature over its own App ID `app_id`; every envelope opens with
-    /// its bundle secret and the parts, concatenated in order, parse as the records
+    /// its one-time key and the parts, concatenated in order, parse as the records
     /// ([`SignerRecords::parse`]); and `identity_doc` lists the new signer's app. Check 3 is
     /// [`check_handover_copies`].
     ///
@@ -824,10 +850,13 @@ impl SignerHandover {
         &self,
         identity: &[u8; 32],
         app_id: &[u8; 16],
-        bundle_secret: &[u8; 32],
+        handover_key: &HandoverKey,
     ) -> Result<SignerRecords> {
         self.verify(identity, app_id)?;
-        let json = self.0.open(identity, bundle_secret)?;
+        let json = self.0.open(identity, handover_key.secret())?;
+        if !self.is_sealed_to(handover_key) {
+            return invalid("Dispatch wire 3.12 check 1: an envelope for a second recipient");
+        }
         let records = SignerRecords::parse(&json, identity)?;
         if records.identity_doc.listed_cert(app_id).is_none() {
             return invalid(
@@ -1228,7 +1257,10 @@ mod tests {
         assert!(check_count(0).is_err());
         assert!(check_count(MAX_HANDOVER_ENVELOPES + 1).is_err());
     }
-    use crate::records::fixtures::{app, cert, cert_body_for, identity, other_app};
+    use crate::keys::{AppKeys, ReceiveKey};
+    use crate::records::fixtures::{
+        app, cert, cert_body_for, handover_key, handover_request, identity, other_app,
+    };
     use crate::records::{IdentityPolicy, Inbox, ListedApp, RemovedApp, RenewedCert};
 
     fn certs() -> (AppCert, AppCert) {
@@ -1703,46 +1735,28 @@ mod tests {
     }
 
     #[test]
-    fn test_handover_seal_opens_for_the_new_signer() {
+    fn test_handover_seal_opens_with_the_one_time_key_only() {
         let (mine, other) = certs();
         let r = records(None);
-        let handover = SignerHandover::seal(&identity(), &mine, &r).unwrap();
+        let handover = SignerHandover::seal(&identity(), &handover_request(&app()), &r).unwrap();
         assert_eq!(handover.envelopes().len(), 1);
         let id = identity().public();
-        let opened = handover
-            .open(&id, &mine.app_id(), &app().bundle_secret())
-            .unwrap();
+        let opened = handover.open(&id, &mine.app_id(), &handover_key()).unwrap();
         assert_eq!(*opened.to_json().unwrap(), *r.to_json().unwrap());
-        handover
-            .check_stored(&id, &mine.app_id(), &mine.bundle_key())
-            .unwrap();
-        assert!(
-            handover
-                .check_stored(&id, &other.app_id(), &other.bundle_key())
-                .is_err()
-        );
-        assert!(
-            handover
-                .check_stored(&id, &mine.app_id(), &other.bundle_key())
-                .is_err()
-        );
-        // Another app's App ID or bundle secret opens nothing.
+        // Not for another App ID, nor with the app's bundle secret, a receive key or another
+        // one-time key.
         assert!(matches!(
-            handover.open(&id, &other.app_id(), &app().bundle_secret()),
+            handover.open(&id, &other.app_id(), &handover_key()),
             Err(Error::Signature(_))
         ));
-        assert!(
-            handover
-                .open(&id, &mine.app_id(), &other_app().bundle_secret())
-                .is_err()
-        );
-        // Only to a listed app with its listed certificate.
-        let unlisted = AppCert::issue(
-            &identity(),
-            crate::records::fixtures::cert_body(&["scope-b"]),
-        )
-        .unwrap();
-        assert!(SignerHandover::seal(&identity(), &unlisted, &r).is_err());
+        let receive = ReceiveKey::generate(1).unwrap();
+        for secret in [app().bundle_secret(), receive.secret(), [7; 32]] {
+            let key = HandoverKey::from_secret(secret);
+            let error = handover.open(&id, &mine.app_id(), &key).unwrap_err();
+            assert!(error.to_string().contains("check 1"), "{error}");
+            assert!(!handover.is_sealed_to(&key));
+        }
+        assert!(handover.is_sealed_to(&handover_key()));
         // Its JSON round-trips.
         let text = serde_json::to_string(&handover).unwrap();
         assert!(text.starts_with(r#"{"envelopes":[""#));
@@ -1750,6 +1764,95 @@ mod tests {
             serde_json::from_str::<SignerHandover>(&text).unwrap(),
             handover
         );
+    }
+
+    #[test]
+    fn test_handover_seals_only_as_a_listed_apps_request_asks() {
+        let (mine, other) = certs();
+        let r = records(None);
+        let refused = |request: &AppRequest, records: &SignerRecords| {
+            SignerHandover::seal(&identity(), request, records)
+                .unwrap_err()
+                .to_string()
+        };
+        // A request that asks for no hand-over.
+        let mut body = handover_request(&app()).body().clone();
+        body.handover_key = None;
+        let plain = AppRequest::sign(&app(), body).unwrap();
+        assert!(refused(&plain, &r).contains("names no handover_key"));
+        // The listed App ID with another bundle key, and an app that isn't listed.
+        let rekeyed = AppKeys::from_secrets([2; 32], other_app().bundle_secret());
+        assert_eq!(rekeyed.app_id_bytes(), mine.app_id());
+        let stranger = AppKeys::from_secrets([9; 32], [9; 32]);
+        for keys in [rekeyed, stranger] {
+            let error = refused(&handover_request(&keys), &r);
+            assert!(error.contains("isn't a current app"), "{error}");
+        }
+        // The other listed app's request is sealed to that app.
+        let request = handover_request(&other_app());
+        let handover = SignerHandover::seal(&identity(), &request, &r).unwrap();
+        handover
+            .verify(&identity().public(), &other.app_id())
+            .unwrap();
+    }
+
+    #[test]
+    fn test_handover_check_stored_takes_one_recipient_that_is_not_the_bundle_key() {
+        let (mine, other) = certs();
+        let id = identity().public();
+        let (target, bundle_key) = (mine.app_id(), mine.bundle_key());
+        let seal = |recipients: &[Recipient]| {
+            let part = envelope::frame(b"{}").unwrap();
+            envelope::seal(&id, recipients, &part, false).unwrap()
+        };
+        let signed =
+            |envelopes| SignerHandover(SealedParts::signed(&identity(), Some(&target), envelopes));
+        let one_time = Recipient::new(handover_key().public());
+        let another = Recipient::new([9; 32]);
+        let bundle = Recipient::new(bundle_key);
+        let good = signed(vec![seal(&[one_time]), seal(&[one_time])]);
+        good.check_stored(&id, &target, &bundle_key).unwrap();
+        assert!(matches!(
+            good.check_stored(&id, &other.app_id(), &other.bundle_key()),
+            Err(Error::Signature(_))
+        ));
+        for (envelopes, rule) in [
+            (
+                vec![seal(&[one_time]), seal(&[bundle])],
+                "the target's certified bundle key",
+            ),
+            (vec![seal(&[one_time, another])], "more than one recipient"),
+            (
+                vec![seal(&[one_time]), seal(&[another])],
+                "different recipients",
+            ),
+        ] {
+            let error = signed(envelopes)
+                .check_stored(&id, &target, &bundle_key)
+                .unwrap_err();
+            assert!(error.to_string().contains(rule), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_handover_open_refuses_an_envelope_another_key_opens_too() {
+        let (mine, _) = certs();
+        let id = identity().public();
+        let target = mine.app_id();
+        let json = records(None).to_json().unwrap();
+        let part = envelope::frame(&json).unwrap();
+        let one_time = Recipient::new(handover_key().public());
+        let signed_for = |recipients: &[Recipient]| {
+            let envelopes = vec![envelope::seal(&id, recipients, &part, false).unwrap()];
+            SignerHandover(SealedParts::signed(&identity(), Some(&target), envelopes))
+        };
+        signed_for(&[one_time])
+            .open(&id, &target, &handover_key())
+            .unwrap();
+        let error = signed_for(&[one_time, Recipient::new(mine.bundle_key())])
+            .open(&id, &target, &handover_key())
+            .unwrap_err();
+        assert!(error.to_string().contains("a second recipient"), "{error}");
     }
 
     #[test]
@@ -1763,7 +1866,8 @@ mod tests {
             nonce: [n; 24],
             ikm_e: [n.wrapping_add(1); 32],
         };
-        let key = mine.bundle_key();
+        let one_time = handover_key();
+        let key = one_time.public();
         let target = mine.app_id();
         let h = SignerHandover::seal_parts_with(
             &identity(),
@@ -1774,19 +1878,18 @@ mod tests {
         )
         .unwrap();
         let id = identity().public();
-        let secret = app().bundle_secret();
-        h.open(&id, &target, &secret).unwrap();
+        h.open(&id, &target, &one_time).unwrap();
         let envs = h.envelopes().to_vec();
         let swapped = SignerHandover::from_parts(vec![envs[1].clone(), envs[0].clone()], h.sig());
         let missing = SignerHandover::from_parts(vec![envs[0].clone()], h.sig());
         for bad in [swapped, missing] {
-            let error = bad.open(&id, &target, &secret).unwrap_err();
+            let error = bad.open(&id, &target, &one_time).unwrap_err();
             assert!(matches!(error, Error::Signature(_)), "{error}");
             assert!(error.to_string().contains("check 1"));
         }
         assert!(
             SignerHandover::from_parts(vec![], h.sig())
-                .open(&id, &target, &secret)
+                .open(&id, &target, &one_time)
                 .is_err()
         );
         assert!(
@@ -1798,7 +1901,7 @@ mod tests {
         let half =
             SignerHandover::seal_parts_with(&identity(), &target, &key, &[a], &[fixed(3)]).unwrap();
         assert!(
-            half.open(&id, &target, &secret)
+            half.open(&id, &target, &one_time)
                 .unwrap_err()
                 .to_string()
                 .contains("check 1")
@@ -1880,8 +1983,7 @@ mod tests {
         );
         assert!(backup.open(&IdentityKey::from_secret([9; 32])).is_err());
         // A hand-over's signature isn't a backup's.
-        let (mine, _) = certs();
-        let handover = SignerHandover::seal(&identity(), &mine, &r).unwrap();
+        let handover = SignerHandover::seal(&identity(), &handover_request(&app()), &r).unwrap();
         let as_backup = SignerBackup::from_parts(handover.envelopes().to_vec(), handover.sig());
         assert!(matches!(
             as_backup.verify(&identity().public()),
@@ -2203,13 +2305,13 @@ mod tests {
         let as_handover = SignerHandover::seal_parts_with(
             &identity(),
             &mine.app_id(),
-            &mine.bundle_key(),
+            &handover_key().public(),
             &[backup_json.as_slice()],
             &randomness,
         )
         .unwrap();
         let error = as_handover
-            .open(&id, &mine.app_id(), &app().bundle_secret())
+            .open(&id, &mine.app_id(), &handover_key())
             .unwrap_err();
         assert!(
             error
@@ -2238,11 +2340,7 @@ mod tests {
             swapped.verify(&id, &mine.app_id()),
             Err(Error::Signature(_))
         ));
-        assert!(
-            swapped
-                .open(&id, &mine.app_id(), &app().bundle_secret())
-                .is_err()
-        );
+        assert!(swapped.open(&id, &mine.app_id(), &handover_key()).is_err());
     }
 
     #[test]
@@ -2277,10 +2375,10 @@ mod tests {
         )
         .unwrap();
         assert!(r.to_json().unwrap().len() > MAX_FRAMED_JSON_LEN);
-        let handover = SignerHandover::seal(&identity(), &mine, &r).unwrap();
+        let handover = SignerHandover::seal(&identity(), &handover_request(&app()), &r).unwrap();
         assert_eq!(handover.envelopes().len(), 2);
         let opened = handover
-            .open(&identity().public(), &mine.app_id(), &app().bundle_secret())
+            .open(&identity().public(), &mine.app_id(), &handover_key())
             .unwrap();
         assert_eq!(opened.certs().len(), 102);
     }

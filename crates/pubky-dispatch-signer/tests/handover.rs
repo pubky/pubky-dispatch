@@ -15,14 +15,17 @@ use common::*;
 use pubky_dispatch_client::StoreError;
 use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, StoreHandle, WriteBatch};
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
-use pubky_dispatch_core::records::{AppCert, IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH};
+use pubky_dispatch_core::keys::{AppKeys, HandoverKey, IdentityKey};
+use pubky_dispatch_core::records::{
+    AppCert, AppRequestStep, IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH,
+};
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     AbortOutcome, AddOutcome, Alert, CertChange, IdentityKeyring, IdentitySecret, KeyError,
-    ReceivingApp, Refusal, SecretVault, Signer, SignerError, SignerStatus, UserConfirmed,
-    VaultError,
+    ReceivingApp, Refusal, SecretVault, Signer, SignerEnv, SignerError, SignerStatus,
+    UserConfirmed, VaultError, new_handover_key,
 };
 use serde_json::json;
 
@@ -74,6 +77,30 @@ impl Setup {
     fn app_id(&self) -> [u8; 16] {
         self.target.cert.app_id()
     }
+
+    /// The old signer hands over as the target's request asks.
+    async fn hand_over(&mut self) -> Result<(), SignerError> {
+        let request = asks(&self.target.keys);
+        self.old.hand_over_to(&request, confirmed()).await
+    }
+}
+
+/// The new signer of `target` receives the hand-over, with the one-time key it asked with.
+async fn receive(
+    env: SignerEnv,
+    target: &ReceivingApp,
+    vault: Arc<dyn SecretVault>,
+) -> Result<Signer, SignerError> {
+    Signer::receive_hand_over(env, target, one_time_vault(), vault).await
+}
+
+/// The new signer resumes its take-over with the same one-time key.
+async fn resume_receiving(
+    env: SignerEnv,
+    identity: [u8; 32],
+    vault: Arc<dyn SecretVault>,
+) -> Result<Signer, SignerError> {
+    Signer::resume_take_over(env, identity, one_time_vault(), vault).await
 }
 
 /// An empty vault for the new signer's install.
@@ -131,7 +158,9 @@ async fn test_hand_over_takes_effect_and_the_old_signer_deletes_its_key() {
         handed,
     } = setup(&world).await;
     let app_id = target.cert.app_id();
-    old.hand_over_to(app_id, confirmed()).await.unwrap();
+    old.hand_over_to(&asks(&target.keys), confirmed())
+        .await
+        .unwrap();
     assert_eq!(old.status(), SignerStatus::HandingOver { to_app: app_id });
     assert_eq!(world.dispatch.stored_handover(), Some(app_id));
     // Nothing routine is signed while handing over.
@@ -142,7 +171,7 @@ async fn test_hand_over_takes_effect_and_the_old_signer_deletes_its_key() {
 
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let mut new = Signer::receive_hand_over(world.env(store.clone()), &target, vault.clone())
+    let mut new = receive(world.env(store.clone()), &target, vault.clone())
         .await
         .unwrap();
     assert_eq!(new.status(), SignerStatus::Signing);
@@ -183,8 +212,7 @@ async fn test_hand_over_takes_effect_and_the_old_signer_deletes_its_key() {
 async fn test_hand_over_abort_wins_and_signing_goes_on() {
     let world = World::new();
     let mut s = setup(&world).await;
-    let app_id = s.app_id();
-    s.old.hand_over_to(app_id, confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let outcome = s.old.abort_hand_over(confirmed()).await.unwrap();
     let version = s.handed.version() + 2;
     assert_eq!(outcome, AbortOutcome::Aborted { version });
@@ -197,7 +225,7 @@ async fn test_hand_over_abort_wins_and_signing_goes_on() {
     // The Dispatch dropped the hand-over with the abort: the new signer finds none.
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap_err();
     assert!(!holds_records(&store).await);
@@ -216,7 +244,7 @@ async fn test_hand_over_renewal_on_expiry_waits_for_the_new_signer() {
     let mut s = setup(&world).await;
     let app_id = s.app_id();
     world.clock.advance_ms(200 * 86_400_000);
-    s.old.hand_over_to(app_id, confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let sent = world.sent_docs().len();
     s.old.run_due().await.unwrap();
     assert_eq!(world.sent_docs().len(), sent, "nothing signed");
@@ -235,7 +263,7 @@ async fn test_hand_over_renewal_on_expiry_waits_for_the_new_signer() {
     );
 
     let store = Arc::new(MemoryStore::new());
-    let mut new = Signer::receive_hand_over(world.env(store), &s.target, empty_vault())
+    let mut new = receive(world.env(store), &s.target, empty_vault())
         .await
         .unwrap();
     let first = new.identity_doc().unwrap().unwrap();
@@ -264,14 +292,14 @@ async fn test_hand_over_to_another_app_after_an_abort_won() {
     );
     let second_cert = approved(&world, &mut s.old, &second).await;
     let handed = s.old.identity_doc().unwrap().unwrap();
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let first_store = Arc::new(MemoryStore::new());
     let first_vault = empty_vault();
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/identity".into(),
         after: 0,
     });
-    Signer::receive_hand_over(
+    receive(
         world.env(first_store.clone()),
         &s.target,
         first_vault.clone(),
@@ -292,7 +320,10 @@ async fn test_hand_over_to_another_app_after_an_abort_won() {
     // The Dispatch dropped the first hand-over with the abort's delivery; the second holds
     // the abort, for the second app.
     let second_id = second_cert.app_id();
-    s.old.hand_over_to(second_id, confirmed()).await.unwrap();
+    s.old
+        .hand_over_to(&asks(&second.keys), confirmed())
+        .await
+        .unwrap();
     assert_eq!(world.dispatch.stored_handover(), Some(second_id));
     let second_target = ReceivingApp {
         keys: second.keys,
@@ -302,7 +333,7 @@ async fn test_hand_over_to_another_app_after_an_abort_won() {
     };
     let second_store = Arc::new(MemoryStore::new());
     let second_vault = empty_vault();
-    let mut new = Signer::receive_hand_over(
+    let mut new = receive(
         world.env(second_store.clone()),
         &second_target,
         second_vault.clone(),
@@ -326,11 +357,10 @@ async fn test_hand_over_to_another_app_after_an_abort_won() {
     // The first target's delivery, at the version after the one first handed over, loses.
     let identity = world.key.public();
     assert_eq!(
-        Signer::resume_take_over(
+        resume_receiving(
             world.env(first_store.clone()),
             identity,
-            &s.target.keys,
-            first_vault.clone(),
+            first_vault.clone()
         )
         .await
         .unwrap_err(),
@@ -364,7 +394,9 @@ async fn test_hand_over_target_is_judged_on_the_dispatchs_time() {
     ));
     let mut old = Signer::open(env, world.keyring()).await.unwrap();
     let app_id = s.target.cert.app_id();
-    old.hand_over_to(app_id, confirmed()).await.unwrap();
+    old.hand_over_to(&asks(&s.target.keys), confirmed())
+        .await
+        .unwrap();
     assert_eq!(world.dispatch.stored_handover(), Some(app_id));
 }
 
@@ -384,7 +416,7 @@ async fn test_hand_over_target_expired_by_the_dispatchs_time_is_refused() {
     ));
     let mut old = Signer::open(env, world.keyring()).await.unwrap();
     assert_eq!(
-        old.hand_over_to(s.target.cert.app_id(), confirmed())
+        old.hand_over_to(&asks(&s.target.keys), confirmed())
             .await
             .unwrap_err(),
         SignerError::Refused(Refusal::TargetNotCurrent)
@@ -398,14 +430,14 @@ async fn test_take_over_lost_to_an_abort_deletes_what_was_received() {
     // retry is answered with the abort, a verified copy past it: the take-over is cancelled.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/identity".into(),
         after: 0,
     });
-    Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap_err();
     assert!(holds_records(&store).await, "the take-over is kept");
@@ -414,20 +446,15 @@ async fn test_take_over_lost_to_an_abort_deletes_what_was_received() {
         panic!("the abort wins");
     };
     let identity = world.key.public();
-    let lost = Signer::resume_take_over(
-        world.env(store.clone()),
-        identity,
-        &s.target.keys,
-        vault.clone(),
-    )
-    .await
-    .unwrap_err();
+    let lost = resume_receiving(world.env(store.clone()), identity, vault.clone())
+        .await
+        .unwrap_err();
     assert_eq!(lost, SignerError::Refused(Refusal::TakeOverCancelled));
     assert!(!holds_records(&store).await);
     assert!(!vault_holds(&vault));
     // Nothing is left to resume.
     assert_eq!(
-        Signer::resume_take_over(world.env(store), identity, &s.target.keys, vault)
+        resume_receiving(world.env(store), identity, vault)
             .await
             .unwrap_err(),
         SignerError::Refused(Refusal::NotSetUp)
@@ -445,14 +472,14 @@ async fn test_take_over_lost_answer_then_retry_wins() {
     for as_409 in [false, true] {
         let world = World::new();
         let mut s = setup(&world).await;
-        s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+        s.hand_over().await.unwrap();
         let store = Arc::new(MemoryStore::new());
         let vault = empty_vault();
         let requests = world.transport.requests().len();
         world.dispatch.fail_next(DispatchFault::LoseAnswer {
             path: "/identity".into(),
         });
-        Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+        receive(world.env(store.clone()), &s.target, vault.clone())
             .await
             .unwrap_err();
         assert!(
@@ -468,14 +495,9 @@ async fn test_take_over_lost_answer_then_retry_wins() {
                 current: current(&own),
             });
         }
-        let new = Signer::resume_take_over(
-            world.env(store.clone()),
-            world.key.public(),
-            &s.target.keys,
-            vault.clone(),
-        )
-        .await
-        .unwrap();
+        let new = resume_receiving(world.env(store.clone()), world.key.public(), vault.clone())
+            .await
+            .unwrap();
         assert_eq!(new.status(), SignerStatus::Signing, "as 409: {as_409}");
         assert!(vault_holds(&vault));
         assert_eq!(new.identity_doc().unwrap().unwrap().signed(), own.signed());
@@ -496,7 +518,7 @@ async fn test_take_over_ambiguous_answers_delete_nothing() {
     // delivery sent again wins.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let forged = forged(&world, &s.handed, 5, [7; 16]);
     let faults = [
         (ErrorCode::BadSignature, json!(null)),
@@ -518,21 +540,15 @@ async fn test_take_over_ambiguous_answers_delete_nothing() {
             current,
         });
         let result = if i == 0 {
-            Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone()).await
+            receive(world.env(store.clone()), &s.target, vault.clone()).await
         } else {
-            Signer::resume_take_over(
-                world.env(store.clone()),
-                identity,
-                &s.target.keys,
-                vault.clone(),
-            )
-            .await
+            resume_receiving(world.env(store.clone()), identity, vault.clone()).await
         };
         assert!(result.is_err(), "fault {i}");
         assert!(holds_records(&store).await, "fault {i}: kept");
         assert!(!vault_holds(&vault), "fault {i}");
     }
-    let new = Signer::resume_take_over(world.env(store), identity, &s.target.keys, vault.clone())
+    let new = resume_receiving(world.env(store), identity, vault.clone())
         .await
         .unwrap();
     assert_eq!(new.status(), SignerStatus::Signing);
@@ -548,7 +564,7 @@ async fn test_old_signer_ambiguous_answers_and_forged_copies_delete_nothing() {
     let world = World::new();
     let mut s = setup(&world).await;
     let app_id = s.app_id();
-    s.old.hand_over_to(app_id, confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     for code in [
         ErrorCode::BadSignature,
         ErrorCode::RateLimited,
@@ -593,7 +609,7 @@ async fn test_old_signer_deletes_only_with_the_new_signers_backup() {
     // backup, which a holder of the key writes, is.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let next = world.other_install_version(&s.handed, [7; 16]);
     world.dispatch.deliver_identity(&next).unwrap();
     world
@@ -625,10 +641,10 @@ async fn test_old_signer_finds_the_proof_at_a_later_version() {
     let world = World::new();
     let mut s = setup(&world).await;
     let app_id = s.app_id();
-    s.old.hand_over_to(app_id, confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let mut new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    let mut new = receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap();
     let accepted = new.set_record_max_age(Some(60)).await.unwrap();
@@ -673,7 +689,7 @@ async fn test_hand_over_run_due_signs_nothing_routine() {
     let world = World::new();
     let mut s = setup(&world).await;
     let app_id = s.app_id();
-    s.old.hand_over_to(app_id, confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let sent = world.sent_docs().len();
     s.old.run_due().await.unwrap();
     world.clock.advance_ms(400 * 86_400_000);
@@ -687,15 +703,14 @@ async fn test_hand_over_target_must_be_listed_and_current() {
     let world = World::new();
     let mut s = setup(&world).await;
     assert_eq!(
-        s.old.hand_over_to([5; 16], confirmed()).await.unwrap_err(),
+        s.old
+            .hand_over_to(&asks(&AppKeys::from_secrets([5; 32], [6; 32])), confirmed())
+            .await
+            .unwrap_err(),
         SignerError::Refused(Refusal::NotListed)
     );
     world.dispatch.revoke(s.app_id()).unwrap();
-    let refused = s
-        .old
-        .hand_over_to(s.app_id(), confirmed())
-        .await
-        .unwrap_err();
+    let refused = s.hand_over().await.unwrap_err();
     assert_eq!(refused, SignerError::Refused(Refusal::TargetNotCurrent));
     assert_eq!(world.dispatch.stored_handover(), None);
     assert_ne!(
@@ -718,7 +733,7 @@ async fn test_hand_over_and_revocation_wait_for_each_other() {
     );
     approved(&world, &mut s.old, &other).await;
     let other_id = other.keys.app_id_bytes();
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     assert_eq!(
         s.old.revoke(other_id, None, confirmed()).await.unwrap_err(),
         SignerError::Refused(Refusal::HandingOver { to_app: s.app_id() })
@@ -731,10 +746,7 @@ async fn test_hand_over_and_revocation_wait_for_each_other() {
     });
     s.old.revoke(other_id, None, confirmed()).await.unwrap_err();
     assert_eq!(
-        s.old
-            .hand_over_to(s.app_id(), confirmed())
-            .await
-            .unwrap_err(),
+        s.hand_over().await.unwrap_err(),
         SignerError::Refused(Refusal::RevocationOwed)
     );
 }
@@ -746,10 +758,7 @@ async fn test_hand_over_store_is_sent_again_after_a_lost_answer() {
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/handover".into(),
     });
-    s.old
-        .hand_over_to(s.app_id(), confirmed())
-        .await
-        .unwrap_err();
+    s.hand_over().await.unwrap_err();
     assert_eq!(
         s.old.status(),
         SignerStatus::HandingOver { to_app: s.app_id() }
@@ -771,7 +780,7 @@ async fn test_hand_over_definite_refusal_is_kept_until_aborted() {
         code: ErrorCode::BadRequest,
         current: json!(null),
     });
-    s.old.hand_over_to(app_id, confirmed()).await.unwrap_err();
+    s.hand_over().await.unwrap_err();
     assert!(
         s.old
             .alerts()
@@ -789,7 +798,7 @@ async fn test_hand_over_definite_refusal_is_kept_until_aborted() {
 async fn test_take_over_check_3_refuses_a_newer_homeserver_copy() {
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let newer = world.other_install_version(&s.handed, [7; 16]);
     world
         .homeserver
@@ -798,7 +807,7 @@ async fn test_take_over_check_3_refuses_a_newer_homeserver_copy() {
     let vault = empty_vault();
     let sends = puts(&world, "/identity");
     assert_eq!(
-        Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+        receive(world.env(store.clone()), &s.target, vault.clone())
             .await
             .unwrap_err(),
         SignerError::Refused(Refusal::StaleHandOver)
@@ -814,13 +823,13 @@ async fn test_take_over_check_3_refuses_a_dispatch_without_the_version_handed_ov
     // be refused, so nothing is sent and nothing received is kept.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     world.dispatch.lose_identity();
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
     let sends = puts(&world, "/identity");
     assert_eq!(
-        Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+        receive(world.env(store.clone()), &s.target, vault.clone())
             .await
             .unwrap_err(),
         SignerError::Refused(Refusal::StaleHandOver)
@@ -917,28 +926,23 @@ impl StateStore for Failing {
 async fn test_take_over_vault_failure_keeps_the_flow_and_sends_nothing_again() {
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = Arc::new(Flaky {
         inner: Vault(Mutex::new(None)),
         failing: Mutex::new(true),
         failing_delete: Mutex::new(false),
     });
-    Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap_err();
     assert!(holds_records(&store).await);
     assert!(new_alert_kept(&store).await);
     let sends = puts(&world, "/identity");
     *vault.failing.lock().unwrap() = false;
-    let new = Signer::resume_take_over(
-        world.env(store),
-        world.key.public(),
-        &s.target.keys,
-        vault.clone(),
-    )
-    .await
-    .unwrap();
+    let new = resume_receiving(world.env(store), world.key.public(), vault.clone())
+        .await
+        .unwrap();
     assert_eq!(new.status(), SignerStatus::Signing);
     assert!(!new.alerts().contains(&Alert::KeyNotInstalled));
     assert_eq!(*vault.inner.0.lock().unwrap(), Some(SECRET));
@@ -960,7 +964,7 @@ async fn test_hand_over_refuses_a_restore_meanwhile() {
     // its own version.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     assert_eq!(
         s.old.restore(confirmed()).await.unwrap_err(),
         SignerError::Refused(Refusal::HandingOver { to_app: s.app_id() })
@@ -980,7 +984,7 @@ async fn test_dispatch_showing_each_side_the_other_leaves_the_old_key() {
     // published.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/identity".into(),
         after: 0,
@@ -993,7 +997,7 @@ async fn test_dispatch_showing_each_side_the_other_leaves_the_old_key() {
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/identity".into(),
     });
-    Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap_err();
     let new_version = world.dispatch.identity_doc().unwrap();
@@ -1010,14 +1014,9 @@ async fn test_dispatch_showing_each_side_the_other_leaves_the_old_key() {
         code: ErrorCode::StaleIdentity,
         current: current(&abort),
     });
-    let lost = Signer::resume_take_over(
-        world.env(store.clone()),
-        world.key.public(),
-        &s.target.keys,
-        vault.clone(),
-    )
-    .await
-    .unwrap_err();
+    let lost = resume_receiving(world.env(store.clone()), world.key.public(), vault.clone())
+        .await
+        .unwrap_err();
     assert_eq!(lost, SignerError::Refused(Refusal::TakeOverCancelled));
     assert!(!vault_holds(&vault));
     // The old install still holds the key, and still deletes nothing.
@@ -1032,9 +1031,9 @@ async fn test_abort_after_the_new_signer_moved_on_signs_nothing() {
     // first: no abort is signed, and the new signer's backup proves the hand-over.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
-    let mut new = Signer::receive_hand_over(world.env(store), &s.target, empty_vault())
+    let mut new = receive(world.env(store), &s.target, empty_vault())
         .await
         .unwrap();
     new.set_record_max_age(Some(60)).await.unwrap();
@@ -1080,10 +1079,10 @@ async fn test_hand_over_deletion_finishes_after_a_failure() {
         origin: DISPATCH_ORIGIN.to_owned(),
         service_key: world.dispatch.service_key(),
     };
-    old.hand_over_to(target.cert.app_id(), confirmed())
+    old.hand_over_to(&asks(&target.keys), confirmed())
         .await
         .unwrap();
-    let new = Signer::receive_hand_over(
+    let new = receive(
         world.env(Arc::new(MemoryStore::new())),
         &target,
         empty_vault(),
@@ -1123,8 +1122,8 @@ async fn test_hand_over_deletion_finishes_after_a_failure() {
 /// The old signer after it deleted its key and the store refused to delete its records.
 async fn interrupted_record_deletion(world: &World) -> (Signer, Arc<MemoryStore>, [u8; 16]) {
     let mut s = setup(world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
-    let new = Signer::receive_hand_over(
+    s.hand_over().await.unwrap();
+    let new = receive(
         world.env(Arc::new(MemoryStore::new())),
         &s.target,
         empty_vault(),
@@ -1191,11 +1190,11 @@ async fn test_hand_over_decided_before_a_failed_publication() {
     // 3.12). The abort that won, likewise, stands when its publication fails.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
     *world.homeserver.failing_puts.lock().unwrap() = true;
-    let mut new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    let mut new = receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap();
     assert!(vault_holds(&vault));
@@ -1213,7 +1212,7 @@ async fn test_hand_over_decided_before_a_failed_publication() {
 
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     *world.homeserver.failing_puts.lock().unwrap() = true;
     let outcome = s.old.abort_hand_over(confirmed()).await.unwrap();
     assert_eq!(
@@ -1258,7 +1257,10 @@ async fn test_hand_over_refused_while_a_closing_is_owed() {
         after: 0,
     });
     assert!(matches!(
-        signer.hand_over_to(id, confirmed()).await.unwrap_err(),
+        signer
+            .hand_over_to(&asks(&app.keys), confirmed())
+            .await
+            .unwrap_err(),
         SignerError::Dispatch(pubky_dispatch_client::ClientError::Transport(_))
     ));
     assert_eq!(world.dispatch.stored_handover(), None);
@@ -1282,11 +1284,8 @@ async fn test_hand_over_not_stored_again_once_it_took_effect() {
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/handover".into(),
     });
-    s.old
-        .hand_over_to(s.app_id(), confirmed())
-        .await
-        .unwrap_err();
-    Signer::receive_hand_over(
+    s.hand_over().await.unwrap_err();
+    receive(
         world.env(Arc::new(MemoryStore::new())),
         &s.target,
         empty_vault(),
@@ -1306,12 +1305,12 @@ async fn test_hand_over_not_stored_again_once_it_took_effect() {
 async fn test_take_over_refuses_a_vault_holding_another_secret() {
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = Arc::new(Vault(Mutex::new(Some([42; 32]))));
     let sends = puts(&world, "/identity");
     assert_eq!(
-        Signer::receive_hand_over(world.env(store.clone()), &s.target, vault)
+        receive(world.env(store.clone()), &s.target, vault)
             .await
             .unwrap_err(),
         SignerError::Key(KeyError::Occupied)
@@ -1326,9 +1325,9 @@ async fn test_take_back_from_a_new_signer_lost_before_its_backup() {
     // install keeps the key, can't abort, and takes the identity back on the user's word.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let new = Signer::receive_hand_over(
+    let new = receive(
         world.env(Arc::new(MemoryStore::new())),
         &s.target,
         empty_vault(),
@@ -1370,7 +1369,7 @@ async fn test_take_back_above_a_losing_abort_and_against_a_live_new_signer() {
     // signer, finding itself not named, keeps its key and stops.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/identity".into(),
         after: 0,
@@ -1380,7 +1379,7 @@ async fn test_take_back_above_a_losing_abort_and_against_a_live_new_signer() {
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let mut new = Signer::receive_hand_over(world.env(store), &s.target, vault.clone())
+    let mut new = receive(world.env(store), &s.target, vault.clone())
         .await
         .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
@@ -1409,13 +1408,13 @@ async fn test_take_back_needs_a_successor_without_proof() {
         s.old.take_back(confirmed()).await.unwrap_err(),
         SignerError::Refused(Refusal::NothingToTakeBack)
     );
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     assert_eq!(
         s.old.take_back(confirmed()).await.unwrap_err(),
         SignerError::Refused(Refusal::NothingToTakeBack)
     );
     // With the new signer's backup there, it is the proof: the key goes instead.
-    let new = Signer::receive_hand_over(
+    let new = receive(
         world.env(Arc::new(MemoryStore::new())),
         &s.target,
         empty_vault(),
@@ -1438,11 +1437,11 @@ async fn test_hand_over_served_again_never_costs_a_held_key() {
     // signs, or holds the key, and keeps it whatever that hand-over shows.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let kept = world.dispatch.stored_handover_body().unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    let new = receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap();
     assert_eq!(world.dispatch.stored_handover(), None);
@@ -1450,7 +1449,7 @@ async fn test_hand_over_served_again_never_costs_a_held_key() {
     drop(new);
     // On the install that signs: its records stand, and nothing is deleted.
     assert_eq!(
-        Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+        receive(world.env(store.clone()), &s.target, vault.clone())
             .await
             .unwrap_err(),
         SignerError::Refused(Refusal::AlreadySetUp)
@@ -1460,7 +1459,7 @@ async fn test_hand_over_served_again_never_costs_a_held_key() {
     // and the key it held before stays.
     world.dispatch.store_handover_again(kept);
     assert_eq!(
-        Signer::receive_hand_over(
+        receive(
             world.env(Arc::new(MemoryStore::new())),
             &s.target,
             vault.clone()
@@ -1480,7 +1479,7 @@ async fn test_abort_read_back_from_the_dispatch_has_won() {
     // it won, not that another install signs.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     world.dispatch.fail_next(DispatchFault::Error {
         path: "/identity".into(),
         code: ErrorCode::BadRequest,
@@ -1506,13 +1505,13 @@ async fn test_take_over_409_with_its_own_later_version_has_won() {
     // delivery won earlier, as after a resend of stale bytes: not a cancellation.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/identity".into(),
     });
-    Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap_err();
     let first = world.dispatch.identity_doc().unwrap();
@@ -1524,14 +1523,9 @@ async fn test_take_over_409_with_its_own_later_version_has_won() {
         code: ErrorCode::StaleIdentity,
         current: current(&later),
     });
-    let new = Signer::resume_take_over(
-        world.env(store),
-        world.key.public(),
-        &s.target.keys,
-        vault.clone(),
-    )
-    .await
-    .unwrap();
+    let new = resume_receiving(world.env(store), world.key.public(), vault.clone())
+        .await
+        .unwrap();
     assert!(vault_holds(&vault));
     assert_eq!(new.install_id(), first.body().signer);
 }
@@ -1540,14 +1534,14 @@ async fn test_take_over_409_with_its_own_later_version_has_won() {
 async fn test_take_over_refused_for_good_tells_the_user() {
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     world.dispatch.fail_next(DispatchFault::Error {
         path: "/identity".into(),
         code: ErrorCode::BadRequest,
         current: json!(null),
     });
-    Signer::receive_hand_over(world.env(store.clone()), &s.target, empty_vault())
+    receive(world.env(store.clone()), &s.target, empty_vault())
         .await
         .unwrap_err();
     let handle = StoreHandle::inline(store.clone());
@@ -1565,10 +1559,7 @@ async fn test_hand_over_refuses_a_target_whose_certificate_lapsed() {
     let mut s = setup(&world).await;
     world.clock.advance_ms(800 * 86_400_000);
     assert_eq!(
-        s.old
-            .hand_over_to(s.app_id(), confirmed())
-            .await
-            .unwrap_err(),
+        s.hand_over().await.unwrap_err(),
         SignerError::Refused(Refusal::TargetNotCurrent)
     );
 }
@@ -1579,7 +1570,7 @@ async fn test_hand_over_writes_nothing_to_the_homeserver_meanwhile() {
     // over another one, nor writes its backup: until its abort or take-back has won.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let next = world.other_install_version(&s.handed, [7; 16]);
     world.dispatch.deliver_identity(&next).unwrap();
     world
@@ -1604,18 +1595,18 @@ async fn test_hand_over_republishing_waits_for_the_new_signers_backup() {
     // published, and the old signer then finds its proof.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let _ = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone()).await;
+    let _ = receive(world.env(store.clone()), &s.target, vault.clone()).await;
     let first = world.dispatch.identity_doc().unwrap();
     assert_eq!(first.version(), s.handed.version() + 1);
     assert_eq!(world.published().unwrap().signed(), s.handed.signed());
     let writes = world.homeserver.writes.lock().unwrap().len();
     let _ = s.old.run_due().await;
     let identity = world.key.public();
-    let mut new = Signer::resume_take_over(world.env(store), identity, &s.target.keys, vault)
+    let mut new = resume_receiving(world.env(store), identity, vault)
         .await
         .unwrap();
     let _ = new.run_due().await;
@@ -1640,10 +1631,10 @@ async fn test_take_back_sent_again_and_read_back_has_won() {
     for read_back in [false, true] {
         let world = World::new();
         let mut s = setup(&world).await;
-        s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+        s.hand_over().await.unwrap();
         *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
         drop(
-            Signer::receive_hand_over(
+            receive(
                 world.env(Arc::new(MemoryStore::new())),
                 &s.target,
                 empty_vault(),
@@ -1691,10 +1682,10 @@ async fn test_take_back_asked_again_after_a_refusal_is_the_same_bytes() {
     // sends the take-back it signed, not a new one at another version.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     drop(
-        Signer::receive_hand_over(
+        receive(
             world.env(Arc::new(MemoryStore::new())),
             &s.target,
             empty_vault(),
@@ -1722,18 +1713,17 @@ async fn test_resume_take_over_opens_a_take_over_that_won() {
     // with the vault's keyring instead of refusing.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    let new = receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap();
     let install = new.install_id();
     drop(new);
-    let again =
-        Signer::resume_take_over(world.env(store), world.key.public(), &s.target.keys, vault)
-            .await
-            .unwrap();
+    let again = resume_receiving(world.env(store), world.key.public(), vault)
+        .await
+        .unwrap();
     assert_eq!(again.status(), SignerStatus::Signing);
     assert_eq!(again.install_id(), install);
 }
@@ -1763,7 +1753,7 @@ async fn test_old_signer_proof_needs_the_same_install_in_a_newer_backup() {
     // proof: the key stays.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let seven = world.other_install_version(&s.handed, [7; 16]);
     world.dispatch.deliver_identity(&seven).unwrap();
     let eight = world.other_install_version(&seven, [8; 16]);
@@ -1796,14 +1786,14 @@ async fn test_take_over_cancellation_keeps_a_key_held_before() {
     // abort that won: what the hand-over brought goes, the key held before stays.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = Arc::new(Vault(Mutex::new(Some(SECRET))));
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/identity".into(),
         after: 0,
     });
-    Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap_err();
     assert!(matches!(
@@ -1811,14 +1801,9 @@ async fn test_take_over_cancellation_keeps_a_key_held_before() {
         AbortOutcome::Aborted { .. }
     ));
     assert_eq!(
-        Signer::resume_take_over(
-            world.env(store.clone()),
-            world.key.public(),
-            &s.target.keys,
-            vault.clone()
-        )
-        .await
-        .unwrap_err(),
+        resume_receiving(world.env(store.clone()), world.key.public(), vault.clone())
+            .await
+            .unwrap_err(),
         SignerError::Refused(Refusal::TakeOverCancelled)
     );
     assert!(!holds_records(&store).await);
@@ -1834,8 +1819,8 @@ async fn test_take_back_only_just_after_the_version_handed_over() {
     // backup: there is no take-back at a later version.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
-    let mut new = Signer::receive_hand_over(
+    s.hand_over().await.unwrap();
+    let mut new = receive(
         world.env(Arc::new(MemoryStore::new())),
         &s.target,
         empty_vault(),
@@ -1878,7 +1863,7 @@ async fn test_hand_over_owed_record_cleanup_waits() {
         world.homeserver.file(&path).is_some(),
         "the deletion is owed"
     );
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let _ = s.old.resume().await;
     let _ = s.old.run_due().await;
     assert!(world.homeserver.file(&path).is_some());
@@ -1891,9 +1876,9 @@ async fn test_hand_over_owed_record_cleanup_waits() {
 async fn test_take_back_leaves_no_alert_that_another_install_signs() {
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let new = Signer::receive_hand_over(
+    let new = receive(
         world.env(Arc::new(MemoryStore::new())),
         &s.target,
         empty_vault(),
@@ -1924,14 +1909,14 @@ async fn test_revoke_refused_while_taking_over() {
     // revocation at the Dispatch, which can't be undone, is refused.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = Arc::new(Vault(Mutex::new(Some(SECRET))));
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/identity".into(),
         after: 0,
     });
-    Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap_err();
     let keyring = IdentityKeyring::open(vault).unwrap();
@@ -1969,16 +1954,13 @@ async fn test_hand_over_waits_for_a_pending_revocation() {
     });
     s.old.revoke(other_id, None, confirmed()).await.unwrap_err();
     assert_eq!(
-        s.old
-            .hand_over_to(s.app_id(), confirmed())
-            .await
-            .unwrap_err(),
+        s.hand_over().await.unwrap_err(),
         Refusal::RevocationOwed.into()
     );
     assert!(s.old.complete_removals().await.unwrap());
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
-    let new = Signer::receive_hand_over(world.env(store), &s.target, empty_vault())
+    let new = receive(world.env(store), &s.target, empty_vault())
         .await
         .unwrap();
     assert!(
@@ -2045,16 +2027,13 @@ async fn test_hand_over_waits_for_an_earlier_time_no_version_carries() {
         Some(first)
     );
     assert_eq!(
-        s.old
-            .hand_over_to(s.app_id(), confirmed())
-            .await
-            .unwrap_err(),
+        s.hand_over().await.unwrap_err(),
         Refusal::RevocationOwed.into()
     );
     s.old.run_due().await.unwrap();
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
-    let new = Signer::receive_hand_over(world.env(store), &s.target, empty_vault())
+    let new = receive(world.env(store), &s.target, empty_vault())
         .await
         .unwrap();
     assert_eq!(
@@ -2081,7 +2060,7 @@ async fn test_hand_over_abort_detects_competing_take_over_backup_on_same_prev() 
 
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
 
     let old_backup_bytes = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
     let old_backup: SignerBackup = serde_json::from_slice(&old_backup_bytes).unwrap();
@@ -2149,7 +2128,7 @@ async fn test_hand_over_take_over_detects_competing_abort_backup_on_same_prev() 
 
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
 
     let old_backup_bytes = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
     let old_backup: SignerBackup = serde_json::from_slice(&old_backup_bytes).unwrap();
@@ -2175,7 +2154,7 @@ async fn test_hand_over_take_over_detects_competing_abort_backup_on_same_prev() 
 
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let err = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    let err = receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap_err();
     assert_eq!(
@@ -2210,15 +2189,13 @@ async fn test_hand_over_take_over_refuses_further_signing_until_backup_confirmed
     // 3.13).
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let hs_identity_before = world.homeserver.file(IDENTITY_PATH);
 
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let mut new = Signer::receive_hand_over(world.env(store), &s.target, vault)
-        .await
-        .unwrap();
+    let mut new = receive(world.env(store), &s.target, vault).await.unwrap();
     assert!(new.alerts().contains(&Alert::BackupNotWritten));
     assert_eq!(world.homeserver.file(IDENTITY_PATH), hs_identity_before);
     assert_eq!(
@@ -2245,7 +2222,7 @@ async fn test_hand_over_take_over_detects_competing_abort_on_homeserver_identity
 
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
 
     // Old signer's abort (v + 2) is already published on Homeserver `identity.json`, while
     // the backup path still holds only the pre-hand-over backup (modeling an overlapping
@@ -2265,9 +2242,7 @@ async fn test_hand_over_take_over_detects_competing_abort_on_homeserver_identity
         serde_json::to_vec(s.handed.signed()).unwrap(),
     );
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let mut new = Signer::receive_hand_over(world.env(store), &s.target, vault)
-        .await
-        .unwrap();
+    let mut new = receive(world.env(store), &s.target, vault).await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
 
     // Now the old signer's abort is on Homeserver `identity.json`. Resuming confirms the
@@ -2301,14 +2276,12 @@ async fn test_hand_over_take_over_and_old_signer_recover_on_fresh_empty_homeserv
     // wire 3.12, 3.13).
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
 
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let mut new = Signer::receive_hand_over(world.env(store), &s.target, vault)
-        .await
-        .unwrap();
+    let mut new = receive(world.env(store), &s.target, vault).await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
     *world.homeserver.down.lock().unwrap() = true;
 
@@ -2352,14 +2325,12 @@ async fn test_hand_over_old_signer_takes_back_on_fresh_empty_homeserver_when_suc
     // confirmed take-back and sign again (Dispatch spec 12.8; wire 3.12, 3.13).
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
 
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let _lost_new = Signer::receive_hand_over(world.env(store), &s.target, vault)
-        .await
-        .unwrap();
+    let _lost_new = receive(world.env(store), &s.target, vault).await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
     *world.homeserver.down.lock().unwrap() = true;
 
@@ -2387,7 +2358,7 @@ async fn test_hand_over_abort_recovers_on_fresh_empty_homeserver() {
     // and sign again (Dispatch spec 12.8; wire 3.12, 3.13).
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
 
     *world.homeserver.down.lock().unwrap() = true;
     let outcome = s.old.abort_hand_over(confirmed()).await.unwrap();
@@ -2421,7 +2392,7 @@ async fn test_hand_over_read_back_other_install_on_different_prev_raises_alarm_a
 
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
 
     let old_backup_bytes = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
     let old_backup: SignerBackup = serde_json::from_slice(&old_backup_bytes).unwrap();
@@ -2431,7 +2402,7 @@ async fn test_hand_over_read_back_other_install_on_different_prev_raises_alarm_a
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let mut new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    let mut new = receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
@@ -2556,7 +2527,7 @@ async fn take_over_with_backup_swapped_after_write(
 ) -> (Signer, Arc<MemoryStore>, Arc<Vault>, IdentityDoc) {
     use pubky_dispatch_core::records::SignerBackup;
 
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let old_backup: SignerBackup =
         serde_json::from_slice(&world.homeserver.file(SIGNER_BACKUP_PATH).unwrap()).unwrap();
     let created = old_backup.open(&world.key).unwrap().account_created();
@@ -2564,7 +2535,7 @@ async fn take_over_with_backup_swapped_after_write(
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
-    let new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    let new = receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
@@ -2859,14 +2830,14 @@ async fn test_hand_over_homeserver_conflict_stays_until_a_provider_loss() {
 
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let (ab_body, _) = abort_body(&s.handed).unwrap();
     let ab_doc = IdentityDoc::sign(&world.key, ab_body).unwrap();
 
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let mut new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    let mut new = receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
@@ -2911,11 +2882,11 @@ async fn test_hand_over_homeserver_conflict_stays_until_a_provider_loss() {
 /// first send doesn't reach the Dispatch, then let the new signer, still alive, write its
 /// backup and deliver its next version first. Returns the new signer and its vault.
 async fn take_back_raced_by_live_new_signer(world: &World, s: &mut Setup) -> (Signer, Arc<Vault>) {
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let mut new = Signer::receive_hand_over(world.env(store), &s.target, vault.clone())
+    let mut new = receive(world.env(store), &s.target, vault.clone())
         .await
         .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
@@ -3084,15 +3055,16 @@ async fn test_hand_over_after_a_cleared_conflict_is_sealed_above_the_spent_versi
         mark.version()
     );
 
-    let next_id = next_cert.app_id();
-    new.hand_over_to(next_id, confirmed()).await.unwrap();
+    new.hand_over_to(&asks(&next_app.keys), confirmed())
+        .await
+        .unwrap();
     let receiving = ReceivingApp {
         keys: next_app.keys,
         cert: next_cert,
         origin: DISPATCH_ORIGIN.to_owned(),
         service_key: world.dispatch.service_key(),
     };
-    let mut next = Signer::receive_hand_over(
+    let mut next = receive(
         world.env(Arc::new(MemoryStore::new())),
         &receiving,
         empty_vault(),
@@ -3113,9 +3085,9 @@ async fn test_hand_over_after_a_cleared_conflict_is_sealed_above_the_spent_versi
 /// whose delivery the Dispatch refuses for good, so its flow ends with the take-back kept and
 /// the Dispatch still at the new signer's first version. Returns the new signer.
 async fn take_back_refused_for_good(world: &World, s: &mut Setup) -> Signer {
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let new = Signer::receive_hand_over(
+    let new = receive(
         world.env(Arc::new(MemoryStore::new())),
         &s.target,
         empty_vault(),
@@ -3229,9 +3201,9 @@ async fn test_hand_over_takes_effect_after_a_reopen_and_deletes_the_key() {
     // finds the new signer's proof and deletes its key and records.
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let mut new = Signer::receive_hand_over(
+    let mut new = receive(
         world.env(Arc::new(MemoryStore::new())),
         &s.target,
         empty_vault(),
@@ -3303,7 +3275,12 @@ async fn test_hand_over_to_a_refused_target_delivers_no_extra_version() {
     let sent = world.sent_docs().len();
 
     assert_eq!(
-        new.hand_over_to([0x77; 16], confirmed()).await.unwrap_err(),
+        new.hand_over_to(
+            &asks(&AppKeys::from_secrets([0x77; 32], [0x78; 32])),
+            confirmed()
+        )
+        .await
+        .unwrap_err(),
         SignerError::Refused(Refusal::NotListed)
     );
     assert_eq!(world.sent_docs().len(), sent, "nothing delivered");
@@ -3382,12 +3359,12 @@ async fn take_back_refused_at_generation_two(
         env.transport = router.clone();
         env
     };
-    old.hand_over_to(target.cert.app_id(), confirmed())
+    old.hand_over_to(&asks(&target.keys), confirmed())
         .await
         .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     drop(
-        Signer::receive_hand_over(env(Arc::new(MemoryStore::new())), &target, empty_vault())
+        receive(env(Arc::new(MemoryStore::new())), &target, empty_vault())
             .await
             .unwrap(),
     );
@@ -3448,10 +3425,10 @@ async fn test_take_back_asked_again_raises_the_alarm_for_an_older_generation_cop
 /// Hand the identity over to a new signer that wins without writing its backup, and let the
 /// old install see it without proof. Returns the new signer's first version.
 async fn successor_without_proof(world: &World, s: &mut Setup) -> IdentityDoc {
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     drop(
-        Signer::receive_hand_over(
+        receive(
             world.env(Arc::new(MemoryStore::new())),
             &s.target,
             empty_vault(),
@@ -3570,7 +3547,7 @@ async fn test_hand_over_goes_by_the_read_whose_copy_was_judged() {
         path: "/apps".into(),
         after: 1,
     });
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     assert!(matches!(s.old.status(), SignerStatus::HandingOver { .. }));
 }
 
@@ -3764,7 +3741,7 @@ async fn test_take_back_after_a_rollback_alarm_leaves_a_newer_own_backup_behind(
         env.transport = router.clone();
         env
     };
-    old.hand_over_to(target.cert.app_id(), confirmed())
+    old.hand_over_to(&asks(&target.keys), confirmed())
         .await
         .unwrap();
     let handed = old.identity_doc().unwrap().unwrap();
@@ -3791,7 +3768,7 @@ async fn test_take_back_after_a_rollback_alarm_leaves_a_newer_own_backup_behind(
 
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     drop(
-        Signer::receive_hand_over(env(Arc::new(MemoryStore::new())), &target, empty_vault())
+        receive(env(Arc::new(MemoryStore::new())), &target, empty_vault())
             .await
             .unwrap(),
     );
@@ -3853,9 +3830,9 @@ async fn test_take_back_carries_an_earlier_time() {
             .unwrap_err();
         s.old.resume().await.unwrap();
         s.old.run_due().await.unwrap();
-        s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+        s.hand_over().await.unwrap();
         *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-        let new = Signer::receive_hand_over(
+        let new = receive(
             world.env(Arc::new(MemoryStore::new())),
             &s.target,
             empty_vault(),
@@ -3914,13 +3891,13 @@ async fn test_hand_over_homeserver_conflict_leaves_a_newer_own_backup_behind() {
 
     let world = World::new();
     let mut s = setup(&world).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
+    s.hand_over().await.unwrap();
     let (ab_body, _) = abort_body(&s.handed).unwrap();
     let ab_doc = IdentityDoc::sign(&world.key, ab_body).unwrap();
     let store = Arc::new(MemoryStore::new());
     let vault = empty_vault();
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let mut new = Signer::receive_hand_over(world.env(store.clone()), &s.target, vault.clone())
+    let mut new = receive(world.env(store.clone()), &s.target, vault.clone())
         .await
         .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.to_owned());
@@ -4002,11 +3979,11 @@ async fn test_hand_over_carries_an_app_id_held_apart() {
     let mut old = Signer::open(world.env(s.old_store.clone()), world.keyring())
         .await
         .unwrap();
-    old.hand_over_to(s.target.cert.app_id(), confirmed())
+    old.hand_over_to(&asks(&s.target.keys), confirmed())
         .await
         .unwrap();
     let store = Arc::new(MemoryStore::new());
-    let new = Signer::receive_hand_over(world.env(store.clone()), &s.target, empty_vault())
+    let new = receive(world.env(store.clone()), &s.target, empty_vault())
         .await
         .unwrap();
     assert_eq!(new.status(), SignerStatus::Signing);
@@ -4032,8 +4009,8 @@ async fn test_hand_over_publication_keeping_a_removal_waits_for_the_backup_read_
         [10; 32],
     );
     approved(&world, &mut s.old, &other).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
-    let mut new = Signer::receive_hand_over(
+    s.hand_over().await.unwrap();
+    let mut new = receive(
         world.env(Arc::new(MemoryStore::new())),
         &s.target,
         empty_vault(),
@@ -4084,8 +4061,8 @@ async fn test_hand_over_publication_keeping_a_removal_waits_for_a_read_back_that
         [10; 32],
     );
     approved(&world, &mut s.old, &other).await;
-    s.old.hand_over_to(s.app_id(), confirmed()).await.unwrap();
-    let mut new = Signer::receive_hand_over(
+    s.hand_over().await.unwrap();
+    let mut new = receive(
         world.env(Arc::new(MemoryStore::new())),
         &s.target,
         empty_vault(),
@@ -4121,4 +4098,343 @@ async fn test_hand_over_publication_keeping_a_removal_waits_for_a_read_back_that
     let _ = new.run_due().await;
     assert!(world.backup().revoked_apps().contains(&id));
     assert_ne!(world.published().unwrap().hash(), older.hash());
+}
+
+#[tokio::test]
+async fn test_hand_over_is_sealed_only_for_a_listed_apps_request_with_a_one_time_key() {
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let same_id = AppKeys::from_secrets([3; 32], [44; 32]);
+    assert_eq!(same_id.app_id_bytes(), s.app_id());
+    let asks_for_none = App::with_keys(
+        AppKeys::from_secrets([3; 32], [4; 32]),
+        &["notes"],
+        None,
+        [9; 32],
+    )
+    .request;
+    let mut key_changed = asks(&s.target.keys);
+    key_changed.sig = asks_with(&s.target.keys, HandoverKey::from_secret([23; 32]).public()).sig;
+
+    let refused = s.old.hand_over_to(&asks_for_none, confirmed()).await;
+    assert_eq!(refused, Err(Refusal::NoHandOverAsked.into()));
+    for (request, at) in [
+        (key_changed, AppRequestStep::Request),
+        (asks(&same_id), AppRequestStep::ListedKeys),
+    ] {
+        let refused = s.old.hand_over_to(&request, confirmed()).await.unwrap_err();
+        assert!(
+            matches!(&refused, SignerError::Refused(Refusal::AppRequest { step, .. }) if *step == at),
+            "{at:?}: {refused:?}"
+        );
+    }
+    assert_eq!(s.old.status(), SignerStatus::Signing);
+    assert_eq!(puts(&world, "/handover"), 0);
+
+    s.hand_over().await.unwrap();
+    assert_eq!(world.dispatch.stored_handover(), Some(s.app_id()));
+}
+
+#[tokio::test]
+async fn test_take_over_opens_only_with_the_one_time_key_it_asked_with() {
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.hand_over().await.unwrap();
+    let (store, vault) = (Arc::new(MemoryStore::new()), empty_vault());
+    let sends = puts(&world, "/identity");
+    let bundle_key = HandoverKey::from_secret(s.target.keys.bundle_secret());
+    let earlier = HandoverKey::from_secret([23; 32]);
+    for (name, key) in [("the bundle key", bundle_key), ("an earlier key", earlier)] {
+        let another = OneTimeVault::holding(key);
+        let env = world.env(store.clone());
+        let refused = Signer::receive_hand_over(env, &s.target, another, vault.clone())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, SignerError::InvalidData(_)),
+            "{name}: {refused:?}"
+        );
+        assert!(!holds_records(&store).await, "{name}");
+        assert!(!vault_holds(&vault), "{name}");
+    }
+    assert_eq!(puts(&world, "/identity"), sends, "nothing sent");
+
+    let new = receive(world.env(store), &s.target, vault.clone())
+        .await
+        .unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    assert!(vault_holds(&vault));
+}
+
+#[tokio::test]
+async fn test_take_over_that_ends_deletes_its_one_time_key() {
+    // It wins, check 3 refuses it, or an abort that won cancels it. The latter two end only
+    // once the key can be deleted: until then the next start finds the same end.
+    for end in ["won", "stale", "cancelled"] {
+        let world = World::new();
+        let mut s = setup(&world).await;
+        s.hand_over().await.unwrap();
+        let (store, vault, one_time) = (
+            Arc::new(MemoryStore::new()),
+            empty_vault(),
+            one_time_vault(),
+        );
+        let identity = world.key.public();
+        if end == "stale" {
+            world.dispatch.lose_identity();
+        }
+        if end == "cancelled" {
+            world.dispatch.fail_next(DispatchFault::Unreachable {
+                path: "/identity".into(),
+                after: 0,
+            });
+            let env = world.env(store.clone());
+            Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+                .await
+                .unwrap_err();
+            assert!(!one_time.is_empty(), "kept while nothing is decided");
+            s.old.abort_hand_over(confirmed()).await.unwrap();
+        }
+        let refusal = match end {
+            "won" => None,
+            "stale" => Some(Refusal::StaleHandOver),
+            _ => Some(Refusal::TakeOverCancelled),
+        };
+        if refusal.is_some() {
+            *one_time.failing_deletes.lock().unwrap() = true;
+            let env = world.env(store.clone());
+            let locked = if end == "stale" {
+                Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone()).await
+            } else {
+                Signer::resume_take_over(env, identity, one_time.clone(), vault.clone()).await
+            };
+            assert_eq!(locked.unwrap_err(), one_time_key_locked(), "{end}");
+            assert!(holds_records(&store).await, "{end}");
+            *one_time.failing_deletes.lock().unwrap() = false;
+        }
+        let env = world.env(store.clone());
+        let ended = if refusal.is_none() {
+            Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone()).await
+        } else {
+            Signer::resume_take_over(env, identity, one_time.clone(), vault.clone()).await
+        };
+        assert_eq!(
+            ended.map(drop),
+            refusal
+                .clone()
+                .map_or(Ok(()), |refusal| Err(refusal.into())),
+            "{end}"
+        );
+        assert!(one_time.is_empty(), "{end}");
+        assert_eq!(vault_holds(&vault), refusal.is_none(), "{end}");
+        assert_eq!(holds_records(&store).await, refusal.is_none(), "{end}");
+    }
+}
+
+/// The error of a vault that couldn't delete the one-time key.
+fn one_time_key_locked() -> SignerError {
+    SignerError::HandoverKey(VaultError("locked".into()).into())
+}
+
+#[tokio::test]
+async fn test_take_over_that_won_waits_for_its_one_time_keys_deletion() {
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.hand_over().await.unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let (vault, one_time) = (empty_vault(), one_time_vault());
+    *one_time.failing_deletes.lock().unwrap() = true;
+    let env = world.env(store.clone());
+    let locked = Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone()).await;
+    assert_eq!(locked.unwrap_err(), one_time_key_locked());
+    // The identity key is in its vault, so no alert says otherwise, and nothing is published.
+    assert_eq!(*vault.0.lock().unwrap(), Some(SECRET));
+    assert!(!new_alert_kept(&store).await);
+    assert_eq!(world.published().unwrap().signed(), s.handed.signed());
+
+    let sends = puts(&world, "/identity");
+    let resume = || {
+        let env = world.env(store.clone());
+        Signer::resume_take_over(env, world.key.public(), one_time.clone(), vault.clone())
+    };
+    assert_eq!(resume().await.unwrap_err(), one_time_key_locked());
+    *one_time.failing_deletes.lock().unwrap() = false;
+    let new = resume().await.unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    assert!(one_time.is_empty());
+    let first = new.identity_doc().unwrap().unwrap();
+    assert_eq!(world.published().unwrap().signed(), first.signed());
+    assert_eq!(puts(&world, "/identity"), sends, "nothing sent again");
+}
+
+/// The new signer stops at each of its commits in turn, with the effects before it made and
+/// none after it: the next start finishes the take-over.
+#[tokio::test]
+async fn test_take_over_stopped_at_each_commit_is_finished_once() {
+    let mut stops = Vec::new();
+    for commits in 0.. {
+        let world = World::new();
+        let mut s = setup(&world).await;
+        s.hand_over().await.unwrap();
+        let store = FlakyStore::new(Arc::new(MemoryStore::new()));
+        let (vault, one_time) = (empty_vault(), one_time_vault());
+        let start = || {
+            let env = world.env(store.clone());
+            Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+        };
+        store.fail_after(Some(commits));
+        let stopped = start().await;
+        store.fail_after(None);
+        let finished = stopped.is_ok();
+        let new = if let Ok(new) = stopped {
+            new
+        } else {
+            let stop = (
+                holds_records(&store.inner).await,
+                vault_holds(&vault),
+                one_time.is_empty(),
+            );
+            if stops.last() != Some(&stop) {
+                stops.push(stop);
+            }
+            let env = world.env(store.clone());
+            let identity = world.key.public();
+            match Signer::resume_take_over(env, identity, one_time.clone(), vault.clone()).await {
+                Err(SignerError::Refused(Refusal::NotSetUp)) => start().await.unwrap(),
+                resumed => resumed.unwrap(),
+            }
+        };
+        assert_eq!(new.status(), SignerStatus::Signing, "after {commits}");
+        assert_eq!(*vault.0.lock().unwrap(), Some(SECRET));
+        assert!(one_time.is_empty(), "after {commits} commits");
+        let first = new.identity_doc().unwrap().unwrap();
+        assert_eq!(first.version(), s.handed.version() + 1);
+        assert_eq!(world.published().unwrap().signed(), first.signed());
+        world.assert_no_version_sent_twice();
+        if finished {
+            break;
+        }
+    }
+    // Whether the hand-over was saved, the identity key in its vault, the one-time key gone.
+    let expected = [
+        (false, false, false),
+        (true, false, false),
+        (true, true, true),
+    ];
+    assert_eq!(stops, expected);
+}
+
+#[tokio::test]
+async fn test_take_over_on_a_restored_device_starts_again_with_a_new_key() {
+    // The device is lost while the hand-over waits, and the app is restored from its backup on
+    // another one: it has the app's keys, and neither the signer's records nor the one-time key.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.hand_over().await.unwrap();
+    let (store, vault) = (Arc::new(MemoryStore::new()), empty_vault());
+    let one_time = Arc::new(OneTimeVault::default());
+    let start = || {
+        let env = world.env(store.clone());
+        Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+    };
+    assert_eq!(
+        start().await.unwrap_err(),
+        SignerError::HandoverKey(KeyError::Missing)
+    );
+
+    let again = asks_with(&s.target.keys, new_handover_key(one_time.as_ref()).unwrap());
+    let refused = start().await.unwrap_err();
+    assert!(
+        matches!(refused, SignerError::InvalidData(_)),
+        "the hand-over at the Dispatch is the first request's: {refused:?}"
+    );
+    assert!(!holds_records(&store).await);
+    assert_eq!(
+        s.old.hand_over_to(&again, confirmed()).await.unwrap_err(),
+        SignerError::Refused(Refusal::HandingOver { to_app: s.app_id() })
+    );
+    s.old.abort_hand_over(confirmed()).await.unwrap();
+    s.old.hand_over_to(&again, confirmed()).await.unwrap();
+
+    let new = start().await.unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    let first = new.identity_doc().unwrap().unwrap();
+    assert_eq!(first.version(), s.handed.version() + 3);
+    assert!(one_time.is_empty());
+    assert!(matches!(
+        s.old.resume().await.unwrap_err(),
+        SignerError::HandedOver { .. }
+    ));
+    world.assert_no_version_sent_twice();
+}
+
+#[tokio::test]
+async fn test_take_over_saved_is_replaced_only_once_its_one_time_key_is() {
+    // The new signer signed its first delivery and couldn't send it. While its one-time key is
+    // held, it finishes that take-over; after a new start replaced the key, the next hand-over
+    // takes its place.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.hand_over().await.unwrap();
+    let (store, vault) = (Arc::new(MemoryStore::new()), empty_vault());
+    let one_time = one_time_vault();
+    let start = || {
+        let env = world.env(store.clone());
+        Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+    };
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    start().await.unwrap_err();
+    assert!(holds_records(&store).await);
+    assert_eq!(
+        start().await.unwrap_err(),
+        SignerError::Refused(Refusal::AlreadySetUp)
+    );
+
+    let again = asks_with(&s.target.keys, new_handover_key(one_time.as_ref()).unwrap());
+    let env = world.env(store.clone());
+    let resumed =
+        Signer::resume_take_over(env, world.key.public(), one_time.clone(), vault.clone()).await;
+    assert_eq!(
+        resumed.unwrap_err(),
+        SignerError::HandoverKey(KeyError::Mismatch)
+    );
+    s.old.abort_hand_over(confirmed()).await.unwrap();
+    s.old.hand_over_to(&again, confirmed()).await.unwrap();
+    let new = start().await.unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    // Above every version the first take-over could have signed.
+    let first = new.identity_doc().unwrap().unwrap();
+    assert_eq!(first.version(), s.handed.version() + 3);
+    assert!(one_time.is_empty());
+    world.assert_no_version_sent_twice();
+}
+
+#[tokio::test]
+async fn test_take_over_records_hold_no_secret() {
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.hand_over().await.unwrap();
+    let store = Arc::new(MemoryStore::new());
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    receive(world.env(store.clone()), &s.target, empty_vault())
+        .await
+        .unwrap_err();
+    let ns = signer_namespace(&world.key.public());
+    let records = store.scan(&ns, b"", None, 1000).unwrap();
+    assert!(!records.is_empty(), "the take-over is kept");
+    let one_time = one_time_vault().key.lock().unwrap().clone().unwrap();
+    for secret in [*one_time.secret(), SECRET] {
+        for spelled in [secret.to_vec(), b64(&secret).into_bytes()] {
+            for (key, value) in &records {
+                let holds = value.windows(spelled.len()).any(|part| part == spelled);
+                assert!(!holds, "{}", String::from_utf8_lossy(key));
+            }
+        }
+    }
 }

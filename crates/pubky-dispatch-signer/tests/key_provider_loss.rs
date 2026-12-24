@@ -235,7 +235,7 @@ async fn test_key_provider_loss_old_signer_mid_hand_over_at_a_dead_service() {
     let world = World::new();
     let (mut old, store) = world.enrolled().await;
     let (app, _) = joined(&world, &mut old, 41).await;
-    old.hand_over_to(app.keys.app_id_bytes(), confirmed())
+    old.hand_over_to(&asks(&app.keys), confirmed())
         .await
         .unwrap();
     assert!(matches!(old.status(), SignerStatus::HandingOver { .. }));
@@ -269,7 +269,7 @@ async fn test_key_provider_loss_receiving_install_mid_take_over_at_a_dead_servic
     let world = World::new();
     let (mut old, _) = world.enrolled().await;
     let (app, cert) = joined(&world, &mut old, 42).await;
-    old.hand_over_to(app.keys.app_id_bytes(), confirmed())
+    old.hand_over_to(&asks(&app.keys), confirmed())
         .await
         .unwrap();
     drop(old);
@@ -285,7 +285,7 @@ async fn test_key_provider_loss_receiving_install_mid_take_over_at_a_dead_servic
         after: 0,
     });
     let empty = Arc::new(Vault(Mutex::new(None)));
-    Signer::receive_hand_over(world.env(store.clone()), &target, empty)
+    Signer::receive_hand_over(world.env(store.clone()), &target, one_time_vault(), empty)
         .await
         .unwrap_err();
     let (service, router) = picked_service(&world);
@@ -298,7 +298,7 @@ async fn test_receiving_install_resumes_with_its_sealed_key_when_the_service_ret
     let world = World::new();
     let (mut old, _) = world.enrolled().await;
     let (app, cert) = joined(&world, &mut old, 42).await;
-    old.hand_over_to(app.keys.app_id_bytes(), confirmed())
+    old.hand_over_to(&asks(&app.keys), confirmed())
         .await
         .unwrap();
     drop(old);
@@ -314,9 +314,14 @@ async fn test_receiving_install_resumes_with_its_sealed_key_when_the_service_ret
         after: 0,
     });
     let empty = Arc::new(Vault(Mutex::new(None)));
-    Signer::receive_hand_over(world.env(store.clone()), &target, empty.clone())
-        .await
-        .unwrap_err();
+    Signer::receive_hand_over(
+        world.env(store.clone()),
+        &target,
+        one_time_vault(),
+        empty.clone(),
+    )
+    .await
+    .unwrap_err();
     let (_, router) = picked_service(&world);
     let identity = target.cert.identity();
     let remaining = || {
@@ -329,7 +334,7 @@ async fn test_receiving_install_resumes_with_its_sealed_key_when_the_service_ret
     let error = Signer::resume_take_over(
         env_on(&world, &store, &router),
         identity,
-        &target.keys,
+        one_time_vault(),
         empty.clone(),
     )
     .await
@@ -342,7 +347,7 @@ async fn test_receiving_install_resumes_with_its_sealed_key_when_the_service_ret
     ));
 
     let mut signer =
-        Signer::resume_take_over(world.env(store), identity, &target.keys, empty.clone())
+        Signer::resume_take_over(world.env(store), identity, one_time_vault(), empty.clone())
             .await
             .unwrap();
     assert_eq!(

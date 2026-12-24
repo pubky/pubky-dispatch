@@ -117,14 +117,15 @@ pub(super) fn backup_refused(error: &SignerError) -> bool {
 /// Whether `error`, met restoring from a backup in the place of a key recovery pending on
 /// this store, may pass when the same call is made again, so that it is the error and the
 /// recovery is kept as it was (Dispatch spec 12.8): a read at the Homeserver or the
-/// service, which the recovery needs too, the identity key, a document from the network
-/// that doesn't verify, or the store failing in a way a retry may pass. The rest hold on
+/// service, which the recovery needs too, a key's vault, a document from the network that
+/// doesn't verify, or the store failing in a way a retry may pass. The rest hold on
 /// every call: the recovery answers them as its own survey's refusal, ending as it would with
 /// no backup ([`Signer::end_key_recovery`]).
 pub(super) fn backup_unknown(error: &SignerError) -> bool {
     match error {
         SignerError::Homeserver(_)
         | SignerError::Key(_)
+        | SignerError::HandoverKey(_)
         | SignerError::Dispatch(_)
         | SignerError::InvalidData(_)
         | SignerError::HandedOver { .. } => true,

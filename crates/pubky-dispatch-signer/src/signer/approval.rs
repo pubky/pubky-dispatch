@@ -237,6 +237,15 @@ impl AppReview {
         self.request.hash()
     }
 
+    /// The app request itself, when it asks for a hand-over: the app is to be the identity's new
+    /// signer, and [`Signer::hand_over_to`] takes this request once the app is current, on the
+    /// user's confirmation of the hand-over, which is no part of the app's approval (Dispatch
+    /// spec 12.8). `None` for any other app's.
+    pub fn hand_over_request(&self) -> Option<&SignedDoc> {
+        let asks = self.request.body().handover_key.is_some();
+        asks.then(|| self.request.signed())
+    }
+
     /// Capture the exact terms the review showed and the paths the user declined, for this
     /// request. Edits a host makes to the public fields for display don't change it.
     #[must_use]

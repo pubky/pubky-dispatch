@@ -120,8 +120,9 @@ pub fn hpke_info(recipient_identity: &[u8; 32], kid: &[u8; 8]) -> Vec<u8> {
     lp(&[labels::derive::HPKE.as_bytes(), recipient_identity, kid])
 }
 
-/// One recipient key an envelope is wrapped to: an app's current receive key, or its bundle
-/// key for a key bundle or a hand-over, or the identity's backup key (Dispatch wire 4.2).
+/// One recipient key an envelope is wrapped to: an app's current receive key, its bundle
+/// key for a key bundle, the one-time key of a hand-over, or the identity's backup key
+/// (Dispatch wire 4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recipient {
     kid: [u8; 8],
@@ -791,8 +792,8 @@ pub(crate) fn check_padding(padding: &[u8]) -> Result<()> {
 }
 
 /// Seal a framed JSON document to one key, `notify` 0: a key bundle to an app's bundle key
-/// (Dispatch wire 3.5), a hand-over part to the new signer's bundle key (3.12), a backup part
-/// to the identity's backup key (3.13). The recipient identity is the identity itself.
+/// (Dispatch wire 3.5), a hand-over part to the new signer's one-time key (3.12), a backup
+/// part to the identity's backup key (3.13). The recipient identity is the identity itself.
 ///
 /// # Errors
 ///
