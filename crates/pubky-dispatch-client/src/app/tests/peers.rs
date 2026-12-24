@@ -795,6 +795,40 @@ async fn test_peers_silent_senders_take_no_place_of_another() {
     assert_eq!(report.senders_awaited, 40);
 }
 
+/// More senders than may be asked at once need no request, as after a load with fresh copies of
+/// their documents. They leave their places to the others, who don't wait for the one who is
+/// asked and doesn't answer.
+#[tokio::test]
+async fn test_peers_senders_who_need_no_request_leave_their_places() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
+    let me = app.app_id();
+    let mut senders: Vec<Sender> = (0..2 * PEERS_ASKED_AT_ONCE)
+        .map(|n| Sender::new(&s.w, &format!("sender {n}")))
+        .collect();
+    senders.sort_unstable_by_key(Sender::pubky);
+    for sender in &senders {
+        sender.note(&s.w, me);
+    }
+    while app.receive(None).await.unwrap().more {}
+    for sender in &senders[1..] {
+        app.know(&sender.pubky()).await;
+    }
+    drop(app);
+    let (app, latent) = s.load_latent(store).await;
+    assert_eq!(app.senders_awaited(), senders.len());
+    *latent.silent.lock().unwrap() = [senders[0].pubky()].into();
+    let app = &tokio::sync::Mutex::new(app);
+    let mut driving = Box::pin(drive_peers(|turn| async move {
+        turn.run(&mut *app.lock().await).await
+    }));
+    for _ in 0..50 {
+        poll_pending(&mut driving);
+    }
+    assert_eq!(app.lock().await.senders_awaited(), 1);
+}
+
 /// The look-ups of recipients and those of senders share the places: one more of the first is
 /// one less of the second.
 #[tokio::test]

@@ -434,11 +434,18 @@ impl PeerTurn {
             let next = app.peer_step(&work, Some(answer)).await?;
             asks.extend(next.map(|ask| (work, ask)));
         }
-        for work in app.work_due() {
-            let first = app.peer_step(&work, None).await?;
-            asks.extend(first.map(|ask| (work, ask)));
+        // Some need no request any more and leave their places to others: each step takes its
+        // sender off the list, for a request or for good.
+        loop {
+            let due = app.work_due();
+            if due.is_empty() {
+                return Ok(asks);
+            }
+            for work in due {
+                let first = app.peer_step(&work, None).await?;
+                asks.extend(first.map(|ask| (work, ask)));
+            }
         }
-        Ok(asks)
     }
 }
 
