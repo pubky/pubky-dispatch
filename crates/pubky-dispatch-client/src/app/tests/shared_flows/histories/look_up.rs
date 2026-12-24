@@ -307,7 +307,54 @@ async fn test_history_lets_a_copy_go_that_a_file_accounts_for() {
                 .unwrap(),
             Moved::Listed(vec![name])
         );
-        // A later run compares a copy that stays again, and only that.
+        // A copy that stays is compared with a file once, until the app starts again.
+        assert_eq!(background(&s, &mut phone).await, 0);
+        let me = phone.app_id();
+        drop(phone);
+        let phone = App::load(s.env(), s.protocol.clone(), World::config(), me);
+        let mut phone = phone.await.unwrap();
+        // It has to list the history record's collection first, which it didn't have when it joined.
+        phone.receive(None).await.unwrap();
         assert_eq!(background(&s, &mut phone).await, usize::from(!goes));
+    }
+}
+
+/// A file that was compared with one copy is read again for a copy the app keeps later.
+#[tokio::test]
+async fn test_history_compares_a_later_copy_with_the_same_file() {
+    let (s, mut creator, mut phone, first) = Box::pin(delete_scoped_record()).await;
+    let collection = first.collection.clone();
+    let second = RecordTarget::new(collection.clone(), b"second");
+    let original = value(&["original"]);
+    creator
+        .put_record(&second, &original, vec![])
+        .await
+        .unwrap();
+    let (_, first_delete) = creator.record_op(&first, None, vec![]).await.unwrap();
+    let (_, second_delete) = creator.record_op(&second, None, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    let collections = vec![collection.clone(), history().collection];
+    *s.protocol.collections.lock().unwrap() = Some(collections);
+    phone.receive(None).await.unwrap();
+    let mut content = HistoryFile::default();
+    // The file has less than the app of the first record, and all of the second.
+    for (target, filed) in [(&first, value(&["other"])), (&second, original)] {
+        let key = phone.record_key(target).unwrap();
+        content.add(&collection.name, key, &filed).unwrap();
+    }
+    let name = put_stored(&s, &phone, StoredKind::File, &content.to_json().unwrap());
+    let root = put_index(&s, &phone, &[content.listed(name).unwrap()]);
+    name_root(&mut phone, root).await;
+    // The root and its page, then the file for each copy.
+    for (delete, tasks, stay) in [(first_delete, 3, 1), (second_delete, 1, 1)] {
+        s.w.dispatch
+            .app_op(&app_keys("creator"), delete)
+            .map(drop)
+            .unwrap();
+        phone.receive(None).await.unwrap();
+        assert_eq!(background(&s, &mut phone).await, tasks);
+        let copies = phone.records_needing_care(&collection.name).await.unwrap();
+        assert_eq!(copies.len(), stay);
+        assert_eq!(background(&s, &mut phone).await, 0);
     }
 }

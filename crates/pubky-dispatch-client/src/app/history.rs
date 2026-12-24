@@ -17,6 +17,7 @@ mod index;
 mod look_up;
 mod run;
 
+pub(super) use copies::ComparedCopies;
 pub(super) use index::{OpenIndexes, WithheldIndexes, clear_on_leave, judge};
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};

@@ -4,7 +4,7 @@
 //! do it without the app, and the app takes the answer. The state is on the device and at the
 //! Dispatch, so a run that ends anywhere loses nothing, and the next one goes on.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::history::{IndexPage, IndexRoot, StoredKind};
@@ -44,8 +44,6 @@ pub(super) struct At {
     asked: Option<[u8; 32]>,
     /// The roots opened, by name.
     roots: BTreeMap<[u8; 32], IndexRoot>,
-    /// The history files whose records were compared with the copies.
-    pub(super) compared: BTreeSet<[u8; 32]>,
 }
 
 impl HistoryRun {
@@ -314,7 +312,7 @@ impl App {
             Standing::None | Standing::Unreadable => Ok(Step::Done),
             Standing::Behind(root) => self.read_index(place, root, at).await,
             Standing::Whole(_) if index_only => Ok(Step::Done),
-            Standing::Whole(index) => self.compare_copies(place, &index, at).await,
+            Standing::Whole(index) => self.compare_copies(place, &index).await,
         }
     }
 
@@ -377,7 +375,7 @@ impl App {
         }
         let unread = if kind == StoredKind::File {
             // A file that can't be read leaves its copies, and the others go on.
-            self.let_copies_go(&place, opened, &mut run.at).await?;
+            self.let_copies_go(&place, opened).await?;
             Unread::default()
         } else {
             self.take_index_files(&place, kind, opened, &mut run.at)
