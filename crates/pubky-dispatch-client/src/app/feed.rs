@@ -5098,6 +5098,81 @@ mod tests {
     use crate::testing::Fault;
     use pubky_dispatch_core::records::DAY_MS;
 
+    /// The stub still binds the item when the app skips its contents (Dispatch spec
+    /// 13.6, Dispatch wire 6.3).
+    #[tokio::test]
+    async fn test_feed_skips_unknown_operations_conditions_and_transitions() {
+        use crate::app::tests::{START, app_keys};
+        use pubky_dispatch_core::chain::item_hash;
+        use pubky_dispatch_core::ident::Policy;
+        use pubky_dispatch_core::labels::sig;
+        use pubky_dispatch_core::ops::{BatchRef, OpBody};
+        use serde_json::{Value, json};
+
+        let world = World::new();
+        let mut app = world.join("reader").await;
+        let identity = world.alice.public();
+        let keys = app_keys("reader");
+        let batch = BatchRef {
+            id: [1; 16],
+            count: 1,
+        };
+        let collection = Collection::new("sample.items", Policy::new("sample-a", &["sample-a"]));
+        let (put, _) =
+            crate::app::records::record_put(&app.state, &collection, [2; 32], Some(b"{}"), None)
+                .unwrap();
+        let body = OpBody {
+            identity,
+            app_id: Some(app.app_id()),
+            generation: 1,
+            batch,
+            conditions: vec![],
+            kind: OpKind::RecordPut(put),
+        };
+        let mut write: Value = serde_json::from_slice(&body.to_json().unwrap()).unwrap();
+        let mut operation = write.clone();
+        operation["op"] = json!("later.put");
+        write["conditions"] = json!([{"later": {}}]);
+        let sign = |v: &Value| keys.sign_doc(sig::OP, &[&identity], serde_json::to_vec(v).unwrap());
+        let mut transition = ServiceTransition::Leave {
+            app_id: app.app_id(),
+            at: START,
+        }
+        .to_value();
+        transition["type"] = json!("later");
+        let service = SignedDoc::sign_bytes(
+            &world.dispatch.lock().service,
+            sig::SERVICE_OP,
+            &[&identity],
+            serde_json::to_vec(&transition).unwrap(),
+        );
+        let tip = world.dispatch.lock().tip;
+        let seq = tip.seq + 1;
+        for (item_type, item, batch) in [
+            (ItemType::Op, sign(&operation), Some(batch)),
+            (ItemType::Op, sign(&write), Some(batch)),
+            (ItemType::Service, service, None),
+        ] {
+            let hash = item_hash(item_type, &item.doc_bytes().unwrap());
+            let (stub, _) = tip.append(seq, START, item_type, hash, batch).unwrap();
+            let envelope = stub.open().unwrap();
+            let item = ChainItem {
+                seq,
+                stub,
+                item_type,
+                item,
+                proof: None,
+            };
+            let mut read = Read::new(Tx::new(&app.ns), None);
+            if item_type == ItemType::Op {
+                assert!(SignedOp::peek(&item.item).is_err());
+            }
+            let step = app.handle_chain(&item, &envelope, START, &mut read).await;
+            assert_eq!(step.unwrap(), Step::Pass);
+            assert!(read.tx.is_empty());
+        }
+    }
+
     #[tokio::test]
     async fn test_processed_copy_reservation_covers_release_before_settlement() {
         let world = World::new();
