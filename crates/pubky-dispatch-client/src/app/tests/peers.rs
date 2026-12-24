@@ -16,6 +16,7 @@ use super::flows::{denies, join_holding, manager_of};
 use super::moves::has;
 use super::shared_flows::ItemsProtocol;
 use super::*;
+use crate::app::directory::CopySource;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
     Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, MAX_UNVERIFIED_AGE_MS,
@@ -939,6 +940,74 @@ async fn test_peers_restored_app_is_caught_up_once_all_were_asked() {
         w.homeserver.set_down(false);
     }
     assert_eq!(woken, [Woken::Ready; 2]);
+}
+
+/// An app restored from a backup, whose feed shows a message of carol's, read to its end.
+async fn restored(w: &World) -> (App, Sender, u64) {
+    let mut app = w.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    let me = app.app_id();
+    drop(app);
+    let carol = Sender::new(w, "carol");
+    let seq = carol.note(w, me);
+    let mut app = App::restore(w.env(), w.protocol.clone(), World::config(), &backup)
+        .await
+        .unwrap();
+    while app.receive(None).await.unwrap().more {}
+    assert!(app.reconcile_mode() && app.awaits_first_answers());
+    (app, carol, seq)
+}
+
+/// A sender's Homeserver serves an older document than the app holds: no message can be judged
+/// by it, so it was asked in vain. It holds a restored app up for one request, and has it read
+/// again at once only that one time, however often and long it goes on.
+#[tokio::test]
+async fn test_peers_older_document_holds_a_restored_app_up_once() {
+    let w = World::new();
+    let (mut app, carol, seq) = restored(&w).await;
+    let older = w.homeserver.identity_doc(&carol.pubky()).unwrap();
+    carol.publish(&w, &[&carol.cert]);
+    let newer = w.homeserver.identity_doc(&carol.pubky()).unwrap();
+    app.observe_peer_copy(&carol.pubky(), newer.clone(), CopySource::Directory)
+        .await
+        .unwrap();
+    w.homeserver.publish(&older).unwrap();
+    drive(&mut app).await;
+    assert_eq!(app.feed_wait(1).wait().await, Woken::Ready);
+    for wait_ms in [0, 0, DOC_CACHE_MS] {
+        w.clock.advance_ms(wait_ms);
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(held(&report.events), [seq], "{:?}", report.events);
+        assert_eq!(report.senders_awaited, 1, "asked again all the same");
+        assert!(!app.awaits_first_answers());
+        drive(&mut app).await;
+        assert!(!app.peer_requests.to_judge(), "read again once");
+    }
+    w.homeserver.publish(&newer).unwrap();
+    app.receive(None).await.unwrap();
+    drive(&mut app).await;
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+}
+
+/// The device slept between the request and its answer. The document is too old to judge by,
+/// but its sender did answer: they are asked again, and a restored app waits for that.
+#[tokio::test]
+async fn test_peers_answer_after_a_sleep_is_not_a_failed_one() {
+    let w = World::new();
+    let (mut app, carol, seq) = restored(&w).await;
+    let (work, ask) = ask_of(&mut app, &carol).await;
+    let answer = ask.ask().await;
+    w.clock.advance_ms(DOC_CACHE_MS);
+    take(&mut app, &work, answer).await;
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(held(&report.events), [seq], "{:?}", report.events);
+    assert!(app.awaits_first_answers());
+    assert!(app.work_due().iter().all(|work| !work.unreached()));
+    drive(&mut app).await;
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+    assert!(!app.awaits_first_answers());
 }
 
 /// An answer that was taken counts until a read judged the message by it.
