@@ -1,5 +1,7 @@
 //! Claim reads (Dispatch wire 7.4.8), app revocation and voluntary departure (7.4.12).
 
+use std::collections::BTreeMap;
+
 use pubky_dispatch_core::{
     chain::{ProofBody, ProofState, ServiceTransition},
     enc::{unb64_array, zbase32_decode},
@@ -8,7 +10,11 @@ use pubky_dispatch_core::{
 };
 use serde_json::json;
 
-use super::{AccountOutcome, Answer, PageRead, Service, batch, store_error};
+use super::{
+    AccountOutcome, Answer, PageRead, Service, batch,
+    records::{Listed, PageQuery},
+    store_error,
+};
 use crate::{
     http::error::{ApiError, ErrorCode},
     keys::ServiceSigner,
@@ -39,7 +45,46 @@ fn temporary() -> ApiError {
     ApiError::unavailable("7.6: a temporary failure")
 }
 
+/// Only an own app holding `claims.read` reads claims (Dispatch wire 7.4.8).
+fn check_reader(reader: Option<&AppCert>) -> Result<(), ApiError> {
+    if reader.is_some_and(|cert| cert.has_permission(Permission::ClaimsRead)) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        ErrorCode::PermissionMissing,
+        "7.4.8: reading claims needs claims.read",
+    ))
+}
+
 impl Service {
+    /// `GET /v1/{id}/claims?after=&limit=` (Dispatch wire 7.4.8) under the lock, from an own app
+    /// holding `claims.read`: the views of the account's claims at the service time, but for
+    /// those that are due, whatever step 4's batch reached (Dispatch wire 7.3).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn list_claims(
+        &self,
+        txn: &mut AccountTxn,
+        signer: &ServiceSigner,
+        held: Option<&IdentityDoc>,
+        reader: Option<&AppCert>,
+        query: &BTreeMap<String, String>,
+        base_ms: u64,
+        time_ms: u64,
+    ) -> Result<AccountOutcome, ApiError> {
+        check_reader(reader)?;
+        let query = PageQuery::parse(query, self.limits.list_page, "7.4.8")?;
+        let apps = batch::load_apps(txn, held, time_ms)
+            .await
+            .map_err(|e| store_error(&e))?;
+        let listed = Listed::Claims {
+            apps: Box::new(apps),
+            base_ms,
+            max_claim_age_ms: self.limits.max_claim_age_ms,
+            time_ms,
+        };
+        self.list(txn, signer, query, listed).await
+    }
+
     /// `GET /v1/{id}/claims/{claim_key}`, from an own app holding `claims.read` (Dispatch wire
     /// 7.4.8): the claim view at the service time, under the lock. Its entries, none for a
     /// tombstone, are read once the lock is gone ([`ClaimRead`]), at the account generation and
@@ -55,12 +100,7 @@ impl Service {
         base_ms: u64,
         time_ms: u64,
     ) -> Result<AccountOutcome, ApiError> {
-        if !writer.is_some_and(|cert| cert.has_permission(Permission::ClaimsRead)) {
-            return Err(ApiError::new(
-                ErrorCode::PermissionMissing,
-                "7.4.8: reading claims needs claims.read",
-            ));
-        }
+        check_reader(writer)?;
         let claim_key = unb64_array::<32>(claim_key)
             .map_err(|_| ApiError::bad_request("7.4.8: a claim key is b64(32)"))?;
         let not_found = || ApiError::not_found("7.4.8: no such claim");

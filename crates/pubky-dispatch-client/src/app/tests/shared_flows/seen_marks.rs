@@ -423,8 +423,8 @@ async fn test_seen_marks_backup_holds_only_what_can_fit() {
     for (i, chunk) in many.chunks(20).enumerate() {
         put_marks(&mut reader, chunk, 1_000 + i * 10).await;
     }
-    // Every mark here takes at least 1,400 bytes as written, so 15,000 holds at most ten.
-    let (carried, incomplete) = crate::app::seen_marks::carry_within(&reader.reader(), 15_000)
+    // Every mark here takes at least 1,000 bytes as written, so 11,000 holds at most ten.
+    let (carried, incomplete) = crate::app::seen_marks::carry_within(&reader.reader(), 11_000)
         .await
         .unwrap();
     assert!(incomplete);

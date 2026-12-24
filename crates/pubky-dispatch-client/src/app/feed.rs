@@ -1605,6 +1605,7 @@ impl App {
             since_ms: self.now(),
             receipt,
             accepted_at_ms: entry.accepted_at,
+            sender: entry.sender,
         };
         tx.put(&key::held(entry.seq), &held)?;
         self.state.held.insert(entry.seq, held);
@@ -1639,7 +1640,8 @@ impl App {
     /// entry stored locally from the sequence the cursor follows, which a cooperative move
     /// continues, at a `seq` the cursor hasn't passed, which later reads meet again. Every
     /// item the page carries of a type this version reads is compared (Dispatch wire 7.5):
-    /// only that entry, with its original acceptance time and invitation hash, may stand there.
+    /// only that entry, with its original acceptance time, invitation hash and sender, may stand
+    /// there.
     /// Another entry, an `unreadable` or `missed` item, which take new `seq`s, or a chain
     /// item or stub at that `seq` means the service signed two histories (Dispatch spec 10.1,
     /// wire 7.4.4).
@@ -1659,6 +1661,7 @@ impl App {
                         stored.receipt.entry_id,
                         stored.accepted_at_ms,
                         stored.receipt.invite_code_hash,
+                        stored.sender,
                     ),
                 )
             })
@@ -1666,9 +1669,12 @@ impl App {
         page.items.iter().find_map(|item| {
             let seq = item.seq();
             let shown = match item {
-                FeedItem::Entry(entry) => {
-                    Some((entry.entry_id, entry.accepted_at, entry.invite_code_hash))
-                }
+                FeedItem::Entry(entry) => Some((
+                    entry.entry_id,
+                    entry.accepted_at,
+                    entry.invite_code_hash,
+                    entry.sender,
+                )),
                 _ => None,
             };
             let held = self.state.held.get(&seq).map(|held| {
@@ -1676,6 +1682,7 @@ impl App {
                     held.receipt.entry_id,
                     held.accepted_at_ms,
                     held.receipt.invite_code_hash,
+                    held.sender,
                 )
             });
             let differs = held

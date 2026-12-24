@@ -4,6 +4,7 @@
 mod alarm_ends;
 mod awaiting_key;
 mod claim_evidence;
+mod claim_list;
 mod consumed;
 mod feed_wait;
 mod flows;
@@ -33,6 +34,7 @@ mod sender_key;
 mod service_time;
 mod shared_flows;
 mod store_failures;
+mod undecided;
 mod unverified;
 mod uploads;
 mod waiting;

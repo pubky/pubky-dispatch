@@ -513,10 +513,12 @@ impl WaitingOut {
         }
         // Local custody may end ahead of the cursor. While both copies are present,
         // they must describe the same observation.
-        let disagrees = |generation, seq, receipt, accepted_at| {
+        let disagrees = |generation, seq, receipt, accepted_at, sender| {
             generation == backup.cursor.generation
                 && held.get(&seq).is_some_and(|observation| {
-                    observation.receipt != receipt || observation.accepted_at_ms != accepted_at
+                    observation.receipt != receipt
+                        || observation.accepted_at_ms != accepted_at
+                        || observation.sender != sender
                 })
         };
         let layered = backup.beyond_cursor.iter().flat_map(|layer| &layer.parked);
@@ -526,11 +528,12 @@ impl WaitingOut {
                 entry.seq,
                 entry.receipt,
                 entry.accepted_at_ms,
+                entry.sender,
             )
         }) || self.notices.iter().any(|notice| {
             matches!(&notice.duty,
-                Duty::StoredEntryDropped { seq, generation, receipt, accepted_at_ms, .. }
-                if disagrees(*generation, *seq, *receipt, *accepted_at_ms))
+                Duty::StoredEntryDropped { seq, generation, receipt, accepted_at_ms, sender, .. }
+                if disagrees(*generation, *seq, *receipt, *accepted_at_ms, *sender))
         }) {
             return Err(super::corrupt());
         }
