@@ -22,9 +22,9 @@ use pubky_dispatch_core::envelope::{Recipient, seal_framed};
 use pubky_dispatch_core::labels::sig;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
-    ACCOUNT_OBSERVATION_VALIDITY_MS, AppCert, AppRecord, AppRecordBody, DEFAULT_CERT_LIFETIME_MS,
-    IDENTITY_PATH, IdentityDoc, Limits, RenewedCert, SIGNER_BACKUP_PATH, SignerBackup,
-    SignerHandover, SignerRecords,
+    ACCOUNT_OBSERVATION_VALIDITY_MS, AppCert, AppCertBody, AppRecord, AppRecordBody,
+    DEFAULT_CERT_LIFETIME_MS, IDENTITY_PATH, IdentityDoc, Limits, RenewedCert, SIGNER_BACKUP_PATH,
+    SignerBackup, SignerHandover, SignerRecords, SuiteKey,
 };
 use pubky_dispatch_signer::state::SCHEMA_VERSION;
 use pubky_dispatch_signer::{
@@ -717,11 +717,41 @@ async fn test_later_version_backup_stops_the_renewal_of_a_provider_loss() {
 /// The Dispatch permission a later version of the signer gave.
 const LATER_PERMISSION: &str = "claims.admin";
 
+/// What a certificate of a later version of the signer holds and this one doesn't write.
+#[derive(Clone, Copy, Debug)]
+enum Later {
+    Permission,
+    SuiteKeys,
+}
+
+impl Later {
+    /// Add it to `body`.
+    fn add_to(self, body: &mut AppCertBody) {
+        match self {
+            Self::Permission => body.permissions.push(LATER_PERMISSION.into()),
+            Self::SuiteKeys => {
+                body.suite_keys = Some(vec![SuiteKey {
+                    suite: 2,
+                    key: vec![7; 32],
+                }]);
+            }
+        }
+    }
+
+    /// The permissions the alert names for it.
+    fn unknown_permissions(self) -> Vec<String> {
+        match self {
+            Self::Permission => vec![LATER_PERMISSION.into()],
+            Self::SuiteKeys => Vec::new(),
+        }
+    }
+}
+
 /// An app with a certificate a later version of the signer issued, beside an ordinary one.
 struct LaterCert {
     signer: Signer,
     store: Arc<MemoryStore>,
-    /// The app whose certificate names [`LATER_PERMISSION`].
+    /// The app a later version renewed.
     app: App,
     /// That certificate, listed, delivered with the app's record and in the backup.
     cert: AppCert,
@@ -730,8 +760,8 @@ struct LaterCert {
 }
 
 /// Two apps joined, then the first one renewed by a later version of this signer, on the same
-/// records: its certificate also names [`LATER_PERMISSION`]. The app has taken it.
-async fn later_certificate(world: &World) -> LaterCert {
+/// records: its certificate also holds `later`. The app has taken it.
+async fn later_certificate(world: &World, later: Later) -> LaterCert {
     let (mut signer, store) = world.enrolled().await;
     let (app, old) = joined(world, &mut signer, 3).await;
     let (other, other_cert) = joined(world, &mut signer, 23).await;
@@ -740,7 +770,7 @@ async fn later_certificate(world: &World) -> LaterCert {
     let now = world.clock.now_ms();
 
     let mut body = old.body().clone();
-    body.permissions.push(LATER_PERMISSION.into());
+    later.add_to(&mut body);
     body.issued_at = now;
     body.expires_at = now + DEFAULT_CERT_LIFETIME_MS;
     let signed = world
@@ -860,7 +890,13 @@ async fn assert_renewals_refused(world: &World, signer: &mut Signer, app: &App) 
 }
 
 #[tokio::test]
-async fn test_later_version_permission_holds_back_the_renewal_of_its_app_only() {
+async fn test_later_version_certificate_holds_back_the_renewal_of_its_app_only() {
+    for later in [Later::Permission, Later::SuiteKeys] {
+        holds_back_the_renewal_of_its_app_only(later).await;
+    }
+}
+
+async fn holds_back_the_renewal_of_its_app_only(later: Later) {
     let world = World::new();
     let LaterCert {
         mut signer,
@@ -868,7 +904,7 @@ async fn test_later_version_permission_holds_back_the_renewal_of_its_app_only() 
         app,
         cert,
         other,
-    } = later_certificate(&world).await;
+    } = later_certificate(&world, later).await;
     let (id, other_id) = (app.keys.app_id_bytes(), other.keys.app_id_bytes());
     assert_carried(&world, &signer, &cert);
     assert_renewals_refused(&world, &mut signer, &app).await;
@@ -889,7 +925,7 @@ async fn test_later_version_permission_holds_back_the_renewal_of_its_app_only() 
     let skipped = Alert::RenewalSkipped {
         app_id: id,
         reason: RenewalSkip::WrittenByLaterVersion {
-            permissions: vec![LATER_PERMISSION.into()],
+            permissions: later.unknown_permissions(),
         },
     };
     assert!(signer.alerts().contains(&skipped), "{:?}", signer.alerts());
@@ -929,7 +965,7 @@ async fn test_later_version_permission_is_carried_through_every_restore() {
             app,
             cert,
             other: _other,
-        } = later_certificate(&world).await;
+        } = later_certificate(&world, Later::Permission).await;
         drop(signer);
         let store = empty();
         let confirmed: pubky_dispatch_signer::RestoreConfirmed = if backup == "missing" {
@@ -960,7 +996,7 @@ async fn test_later_version_permission_is_carried_through_a_hand_over() {
         app,
         cert,
         other: _other,
-    } = later_certificate(&world).await;
+    } = later_certificate(&world, Later::Permission).await;
     old.hand_over_to(&asks(&app.keys), confirmed())
         .await
         .unwrap();
