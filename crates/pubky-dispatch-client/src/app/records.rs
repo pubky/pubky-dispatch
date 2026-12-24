@@ -4627,8 +4627,18 @@ impl App {
         if let Some(owner) = self.protocols.of_collection(&write.collection.name)
             && self.may_tell(&owner.name)
         {
-            self.take_write(write, false, None, Some((due, &mut selected)), tx)
+            let (key, shown) = (write.key, write.observation);
+            let taken = self
+                .take_write(write, false, None, Some((due, &mut selected)), tx)
                 .await?;
+            // The write is one a view covering the key's uploads shows
+            // ([`App::current_put_back_write`]), so what the view says of them is held with
+            // it, as for every view taken ([`App::judge_view`]).
+            if let ObservationSource::View { divergent, .. } = shown
+                && !matches!(taken, Taken::Waits | Taken::Historical(_))
+            {
+                self.note_view_divergence(&key, divergent, tx).await?;
+            }
         }
         Ok(selected)
     }

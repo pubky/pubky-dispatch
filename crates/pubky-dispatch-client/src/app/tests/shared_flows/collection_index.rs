@@ -605,6 +605,64 @@ async fn test_records_needing_care_rejects_bad_rows() {
     }
 }
 
+/// A put-back whose delete has a live successor takes the successor from the record's view.
+/// The record had divergent uploads as far as the app knew (`before`), and the view shows it
+/// so or not (`shown`): the record's flag, its event and the list go by the view.
+async fn put_back_takes_a_live_successor(before: bool, shown: bool) {
+    let (s, mut writer, mut reader, target) = Box::pin(delete_scoped_record()).await;
+    Box::pin(observe_deletion(
+        &s,
+        &mut writer,
+        &mut reader,
+        &target,
+        true,
+    ))
+    .await;
+    let hold = reader.state.put_backs.values().next().unwrap().clone();
+    let key = hold.observation.key;
+    if before {
+        let mut tx = reader.tx().unwrap();
+        reader.note_divergent(&key, true, &mut tx).await.unwrap();
+        reader.commit(tx).await.unwrap();
+    }
+    reader.take_events();
+    let mut third = join_scoped(&s, "desktop", &["sample-a", "sample-c"]).await;
+    third.read_record_fresh(&target).await.unwrap();
+    third
+        .put_record(&target, &value(&["original"]), vec![])
+        .await
+        .unwrap();
+    if shown {
+        s.w.dispatch
+            .make_divergent(writer.app_id(), key, [2; 32])
+            .unwrap();
+    }
+    Box::pin(reader.try_put_back(hold)).await.unwrap();
+    let held = reader.shared_record(&key).await.unwrap().unwrap();
+    assert!(held.content.value().is_some(), "{held:?}");
+    let listed = needing_care(&reader, &target.collection).await;
+    assert_eq!(held.divergent, shown);
+    assert_eq!(listed, if shown { vec![key] } else { vec![] });
+    let told = reader
+        .take_events()
+        .iter()
+        .filter(|event| matches!(event, AppEvent::RecordDivergent { key: k, .. } if *k == key))
+        .count();
+    assert_eq!(told, usize::from(shown && !before));
+}
+
+#[tokio::test]
+async fn test_records_needing_care_leave_with_the_mark_a_put_back_view_ends() {
+    Box::pin(put_back_takes_a_live_successor(true, false)).await;
+    Box::pin(put_back_takes_a_live_successor(false, false)).await;
+}
+
+#[tokio::test]
+async fn test_records_needing_care_take_the_mark_a_put_back_view_shows() {
+    Box::pin(put_back_takes_a_live_successor(false, true)).await;
+    Box::pin(put_back_takes_a_live_successor(true, true)).await;
+}
+
 /// A record whose key arrives late needs care until the write that opens is observed, also
 /// across a load, a restore in place and one from a backup.
 #[tokio::test]
