@@ -47,6 +47,7 @@ mod held_cursor;
 mod identity;
 mod kept;
 mod keys;
+mod lane;
 mod next_body;
 mod order;
 mod own_record;
@@ -146,7 +147,7 @@ pub use claims::{
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{
     DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, IdentityLookup, Initiator,
-    LookedUpRecipient, MayAct, PEER_DELIVERY_MS, PeerIdentity,
+    MayAct, PEER_DELIVERY_MS, PeerIdentity,
 };
 pub use records::{
     Collection, CollectionListed, CurrentCollection, FlaggedWrite, KeptOp, KeptReason,
@@ -155,14 +156,13 @@ pub use records::{
 };
 pub use send::{
     AppendDecision, Delivery, DeliveryOrigin, DeliveryView, MAX_APPEND_RECORDS,
-    MAX_CARRIED_OUTBOX_BYTES, OUTBOX_TRIES_PER_FLUSH, OutboxDelivery, OutboxReport,
-    OutgoingMessage, QueuedMessage, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage,
-    SignedMessage, UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_TRIES,
-    UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
+    MAX_CARRIED_OUTBOX_BYTES, OutboxDelivery, OutboxReport, OutgoingMessage, QueuedMessage,
+    ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage, SignedMessage, UNDELIVERABLE_MAX_MS,
+    UNDELIVERABLE_MS, UNDELIVERABLE_TRIES, UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
@@ -242,16 +242,13 @@ pub struct AppConfig {
     /// - [`App::receive`]'s looping steps start no further request, each after its first,
     ///   and the read says [`ReceiveReport::more`], what is left kept for the next read;
     /// - [`App::update_record`] tries no further write;
-    /// - [`App::flush_outbox`] starts no further unit after its first, and says
-    ///   [`OutboxReport::more`];
     /// - [`App::list_collection`] and [`App::list_collections`] ask for no further page
     ///   after their first, and [`App::peek`] reads no further page.
     ///
     /// Each in-flight HTTP send has its own timeout. [`App::submit_batch`] bounds its
-    /// work by the calls it makes. One message's delivery round ([`App::send`],
-    /// [`App::resend`], [`App::flush_message`]) checks elapsed time before retrying a
-    /// stale key, delivering a needed identity or rereading after an unverified answer. A signed
-    /// timestamp correction can add an HTTP send within a call.
+    /// work by the calls it makes, and so does a call that sends messages
+    /// ([`App::flush_outbox`]). A signed timestamp correction can add an HTTP send within a
+    /// call.
     pub call_budget_ms: u64,
 }
 
@@ -271,11 +268,6 @@ impl CallBudget {
     /// Whether the call has spent its budget at `now_ms`: it starts no further request.
     pub(crate) fn spent(&self, now_ms: u64) -> bool {
         now_ms.saturating_sub(self.began_ms) >= self.budget_ms
-    }
-
-    /// Don't count `ms` of the time since the call began.
-    fn leave_out(&mut self, ms: u64) {
-        self.began_ms = self.began_ms.saturating_add(ms);
     }
 }
 
@@ -981,11 +973,8 @@ pub struct App {
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
-    /// The recipients just looked up, with whether their `identity.json` couldn't be read from
-    /// their Homeservers: a send doesn't read such a one again, and there is no other lookup,
-    /// while the [`LookedUpRecipient`] is held, by the flush under way or by the host. So it
-    /// ends with a call dropped midway too.
-    looked_up: Vec<Weak<directory::LookedUp>>,
+    /// What is to be sent, and the lanes it goes in (`lane.rs`). In memory only.
+    lanes: lane::Lanes,
     /// The identities whose `identity.json` the public call under way couldn't read from their
     /// Homeservers, which it asks no second time ([`App::begin_reads`]).
     failed_reads: directory::FailedReads,
@@ -1395,7 +1384,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
-                looked_up: Vec::new(),
+                lanes: lane::Lanes::default(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: peer::PeerRequests::default(),
                 reads_begun: 0,
@@ -1613,7 +1602,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
-                looked_up: Vec::new(),
+                lanes: lane::Lanes::default(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: peer::PeerRequests::default(),
                 reads_begun: 0,
@@ -3624,7 +3613,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
-                looked_up: Vec::new(),
+                lanes: lane::Lanes::default(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: peer::PeerRequests::default(),
                 reads_begun: 0,

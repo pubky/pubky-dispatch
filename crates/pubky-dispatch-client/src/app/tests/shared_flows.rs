@@ -1421,14 +1421,13 @@ async fn test_send_own_identity_goes_to_recent_peers_after_a_removal() {
 #[tokio::test]
 async fn test_pause_before_the_own_identity_goes_to_recent_peers() {
     // The delivery owed is all the loaded app has to send: it meets the pause as any write
-    // does, and the delivery isn't counted as judged.
+    // does, and the delivery stays owed.
     let s = Setup::new();
     let phone = s.join("phone").await.app_id();
     let mut app = s.join("wallet").await;
     app.send(s.note("hello")).await.unwrap();
     app.receive(None).await.unwrap();
     let me = app.app_id();
-    let ns = crate::store::client_namespace(&me);
     remove_app(&s, phone);
     other_copy_registers(&s.w.dispatch, &app.cert().clone(), 1);
     drop(app);
@@ -1436,7 +1435,6 @@ async fn test_pause_before_the_own_identity_goes_to_recent_peers() {
         .await
         .unwrap();
     app.refresh_identity().await.unwrap();
-    let judged = s.w.store.get(&ns, b"peers_doc").unwrap();
     s.peer.lock().requests.clear();
     assert_eq!(
         *app.flush_outbox().await.unwrap_err().unkept(),
@@ -1444,7 +1442,7 @@ async fn test_pause_before_the_own_identity_goes_to_recent_peers() {
     );
     assert_eq!(app.pause().map(|pause| pause.n), Some(1));
     assert!(s.peer.routes().is_empty(), "{:?}", s.peer.routes());
-    assert_eq!(s.w.store.get(&ns, b"peers_doc").unwrap(), judged);
+    assert!(app.owes_identity(&s.w.bob.public()).await.unwrap());
 }
 
 #[tokio::test]
@@ -17488,18 +17486,11 @@ async fn test_send_two_slow_failing_peers_dont_starve_the_others() {
         })
     });
     app.refresh_identity().await.unwrap();
-    let mut flushes = 0;
-    loop {
-        flushes += 1;
-        if !app.flush_outbox().await.unwrap().more {
-            break;
-        }
-        assert!(flushes < 10, "the loop settles");
-    }
+    app.flush_outbox().await.unwrap();
     let held = s.peer.lock().peers.get(&s.w.alice.public()).cloned();
     assert!(
         held.is_some_and(|held| held.version() == doc.version()),
-        "the healthy Dispatch has the removal after {flushes} flushes"
+        "the healthy Dispatch has the removal"
     );
 }
 

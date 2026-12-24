@@ -10,7 +10,7 @@ use std::time::Duration;
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{AppCert, IdentityDoc, ListedApp};
 
-use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, received};
+use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, queue_to, received};
 use super::moves::has;
 use super::*;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
@@ -111,6 +111,16 @@ async fn ask_of(app: &mut App, sender: &Sender) -> (PeerWork, PeerAsk) {
     let work = work.expect("the sender is awaited").clone();
     let ask = app.peer_step(&work, None).await.unwrap().expect("an ask");
     (work, ask)
+}
+
+/// The lane of a message to `contact`, and its first ask.
+async fn lane_of(s: &Setup, app: &mut App, contact: &Sender) -> (PeerWork, PeerAsk) {
+    let ids = queue_to(s, app, &[contact.pubky()]).await;
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    let due = app.work_due();
+    let lane = due.last().expect("its lane is due").clone();
+    let ask = app.peer_step(&lane, None).await.unwrap().expect("an ask");
+    (lane, ask)
 }
 
 async fn take(app: &mut App, work: &PeerWork, answer: PeerAnswer) {
@@ -265,8 +275,8 @@ async fn test_peers_driver_ends_with_a_failed_turn() {
     assert_eq!(app.work_due().len(), 1);
 }
 
-/// Two messages of one sender make one request, and one who is also a recipient is asked once
-/// for both, whichever wants it first.
+/// Two messages of one sender make one request, and one who is also written to is asked once for
+/// both, whichever wants it first.
 #[tokio::test]
 async fn test_peers_one_request_for_all_who_want_it() {
     let s = Setup::new(false);
@@ -277,20 +287,30 @@ async fn test_peers_one_request_for_all_who_want_it() {
     let report = app.receive(None).await.unwrap();
     assert_eq!(report.senders_awaited, 1);
     let (work, ask) = ask_of(&mut app, &carol).await;
-    let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
+    let (lane, lookup) = lane_of(&s, &mut app, &carol).await;
     let (answer, looked_up) = tokio::join!(ask.ask(), lookup.ask());
     take(&mut app, &work, answer).await;
-    let _ = app.take_recipient(looked_up).await.unwrap();
+    assert!(
+        app.peer_step(&lane, Some(looked_up))
+            .await
+            .unwrap()
+            .is_some()
+    );
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), seqs);
     assert_eq!(s.reads_of(&carol.pubky()), 1);
 
     let seq = dave.note(&s.w, me);
-    let lookup = app.recipient_lookup(&dave.pubky()).await.unwrap().unwrap();
+    let (lane, lookup) = lane_of(&s, &mut app, &dave).await;
     let report = app.receive(None).await.unwrap();
     assert_eq!(report.senders_awaited, 1);
-    assert!(app.work_due().is_empty(), "it is being asked");
-    let _ = app.take_recipient(lookup.ask().await).await.unwrap();
+    let due = app.work_due();
+    assert!(
+        due.iter().all(|work| work.contact() != dave.pubky()),
+        "it is being asked"
+    );
+    let answer = lookup.ask().await;
+    assert!(app.peer_step(&lane, Some(answer)).await.unwrap().is_some());
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [seq]);
     assert_eq!(s.reads_of(&dave.pubky()), 1);
@@ -384,14 +404,13 @@ async fn test_peers_answer_older_than_the_message_drops_nothing() {
     let carol = Sender::new(&s.w, "carol");
     app.know(&carol.pubky()).await;
     s.w.clock.advance_ms(DOC_CACHE_MS);
-    let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
-    let answer = lookup.ask().await;
+    let read = app.ask_identity(&carol.pubky()).await;
     s.w.clock.advance_ms(1_000);
     let renewed = carol.renewed(&s.w);
     let seq = carol.note_under(&s.w, &renewed, app.app_id());
     let report = app.receive(None).await.unwrap();
     assert_eq!(held(&report.events), [seq]);
-    let _ = app.take_recipient(answer).await.unwrap();
+    app.take_identity(&read).await.unwrap();
     let report = app.receive(None).await.unwrap();
     assert_eq!(held(&report.events), [seq], "{:?}", report.events);
     assert_eq!(report.senders_awaited, 1);
@@ -641,23 +660,34 @@ async fn test_peers_silent_senders_take_no_place_of_another() {
     assert_eq!(report.senders_awaited, 40);
 }
 
-/// The look-ups of recipients and those of senders share the places: one more of the first is
-/// one less of the second.
+/// Contacts written to and senders each have places of their own, and a message the host sends by
+/// itself needs none.
 #[tokio::test]
-async fn test_peers_recipients_and_senders_share_the_places() {
+async fn test_peers_contacts_and_senders_have_their_own_places() {
     let s = Setup::new(false);
     let (mut app, _) = latent_app(&s).await;
     let me = app.app_id();
+    let mut to = Vec::new();
     for n in 0..40 {
         Sender::new(&s.w, &format!("sender {n}")).note(&s.w, me);
+        to.push(Sender::new(&s.w, &format!("contact {n}")).pubky());
     }
     assert_eq!(app.receive(None).await.unwrap().senders_awaited, 40);
     assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE);
-    let recipient = Sender::new(&s.w, "recipient").pubky();
-    let ask = app.recipient_lookup(&recipient).await.unwrap();
-    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE - 1);
-    drop(ask);
-    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE);
+    let ids = queue_to(&s, &mut app, &to).await;
+    app.flush_outbox_apart().await.unwrap();
+    assert_eq!(app.work_due().len(), 2 * PEERS_ASKED_AT_ONCE);
+    let mut asks = Vec::new();
+    for work in app.work_due() {
+        asks.push(app.peer_step(&work, None).await.unwrap().expect("an ask"));
+    }
+    assert!(app.work_due().is_empty());
+    for id in &ids {
+        app.flush_message_apart(id).await.unwrap();
+    }
+    assert_eq!(app.work_due().len(), 40 - PEERS_ASKED_AT_ONCE);
+    asks.pop();
+    assert_eq!(app.work_due().len(), 41 - PEERS_ASKED_AT_ONCE);
 }
 
 /// One call that reads twice tells the events of both reads, each once, and ends where the

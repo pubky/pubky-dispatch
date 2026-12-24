@@ -11,6 +11,7 @@ mod forget;
 mod held_cursor;
 mod held_reads;
 mod kept_status;
+mod lanes;
 pub(crate) mod moves;
 mod not_registered;
 mod order_model;
@@ -492,8 +493,8 @@ impl World {
 impl App {
     /// Hold a fresh copy of `pubky`'s document, so a read of the feed judges its messages.
     pub(crate) async fn know(&mut self, pubky: &[u8; 32]) {
-        let answer = self.ask_identity(pubky).ask().await;
-        self.take_identity(&answer.read).await.unwrap();
+        let read = self.ask_identity(pubky).await;
+        self.take_identity(&read).await.unwrap();
     }
 
     /// [`App::receive`] as a host calls it that had bob asked before: bob is who writes to the
@@ -504,8 +505,8 @@ impl App {
     ) -> Result<super::ReceiveReport, super::AppError> {
         let bob = identity("bob").public();
         if self.read_is_due(&bob).await.unwrap_or(false) {
-            let answer = self.ask_identity(&bob).ask().await;
-            let _ = self.take_identity(&answer.read).await;
+            let read = self.ask_identity(&bob).await;
+            let _ = self.take_identity(&read).await;
         }
         self.receive(wait).await
     }

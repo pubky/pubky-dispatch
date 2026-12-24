@@ -5339,7 +5339,7 @@ async fn test_outbox_crash_after_the_append_keeps_the_envelope_sent() {
 
 /// The commit of the acceptance takes the message out of the outbox (Dispatch spec 11): a
 /// crash at it or any later commit of the flush leaves the message accepted, with nothing
-/// of it queued, and the flush that goes on with the pass neither lists nor sends it.
+/// of it queued, and the next flush neither lists nor sends it.
 #[tokio::test]
 async fn test_outbox_crash_after_the_acceptance_leaves_nothing_queued() {
     let protocol = ApiProtocol::new(Mode::Plain);
@@ -5388,7 +5388,7 @@ async fn test_outbox_crash_after_the_acceptance_leaves_nothing_queued() {
         let alice = p.alice.identity().public();
         assert_eq!(p.bob.dispatch().entries_from(&alice), 1, "commit {n}");
     }
-    assert!(accepted > 1, "stopped at the acceptance and after it");
+    assert!(accepted > 0, "stopped at the acceptance");
 }
 
 /// A try whose answer was lost may have been accepted: withdrawing the message then tells
@@ -6347,22 +6347,30 @@ async fn test_backup_outbox_window_ends_at_its_deadline() {
     assert!(!tried_at_the_deadline(1).await, "past it, it doesn't");
 }
 
-/// Bob's Dispatch, doing `then` once it has answered a read of bob's directory: a step of a
-/// message's try after the try took its service time, in a flush too, which reads the
-/// recipients' `identity.json` before its tries.
-struct AfterDirectory {
+/// A person's Dispatch, doing `then` once it has answered the first request to `route`.
+struct AfterRequest {
     inner: Arc<dyn Transport>,
+    route: &'static str,
     then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-impl AfterDirectory {
-    fn at_bobs(p: &Pair, then: impl FnOnce() + Send + 'static) -> Arc<Self> {
+impl AfterRequest {
+    /// `route` as `"METHOD /last-part"`.
+    fn of(
+        p: &Pair,
+        person: &TestSigner,
+        route: &'static str,
+        then: impl FnOnce() + Send + 'static,
+    ) -> Arc<Self> {
         let transport = Arc::new(Self {
-            inner: p.bob.dispatch().transport(),
+            inner: person.dispatch().transport(),
+            route,
             then: Mutex::new(Some(Box::new(then))),
         });
-        p.router
-            .add(BOB_ORIGIN, Arc::clone(&transport) as Arc<dyn Transport>);
+        p.router.add(
+            person.origin(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+        );
         transport
     }
 
@@ -6371,7 +6379,7 @@ impl AfterDirectory {
     }
 }
 
-impl Transport for AfterDirectory {
+impl Transport for AfterRequest {
     fn send(
         &self,
         request: crate::transport::Request,
@@ -6380,10 +6388,11 @@ impl Transport for AfterDirectory {
         Result<crate::transport::Response, crate::transport::TransportError>,
     > {
         Box::pin(async move {
-            let directory =
-                request.method == "GET" && request.path_and_query.ends_with("/directory");
+            let path = request.path_and_query.split('?').next().unwrap_or_default();
+            let last = path.rsplit('/').next().unwrap_or_default();
+            let is_it = self.route == format!("{} /{last}", request.method);
             let answer = self.inner.send(request).await;
-            if directory && let Some(then) = self.then.lock().unwrap().take() {
+            if is_it && let Some(then) = self.then.lock().unwrap().take() {
                 then();
             }
             answer
@@ -6412,7 +6421,9 @@ async fn test_backup_replay_deadline_is_checked_after_recipient_preparation() {
         let bob = p.bob.identity().public();
         let reads = p.bob.homeserver().identity_reads(&bob);
         let clock = p.clock.clone();
-        let directory = AfterDirectory::at_bobs(&p, move || clock.advance_ms(elapsed));
+        let directory = AfterRequest::of(&p, &p.bob, "GET /directory", move || {
+            clock.advance_ms(elapsed);
+        });
         let from = p.router.log().len();
         let report = restored.flush_outbox().await.unwrap();
         assert!(directory.done());
@@ -6516,6 +6527,15 @@ async fn test_backup_replay_deadline_is_checked_before_timestamp_retry() {
     }
 }
 
+/// `409 identity_needed` to an append: it goes again once the own `identity.json` went.
+fn identity_needed() -> Fault {
+    Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::IdentityNeeded,
+        current: json!({"version": null}),
+    }
+}
+
 #[tokio::test]
 async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_device() {
     struct Behind(Arc<crate::clock::TestClock>);
@@ -6548,10 +6568,14 @@ async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_de
         let bob = p.bob.identity().public();
         let reads = p.bob.homeserver().identity_reads(&bob);
         let clock = p.clock.clone();
-        let directory = AfterDirectory::at_bobs(&p, move || clock.advance_ms(elapsed));
+        // The time passes after the sample of it: with the first append, which is refused.
+        p.bob.dispatch().fail_next(identity_needed());
+        let refused = AfterRequest::of(&p, &p.bob, "POST /inbox", move || {
+            clock.advance_ms(elapsed);
+        });
         let from = p.router.log().len();
         let report = restored.flush_outbox().await.unwrap();
-        assert!(directory.done());
+        assert!(refused.done());
         assert_eq!(p.bob.homeserver().identity_reads(&bob), reads + 1);
         assert_eq!(p.clock.now_ms(), deadline - 1 + elapsed);
         assert_eq!(restored.now(), deadline - 1 + elapsed - 2 * MINUTE);
@@ -6568,10 +6592,13 @@ async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_de
             .filter(|line| line.contains("/inbox"))
             .count();
         if elapsed == 1 {
-            assert_eq!(appends, 1, "the advancing service sample permits equality");
+            assert_eq!(appends, 2, "the advancing service sample permits equality");
             assert_eq!(report.done, vec![signed.msg_id().to_owned()]);
         } else {
-            assert_eq!(appends, 0, "the verified sample advances with preparation");
+            assert_eq!(
+                appends, 1,
+                "the verified sample advances between the appends"
+            );
             assert_eq!(report.unknown, vec![signed.msg_id().to_owned()]);
         }
     }
@@ -6600,10 +6627,18 @@ async fn test_backup_replay_waits_after_a_clock_jump_and_reopens_with_a_fresh_sa
         .unwrap();
     p.clock.set_ms(deadline - 10);
     device.set_ms(deadline - 10 - 2 * MINUTE);
-    let stepped = device.clone();
-    let directory = AfterDirectory::at_bobs(&p, move || stepped.set_ms(stepped.now_ms() - 2));
+    // The jump leaves the sample no age, and the own Dispatch gives no other one.
+    let (stepped, own) = (device.clone(), Arc::clone(p.alice.dispatch()));
+    p.bob.dispatch().fail_next(identity_needed());
+    let refused = AfterRequest::of(&p, &p.bob, "POST /inbox", move || {
+        stepped.set_ms(stepped.now_ms() - 2);
+        own.fail_next(Fault::Unreachable {
+            path: "feed".into(),
+            after: 0,
+        });
+    });
     let report = restored.flush_outbox().await.unwrap();
-    assert!(directory.done());
+    assert!(refused.done());
     assert_eq!(device.now_ms(), deadline - 12 - 2 * MINUTE);
     assert!(report.done.is_empty() && report.unknown.is_empty());
     assert_eq!(
@@ -7092,17 +7127,16 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
     );
 
     // Own Dispatch unreachable: the restored wallet cannot fetch fresh trusted time.
-    for _ in 0..2 {
-        p.alice.dispatch().fail_next(Fault::Unreachable {
-            path: String::new(),
-            after: 0,
-        });
-    }
+    p.alice.dispatch().fail_next(Fault::Unreachable {
+        path: String::new(),
+        after: 0,
+    });
+    let from = p.router.log().len();
     let report = restored.flush_outbox().await.unwrap();
-    assert!(
-        p.alice.dispatch().lock().faults.is_empty(),
-        "each replay-bounded delivery attempted one fresh_service_time read"
-    );
+    assert!(p.alice.dispatch().lock().faults.is_empty());
+    let log = p.router.log()[from..].to_vec();
+    let asked = log.iter().filter(|line| line.contains(DISPATCH_ORIGIN));
+    assert_eq!(asked.count(), 1, "one read for all of them: {log:?}");
     shop.receive_and_look_up(None).await.unwrap();
     assert!(
         report.done.is_empty() && report.unknown.is_empty(),
@@ -7159,13 +7193,13 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
         .await
         .unwrap();
     release_held(&mut refused, "sample").await;
-    // `fresh` was never tried, so it goes first, and its read already proves the time that
-    // `existing` is given up at.
-    p.alice.dispatch().fail_next(Fault::Error {
-        path: "feed".into(),
-        code: ErrorCode::BadSignature,
-        current: Value::Null,
-    });
+    for _ in 0..2 {
+        p.alice.dispatch().fail_next(Fault::Error {
+            path: "feed".into(),
+            code: ErrorCode::BadSignature,
+            current: Value::Null,
+        });
+    }
     let report = refused.flush_outbox().await.unwrap();
     assert!(p.alice.dispatch().lock().faults.is_empty());
     assert_eq!(
@@ -7238,17 +7272,14 @@ async fn test_backup_clock_unreachable_time_still_drops_firm_undeliverable() {
         Some(START + 50 * DAY_MS - CLOCK_TOLERANCE_MS)
     );
 
-    // At day 45 (`UNDELIVERABLE_MAX_MS`, still inside the 50-day replay window) with own
-    // Dispatch unreachable, the firm undeliverable bound must still drop plaintext and emit
-    // DeliveryUnknown.
+    // At day 45 (`UNDELIVERABLE_MAX_MS`, still inside the 50-day replay window) the firm
+    // undeliverable bound drops the plaintext and emits DeliveryUnknown, whether or not the
+    // own Dispatch can be reached: it is asked nothing for that.
     p.clock.set_ms(START + crate::app::UNDELIVERABLE_MAX_MS);
-    p.alice.dispatch().fail_next(Fault::Unreachable {
-        path: "feed".into(),
-        after: 0,
-    });
     restored.take_events();
+    let from = p.router.log().len();
     let report = restored.flush_outbox().await.unwrap();
-    assert!(p.alice.dispatch().lock().faults.is_empty());
+    assert_eq!(p.router.log().len(), from);
     assert_eq!(report.unknown, vec![msg_id.clone()], "{report:?}");
     assert_eq!(restored.delivery(&msg_id).await.unwrap(), None);
     assert_eq!(unknown(&restored.take_events(), &msg_id), 1);

@@ -317,21 +317,22 @@ async fn test_append_records_terminal_replay_decision_survives_a_clock_jump() {
                 .unwrap()
                 .replay_until_ms()
                 .unwrap();
-            if expired {
+            let sampled = expired.then(|| {
                 setup.pair.clock.set_ms(deadline - 1);
                 device.set_ms(deadline - 1);
-                setup.pair.bob.homeserver().slow_reads(
-                    setup.pair.bob.identity().public(),
-                    setup.pair.clock.clone(),
-                    2,
-                );
-            }
+                // The deadline passes between the time the try takes and the records.
+                let (own, clock) = (&setup.pair.alice, setup.pair.clock.clone());
+                super::AfterRequest::of(&setup.pair, own, "GET /feed", move || {
+                    clock.advance_ms(2);
+                })
+            });
             *setup.gate.regress_clock.lock().unwrap() = Some(device);
             let from = setup.pair.router.log().len();
             restored.flush_message(id).await.unwrap();
             assert!(setup.gate.regress_clock.lock().unwrap().is_none());
             assert_eq!(requests(&setup.pair, from), setup.keys, "no inbox POST");
-            if expired {
+            if let Some(sampled) = sampled {
+                assert!(sampled.done());
                 assert!(restored.highest_service_time().unwrap() > deadline);
             }
             assert!(restored.outbox_record(id).await.is_none());

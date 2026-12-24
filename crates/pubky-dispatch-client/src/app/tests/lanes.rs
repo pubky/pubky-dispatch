@@ -1,0 +1,570 @@
+//! Messages sent without holding the app (`lane.rs`): a contact whose servers are silent delays
+//! only its own messages, whatever request it leaves unanswered, and what changed while a
+//! request was out decides what the answer still leads to.
+
+use std::pin::pin;
+use std::sync::{Arc, Mutex};
+
+use futures_util::future::{Either, select};
+use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::records::{IdentityBody, IdentityDoc, IdentityPolicy, Inbox};
+use serde_json::json;
+
+use super::feed_wait::{
+    Latent, Setup, SlowFailing, note_to, note_to_bob, queue_to, received, snapshot, tries,
+};
+use super::*;
+use crate::app::{
+    AppError, DOC_CACHE_MS, Delivery, PEERS_ASKED_AT_ONCE, PeerAsk, PeerWork, Refusal, drive_peers,
+};
+use crate::error::TransportError;
+use crate::testing::DISPATCH_ORIGIN as ORIGIN;
+use crate::testing::PeerDispatch;
+use crate::transport::{BoxFuture, Request, Response, Transport};
+
+/// The requests of a first message to a contact, in the order its lane makes them: its
+/// `identity.json`, the delivery of the own one, and its directory.
+const FIRST_MESSAGE: [&str; 3] = ["identity.json", "peers", "directory"];
+
+/// Another person with a Dispatch of their own.
+struct Contact {
+    pubky: [u8; 32],
+    dispatch: Arc<PeerDispatch>,
+    silent: Arc<Silent>,
+}
+
+/// A Dispatch that never answers the requests to one of its routes, while one is set.
+struct Silent {
+    inner: Arc<dyn Transport>,
+    route: Mutex<Option<&'static str>>,
+}
+
+impl Transport for Silent {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let path = request.path_and_query.split('?').next().unwrap_or_default();
+            let route = path.rsplit('/').next().unwrap_or_default().to_owned();
+            while *self.route.lock().unwrap() == Some(route.as_str()) {
+                tokio::task::yield_now().await;
+            }
+            self.inner.send(request).await
+        })
+    }
+}
+
+impl Contact {
+    /// `name`'s Dispatch at `origin`, with one app.
+    fn at(s: &Setup, name: &str, origin: &str) -> Self {
+        let key = identity(name);
+        let pubky = key.public();
+        let clock = Arc::clone(&s.w.clock);
+        let dispatch = PeerDispatch::new(key, origin, clock, Arc::clone(&s.w.homeserver));
+        dispatch
+            .add_app(
+                "shop",
+                &AppSpec::new(&["sample-a"]),
+                &["sample.note"],
+                false,
+            )
+            .unwrap();
+        let silent = Arc::new(Silent {
+            inner: dispatch.transport(),
+            route: Mutex::default(),
+        });
+        s.router
+            .add(origin, Arc::clone(&silent) as Arc<dyn Transport>);
+        Self {
+            pubky,
+            dispatch,
+            silent,
+        }
+    }
+
+    fn new(s: &Setup, name: &str) -> Self {
+        Self::at(s, name, &format!("https://{name}.example"))
+    }
+
+    /// Leave the requests for `part` of [`FIRST_MESSAGE`] unanswered from now on.
+    fn silence(&self, latent: &Latent, part: &'static str) {
+        if part == FIRST_MESSAGE[0] {
+            latent.silent.lock().unwrap().insert(self.pubky);
+        }
+        *self.silent.route.lock().unwrap() = Some(part);
+    }
+
+    /// Answer everything again.
+    fn answer(&self, latent: &Latent) {
+        latent.silent.lock().unwrap().remove(&self.pubky);
+        *self.silent.route.lock().unwrap() = None;
+    }
+
+    /// How often `route` was asked, as `"METHOD route"`.
+    fn asked(&self, route: &str) -> usize {
+        let routes = self.dispatch.routes();
+        routes.iter().filter(|asked| *asked == route).count()
+    }
+}
+
+async fn latent_app(s: &Setup) -> (App, Arc<Latent>) {
+    s.join_latent(Arc::new(MemoryStore::new())).await
+}
+
+/// Take up the lane to `to`, and answer its first `answered` requests. Returns the next.
+async fn lane_after(app: &mut App, to: &[u8; 32], answered: usize) -> (PeerWork, PeerAsk) {
+    let due = app.work_due();
+    let work = due.iter().find(|work| work.contact() == *to);
+    let work = work.expect("its lane is due").clone();
+    let mut ask = app.peer_step(&work, None).await.unwrap().expect("an ask");
+    for _ in 0..answered {
+        let answer = ask.ask().await;
+        let next = app.peer_step(&work, Some(answer)).await.unwrap();
+        ask = next.expect("another ask");
+    }
+    (work, ask)
+}
+
+/// Make `ask` and every request that follows from it.
+async fn finish(app: &mut App, work: &PeerWork, ask: PeerAsk) {
+    let mut next = Some(ask);
+    while let Some(ask) = next {
+        let answer = ask.ask().await;
+        next = app.peer_step(work, Some(answer)).await.unwrap();
+    }
+}
+
+async fn drive(app: &mut App) {
+    let app = &tokio::sync::Mutex::new(app);
+    drive_peers(|turn| async move { turn.run(&mut **app.lock().await).await })
+        .await
+        .unwrap();
+}
+
+/// Contacts whose servers leave a request unanswered, whichever it is, hold up nothing of
+/// anyone else: the app reads, writes and sends meanwhile, and nobody is asked again. Once they
+/// answer, each gets its message.
+#[tokio::test]
+async fn test_lanes_silent_contacts_hold_up_nobody_else() {
+    for part in FIRST_MESSAGE {
+        let s = Setup::new(false);
+        let (mut app, latent) = latent_app(&s).await;
+        let silent: Vec<Contact> = (0..47)
+            .map(|n| Contact::new(&s, &format!("silent-{n}")))
+            .collect();
+        let mut ids = Vec::new();
+        for contact in &silent {
+            contact.silence(&latent, part);
+            ids.extend(queue_to(&s, &mut app, &[contact.pubky]).await);
+        }
+        app.flush_outbox_apart().await.unwrap();
+        assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE);
+
+        let shared = &tokio::sync::Mutex::new(app);
+        let start = || drive_peers(|turn| async move { turn.run(&mut *shared.lock().await).await });
+        let meanwhile = async {
+            while !shared.lock().await.work_due().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let bob = s.w.bob.public();
+            let mut app = shared.lock().await;
+            let id = app.queue(note_to_bob(&s, "apart")).await.unwrap();
+            app.flush_message_apart(&id).await.unwrap();
+            assert_eq!(app.work_due().len(), 1);
+            drop(app);
+            // Whichever of the two takes it up.
+            start().await.unwrap();
+            while s.peer.received().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let mut app = shared.lock().await;
+            let (_, sent) = app.send(note_to_bob(&s, "held")).await.unwrap();
+            assert!(matches!(sent, Delivery::Accepted { .. }), "{sent:?}");
+            let seq = s.note(app.app_id());
+            app.know(&bob).await;
+            let report = app.receive(None).await.unwrap();
+            assert_eq!(received(&report.events), [seq]);
+        };
+        let (driving, meanwhile) = (pin!(start()), pin!(meanwhile));
+        let Either::Right(((), driving)) = select(driving, meanwhile).await else {
+            panic!("{part}: the contacts gave no answer")
+        };
+        for contact in &silent {
+            contact.answer(&latent);
+        }
+        driving.await.unwrap();
+        for (contact, id) in silent.iter().zip(&ids) {
+            assert_eq!(&contact.dispatch.received(), std::slice::from_ref(id));
+            assert_eq!(contact.asked("PUT peers"), 1);
+            assert_eq!(contact.asked("GET directory"), 1);
+            assert_eq!(s.reads_of(&contact.pubky), 1);
+        }
+    }
+}
+
+/// A message taken back while a request of its lane is out isn't sent, whatever the answer. The
+/// lane goes on with the next one.
+#[tokio::test]
+async fn test_lanes_message_taken_back_meanwhile_isnt_sent() {
+    for answered in 0..FIRST_MESSAGE.len() {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        assert!(app.withdraw_message("sample", &ids[0]).await.unwrap());
+        finish(&mut app, &work, ask).await;
+        assert_eq!(carol.dispatch.received(), ids[1..], "{answered}");
+        assert_eq!(app.outbox_delivery(&ids[0]).await.unwrap(), None);
+        assert!(app.work_due().is_empty());
+    }
+}
+
+/// A contact held while a request of its lane is out gets nothing more: no request and no
+/// message. The try under way counts, the next message has none. Both go once the hold ends.
+#[tokio::test]
+async fn test_lanes_contact_held_meanwhile_gets_nothing() {
+    for answered in 0..FIRST_MESSAGE.len() {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        app.hold_queued(&carol.pubky).await.unwrap();
+        let answer = ask.ask().await;
+        let requests = s.router.log().len();
+        let next = app.peer_step(&work, Some(answer)).await.unwrap();
+        assert!(next.is_none(), "{answered}");
+        assert_eq!(s.router.log().len(), requests);
+        assert!(carol.dispatch.received().is_empty());
+        assert_eq!(tries(&app, &ids).await, [1, 0]);
+        app.release_queued(&carol.pubky).await.unwrap();
+        assert_eq!(app.flush_outbox().await.unwrap().done, ids);
+        assert_eq!(carol.dispatch.received(), ids);
+    }
+}
+
+/// An answer to a request of a lane that was dropped, or of the app before it was loaded again,
+/// changes nothing. The message is due again, and goes once, as it was signed.
+#[tokio::test]
+async fn test_lanes_answer_of_another_lane_changes_nothing() {
+    for answered in 0..FIRST_MESSAGE.len() {
+        let s = Setup::new(false);
+        let store = Arc::new(MemoryStore::new());
+        let (mut app, _) = s
+            .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+            .await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let before = snapshot(&app, &store);
+        let (_, dropped) = lane_after(&mut app, &carol.pubky, 0).await;
+        assert!(app.work_due().is_empty(), "it is being asked");
+        drop(dropped);
+        assert_eq!(snapshot(&app, &store).0, before.0);
+        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let answer = ask.ask().await;
+        drop(app);
+
+        let (mut app, _) = s
+            .load_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+            .await;
+        assert!(app.work_due().is_empty(), "nothing is due before a flush");
+        app.flush_outbox_apart().await.unwrap();
+        let before = snapshot(&app, &store);
+        assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+        assert_eq!(snapshot(&app, &store), before);
+        drive(&mut app).await;
+        assert_eq!(carol.dispatch.received(), ids, "{answered}");
+    }
+}
+
+/// A contact that moves while its old Dispatch is being asked: what that one answers counts for
+/// nothing, and the message goes to the new one with all it needs.
+#[tokio::test]
+async fn test_lanes_contact_that_moved_meanwhile_is_asked_at_its_new_dispatch() {
+    for answered in 1..FIRST_MESSAGE.len() {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let old = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[old.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &old.pubky, answered).await;
+        let new = Contact::at(&s, "carol", "https://new.example");
+        app.know(&new.pubky).await;
+        finish(&mut app, &work, ask).await;
+        assert_eq!(new.dispatch.received(), ids, "{answered}");
+        assert_eq!(new.asked("PUT peers"), 1);
+        assert_eq!(new.asked("GET directory"), 1);
+        assert!(old.dispatch.received().is_empty());
+        assert_eq!(old.asked("PUT peers"), 1);
+        assert_eq!(old.asked("GET directory"), answered - 1);
+    }
+}
+
+/// A message sent to a contact being asked goes in the same lane, after the one before it, and
+/// needs no request of its own for what the lane has.
+#[tokio::test]
+async fn test_lanes_message_queued_meanwhile_goes_after_the_first() {
+    for answered in 0..FIRST_MESSAGE.len() {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let mut ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_message_apart(&ids[0]).await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        ids.extend(queue_to(&s, &mut app, &[carol.pubky]).await);
+        app.flush_message_apart(&ids[1]).await.unwrap();
+        assert!(app.work_due().is_empty(), "one lane for each contact");
+        let held = app.flush_message(&ids[1]).await.unwrap();
+        assert!(
+            matches!(held, Some(Delivery::Queued { tries: 0, .. })),
+            "{held:?}"
+        );
+        finish(&mut app, &work, ask).await;
+        assert_eq!(carol.dispatch.received(), ids, "{answered}");
+        assert_eq!(s.reads_of(&carol.pubky), 1);
+        assert_eq!(carol.asked("PUT peers"), 1);
+        assert_eq!(carol.asked("GET directory"), 1);
+    }
+}
+
+/// A message sent by itself goes after the older ones to the same contact, and takes no newer
+/// one along, nor one to anybody else.
+#[tokio::test]
+async fn test_lanes_message_sent_by_itself_goes_after_the_older_ones() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| Contact::new(&s, name));
+    let to = [carol.pubky, dave.pubky, carol.pubky, carol.pubky];
+    let ids = queue_to(&s, &mut app, &to).await;
+    let sent = app.flush_message(&ids[2]).await.unwrap();
+    assert!(matches!(sent, Some(Delivery::Accepted { .. })), "{sent:?}");
+    let sent = [ids[0].clone(), ids[2].clone()];
+    assert_eq!(carol.dispatch.received(), sent);
+    let left = [ids[1].clone(), ids[3].clone()];
+    assert_eq!(tries(&app, &left).await, [0, 0]);
+    assert!(app.work_due().is_empty());
+}
+
+/// Loaded again, the app looks at its own entry before it asks a contact anything. While its
+/// own Dispatch doesn't answer that look, the message stays queued, untried, and nothing at all
+/// is asked of the contact: there is no request to make without the app. The next flush begins
+/// with the own entry again, and the message goes.
+#[tokio::test]
+async fn test_lanes_unread_own_entry_leaves_the_message_queued() {
+    let s = Setup::new(false);
+    let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let (mut app, _) = s.join_latent(Arc::clone(&store)).await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+    drop(app);
+    let (mut app, _) = s.load_latent(store).await;
+    let own = s.own_dispatch();
+    let silent = SlowFailing::new(&s, 1_000);
+    s.router.add(ORIGIN, Arc::new(silent) as Arc<dyn Transport>);
+    for one in [true, false] {
+        if one {
+            app.flush_message_apart(&ids[0]).await.unwrap();
+        } else {
+            app.flush_outbox_apart().await.unwrap();
+        }
+        let requests = s.router.log().len();
+        let due = app.work_due();
+        assert_eq!(due.len(), 1);
+        assert!(app.peer_step(&due[0], None).await.unwrap().is_none());
+        let asked = s.sent_since(requests);
+        assert!(
+            asked.len() == 1 && asked[0].contains("directory"),
+            "{asked:?}"
+        );
+        assert!(app.work_due().is_empty());
+        assert_eq!(tries(&app, &ids).await, [0, 0]);
+    }
+    s.router.add(ORIGIN, own);
+    let requests = s.router.log().len();
+    app.flush_outbox_apart().await.unwrap();
+    drive(&mut app).await;
+    assert!(s.sent_since(requests)[0].contains("directory"));
+    assert_eq!(carol.dispatch.received(), ids);
+    assert_eq!(s.reads_of(&carol.pubky), 1);
+}
+
+/// A Dispatch that gives no answer to what every message to its account needs is asked for it
+/// once a flush, not once for each message. Each of them counts a try, and is told as one to a
+/// contact out of reach.
+#[tokio::test]
+async fn test_lanes_dispatch_without_an_answer_is_asked_once_for_all_messages() {
+    for (part, route) in [("peers", "PUT "), ("directory", "GET ")] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky; 3]).await;
+        if part == "directory" {
+            // The own document is there already: the directory comes first.
+            for _ in &ids {
+                carol
+                    .dispatch
+                    .fail_next(part, ErrorCode::RateLimited, json!(null));
+            }
+            app.flush_outbox().await.unwrap();
+        }
+        let before = tries(&app, &ids).await;
+        carol.dispatch.set_down(true);
+        let requests = s.router.log().len();
+        app.flush_outbox().await.unwrap();
+        let log = s.router.log()[requests..].to_vec();
+        let asked = log.iter().filter(|line| line.contains("carol.example"));
+        assert_eq!(asked.count(), 1, "{route}{part}: {log:?}");
+        for (id, before) in ids.iter().zip(before) {
+            let owed = app.outbox_delivery(id).await.unwrap().unwrap();
+            assert_eq!(owed.tries, before + 1);
+            assert!(owed.unreached, "{owed:?}");
+        }
+    }
+}
+
+/// `name`'s `identity.json` at `version`, naming a Dispatch at `origin`.
+fn document(name: &str, version: u64, origin: &str) -> IdentityDoc {
+    let key = identity(name);
+    let inbox = Inbox::new(origin, [3; 32]);
+    let policy = IdentityPolicy::default();
+    let mut body = IdentityBody::first(key.public(), key.signer_id(), inbox, policy);
+    body.version = version;
+    IdentityDoc::sign(key.key(), body).unwrap()
+}
+
+/// The version of `pubky`'s `identity.json` the app holds, and when it was last read.
+async fn held_of(app: &App, pubky: &[u8; 32]) -> Option<(u64, Option<u64>)> {
+    let held = crate::app::identity::held_copy(&app.reader(), pubky).await;
+    let (doc, reads) = held.unwrap()?;
+    Some((doc.version(), reads.latest()))
+}
+
+/// A copy taken late, after a reload too, replaces no newer one, whose version stays the
+/// floor. One the app holds nothing newer than counts from when its read began.
+#[tokio::test]
+async fn test_lanes_document_taken_late_keeps_the_newer_copy() {
+    let s = Setup::new(false);
+    let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let (mut app, _) = s.join_latent(Arc::clone(&store)).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| identity(name).public());
+    let publish = |doc| s.w.homeserver.publish(&doc).unwrap();
+    publish(document("carol", 1, "https://one.example"));
+    publish(document("dave", 1, "https://one.example"));
+    let first = app.ask_identity(&carol).await;
+    let late = [app.ask_identity(&dave).await, first.clone()];
+    let began = s.w.clock.now_ms();
+    s.w.clock.advance_ms(1_000);
+    publish(document("carol", 2, "https://two.example"));
+    app.peer_identity(&carol, false).await.unwrap();
+    let newer = held_of(&app, &carol).await;
+    assert_eq!(newer, Some((2, Some(began + 1_000))));
+    app.take_identity(&first).await.unwrap();
+    assert_eq!(held_of(&app, &carol).await, newer);
+    drop(app);
+    let (mut app, _) = s.load_latent(store).await;
+    s.w.clock.set_ms(began + DOC_CACHE_MS - 1);
+    for read in &late {
+        app.take_identity(read).await.unwrap();
+    }
+    assert_eq!(held_of(&app, &carol).await, newer);
+    assert_eq!(held_of(&app, &dave).await, Some((1, Some(began))));
+    app.peer_identity(&dave, false).await.unwrap();
+    assert_eq!(s.reads_of(&dave), 1);
+    s.w.clock.advance_ms(1);
+    app.peer_identity(&dave, false).await.unwrap();
+    assert_eq!(s.reads_of(&dave), 2);
+}
+
+/// A contact written to before, whose Homeserver doesn't answer now: the lane reads its
+/// document once for all its messages, and they go on the copy held. When its Dispatch refuses
+/// them too, they are told as messages to a contact out of reach; once a read is answered they
+/// aren't, also when it brought an older copy than the one held.
+#[tokio::test]
+async fn test_lanes_failed_read_marks_the_messages_it_was_for() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    app.send(note_to(carol.pubky, "first")).await.unwrap();
+    let older = s.w.homeserver.identity_doc(&carol.pubky).unwrap();
+    carol.dispatch.recover_in_place([7; 32]).unwrap();
+    s.w.clock.advance_ms(DOC_CACHE_MS);
+    app.peer_identity(&carol.pubky, false).await.unwrap();
+    s.w.clock.advance_ms(DOC_CACHE_MS);
+    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+    for reached in [false, true] {
+        s.w.homeserver.set_down(!reached);
+        if reached {
+            s.w.homeserver.publish(&older).unwrap();
+        }
+        let reads = s.reads_of(&carol.pubky);
+        app.flush_outbox().await.unwrap();
+        assert_eq!(s.reads_of(&carol.pubky), reads + 1);
+        for id in &ids {
+            let owed = app.outbox_delivery(id).await.unwrap().unwrap();
+            assert_eq!(owed.unreached, !reached, "{owed:?}");
+            assert_eq!(owed.tries, 1 + u64::from(reached));
+        }
+        s.w.clock.advance_ms(DOC_CACHE_MS);
+    }
+}
+
+/// A lane sends nothing to an identity whose documents contradict each other, which it reads no
+/// more, and an app stopped meanwhile takes no answer and asks nobody.
+#[tokio::test]
+async fn test_lanes_leave_equivocating_and_stopped_alone() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| Contact::new(&s, name));
+    let ids = queue_to(&s, &mut app, &[carol.pubky, dave.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 1).await;
+    let version = s.w.homeserver.identity_doc(&carol.pubky).unwrap().version();
+    let publish = |doc| s.w.homeserver.publish(&doc).unwrap();
+    publish(document("carol", version, "https://two.example"));
+    app.peer_identity(&carol.pubky, true).await.unwrap_err();
+    finish(&mut app, &work, ask).await;
+    assert!(carol.dispatch.received().is_empty());
+    assert_eq!(tries(&app, &ids).await, [1, 0]);
+    let reads = s.reads_of(&carol.pubky);
+
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &dave.pubky, 0).await;
+    let answer = ask.ask().await;
+    app.raise_rollback("sample", "a rule").await.unwrap();
+    let stopped = AppError::Refused(Refusal::Stopped);
+    let refused = app.peer_step(&work, Some(answer)).await;
+    assert_eq!(refused.unwrap_err(), stopped);
+    assert_eq!(held_of(&app, &dave.pubky).await, None);
+    assert!(app.work_due().is_empty());
+    assert_eq!(app.flush_outbox_apart().await.unwrap_err(), stopped);
+    assert_eq!(s.reads_of(&carol.pubky), reads);
+}
+
+/// The own `identity.json` owed to a Dispatch written to lately goes in its contact's lane, once
+/// its messages went, and once: an answer older than the contact's move isn't noted for the new
+/// Dispatch.
+#[tokio::test]
+async fn test_lanes_owed_identity_goes_after_the_messages() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    app.send(note_to(carol.pubky, "first")).await.unwrap();
+    s.remove_an_app(&mut app).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    let new = Contact::at(&s, "carol", "https://new.example");
+    app.know(&new.pubky).await;
+    finish(&mut app, &work, ask).await;
+    assert_eq!(carol.asked("PUT peers"), 2);
+    assert_eq!(new.asked("PUT peers"), 1);
+    assert_eq!(new.dispatch.received(), ids);
+    app.flush_outbox().await.unwrap();
+    assert_eq!((carol.asked("PUT peers"), new.asked("PUT peers")), (2, 1));
+    let own = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+    let copy = new.dispatch.peer_copy(&s.w.alice.public()).unwrap();
+    assert_eq!(json!(copy.version()), json!(own.version()));
+}
