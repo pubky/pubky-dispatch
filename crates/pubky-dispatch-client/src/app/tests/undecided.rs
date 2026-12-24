@@ -106,12 +106,10 @@ async fn test_undecided_entry_without_its_sender_counts_for_nobody() {
     let (mut app, seq) = app_with_bobs_note_held(&w).await;
     let kept = HeldEntry {
         sender: None,
-        reason: None,
         ..app.state.held[&seq]
     };
     let json = serde_json::to_value(kept).unwrap();
     assert!(json.get("sender").is_none(), "{json}");
-    assert!(json.get("reason").is_none(), "{json}");
     assert_eq!(serde_json::from_value::<HeldEntry>(json).unwrap(), kept);
     let mut tx = app.tx().unwrap();
     tx.put(&key::held(seq), &kept).unwrap();
