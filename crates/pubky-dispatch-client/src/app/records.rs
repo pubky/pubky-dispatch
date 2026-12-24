@@ -44,6 +44,8 @@ pub(super) mod previous;
 pub use collection::{Collection, PolicyFamily, RecordTarget};
 pub use inventory::CurrentCollection;
 
+use std::collections::BTreeSet;
+
 use pubky_dispatch_core::chain::{ChainEnvelope, SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::{b64, serde_b64, serde_text, unb64_array};
 use pubky_dispatch_core::http::ErrorCode;
@@ -63,7 +65,7 @@ use super::events::{AppEvent, Duty};
 use super::order::{Handover, Kept};
 use super::protocol::{MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, WriteBase};
 use super::state::{ChainRecord, Tx, key};
-use super::{App, AppError, FeedPosition, IdentityRefresh};
+use super::{App, AppError, FeedPosition, IdentityRefresh, ProtocolSet};
 use crate::client::Batch;
 use crate::client::answers::{ChainItem, SharedRecordView};
 use crate::client::read::Obj;
@@ -173,6 +175,12 @@ pub(crate) fn owe_listing(tx: &mut Tx, names: &[String]) -> Result<(), AppError>
         upload: None,
     };
     put_list_due(tx, &due)
+}
+
+/// [`owe_listing`] of every collection of `protocols`, as an app new to all of them does.
+pub(crate) fn owe_first_listing(tx: &mut Tx, protocols: &ProtocolSet) -> Result<(), AppError> {
+    owe_listing(tx, &protocols.names())?;
+    tx.put(key::COLLECTIONS, &protocols.collection_names())
 }
 
 /// [`owe_listing`], still covering the upload an earlier listing owed has to cover.
@@ -3228,6 +3236,35 @@ impl App {
         tx.delete(LIST_AT)?;
         self.commit(tx).await?;
         Ok(true)
+    }
+
+    /// Owe a listing to each protocol with a collection it didn't register when the app last ran,
+    /// as after an update of the app: the app passed that collection's writes in the feed as those
+    /// of one it doesn't know (Dispatch spec 10.3).
+    pub(super) async fn owe_new_collections(&mut self) -> Result<(), AppError> {
+        let reader = self.reader();
+        let before: BTreeSet<String> = reader.get(key::COLLECTIONS).await?.unwrap_or_default();
+        let registered = self.protocols.collection_names();
+        if registered == before {
+            return Ok(());
+        }
+        let mut tx = self.tx()?;
+        let mut due = list_due_in(&reader, &tx).await?;
+        let new: BTreeSet<&str> = registered
+            .difference(&before)
+            .filter_map(|collection| self.protocols.of_collection(collection))
+            .map(|owner| owner.name.as_str())
+            .collect();
+        for name in &new {
+            if due.at(name).is_none() {
+                due.to.push(((*name).to_owned(), None));
+            }
+        }
+        if !new.is_empty() {
+            put_list_due(&mut tx, &due)?;
+        }
+        tx.put(key::COLLECTIONS, &registered)?;
+        self.commit(tx).await
     }
 
     /// Whether a readable collection member lacks its current scope key (Dispatch spec 3.5).

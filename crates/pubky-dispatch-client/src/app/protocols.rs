@@ -367,6 +367,11 @@ impl ProtocolSet {
         self.history_of(collection, policy).is_some()
     }
 
+    /// The names of the registered collections.
+    pub(crate) fn collection_names(&self) -> BTreeSet<String> {
+        self.collections().into_iter().map(|c| c.name).collect()
+    }
+
     /// The history the records of `collection` under `policy` belong to
     /// ([`Protocol::history_of`]).
     pub(crate) fn history_of(&self, collection: &str, policy: &Policy) -> Option<super::History> {

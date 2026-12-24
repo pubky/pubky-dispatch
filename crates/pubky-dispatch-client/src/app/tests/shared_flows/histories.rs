@@ -10,7 +10,7 @@ use pubky_dispatch_core::history::{
 };
 
 use super::*;
-use crate::app::records::owe_listing;
+use crate::app::records::{LIST_DUE, owe_listing};
 use crate::app::{
     FeedPosition, Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask,
     HomeserverReader, HomeserverWriter, LeaveMode, Moved, ReceiveContext, UserConfirmed, Wanted,
@@ -345,6 +345,39 @@ async fn test_history_index_answers_from_the_device_once_read() {
         .await
         .unwrap();
     assert_eq!(moved(&s, &tablet, "c").await, Moved::NotListed);
+}
+
+/// An app whose protocol had no history yet read past the history record in the feed, as past a
+/// write of a collection it doesn't know. Once the protocol has one, the app lists its collections
+/// before it says that nothing moved.
+#[tokio::test]
+async fn test_history_of_an_updated_protocol_is_listed_first() {
+    let s = with_history();
+    let earlier = Arc::new(ItemsProtocol::default());
+    let request = s.approve(&app_keys("phone"), &ALL_PERMISSIONS);
+    let mut phone = App::join(s.env(), earlier, World::config(), request)
+        .await
+        .unwrap();
+    let mut tablet = joined(&s, "tablet").await;
+    let first = s.target("first");
+    let live = value(&["first"]);
+    tablet.put_record(&first, &live, vec![]).await.unwrap();
+    let file = move_record(&s, &mut tablet, "first", &["first"]).await;
+    phone.receive(None).await.unwrap();
+    let me = phone.app_id();
+    drop(phone);
+
+    let load = || App::load(s.env(), s.protocol.clone(), World::config(), me);
+    let mut phone = load().await.unwrap();
+    assert_eq!(moved(&s, &phone, "first").await, Moved::CantTell);
+    phone.receive(None).await.unwrap();
+    background(&s, &mut phone).await;
+    assert_eq!(moved(&s, &phone, "first").await, Moved::Listed(vec![file]));
+    // Once is enough: the next start owes no listing.
+    drop(phone);
+    let phone = load().await.unwrap();
+    assert!(!phone.reader().exists(LIST_DUE).await.unwrap());
+    assert_eq!(moved(&s, &phone, "first").await, Moved::Listed(vec![file]));
 }
 
 /// While the app owes a listing of its collections, or another read of the history record, that

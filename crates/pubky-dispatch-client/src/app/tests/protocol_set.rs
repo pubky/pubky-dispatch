@@ -22,6 +22,7 @@ use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
 use super::*;
+use crate::app::records::{LIST_DUE, ListDue};
 use crate::app::{
     AppBackup, AppError, AppEvent, CertificateRefusal, Delivery, MAX_STEP_LOCAL_BYTES, Need,
     OpBatch, OutgoingMessage, ProtocolLayer, ProtocolSet, Refusal, RestoreContext, StoreFailure,
@@ -1242,6 +1243,54 @@ async fn test_protocol_set_load_refuses_another_set_and_writes_nothing() {
     App::load(p.env(), reordered, World::config(), id)
         .await
         .unwrap();
+}
+
+/// A load owes a listing to each protocol with a collection that is new to the app, and to no other.
+/// A store that doesn't say which collections it had owes one to every protocol, once.
+#[tokio::test]
+async fn test_protocol_set_load_owes_a_listing_of_new_collections() {
+    let with = |name: &str, collections: &[&str]| {
+        let policy = pubky_dispatch_core::ident::Policy::new(name, &[name]);
+        let new = |collection: &&str| crate::app::Collection::new(collection, policy.clone());
+        Named {
+            collections: collections.iter().map(new).collect(),
+            ..named(name)
+        }
+    };
+    let p = Pair::with(with("tasks", &["tasks.a"]), with("chat", &["chat.a"]));
+    let mut app = p.join().await;
+    app.receive(None).await.unwrap();
+    let id = app.app_id();
+    let owed = async |app: &App| -> Vec<String> {
+        let due: Option<ListDue> = app.reader().get(LIST_DUE).await.unwrap();
+        let due = due.unwrap_or_default();
+        assert!(due.to.iter().all(|(_, at)| at.is_none()));
+        due.to.into_iter().map(|(name, _)| name).collect()
+    };
+    assert!(owed(&app).await.is_empty());
+    drop(app);
+    assert!(owed(&p.load(id).await.unwrap()).await.is_empty());
+
+    let updated = Pair {
+        chat: Arc::new(with("chat", &["chat.a", "chat.b"])),
+        ..p
+    };
+    let mut app = updated.load(id).await.unwrap();
+    assert_eq!(owed(&app).await, ["chat"]);
+    app.receive(None).await.unwrap();
+    assert!(owed(&app).await.is_empty());
+
+    let mut tx = app.tx().unwrap();
+    tx.delete(crate::app::state::key::COLLECTIONS).unwrap();
+    app.commit(tx).await.unwrap();
+    drop(app);
+    let mut app = updated.load(id).await.unwrap();
+    let mut both = owed(&app).await;
+    both.sort();
+    assert_eq!(both, ["chat", "tasks"]);
+    app.receive(None).await.unwrap();
+    drop(app);
+    assert!(owed(&updated.load(id).await.unwrap()).await.is_empty());
 }
 
 #[tokio::test]
