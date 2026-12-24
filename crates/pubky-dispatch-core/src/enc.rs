@@ -399,7 +399,7 @@ pub mod serde_text {
                 0..0x20 => 6,
                 _ => 1,
             })
-            .sum();
+            .fold(0, usize::saturating_add);
         let len = escaped.saturating_add(1);
         if len > b64_len(bytes) {
             return None;

@@ -571,7 +571,7 @@ async fn test_records_needing_care_reads_no_other_record() {
 
 #[tokio::test]
 async fn test_records_needing_care_rejects_bad_rows() {
-    for bad in ["count", "row", "record", "collection"] {
+    for bad in ["count", "zero", "row", "record", "collection"] {
         let s = Setup::new();
         let (read, other) = (many(0), many(1));
         let mut app = wallet_on(&s, s.w.store.clone(), vec![read.clone(), other.clone()]).await;
@@ -589,6 +589,10 @@ async fn test_records_needing_care_rejects_bad_rows() {
         let mut tx = app.tx().unwrap();
         match bad {
             "count" => tx.put(&list, &2_u64).unwrap(),
+            "zero" => {
+                tx.delete(&row(&keys[0])).unwrap();
+                tx.put(&list, &0_u64).unwrap();
+            }
             "row" => tx.delete(&row(&keys[0])).unwrap(),
             "record" => tx.delete(&record_key_of(&keys[0])).unwrap(),
             _ => {

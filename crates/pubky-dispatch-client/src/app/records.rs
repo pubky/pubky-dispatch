@@ -1809,7 +1809,7 @@ impl App {
             return Ok(Vec::new());
         };
         let rows = reader.scan::<()>(&format!("{list}/")).await?;
-        if u64::try_from(rows.len()).ok() != Some(count) {
+        if count == 0 || u64::try_from(rows.len()).ok() != Some(count) {
             return Err(store_corrupt());
         }
         let mut out = Vec::with_capacity(rows.len());
