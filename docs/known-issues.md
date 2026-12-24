@@ -4,7 +4,7 @@ Pubky Dispatch is in development and is not yet safe for real keys or funds. Thi
 
 ## What will still change
 
-`RecordJob`, `OutgoingMessage::record`, `SignedMessage::record`, `SignedMessage::with_record`, `Protocol::sent_record`, `AppEvent::RecordJobDropped` and `AppEvent::RecordJobStopped` are removed. Write a record that reflects a message in the batch that queues the message (`OpBatch::queue`), or call `App::update_record` after `AppEvent::MessageAccepted`. That event is kept in memory only, so a protocol that writes a record after it keeps its own durable note of what it still owes. A store or backup that still holds one of the two removed events unacknowledged is not read.
+`RecordJob`, `OutgoingMessage::record`, `SignedMessage::record`, `SignedMessage::with_record`, `Protocol::sent_record`, `AppEvent::RecordJobDropped` and `AppEvent::RecordJobStopped` are removed. Write a record that reflects a message in the batch that queues the message (`OpBatch::queue`), or call `App::update_record` after `AppEvent::MessageAccepted`. That event is kept in memory only, so a host that writes a record after it keeps its own durable note of what it still owes, or looks at `App::delivery` or `App::sent_to` after a restart. A store or backup that still holds one of the two removed events unacknowledged is not read.
 
 `SentMessage::accepted_at_ms` is a `u64`, no longer an `Option`: every sent message was accepted. Drop the unwrapping.
 
