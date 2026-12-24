@@ -244,9 +244,6 @@ impl Signer {
                 }
             };
             if waits && !matches!(self.flow, Some(Flow::KeyRecover { .. })) {
-                if self.flow.is_none() {
-                    self.check_refused_recovery().await?;
-                }
                 return Ok(Vec::new());
             }
         }

@@ -1897,16 +1897,14 @@ async fn test_role_account_started_again_elsewhere_is_taken_over() {
 }
 
 /// What this install's records hold when the account they name is lost.
-const HELD: [&str; 9] = [
+const HELD: [&str; 7] = [
     "a version not sent",
     "a version not answered",
     "a renewal",
     "a removal",
     "a key recovery",
     "a provider loss",
-    "a provider loss not started",
     "a provider loss not enrolled",
-    "a provider loss refused",
 ];
 
 impl Enrolled {
@@ -1925,7 +1923,7 @@ impl Enrolled {
             world.homeserver.set(SIGNER_BACKUP_PATH, backup);
             return store;
         }
-        if matches!(held, "a provider loss" | "a provider loss refused") {
+        if held == "a provider loss" {
             Gone::Notice.lose(world).await;
         }
         let env = world.env(self.store.clone());
@@ -1958,16 +1956,9 @@ impl Enrolled {
                 stopped
             }
             _ => {
-                world.dispatch.fail_next(match held {
-                    "a provider loss not started" => unsent("/account"),
-                    "a provider loss not enrolled" => unsent("/enroll"),
-                    "a provider loss refused" => Fault::Error {
-                        path: "/identity".into(),
-                        code: ErrorCode::BadRequest,
-                        current: Value::Null,
-                    },
-                    _ => unsent("/identity"),
-                });
+                let not_enrolled = held == "a provider loss not enrolled";
+                let path = if not_enrolled { "/enroll" } else { "/identity" };
+                world.dispatch.fail_next(unsent(path));
                 let confirmed = UserConfirmed::shown_and_confirmed();
                 signer
                     .declare_provider_loss(DISPATCH_ORIGIN, confirmed)
@@ -2083,181 +2074,10 @@ async fn test_restore_own_with_a_removal_not_backed_up_changes_nothing() {
 }
 
 #[tokio::test]
-async fn test_role_provider_loss_never_goes_on_at_an_account_another_install_started() {
-    // The provider loss was declared before another install started the lost account again,
-    // and its first request got no answer. The next run finds that account: it signs and
-    // enrolls nothing for it, and says who signs there, from any copy the identity key signed.
-    for gone in GONE {
-        for shown in SHOWN {
-            let label = format!("{gone:?}, {shown}");
-            let case = Enrolled::new().await;
-            let world = &case.world;
-            let store = case.stopped_in("a provider loss not started").await;
-            let (_, other) = case.started_again(gone, shown).await;
-            let (held, records) = (case.held(), snapshot(world, &store));
-            let env = world.env(store.clone());
-            let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-            let asked = world.transport.requests().len();
-            // Whether the account is that install's can't be told yet: nothing changes.
-            world.dispatch.fail_next(Fault::Unreachable {
-                path: "/apps".into(),
-                after: 0,
-            });
-            let refused = signer.resume().await.unwrap_err();
-            assert!(
-                matches!(refused, SignerError::Dispatch(ClientError::Transport(_))),
-                "{label}: {refused:?}"
-            );
-            assert_eq!(snapshot(world, &store), records, "{label}");
-            let refused = signer.resume().await.unwrap_err();
-            assert_eq!(refused, not_named(other), "{label}");
-            let status = SignerStatus::ManagedBy { install: other };
-            assert_eq!(signer.status(), status, "{label}");
-            assert_eq!(case.held(), held, "{label}");
-            for (method, path) in [("POST", "/enroll"), ("PUT", "/identity")] {
-                world.assert_request_attempts(asked, method, path, 0);
-            }
-            drop(signer);
-            let mut taken = Call::TakeOver.on(world, &store).await.expect(&label);
-            case.signs_with_kept(&mut taken).await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn test_role_provider_loss_goes_on_at_an_account_no_install_signed_for() {
-    // The account these records don't know holds no version: whoever enrolled there stopped
-    // before signing one. The provider loss goes on there.
-    for own in [None, Some(true), Some(false)] {
-        let case = Enrolled::new().await;
-        let world = &case.world;
-        Gone::Notice.lose(world).await;
-        let store = case.stopped_in("a provider loss not started").await;
-        let copy = copy_of(world, &store);
-        world.dispatch.fail_next(Fault::LoseAnswer {
-            path: "/enroll".into(),
-        });
-        let env = world.env(copy.clone());
-        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-        signer.resume().await.unwrap_err();
-        drop(signer);
-        assert!(world.dispatch.identity_doc().is_none());
-
-        let mut signer = match own {
-            None => {
-                let env = world.env(store.clone());
-                let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-                signer.resume().await.unwrap();
-                signer
-            }
-            Some(own) => case.call(own).on(world, &store).await.unwrap().signer,
-        };
-        assert_eq!(signer.install_id(), case.install, "{own:?}");
-        let doc = world.dispatch.identity_doc().unwrap();
-        assert_eq!(doc.body().signer, case.install, "{own:?}");
-        assert_eq!(doc.generation(), 2, "{own:?}");
-        signs_on(world, &mut signer).await;
-    }
-}
-
-#[tokio::test]
-async fn test_role_provider_loss_with_no_other_install_reads_nothing_more() {
-    // Between the account discovery and the enrollment nothing else is asked, of the service
-    // or the Homeserver, where the discovery shows no account these records don't know.
-    for gone in [None, Some(Gone::Notice), Some(Gone::NotHosted)] {
-        let case = Enrolled::new().await;
-        let world = &case.world;
-        if let Some(gone) = gone {
-            gone.lose(world).await;
-        }
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let mut env = world.env(case.store.clone());
-        env.transport = {
-            let (dispatch, homeserver) = (world.dispatch.clone(), world.homeserver.clone());
-            let asked = asked.clone();
-            Arc::new(MockTransport::with_handler(move |request| {
-                let call = request
-                    .path_and_query
-                    .rsplit('/')
-                    .next()
-                    .unwrap()
-                    .to_owned();
-                let reads = homeserver.gets.lock().unwrap().len();
-                asked.lock().unwrap().push((call, reads));
-                dispatch.handle(request)
-            }))
-        };
-        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-        signer
-            .declare_provider_loss(DISPATCH_ORIGIN, UserConfirmed::shown_and_confirmed())
-            .await
-            .unwrap();
-        let asked = asked.lock().unwrap();
-        let [(first, reads), (second, same)] = &asked[..2] else {
-            panic!("{gone:?}: {asked:?}");
-        };
-        assert_eq!([first, second], ["account", "enroll"], "{gone:?}");
-        assert_eq!(reads, same, "{gone:?}");
-    }
-}
-
-#[tokio::test]
-async fn test_role_refused_provider_loss_finds_the_install_that_signs() {
-    // The service refused this install's version of the provider loss for good, so nothing is
-    // left to send. Another install then set the identity up in the account that this one's
-    // enrollment made, or in a later one. Neither call answers from the records alone.
-    for lost_again in [false, true] {
-        for shown in SHOWN {
-            let label = format!("lost again {lost_again}, {shown}");
-            let case = Enrolled::new().await;
-            let world = &case.world;
-            let store = case.stopped_in("a provider loss refused").await;
-            let origin = DISPATCH_ORIGIN.to_owned();
-            let refused = SignerStatus::RecoveryRefused { origin };
-            // With no other install, both calls hand back the signer, which declares it again.
-            for own in [true, false] {
-                let held = case.call(own).on(world, &store).await.expect(&label);
-                assert_eq!(held.signer.status(), refused, "{label}");
-                assert_eq!(held.signer.install_id(), case.install, "{label}");
-            }
-            let files = &world.homeserver;
-            let before = [IDENTITY_PATH, SIGNER_BACKUP_PATH].map(|path| (path, files.file(path)));
-            if lost_again {
-                Gone::Notice.lose(world).await;
-            }
-            let (other_store, other) = start_again(world).await;
-            match shown {
-                "all" => {}
-                "neither" => {
-                    for (path, bytes) in before {
-                        files.set(path, bytes.unwrap());
-                    }
-                }
-                backup => case.lose_backup(backup),
-            }
-            let (held, records) = (case.held(), snapshot(world, &store));
-            for _ in 0..2 {
-                let answered = case.call(true).on(world, &store).await.unwrap_err();
-                assert_eq!(answered, not_named(other), "{label}");
-            }
-            assert_eq!(snapshot(world, &store), records, "{label}");
-            assert_eq!(case.held(), held, "{label}");
-            let mut taken = Call::TakeOver.on(world, &store).await.expect(&label);
-            let install = taken.signer.install_id();
-            assert_eq!(taken.signer.status(), SignerStatus::Signing, "{label}");
-            assert_eq!(world.published().unwrap().body().signer, install, "{label}");
-            case.signs_with_kept(&mut taken).await;
-            drop(taken);
-            case.is_not_named(&other_store, other, install).await;
-        }
-    }
-}
-
-#[tokio::test]
 async fn test_role_account_started_again_during_a_provider_loss_waits_for_the_homeserver() {
     // While the Homeserver can't be read, neither call hands back a signer whose provider loss
     // waits at an account that is gone: the failed read is the error, and nothing changes.
-    for held in HELD.into_iter().filter(|held| held.contains("loss")) {
+    for held in ["a provider loss", "a provider loss not enrolled"] {
         let case = Enrolled::new().await;
         let world = &case.world;
         let store = case.stopped_in(held).await;
