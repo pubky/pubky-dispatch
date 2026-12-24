@@ -240,7 +240,16 @@ impl Lanes {
         std::ptr::eq(open.mark.as_ptr(), Arc::as_ptr(&lane.mark)).then_some(open)
     }
 
-    fn close(&mut self, to: &[u8; 32]) {
+    /// The messages due, those being tried included.
+    pub(super) fn messages(&self) -> impl Iterator<Item = &str> {
+        self.due.values().flat_map(|due| {
+            let flushed = due.messages.iter().map(|place| place.msg_id.as_str());
+            due.now.iter().map(String::as_str).chain(flushed)
+        })
+    }
+
+    /// Nothing is due to `to` any more, and its lane isn't open.
+    pub(super) fn close(&mut self, to: &[u8; 32]) {
         self.open.remove(to);
         self.due.remove(to);
     }

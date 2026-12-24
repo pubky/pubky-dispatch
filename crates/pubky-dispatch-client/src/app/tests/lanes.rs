@@ -2,6 +2,7 @@
 //! only its own messages, whatever request it leaves unanswered, and what changed while a
 //! request was out decides what the answer still leads to.
 
+use std::collections::BTreeSet;
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 
@@ -16,7 +17,7 @@ use super::feed_wait::{
 use super::*;
 use crate::app::{
     AppError, AppEvent, DOC_CACHE_MS, Delivery, PEERS_ASKED_AT_ONCE, PeerAsk, PeerWork, Refusal,
-    drive_peers,
+    ReplyGrantOnRelease, SENT_RETENTION_MS, drive_peers,
 };
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -935,4 +936,65 @@ async fn test_lanes_late_request_nobody_replaced_counts() {
     assert_eq!(carol.dispatch.received(), ids[..1]);
     assert_eq!(dave.dispatch.received(), ids[1..]);
     assert!(app.work_due().is_empty());
+}
+
+/// The messages a call asked to send are listed until their try ended. Work that is put off is
+/// due no more, and what was being asked for it counts for nothing: the messages go with the
+/// next flush.
+#[tokio::test]
+async fn test_lanes_work_put_off_waits_for_the_next_flush() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+    assert!(app.messages_to_send().is_empty());
+    app.flush_outbox_apart().await.unwrap();
+    app.flush_message_apart(&ids[1]).await.unwrap();
+    let both: BTreeSet<String> = ids.iter().cloned().collect();
+    assert_eq!(app.messages_to_send(), both);
+    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+    assert_eq!(app.messages_to_send(), both, "one is being tried");
+    app.put_off(&work);
+    assert!(app.work_due().is_empty() && app.messages_to_send().is_empty());
+    let answer = ask.ask().await;
+    assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+    assert_eq!(tries(&app, &ids).await, [0, 0]);
+    app.flush_outbox_apart().await.unwrap();
+    assert_eq!(app.messages_to_send(), both);
+    drive(&mut app).await;
+    assert!(app.messages_to_send().is_empty());
+    // The one that was out goes again, under its `msg_id`.
+    assert_eq!(carol.asked("POST inbox"), 3);
+    assert_eq!(carol.dispatch.received(), [ids[1].clone(), ids[0].clone()]);
+}
+
+/// A message a call sends by itself isn't listed to be sent while it is held. Past its replay
+/// deadline the call ends it, with nobody asked and the contact's lane as it was.
+#[tokio::test]
+async fn test_lanes_message_sent_by_itself_is_judged_at_the_call() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.hold_message("sample", &ids[0]).await.unwrap();
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    assert!(app.messages_to_send().is_empty() && app.work_due().is_empty());
+    let grant = ReplyGrantOnRelease::Withheld;
+    app.release_message("sample", &ids[0], grant).await.unwrap();
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+    drop(ask);
+    app.put_off(&work);
+    app.hold_message("sample", &ids[0]).await.unwrap();
+    s.w.clock.advance_ms(SENT_RETENTION_MS + 1);
+    let requests = s.router.log().len();
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    assert!(app.messages_to_send().is_empty() && app.work_due().is_empty());
+    assert_eq!(app.outbox_delivery(&ids[0]).await.unwrap(), None);
+    let told = told(&mut app, &ids[0]);
+    assert!(
+        matches!(told[..], [AppEvent::DeliveryUnknown { .. }]),
+        "{told:?}"
+    );
+    assert_eq!(s.router.log().len(), requests);
 }

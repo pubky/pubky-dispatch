@@ -812,12 +812,11 @@ struct DeliveryHolds {
     message: bool,
     restore: bool,
     counterparty: bool,
-    may_send: bool,
 }
 
 impl DeliveryHolds {
     fn any(&self) -> bool {
-        self.message || self.restore || self.counterparty || !self.may_send
+        self.message || self.restore || self.counterparty
     }
 }
 
@@ -2233,6 +2232,7 @@ impl App {
                 continue;
             }
             let holds = self.delivery_holds(&item).await?;
+            let may_send = self.may_send(&item);
             let hash = item.plaintext()?.hash();
             result.push(QueuedMessage {
                 msg_id: item.msg_id,
@@ -2245,7 +2245,7 @@ impl App {
                 held: holds.message,
                 restore_held: holds.restore,
                 counterparty_held: holds.counterparty,
-                may_send: holds.may_send,
+                may_send,
             });
         }
         Ok(result)
@@ -2716,7 +2716,8 @@ impl App {
     /// [`App::flush_message`] that asks nobody anything: it notes that `msg_id` is to be sent,
     /// and [`super::drive_peers`] sends it, at once whatever is being sent to others. If a
     /// message to the same recipient is being sent it goes right after that one, before all
-    /// others due there. Nothing happens for a message whose delivery the outbox doesn't owe.
+    /// others due there. A held message isn't noted, and one past its replay deadline is given
+    /// up right away. Nothing happens for a message whose delivery the outbox doesn't owe.
     ///
     /// # Errors
     ///
@@ -2738,13 +2739,20 @@ impl App {
         }
     }
 
-    /// Note that `msg_id` is to be sent now. Returns its recipient, `None` when the outbox owes
-    /// no delivery of it.
+    /// Note that `msg_id` is to be sent now. Returns its recipient, `None` when it isn't tried:
+    /// the outbox owes no delivery of it, it is held, or it is too old, which ends it here.
     async fn note_message(&mut self, msg_id: &str) -> Result<Option<[u8; 32]>, AppError> {
         let item = self.read_outbox(msg_id).await?;
         let Some(item) = item.filter(OutboxItem::delivery_pending) else {
             return Ok(None);
         };
+        if self.is_too_old(&item) {
+            self.give_up_outbox(item).await?;
+            return Ok(None);
+        }
+        if self.delivery_holds(&item).await?.any() {
+            return Ok(None);
+        }
         self.lanes.asked_to_send();
         self.lanes.send_now(item.to, msg_id, item.unreached);
         Ok(Some(item.to))
@@ -3207,11 +3215,7 @@ impl App {
         // [`App::hold_message`], [`super::Protocol::may_send`]). Its replay deadline and the
         // firm bound of an undeliverable one still run.
         let held = self.delivery_waits(&item).await?;
-        let expired = |until| self.kept_window_now() > until;
-        let undeliverable = |since| self.now().saturating_sub(since) >= UNDELIVERABLE_MAX_MS;
-        if item.replay_until_ms.is_some_and(expired)
-            || item.undeliverable_ms.is_some_and(undeliverable)
-        {
+        if self.is_too_old(&item) {
             self.give_up_outbox(item).await?;
             return Ok(Step::Over);
         }
@@ -3275,6 +3279,15 @@ impl App {
             self.save_item(&item).await?;
         }
         Ok(Step::Over)
+    }
+
+    /// Whether the delivery of `item` ends whatever a try would give: its replay deadline
+    /// passed, or the firm bound of an undeliverable one.
+    fn is_too_old(&self, item: &OutboxItem) -> bool {
+        let expired = |until| self.kept_window_now() > until;
+        let undeliverable = |since| self.now().saturating_sub(since) >= UNDELIVERABLE_MAX_MS;
+        item.replay_until_ms.is_some_and(expired)
+            || item.undeliverable_ms.is_some_and(undeliverable)
     }
 
     /// The recipient's inbox accepted `item`.
@@ -3979,7 +3992,8 @@ impl App {
         if item.to == self.state.meta.identity && self.recovery_required().is_some() {
             return Ok(true);
         }
-        Ok(self.delivery_holds(item).await?.any())
+        // The protocol is asked last, only about a message nothing else holds.
+        Ok(self.delivery_holds(item).await?.any() || !self.may_send(item))
     }
 
     async fn delivery_holds(&self, item: &OutboxItem) -> Result<DeliveryHolds, AppError> {
@@ -3988,7 +4002,6 @@ impl App {
             message: reader.exists(&message_hold_key(&item.msg_id)).await?,
             restore: reader.exists(&restore_hold_key(&item.msg_id)).await?,
             counterparty: reader.exists(&hold_key(&item.to)).await?,
-            may_send: self.may_send(item),
         })
     }
 

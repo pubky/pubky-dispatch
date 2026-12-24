@@ -660,28 +660,66 @@ impl App {
     ///
     /// # Errors
     ///
-    /// An alarm, a refusal of a stopped app or a store failure.
+    /// An alarm, a refusal of a stopped app or a store failure. The work is put off then
+    /// ([`App::put_off`]).
     pub async fn peer_step(
         &mut self,
         work: &PeerWork,
         answer: Option<PeerAnswer>,
     ) -> Result<Option<PeerAsk>, AppError> {
         Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            match answer.map(|answer| answer.kind) {
-                Some(Answered::Sender(answer)) => {
-                    self.take_identity(&answer.read).await?;
-                    Ok(None)
-                }
-                Some(Answered::Lane(lane, answer)) => self.lane_turn(lane, answer).await,
-                None => match work.kind {
-                    WorkKind::Sender => self.ask_sender(&work.contact).await,
-                    WorkKind::Lane => self.open_lane(&work.contact).await,
-                },
+            let step = self.take_step(work, answer).await;
+            if step.is_err() {
+                self.put_off(work);
             }
+            step
         })
         .await
+    }
+
+    async fn take_step(
+        &mut self,
+        work: &PeerWork,
+        answer: Option<PeerAnswer>,
+    ) -> Result<Option<PeerAsk>, AppError> {
+        self.ready_local().await?;
+        self.refuse_when_stopped()?;
+        match answer.map(|answer| answer.kind) {
+            Some(Answered::Sender(answer)) => {
+                self.take_identity(&answer.read).await?;
+                Ok(None)
+            }
+            Some(Answered::Lane(lane, answer)) => self.lane_turn(lane, answer).await,
+            None => match work.kind {
+                WorkKind::Sender => self.ask_sender(&work.contact).await,
+                WorkKind::Lane => self.open_lane(&work.contact).await,
+            },
+        }
+    }
+
+    /// Leave `work` for later: its messages stay in the outbox until the next flush, and a
+    /// sender is due again once a read of the feed meets an entry of theirs. An answer still
+    /// under way for its lane counts for nothing any more. For a host that can't go on with it
+    /// now, since [`App::work_due`] would list it again at once.
+    pub fn put_off(&mut self, work: &PeerWork) {
+        match work.kind {
+            WorkKind::Lane => self.lanes.close(&work.contact),
+            WorkKind::Sender => {
+                if let Some(sender) = self.peer_requests.awaited.get_mut(&work.contact) {
+                    sender.due = false;
+                }
+            }
+        }
+    }
+
+    /// The messages a call asked to send whose try hasn't ended yet, from memory alone. A host
+    /// that waits for some of them looks after each step. Empty for an app that is stopped.
+    #[must_use]
+    pub fn messages_to_send(&self) -> BTreeSet<String> {
+        if self.refuse_when_stopped().is_err() {
+            return BTreeSet::new();
+        }
+        self.lanes.messages().map(str::to_owned).collect()
     }
 
     /// [`App::receive`] for a host that makes no request to others itself: it asks for the
