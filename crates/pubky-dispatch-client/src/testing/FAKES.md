@@ -440,11 +440,11 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   service or after a move is kept and answered with fixed changes, merging nothing.
 - **Revocation** is `POST /apps/{app_id}/revoke` from the signer, and the test call
   `revoke`; an app that left is answered as one revoked already, with no proof. `leave` is a
-  test call and also a route, `POST /apps/{app_id}/leave`, which checks only that the app
-  hasn't departed: it takes any body, departs an app with no record or one whose certificate
-  has expired or isn't listed, keeps the app's invite codes, drops its push registration, and
-  stamps the test clock's time. The service refuses another app's path and the
-  signer with `403 permission_missing`, where this Dispatch answers `404` (Dispatch wire
+  test call and also a route, `POST /apps/{app_id}/leave`, which takes any body. The route
+  refuses an app that isn't current or whose certificate has expired, as any own app's call;
+  the test call checks only that the app hasn't departed. Both keep the app's invite codes,
+  drop its push registration, and stamp the test clock's time. The service refuses another
+  app's path and the signer with `403 permission_missing`, where this Dispatch answers `404` (Dispatch wire
   7.4.12). `request_full_bundle` is a test call for the app's own
   route, and `forget_removal_time`
   scripts a faulty service that shows no time for a removal. Freeze and

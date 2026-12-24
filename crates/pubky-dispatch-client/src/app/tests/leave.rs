@@ -1,0 +1,296 @@
+//! How a leave ends (Dispatch spec 12.3): [`LeaveReport::Done`] only for an app that left,
+//! and [`LeaveReport::EndedHere`] where only the keys on this device went.
+
+use std::sync::Arc;
+
+use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::records::RemovedApp;
+
+use super::flows::renew_listed;
+use super::*;
+use crate::app::{AppBackup, AppError, AppEvent, LeaveMode, LeaveReport, Refusal, UserConfirmed};
+use crate::store::{Fault as StoreFault, FaultStore};
+use crate::testing::Fault;
+use crate::transport::MockTransport;
+
+const HOUR: u64 = 3_600_000;
+
+fn now() -> LeaveMode {
+    LeaveMode::Immediate(UserConfirmed::new())
+}
+
+/// `app` holds no keys any more, in its store either, and a repeated leave answers `report`
+/// again without a request.
+async fn assert_ended(w: &World, mut app: App, report: LeaveReport) {
+    let me = app.app_id();
+    assert!(app.receive_key_numbers().is_empty());
+    let left = |event: &AppEvent| matches!(event, AppEvent::Left);
+    assert_eq!(
+        app.take_events().iter().any(left),
+        report == LeaveReport::Done
+    );
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: String::new(),
+        after: 0,
+    });
+    assert_eq!(app.leave(now()).await, Ok(report));
+    assert_eq!(app.finish_leave().await, Ok(report));
+    w.dispatch.lock().faults.clear();
+    drop(app);
+    let loaded = App::load(w.env(), w.protocol.clone(), World::config(), me).await;
+    assert_eq!(
+        loaded.map(|_| ()),
+        Err(AppError::Refused(Refusal::Left)),
+        "{report:?}"
+    );
+}
+
+/// The signer removed `me`: the service and `identity.json` say so.
+fn removed(w: &World, me: [u8; 16]) {
+    w.dispatch.revoke(me).unwrap();
+    w.next_doc(|body| {
+        body.apps.retain(|listed| listed.app_id != me);
+        body.removed.push(RemovedApp {
+            app_id: me,
+            distrust_from: START,
+        });
+    });
+}
+
+#[tokio::test]
+async fn test_leave_the_service_took_is_done() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    assert_eq!(app.leave(now()).await, Ok(LeaveReport::Done));
+    assert!(w.dispatch.app(&app.app_id()).departed);
+    assert_ended(&w, app, LeaveReport::Done).await;
+}
+
+/// The service took the leave, and its answer was lost: it refuses the next call because the
+/// app departed.
+#[tokio::test]
+async fn test_leave_repeated_after_a_lost_answer_is_done() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "leave".into(),
+    });
+    app.leave(now()).await.unwrap_err();
+    drop(app);
+    let mut app = w.load(me).await;
+    assert_eq!(app.leave(now()).await, Ok(LeaveReport::Done));
+    assert_ended(&w, app, LeaveReport::Done).await;
+}
+
+/// The signer removed the app before the user signs out, and the app hasn't heard of it. Its
+/// certificate may have expired since: the service then says only that.
+#[tokio::test]
+async fn test_leave_of_an_app_removed_already_is_done() {
+    for expired in [false, true] {
+        let w = World::new();
+        let mut app = w.join("wallet").await;
+        removed(&w, app.app_id());
+        if expired {
+            w.clock.set_ms(app.cert().expires_at() + 1);
+        }
+        assert_eq!(app.leave(now()).await, Ok(LeaveReport::Done), "{expired}");
+        assert_ended(&w, app, LeaveReport::Done).await;
+    }
+}
+
+/// A removed app's two-step leave goes on to the wait for the readers' caches.
+#[tokio::test]
+async fn test_leave_in_two_steps_of_an_app_removed_already_waits_for_the_caches() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    removed(&w, app.app_id());
+    let report = app.leave(LeaveMode::TwoStep).await.unwrap();
+    assert!(matches!(report, LeaveReport::Removed { .. }), "{report:?}");
+    assert!(!app.receive_key_numbers().is_empty());
+}
+
+/// The service refuses the leave of an app whose certificate has expired: the app stays
+/// listed, and the keys go with either mode, since a wait for the removal may never end.
+#[tokio::test]
+async fn test_leave_with_an_expired_certificate_ends_here() {
+    for mode in [now(), LeaveMode::TwoStep] {
+        let w = World::new();
+        let mut app = w.join("wallet").await;
+        let me = app.app_id();
+        w.clock.set_ms(app.cert().expires_at() + 1);
+        assert_eq!(app.leave(mode).await, Ok(LeaveReport::EndedHere));
+        assert!(!w.dispatch.app(&me).departed);
+        assert_ended(&w, app, LeaveReport::EndedHere).await;
+    }
+}
+
+/// The signer renewed the app's certificate, and the app didn't take it yet: the service
+/// refuses the app for the record that still carries the old one, and the App ID stays listed
+/// under the new one.
+#[tokio::test]
+async fn test_leave_under_a_replaced_certificate_ends_here() {
+    for mode in [now(), LeaveMode::TwoStep] {
+        let w = World::new();
+        let mut app = w.join("wallet").await;
+        let me = app.app_id();
+        w.clock.advance_ms(HOUR);
+        let renewed = renew_listed(&w, &app);
+        assert_ne!(renewed.hash(), app.cert().hash());
+        for path in ["directory", "leave"] {
+            w.dispatch.fail_next(Fault::Error {
+                path: path.into(),
+                code: ErrorCode::NotCurrent,
+                current: json!(null),
+            });
+        }
+        assert_eq!(app.leave(mode).await, Ok(LeaveReport::EndedHere));
+        let doc = w.dispatch.identity_doc().unwrap();
+        assert_eq!(doc.listed_cert(&me), Some(renewed.hash()));
+        assert_ended(&w, app, LeaveReport::EndedHere).await;
+    }
+}
+
+/// The app took its renewed certificate and couldn't deliver its record under it: the
+/// service refuses it for the record it still holds, not because the app is out.
+#[tokio::test]
+async fn test_leave_before_the_renewed_record_is_delivered_ends_here() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    w.clock.advance_ms(HOUR);
+    let renewed = renew_listed(&w, &app);
+    assert_ne!(renewed.hash(), app.cert().hash());
+    for _ in 0..2 {
+        w.dispatch.fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+    }
+    for _ in 0..2 {
+        let _ = app.receive(None).await;
+    }
+    assert_eq!(app.cert().hash(), renewed.hash());
+    assert!(app.state.pending_record.is_some());
+    app.take_events();
+    w.dispatch.lock().faults.clear();
+    for path in ["directory", "leave"] {
+        w.dispatch.fail_next(Fault::Error {
+            path: path.into(),
+            code: ErrorCode::NotCurrent,
+            current: json!(null),
+        });
+    }
+    assert_eq!(app.leave(now()).await, Ok(LeaveReport::EndedHere));
+    assert_ended(&w, app, LeaveReport::EndedHere).await;
+}
+
+/// The service holds no record of the app, as after a provider loss: it refuses the leave
+/// without having verified it, and `identity.json` goes on listing the app.
+#[tokio::test]
+async fn test_leave_at_a_service_without_the_apps_record_ends_here() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    w.dispatch.lock().apps.get_mut(&me).unwrap().record = None;
+    assert_eq!(app.leave(now()).await, Ok(LeaveReport::EndedHere));
+    assert_ended(&w, app, LeaveReport::EndedHere).await;
+}
+
+/// The service refuses the leave and then can't be asked why: the app isn't known to have
+/// left, and the leave ends all the same.
+#[tokio::test]
+async fn test_leave_refused_without_a_reason_ends_here() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    removed(&w, app.app_id());
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    assert_eq!(app.leave(now()).await, Ok(LeaveReport::EndedHere));
+    assert_ended(&w, app, LeaveReport::EndedHere).await;
+}
+
+/// The keys couldn't be deleted after the service refused the leave. A restart loses nothing:
+/// the next leave says again that the app didn't leave.
+#[tokio::test]
+async fn test_leave_that_ends_here_goes_on_after_a_restart() {
+    let w = World::new();
+    let app = w.join("wallet").await;
+    let (me, expires) = (app.app_id(), app.cert().expires_at());
+    drop(app);
+    let faulty = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
+    let env = w.env_on(faulty.clone());
+    let mut app = App::load(env, w.protocol.clone(), World::config(), me)
+        .await
+        .unwrap();
+    w.clock.set_ms(expires + 1);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "leave".into(),
+        after: 0,
+    });
+    // The leave's intent is kept; the next commit that puts it is the one that deletes the keys.
+    app.leave(now()).await.unwrap_err();
+    faulty.fail_put_once(b"leave");
+    app.leave(now()).await.unwrap_err();
+    assert!(!app.receive_key_numbers().is_empty());
+    drop(app);
+    let mut app = w.load(me).await;
+    assert_eq!(app.leave(now()).await, Ok(LeaveReport::EndedHere));
+    assert_ended(&w, app, LeaveReport::EndedHere).await;
+}
+
+/// `backup` restored on the world's store, talking through `transport`.
+async fn restored(w: &World, backup: &AppBackup, transport: Arc<MockTransport>) -> App {
+    let env = w
+        .signer
+        .env_with(Arc::clone(&w.store) as Arc<dyn StateStore>, transport);
+    App::restore(env, w.protocol.clone(), World::config(), backup)
+        .await
+        .unwrap()
+}
+
+/// A copy restored from a backup took nothing over before it registered its own receive key
+/// (Dispatch spec 3.6): its leave sends nothing, and the copy in use goes on.
+#[tokio::test]
+async fn test_leave_of_a_restored_copy_without_a_key_of_its_own_ends_here() {
+    for mode in [now(), LeaveMode::TwoStep] {
+        let w = World::new();
+        let elsewhere = Arc::new(MemoryStore::new());
+        let request = w.approve(&app_keys("wallet"), &["sample-a"]);
+        let mut used = App::join(
+            w.env_on(elsewhere),
+            w.protocol.clone(),
+            World::config(),
+            request,
+        )
+        .await
+        .unwrap();
+        used.receive(None).await.unwrap();
+        let backup = used.backup().await.unwrap();
+        let transport = w.dispatch.transport();
+        let mut copy = restored(&w, &backup, Arc::clone(&transport)).await;
+        assert!(copy.restore_key_open());
+        assert_eq!(copy.leave(mode).await, Ok(LeaveReport::EndedHere));
+        assert!(transport.requests().is_empty());
+        assert!(!w.dispatch.app(&used.app_id()).departed);
+        assert_ended(&w, copy, LeaveReport::EndedHere).await;
+        assert!(!used.receive(None).await.unwrap().stopped);
+        assert_eq!(used.pause(), None);
+    }
+}
+
+/// Once a restored copy registered its key, the App ID is its own, and it leaves.
+#[tokio::test]
+async fn test_leave_of_a_restored_copy_with_a_key_of_its_own_is_done() {
+    let w = World::new();
+    let mut old = w.join("wallet").await;
+    let backup = old.backup().await.unwrap();
+    drop(old);
+    let mut copy = restored(&w, &backup, w.dispatch.transport()).await;
+    copy.receive(None).await.unwrap();
+    assert!(!copy.restore_key_open());
+    assert_eq!(copy.leave(now()).await, Ok(LeaveReport::Done));
+    assert!(w.dispatch.app(&copy.app_id()).departed);
+    assert_ended(&w, copy, LeaveReport::Done).await;
+}
