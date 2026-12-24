@@ -326,8 +326,7 @@ To read the values, call `App::look_up` with the records, `LookUp::read` with yo
 | `Found::Values` | The record's value in each file that has it, one at least. Nobody has checked them since the app that moved the record: check each as one of a live record. |
 | `Found::NotListed` | As `Moved::NotListed`. |
 | `Found::NoHistory` | As `Moved::NoHistory`. |
-| `Found::CantTell { later: true }` | As for `Moved`, or the Homeserver didn't answer for a file that may have the record. Keep the state unknown and look it up again. |
-| `Found::CantTell { later: false }` | As for `Moved`, or a file that may have the record is lost or refused to the app. |
+| `Found::CantTell` | As for `Moved`. With `later: true` it can also be that the Homeserver didn't answer for a file that may have the record: keep the state unknown and look it up again. With `later: false` it can also be that such a file is lost or refused to the app. |
 
 Implement `HistoryHomeserver` on the session of the app's grant, whose capabilities must cover the protocol's history folder. Return `TransportError::Refused` only where the Homeserver says that the grant doesn't cover the folder, since the app then takes it that there is nothing to wait for. Return another error for a session that has to be opened again. `is_current` resolves the identity's Homeserver past every cache and compares it with the one the session is at. A session goes on answering at a Homeserver the user has left.
 
