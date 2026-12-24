@@ -5458,10 +5458,10 @@ async fn test_loss_refused_upload_is_reported_and_recovery_goes_on() {
 
 /// The upload after a provider loss, refused with a code the app doesn't know, isn't given
 /// up as refused: the step fails, and a later read sends the evidence and goes on, after the
-/// `retry_after` of an unknown `429` (Dispatch wire 7.6).
+/// `retry_after` the answer gives (Dispatch wire 7.6).
 #[tokio::test]
 async fn test_loss_unknown_code_to_the_upload_keeps_the_step_owed() {
-    for (status, retry_after) in [(403, None), (503, None), (429, Some(30))] {
+    for (status, retry_after) in [(403, None), (503, None), (503, Some(30)), (429, Some(30))] {
         let store = Arc::new(MemoryStore::new());
         let lost = lost_world(Arc::clone(&store) as Arc<dyn StateStore>).await;
         let mut app = load_loss(&lost, store as Arc<dyn StateStore>)

@@ -8405,21 +8405,34 @@ async fn test_batch_unknown_code_stays_kept_and_goes_again() {
     }
 }
 
-/// An unknown `429` with a `retry_after` is waited out as `rate_limited` is.
+/// An unknown code that asks to try again later, with a `retry_after`, is waited out as
+/// `rate_limited` is, and each read meanwhile gives its code. A refusal is not: its
+/// `retry_after` holds nothing back (Dispatch wire 7.6).
 #[tokio::test]
 async fn test_receive_waits_out_the_retry_after_of_an_unknown_code() {
-    let s = Setup::new();
-    let mut app = s.join("wallet").await;
-    keep_lost_batch(&s, &mut app, [9; 32]).await;
-    s.w.dispatch.fail_next(unknown_code("ops", 429, Some(60)));
-    let report = app.receive(None).await.unwrap();
-    assert!(waiting_on_teapot(&report.events), "{:?}", report.events);
-    s.w.clock.advance_ms(59_000);
-    app.receive(None).await.unwrap();
-    assert_eq!(app.kept_batches().await.unwrap().len(), 1, "not sent yet");
-    s.w.clock.advance_ms(1_000);
-    app.receive(None).await.unwrap();
-    assert!(app.kept_batches().await.unwrap().is_empty());
+    for (status, waits) in [
+        (403, false),
+        (408, true),
+        (425, true),
+        (429, true),
+        (503, true),
+    ] {
+        let s = Setup::new();
+        let mut app = s.join("wallet").await;
+        keep_lost_batch(&s, &mut app, [9; 32]).await;
+        s.w.dispatch
+            .fail_next(unknown_code("ops", status, Some(60)));
+        let report = app.receive(None).await.unwrap();
+        assert!(waiting_on_teapot(&report.events), "{:?}", report.events);
+        s.w.clock.advance_ms(59_000);
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(waiting_on_teapot(&report.events), waits, "{status}");
+        let kept = app.kept_batches().await.unwrap().len();
+        assert_eq!(kept, usize::from(waits), "{status}");
+        s.w.clock.advance_ms(1_000);
+        app.receive(None).await.unwrap();
+        assert!(app.kept_batches().await.unwrap().is_empty(), "{status}");
+    }
 }
 
 /// A refusal about the caller, such as `403 cert_expired`, comes when a request is

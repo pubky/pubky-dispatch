@@ -1,6 +1,6 @@
 //! Whether a message of one sender waits undecided ([`App::has_undecided_from`]): an entry
 //! the cursor stays before that isn't processed, or one stored locally because its sender
-//! couldn't be checked (Dispatch spec 8.2).
+//! couldn't be checked or that doesn't read as a message (Dispatch spec 8.2).
 
 use super::moves::has;
 use super::sender_document::{note_under, publish_renewal};
@@ -8,6 +8,8 @@ use super::unverified::peer;
 use super::*;
 use crate::app::state::{HeldEntry, key};
 use crate::app::{AppEvent, ParkReason};
+use crate::error::StoreError;
+use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, Write, WriteBatch};
 
 /// Bob's note to a new app, read while no Homeserver can be reached.
 async fn app_with_bobs_note_held(w: &World) -> (App, u64) {
@@ -172,21 +174,169 @@ async fn test_undecided_stored_entry_counts_until_it_is_dropped() {
     assert!(!app.has_undecided_from(&bob).await.unwrap());
 }
 
-/// An entry stored for another reason had its sender checked: it doesn't count.
+/// Every reason of an entry whose sender was checked before it was stored.
+const SENDER_CHECKED: [ParkReason; 13] = [
+    ParkReason::AwaitingAdmission,
+    ParkReason::Quota,
+    ParkReason::Refused,
+    ParkReason::TooManyOperations,
+    ParkReason::EffectTooLarge,
+    ParkReason::TooManyReads,
+    ParkReason::LifecycleOperation,
+    ParkReason::StoreUnavailable,
+    ParkReason::StoreRejected,
+    ParkReason::ProtocolDeferred,
+    ParkReason::Uncertain,
+    ParkReason::Released,
+    ParkReason::AwaitingKey { data_epoch: 2 },
+];
+
+/// An entry stored for another reason had its sender checked: while it reads as a message,
+/// it doesn't count.
 #[tokio::test]
 async fn test_undecided_entry_stored_for_another_reason_doesnt_count() {
     let w = World::new();
     let bob = w.bob.public();
     let (mut app, seq) = app_with_bobs_note_stored(&w).await;
     let id = app.stored_id_at(seq).unwrap();
-    for reason in [
-        ParkReason::Quota,
-        ParkReason::Refused,
-        ParkReason::AwaitingAdmission,
-        ParkReason::AwaitingKey { data_epoch: 2 },
-        ParkReason::ProtocolDeferred,
-    ] {
+    for reason in SENDER_CHECKED {
         app.state.parked.get_mut(&id).unwrap().reason = reason;
         assert!(!app.has_undecided_from(&bob).await.unwrap(), "{reason:?}");
+    }
+}
+
+/// An entry that doesn't read as a message counts for its sender alone, whatever it is stored
+/// for, until the host forgets it.
+#[tokio::test]
+async fn test_undecided_stored_entry_that_doesnt_read_counts_until_forgotten() {
+    let w = World::new();
+    let bob = w.bob.public();
+    let other = peer(&w, "other").identity.public();
+    let (mut app, seq) = app_with_bobs_note_stored(&w).await;
+    let id = app.stored_id_at(seq).unwrap();
+    app.state.parked.get_mut(&id).unwrap().plaintext = b"no message".to_vec();
+    for reason in SENDER_CHECKED {
+        app.state.parked.get_mut(&id).unwrap().reason = reason;
+        assert!(app.has_undecided_from(&bob).await.unwrap(), "{reason:?}");
+        assert!(!app.has_undecided_from(&other).await.unwrap(), "{reason:?}");
+    }
+    let stored = app.parked_entries().await.unwrap();
+    assert!(!stored[0].readable);
+    app.forget_parked(id, &stored[0].hash).await.unwrap();
+    assert!(!app.has_undecided_from(&bob).await.unwrap());
+}
+
+/// A store that notes what it is asked: every key read, every prefix listed, and every key
+/// written with its value.
+#[derive(Default)]
+struct Asked {
+    inner: MemoryStore,
+    read: Mutex<Vec<Vec<u8>>>,
+    written: Mutex<Vec<KeyValue>>,
+}
+
+impl Asked {
+    fn note(&self, batch: &WriteBatch) {
+        for write in batch.writes() {
+            let (key, value) = match write {
+                Write::Put { key, value, .. } => (key.clone(), value.clone()),
+                Write::Delete { key, .. } | Write::DeletePrefix { prefix: key, .. } => {
+                    (key.clone(), Vec::new())
+                }
+            };
+            self.written.lock().unwrap().push((key, value));
+        }
+    }
+
+    /// What was read and written since the last call, in order.
+    fn take(&self) -> (Vec<Vec<u8>>, Vec<KeyValue>) {
+        (
+            std::mem::take(&mut *self.read.lock().unwrap()),
+            std::mem::take(&mut *self.written.lock().unwrap()),
+        )
+    }
+}
+
+impl StateStore for Asked {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.read.lock().unwrap().push(key.to_vec());
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<KeyValue>, StoreError> {
+        self.read.lock().unwrap().push(prefix.to_vec());
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+        self.note(&batch);
+        self.inner.commit(batch)
+    }
+
+    fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: StoreOwner,
+        batch: WriteBatch,
+    ) -> Result<CommitOutcome, StoreError> {
+        self.note(&batch);
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+/// Only the read that observes an entry keeps its sender and what it waits for: a read that
+/// brings nothing neither reads nor writes a held entry's record, with one held or none.
+#[tokio::test]
+async fn test_undecided_read_that_brings_nothing_leaves_held_entries_alone() {
+    let w = World::new();
+    let store = Arc::new(Asked::default());
+    let request = w.approve(&app_keys("wallet"), &["sample-a"]);
+    let mut app = App::join(
+        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        request,
+    )
+    .await
+    .unwrap();
+    app.receive(None).await.unwrap();
+    let observed = |keys: &[Vec<u8>]| keys.iter().any(|key| key.starts_with(b"held/"));
+    let keys = |written: &[KeyValue]| -> Vec<Vec<u8>> {
+        written.iter().map(|(key, _)| key.clone()).collect()
+    };
+    for held in [false, true] {
+        if held {
+            w.homeserver.set_down(true);
+            let (seq, _) = w.note(app.app_id(), "waits");
+            store.take();
+            app.receive(None).await.unwrap();
+            let written = keys(&store.take().1);
+            assert!(observed(&written));
+            assert!(app.state.held.contains_key(&seq));
+        }
+        // The first read after a change may still settle something: compare those after it.
+        app.receive(None).await.unwrap();
+        store.take();
+        app.receive(None).await.unwrap();
+        let (read, written) = store.take();
+        for _ in 0..3 {
+            app.receive(None).await.unwrap();
+            let (read_again, written_again) = store.take();
+            assert_eq!(read_again, read, "held: {held}");
+            assert_eq!(written_again.len(), written.len(), "held: {held}");
+            assert!(!observed(&read_again), "held: {held}");
+            assert!(!observed(&keys(&written_again)), "held: {held}");
+        }
+        assert_eq!(app.state.held.len(), usize::from(held));
     }
 }

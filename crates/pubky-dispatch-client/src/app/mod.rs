@@ -969,13 +969,13 @@ pub struct App {
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
     time_fresh_at: Option<ServiceTimeSample>,
-    /// When a kept batch was last answered `429 rate_limited`, and the end of the wait its
-    /// `retry_after` asked, both device clock: no read sends the kept batches again in
+    /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
+    /// wait, both device clock, and the answer's code: no read sends the kept batches again in
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
     /// them at its first read.
-    kept_rate_limited: Option<(u64, u64)>,
-    /// The end of the wait a recovery upload's `429 rate_limited` asked, device clock: no
-    /// upload of a provider loss's steps goes before it. In memory only.
+    kept_wait: Option<(u64, u64, String)>,
+    /// The end of the wait the answer to a recovery upload asked, device clock: no upload of a
+    /// provider loss's steps goes before it. In memory only.
     loss_upload_wait: Option<u64>,
     /// When an answer of each recipient's Dispatch that didn't verify last had its
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
@@ -1391,7 +1391,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
-                kept_rate_limited: None,
+                kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
                 bundle_asked_ms: None,
@@ -1610,7 +1610,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
-                kept_rate_limited: None,
+                kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
                 bundle_asked_ms: None,
@@ -3623,7 +3623,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
-                kept_rate_limited: None,
+                kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
                 bundle_asked_ms: None,
