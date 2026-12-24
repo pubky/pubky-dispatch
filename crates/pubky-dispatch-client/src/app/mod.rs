@@ -433,8 +433,9 @@ impl std::fmt::Debug for DeviceKeys {
 }
 
 /// An app's backup (Dispatch spec 12.4), as the app's own backup scheme stores it, encrypted
-/// under a key the app or its user holds. It holds the signing key: apps should keep it out
-/// of routine backups or encrypt it apart (Dispatch spec 12.4). Its `Debug` shows no key.
+/// under a key the app or its user holds. It holds the signing key, so whoever opens it can act
+/// as the app until the app is revoked: the app keeps the key that opens it apart from it
+/// (Dispatch spec 12.4). Its `Debug` shows no key.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AppBackup {
     #[serde(deserialize_with = "AppBackup::read_version")]
