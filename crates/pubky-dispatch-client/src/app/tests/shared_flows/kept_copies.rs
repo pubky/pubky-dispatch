@@ -518,37 +518,256 @@ async fn test_moved_record_stays_deleted_after_a_provider_loss() {
     }
 }
 
-/// A delete shown without the proof that dates it, by a certificate renewed since, is followed
-/// without being taken for its writer's. The app read it, so it uploads it all the same.
-#[tokio::test]
-async fn test_moved_record_uploads_a_delete_that_nothing_dates() {
+/// A delete by the creator under a certificate renewed and closed since, which the service shows
+/// without the proof that dates it. The report is of the phone's read before the delete.
+async fn undated_delete() -> (Setup, App, RecordTarget, crate::app::ReceiveReport) {
     let (s, creator, mut phone, target, delete) = Box::pin(moving_record()).await;
-    let key = phone.record_key(&target).unwrap();
+    let report = phone.receive(None).await.unwrap();
     send_delete(&s, delete);
-    let first = creator.cert().clone();
-    s.w.clock.advance_ms(HOUR);
-    let renewed = renewed_cert(&s, "creator", &["sample-a"]);
-    s.w.next_doc(|body| list_renewal(body, &first, &renewed, None));
-    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
-    s.w.next_doc(|body| list_renewal(body, &first, &renewed, Some(until)));
+    close_first_cert(&s, "creator", creator.cert(), &["sample-a"]);
     phone.refresh_identity().await.unwrap();
     s.w.dispatch.lock().shared.hide_proofs = true;
-    let read = phone.read_record_fresh(&target).await.unwrap();
-    assert!(
-        !matches!(
-            read,
-            RecordRead::Kept {
-                reason: KeptReason::NotFound,
-                ..
-            }
-        ),
-        "{read:?}"
-    );
-    assert!(held(&phone, &key).await.deleted);
+    phone.take_events();
+    (s, phone, target, report)
+}
+
+/// Renew `name`'s certificate with `scopes` and close the renewal of `first`.
+fn close_first_cert(s: &Setup, name: &str, first: &AppCert, scopes: &[&str]) {
+    s.w.clock.advance_ms(HOUR);
+    let renewed = renewed_cert(s, name, scopes);
+    s.w.next_doc(|body| list_renewal(body, first, &renewed, None));
+    let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+    s.w.next_doc(|body| list_renewal(body, first, &renewed, Some(until)));
+}
+
+/// The record at `key` is the copy `app` trusts, under a delete it doesn't take: it isn't
+/// deleted, and nobody is named.
+async fn assert_not_taken(app: &App, key: &[u8; 32], events: &[AppEvent]) {
+    assert!(events.contains(&AppEvent::WriteNotTaken { key: *key }));
+    assert!(!events.contains(&AppEvent::RecordChanged { key: *key }));
+    assert!(flagged_rules(events).is_empty(), "{events:?}");
+    let record = held(app, key).await;
+    assert!(record.not_taken && !record.deleted && !record.flagged);
+    assert_eq!(ids(record.content.value()), ["original"]);
+}
+
+/// A delete that nothing dates, under a certificate renewed since, isn't taken for its writer's.
+/// That certificate grants it, so the app uploads it and not the copy.
+#[tokio::test]
+async fn test_moved_record_uploads_a_delete_that_nothing_dates() {
+    let (s, mut phone, target, _) = Box::pin(undated_delete()).await;
+    let key = phone.record_key(&target).unwrap();
+    phone.read_record_fresh(&target).await.unwrap();
+    let events = phone.take_events();
+    assert_not_taken(&phone, &key, &events).await;
     lose_service(&s, 1);
     follow_loss(&mut phone).await;
     assert_eq!(deleted_at_service(&s, &key), Some(true));
-    assert!(held(&phone, &key).await.deleted);
+    assert!(!held(&phone, &key).await.deleted);
+}
+
+#[tokio::test]
+async fn test_moved_record_undated_delete_counts_once_it_is_dated() {
+    for how in [Learned::Read, Learned::Feed] {
+        let (s, mut phone, target, mut report) = Box::pin(undated_delete()).await;
+        let key = phone.record_key(&target).unwrap();
+        phone.read_record_fresh(&target).await.unwrap();
+        let events = phone.take_events();
+        assert_not_taken(&phone, &key, &events).await;
+        let current = phone.current_collection(&items(), &report).await.unwrap();
+        assert_eq!(current.unwrap().uncertain_keys, [key], "{how:?}");
+        s.w.dispatch.lock().shared.hide_proofs = false;
+        let events = if how == Learned::Feed {
+            report = phone.receive(None).await.unwrap();
+            report.events.clone()
+        } else {
+            learn(&s, &mut phone, &target, how).await
+        };
+        assert!(events.contains(&AppEvent::RecordChanged { key }), "{how:?}");
+        let record = held(&phone, &key).await;
+        assert!(record.deleted && !record.not_taken, "{how:?}");
+        let events = learn(&s, &mut phone, &target, Learned::Read).await;
+        assert!(!events.contains(&AppEvent::RecordChanged { key }));
+        let current = phone.current_collection(&items(), &report).await.unwrap();
+        let current = current.unwrap();
+        assert!(current.live.is_empty() && current.uncertain_keys.is_empty());
+    }
+}
+
+/// A delete the app took stays taken when the service later shows it with less.
+#[tokio::test]
+async fn test_moved_record_delete_once_taken_stays_taken() {
+    let (s, creator, mut phone, target, delete) = Box::pin(moving_record()).await;
+    let key = phone.record_key(&target).unwrap();
+    s.w.dispatch.lock().shared.hide_proofs = true;
+    send_delete(&s, delete);
+    learn(&s, &mut phone, &target, Learned::Read).await;
+    close_first_cert(&s, "creator", creator.cert(), &["sample-a"]);
+    phone.refresh_identity().await.unwrap();
+    phone.take_events();
+    phone.read_record_fresh(&target).await.unwrap();
+    let events = phone.take_events();
+    assert!(!events.contains(&AppEvent::WriteNotTaken { key }));
+    let record = held(&phone, &key).await;
+    assert!(record.deleted && !record.not_taken);
+}
+
+/// A collection that every app with `sample-a` reads, and one with `sample-c` writes.
+fn guarded_items() -> Collection {
+    Collection::new("sample.items", Policy::new("sample-a", &["sample-c"]))
+}
+
+/// A record the creator wrote and the phone holds, in [`guarded_items`], with the creator's
+/// delete of it, not sent. The reader holds only the read scope. From then on the collection's
+/// records belong to a history.
+async fn guarded_record() -> (Setup, App, App, RecordTarget, OpKind) {
+    let s = Setup::new();
+    *s.protocol.collections.lock().unwrap() = Some(vec![guarded_items()]);
+    let scopes = ["sample-a", "sample-c"];
+    let mut creator = join_scoped(&s, "creator", &scopes).await;
+    let mut reader = join_scoped(&s, "reader", &["sample-a"]).await;
+    let mut phone = join_scoped(&s, "phone", &scopes).await;
+    let target = RecordTarget::new(guarded_items(), b"shared");
+    let original = value(&["original"]);
+    creator
+        .put_record(&target, &original, vec![])
+        .await
+        .unwrap();
+    reader.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    phone.refresh_own_apps().await.unwrap();
+    let (_, delete) = creator.record_op(&target, None, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    (s, reader, phone, target, delete)
+}
+
+/// The service shows `delete`, signed by the reader, as the record's current write, with `cert`
+/// and without a proof. An honest one refuses it where no certificate of the reader grants it.
+fn show_readers_delete(s: &Setup, delete: OpKind, cert: &AppCert) {
+    let OpKind::RecordPut(put) = &delete else {
+        panic!("not a record write");
+    };
+    let key = put.key;
+    let keys = app_keys("reader");
+    let writer = keys.app_id_bytes();
+    let seq =
+        s.w.dispatch
+            .chain_unchecked(&keys, Some(writer), delete)
+            .unwrap();
+    let mut inner = s.w.dispatch.lock();
+    let shown = inner.items.iter().find_map(|stored| match stored {
+        crate::testing::Item::Chain {
+            seq: at,
+            item,
+            stub,
+            ..
+        } if *at == seq => {
+            let envelope = pubky_dispatch_core::chain::ChainEnvelope::parse(&stub.envelope);
+            Some((item.clone(), envelope.unwrap().item_hash))
+        }
+        _ => None,
+    });
+    let (op, item_hash) = shown.unwrap();
+    let stored = inner.shared.records.get_mut(&key).unwrap();
+    stored.op = op;
+    stored.cert = Some(cert.signed().clone());
+    stored.writer = writer;
+    stored.seq = seq;
+    stored.state.version = RecordVersion::new(1, seq);
+    stored.state.deleted = true;
+    stored.revision = pubky_dispatch_core::shared::ApplicationRef {
+        generation: 1,
+        seq,
+        item_hash,
+    };
+    stored.proof = None;
+}
+
+/// Every reader can seal an empty value. One whose certificate doesn't grant the write deletes
+/// nothing by it, also where nothing dates it, and the app uploads its copy.
+#[tokio::test]
+async fn test_moved_record_delete_without_the_write_scope_deletes_nothing() {
+    let (s, mut reader, mut phone, target, delete) = Box::pin(guarded_record()).await;
+    let key = phone.record_key(&target).unwrap();
+    let first = reader.cert().clone();
+    close_first_cert(&s, "reader", &first, &["sample-a"]);
+    reader.receive(None).await.unwrap();
+    phone.refresh_identity().await.unwrap();
+    phone.refresh_own_apps().await.unwrap();
+    show_readers_delete(&s, delete, &first);
+    phone.take_events();
+    phone.read_record_fresh(&target).await.unwrap();
+    let events = phone.take_events();
+    assert_not_taken(&phone, &key, &events).await;
+    assert_eq!(uploaded(&phone, &key).await, Some(false));
+    lose_service(&s, 1);
+    follow_loss(&mut phone).await;
+    assert_eq!(deleted_at_service(&s, &key), Some(false));
+    let record = held(&phone, &key).await;
+    assert!(!record.deleted && !record.not_taken);
+}
+
+/// While the app doesn't hold the newest certificate of the writer, and the one shown doesn't
+/// grant the delete, it doesn't count. Once the app holds the newest one, that decides.
+#[tokio::test]
+async fn test_moved_record_delete_counts_once_its_certificate_is_held() {
+    for grants in [true, false] {
+        let (s, mut reader, mut phone, target, delete) = Box::pin(guarded_record()).await;
+        let key = phone.record_key(&target).unwrap();
+        let first = reader.cert().clone();
+        s.w.clock.advance_ms(HOUR);
+        let scopes = ["sample-a", "sample-c"];
+        let scopes = if grants { &scopes[..] } else { &scopes[..1] };
+        let renewed = renewed_cert(&s, "reader", scopes);
+        s.w.next_doc(|body| list_renewal(body, &first, &renewed, None));
+        reader.receive(None).await.unwrap();
+        assert_eq!(reader.cert().hash(), renewed.hash());
+        phone.refresh_identity().await.unwrap();
+        show_readers_delete(&s, delete, &first);
+        s.w.dispatch.fail_next(Fault::Unreachable {
+            path: "/directory".into(),
+            after: 0,
+        });
+        phone.take_events();
+        phone.read_record_fresh(&target).await.unwrap();
+        let events = phone.take_events();
+        assert_not_taken(&phone, &key, &events).await;
+        assert_eq!(uploaded(&phone, &key).await, Some(false), "{grants}");
+
+        s.w.clock.advance_ms(crate::app::feed::SENDER_REREAD_MS);
+        phone.read_record_fresh(&target).await.unwrap();
+        let events = phone.take_events();
+        let record = held(&phone, &key).await;
+        assert_eq!(record.deleted, grants);
+        assert_eq!(record.flagged, !grants);
+        assert_eq!(events.contains(&AppEvent::RecordChanged { key }), grants);
+        assert_eq!(flagged_rules(&events).len(), usize::from(!grants));
+        assert_eq!(uploaded(&phone, &key).await, Some(grants));
+    }
+}
+
+/// A delete by a certificate the newest `identity.json` doesn't list yet names its writer. Once
+/// that lists it, the delete counts, and the record is flagged no longer.
+#[tokio::test]
+async fn test_moved_record_delete_counts_once_its_certificate_is_listed() {
+    let (s, reader, mut phone, target, delete) = Box::pin(guarded_record()).await;
+    let key = phone.record_key(&target).unwrap();
+    s.w.clock.advance_ms(HOUR);
+    let renewed = renewed_cert(&s, "reader", &["sample-a", "sample-c"]);
+    show_readers_delete(&s, delete, &renewed);
+    phone.read_record_fresh(&target).await.unwrap();
+    let record = held(&phone, &key).await;
+    assert!(record.flagged && !record.deleted);
+    assert_eq!(uploaded(&phone, &key).await, Some(false));
+    s.w.next_doc(|body| list_renewal(body, reader.cert(), &renewed, None));
+    phone.refresh_identity().await.unwrap();
+    phone.take_events();
+    phone.read_record_fresh(&target).await.unwrap();
+    let events = phone.take_events();
+    assert!(events.contains(&AppEvent::RecordChanged { key }));
+    let record = held(&phone, &key).await;
+    assert!(record.deleted && !record.flagged);
+    assert_eq!(uploaded(&phone, &key).await, Some(true));
 }
 
 /// An app that never read the delete uploads the record as it holds it. The delete another app
@@ -659,8 +878,11 @@ async fn test_moved_record_put_back_older_leaves_the_newer_copy() {
     lose_service(&s, 1);
     follow_loss(&mut phone).await;
     follow_loss(&mut tablet).await;
+    phone.take_events();
     phone.read_record_fresh(&target).await.unwrap();
     assert_eq!(phone.alarm(), None);
+    let events = phone.take_events();
+    assert!(events.contains(&AppEvent::RecordChanged { key }));
     let record = held(&phone, &key).await;
     assert!(!record.deleted && record.not_taken);
     assert_eq!(ids(record.content.value()), ["original", "next"]);
@@ -693,6 +915,34 @@ async fn test_moved_record_older_than_a_delete_at_the_new_service_is_a_rollback(
         matches!(read, Err(AppError::Alarm(Alarm::Rollback { .. }))),
         "{read:?}"
     );
+}
+
+/// The same for a record that a listing of the new service left out: an older one shown in a later
+/// listing doesn't make it live again.
+#[tokio::test]
+async fn test_moved_record_gone_from_the_new_service_stays_deleted() {
+    let (s, mut creator, mut phone, target, _) = Box::pin(moving_record()).await;
+    let mut tablet = s.join("tablet").await;
+    tablet.read_record_fresh(&target).await.unwrap();
+    let newer = value(&["original", "next"]);
+    creator.put_record(&target, &newer, vec![]).await.unwrap();
+    phone.read_record_fresh(&target).await.unwrap();
+    let key = phone.record_key(&target).unwrap();
+    lose_service(&s, 1);
+    follow_loss(&mut phone).await;
+    follow_loss(&mut creator).await;
+    phone.read_record_fresh(&target).await.unwrap();
+    let there = phone.read_record_application(&target).await.unwrap();
+    assert_eq!(there.unwrap().application.generation, 2);
+    s.w.dispatch.drop_record(&key).unwrap();
+    phone.list_collection(&target.collection).await.unwrap();
+    assert!(held(&phone, &key).await.deleted);
+    follow_loss(&mut tablet).await;
+    assert_eq!(deleted_at_service(&s, &key), Some(false));
+    phone.list_collection(&target.collection).await.unwrap();
+    let record = held(&phone, &key).await;
+    assert!(record.deleted && !record.not_taken);
+    assert_eq!(ids(record.content.value()), ["original", "next"]);
 }
 
 /// Only a value that opens to nothing is a delete. One of that size that doesn't open names the
@@ -740,7 +990,13 @@ fn sealed_with_another_key(s: &Setup, delete: OpKind) -> OpKind {
 /// copy without calling it deleted, and judges the delete once the key arrives.
 #[tokio::test]
 async fn test_moved_record_delete_waits_for_its_key() {
-    for how in [Learned::Read, Learned::Feed] {
+    // The second time nothing dates the delete either.
+    let ways = [
+        (Learned::Read, true),
+        (Learned::Read, false),
+        (Learned::Feed, true),
+    ];
+    for (how, dated) in ways {
         for opens in [true, false] {
             let s = Setup::new();
             let mut wallet = s.join("wallet").await;
@@ -759,6 +1015,11 @@ async fn test_moved_record_delete_waits_for_its_key() {
             }
             s.protocol.has_history.store(true, SeqCst);
             send_delete(&s, delete);
+            if !dated {
+                close_first_cert(&s, "creator", creator.cert(), &["sample-a"]);
+                wallet.refresh_identity().await.unwrap();
+                s.w.dispatch.lock().shared.hide_proofs = true;
+            }
             wallet.take_events();
             let events = if how == Learned::Feed {
                 wallet.receive(None).await.unwrap().events
@@ -884,6 +1145,59 @@ async fn test_moved_record_is_not_in_the_current_collection() {
             assert!(current.uncertain_keys.is_empty(), "{how:?} {later}");
         }
     }
+}
+
+/// What a later read at the position of the listing settles is no longer uncertain, and what it
+/// leaves open takes nothing from the listing.
+#[tokio::test]
+async fn test_current_collection_takes_the_certain_answer_at_one_position() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut creator = s.join("creator").await;
+    let target = s.target("shared");
+    let first = value(&["original"]);
+    creator.put_record(&target, &first, vec![]).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    let key = wallet.record_key(&target).unwrap();
+    s.w.next_doc(|body| body.data_epoch = 2);
+    store_parts_for(&s, &creator.cert().clone());
+    creator.receive(None).await.unwrap();
+    let (_, delete) = creator.record_op(&target, None, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    send_delete(&s, delete);
+    // A faulty service lists the deleted record, before the app holds the key of its delete.
+    s.w.dispatch
+        .lock()
+        .shared
+        .records
+        .get_mut(&key)
+        .unwrap()
+        .state
+        .deleted = false;
+    wallet.receive(None).await.unwrap();
+    assert!(!wallet.list_collections().await.unwrap());
+    let report = wallet.receive(None).await.unwrap();
+    let current = wallet.current_collection(&items(), &report).await.unwrap();
+    assert_eq!(current.unwrap().uncertain_keys, [key]);
+    store_parts_for(&s, &wallet.cert().clone());
+    let report = wallet.receive(None).await.unwrap();
+    assert!(held(&wallet, &key).await.deleted);
+    let current = wallet.current_collection(&items(), &report).await.unwrap();
+    let current = current.unwrap();
+    assert!(current.live.is_empty());
+    assert_eq!(current.uncertain_keys, <[[u8; 32]; 0]>::default());
+
+    let (s, _wallet, mut phone, target, _, older) = older_write_held().await;
+    let key = phone.record_key(&target).unwrap();
+    assert!(!phone.list_collections().await.unwrap());
+    let report = phone.receive(None).await.unwrap();
+    show_older(&s, &phone, &target, older, false);
+    phone.read_record_fresh(&target).await.unwrap();
+    let current = phone.current_collection(&items(), &report).await.unwrap();
+    let current = current.unwrap();
+    assert_eq!(current.live.len(), 1);
+    assert_eq!(current.live[0].key, key);
+    assert!(current.uncertain_keys.is_empty());
 }
 
 /// A batch whose answer was lost settles from the write the app read back, also where it keeps

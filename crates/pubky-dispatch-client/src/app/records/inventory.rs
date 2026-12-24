@@ -288,7 +288,10 @@ impl App {
             use std::ops::Bound::{Excluded, Included, Unbounded};
             let end = page.next.as_ref().map_or(Unbounded, Included);
             for (key, change) in changes.range::<String, _>((Excluded(&after), end)) {
-                if change.at.generation == generation && change.at.seq > page.at.seq {
+                // At the listing's own position only what settles the record says more.
+                let later = change.at.seq > page.at.seq
+                    || (change.at.seq == page.at.seq && change.member != Member::Uncertain);
+                if change.at.generation == generation && later {
                     members.insert(key.clone(), change.member);
                 }
             }
