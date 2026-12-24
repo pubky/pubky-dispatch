@@ -16,9 +16,9 @@ use super::protocol_api::{BOB_ORIGIN, Pair, config};
 use super::shared_flows::{ItemsProtocol, ids, items, value};
 use super::*;
 use crate::app::{
-    AppError, AppEvent, ClaimFetch, ClaimOp, Collection, DOC_CACHE_MS, Delivery, DispatchCopy,
-    HomeserverCopy, Initiator, LocalView, MAX_CLAIM_READS, MayAct, Need, ObligationDeadline,
-    OpBatch, ParkReason, PeerIdentity, ReceiveContext, RecordTarget, Refusal,
+    Alarm, AppError, AppEvent, ClaimFetch, ClaimOp, Collection, DOC_CACHE_MS, Delivery,
+    DispatchCopy, HomeserverCopy, Initiator, LocalView, MAX_CLAIM_READS, MayAct, Need,
+    ObligationDeadline, OpBatch, ParkReason, PeerIdentity, ReceiveContext, RecordTarget, Refusal,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
@@ -55,6 +55,8 @@ struct ReadsProtocol {
     items: ItemsProtocol,
     mode: Mutex<Mode>,
     seen: Mutex<Vec<Seen>>,
+    /// What happens at the service before the first claim the step asks for is read.
+    before_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl ReadsProtocol {
@@ -63,7 +65,12 @@ impl ReadsProtocol {
             items: ItemsProtocol::default(),
             mode: Mutex::new(mode),
             seen: Mutex::new(Vec::new()),
+            before_read: Mutex::new(None),
         })
+    }
+
+    fn before_read(&self, change: impl FnOnce() + Send + 'static) {
+        *self.before_read.lock().unwrap() = Some(Box::new(change));
     }
 
     fn seen(&self) -> Vec<Seen> {
@@ -143,6 +150,9 @@ impl Protocol for ReadsProtocol {
         match mode {
             Mode::Settle => {
                 if fetched.is_none() {
+                    if let Some(change) = self.before_read.lock().unwrap().take() {
+                        change();
+                    }
                     return Outcome::Need(vec![Need::Claim(claim_key)]);
                 }
                 let evidence = *blake3::hash(message.message.msg_id.as_bytes()).as_bytes();
@@ -305,6 +315,42 @@ async fn test_receive_need_reads_the_claim_and_settles_it_with_the_cursor() {
     assert!(read.entries.is_empty());
 }
 
+/// A claim's entry passed earlier in the page counts for the read a later step asks for, and
+/// leaves what that read kept.
+#[tokio::test]
+async fn test_receive_need_reads_the_claim_after_the_entries_before_it() {
+    for gone in [false, true] {
+        let w = World::new();
+        let protocol = ReadsProtocol::new(Mode::Settle);
+        let mut wallet = join(&w, protocol.clone(), "wallet").await;
+        let mut phone = join(&w, protocol.clone(), "phone").await;
+        let claim_key = attempt_elsewhere(&mut phone).await;
+        w.note(wallet.app_id(), "receipt");
+        // Once the page is served, and before the step's read.
+        let dispatch = Arc::clone(&w.dispatch);
+        protocol.before_read(move || {
+            if gone {
+                dispatch.lock().shared.claims.remove(&claim_key).unwrap();
+            } else {
+                let done = ClaimOp::done(claim_key, 1, ATTEMPT, Basis::Owner, None).unwrap();
+                dispatch.app_op(&app_keys("phone"), done.kind()).unwrap();
+            }
+        });
+        let received = wallet.receive(None).await;
+        if gone {
+            let error = received.unwrap_err();
+            assert!(
+                matches!(error, AppError::Alarm(Alarm::Rollback { .. })),
+                "{error:?}"
+            );
+            continue;
+        }
+        let evidence = wallet.claim_evidence(&claim_key).await.unwrap().unwrap();
+        assert_eq!(evidence.view.status, ClaimStatus::Settled);
+        assert_eq!(evidence.view.step, 2);
+    }
+}
+
 #[tokio::test]
 async fn test_receive_need_of_an_absent_claim_applies_without_it() {
     let w = World::new();
@@ -337,6 +383,43 @@ async fn test_receive_need_refused_read_is_handed_over_with_its_code() {
         Some(ClaimFetch::Refused("permission_missing".into()))
     );
     assert_eq!(wallet.cursor().seq, seq);
+}
+
+#[tokio::test]
+async fn test_receive_need_unknown_code_is_handed_over_or_waits_by_its_status() {
+    // A `4xx` whose code the app doesn't know is the protocol's to judge, so the entry holds
+    // no feed for as long as the service gives it; one that asks to try again later makes
+    // the entry wait (Dispatch wire 7.6).
+    for (status, waits) in [
+        (403, false),
+        (409, false),
+        (408, true),
+        (425, true),
+        (429, true),
+        (503, true),
+    ] {
+        let w = World::new();
+        let protocol = ReadsProtocol::new(Mode::Settle);
+        let mut wallet = join(&w, protocol.clone(), "wallet").await;
+        let (seq, _) = w.note(wallet.app_id(), "receipt");
+        w.dispatch.fail_next(Fault::UnknownCode {
+            path: "claims/".into(),
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        });
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.cursor().seq < seq, waits, "{status}");
+        if !waits {
+            assert_eq!(
+                protocol.seen()[1].fetched,
+                Some(ClaimFetch::Refused("teapot".into())),
+                "{status}"
+            );
+        }
+        wallet.receive(None).await.unwrap();
+        assert_eq!(wallet.cursor().seq, seq, "{status}");
+    }
 }
 
 #[tokio::test]

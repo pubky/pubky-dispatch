@@ -4292,6 +4292,22 @@ async fn test_app_service_time_leaves_out_only_the_time_base_answers() {
         current: json!(null),
     });
     not_an_alarm("unavailable", app.receive(None).await);
+    // A code the app doesn't know: it can't tell whether the answer is of a class that
+    // carries the time base (Dispatch wire 7.6).
+    for status in [403, 503] {
+        let (w, mut app) = after_a_read().await;
+        w.dispatch.lock().stamped_ms = earlier;
+        w.dispatch.fail_next(Fault::UnknownCode {
+            path: "/feed".into(),
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        });
+        let result = app.receive(None).await;
+        let text = result.as_ref().err().and_then(AppError::code_text);
+        assert_eq!(text, Some("teapot"), "{status}: {result:?}");
+        not_an_alarm("an unknown code", result);
+    }
     // A `401`, answered before the request verified and without the head, a `429`, a `503
     // staged` and a plain `404`, each at a time earlier than the app verified: the service
     // went back.
@@ -8207,10 +8223,9 @@ async fn test_deny_list_owed_call_past_a_held_entry_keeps_the_entry() {
     );
 }
 
-#[tokio::test]
-async fn test_deny_list_gap_answered_unavailable_waits_for_the_list() {
-    // The lists read for a gap answered `503 unavailable` for now: the gap waits for an
-    // answer that gives the list, rather than going without it.
+/// An app restored behind a checkpoint, with its protocol, the deny list gap that leaves
+/// noted and its list not yet read.
+async fn restored_before_a_deny_list_gap() -> (World, App, Arc<SampleProtocol>) {
     let w = World::new();
     w.dispatch.set_retention(Some(crate::testing::Retention {
         checkpoint_behind: 3,
@@ -8245,6 +8260,14 @@ async fn test_deny_list_gap_answered_unavailable_waits_for_the_list() {
     .unwrap();
     // The first read meets the gap and notes it; the next reads the lists for it.
     let _ = restored.receive(None).await;
+    (w, restored, protocol)
+}
+
+#[tokio::test]
+async fn test_deny_list_gap_answered_unavailable_waits_for_the_list() {
+    // The lists read for a gap answered `503 unavailable` for now: the gap waits for an
+    // answer that gives the list, rather than going without it.
+    let (w, mut restored, protocol) = restored_before_a_deny_list_gap().await;
     w.dispatch.fail_next(Fault::Error {
         path: "/allow".into(),
         code: ErrorCode::Unavailable,
@@ -8259,6 +8282,34 @@ async fn test_deny_list_gap_answered_unavailable_waits_for_the_list() {
     for gap in &gaps {
         assert!(gap.list_read, "{gaps:?}");
         assert!(gap.denied.contains(&[1; 32]), "{gaps:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_deny_list_gap_unknown_code_waits_or_is_told_by_its_status() {
+    // The lists read for a gap answered with a code the app doesn't know: one that asks to
+    // try again later makes the gap wait, and any other doesn't stall the feed; the gap is
+    // told without the list, then with it once it reads (Dispatch wire 7.6).
+    for (status, waits) in [(403, false), (408, true), (429, true), (503, true)] {
+        let (w, mut restored, protocol) = restored_before_a_deny_list_gap().await;
+        w.dispatch.fail_next(Fault::UnknownCode {
+            path: "/allow".into(),
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        });
+        for _ in 0..3 {
+            restored.receive(None).await.unwrap();
+        }
+        let gaps = protocol.deny_gaps.lock().unwrap().clone();
+        assert_eq!(
+            gaps.iter().any(|gap| !gap.list_read),
+            !waits,
+            "{status}: {gaps:?}"
+        );
+        let last = gaps.last().unwrap();
+        assert!(last.list_read, "{status}: {gaps:?}");
+        assert!(last.denied.contains(&[1; 32]), "{status}: {gaps:?}");
     }
 }
 

@@ -1035,6 +1035,10 @@ pub struct AppStatus {
     pub record_cert: Option<[u8; 32]>,
     /// When the service took that record.
     pub record_at: Option<u64>,
+    /// The certificate the newest `identity.json` lists for it, as the service shows it. Not
+    /// checked here: a reader takes it only once the identity key verifies it and its hash is
+    /// the listed one. `None` when the service holds none, or shows one that doesn't read.
+    pub listed_cert: Option<SignedDoc>,
     /// Marked lagging.
     pub lagging: bool,
     /// The newest data epoch through which the app holds every scope key.
@@ -1085,6 +1089,9 @@ impl AppStatus {
             sole_target_unread: o.opt_u64("sole_target_unread")?.unwrap_or(0),
             record_cert: o.opt_b64n("record_cert")?,
             record_at: o.opt_time("record_at")?,
+            // One that doesn't read counts as none, never as a malformed answer: a recovery
+            // with the key alone reads this answer (Dispatch wire 7.4.12, spec 12.8).
+            listed_cert: o.opt_doc("listed_cert").unwrap_or_default(),
             lagging: o.opt_bool("lagging")?.unwrap_or(false),
             keys_through: o.opt_u64("keys_through")?,
             full_bundle_requested: o.opt_time("full_bundle_requested")?,
@@ -1544,6 +1551,69 @@ mod tests {
             );
             Ok(())
         });
+    }
+
+    #[test]
+    fn test_app_status_reads_a_listed_cert_or_none() {
+        let read = |shown: Option<Value>| {
+            let mut value = apps_answer();
+            // A member this reader doesn't know is ignored (Dispatch wire 1.1).
+            value["apps"][0]["a_later_member"] = json!({ "any": [1] });
+            if let Some(shown) = shown {
+                value["apps"][0]["listed_cert"] = shown;
+            }
+            let mut answer = read_apps(&value).unwrap();
+            assert_eq!(answer.apps.len(), 1);
+            answer.apps.remove(0).listed_cert
+        };
+        let signed: SignedDoc = serde_json::from_value(doc_value()).unwrap();
+        assert_eq!(read(Some(doc_value())), Some(signed));
+        // Absent, `null` or unreadable is none, and the answer still reads (Dispatch wire 3.13).
+        assert_eq!(read(None), None);
+        for unreadable in [
+            Value::Null,
+            json!(7),
+            json!("e30"),
+            json!([doc_value()]),
+            json!({ "body": "e30" }),
+        ] {
+            assert_eq!(read(Some(unreadable.clone())), None, "{unreadable}");
+        }
+    }
+
+    /// The bounds of Dispatch wire 7.1 "Answer sizes" for `GET /apps`, with every app at its
+    /// limits and a certificate at its size cap: 4 MiB at 32 apps, and at 255, with every App ID
+    /// one enrollment can name, within the largest answer the transport reads by default.
+    #[cfg(feature = "http")]
+    #[test]
+    fn test_apps_answer_fits_the_transports_default_limit() {
+        use pubky_dispatch_core::records::MAX_CERT_BODY_BYTES;
+
+        let time = "2026-01-01T00:00:00.000Z";
+        let status = |attempts: usize, record: Value, listed: Value, at: Value| {
+            let attempt = json!({
+                "claim_key": b64(&[4; 32]), "attempt_id": b64(&[5; 16]), "outcome": "unknown"
+            });
+            let status = json!({
+                "app_id": zbase32_encode(&[3; 16]), "current": false, "last_seen": at,
+                "revoked_at": time, "departed_at": at, "awaiting_rotation": false,
+                "open_attempts": vec![attempt; attempts], "unread_entries": 1_000_000,
+                "sole_target_unread": 1_000_000, "record_cert": record, "record_at": at,
+                "listed_cert": listed, "lagging": false, "keys_through": 1,
+                "full_bundle_requested": at, "bundle_ranges": [[1, 1]], "cert_expires_at": at
+            });
+            serde_json::to_vec(&status).unwrap().len() + 1
+        };
+        let cert = json!({ "body": b64(&vec![0; MAX_CERT_BODY_BYTES]), "sig": b64(&[0; 64]) });
+        assert_eq!(serde_json::to_vec(&cert).unwrap().len(), 3_592);
+        let app = status(1_000, json!(b64(&[6; 32])), cert, json!(time));
+        // `identity.json` at its cap, and the other members.
+        let rest = 262_119 + 1_024;
+        assert!(32 * app + rest <= 4 << 20, "{}", 32 * app + rest);
+        let purged = status(0, Value::Null, Value::Null, Value::Null);
+        let largest = 255 * app + rest + 6_766 * purged;
+        let limit = crate::transport::HttpConfig::default().max_response_bytes;
+        assert!(largest as u64 <= limit, "{largest} of {limit}");
     }
 
     #[test]

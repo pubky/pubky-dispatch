@@ -1195,9 +1195,9 @@ impl App {
         budget: Option<&super::CallBudget>,
     ) -> Result<(Option<AppEvent>, bool), AppError> {
         let now = self.now();
-        let waiting = |kept: usize, code: Option<ErrorCode>| AppEvent::KeptBatchesWaiting {
+        let waiting = |kept: usize, code: Option<&str>| AppEvent::KeptBatchesWaiting {
             kept: u64::try_from(kept).unwrap_or(u64::MAX),
-            code: code.map(|code| code.as_str().to_owned()),
+            code: code.map(str::to_owned),
         };
         if self
             .kept_rate_limited
@@ -1205,27 +1205,36 @@ impl App {
         {
             let kept = self.reader().scan_raw(PENDING_PREFIX).await?.len();
             if kept > 0 {
-                return Ok((Some(waiting(kept, Some(ErrorCode::RateLimited))), false));
+                let code = ErrorCode::RateLimited.as_str();
+                return Ok((Some(waiting(kept, Some(code))), false));
             }
         }
         match self.resume_kept(KEPT_RESENDS_PER_READ, budget).await {
             Ok(left) => Ok((None, left)),
             Err(error @ (AppError::Transport(_) | AppError::Dispatch(_))) => {
                 let kept = self.reader().scan_raw(PENDING_PREFIX).await?.len();
-                Ok((Some(waiting(kept, error.code())), false))
+                Ok((Some(waiting(kept, error.code_text())), false))
             }
             Err(error) => Err(error),
         }
     }
 
-    /// Note a kept batch's send answered `429 rate_limited`: the wait its `retry_after`
+    /// Note a kept batch's send answered `429 rate_limited`, or a `429` with an unknown code
+    /// and a `retry_after`, which is read as one (Dispatch wire 7.6): the wait its `retry_after`
     /// asks, from now by the device clock ([`App::resume_batches_before_feed`]).
     fn note_kept_rate_limited(&mut self, error: &AppError) {
-        if let AppError::Dispatch(ClientError::Dispatch {
-            code: ErrorCode::RateLimited,
-            retry_after: Some(seconds),
-            ..
-        }) = error
+        if let AppError::Dispatch(
+            ClientError::Dispatch {
+                code: ErrorCode::RateLimited,
+                retry_after: Some(seconds),
+                ..
+            }
+            | ClientError::UnknownCode {
+                status: 429,
+                retry_after: Some(seconds),
+                ..
+            },
+        ) = error
         {
             let now = self.now();
             let until = now.saturating_add(seconds.saturating_mul(1000));
@@ -1442,7 +1451,6 @@ impl App {
         batch: &Batch,
         resent: bool,
     ) -> Result<Submitted, AppError> {
-        super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
         // Before the stamp, which says the batch may have been sent.
         self.check_own_key().await?;
         let stamped;
@@ -1521,7 +1529,6 @@ impl App {
         pending: &PendingBatch,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
         tx.local(&pending.local)?;
         // A message whose delivery the app gave up meanwhile, a copy `queue_stored` queued,
         // isn't queued again: the protocol was told it wasn't delivered.
@@ -1818,21 +1825,18 @@ impl App {
         index_kept(tx, id, pending, signed)
     }
 
-    /// The batches kept under `opq/`, by ID.
+    /// The batches kept under `opq/`, by ID, every retained copy of the messages they queue
+    /// checked.
     pub(crate) async fn kept_batches(&self) -> Result<Vec<([u8; 16], PendingBatch)>, AppError> {
-        super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
-        self.reader()
-            .scan::<PendingBatch>(PENDING_PREFIX)
-            .await?
+        let batches = self.reader().scan::<PendingBatch>(PENDING_PREFIX).await?;
+        let queued: Vec<_> = batches
+            .iter()
+            .flat_map(|(_, pending)| pending.queued.iter().cloned())
+            .collect();
+        self.check_kept(&queued).await?;
+        batches
             .into_iter()
             .map(|(id, pending)| {
-                if pending
-                    .queued
-                    .iter()
-                    .any(|item| !item.is_own(&self.state.meta, &self.state.cert))
-                {
-                    return Err(AppError::Store(crate::error::StoreError::Corrupt));
-                }
                 pubky_dispatch_core::enc::unb64_array::<16>(&id)
                     .map(|id| (id, pending))
                     .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))

@@ -680,6 +680,10 @@ impl App {
             answered: 0,
         };
         tx.put(keys::LOSS, &loss)?;
+        // The next service needn't hold a claim last seen up to here (Dispatch spec 12.6 step 5).
+        if let Some(ended) = doc.body().recovery_from {
+            tx.put(super::claims::LAST_LOSS, &ended)?;
+        }
         Box::pin(self.note_roster_removals(doc, &mut tx)).await?;
         tx.put(key::META, &self.state.meta)?;
         tx.put(key::CURSOR, &self.state.cursor)?;
@@ -1070,7 +1074,12 @@ impl App {
                     }
                 }
                 // An unavailable prefix can be requested later by recovery_roster.
-                Err(AppError::Transport(_) | AppError::Dispatch(ClientError::Dispatch { .. })) => {}
+                Err(
+                    AppError::Transport(_)
+                    | AppError::Dispatch(
+                        ClientError::Dispatch { .. } | ClientError::UnknownCode { .. },
+                    ),
+                ) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -1330,8 +1339,9 @@ impl App {
     /// refusal the service may lift, `503` (unavailable or staged) or `429 rate_limited`,
     /// fails the step, which is sent again at a later call, after the wait a `429`'s
     /// `retry_after` asks: the recovery doesn't move on past an upload that may still land,
-    /// such as the one that ends staged admission (Dispatch wire 7.6, 7.4.14). Any other
-    /// refusal is final: reported, and the recovery goes on.
+    /// such as the one that ends staged admission (Dispatch wire 7.6, 7.4.14). So does a refusal
+    /// whose code this client doesn't know, final for no bytes, an unknown `429` read as
+    /// `rate_limited`. Any other refusal is final: reported, and the recovery goes on.
     async fn upload_here(&mut self, body: Vec<u8>) -> Result<inventory::UploadReply, AppError> {
         let now = self.now();
         if let Some(until) = self.loss_upload_wait.filter(|until| now < *until) {
@@ -1358,11 +1368,10 @@ impl App {
                 Ok(inventory::UploadReply::Answered(Box::new(answer)))
             }
             Err(AppError::Dispatch(
-                error @ ClientError::Dispatch {
-                    code, retry_after, ..
-                },
-            )) if matches!(code.retry(), Retry::Yes | Retry::AfterRetryAfter) => {
-                if code == ErrorCode::RateLimited {
+                error @ (ClientError::Dispatch { retry_after, .. }
+                | ClientError::UnknownCode { retry_after, .. }),
+            )) if matches!(error.retry(), Some(Retry::Yes | Retry::AfterRetryAfter)) => {
+                if error.retry() == Some(Retry::AfterRetryAfter) {
                     let wait_ms = retry_after.unwrap_or(60).saturating_mul(1000);
                     self.loss_upload_wait = Some(now.saturating_add(wait_ms));
                 }

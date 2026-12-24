@@ -618,7 +618,8 @@ impl Signer {
     }
 
     /// Send `POST /revoke` for each of `pending`, keeping with each answer the account and
-    /// generation it went to and the time of its proof. Returns the requests that failed.
+    /// generation it went to and the time of its proof. Returns the requests that failed; one
+    /// whose answer is a creation conflict ends the call ([`Signer::answered`]).
     async fn revoke_each(
         &mut self,
         named: &Named,
@@ -638,7 +639,8 @@ impl Signer {
         let client = self.account_client(&service)?;
         let mut failures = Vec::new();
         for app_id in pending {
-            let answer = match client.revoke(named, app_id).await {
+            let answer = client.revoke(named, app_id).await;
+            let answer = match self.answered(answer).await? {
                 Ok(answer) => answer,
                 Err(error) => {
                     failures.push((*app_id, error.into()));
@@ -841,6 +843,7 @@ impl Signer {
         // them to the next run.
         match self.check_copies().await {
             Ok(_) => {}
+            Err(error) if error.is_creation_conflict() => return Err(error),
             Err(SignerError::Homeserver(_) | SignerError::Dispatch(_)) => return Ok(()),
             Err(error) => return Err(error),
         }
@@ -1062,6 +1065,7 @@ impl Signer {
             match self.resume().await {
                 Ok(()) if !self.cut_off(&request.app_id) => answered.push(request.app_id),
                 Ok(()) => {}
+                Err(error) if error.is_creation_conflict() => return Err(error),
                 Err(SignerError::Dispatch(ClientError::Dispatch { status, .. }))
                     if (400..500).contains(&status) && status != 408 && status != 429 =>
                 {

@@ -16,6 +16,7 @@ use super::order::Handover;
 use super::records::{self, DeleteBase};
 use super::state::{Reader, Tx};
 use super::{Alarm, App, AppError, Batch, Position, ProtocolSet, PutBack, Refusal};
+use crate::error::ClientError;
 
 pub(super) const PREFIX: &str = "hold/";
 pub(super) const RELEASED_PREFIX: &str = "holdend/";
@@ -417,6 +418,12 @@ fn waits(error: &AppError) -> bool {
     ) || error
         .code()
         .is_some_and(|code| code == ErrorCode::TooLarge || code.retry() != Retry::No)
+        // An unknown code whose status asks to try again later (Dispatch wire 7.6).
+        || matches!(
+            error.unkept(),
+            AppError::Dispatch(answer @ ClientError::UnknownCode { .. })
+                if answer.retry().is_some()
+        )
 }
 
 impl App {
@@ -1548,5 +1555,31 @@ impl App {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_put_back_waits_on_an_unknown_code_that_asks_to_try_again() {
+        // By its status alone (Dispatch wire 7.6); any other is the caller's error, and the
+        // hold stays.
+        for (status, wait) in [
+            (403, false),
+            (409, false),
+            (408, true),
+            (425, true),
+            (429, true),
+            (503, true),
+        ] {
+            let error = AppError::Dispatch(ClientError::UnknownCode {
+                status,
+                code: "teapot".into(),
+                retry_after: None,
+            });
+            assert_eq!(waits(&error), wait, "{status}");
+        }
     }
 }

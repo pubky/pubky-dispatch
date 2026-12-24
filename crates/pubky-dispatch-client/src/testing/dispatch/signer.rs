@@ -677,6 +677,7 @@ impl Inner {
         // let it drop a later read's waker under the same number.
         fresh.held_ids = self.held_ids;
         fresh.kept_at = self.kept_at;
+        fresh.shown_listed_certs = std::mem::take(&mut self.shown_listed_certs);
         fresh.apps = self.exclusions();
         fresh.kept_app_ids = fresh.apps.keys().copied().collect();
         *self = fresh;
@@ -1237,6 +1238,7 @@ impl Inner {
                     "sole_target_unread": sole_target_unread,
                     "record_cert": held.and_then(|a| a.cert.as_ref()).map(|c| b64(&c.hash())),
                     "record_at": held.and_then(|a| a.record_at).map(pubky_dispatch_core::time::rfc3339),
+                    "listed_cert": self.shown_listed_cert(id),
                     "lagging": held.is_some_and(|a| a.lagging),
                     "keys_through": self.keys_through(id),
                     "full_bundle_requested": held
@@ -1269,6 +1271,23 @@ impl Inner {
             answer["proof_generations"] = json!(proof_generations);
         }
         (200, answer)
+    }
+
+    /// The `listed_cert` of `app` in `GET /apps` (Dispatch wire 7.4.12): of the stored renewed
+    /// certificate and the record's, the one the newest `identity.json` lists, expired or not;
+    /// or what a test made a faulty service show ([`ScriptedDispatch::show_listed_cert`]).
+    fn shown_listed_cert(&self, app: &[u8; 16]) -> Value {
+        if let Some(shown) = self.shown_listed_certs.get(app) {
+            return shown.clone();
+        }
+        let listed = self.doc.as_ref().and_then(|doc| doc.listed_cert(app));
+        self.apps
+            .get(app)
+            .into_iter()
+            .flat_map(|held| held.renewed.iter().chain(&held.cert))
+            .find(|cert| Some(cert.hash()) == listed)
+            .and_then(|cert| serde_json::to_value(cert.signed()).ok())
+            .unwrap_or(Value::Null)
     }
 
     /// The attempts `app` owns that are open or `unknown`, as `GET /apps` lists them (Dispatch

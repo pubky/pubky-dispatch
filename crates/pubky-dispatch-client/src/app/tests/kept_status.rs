@@ -644,6 +644,72 @@ async fn test_kept_batch_status_signed_again_and_applied_is_found_in_the_old_cha
     assert_eq!(attempts_at(&last), 0);
 }
 
+/// The answer to a batch that made an attempt is lost, and its repeat is refused with a code
+/// the app doesn't know: that tells nothing of the first send, so the batch stays kept, the
+/// attempt stands, and the next send shows it made once (Dispatch wire 7.6).
+#[tokio::test]
+async fn test_kept_batch_unknown_code_to_the_repeat_of_an_applied_attempt_keeps_it() {
+    for status in [403, 409, 429, 503] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join_app(&w, &router).await;
+        w.dispatch
+            .fail_next(Fault::LoseAnswer { path: "ops".into() });
+        let (batch, signed) = batch_of(&w, &app);
+        let id = app
+            .submit_batch(batch)
+            .await
+            .unwrap_err()
+            .kept_batch()
+            .unwrap();
+        assert_eq!(attempts_at(&w.dispatch), 1, "{status}: applied");
+        w.dispatch.fail_next(Fault::UnknownCode {
+            path: "ops".into(),
+            status,
+            code: "teapot".into(),
+            retry_after: None,
+        });
+        let report = app.receive(None).await.unwrap();
+        assert!(
+            has(&report.events, |e| matches!(
+                e,
+                AppEvent::KeptBatchesWaiting { kept: 1, code: Some(code) } if code == "teapot"
+            )),
+            "{status}: {:?}",
+            report.events
+        );
+        let ended = |events: &[AppEvent]| {
+            has(events, |e| {
+                matches!(
+                    e,
+                    AppEvent::AttemptDropped { .. } | AppEvent::KeptBatchDropped { .. }
+                )
+            })
+        };
+        assert!(!ended(&report.events), "{status}: {:?}", report.events);
+        assert!(!ended(&app.unacknowledged_events().await.unwrap()));
+        let found = reads_agree(&app, signed.msg_id()).await.unwrap();
+        assert_eq!(found.batch_id, id);
+        assert!(
+            matches!(
+                found.status,
+                KeptBatchStatus::Kept {
+                    sent_at_ms: Some(_),
+                    ..
+                }
+            ),
+            "{status}: {found:?}"
+        );
+        app.receive(None).await.unwrap();
+        let found = reads_agree(&app, signed.msg_id()).await.unwrap();
+        assert!(
+            matches!(found.status, KeptBatchStatus::Applied { .. }),
+            "{status}: {found:?}"
+        );
+        assert_eq!(attempts_at(&w.dispatch), 1, "{status}: once in all");
+    }
+}
+
 /// A restore in place replaces the namespace with the backup: the end of a batch dropped
 /// before it and its indexes go with it, and no read answers them after.
 #[tokio::test]

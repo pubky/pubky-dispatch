@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use pubky_dispatch_core::{
     enc::{b64, zbase32_encode},
     ops::{StoredPart, keys_through},
-    records::{AppRecord, IdentityDoc, needed_generations},
+    records::{AppCert, AppRecord, IdentityDoc, needed_generations},
     time::rfc3339,
 };
 use serde_json::{Value, json};
@@ -202,6 +202,10 @@ pub(crate) fn statuses(
             (
                 "record_at",
                 json_of(&time(held.and_then(|app| app.record_at)))?,
+            ),
+            (
+                "listed_cert",
+                json_of(&state.listed_cert(&id).map(AppCert::signed))?,
             ),
             ("lagging", json_of(&view.lagging.contains(&id))?),
             (

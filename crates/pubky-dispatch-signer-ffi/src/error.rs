@@ -109,11 +109,15 @@ pub enum SignerFfiError {
         /// verified error, one given before the body was read (final for nothing) and a stale
         /// signed time. False says nothing either way (Dispatch wire 7.1).
         authenticated: bool,
-        /// The service error code in wire spelling (Dispatch wire 7.1).
+        /// The service error code in wire spelling, one this build doesn't know included: 1 to
+        /// 64 characters `a` to `z`, `0` to `9` and `_` (Dispatch wire 7.1, 7.6).
         code: Option<String>,
-        /// The service retry interval in seconds, on `429 rate_limited` only (Dispatch wire 7.6).
+        /// The service retry interval in seconds, on `429 rate_limited`, or with a code this
+        /// build doesn't know (Dispatch wire 7.6).
         retry_after_s: Option<u64>,
-        /// The retry rule for a fully bound error (Dispatch wire 7.1).
+        /// The retry rule for a fully bound error (Dispatch wire 7.1). For a code this build
+        /// doesn't know its status gives it, and it is absent for a refusal that asks for no
+        /// later try (Dispatch wire 7.6).
         retry: Option<RetryKind>,
         /// Whether the service confirms it does not host this identity (Dispatch wire 7.1).
         not_hosted: bool,
@@ -1425,7 +1429,12 @@ impl From<ClientError> for SignerFfiError {
     fn from(error: ClientError) -> Self {
         let retry = error.retry();
         let not_hosted = error.is_not_hosted();
-        let kind = ServiceFailure::from(&error);
+        // An error with a code this build doesn't know is a verified error answer like any
+        // other, told by its status and its `code` (Dispatch wire 7.6).
+        let kind = match &error {
+            ClientError::UnknownCode { .. } => ServiceFailure::ErrorAnswer,
+            error => ServiceFailure::from(error),
+        };
         // Only answers the client checks with the pinned key count. A chain failure doesn't:
         // a key the answer brought may have checked it before any key was pinned.
         let authenticated = matches!(
@@ -1459,6 +1468,15 @@ impl From<ClientError> for SignerFfiError {
                 retry_after_s = retry_after.filter(|_| wire == ErrorCode::RateLimited);
                 known_version = version.filter(|_| wire == ErrorCode::IdentityNeeded);
                 detail = answer_detail(wire, &current);
+            }
+            ClientError::UnknownCode {
+                status: http,
+                code: text,
+                retry_after,
+            } => {
+                status = Some(http);
+                code = Some(text);
+                retry_after_s = retry_after;
             }
             ClientError::BodyUnread {
                 status: http,
@@ -2007,6 +2025,7 @@ mod tests {
             current,
             known_version: Some(81),
             retry_after: Some(23),
+            head_present: false,
         }
     }
 
@@ -2063,6 +2082,43 @@ mod tests {
     }
 
     #[test]
+    fn test_error_service_unknown_code_is_a_verified_error_answer() {
+        // The host gets the status, the code and what the status says of a later try
+        // (Dispatch wire 7.6).
+        for (status, retry) in [
+            (403, None),
+            (408, Some(RetryKind::Yes)),
+            (429, Some(RetryKind::AfterRetryAfter)),
+            (503, Some(RetryKind::Yes)),
+        ] {
+            let error = ClientError::UnknownCode {
+                status,
+                code: "teapot".into(),
+                retry_after: Some(9),
+            };
+            let SignerFfiError::Service {
+                kind,
+                status: shown,
+                authenticated,
+                code,
+                retry_after_s,
+                retry: told,
+                not_hosted,
+                ..
+            } = checked(error.into())
+            else {
+                panic!("expected a service failure")
+            };
+            assert_eq!(kind, ServiceFailure::ErrorAnswer);
+            assert_eq!(shown, Some(status));
+            assert!(authenticated && !not_hosted);
+            assert_eq!(code.as_deref(), Some("teapot"));
+            assert_eq!(retry_after_s, Some(9));
+            assert_eq!(told, retry);
+        }
+    }
+
+    #[test]
     fn test_error_service_not_hosted() {
         let missing = ClientError::Dispatch {
             status: 404,
@@ -2071,6 +2127,7 @@ mod tests {
             current: not_hosted_current(),
             known_version: None,
             retry_after: None,
+            head_present: false,
         };
         assert!(
             matches!(checked(missing.into()), SignerFfiError::Service { kind: ServiceFailure::ErrorAnswer, not_hosted: true, authenticated: true, status: Some(404), code: Some(code), .. } if code == "not_found")

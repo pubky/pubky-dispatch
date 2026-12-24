@@ -1101,6 +1101,7 @@ impl Signer {
             state: SignerState::new(identity, install),
             flow: None,
             unsure: false,
+            restores_next: false,
             left: super::RunDue::default(),
             run: std::sync::Arc::default(),
         })
@@ -1466,7 +1467,7 @@ impl Signer {
                     ..
                 }
                 | ClientError::BodyUnread { .. }
-        );
+        ) || matches!(error, ClientError::UnknownCode { .. } if error.retry().is_some());
         let inbox = view.identity_doc.inbox();
         if !transient || asked.is_some_and(|origin| origin != inbox.url) {
             return Ok(true);
@@ -1992,6 +1993,7 @@ impl Signer {
         let mut backup = self.seal_backup(&self.state, &newest.doc, newest.prev, &account)?;
         let (raised, kept) = match self.check_backup_write().await {
             Ok(checked) => checked,
+            Err(error) if error.is_creation_conflict() => return Err(error),
             Err(SignerError::Homeserver(_) | SignerError::Dispatch(_)) => {
                 let mut state = self.state.clone();
                 state.alert(Alert::BackupNotWritten);
