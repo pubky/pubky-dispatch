@@ -148,7 +148,7 @@ impl std::fmt::Debug for PeerAnswer {
 /// The answer to one request.
 #[derive(Clone)]
 pub(super) enum PeerRead {
-    Identity(IdentityRead),
+    Identity(Box<IdentityRead>),
     Dispatch(DispatchAnswer),
     File(FileRead),
 }
@@ -610,11 +610,11 @@ impl App {
         let request = async move {
             let began_ms = clock.now_ms();
             let read = identity::read_homeserver(homeserver.as_ref(), &of).await;
-            PeerRead::Identity(IdentityRead {
+            PeerRead::Identity(Box::new(IdentityRead {
                 pubky: of,
                 began_ms,
                 copy: read.ok().flatten(),
-            })
+            }))
         };
         self.share_ask(pubky, Asked::Identity, Box::pin(request))
     }
