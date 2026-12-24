@@ -506,7 +506,6 @@ impl App {
             // A reopening outside a read is tried whenever it is asked for.
             self.reopen_failures = 0;
             if result.is_err() {
-                self.peer_requests.read_left_out();
                 self.reload = true;
             }
             self.forget_unawaited();
@@ -816,7 +815,10 @@ impl App {
             if !self.reader().exists(super::records::REOPEN_DUE).await? {
                 due_at_start = self.awaiting_due();
             }
-            self.peer_requests.entries_met();
+            let resumed: Option<FeedAt> = self.reader().get(FEED_AT).await?;
+            if resumed.is_none() {
+                self.peer_requests.walk_begins();
+            }
             self.retry_parked(Some(budget), admission_declined).await?;
             let mut wait = wait.map(|seconds| self.long_poll_seconds(seconds).0);
             // The read position moves on page by page, past a held entry, while the cursor
@@ -840,10 +842,6 @@ impl App {
                         .values()
                         .fold(after, |front, (_, seq)| front.max(*seq));
                 }
-            }
-            let resumed: Option<FeedAt> = self.reader().get(FEED_AT).await?;
-            if resumed.is_some() {
-                self.peer_requests.read_left_out();
             }
             if let Some(at) = resumed
                 && at.generation == self.state.cursor.generation
@@ -910,6 +908,7 @@ impl App {
                         // cursor again, and meets them.
                         let seq = after.max(scanned);
                         reached = Some(Position { generation, seq });
+                        self.peer_requests.walk_ends();
                         if report.page_kept {
                             break;
                         }

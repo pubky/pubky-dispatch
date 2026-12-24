@@ -1525,7 +1525,7 @@ impl Setup {
     }
 
     /// Freeze alice's account, so every write is kept and answered `410 moved`.
-    fn freeze(&self) -> Freeze {
+    pub(super) fn freeze(&self) -> Freeze {
         let next = SigningKey::from_bytes(&seed("service/alice/next"));
         let freeze = Freeze::sign(
             &self.w.alice,

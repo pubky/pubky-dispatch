@@ -13,7 +13,7 @@ use pubky_dispatch_core::records::{AppCert, IdentityDoc, ListedApp};
 
 use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, received};
 use super::flows::{denies, join_holding, manager_of};
-use super::moves::has;
+use super::moves::{NEXT, has, next_key};
 use super::shared_flows::ItemsProtocol;
 use super::*;
 use crate::app::directory::CopySource;
@@ -1147,6 +1147,44 @@ async fn test_peers_older_document_holds_a_restored_app_up_once() {
     assert_eq!(received(&report.events), [seq], "{:?}", report.events);
 }
 
+/// A hostile sender's Homeserver serves a document of a higher version but a lower generation
+/// than the app holds, which counts as an older one. A host in its loop pauses after a few
+/// reads all the same, a restored app is caught up, and the message of another sender comes.
+#[tokio::test]
+async fn test_peers_lower_generation_makes_no_loop() {
+    let w = World::new();
+    let (mut app, _, seq) = restored(&w).await;
+    let mallory = Sender::new(&w, "mallory");
+    let first = w.homeserver.identity_doc(&mallory.pubky()).unwrap();
+    let [held_doc, served] = [(2, 2), (3, 1)].map(|(version, generation)| {
+        let mut body = first.body().clone();
+        body.version = version;
+        body.generation = generation;
+        IdentityDoc::sign(&mallory.key, body).unwrap()
+    });
+    app.observe_peer_copy(&mallory.pubky(), held_doc, CopySource::Directory)
+        .await
+        .unwrap();
+    w.homeserver.publish(&served).unwrap();
+    let hostile = mallory.note(&w, app.app_id());
+    let mut told = Vec::new();
+    loop {
+        let report = app.receive(None).await.unwrap();
+        told.extend(received(&report.events));
+        if report.senders_awaited != 0 {
+            drive(&mut app).await;
+        }
+        let asked = w.homeserver.identity_reads(&mallory.pubky());
+        assert!(asked <= 3, "asked {asked} times without a pause");
+        if !report.more && app.feed_wait(1).wait().await != Woken::Ready {
+            break;
+        }
+    }
+    assert_eq!(told, [seq]);
+    assert!(app.state.held.contains_key(&hostile));
+    assert!(app.reconcile_mode() && !app.awaits_first_answers());
+}
+
 /// The device slept between the request and its answer. The document is too old to judge by,
 /// but its sender did answer: they are asked again, and a restored app waits for that.
 #[tokio::test]
@@ -1165,6 +1203,35 @@ async fn test_peers_answer_after_a_sleep_is_not_a_failed_one() {
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [seq], "{:?}", report.events);
     assert!(!app.awaits_first_answers());
+}
+
+/// After such a sleep the sender is asked again at once, without a read of the feed in between,
+/// also for a message stored locally, and awaited until then. That makes one more request.
+#[tokio::test]
+async fn test_peers_answer_after_a_sleep_has_the_sender_asked_at_once() {
+    for stored in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Sender::new(&s.w, "carol");
+        if stored {
+            app.config.park_after_ms = 0;
+        }
+        let seq = carol.note(&s.w, app.app_id());
+        app.receive(None).await.unwrap();
+        assert_eq!(app.stored_seqs() == [seq], stored);
+        let (work, ask) = ask_of(&mut app, &carol).await;
+        let answer = ask.ask().await;
+        s.w.clock.advance_ms(DOC_CACHE_MS);
+        take(&mut app, &work, answer).await;
+        assert!(app.awaits_first_answers());
+        assert_eq!(app.work_due(), [work]);
+        drive(&mut app).await;
+        assert_eq!(s.reads_of(&carol.pubky()), 2);
+        assert_eq!(app.feed_wait(1).wait().await, Woken::Ready);
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+        assert!(!app.awaits_first_answers());
+    }
 }
 
 /// An answer that was taken counts until a read judged the message by it.
@@ -1210,6 +1277,50 @@ async fn test_peers_answer_counts_on_after_a_read_that_did_not_get_there() {
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [seq], "{:?}", report.events);
     assert!(!app.awaits_first_answers());
+}
+
+/// A read that begins with the entries and doesn't get to the feed's end, on its budget or
+/// stopped by a frozen service, leaves the answer to the reads after it, until one gets there.
+#[tokio::test]
+async fn test_peers_answer_counts_until_a_read_gets_to_the_end() {
+    for stopped in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Sender::new(&s.w, "carol");
+        let seqs = [(); 3].map(|()| carol.note(&s.w, app.app_id()));
+        assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+        drive(&mut app).await;
+        let mut told = Vec::new();
+        if stopped {
+            // The service time of the page kept isn't fresh any more, so the read asks.
+            s.w.clock.advance_ms(FRESH_SERVICE_TIME_MS + 1);
+            app.know(&carol.pubky()).await;
+            let freeze = s.freeze();
+            let next = s.w.dispatch.import_into(next_key().to_bytes());
+            s.router.add_dispatch(NEXT, &next);
+            let report = app.receive(None).await.unwrap();
+            assert!(report.stopped && received(&report.events).is_empty());
+            assert!(app.awaits_first_answers(), "stopped");
+            assert_ne!(app.feed_wait(1).wait().await, Woken::Ready, "it pauses");
+            s.w.dispatch.unfreeze(&freeze).unwrap();
+        } else {
+            // The feed's head moved, so the page kept no longer counts and the read asks.
+            app.invite(&s.w.bob.public()).await.unwrap();
+            s.w.dispatch.lock().max_page_scan = Some(1);
+            app.config.call_budget_ms = 0;
+        }
+        for left in (0..10).rev() {
+            assert!(app.awaits_first_answers(), "{told:?}");
+            let report = app.receive(None).await.unwrap();
+            told.extend(received(&report.events));
+            if !report.more {
+                break;
+            }
+            assert!(left > 0, "the reads get to the end");
+        }
+        assert_eq!(told, seqs);
+        assert!(!app.awaits_first_answers() && !app.peer_requests.to_judge());
+    }
 }
 
 fn feed_requests(s: &Setup) -> usize {
