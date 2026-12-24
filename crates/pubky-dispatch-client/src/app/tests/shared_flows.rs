@@ -22,9 +22,8 @@ use super::*;
 use crate::app::{
     Alarm, AppError, AppEvent, ClaimOp, Collection, DOC_CACHE_MS, Delivery, IdentityRefresh,
     KeptReason, MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, ObligationDeadline, OpBatch,
-    OutgoingMessage, QueuedMessage, RecordContent, RecordRead, RecordTarget, Refusal,
-    UNDELIVERABLE_QUICK_MS, UNDELIVERABLE_RETRY_MS, UndeliverableReason, Unopened, WriteBase,
-    claim_conflict,
+    OutgoingMessage, RecordContent, RecordRead, RecordTarget, Refusal, UNDELIVERABLE_QUICK_MS,
+    UNDELIVERABLE_RETRY_MS, UndeliverableReason, Unopened, WriteBase, claim_conflict,
 };
 use crate::error::TransportError;
 use crate::store::StoreHandle;
@@ -1112,15 +1111,6 @@ async fn test_flush_outbox_leaves_twenty_refused_messages_out_without_a_request(
     let before = s.log();
     let reads = s.w.homeserver.identity_reads(&s.w.bob.public());
     let commits = store.commits();
-    let queued = |queued: Vec<QueuedMessage>| -> Vec<_> {
-        let ids = queued.into_iter().map(|message| message.msg_id);
-        ids.collect()
-    };
-    assert_eq!(
-        queued(app.queued_messages("sample").await.unwrap()),
-        refused
-    );
-    assert!(app.queued_for_flush("sample").await.unwrap().is_empty());
     let report = app.flush_outbox().await.unwrap();
     assert_eq!(report.queued, refused);
     app.flush_outbox_apart().await.unwrap();
@@ -1130,8 +1120,6 @@ async fn test_flush_outbox_leaves_twenty_refused_messages_out_without_a_request(
     assert_eq!(store.commits(), commits);
     // One queued behind them goes with the next flush, alone while it is refused as well.
     let next = app.queue(s.note("next")).await.unwrap();
-    let goes = queued(app.queued_for_flush("sample").await.unwrap());
-    assert_eq!(goes, vec![next.clone()]);
     app.flush_outbox_apart().await.unwrap();
     assert_eq!(app.messages_to_send(), [next.clone()].into());
     app.flush_outbox().await.unwrap();
@@ -1160,28 +1148,6 @@ async fn test_flush_outbox_tries_a_refused_resend_hourly_after_the_first_minutes
     s.w.clock.advance_ms(UNDELIVERABLE_RETRY_MS);
     let report = app.flush_outbox().await.unwrap();
     assert_eq!(report.done, vec![msg_id], "{report:?}");
-}
-
-/// One message alone is told as the list of all tells it, one the flushes leave out too.
-#[tokio::test]
-async fn test_queued_message_tells_of_one_message() {
-    let s = Setup::new();
-    let mut app = s.join("wallet").await;
-    let first = refused_for_a_while(&s, &mut app).await;
-    let second = app.queue(s.note("two")).await.unwrap();
-    app.hold_message("sample", &second).await.unwrap();
-    let all = app.queued_messages("sample").await.unwrap();
-    assert_eq!(all.len(), 2);
-    for (msg_id, told) in [first, second.clone()].iter().zip(all) {
-        let one = app.queued_message("sample", msg_id).await.unwrap();
-        assert_eq!(one, Some(told));
-    }
-    app.withdraw_message("sample", &second).await.unwrap();
-    assert_eq!(app.queued_message("sample", &second).await.unwrap(), None);
-    assert!(matches!(
-        app.queued_message("other", &second).await,
-        Err(AppError::Refused(Refusal::Usage(_)))
-    ));
 }
 
 #[tokio::test]

@@ -2250,49 +2250,9 @@ impl App {
     /// [`Refusal::Usage`] for an unregistered protocol; [`Refusal::NotNow`] while a failed
     /// commit requires reload; a store failure or inconsistent retained copies.
     pub async fn queued_messages(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
-        self.queued_where(protocol, None, |_| true).await
-    }
-
-    /// The messages of [`App::queued_messages`] that the next flush of the outbox tries:
-    /// without those it leaves out for now ([`UNDELIVERABLE_QUICK_MS`]), whose protocol isn't
-    /// asked about them.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`App::queued_messages`].
-    pub async fn queued_for_flush(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
-        let goes = |item: &OutboxItem| !self.rests(item);
-        self.queued_where(protocol, None, goes).await
-    }
-
-    /// The message `msg_id` of [`App::queued_messages`]; `None` when its delivery isn't owed.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`App::queued_messages`].
-    pub async fn queued_message(
-        &self,
-        protocol: &str,
-        msg_id: &str,
-    ) -> Result<Option<QueuedMessage>, AppError> {
-        let queued = self.queued_where(protocol, Some(msg_id), |_| true);
-        Ok(queued.await?.pop())
-    }
-
-    /// The owed deliveries of `protocol`, or only that of the message `only`, for which
-    /// `counts` holds.
-    async fn queued_where(
-        &self,
-        protocol: &str,
-        only: Option<&str>,
-        counts: impl Fn(&OutboxItem) -> bool,
-    ) -> Result<Vec<QueuedMessage>, AppError> {
         self.check_registered(protocol)?;
         self.require_loaded()?;
-        match only {
-            Some(msg_id) => self.check_message(msg_id).await?,
-            None => self.check_queued().await?,
-        }
+        self.check_queued().await?;
         let reader = self.reader();
         let mut outbox = reader.scan::<OutboxItem>(OUT_PREFIX).await?;
         outbox.sort_by(|a, b| (a.1.queued_ms, &a.0).cmp(&(b.1.queued_ms, &b.0)));
@@ -2315,10 +2275,7 @@ impl App {
         }
         let mut result = Vec::new();
         for (item, kept_batch) in owed {
-            if only.is_some_and(|only| only != item.msg_id)
-                || !self.owns_kind(protocol, &item.kind)
-                || !counts(&item)
-            {
+            if !self.owns_kind(protocol, &item.kind) {
                 continue;
             }
             let holds = self.delivery_holds(&item).await?;
