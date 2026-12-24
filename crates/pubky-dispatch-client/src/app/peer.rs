@@ -102,10 +102,12 @@ pub(super) struct IdentityRead {
 }
 
 /// The place of a read of a counterparty's `identity.json` among all of them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct ReadBegan {
     /// Its number, one higher for each read ([`PeerRequests::reads`]).
     pub(super) number: u64,
+    /// The app value that asked, whose number it is.
+    pub(super) load: Weak<()>,
     /// When it began, app clock: how old its copy is.
     pub(super) at_ms: u64,
 }
@@ -149,6 +151,8 @@ pub(super) struct PeerRequests {
     met: BTreeMap<u64, u64>,
     /// The last read of each counterparty's `identity.json` made, while somebody holds it.
     open: HashMap<[u8; 32], WeakShared<BoxFuture<'static, IdentityRead>>>,
+    /// Marks the reads this app value asked for.
+    pub(super) load: Arc<()>,
     /// How each counterparty's last read ended, for as long as its copy counts, or a sender
     /// asked in vain is awaited.
     ended: HashMap<[u8; 32], EndedRead>,
@@ -201,7 +205,6 @@ pub(super) enum ReadEnd {
     Taken,
 }
 
-#[derive(Clone, Copy)]
 struct EndedRead {
     began: ReadBegan,
     end: ReadEnd,
@@ -210,10 +213,9 @@ struct EndedRead {
     again_ms: Option<u64>,
 }
 
-#[derive(Default)]
 struct AwaitedSender {
-    /// The fresh copy held doesn't list an entry's certificate. `None` where any fresh copy
-    /// helps.
+    /// Each waiting entry was tried by the fresh copy held, which doesn't list its certificate.
+    /// `None` where one wasn't, so any fresh copy helps, also the one held.
     unlisted: Option<Unlisted>,
     /// To be asked for now. Otherwise the next read of the feed that meets the entry says so.
     due: bool,
@@ -242,6 +244,8 @@ pub(super) enum StoredTurn {
     Round,
     /// At the next read, before the round: its sender's document came.
     First,
+    /// In the round, but not judged by that document yet: no try since was committed.
+    Again,
     /// Not before its sender's document comes. So the entries of senders who don't answer use
     /// up no turn of another's.
     Waits,
@@ -311,6 +315,23 @@ impl PeerRequests {
         }
     }
 
+    /// The entry stored at `id` is tried. One whose turn was first isn't again if that fails,
+    /// so it doesn't end every read at the same place, but it counts until a try is committed.
+    pub(super) fn try_begins(&mut self, id: u64) {
+        let turn = match self.turn_of(id) {
+            StoredTurn::First | StoredTurn::Again => StoredTurn::Again,
+            StoredTurn::Round | StoredTurn::Waits => StoredTurn::Round,
+        };
+        self.set_turn(id, turn);
+    }
+
+    /// That try was committed, or the entry isn't tried any more.
+    pub(super) fn try_ended(&mut self, id: u64) {
+        if self.turn_of(id) == StoredTurn::Again {
+            self.set_turn(id, StoredTurn::Round);
+        }
+    }
+
     /// Forget the entries stored locally that `tried` doesn't hold.
     pub(super) fn keep_stored(&mut self, tried: impl Fn(u64) -> bool) {
         self.stored.retain(|id, _| tried(*id));
@@ -374,10 +395,14 @@ impl PeerRequests {
 
     /// Note how a read of `pubky`'s document ended, once for each read, and once the copy it
     /// brought is committed. A sender whom it could help isn't asked again before a read of
-    /// the feed says so, unless the copy aged on the way.
+    /// the feed says so, unless the copy aged on the way. The end of a read that began before
+    /// the last one noted says nothing new.
     fn note_ended(&mut self, pubky: &[u8; 32], began: ReadBegan, end: ReadEnd, now: u64) {
         self.forget_ended(now);
         let last = self.ended.get(pubky);
+        if last.is_some_and(|last| last.began.number >= began.number) {
+            return;
+        }
         let mut sender = self.awaited.get_mut(pubky);
         let again = sender
             .as_ref()
@@ -386,20 +411,18 @@ impl PeerRequests {
             .filter(|since| began.number > *since)
             .map(|_| began.at_ms)
             .or(last.and_then(|last| last.again_ms));
-        if last.is_none_or(|last| last.began.number < began.number) {
-            let ended = EndedRead {
-                began,
-                end,
-                again_ms,
-            };
-            self.ended.insert(*pubky, ended);
-        }
         if let Some(sender) = &mut sender
             && end != ReadEnd::Aged
             && again.is_none_or(|since| began.number > since)
         {
             sender.due = false;
         }
+        let ended = EndedRead {
+            began,
+            end,
+            again_ms,
+        };
+        self.ended.insert(*pubky, ended);
     }
 
     /// How many senders are awaited, entries stored locally and held on the feed are known, and
@@ -420,6 +443,12 @@ impl PeerRequests {
             now.saturating_sub(read.began.at_ms) < super::DOC_CACHE_MS
                 || (read.end != ReadEnd::Taken && awaited.contains_key(pubky))
         });
+    }
+
+    /// Whether an entry stored locally is still to be judged by its sender's document, which
+    /// came: the try that went first for it failed.
+    fn tries_again(&self) -> bool {
+        self.stored.values().any(|e| e.turn == StoredTurn::Again)
     }
 
     /// Whether a sender is to be asked, or being asked, whose last read wasn't in vain.
@@ -576,6 +605,7 @@ impl App {
         }
         requests.reads += 1;
         let number = requests.reads;
+        let load = Arc::downgrade(&requests.load);
         let homeserver = Arc::clone(&self.env.homeserver);
         let clock = Arc::clone(&self.env.clock);
         let pubky = *pubky;
@@ -584,7 +614,11 @@ impl App {
             let read = identity::read_homeserver(homeserver.as_ref(), &pubky).await;
             IdentityRead {
                 pubky,
-                began: ReadBegan { number, at_ms },
+                began: ReadBegan {
+                    number,
+                    load,
+                    at_ms,
+                },
                 copy: read.ok().flatten(),
             }
         });
@@ -671,7 +705,9 @@ impl App {
     /// [`App::receive`] for a host that makes no request to others itself: it asks for the
     /// senders the read awaits with [`drive_peers`], and reads once more if an entry can then
     /// be judged. After a read that stopped ([`ReceiveReport::stopped`]) it asks them too, but
-    /// leaves their entries to the next read. It holds the app until the last of them answered
+    /// leaves their entries to the next read. After one with more to do at once
+    /// ([`ReceiveReport::more`]), stopped or not, it asks nobody: the host calls it again
+    /// without waiting, and they are asked then. It holds the app until the last of them answered
     /// or failed, so a host that uses the app for anything else meanwhile calls
     /// [`App::receive`] and [`drive_peers`].
     /// The report is that of both reads: the events of both, an entry the second met again
@@ -695,9 +731,16 @@ impl App {
             // A read that stopped stops there again, whatever the senders answered. The next
             // one judges their entries, each in its place on the feed.
             if self.peer_requests.to_judge() && !report.stopped {
-                self.events
-                    .retain(|event| !matches!(event, AppEvent::Held { .. }));
-                return Ok(self.read_feed(None).await?.after(&report));
+                // The second read tells again what it still holds. If it fails, the events of
+                // the first stay queued as they are.
+                let told = self.events.len();
+                let mut both = self.read_feed(None).await?.after(&report);
+                let mut index = 0;
+                both.events.retain(|event| {
+                    index += 1;
+                    index > told || !matches!(event, AppEvent::Held { .. })
+                });
+                return Ok(both);
             }
             report.senders_awaited = self.senders_awaited();
             report.events = self.take_events();
@@ -708,9 +751,10 @@ impl App {
 
     /// Whether an entry may still be judged once its sender answers: a sender is to be asked, or
     /// being asked, and wasn't asked in vain the last time, or an answer came that the next
-    /// read judges by. After a restore a host is caught up only once a read reached the end of
-    /// the feed and this is `false`: until then such an entry may be the very one the restored
-    /// protocol has to know of before it goes on (Dispatch spec 12.4).
+    /// read judges by, or a stored entry's first try by one failed and none was committed since.
+    /// After a restore a host is caught up only once a read reached the end of the feed and this
+    /// is `false`: until then such an entry may be the very one the restored protocol has to
+    /// know of before it goes on (Dispatch spec 12.4).
     ///
     /// A sender who can't be read, or whose server gives an older copy than the one held, holds
     /// this up for that one request, and once more after a load, though
@@ -722,13 +766,19 @@ impl App {
     /// From memory alone.
     #[must_use]
     pub fn awaits_first_answers(&self) -> bool {
+        let requests = &self.peer_requests;
         self.refuse_when_stopped().is_ok()
-            && (self.peer_requests.answers_count() || self.peer_requests.asks_first())
+            && (requests.answers_count() || requests.tries_again() || requests.asks_first())
     }
 
     /// [`PeerRequests::note_ended`]. The last of those a restored app waits for has the next
-    /// read come at once, also without an answer.
+    /// read come at once, also without an answer. The end of a read another app value asked for is
+    /// never noted: its number says nothing of what this one met, so it judges no entry, nor
+    /// does it stand for asking the sender once.
     pub(super) fn peer_read_ended(&mut self, pubky: &[u8; 32], began: ReadBegan, end: ReadEnd) {
+        if !self.asked_here(&began.load) {
+            return;
+        }
         let waited = self.peer_requests.asks_first();
         let now = self.now();
         let requests = &mut self.peer_requests;
@@ -857,10 +907,12 @@ impl App {
             self.just_looked_up(pubky, now) != Some(true)
         };
         let asked = self.peer_requests.reads;
-        let sender = self.peer_requests.awaited.entry(*pubky).or_default();
-        sender.due |= due;
         let unlisted = unlisted.map(|version| Unlisted { version, asked });
-        sender.unlisted = sender.unlisted.or(unlisted);
+        let new = AwaitedSender { unlisted, due };
+        let sender = self.peer_requests.awaited.entry(*pubky).or_insert(new);
+        sender.due |= due;
+        // Another entry may still wait for any fresh copy, as after a load.
+        sender.unlisted = unlisted.and(sender.unlisted);
         Ok(())
     }
 
