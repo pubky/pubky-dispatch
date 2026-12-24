@@ -313,6 +313,16 @@ impl FeedPage {
             .into_iter()
             .filter_map(|item| FeedItem::read(item).transpose())
             .collect::<Result<_, _>>()?;
+        // The checkpoint is a head of the page's own snapshot, and a page with nothing after it
+        // covers every `seq` given out: one that ends the feed before its checkpoint would
+        // leave out what lies between without showing it, and is malformed too.
+        let checkpoint = o.opt_head("checkpoint")?;
+        let more = o.bool("more")?;
+        if !more && checkpoint.is_some_and(|checkpoint| checkpoint.seq > scanned_through) {
+            return Err(bad(
+                "Dispatch wire 7.4.4: a feed page ends the feed before its checkpoint",
+            ));
+        }
         // The service's facts about an entry are checked here, once, before anything of the
         // page is kept: an inbox accepts an entry before any page shows it, so no `entry` or
         // `unreadable` item is accepted after the page's own time, which the app keeps as
@@ -332,10 +342,10 @@ impl FeedPage {
             items,
             next,
             scanned_through,
-            more: o.bool("more")?,
+            more,
             cursor: o.u64("cursor")?,
             head: o.head("head")?,
-            checkpoint: o.opt_head("checkpoint")?,
+            checkpoint,
             freeze,
         })
     }
@@ -1696,6 +1706,24 @@ mod tests {
             assert_eq!(page.items.len(), 1);
             Ok(())
         });
+    }
+
+    /// Dispatch wire 7.4.4: a page that ends the feed covers its checkpoint; one that has
+    /// more to follow may end before it.
+    #[test]
+    fn test_feed_page_ends_the_feed_no_sooner_than_its_checkpoint() {
+        let checkpoint = SignedHead::from_value(&head_value()).unwrap().seq;
+        let read = |scanned: u64, more: bool| {
+            let page = json!({
+                "items": [], "next": format!("1:{scanned}"), "scanned_through": scanned,
+                "more": more, "cursor": 0, "head": head_value(), "checkpoint": head_value()
+            });
+            FeedPage::read(Obj::of(&page, "feed")?, &account(), 1, [1; 32])
+        };
+        assert!(checkpoint > 0);
+        assert!(read(checkpoint - 1, false).is_err());
+        assert!(read(checkpoint - 1, true).is_ok());
+        assert!(read(checkpoint, false).is_ok());
     }
 
     /// Dispatch wire 7.4.4: `cursor` is required; a page without it is refused.

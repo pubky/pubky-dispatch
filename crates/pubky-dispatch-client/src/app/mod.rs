@@ -1022,8 +1022,8 @@ pub struct App {
     /// [`AppEvent::HeldCursorAhead`], so a report isn't told again at every page; cleared by
     /// a page that isn't ahead. In memory only.
     held_ahead_told: Option<(u64, u64)>,
-    /// The read under way made a listing before handing any item: it covers a gap ahead its
-    /// first page shows (`feed.rs`). In memory only.
+    /// The read under way made a listing before handing any item, or before any of the page
+    /// it reads next: it covers a gap ahead that page shows (`feed.rs`). In memory only.
     listed_before_items: bool,
     /// Whether a protocol's listing waits for a scope key while the read under way goes on
     /// for the others, as its listing step left it. In memory only.
@@ -1542,10 +1542,8 @@ impl App {
                 (view, 0)
             }
         };
-        view.observe_head(head)?;
-        if let Some(time) = self.client.last_server_time() {
-            view.note_held(head.seq, time);
-        }
+        let proofs = first.map_or(&[][..], std::slice::from_ref);
+        view.observe_answer(head, proofs, self.client.last_server_time())?;
         view.write_all(tx)?;
         self.state.chain = Some(view);
         self.state.cursor = Cursor {
@@ -5953,19 +5951,14 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return Ok(());
         };
-        chain.observe_head(head).map_err(|error| match error {
-            AppError::Alarm(alarm) => alarm,
-            other => Alarm::Rollback {
-                reason: other.to_string(),
-            },
-        })?;
-        if let Some(time) = time {
-            chain.note_held(head.seq, time);
-            for proof in proofs {
-                chain.note_held(proof.envelope().seq, time);
-            }
-        }
-        Ok(())
+        chain
+            .observe_answer(head, proofs, time)
+            .map_err(|error| match error {
+                AppError::Alarm(alarm) => alarm,
+                other => Alarm::Rollback {
+                    reason: other.to_string(),
+                },
+            })
     }
 
     /// The batch's operations, signed for the generation the app follows, with the
