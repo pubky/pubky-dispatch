@@ -937,6 +937,24 @@ mod tests {
     }
 
     #[test]
+    fn test_chain_view_a_page_judged_again_later_changes_nothing() {
+        // A page kept for a sender's look-up is applied twice. The first time brings the gap
+        // and drops the mark of an item too old to miss; the second finds neither, and still
+        // judges by the page's own time, whenever it comes.
+        let (stubs, tips) = chain(7);
+        let mut last = page_now(&stubs[6..], 2, head(&tips[7]), false);
+        last.checkpoint = Some(head(&tips[6]));
+        let mut view = away(&stubs, &tips, &[(4, 1)]);
+        assert_eq!(view.held.len(), 1);
+        assert!(view.feed_page(&last, 2, false).unwrap().gap.is_some());
+        assert!(view.held.is_empty());
+        let (newest_at, position) = (view.newest_at, view.verified_seq());
+        assert_eq!(view.feed_page(&last, 2, false).unwrap().gap, None);
+        assert!(view.held.is_empty());
+        assert_eq!((view.newest_at, view.verified_seq()), (newest_at, position));
+    }
+
+    #[test]
     fn test_chain_view_checkpoint_beyond_waits_for_more_stubs() {
         let (stubs, tips) = chain(6);
         let mut view = ChainView::from_start(1);
