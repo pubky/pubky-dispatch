@@ -41,6 +41,10 @@ use crate::transport::BoxFuture;
 
 type SharedRead = Shared<BoxFuture<'static, IdentityRead>>;
 
+/// How many counterparties [`App::work_due`] lets be asked at the same time. Those whose last
+/// request failed have as many places of their own, so they never take the others'.
+pub const PEERS_ASKED_AT_ONCE: usize = 32;
+
 /// A request to a counterparty's server ([`App::recipient_lookup`], [`App::peer_step`]):
 /// owned, `Send` and `'static`, so the app stays free for other calls while [`PeerAsk::ask`]
 /// waits for a server that doesn't answer. It holds the host's reader and whom to ask, and no secret.
@@ -98,6 +102,7 @@ pub(super) struct IdentityRead {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PeerWork {
     contact: [u8; 32],
+    unreached: bool,
 }
 
 impl std::fmt::Debug for PeerWork {
@@ -113,6 +118,13 @@ impl PeerWork {
     pub fn contact(&self) -> [u8; 32] {
         self.contact
     }
+
+    /// Whether the last request to them failed. A host that limits its requests gives these
+    /// places of their own, so they never hold up the others.
+    #[must_use]
+    pub fn unreached(&self) -> bool {
+        self.unreached
+    }
 }
 
 /// What the app keeps in memory of its requests to others.
@@ -120,7 +132,8 @@ impl PeerWork {
 pub(super) struct PeerRequests {
     /// The last read of each counterparty's `identity.json` made, while somebody holds it.
     open: HashMap<[u8; 32], WeakShared<BoxFuture<'static, IdentityRead>>>,
-    /// How each counterparty's last read ended, for as long as its copy counts.
+    /// How each counterparty's last read ended, for as long as its copy counts, or a sender
+    /// who couldn't be read is awaited.
     ended: HashMap<[u8; 32], EndedRead>,
     /// The senders whose entries wait for a copy to be judged by.
     awaited: BTreeMap<[u8; 32], AwaitedSender>,
@@ -269,8 +282,11 @@ impl PeerRequests {
     /// a read of the feed says so.
     pub(super) fn note_ended(&mut self, read: &IdentityRead) {
         let now = read.ended_ms;
-        self.ended
-            .retain(|_, read| now.saturating_sub(read.began_ms) < super::DOC_CACHE_MS);
+        let awaited = &self.awaited;
+        self.ended.retain(|pubky, read| {
+            now.saturating_sub(read.began_ms) < super::DOC_CACHE_MS
+                || (!read.answered && awaited.contains_key(pubky))
+        });
         let newer = self.ended.get(&read.pubky);
         if newer.is_none_or(|newer| newer.began_ms <= read.began_ms) {
             let ended = EndedRead {
@@ -319,9 +335,9 @@ impl PeerTurn {
     }
 }
 
-/// Ask other people's servers for everything the app needs of them now ([`App::work_due`]),
-/// all at the same time, and take the answers as they come. It ends when nothing is left to
-/// ask, so with the slowest answer.
+/// Ask other people's servers for everything the app needs of them now, as many at the same
+/// time as [`App::work_due`] allows, and take the answers as they come. It ends when nothing
+/// is left to ask, so with the slowest answer.
 ///
 /// `run` gives a turn the app: it locks the app, or sends the turn to the task that owns it,
 /// and runs it there with [`PeerTurn::run`]. The app is free between the turns. The function
@@ -402,21 +418,44 @@ impl App {
     /// being asked already. Empty for an app that is stopped. The host takes them up with
     /// [`App::peer_step`], one by one and independent of each other, or has [`drive_peers`]
     /// do it.
+    ///
+    /// Anyone who may write to the user can do so under many identities, so no more are listed
+    /// than makes [`PEERS_ASKED_AT_ONCE`] with those being asked, a send's recipients
+    /// ([`App::recipient_lookup`]) included, and as many of those whose last request failed.
+    /// The rest are listed as answers are taken: the host looks again after each.
     #[must_use]
     pub fn work_due(&self) -> Vec<PeerWork> {
         if self.refuse_when_stopped().is_err() {
             return Vec::new();
         }
         let requests = &self.peer_requests;
-        let open = |pubky| {
-            let read = requests.open.get(pubky);
-            read.is_some_and(|read| read.upgrade().is_some())
+        let work = |pubky: &[u8; 32]| PeerWork {
+            contact: *pubky,
+            unreached: requests.ended.get(pubky).is_some_and(|r| !r.answered),
         };
-        requests
-            .awaited
-            .iter()
-            .filter(|(pubky, sender)| sender.due && !open(*pubky))
-            .map(|(pubky, _)| PeerWork { contact: *pubky })
+        let open = requests.open.iter();
+        let asked: BTreeMap<_, _> = open
+            .filter(|(_, read)| read.upgrade().is_some())
+            .map(|(pubky, _)| (*pubky, work(pubky)))
+            .collect();
+        let places = |unreached| {
+            let taken = asked.values().filter(|work| work.unreached == unreached);
+            PEERS_ASKED_AT_ONCE.saturating_sub(taken.count())
+        };
+        let (mut others, mut unreached) = (places(false), places(true));
+        let due = requests.awaited.iter();
+        due.filter(|(pubky, sender)| sender.due && !asked.contains_key(*pubky))
+            .map(|(pubky, _)| work(pubky))
+            .filter(|work| {
+                let places = if work.unreached {
+                    &mut unreached
+                } else {
+                    &mut others
+                };
+                let free = *places > 0;
+                *places = places.saturating_sub(1);
+                free
+            })
             .collect()
     }
 
@@ -447,11 +486,11 @@ impl App {
     }
 
     /// [`App::receive`] for a host that makes no request to others itself: it asks for the
-    /// senders the read awaits, all at the same time, and reads once more if an entry can
-    /// then be judged. It holds the app for as long as the slowest of them takes, so a host
-    /// that uses the app for anything else meanwhile calls [`App::receive`] and
-    /// [`drive_peers`]. The report is that of both reads: an entry the second read met again
-    /// is told once.
+    /// senders the read awaits with [`drive_peers`], and reads once more if an entry can then
+    /// be judged. It holds the app until the last of them answered or failed, so a host that
+    /// uses the app for anything else meanwhile calls [`App::receive`] and [`drive_peers`].
+    /// The report is that of both reads: the events of both, an entry the second met again
+    /// told once, the worse of what they said of the held cursor, and where the second ended.
     ///
     /// # Errors
     ///
@@ -474,7 +513,7 @@ impl App {
             if self.peer_requests.to_judge() {
                 self.events
                     .retain(|event| !matches!(event, AppEvent::Held { .. }));
-                return self.receive(None).await;
+                return Ok(self.receive(None).await?.after(&report));
             }
             report.senders_awaited = self.peer_requests.senders_awaited();
             report.events = self.take_events();

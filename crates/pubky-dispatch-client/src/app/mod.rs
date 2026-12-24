@@ -100,7 +100,7 @@ pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordEx
 pub use parked::{ParkedMessage, ParkedSummary};
 pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
-pub use peer::{PeerAnswer, PeerAsk, PeerTurn, PeerWork, drive_peers};
+pub use peer::{PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, drive_peers};
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
     FeedPosition, LOCAL_WRITE_OVERHEAD_BYTES, LocalWrite, MAX_CLAIM_READS, MAX_LOSS_REPLY_PEERS,

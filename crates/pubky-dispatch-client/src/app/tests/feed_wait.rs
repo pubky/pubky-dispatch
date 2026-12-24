@@ -4,6 +4,7 @@
 //! and sends while it waits. Then the read's per-call budgets, which keep a read short: the
 //! kept batches it sends again and the pages of an owed listing.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -2349,6 +2350,28 @@ pub(super) struct Latent {
     pub(super) hangs: Mutex<Option<[u8; 32]>>,
     /// The gate closed once this identity was read.
     pauses: Mutex<Option<([u8; 32], Arc<Gate>)>>,
+    /// The identities whose reads don't end, while they are in it.
+    pub(super) silent: Mutex<BTreeSet<[u8; 32]>>,
+    /// The reads under way, and the most there were at once.
+    pub(super) under_way: Mutex<(usize, usize)>,
+}
+
+/// One read under way.
+struct UnderWay<'a>(&'a Mutex<(usize, usize)>);
+
+impl<'a> UnderWay<'a> {
+    fn new(reads: &'a Mutex<(usize, usize)>) -> Self {
+        let mut now = reads.lock().unwrap();
+        now.0 += 1;
+        now.1 = now.1.max(now.0);
+        Self(reads)
+    }
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().0 -= 1;
+    }
 }
 
 impl Latent {
@@ -2365,13 +2388,16 @@ impl crate::app::HomeserverReader for Latent {
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         let ms = self.ms.lock().unwrap().get(&identity).copied();
         Box::pin(async move {
+            let _under_way = UnderWay::new(&self.under_way);
             if let Some(ms) = ms {
                 let ends = self.clock.now_ms() + ms;
                 tokio::task::yield_now().await;
                 self.clock.set_ms(ends.max(self.clock.now_ms()));
             }
             let answer = self.inner.get(identity, path).await;
-            while *self.hangs.lock().unwrap() == Some(identity) {
+            while *self.hangs.lock().unwrap() == Some(identity)
+                || self.silent.lock().unwrap().contains(&identity)
+            {
                 tokio::task::yield_now().await;
             }
             if let Some((paused, gate)) = &*self.pauses.lock().unwrap()
@@ -2408,6 +2434,8 @@ impl Setup {
             ms: Mutex::default(),
             hangs: Mutex::default(),
             pauses: Mutex::default(),
+            silent: Mutex::default(),
+            under_way: Mutex::default(),
         });
         let mut env = self
             .w

@@ -183,6 +183,18 @@ pub struct ReceiveReport {
     pub senders_awaited: usize,
 }
 
+impl ReceiveReport {
+    /// The report of two reads made by one call, this one after `first`, whose events this one
+    /// has already. All else is as this read left it, but for what is told of every page.
+    pub(super) fn after(mut self, first: &Self) -> Self {
+        self.held_cursor = match (first.held_cursor, self.held_cursor) {
+            (Some(first), Some(second)) => Some(first.worse(second)),
+            (first, second) => second.or(first),
+        };
+        self
+    }
+}
+
 /// The authenticated final page of one completed receive on this app instance.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ReadCoverage {

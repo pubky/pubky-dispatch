@@ -14,8 +14,8 @@ use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, received};
 use super::moves::has;
 use super::*;
 use crate::app::{
-    AppEvent, DOC_CACHE_MS, Delivery, PeerAnswer, PeerAsk, PeerWork, SENDER_REREAD_MS, Woken,
-    drive_peers,
+    AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk,
+    PeerWork, ReceiveReport, SENDER_REREAD_MS, Woken, drive_peers,
 };
 use crate::testing::DISPATCH_ORIGIN;
 
@@ -114,6 +114,12 @@ async fn ask_of(app: &mut App, sender: &Sender) -> (PeerWork, PeerAsk) {
 
 async fn take(app: &mut App, work: &PeerWork, answer: PeerAnswer) {
     assert!(app.peer_step(work, Some(answer)).await.unwrap().is_none());
+}
+
+/// Let `call` go on. It must have something left to wait for.
+fn poll_pending<F: Future>(call: &mut std::pin::Pin<Box<F>>) {
+    let cx = &mut Context::from_waker(Waker::noop());
+    assert!(call.as_mut().poll(cx).is_pending());
 }
 
 async fn drive(app: &mut App) {
@@ -509,6 +515,159 @@ async fn test_peers_senders_who_do_not_answer_take_no_turn_of_another() {
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [seq]);
     assert_eq!(app.stored_seqs().len(), 127);
+}
+
+/// 500 unknown senders write: no more than the limit are asked at the same time, also with a
+/// second driver beside the first, and each is asked once.
+#[tokio::test]
+async fn test_peers_many_senders_are_asked_few_at_a_time() {
+    let s = Setup::new(false);
+    let (mut app, latent) = latent_app(&s).await;
+    let me = app.app_id();
+    let senders: Vec<Sender> = (0..500)
+        .map(|n| Sender::new(&s.w, &format!("sender {n}")))
+        .collect();
+    let mut seqs: Vec<u64> = senders.iter().map(|sender| sender.note(&s.w, me)).collect();
+    let mut told = Vec::new();
+    while told.len() < seqs.len() {
+        while app.receive(None).await.unwrap().more {}
+        assert!(app.work_due().len() <= PEERS_ASKED_AT_ONCE);
+        {
+            let silent = senders.iter().map(Sender::pubky).collect();
+            *latent.silent.lock().unwrap() = silent;
+            let app = &tokio::sync::Mutex::new(&mut app);
+            let start = || {
+                Box::pin(drive_peers(|turn| async move {
+                    turn.run(&mut **app.lock().await).await
+                }))
+            };
+            let mut first = start();
+            for _ in 0..50 {
+                poll_pending(&mut first);
+            }
+            start().await.unwrap();
+            latent.silent.lock().unwrap().clear();
+            first.await.unwrap();
+        }
+        let before = told.len();
+        loop {
+            let report = app.receive(None).await.unwrap();
+            told.extend(received(&report.events));
+            if !report.more {
+                break;
+            }
+        }
+        assert!(told.len() > before, "each round brings messages");
+    }
+    told.sort_unstable();
+    seqs.sort_unstable();
+    assert_eq!(told, seqs);
+    assert_eq!(latent.under_way.lock().unwrap().1, PEERS_ASKED_AT_ONCE);
+    assert!(
+        senders
+            .iter()
+            .all(|sender| s.reads_of(&sender.pubky()) == 1)
+    );
+}
+
+/// More senders than may be asked at once couldn't be read at the last try, and are silent
+/// now: they have places of their own, so another's message is judged without waiting for
+/// them.
+#[tokio::test]
+async fn test_peers_silent_senders_take_no_place_of_another() {
+    let s = Setup::new(false);
+    let (mut app, latent) = latent_app(&s).await;
+    let me = app.app_id();
+    let away: Vec<Sender> = (0..40)
+        .map(|n| Sender::new(&s.w, &format!("away {n}")))
+        .collect();
+    for sender in &away {
+        sender.note(&s.w, me);
+    }
+    assert_eq!(app.receive(None).await.unwrap().senders_awaited, 40);
+    s.w.homeserver.set_down(true);
+    drive(&mut app).await;
+    s.w.homeserver.set_down(false);
+    assert!(app.work_due().is_empty(), "not before the next read");
+
+    // They stay apart for as long as they are awaited, however long ago they failed.
+    s.w.clock.advance_ms(DOC_CACHE_MS);
+    *latent.silent.lock().unwrap() = away.iter().map(Sender::pubky).collect();
+    let carol = Sender::new(&s.w, "carol");
+    let seq = carol.note(&s.w, me);
+    assert_eq!(app.receive(None).await.unwrap().senders_awaited, 41);
+    let due = app.work_due();
+    assert_eq!(due.len(), PEERS_ASKED_AT_ONCE + 1);
+    let mut others = due.iter().filter(|work| !work.unreached());
+    assert_eq!(others.next().unwrap().contact(), carol.pubky());
+
+    let app = &tokio::sync::Mutex::new(app);
+    let mut driving = Box::pin(drive_peers(|turn| async move {
+        turn.run(&mut *app.lock().await).await
+    }));
+    for _ in 0..50 {
+        poll_pending(&mut driving);
+    }
+    let report = app.lock().await.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(report.senders_awaited, 40);
+}
+
+/// The look-ups of recipients and those of senders share the places: one more of the first is
+/// one less of the second.
+#[tokio::test]
+async fn test_peers_recipients_and_senders_share_the_places() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let me = app.app_id();
+    for n in 0..40 {
+        Sender::new(&s.w, &format!("sender {n}")).note(&s.w, me);
+    }
+    assert_eq!(app.receive(None).await.unwrap().senders_awaited, 40);
+    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE);
+    let recipient = Sender::new(&s.w, "recipient").pubky();
+    let ask = app.recipient_lookup(&recipient).await.unwrap();
+    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE - 1);
+    drop(ask);
+    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE);
+}
+
+/// One call that reads twice tells the events of both reads, each once, and ends where the
+/// second did. What a page of the first said of the held cursor isn't lost.
+#[tokio::test]
+async fn test_peers_receive_and_look_up_reports_both_reads() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let me = app.app_id();
+    let [carol, dave] = ["carol", "dave"].map(|name| Sender::new(&s.w, name));
+    app.peer_identity(&dave.pubky(), false).await.unwrap();
+    let seqs = [carol.note(&s.w, me), dave.note(&s.w, me)];
+    let report = app.receive_and_look_up(None).await.unwrap();
+    assert_eq!(received(&report.events), [seqs[1], seqs[0]]);
+    assert!(held(&report.events).is_empty());
+    assert!(report.cursor.seq >= seqs[1]);
+    assert_eq!(report.held_cursor, Some(HeldCursor::Clean));
+
+    let ahead = Some(HeldCursor::Ahead {
+        held: 9,
+        position: 3,
+    });
+    let unknown = Some(HeldCursor::Unknown);
+    let clean = Some(HeldCursor::Clean);
+    for (first, second, both) in [
+        (ahead, clean, ahead),
+        (unknown, clean, unknown),
+        (clean, unknown, unknown),
+        (ahead, None, ahead),
+        (None, clean, clean),
+        (None, None, None),
+    ] {
+        let said = |held_cursor| ReceiveReport {
+            held_cursor,
+            ..ReceiveReport::default()
+        };
+        assert_eq!(said(second).after(&said(first)).held_cursor, both);
+    }
 }
 
 /// What a message costs until it is processed, in requests to the own Dispatch and to the
