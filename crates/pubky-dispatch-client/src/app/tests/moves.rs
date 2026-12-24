@@ -8685,6 +8685,37 @@ async fn test_not_current_while_listed_with_its_own_certificate_is_final() {
 }
 
 #[tokio::test]
+async fn test_not_current_at_a_later_generation_than_the_document_isnt_final() {
+    // The refusal's head names generation 2, while the Homeserver and the service's public
+    // read, an earlier answer sent again, still show the document of generation 1 with the
+    // app's own certificate: that one doesn't explain the refusal (Dispatch wire 7.2).
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    w.dispatch.fail_next(Fault::Error {
+        path: "feed".into(),
+        code: ErrorCode::NotCurrent,
+        current: json!({}),
+    });
+    w.dispatch.lock().tip.generation = 2;
+    let error = app.receive(None).await.unwrap_err();
+    assert_eq!(error.code(), Some(ErrorCode::NotCurrent), "{error:?}");
+    assert!(app.state.gone.is_none());
+    // Nothing is kept that stops the app for good.
+    drop(app);
+    let app = App::load(
+        router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        me,
+    )
+    .await
+    .unwrap();
+    assert!(app.state.gone.is_none());
+}
+
+#[tokio::test]
 async fn test_not_current_keeps_the_refusal_when_the_service_document_has_no_answer() {
     // The app can't read the service's own document, so the refusal stands for now
     // (Dispatch wire 7.2).

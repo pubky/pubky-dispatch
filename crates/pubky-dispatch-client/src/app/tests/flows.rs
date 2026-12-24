@@ -6428,7 +6428,7 @@ async fn test_submit_batch_local_writes_over_the_bound_are_refused_unkept() {
 }
 
 /// An own app of alice's, `name`, holding `permissions`, joined on its own store.
-async fn join_holding(w: &World, name: &str, permissions: &[Permission]) -> App {
+pub(super) async fn join_holding(w: &World, name: &str, permissions: &[Permission]) -> App {
     let request = w
         .signer
         .approve(
@@ -6584,7 +6584,7 @@ pub(super) fn denies(protocol: &SampleProtocol) -> Vec<([u8; 32], bool)> {
 }
 
 /// A manager that changes the deny list, and a reader with `lists.read`.
-pub(super) async fn deny_list_apps(w: &World) -> (App, App) {
+async fn deny_list_apps(w: &World) -> (App, App) {
     // The manager has a protocol of its own, so what reaches `w.protocol` is the reader's.
     let manager = join_with(
         w,
@@ -8058,6 +8058,275 @@ async fn test_deny_list_gap_waits_no_longer_than_the_lists_refresh() {
         received.contains(&after_note),
         "{stopped} of 5 reads stopped, received {received:?}, gaps {:?}",
         protocol.deny_gaps.lock().unwrap()
+    );
+}
+
+/// The Dispatch signs a checkpoint at the newest chain item whenever it can.
+const CHECKPOINTS_AT_THE_HEAD: crate::testing::Retention = crate::testing::Retention {
+    checkpoint_behind: 1,
+    cursor_hold_ms: 30 * 24 * 60 * 60 * 1000,
+    at_head: true,
+    per_request: 1_000,
+};
+
+/// Two times the 30 days a cursor holds the chain, with a deny list change after each: the
+/// Dispatch lets go of everything before. The two pubkys denied.
+async fn deny_after_a_long_time_away(w: &World, manager: &mut App) -> [[u8; 32]; 2] {
+    let denied = [[0xd0; 32], [0xd1; 32]];
+    for pubky in &denied {
+        w.clock.advance_ms(31 * 24 * 60 * 60 * 1000);
+        manager.receive(None).await.unwrap();
+        manager.deny(pubky).await.unwrap();
+    }
+    denied
+}
+
+/// Load the app and read three times, twice: the last read goes on, and what comes after is
+/// handed over.
+async fn assert_reads_go_on(
+    w: &World,
+    me: [u8; 16],
+    store: Arc<MemoryStore>,
+    protocol: &Arc<KindsProtocol>,
+) -> App {
+    let mut loaded = None;
+    for load in 1..=2 {
+        drop(loaded.take());
+        let mut app = App::load(
+            w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+            Arc::clone(protocol) as Arc<dyn Protocol>,
+            World::config(),
+            me,
+        )
+        .await
+        .unwrap();
+        let later = w.note(me, "later").0;
+        app.receive_known(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
+        let log = protocol.log.lock().unwrap().clone();
+        assert!(!report.stopped, "load {load}: {report:?}, log {log:?}");
+        assert!(
+            log.contains(&("message", later)),
+            "load {load}: {later} in {log:?}"
+        );
+        loaded = Some(app);
+    }
+    loaded.unwrap()
+}
+
+/// A reader away until the Dispatch let go of the chain past `change`, which its protocol
+/// took while an entry before it, `held`, still held the cursor. Its app isn't loaded.
+struct AwayPastAHeldEntry {
+    w: World,
+    kinds: Arc<KindsProtocol>,
+    reader: [u8; 16],
+    held: u64,
+    change: u64,
+    denied: [[u8; 32]; 2],
+}
+
+async fn away_past_a_held_entry(store: Arc<MemoryStore>) -> AwayPastAHeldEntry {
+    let w = World::new();
+    w.dispatch.set_retention(Some(CHECKPOINTS_AT_THE_HEAD));
+    let mut manager = manager_of(&w).await;
+    let kinds = Arc::new(KindsProtocol::default());
+    let mut reader = join_with(
+        &w,
+        "reader",
+        &[Permission::ListsRead, Permission::ReplyAdd],
+        store,
+        Arc::clone(&kinds) as Arc<dyn Protocol>,
+    )
+    .await;
+    reader.receive(None).await.unwrap();
+    *kinds.retries.lock().unwrap() = 1;
+    let held = w.note(reader.app_id(), "held").0;
+    manager.deny(&[7; 32]).await.unwrap();
+    let change = w.dispatch.seq();
+    reader.receive_known(None).await.unwrap();
+    assert_eq!(*kinds.retries.lock().unwrap(), 0, "held by the protocol");
+    assert!(reader.cursor().seq < held, "the entry isn't held");
+    assert!(kinds.log.lock().unwrap().contains(&("deny", change)));
+    let denied = deny_after_a_long_time_away(&w, &mut manager).await;
+    assert!(w.dispatch.retained().1 >= change, "nothing dropped");
+    AwayPastAHeldEntry {
+        reader: reader.app_id(),
+        w,
+        kinds,
+        held,
+        change,
+        denied,
+    }
+}
+
+#[tokio::test]
+async fn test_deny_list_gap_past_a_held_entry_is_told_and_the_read_goes_on() {
+    // An entry held at the cursor while the protocol took a deny list change after it. Then
+    // the app is away until the Dispatch let go of the chain past that change: the listing
+    // and the deny list gap it owes are both made, and the reads go on (Dispatch spec 8.3).
+    let store = Arc::new(MemoryStore::new());
+    let away = away_past_a_held_entry(Arc::clone(&store)).await;
+    let reader = assert_reads_go_on(&away.w, away.reader, store, &away.kinds).await;
+    assert!(reader.chain_gap());
+    assert!(reader.cursor().seq > away.change);
+    assert!(!reader.listing_owed().await.unwrap());
+    let log = away.kinds.log.lock().unwrap().clone();
+    let held = ("message", away.held);
+    assert_eq!(log.iter().filter(|taken| **taken == held).count(), 1);
+    let gaps = away.kinds.sample.deny_gaps.lock().unwrap().clone();
+    let gap = gaps.last().unwrap();
+    assert_eq!(gap.seq, away.change, "{gaps:?}");
+    assert!(
+        away.denied.iter().all(|pubky| gap.denied.contains(pubky)),
+        "{gaps:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_deny_list_gap_past_a_held_entry_resumes_after_a_crash_at_each_commit() {
+    // The listing and the gap are owed in one commit, and made in others: wherever the
+    // store stops, the next load goes on to the feed's end.
+    async fn read(away: &AwayPastAHeldEntry, store: Arc<dyn StateStore>) -> Result<(), AppError> {
+        let mut app = App::load(
+            away.w.env_on(store),
+            Arc::clone(&away.kinds) as Arc<dyn Protocol>,
+            World::config(),
+            away.reader,
+        )
+        .await?;
+        for _ in 0..3 {
+            app.receive_known(None).await?;
+        }
+        Ok(())
+    }
+    let inner = Arc::new(MemoryStore::new());
+    let away = away_past_a_held_entry(Arc::clone(&inner)).await;
+    let counting = Arc::new(FaultStore::new(
+        inner as Arc<dyn StateStore>,
+        StoreFault::None,
+    ));
+    read(&away, Arc::clone(&counting) as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    let commits = counting.commits();
+    assert!(commits > 3, "the reads commit {commits} times");
+    for n in 1..=commits {
+        for stop_after in [false, true] {
+            let store = Arc::new(MemoryStore::new());
+            let away = away_past_a_held_entry(Arc::clone(&store)).await;
+            let faulty = Arc::new(FaultStore::new(
+                Arc::clone(&store) as Arc<dyn StateStore>,
+                if stop_after {
+                    StoreFault::StopAfter(n)
+                } else {
+                    StoreFault::StopBefore(n)
+                },
+            ));
+            let _ = read(&away, Arc::clone(&faulty) as Arc<dyn StateStore>).await;
+            assert!(faulty.stopped(), "commit {n} of {commits} is reached");
+            let reader = assert_reads_go_on(&away.w, away.reader, store, &away.kinds).await;
+            assert!(!reader.listing_owed().await.unwrap(), "commit {n}");
+            let log = away.kinds.log.lock().unwrap().clone();
+            assert!(log.contains(&("message", away.held)), "commit {n}: {log:?}");
+            let gaps = away.kinds.sample.deny_gaps.lock().unwrap().clone();
+            let gap = gaps.last().unwrap();
+            assert!(
+                away.denied.iter().all(|pubky| gap.denied.contains(pubky)),
+                "commit {n}: {gaps:?}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_deny_list_gap_past_a_call_the_protocol_failed_is_told_and_the_read_goes_on() {
+    // A read stopped at a call its protocol failed, on a page whose chain is verified past
+    // it. After the time away the call is taken, and the items after it are gone: the gap
+    // is told after the last thing the protocol took, and the reads go on.
+    let w = World::new();
+    w.dispatch.set_retention(Some(CHECKPOINTS_AT_THE_HEAD));
+    let mut manager = manager_of(&w).await;
+    let store = Arc::new(MemoryStore::new());
+    let kinds = Arc::new(KindsProtocol::default());
+    let mut reader = join_with(
+        &w,
+        "reader",
+        &[Permission::ListsRead, Permission::ReplyAdd],
+        Arc::clone(&store),
+        Arc::clone(&kinds) as Arc<dyn Protocol>,
+    )
+    .await;
+    reader.receive(None).await.unwrap();
+    *kinds.sample.failing.lock().unwrap() = 1;
+    let now = w.clock.now_ms();
+    let missed = w.dispatch.push_missed(1, now, now);
+    manager.deny(&[7; 32]).await.unwrap();
+    let change = w.dispatch.seq();
+    reader.receive(None).await.unwrap();
+    assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
+    let me = reader.app_id();
+    drop(reader);
+    let denied = deny_after_a_long_time_away(&w, &mut manager).await;
+    assert!(w.dispatch.retained().1 >= change, "nothing dropped");
+    assert_reads_go_on(&w, me, store, &kinds).await;
+    let log = kinds.log.lock().unwrap().clone();
+    assert!(!log.contains(&("deny", change)), "{log:?}");
+    let call = log.iter().position(|taken| *taken == ("missed", missed));
+    let told = log.iter().rposition(|(kind, _)| *kind == "gap");
+    assert!(call.is_some() && call < told, "{log:?}");
+    let gap = kinds.sample.deny_gaps.lock().unwrap().last().cloned();
+    let gap = gap.unwrap();
+    assert_eq!(gap.seq, missed, "{gap:?}");
+    assert!(denied.iter().all(|pubky| gap.denied.contains(pubky)));
+}
+
+#[tokio::test]
+async fn test_deny_list_changes_before_the_checkpoint_of_a_gap_arent_told_after_it() {
+    // The Dispatch dropped the oldest stubs only, and still shows later ones that lie before
+    // the checkpoint the app went on from. Nothing links them to what the app verified, and
+    // the gap's list is newer: none is told after it, at the read that follows it either.
+    let w = World::new();
+    w.dispatch.set_retention(Some(crate::testing::Retention {
+        per_request: 5,
+        ..CHECKPOINTS_AT_THE_HEAD
+    }));
+    let mut manager = manager_of(&w).await;
+    let store = Arc::new(MemoryStore::new());
+    let kinds = Arc::new(KindsProtocol::default());
+    let mut reader = join_with(
+        &w,
+        "reader",
+        &[Permission::ListsRead, Permission::ReplyAdd],
+        Arc::clone(&store),
+        Arc::clone(&kinds) as Arc<dyn Protocol>,
+    )
+    .await;
+    reader.receive(None).await.unwrap();
+    let from = reader.cursor().seq;
+    let me = reader.app_id();
+    drop(reader);
+    for n in 0..60 {
+        manager.deny(&[n; 32]).await.unwrap();
+    }
+    let changes = w.dispatch.seq();
+    w.clock.advance_ms(31 * 24 * 60 * 60 * 1000);
+    manager.receive(None).await.unwrap();
+    manager.receive(None).await.unwrap();
+    let (checkpoint, dropped) = w.dispatch.retained();
+    let checkpoint = checkpoint.unwrap().seq;
+    assert!(from < dropped, "nothing dropped");
+    assert!(dropped < changes && changes <= checkpoint, "all dropped");
+    w.dispatch.set_retention(None);
+    kinds.log.lock().unwrap().clear();
+    let reader = assert_reads_go_on(&w, me, store, &kinds).await;
+    assert!(reader.chain_gap());
+    let log = kinds.log.lock().unwrap().clone();
+    assert!(log.iter().any(|(kind, _)| *kind == "gap"), "{log:?}");
+    assert!(
+        !log.iter()
+            .any(|(kind, seq)| *kind == "deny" && *seq < checkpoint),
+        "told after the gap: {log:?}"
     );
 }
 
