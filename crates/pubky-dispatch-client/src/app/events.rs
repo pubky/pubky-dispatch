@@ -732,7 +732,9 @@ pub enum AppEvent {
         /// The version.
         version: u64,
     },
-    /// The app left its identity (Dispatch spec 12.3).
+    /// The app left its identity, or a leave found it out of it already (Dispatch spec 12.3).
+    /// It comes once, when that is kept, and never with a leave that ends on the device alone
+    /// ([`super::LeaveReport::EndedHere`]).
     Left,
     /// The app deleted its keys after leaving.
     KeysDestroyed,
@@ -954,7 +956,7 @@ pub enum AppEvent {
     PushRemoved,
     /// The recipient's inbox accepted a message: its delivery is complete (Dispatch spec 11).
     /// Kept in memory only: after a restart, [`super::App::delivery`] tells the acceptance
-    /// while the sent message is kept.
+    /// while the sent message is kept, and [`super::App::sent_to`] also while a re-send waits.
     MessageAccepted {
         /// The message ID.
         msg_id: String,
