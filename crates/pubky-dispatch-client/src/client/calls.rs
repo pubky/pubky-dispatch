@@ -14,9 +14,9 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::answers::{
-    AllowList, AppendAnswer, AppsAnswer, ClaimAnswer, ConnectAnswer, ConnectList, Directory,
-    FeedPage, FeedQuery, HandoverStored, KeysAnswer, ObservedAllowList, OwnDirectory, PeersAnswer,
-    PublicIdentity, PushAnswer, PushSetting, RecordAnswer, RecordPage, RecoveryUpload,
+    AllowList, AppendAnswer, AppsAnswer, ClaimAnswer, ClaimPage, ConnectAnswer, ConnectList,
+    Directory, FeedPage, FeedQuery, HandoverStored, KeysAnswer, ObservedAllowList, OwnDirectory,
+    PeersAnswer, PublicIdentity, PushAnswer, PushSetting, RecordAnswer, RecordPage, RecoveryUpload,
     SharedRecordView, StoredHandover, UploadAnswer, WriteAnswer,
 };
 use super::read::{self, Obj};
@@ -572,6 +572,35 @@ impl DispatchClient {
             .await?;
         let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.8: a claim")?;
         ClaimAnswer::read(Obj::of(&value, what)?)
+    }
+
+    /// `GET /v1/{id}/claims?after=&limit=` (own app with `claims.read`, Dispatch wire 7.4.8).
+    ///
+    /// # Errors
+    ///
+    /// As every call.
+    pub async fn claims(
+        &self,
+        after: Option<&[u8; 32]>,
+        limit: Option<u32>,
+    ) -> Result<ClaimPage, ClientError> {
+        let query: Vec<String> = [
+            after.map(|after| format!("after={}", b64(after))),
+            limit.map(|limit| format!("limit={limit}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let mut rest = "claims".to_owned();
+        if !query.is_empty() {
+            rest = format!("claims?{}", query.join("&"));
+        }
+        let checked = self.get(&rest, TimeoutClass::Bulk).await?;
+        let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.8: a claim page")?;
+        ClaimPage::read(
+            Obj::of(&value, what)?,
+            own_head(checked.head, "a claim page")?,
+        )
     }
 
     /// `GET /v1/{id}/records/{key}` (own app with the record's read scope, Dispatch wire

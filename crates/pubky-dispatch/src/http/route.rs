@@ -36,6 +36,8 @@ pub enum Call {
     Ops,
     /// `GET /v1/{id}/claims/{claim_key}`.
     GetClaim(String),
+    /// `GET /v1/{id}/claims`.
+    ListClaims,
     /// `GET /v1/{id}/records/{key}`.
     GetRecord(String),
     /// `GET /v1/{id}/records`.
@@ -118,6 +120,7 @@ impl Call {
             Self::DeleteConnect(_) => "delete_connect",
             Self::Ops => "ops",
             Self::GetClaim(_) => "get_claim",
+            Self::ListClaims => "list_claims",
             Self::GetRecord(_) => "get_record",
             Self::ListRecords => "list_records",
             Self::Directory => "directory",
@@ -198,6 +201,7 @@ pub fn route(method: &str, path_and_query: &str) -> Option<Route> {
         ("DELETE", ["connect", pubky]) => Call::DeleteConnect(owned(pubky)),
         ("POST", ["ops"]) => Call::Ops,
         ("GET", ["claims", key]) => Call::GetClaim(owned(key)),
+        ("GET", ["claims"]) => Call::ListClaims,
         ("GET", ["records", key]) => Call::GetRecord(owned(key)),
         ("GET", ["records"]) => Call::ListRecords,
         ("GET", ["directory"]) => Call::Directory,
@@ -298,6 +302,7 @@ pub const CALLS: &[(&str, &str)] = &[
     ("DELETE", "/v1/{id}/connect/{key}"),
     ("POST", "/v1/{id}/ops"),
     ("GET", "/v1/{id}/claims/{key}"),
+    ("GET", "/v1/{id}/claims"),
     ("GET", "/v1/{id}/records/{key}"),
     ("GET", "/v1/{id}/records"),
     ("GET", "/v1/{id}/directory"),
@@ -367,6 +372,11 @@ mod tests {
             ),
             (
                 "GET",
+                format!("/v1/{ID}/claims?after=x&limit=2"),
+                Call::ListClaims,
+            ),
+            (
+                "GET",
                 format!("/v1/{ID}/records/r1"),
                 Call::GetRecord("r1".into()),
             ),
@@ -431,7 +441,7 @@ mod tests {
             ("PUT", format!("/v1/{ID}/handover"), Call::PutHandover),
             ("GET", format!("/v1/{ID}/handover"), Call::GetHandover),
         ];
-        assert_eq!(cases.len(), 34, "every route of Dispatch wire 7.4");
+        assert_eq!(cases.len(), 35, "every route of Dispatch wire 7.4");
         let mut listed: BTreeSet<_> = CALLS
             .iter()
             .map(|(method, path)| call(method, path).expect("listed route").name())

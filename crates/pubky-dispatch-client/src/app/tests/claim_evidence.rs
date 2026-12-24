@@ -31,7 +31,7 @@ const ANOTHER: [u8; 16] = [8; 16];
 
 /// What another own app wrote at the claim.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Wrote {
+pub(super) enum Wrote {
     Done,
     Open,
     Failed,
@@ -39,7 +39,7 @@ enum Wrote {
 }
 
 /// The deadline an attempt pins, unless a test names another.
-const DEADLINE: u64 = START + 30 * DAY_MS;
+pub(super) const DEADLINE: u64 = START + 30 * DAY_MS;
 
 const EACH: [Wrote; 4] = [Wrote::Done, Wrote::Open, Wrote::Failed, Wrote::Unknown];
 
@@ -99,7 +99,7 @@ async fn seen_pinned(wrote: Wrote, deadline: Option<u64>) -> (World, Router, App
 
 /// The signer declares generation 1 lost, at a service that holds nothing; the old one is
 /// gone, and the phone has registered at the new one.
-fn lose(w: &World, router: &Router, phone: &AppKeys) -> Arc<ScriptedDispatch> {
+pub(super) fn lose(w: &World, router: &Router, phone: &AppKeys) -> Arc<ScriptedDispatch> {
     let next =
         ScriptedDispatch::recovering(&w.alice, next_key().to_bytes(), Arc::clone(&w.clock), 2, 1)
             .unwrap();
@@ -124,7 +124,7 @@ fn register(w: &World, dispatch: &ScriptedDispatch, phone: &AppKeys) {
     dispatch.app_op(phone, OpKind::AppPut { record }).unwrap();
 }
 
-async fn follow(app: &mut App) {
+pub(super) async fn follow(app: &mut App) {
     app.refresh_identity().await.unwrap();
     app.receive(None).await.unwrap();
     app.receive(None).await.unwrap();
