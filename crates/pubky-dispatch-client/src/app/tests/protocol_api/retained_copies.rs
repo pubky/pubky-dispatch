@@ -1,6 +1,7 @@
 //! Which retained copies of its messages an app checks, and when: those of the messages a
 //! call is about at that call, every one where the store is loaded, backed up or restored.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use super::*;
@@ -179,6 +180,8 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_its_message() {
 
             assert_corrupt(wallet.delivery(&msg_id).await, &key);
             assert_corrupt(wallet.resend(&msg_id).await, &key);
+            assert_corrupt(wallet.queue_again(&msg_id).await, &key);
+            assert_corrupt(wallet.outbox_delivery(&msg_id).await, &key);
             assert_corrupt(wallet.queue_signed(signed.clone()).await, &key);
             assert_corrupt(wallet.queue_stored(signed.plaintext()).await, &key);
             assert_corrupt(
@@ -239,6 +242,7 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_the_queue() {
             assert_corrupt(wallet.held_messages("sample").await, &key);
             assert_corrupt(wallet.restore_held_messages("sample").await, &key);
             assert_corrupt(wallet.flush_outbox().await, &key);
+            assert_corrupt(wallet.flush_outbox_apart(&BTreeSet::new()).await, &key);
             let carol = p.carol.identity().public();
             assert_corrupt(wallet.withdraw_queued(&carol).await, &key);
 

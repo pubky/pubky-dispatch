@@ -978,6 +978,32 @@ impl App {
         Ok(left.is_some_and(|left| left.origin == self.state.meta.origin))
     }
 
+    /// Send the batches kept from earlier calls again, oldest first, and commit their answers,
+    /// without a try of any message: nothing goes to another identity's Homeserver or
+    /// Dispatch, so the call waits for no counterparty. For an app that acts next on what
+    /// those batches settle, such as a claim it is about to read. A message a batch queues
+    /// once applied waits in the outbox for [`App::flush_outbox`].
+    ///
+    /// At most [`KEPT_RESENDS_PER_READ`] batches go in one call, as in a read of the feed,
+    /// and none starts past the call's time budget. A batch that can't be sent now stays
+    /// kept, with those behind it, and doesn't fail the call, as in a flush.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or an alarm.
+    pub async fn send_kept_batches(&mut self) -> Result<(), AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            let budget = self.begin_budget();
+            match self.resume_kept(KEPT_RESENDS_PER_READ, Some(&budget)).await {
+                Err(error) if super::send::is_local(&error) => Err(error),
+                _ => Ok(()),
+            }
+        })
+        .await
+    }
+
     /// Send the batches kept from earlier calls, oldest first, and commit their answers: in
     /// the order the calls kept them, whether sent before or not (`kept_order`). One
     /// refused for good is dropped and reported ([`AppEvent::BatchRefused`]); any other

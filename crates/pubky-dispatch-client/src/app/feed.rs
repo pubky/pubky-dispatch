@@ -411,7 +411,8 @@ impl App {
     /// own requests, as a feed item's), so no step waits for ever behind a slow one. It doesn't
     /// bound the whole read:
     /// - an item processed after it still makes its own requests, its sender's
-    ///   `identity.json` and its effect's batch;
+    ///   `identity.json` and its effect's batch. A sender's document that couldn't be read is
+    ///   asked for once a read, however many of its messages wait for it;
     /// - the read's other steps take no budget and make their requests whatever the time,
     ///   among them the admission lists' refresh, the kept effect, the owed record
     ///   delivery, the owed calls, the scope keys and key bundle parts, the records'
@@ -444,6 +445,7 @@ impl App {
     /// and the next read resumes from the store.
     pub async fn receive(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
+            let _reads = self.begin_reads();
             self.last_collection_read = None;
             self.ready_local().await?;
             let paused = self.state.pause.is_some();
@@ -3535,7 +3537,9 @@ impl App {
     /// The sender's newest `identity.json` for check 7: the own one, or a copy at most 10
     /// minutes old, read again from the Homeserver otherwise (`force` reads it again
     /// whatever its age), with whether it was read in this call. `None` when it can't be
-    /// read now, the read gave no copy under 10 minutes old, or the identity equivocated.
+    /// read now, the read gave no copy under 10 minutes old, or the identity equivocated. One
+    /// this read of the feed couldn't read isn't read again, `force` or not
+    /// ([`App::begin_reads`]).
     async fn sender_doc(
         &mut self,
         sender: &[u8; 32],
@@ -3556,9 +3560,8 @@ impl App {
         {
             return Ok(Some((doc.clone(), false)));
         }
-        let fetched = match identity::read_homeserver(self.env.homeserver.as_ref(), sender).await {
-            Ok(Some(doc)) => doc,
-            Ok(None) | Err(_) => return Ok(None),
+        let Some(fetched) = self.read_once(sender).await else {
+            return Ok(None);
         };
         let Some((doc, read_ms)) = self
             .observe_peer_copy(

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use pubky_dispatch_core::admission::PeerReason;
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::ops::{OpKind, Position};
 use pubky_dispatch_core::records::{
@@ -829,6 +830,74 @@ async fn test_receive_sends_kept_batches_again_oldest_first_within_its_budget() 
     let all: Vec<[u8; 32]> = (10..16).map(|n| [n; 32]).collect();
     assert_eq!(allow_puts(&s.w)[before..], all[..]);
     assert!(app.kept_batches().await.unwrap().is_empty());
+}
+
+/// The kept batches go to the own Dispatch alone, four a call: a message one of them queues
+/// waits for a flush, and its recipient is asked for nothing before.
+#[tokio::test]
+async fn test_send_kept_batches_sends_no_message() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let bob = s.w.bob.public();
+    let freeze = s.freeze();
+    let granted = allow_puts(&s.w).len();
+    let message = app.sign_message(note_to_bob(&s, "hello")).unwrap();
+    let msg_id = message.msg_id().to_owned();
+    let mut batch = reply_grant([10; 32]).queue(message);
+    for n in 11..16u8 {
+        s.w.clock.advance_ms(1_000);
+        let error = app.submit_batch(batch).await.unwrap_err();
+        assert!(error.kept_batch().is_some(), "{error:?}");
+        batch = reply_grant([n; 32]);
+    }
+    s.w.dispatch.unfreeze(&freeze).unwrap();
+    let (reads, requests) = (s.reads_of(&bob), s.router.log().len());
+    for sent in [KEPT_RESENDS_PER_READ, 5] {
+        app.send_kept_batches().await.unwrap();
+        let all: Vec<[u8; 32]> = (10..15).map(|n| [n; 32]).collect();
+        assert_eq!(allow_puts(&s.w)[granted..], all[..sent]);
+        assert_eq!(app.kept_batches().await.unwrap().len(), 5 - sent);
+    }
+    assert_eq!(s.reads_of(&bob), reads);
+    let asked = s.router.log().split_off(requests);
+    assert!(
+        !asked.iter().any(|line| line.contains(PEER_ORIGIN)),
+        "{asked:?}"
+    );
+    assert!(matches!(
+        app.delivery(&msg_id).await.unwrap(),
+        Some(crate::app::Delivery::Queued { tries: 0, .. })
+    ));
+    app.flush_outbox().await.unwrap();
+    assert!(matches!(
+        app.delivery(&msg_id).await.unwrap(),
+        Some(crate::app::Delivery::Accepted { .. })
+    ));
+}
+
+/// A kept batch that can't be sent now stays kept and fails nothing, nor does a copy of another
+/// message, which the call doesn't look at. A stopped app sends none.
+#[tokio::test]
+async fn test_send_kept_batches_keeps_one_that_gets_no_answer() {
+    use crate::app::Refusal;
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let lost = s.lose_answers();
+    app.submit_batch(reply_grant([10; 32])).await.unwrap_err();
+    let mut tx = app.tx().unwrap();
+    tx.put("sent/unread", &json!({})).unwrap();
+    app.commit(tx).await.unwrap();
+    app.send_kept_batches().await.unwrap();
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+    lost.found();
+    app.raise_rollback("sample", "older copy").await.unwrap();
+    let requests = s.router.log().len();
+    assert_eq!(
+        app.send_kept_batches().await.unwrap_err(),
+        AppError::Refused(Refusal::Stopped)
+    );
+    assert_eq!(s.router.log().len(), requests);
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -2275,6 +2344,816 @@ async fn test_flush_outbox_on_a_slow_dispatch_stops_on_its_time_budget() {
     }
 }
 
+/// A Homeserver whose reads of some identities each take a time of their own on the app's
+/// clock. Reads under way together end together: each ends its own time after it began.
+struct Latent {
+    inner: Arc<crate::testing::TestHomeserver>,
+    clock: Arc<crate::clock::TestClock>,
+    ms: Mutex<std::collections::HashMap<[u8; 32], u64>>,
+    /// The identity whose reads don't end, while it is set.
+    hangs: Mutex<Option<[u8; 32]>>,
+    /// The gate closed once this identity was read.
+    pauses: Mutex<Option<([u8; 32], Arc<Gate>)>>,
+}
+
+impl Latent {
+    fn pause_after(&self, identity: [u8; 32], gate: Arc<Gate>) {
+        *self.pauses.lock().unwrap() = Some((identity, gate));
+    }
+}
+
+impl crate::app::HomeserverReader for Latent {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        let ms = self.ms.lock().unwrap().get(&identity).copied();
+        Box::pin(async move {
+            if let Some(ms) = ms {
+                let ends = self.clock.now_ms() + ms;
+                tokio::task::yield_now().await;
+                self.clock.set_ms(ends.max(self.clock.now_ms()));
+            }
+            let answer = self.inner.get(identity, path).await;
+            while *self.hangs.lock().unwrap() == Some(identity) {
+                tokio::task::yield_now().await;
+            }
+            if let Some((paused, gate)) = &*self.pauses.lock().unwrap()
+                && *paused == identity
+            {
+                gate.set(|mode| mode.paused = true);
+            }
+            answer
+        })
+    }
+}
+
+/// A note from alice's app to `to`.
+fn note_to(to: [u8; 32], text: &str) -> OutgoingMessage {
+    let mut body = Map::new();
+    body.insert("text".into(), json!(text));
+    OutgoingMessage::new(to, "sample.note", body)
+}
+
+impl Setup {
+    /// The wallet, joined on `store` and loaded again with a [`Latent`] Homeserver, with its
+    /// own entry looked at since.
+    async fn join_latent(&self, store: Arc<dyn StateStore>) -> (App, Arc<Latent>) {
+        drop(self.join_on("wallet", Arc::clone(&store)).await);
+        let (mut app, latent) = self.load_latent(store).await;
+        self.settle(&mut app).await;
+        (app, latent)
+    }
+
+    async fn load_latent(&self, store: Arc<dyn StateStore>) -> (App, Arc<Latent>) {
+        let latent = Arc::new(Latent {
+            inner: Arc::clone(&self.w.homeserver),
+            clock: Arc::clone(&self.w.clock),
+            ms: Mutex::default(),
+            hangs: Mutex::default(),
+            pauses: Mutex::default(),
+        });
+        let mut env = self
+            .w
+            .signer
+            .env_with(store, Arc::clone(&self.router) as Arc<dyn Transport>);
+        env.homeserver = Arc::clone(&latent) as Arc<dyn crate::app::HomeserverReader>;
+        let id = app_keys("wallet").app_id_bytes();
+        let app = App::load(env, self.protocol.clone(), World::config(), id)
+            .await
+            .unwrap();
+        (app, latent)
+    }
+
+    /// How many times `pubky`'s `identity.json` was read.
+    fn reads_of(&self, pubky: &[u8; 32]) -> u64 {
+        self.w.homeserver.identity_reads(pubky)
+    }
+}
+
+/// Queue a note to each of `to`, in order.
+async fn queue_to(s: &Setup, app: &mut App, to: &[[u8; 32]]) -> Vec<String> {
+    let mut ids = Vec::new();
+    for pubky in to {
+        s.w.clock.advance_ms(1);
+        ids.push(app.queue(note_to(*pubky, "hello")).await.unwrap());
+    }
+    ids
+}
+
+/// Four recipients that publish no `identity.json`, each read taking 3.6 s: a flush waits for
+/// one read, not four, reads each once, and tries each message. Nothing of it is kept: the
+/// next flush reads them again.
+#[tokio::test]
+async fn test_flush_outbox_waits_for_the_slowest_recipient_read() {
+    let s = Setup::new(false);
+    let (mut app, latent) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let to = ["carol", "dave", "erin", "frank"].map(|name| identity(name).public());
+    for pubky in to {
+        latent.ms.lock().unwrap().insert(pubky, 3_600);
+    }
+    let ids = queue_to(&s, &mut app, &to).await;
+    for flush in 1..=2 {
+        let started = s.w.clock.now_ms();
+        let report = app.flush_outbox().await.unwrap();
+        assert!(!report.more, "{report:?}");
+        assert_eq!(s.w.clock.now_ms() - started, 3_600);
+        assert_eq!(to.map(|pubky| s.reads_of(&pubky)), [flush; 4]);
+        assert_eq!(tries(&app, &ids).await, [flush; 4]);
+    }
+}
+
+/// A recipient of several messages of one flush is read once, one whose copy is fresh not at
+/// all, and a message past the flush's four not yet.
+#[tokio::test]
+async fn test_flush_outbox_reads_each_recipient_it_tries_once() {
+    let s = Setup::new(false);
+    let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    let bob_reads = s.reads_of(&bob);
+    let [carol, dave, erin] = ["carol", "dave", "erin"].map(|name| identity(name).public());
+    let ids = queue_to(&s, &mut app, &[carol, bob, carol, dave, erin]).await;
+    let report = app.flush_outbox().await.unwrap();
+    assert!(report.more, "{report:?}");
+    assert_eq!(report.done, [ids[1].clone()]);
+    assert_eq!([carol, dave, erin].map(|p| s.reads_of(&p)), [1, 1, 0]);
+    assert_eq!(s.reads_of(&bob), bob_reads);
+    assert!(!app.flush_outbox().await.unwrap().more);
+    assert_eq!([carol, dave, erin].map(|p| s.reads_of(&p)), [1, 1, 1]);
+}
+
+/// The copy held of a recipient routes its message when its Homeserver can't be read, after
+/// one read in all.
+#[tokio::test]
+async fn test_flush_outbox_routes_on_a_held_copy_after_one_failed_read() {
+    let s = Setup::new(false);
+    let (mut app, latent) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    latent.ms.lock().unwrap().insert(bob, 3_600);
+    let ids = queue_to(&s, &mut app, &[bob]).await;
+    let (reads, started) = (s.reads_of(&bob), s.w.clock.now_ms());
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.done, ids);
+    assert_eq!(s.reads_of(&bob), reads + 1);
+    assert_eq!(s.w.clock.now_ms() - started, 3_600);
+}
+
+/// A read that outlasts the flush's time budget leaves no message untried: the reads don't
+/// count towards it.
+#[tokio::test]
+async fn test_flush_outbox_slow_recipient_read_leaves_the_budget_to_the_tries() {
+    let s = Setup::new(false);
+    let (mut app, latent) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let carol = identity("carol").public();
+    latent
+        .ms
+        .lock()
+        .unwrap()
+        .insert(carol, crate::app::DEFAULT_CALL_BUDGET_MS + 5_000);
+    let bob = s.w.bob.public();
+    let ids = queue_to(&s, &mut app, &[carol, bob, bob, bob]).await;
+    let report = app.flush_outbox().await.unwrap();
+    assert!(!report.more, "{report:?}");
+    assert_eq!(report.done, ids[1..]);
+    assert_eq!(report.queued, ids[..1]);
+}
+
+/// Held messages and the messages of an app whose own Dispatch doesn't answer have no
+/// recipient read, as their tries make no request to one.
+#[tokio::test]
+async fn test_flush_outbox_reads_no_recipient_it_wont_send_to() {
+    let s = Setup::new(false);
+    let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let (mut app, _) = s.join_latent(Arc::clone(&store)).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| identity(name).public());
+    app.hold_queued(&carol).await.unwrap();
+    queue_to(&s, &mut app, &[carol, dave]).await;
+    app.flush_outbox().await.unwrap();
+    assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [0, 1]);
+    drop(app);
+    // Loaded again, the app looks at its own entry before it sends anything.
+    let (mut app, _) = s.load_latent(store).await;
+    let down = SlowFailing {
+        clock: Arc::clone(&s.w.clock),
+        ms: 0,
+    };
+    s.router.add(ORIGIN, Arc::new(down) as Arc<dyn Transport>);
+    app.flush_outbox().await.unwrap();
+    assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [0, 1]);
+}
+
+/// Loaded again, the app looks at its own entry once before it looks up the four recipients of a
+/// flush, not once for each. When its Dispatch is silent it looks up nobody, and the look and
+/// the first message's own spend the time budget. When the Dispatch shows nothing of the app,
+/// it looks them up, and each try looks at the entry again.
+#[tokio::test]
+async fn test_flush_outbox_looks_at_the_own_entry_once_before_its_lookups() {
+    for silent in [true, false] {
+        let s = Setup::new(false);
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+        let (mut app, _) = s.join_latent(Arc::clone(&store)).await;
+        let to = ["carol", "dave", "erin", "frank"].map(|name| identity(name).public());
+        let ids = queue_to(&s, &mut app, &to).await;
+        // Their reply grants are written now, so a later try asks for its delivery alone.
+        app.flush_outbox().await.unwrap();
+        drop(app);
+        let (mut app, _) = s.load_latent(store).await;
+        if silent {
+            let silent = SlowFailing {
+                clock: Arc::clone(&s.w.clock),
+                ms: crate::app::DEFAULT_CALL_BUDGET_MS / 2,
+            };
+            s.router.add(ORIGIN, Arc::new(silent) as Arc<dyn Transport>);
+        } else {
+            for _ in 0..8 {
+                s.w.dispatch.fail_next(Fault::Error {
+                    path: "directory".into(),
+                    code: ErrorCode::NotCurrent,
+                    current: Value::Null,
+                });
+            }
+        }
+        let (requests, started) = (s.router.log().len(), s.w.clock.now_ms());
+        let report = app.flush_outbox().await.unwrap();
+        let looks = s.sent_since(requests);
+        let looks = looks
+            .iter()
+            .filter(|line| line.contains("directory"))
+            .count();
+        let waited = s.w.clock.now_ms() - started;
+        if silent {
+            assert_eq!((looks, waited), (2, crate::app::DEFAULT_CALL_BUDGET_MS));
+            assert_eq!(to.map(|pubky| s.reads_of(&pubky)), [1; 4]);
+            assert_eq!(tries(&app, &ids).await, [2, 1, 1, 1]);
+        } else {
+            assert_eq!((looks, waited), (1 + ids.len(), 0));
+            assert_eq!(to.map(|pubky| s.reads_of(&pubky)), [2; 4]);
+            assert_eq!(tries(&app, &ids).await, [2; 4]);
+        }
+        assert_eq!(report.more, silent);
+    }
+}
+
+/// A flush dropped midway leaves nothing behind: the next call reads a recipient it couldn't.
+#[tokio::test]
+async fn test_flush_outbox_dropped_midway_forgets_its_failed_reads() {
+    let s = Setup::new(false);
+    let (mut app, latent) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let bob = s.w.bob.public();
+    let ids = queue_to(&s, &mut app, &[bob]).await;
+    s.w.homeserver.set_down(true);
+    // Let everything before the recipient's read through, and stop the flush at its next
+    // request to the own Dispatch, the message's reply grant.
+    latent.pause_after(bob, Arc::clone(&s.gate));
+    {
+        let mut flush = Box::pin(app.flush_outbox());
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            assert!(flush.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    assert_eq!(s.reads_of(&bob), 1);
+    assert!(s.gate.mode().paused);
+    s.gate.set(|mode| mode.paused = false);
+    s.w.homeserver.set_down(false);
+    let delivery = app.flush_message(&ids[0]).await.unwrap();
+    assert!(
+        matches!(delivery, Some(crate::app::Delivery::Accepted { .. })),
+        "{delivery:?}"
+    );
+}
+
+/// One send on an old copy, with the recipient's Homeserver down, asks it once and goes on
+/// the copy held. The next send asks again.
+#[tokio::test]
+async fn test_send_on_an_old_copy_asks_a_homeserver_that_is_down_once() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    let reads = s.reads_of(&bob);
+    for send in 1..=2 {
+        let (_, delivery) = app.send(note_to_bob(&s, "again")).await.unwrap();
+        assert!(
+            matches!(delivery, crate::app::Delivery::Accepted { .. }),
+            "{delivery:?}"
+        );
+        assert_eq!(s.reads_of(&bob), reads + send);
+    }
+}
+
+/// A failed read counts for the call it was made in, also for a read that takes no held copy
+/// and for the calls made within that call; a call that fails ends it as one that is done.
+#[tokio::test]
+async fn test_failed_read_counts_until_the_outer_call_ends() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let carol = identity("carol").public();
+    s.w.homeserver.set_down(true);
+    let outer = app.begin_reads();
+    app.peer_identity(&carol, false).await.unwrap_err();
+    app.peer_identity(&carol, true).await.unwrap_err();
+    app.send(note_to(carol, "within")).await.unwrap();
+    app.flush_outbox().await.unwrap();
+    app.peer_identity(&carol, true).await.unwrap_err();
+    assert_eq!(s.reads_of(&carol), 1);
+    drop(outer);
+    for call in 2..=3 {
+        app.ask_to_connect(&carol).await.unwrap_err();
+        assert_eq!(s.reads_of(&carol), call);
+    }
+}
+
+/// A send dropped after its recipient's Homeserver couldn't be read leaves nothing behind: the
+/// next call reads it.
+#[tokio::test]
+async fn test_send_dropped_midway_forgets_its_failed_read() {
+    let s = Setup::new(false);
+    let (mut app, latent) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    // The send stops at its first request to bob's Dispatch, after the failed read.
+    let peer = Gate::over(s.peer.transport());
+    s.router
+        .add(PEER_ORIGIN, Arc::clone(&peer) as Arc<dyn Transport>);
+    latent.pause_after(bob, Arc::clone(&peer));
+    let ids = queue_to(&s, &mut app, &[bob]).await;
+    let reads = s.reads_of(&bob);
+    {
+        let mut send = Box::pin(app.flush_message(&ids[0]));
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            assert!(send.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    assert!(peer.mode().paused);
+    assert_eq!(s.reads_of(&bob), reads + 1);
+    *latent.pauses.lock().unwrap() = None;
+    peer.set(|mode| mode.paused = false);
+    let delivery = app.flush_message(&ids[0]).await.unwrap();
+    assert!(
+        matches!(delivery, Some(crate::app::Delivery::Accepted { .. })),
+        "{delivery:?}"
+    );
+    assert_eq!(s.reads_of(&bob), reads + 2);
+}
+
+/// A recipient whose documents equivocate is refused as in a try of its own, and one whose
+/// document the store can't take has its message given up; the others' messages go.
+#[tokio::test]
+async fn test_flush_outbox_refused_recipient_copies_hold_up_no_other() {
+    let s = Setup::new(false);
+    let store = Arc::new(crate::store::FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        crate::store::Fault::None,
+    ));
+    let (mut app, _) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let document = |name: &str, origin: &str| {
+        let key = identity(name);
+        let body = pubky_dispatch_core::records::IdentityBody::first(
+            key.public(),
+            key.signer_id(),
+            Inbox::new(origin, [3; 32]),
+            pubky_dispatch_core::records::IdentityPolicy::default(),
+        );
+        pubky_dispatch_core::records::IdentityDoc::sign(key.key(), body).unwrap()
+    };
+    let [carol, dave] = ["carol", "dave"].map(|name| identity(name).public());
+    s.w.homeserver
+        .publish(&document("carol", "https://one.example"))
+        .unwrap();
+    app.peer_identity(&carol, false).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver
+        .publish(&document("carol", "https://two.example"))
+        .unwrap();
+    s.w.homeserver
+        .publish(&document("dave", "https://one.example"))
+        .unwrap();
+    let ids = queue_to(&s, &mut app, &[carol, dave, s.w.bob.public()]).await;
+    app.take_events();
+    store.refuse_puts_as_too_large(Some(crate::app::state::key::ident_doc(&dave).as_bytes()));
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.queued, ids[..1], "{report:?}");
+    assert_eq!(report.undelivered, ids[1..2], "{report:?}");
+    assert_eq!(report.done, ids[2..], "{report:?}");
+    assert!(
+        app.take_events().iter().any(
+            |e| matches!(e, AppEvent::PeerEquivocation { identity, .. } if *identity == carol)
+        )
+    );
+    // One known to equivocate isn't read again.
+    let reads = s.reads_of(&carol);
+    app.flush_outbox().await.unwrap();
+    assert_eq!(s.reads_of(&carol), reads);
+}
+
+/// `name`'s `identity.json` at `version`, naming a Dispatch at `origin`.
+fn document(name: &str, version: u64, origin: &str) -> pubky_dispatch_core::records::IdentityDoc {
+    let key = identity(name);
+    let mut body = pubky_dispatch_core::records::IdentityBody::first(
+        key.public(),
+        key.signer_id(),
+        Inbox::new(origin, [3; 32]),
+        pubky_dispatch_core::records::IdentityPolicy::default(),
+    );
+    body.version = version;
+    pubky_dispatch_core::records::IdentityDoc::sign(key.key(), body).unwrap()
+}
+
+/// The version of `pubky`'s `identity.json` the app holds, and when it was last read.
+async fn held_of(app: &App, pubky: &[u8; 32]) -> Option<(u64, Option<u64>)> {
+    let reader = app.reader();
+    let (doc, reads) = crate::app::identity::held_copy(&reader, pubky)
+        .await
+        .unwrap()?;
+    Some((doc.version(), reads.latest()))
+}
+
+/// Look up `recipient` without the app, and return what was read.
+async fn look_up(app: &mut App, recipient: &[u8; 32]) -> crate::app::RecipientCopy {
+    let lookup = app.recipient_lookup(recipient).await.unwrap();
+    lookup.expect("due").read().await
+}
+
+/// While a recipient's Homeserver doesn't answer, the app sends, reads and queues. The flush
+/// that takes the answer reads that recipient no more, but one whose message was queued
+/// meanwhile. The failed read counts only while the caller holds it.
+#[tokio::test]
+async fn test_recipient_lookup_leaves_the_app_free() {
+    let s = Setup::new(false);
+    let (mut app, latent) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| identity(name).public());
+    let mut ids = queue_to(&s, &mut app, &[carol]).await;
+    *latent.hangs.lock().unwrap() = Some(carol);
+    let lookup = app.recipient_lookup(&carol).await.unwrap().unwrap();
+    assert_eq!(format!("{lookup:?}"), "RecipientLookup");
+    let reading = tokio::spawn(lookup.read());
+    while s.reads_of(&carol) == 0 {
+        tokio::task::yield_now().await;
+    }
+    let (_, sent) = app.send(note_to_bob(&s, "meanwhile")).await.unwrap();
+    assert!(
+        matches!(sent, crate::app::Delivery::Accepted { .. }),
+        "{sent:?}"
+    );
+    app.receive(None).await.unwrap();
+    ids.extend(queue_to(&s, &mut app, &[dave]).await);
+    assert_eq!(s.reads_of(&carol), 1);
+    assert!(!reading.is_finished());
+    *latent.hangs.lock().unwrap() = None;
+    let copy = reading.await.unwrap();
+    assert_eq!(format!("{copy:?}"), "RecipientCopy");
+    let unread = app.take_recipient(copy).await.unwrap();
+    app.flush_outbox().await.unwrap();
+    assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [1, 1]);
+    assert_eq!(tries(&app, &ids).await, [1, 1]);
+    // The flush's own reads leave it standing.
+    app.flush_message(&ids[0]).await.unwrap();
+    assert_eq!(s.reads_of(&carol), 1);
+    drop(unread);
+    app.flush_message(&ids[0]).await.unwrap();
+    assert_eq!(s.reads_of(&carol), 2);
+}
+
+/// A flush that asks no Homeserver tries what it can, however many messages before those need
+/// a lookup, and leaves these to the host in order, with those to a recipient the host is
+/// asking already. They keep no pass open, and a try the host makes in a pass is their one in
+/// it. A held one is neither tried nor left, and a flush that only goes on with the deliveries
+/// of the own `identity.json` leaves nothing.
+#[tokio::test]
+async fn test_flush_outbox_apart_leaves_whom_it_would_look_up() {
+    let s = Setup::new(false);
+    let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    let [carol, dave, erin] = ["carol", "dave", "erin"].map(|name| identity(name).public());
+    app.hold_queued(&dave).await.unwrap();
+    let to = [
+        carol, carol, erin, carol, erin, dave, bob, bob, bob, bob, bob,
+    ];
+    let ids = queue_to(&s, &mut app, &to).await;
+    let nobody = std::collections::BTreeSet::new();
+    let left = |report: &crate::app::OutboxReport| -> Vec<_> {
+        let apart = report.apart.iter();
+        apart.map(|d| (d.msg_id.clone(), d.to, d.tries)).collect()
+    };
+    let expected: Vec<_> = (0..5).map(|n| (ids[n].clone(), to[n], 0)).collect();
+    let first = app.flush_outbox_apart(&nobody).await.unwrap();
+    assert_eq!((&first.done[..], first.more), (&ids[6..10], true));
+    assert_eq!(left(&first), expected);
+    // Tried by the host while the pass is under way: not again in it.
+    let copy = look_up(&mut app, &carol).await;
+    let looked_up = app.take_recipient(copy).await.unwrap();
+    app.flush_message(&ids[0]).await.unwrap();
+    drop(looked_up);
+    let second = app.flush_outbox_apart(&nobody).await.unwrap();
+    assert_eq!((&second.done[..], second.more), (&ids[10..], false));
+    assert_eq!(left(&second), expected[1..]);
+    assert_eq!([carol, dave, erin].map(|p| s.reads_of(&p)), [1, 0, 0]);
+    assert_eq!(tries(&app, &ids[..6]).await, [1, 0, 0, 0, 0, 0]);
+    let one = app.outbox_delivery(&ids[0]).await.unwrap().unwrap();
+    assert!(one.unreached && !one.waits, "{one:?}");
+    assert!(app.outbox_delivery(&ids[5]).await.unwrap().unwrap().waits);
+    assert_eq!(app.outbox_delivery(&ids[6]).await.unwrap(), None);
+
+    let again = queue_to(&s, &mut app, &[bob]).await;
+    let busy = app.flush_outbox_apart(&[bob].into()).await.unwrap();
+    assert_eq!((busy.done.len(), busy.apart.len()), (0, 6));
+    assert!(busy.apart.iter().any(|d| d.msg_id == again[0]));
+    let mut tx = app.tx().unwrap();
+    let own_version = app.state.own_doc.version();
+    let going_on = json!({
+        "version": own_version, "removed": [], "closed": [], "owed": [""], "untried": 1,
+    });
+    tx.put("peers_doc", &going_on).unwrap();
+    app.commit(tx).await.unwrap();
+    let peers = app.flush_outbox_apart(&nobody).await.unwrap();
+    assert_eq!((peers.done.len(), peers.apart.len()), (0, 0));
+}
+
+/// A message whose recipient's copy is due to be read by the time its turn comes, the try before
+/// it having taken long, is left to the host as well.
+#[tokio::test]
+async fn test_flush_outbox_apart_leaves_a_recipient_whose_copy_grew_old_meanwhile() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, _) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let (bob, carol) = (s.w.bob.public(), identity("carol").public());
+    s.slow_failing_counterparty(&app, &store, "carol", 0).await;
+    app.peer_identity(&carol, false).await.unwrap();
+    s.w.clock.advance_ms(5_000);
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS - 5_500);
+    let ids = queue_to(&s, &mut app, &[bob, carol]).await;
+    s.slow_peer(1_000);
+    let reads = s.reads_of(&carol);
+    let nobody = std::collections::BTreeSet::new();
+    let report = app.flush_outbox_apart(&nobody).await.unwrap();
+    assert_eq!((&report.done[..], report.more), (&ids[..1], false));
+    assert_eq!(report.queued, ids[1..]);
+    assert!(report.apart.iter().map(|d| &d.msg_id).eq(&ids[1..]));
+    assert_eq!(tries(&app, &ids[1..]).await, [0]);
+    assert_eq!(s.reads_of(&carol), reads);
+}
+
+/// A payee's document looked up just now, whose Homeserver didn't answer, isn't asked for again
+/// while the answer is held, also not for its app records.
+#[tokio::test]
+async fn test_identity_of_asks_for_nobody_just_looked_up() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let bob = s.w.bob.public();
+    app.identity_of(&bob, false).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    let copy = look_up(&mut app, &bob).await;
+    let looked_up = app.take_recipient(copy).await.unwrap();
+    let reads = s.reads_of(&bob);
+    let held = app.identity_of(&bob, true).await.unwrap();
+    assert_eq!(held.homeserver, crate::app::HomeserverCopy::Unavailable);
+    assert_eq!(s.reads_of(&bob), reads);
+    drop(looked_up);
+    app.identity_of(&bob, true).await.unwrap();
+    assert_eq!(s.reads_of(&bob), reads + 1);
+}
+
+/// A copy taken late, after a reload too, replaces no newer one, whose version stays the
+/// floor. One the app holds nothing newer than counts from when its read began.
+#[tokio::test]
+async fn test_recipient_lookup_taken_late_keeps_the_newer_copy() {
+    let s = Setup::new(false);
+    let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let (mut app, _) = s.join_latent(Arc::clone(&store)).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| identity(name).public());
+    let publish = |doc| s.w.homeserver.publish(&doc).unwrap();
+    publish(document("carol", 1, "https://one.example"));
+    publish(document("dave", 1, "https://one.example"));
+    let first = look_up(&mut app, &carol).await;
+    let second = [
+        look_up(&mut app, &carol).await,
+        look_up(&mut app, &dave).await,
+    ];
+    let began = s.w.clock.now_ms();
+    s.w.clock.advance_ms(1_000);
+    publish(document("carol", 2, "https://two.example"));
+    app.peer_identity(&carol, false).await.unwrap();
+    let newer = held_of(&app, &carol).await;
+    assert_eq!(newer, Some((2, Some(began + 1_000))));
+    let _ = app.take_recipient(first).await.unwrap();
+    assert_eq!(held_of(&app, &carol).await, newer);
+    drop(app);
+    let (mut app, _) = s.load_latent(store).await;
+    s.w.clock.set_ms(began + crate::app::DOC_CACHE_MS - 1);
+    for copy in second {
+        let _ = app.take_recipient(copy).await.unwrap();
+    }
+    assert_eq!(held_of(&app, &carol).await, newer);
+    assert_eq!(held_of(&app, &dave).await, Some((1, Some(began))));
+    app.peer_identity(&dave, false).await.unwrap();
+    assert_eq!(s.reads_of(&dave), 1);
+    s.w.clock.advance_ms(1);
+    app.peer_identity(&dave, false).await.unwrap();
+    assert_eq!(s.reads_of(&dave), 2);
+}
+
+/// A failed read stands for one the app would make now for as long as a copy read with it
+/// would, and not at all once the app holds a fresh copy.
+#[tokio::test]
+async fn test_recipient_lookup_failed_long_ago_or_read_since_is_made_again() {
+    let s = Setup::new(false);
+    let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| identity(name).public());
+    let carols = look_up(&mut app, &carol).await;
+    let daves = look_up(&mut app, &dave).await;
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS - 1);
+    s.w.homeserver
+        .publish(&document("dave", 1, "https://one.example"))
+        .unwrap();
+    app.peer_identity(&dave, false).await.unwrap();
+    assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [1, 2]);
+    let _carol = app.take_recipient(carols).await.unwrap();
+    let _dave = app.take_recipient(daves).await.unwrap();
+    app.peer_identity(&carol, false).await.unwrap_err();
+    app.peer_identity(&dave, true).await.unwrap();
+    assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [1, 3]);
+    s.w.clock.advance_ms(1);
+    app.peer_identity(&carol, false).await.unwrap_err();
+    assert_eq!(s.reads_of(&carol), 2);
+}
+
+/// A message to a recipient written to before, looked up without the app while its Homeserver
+/// didn't answer: its try finds the recipient away, though nothing else was asked meanwhile
+/// and the recipient's Dispatch answers on the copy held.
+#[tokio::test]
+async fn test_recipient_lookup_that_failed_marks_the_message_it_was_for() {
+    let s = Setup::new(false);
+    let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    s.peer.set_staged(true);
+    let ids = queue_to(&s, &mut app, &[bob]).await;
+    let requests = s.router.log().len();
+    let nobody = std::collections::BTreeSet::new();
+    let left = app.flush_outbox_apart(&nobody).await.unwrap().apart;
+    assert!(left.len() == 1 && !left[0].unreached, "{left:?}");
+    let copy = look_up(&mut app, &bob).await;
+    let looked_up = app.take_recipient(copy).await.unwrap();
+    app.flush_message(&ids[0]).await.unwrap();
+    drop(looked_up);
+    let owed = app.outbox_delivery(&ids[0]).await.unwrap().unwrap();
+    assert!(owed.unreached && owed.tries == 1, "{owed:?}");
+    assert_eq!(s.sent_since(requests), Vec::<String>::new());
+    assert!(s.router.log().len() > requests);
+}
+
+/// A lookup that read a document says its recipient is there, also when the copy is older than
+/// the one held, so the next send reads again, and when one that failed before it is held too.
+#[tokio::test]
+async fn test_recipient_lookup_that_read_a_copy_marks_no_message() {
+    for failed_before in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
+        let carol = identity("carol").public();
+        let publish = |version| {
+            let doc = document("carol", version, "https://one.example");
+            s.w.homeserver.publish(&doc).unwrap();
+        };
+        publish(2);
+        app.peer_identity(&carol, false).await.unwrap();
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        let ids = queue_to(&s, &mut app, &[carol]).await;
+        s.w.homeserver.set_down(true);
+        let failed = look_up(&mut app, &carol).await;
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(1);
+        publish(1);
+        let read = look_up(&mut app, &carol).await;
+        let mut held = vec![app.take_recipient(read).await.unwrap()];
+        if failed_before {
+            held.push(app.take_recipient(failed).await.unwrap());
+        }
+        let reads = s.reads_of(&carol);
+        app.flush_message(&ids[0]).await.unwrap();
+        drop(held);
+        let owed = app.outbox_delivery(&ids[0]).await.unwrap().unwrap();
+        assert!(!owed.unreached && owed.tries == 1, "{owed:?}");
+        assert!(s.reads_of(&carol) > reads);
+    }
+}
+
+/// While the answer to a lookup is held, no other lookup asks for the same recipient, also
+/// where the app couldn't take the copy, so a host that looks up until nobody is left ends.
+#[tokio::test]
+async fn test_recipient_lookup_asks_for_nobody_twice_while_held() {
+    let s = Setup::new(false);
+    let store = Arc::new(crate::store::FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        crate::store::Fault::None,
+    ));
+    let (mut app, _) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let [carol, dave] = ["carol", "dave"].map(|name| identity(name).public());
+    s.w.homeserver
+        .publish(&document("dave", 1, "https://one.example"))
+        .unwrap();
+    store.refuse_puts_as_too_large(Some(crate::app::state::key::ident_doc(&dave).as_bytes()));
+    let mut held = Vec::new();
+    for pubky in [carol, dave] {
+        let copy = look_up(&mut app, &pubky).await;
+        held.push(app.take_recipient(copy).await.unwrap());
+    }
+    for asked in [true, false] {
+        for pubky in [carol, dave] {
+            let again = app.recipient_lookup(&pubky).await.unwrap();
+            assert_eq!(again.is_none(), asked);
+        }
+        held.clear();
+    }
+}
+
+/// No copy is taken of an identity that equivocated meanwhile, nor by an app stopped
+/// meanwhile, which looks up nobody either.
+#[tokio::test]
+async fn test_recipient_lookup_leaves_equivocating_and_stopped_alone() {
+    let s = Setup::new(false);
+    let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| identity(name).public());
+    let publish = |doc| s.w.homeserver.publish(&doc).unwrap();
+    publish(document("carol", 2, "https://one.example"));
+    publish(document("dave", 1, "https://one.example"));
+    let carols = look_up(&mut app, &carol).await;
+    let daves = look_up(&mut app, &dave).await;
+    publish(document("carol", 1, "https://one.example"));
+    app.peer_identity(&carol, true).await.unwrap();
+    publish(document("carol", 1, "https://two.example"));
+    app.peer_identity(&carol, true).await.unwrap_err();
+    let held = held_of(&app, &carol).await;
+    let _ = app.take_recipient(carols).await.unwrap();
+    assert_eq!(held_of(&app, &carol).await, held);
+    let nobody = app.recipient_lookup(&carol).await.unwrap();
+    assert!(nobody.is_none(), "{nobody:?}");
+    app.raise_rollback("sample", "a rule").await.unwrap();
+    let stopped = AppError::Refused(crate::app::Refusal::Stopped);
+    assert_eq!(app.take_recipient(daves).await.unwrap_err(), stopped);
+    assert_eq!(held_of(&app, &dave).await, None);
+    let refused = app.recipient_lookup(&dave).await;
+    assert_eq!(refused.unwrap_err(), stopped);
+}
+
+/// A lookup dropped before or during its read changes nothing, and one whose app's own
+/// Dispatch doesn't answer the check before a send reads nobody.
+#[tokio::test]
+async fn test_recipient_lookup_dropped_changes_nothing() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, latent) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let carol = identity("carol").public();
+    queue_to(&s, &mut app, &[carol]).await;
+    *latent.hangs.lock().unwrap() = Some(carol);
+    let unread = app.recipient_lookup(&carol).await.unwrap();
+    let lookup = app.recipient_lookup(&carol).await.unwrap().unwrap();
+    let before = snapshot(&app, &store);
+    drop(unread);
+    assert_eq!(s.reads_of(&carol), 0);
+    let mut read = Box::pin(lookup.read());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(read.as_mut().poll(&mut cx).is_pending());
+    drop(read);
+    *latent.hangs.lock().unwrap() = None;
+    assert_eq!(snapshot(&app, &store), before);
+    app.flush_outbox().await.unwrap();
+    assert_eq!(s.reads_of(&carol), 2);
+    drop(app);
+    // Loaded again, the app looks at its own entry before it sends anything.
+    let (mut app, _) = s.load_latent(store).await;
+    let down = SlowFailing {
+        clock: Arc::clone(&s.w.clock),
+        ms: 0,
+    };
+    s.router.add(ORIGIN, Arc::new(down) as Arc<dyn Transport>);
+    let nobody = app.recipient_lookup(&carol).await.unwrap();
+    assert!(nobody.is_none(), "{nobody:?}");
+}
+
 #[tokio::test]
 async fn test_flush_message_past_its_time_budget_writes_its_record_job_in_the_same_try() {
     // Bob's Dispatch takes 25 s to answer: the message is accepted past the call's budget, and
@@ -2355,6 +3234,373 @@ async fn test_flush_outbox_while_more_stops_after_one_pass() {
     }
     assert_eq!(flushes, 2);
     assert_eq!(tries(&app, &ids).await, [1; 6]);
+}
+
+/// Ten messages to a counterparty whose Dispatch fails each request, and a pass over them under
+/// way that has tried four. With `second` it is the second one over the first nine: the tenth
+/// was queued since, and went first.
+async fn failing_pass(s: &Setup, second: bool) -> (App, Vec<String>) {
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, _) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let carol = s.slow_failing_counterparty(&app, &store, "carol", 0).await;
+    let mut ids = Vec::new();
+    let earlier = if second { 9 } else { 10 };
+    ids.extend(queue_to(s, &mut app, &[carol; 10][..earlier]).await);
+    if second {
+        s.flush_while_more(&mut app).await;
+    }
+    ids.extend(queue_to(s, &mut app, &[carol; 10][earlier..]).await);
+    assert!(app.flush_outbox().await.unwrap().more);
+    let tried = if second {
+        [2, 2, 2, 1, 1, 1, 1, 1, 1, 1]
+    } else {
+        [1, 1, 1, 1, 0, 0, 0, 0, 0, 0]
+    };
+    assert_eq!(tries(&app, &ids).await, tried);
+    (app, ids)
+}
+
+/// The tries of the messages of [`failing_pass`] once that pass is over.
+fn tried_once_more(second: bool) -> [u64; 10] {
+    let mut tries = [1; 10];
+    if second {
+        tries[..9].fill(2);
+    }
+    tries
+}
+
+/// A message queued while a pass over others that keep failing is under way goes before each of
+/// them that was tried, and after the older ones that weren't. The pass still tries each of the others once, and ends.
+#[tokio::test]
+async fn test_flush_outbox_tries_a_new_message_before_those_that_keep_failing() {
+    for second in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, ids) = failing_pass(&s, second).await;
+        let new = queue_to(&s, &mut app, &[s.w.bob.public()]).await;
+        if !second {
+            // Six of the others were never tried either, and are older.
+            assert_eq!(app.flush_outbox().await.unwrap().done, [""; 0]);
+        }
+        let report = app.flush_outbox().await.unwrap();
+        assert_eq!(report.done, new, "{second}");
+        // The first pass ends with it.
+        assert_eq!(report.more, second);
+        if second {
+            s.flush_while_more(&mut app).await;
+        }
+        assert_eq!(tries(&app, &ids).await, tried_once_more(second));
+    }
+}
+
+/// A pass with none of the others left to try is still under way: a new message goes with it.
+#[tokio::test]
+async fn test_flush_outbox_tries_a_new_message_in_a_pass_with_nothing_else_left() {
+    let s = Setup::new(false);
+    let (mut app, ids) = failing_pass(&s, true).await;
+    for (id, tries) in ids.iter().zip(tries(&app, &ids).await) {
+        if tries == 1 && *id != ids[9] {
+            assert!(app.withdraw_message("sample", id).await.unwrap());
+        }
+    }
+    let new = queue_to(&s, &mut app, &[s.w.bob.public()]).await;
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.done, new);
+    assert!(!report.more);
+}
+
+/// New messages that fail take each one try before the others, and hold them up no further:
+/// the pass ends with each of them all tried once.
+#[tokio::test]
+async fn test_flush_outbox_new_messages_that_fail_leave_the_pass_to_the_others() {
+    for second in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, ids) = failing_pass(&s, second).await;
+        let before = tries(&app, &ids).await;
+        let new = queue_to(&s, &mut app, &[identity("carol").public(); 5]).await;
+        // The new ones go by their place in the queue, after those the pass hasn't tried yet
+        // either.
+        let first = ids.iter().zip(&before).filter(|(_, tries)| **tries == 0);
+        let mut first: Vec<_> = first.map(|(id, _)| id.clone()).collect();
+        first.extend(new.clone());
+        assert!(app.flush_outbox().await.unwrap().more);
+        let tried = tries(&app, &first).await;
+        assert_eq!(tried.iter().sum::<u64>(), 4);
+        assert_eq!(tried[..4], [1; 4]);
+        s.flush_while_more(&mut app).await;
+        assert_eq!(tries(&app, &ids).await, tried_once_more(second));
+        assert_eq!(tries(&app, &new).await, [1; 5], "{second}");
+    }
+}
+
+/// Many new messages queued at once after a pass, as when a set shared with every contact
+/// changes, are the next pass's first: they go in queue order, each tried once in the pass,
+/// and the earlier ones after them.
+#[tokio::test]
+async fn test_flush_outbox_many_new_messages_keep_the_order_of_the_queue() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    s.peer.set_staged(true);
+    let bob = s.w.bob.public();
+    let earlier = queue_to(&s, &mut app, &[bob; 6]).await;
+    s.flush_while_more(&mut app).await;
+    let new = queue_to(&s, &mut app, &[bob; 50]).await;
+    let all = [&new[..], &earlier[..]].concat();
+    for flushes in 1..=14 {
+        let more = app.flush_outbox().await.unwrap().more;
+        assert_eq!(more, flushes < 14);
+        let expected = (0..all.len()).map(|n| u64::from(n < flushes * 4) + u64::from(n >= 50));
+        assert_eq!(tries(&app, &all).await, expected.collect::<Vec<_>>());
+    }
+}
+
+/// The network of the app: its own Dispatch, bob's and every Homeserver answer, or nothing
+/// does.
+fn network(s: &Setup, up: bool) {
+    s.w.homeserver.set_down(!up);
+    for (origin, dispatch) in [
+        (ORIGIN, Arc::clone(&s.gate) as Arc<dyn Transport>),
+        (PEER_ORIGIN, s.peer.transport()),
+    ] {
+        let down = SlowFailing {
+            clock: Arc::clone(&s.w.clock),
+            ms: 0,
+        };
+        s.router
+            .add(origin, if up { dispatch } else { Arc::new(down) });
+    }
+}
+
+/// A message queued again counts as never tried, whether the outbox still holds it for its
+/// record job or only the sent copy is left: it goes before those a pass keeps failing on.
+#[tokio::test]
+async fn test_flush_outbox_tries_a_message_queued_again_as_a_new_one() {
+    let s = Setup::new(false);
+    let (mut app, _) = failing_pass(&s, true).await;
+    let (sent, _) = app.send(note_to_bob(&s, "sent")).await.unwrap();
+    let lost = s.lose_answers();
+    let mut message = note_to_bob(&s, "with a job");
+    message.record = Some(crate::app::RecordJob {
+        target: RecordTarget::new(items(), b"n1"),
+        tag: b"sent".to_vec(),
+    });
+    let (owed, _) = app.send(message).await.unwrap();
+    lost.found();
+    assert!(app.outbox_record(&owed).await.is_some());
+    // The copy of `sent` is queued now, after `owed`.
+    s.w.clock.advance_ms(1);
+    let before = s.peer.received().len();
+    for id in [&owed, &sent] {
+        app.queue_again(id).await.unwrap();
+        assert!(matches!(
+            app.delivery(id).await.unwrap(),
+            Some(crate::app::Delivery::Queued {
+                tries: 0,
+                last_error: None,
+                ..
+            })
+        ));
+    }
+    app.flush_outbox().await.unwrap();
+    assert_eq!(s.peer.received()[before..], [owed, sent]);
+}
+
+/// Four recipients whose Homeserver doesn't answer, each read taking 3.6 s, and messages to them
+/// older than one to another that was tried as well. All were written to before, so nothing
+/// but their Homeservers is asked. From the pass after the one that finds them away, a flush
+/// tries the other message first and waits for none of the four.
+#[tokio::test]
+async fn test_flush_outbox_waits_for_no_recipient_that_cant_be_read() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, latent) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let mut away = Vec::new();
+    for name in ["carol", "dave", "erin", "frank"] {
+        away.push(s.slow_failing_counterparty(&app, &store, name, 0).await);
+    }
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.peer.set_staged(true);
+    let mut ids = queue_to(&s, &mut app, &away).await;
+    ids.extend(queue_to(&s, &mut app, &[bob]).await);
+    s.flush_while_more(&mut app).await;
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    for pubky in &away {
+        s.w.homeserver
+            .remove(*pubky, pubky_dispatch_core::records::IDENTITY_PATH);
+        latent.ms.lock().unwrap().insert(*pubky, 3_600);
+    }
+    let requests = s.router.log().len();
+    let started = s.w.clock.now_ms();
+    assert!(app.flush_outbox().await.unwrap().more);
+    assert_eq!(tries(&app, &ids).await, [2, 2, 2, 2, 1]);
+    assert_eq!(s.w.clock.now_ms() - started, 3_600);
+    assert_eq!(s.sent_since(requests), Vec::<String>::new());
+    assert!(!app.flush_outbox().await.unwrap().more);
+    s.peer.set_staged(false);
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!((&report.done[..], report.more), (&ids[4..], true));
+    assert_eq!(tries(&app, &ids[..4]).await, [2; 4]);
+    assert_eq!(s.w.clock.now_ms() - started, 3_600);
+    assert!(!app.flush_outbox().await.unwrap().more);
+    assert_eq!(tries(&app, &ids[..4]).await, [3; 4]);
+    assert_eq!(s.w.clock.now_ms() - started, 2 * 3_600);
+}
+
+/// The messages an app tried while it was offline itself, one to a recipient that can't be
+/// reached either: the first flush once it is back looks up both kinds, and all but that one
+/// go in the first pass.
+#[tokio::test]
+async fn test_flush_outbox_after_an_outage_sends_every_message_that_can_go() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, latent) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let carol = s.slow_failing_counterparty(&app, &store, "carol", 0).await;
+    let (first, _) = app.send(note_to(carol, "first")).await.unwrap();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    network(&s, false);
+    let mut ids = vec![first];
+    ids.extend(queue_to(&s, &mut app, &[s.w.bob.public(); 5]).await);
+    s.flush_while_more(&mut app).await;
+    assert_eq!(tries(&app, &ids).await, [2, 1, 1, 1, 1, 1]);
+    network(&s, true);
+    s.w.homeserver
+        .remove(carol, pubky_dispatch_core::records::IDENTITY_PATH);
+    latent.ms.lock().unwrap().insert(carol, 3_600);
+    let started = s.w.clock.now_ms();
+    assert_eq!(s.flush_all(&mut app, 2).await, ids[1..]);
+    assert_eq!(tries(&app, &ids[..1]).await, [3]);
+    assert_eq!(s.w.clock.now_ms() - started, 3_600);
+}
+
+/// The order of a pass over new messages, some that keep failing and some to recipients that
+/// can't be read: no flush tries one of the last kind with others, and the pass ends with each
+/// message tried once. A recipient that can be read again goes with the others in the pass
+/// after.
+#[tokio::test]
+async fn test_flush_outbox_pass_over_a_mix_ends_with_each_message_tried_once() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, _) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let [dave, erin] = ["dave", "erin"].map(|name| identity(name).public());
+    let carol = s.slow_failing_counterparty(&app, &store, "carol", 0).await;
+    let bob = s.w.bob.public();
+    // The copy held of bob routes his message, and he counts as one that can't be read.
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    let path = pubky_dispatch_core::records::IDENTITY_PATH;
+    let published = s.w.homeserver.file(bob, path).unwrap();
+    s.w.homeserver.remove(bob, path);
+    s.peer.set_staged(true);
+    let earlier = queue_to(&s, &mut app, &[dave, carol, bob, erin, carol]).await;
+    s.flush_while_more(&mut app).await;
+    let new = queue_to(&s, &mut app, &[carol; 5]).await;
+    let all = [&new[..], &earlier[..]].concat();
+    let passes: [&[&[usize]]; 3] = [
+        &[&[0, 1, 2, 3], &[4, 6, 9], &[5, 7, 8]],
+        // Bob can be read again from here on, which his try shows.
+        &[&[6, 9, 0, 1], &[2, 3, 4], &[5, 7, 8]],
+        &[&[6, 7, 9, 0], &[1, 2, 3, 4], &[5, 8]],
+    ];
+    let mut expected = [0, 0, 0, 0, 0, 1, 1, 1, 1, 1];
+    for (n, flushes) in passes.iter().enumerate() {
+        if n == 1 {
+            s.w.homeserver.put(bob, path, published.clone());
+        }
+        for (at, tried) in flushes.iter().enumerate() {
+            let more = app.flush_outbox().await.unwrap().more;
+            assert_eq!(more, at + 1 < flushes.len());
+            tried.iter().for_each(|n| expected[*n] += 1);
+            assert_eq!(tries(&app, &all).await, expected, "{n} {at}");
+        }
+    }
+}
+
+/// A store an earlier version wrote, its pass kept as the last and the first message tried and
+/// its messages without the pass that tried them: the pass begins again, and ends.
+#[tokio::test]
+async fn test_flush_outbox_begins_the_pass_of_an_earlier_version_again() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    s.peer.set_staged(true);
+    let ids = queue_to(&s, &mut app, &[s.w.bob.public(); 6]).await;
+    app.flush_outbox().await.unwrap();
+    let mut tx = app.tx().unwrap();
+    for id in &ids {
+        let key = format!("out/{id}");
+        let mut item: Map<String, serde_json::Value> =
+            app.reader().get(&key).await.unwrap().unwrap();
+        item.remove("pass");
+        tx.put(&key, &item).unwrap();
+    }
+    let next = json!({"last": [2, ids[3]], "pass_first": [1, ids[0]], "open": true});
+    tx.put("outnext", &next).unwrap();
+    app.commit(tx).await.unwrap();
+    assert_eq!(tries(&app, &ids).await, [1, 1, 1, 1, 0, 0]);
+    assert!(app.flush_outbox().await.unwrap().more);
+    assert!(!app.flush_outbox().await.unwrap().more);
+    assert_eq!(tries(&app, &ids).await, [2, 2, 2, 2, 1, 1]);
+}
+
+/// A flush cut short while it sends, as by the end of the process, leaves the message to the
+/// same pass, which the next flush goes on with: it tries none the pass tried before.
+#[tokio::test]
+async fn test_flush_outbox_tries_a_message_cut_short_again_in_its_pass() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let mut app = s
+        .join_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let carol = s.slow_failing_counterparty(&app, &store, "carol", 0).await;
+    let failing = queue_to(&s, &mut app, &[carol]).await;
+    let ids = queue_to(&s, &mut app, &[s.w.bob.public()]).await;
+    let gate = Gate::over(s.peer.transport());
+    gate.set(|mode| mode.paused = true);
+    s.router
+        .add(PEER_ORIGIN, Arc::clone(&gate) as Arc<dyn Transport>);
+    {
+        let mut flush = Box::pin(app.flush_outbox());
+        let mut cx = Context::from_waker(Waker::noop());
+        for _ in 0..100 {
+            assert!(flush.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+    gate.set(|mode| mode.paused = false);
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.done, ids);
+    assert!(!report.more);
+    assert_eq!(tries(&app, &failing).await, [1]);
+}
+
+/// A message whose try ends for want of the service time counts no try, and still isn't taken
+/// for one never tried: a host that flushes while a flush says more ends.
+#[tokio::test]
+async fn test_flush_outbox_without_the_service_time_ends_its_pass() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let mut ids = Vec::new();
+    for n in 0..6 {
+        s.w.clock.advance_ms(1);
+        let signed = app.sign_message(note_to_bob(&s, &format!("n{n}"))).unwrap();
+        ids.push(app.queue_stored(signed.plaintext()).await.unwrap());
+    }
+    s.w.clock
+        .advance_ms(crate::app::provider::FRESH_SERVICE_TIME_MS + 1);
+    let down = SlowFailing {
+        clock: Arc::clone(&s.w.clock),
+        ms: 0,
+    };
+    s.router.add(ORIGIN, Arc::new(down) as Arc<dyn Transport>);
+    assert_eq!(s.flush_while_more(&mut app).await, 2);
+    assert_eq!(tries(&app, &ids).await, [0; 6]);
 }
 
 // -------------------------------------------------------------------------------------

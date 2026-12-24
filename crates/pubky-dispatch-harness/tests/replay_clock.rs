@@ -1,12 +1,14 @@
 //! Restored delivery deadlines while a lagging app prepares an append (Dispatch spec 11).
 #![allow(clippy::unwrap_used)]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pubky_dispatch_client::app::{App, AppConfig, OutgoingMessage};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{TestIdentity, TestProtocol};
+use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
+use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_core::records::{CLOCK_TOLERANCE_MS, DAY_MS};
 use pubky_dispatch_harness::parties::{Asking, NOTE_KIND, notes_protocol};
 use pubky_dispatch_harness::{Backend, World};
@@ -21,6 +23,30 @@ struct Behind(Arc<TestClock>);
 impl Clock for Behind {
     fn now_ms(&self) -> u64 {
         self.0.now_ms() - DEVICE_LAG_MS
+    }
+}
+
+/// The app's transport, on which the first read of `of`'s directory takes `ms` of the clock:
+/// a step of a message's try after the try took its service time.
+struct SlowDirectory {
+    inner: Arc<dyn Transport>,
+    clock: Arc<TestClock>,
+    of: [u8; 32],
+    ms: Mutex<Option<u64>>,
+}
+
+impl Transport for SlowDirectory {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let directory = request.method == "GET"
+                && request.path_and_query.contains(&pubky_id(&self.of))
+                && request.path_and_query.ends_with("/directory");
+            let answer = self.inner.send(request).await;
+            if directory && let Some(ms) = self.ms.lock().unwrap().take() {
+                self.clock.advance_ms(ms);
+            }
+            answer
+        })
     }
 }
 
@@ -72,6 +98,13 @@ async fn prepare_at_deadline(world: &World, elapsed: u64) {
     drop(wallet);
     let mut env = world.app_env(Arc::new(MemoryStore::new()));
     env.clock = Arc::new(Behind(world.clock().clone()));
+    let directory = Arc::new(SlowDirectory {
+        inner: env.transport,
+        clock: world.clock().clone(),
+        of: bob.public(),
+        ms: Mutex::new(None),
+    });
+    env.transport = directory.clone();
     let mut restored = Box::pin(App::restore(
         env,
         wallet_protocol,
@@ -94,12 +127,11 @@ async fn prepare_at_deadline(world: &World, elapsed: u64) {
     let deadline = verified - CLOCK_TOLERANCE_MS + 30 * DAY_MS;
     world.advance_ms(deadline - 1 - world.now_ms());
     let reads = world.files().identity_reads(&bob.public());
-    world
-        .files()
-        .slow_reads(bob.public(), world.clock().clone(), elapsed);
+    *directory.ms.lock().unwrap() = Some(elapsed);
     let from = world.trace().lines.len();
     let report = Box::pin(restored.flush_outbox()).await.unwrap();
     assert_eq!(world.files().identity_reads(&bob.public()), reads + 1);
+    assert!(directory.ms.lock().unwrap().is_none());
     assert_eq!(world.now_ms(), deadline - 1 + elapsed);
     let appends = world.trace().lines[from..]
         .iter()
