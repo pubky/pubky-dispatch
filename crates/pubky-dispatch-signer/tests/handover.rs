@@ -4254,11 +4254,11 @@ async fn test_take_over_that_ends_deletes_its_one_time_key() {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum EndStops {
     /// The records couldn't say that it ended.
-    BeforeItIsKept,
+    EndNotKept,
     /// They say so, and the one-time key couldn't be deleted.
-    BeforeTheKey,
+    KeyNotDeleted,
     /// The one-time key is deleted, and the records couldn't be.
-    BeforeTheRecords,
+    RecordsNotDeleted,
 }
 
 #[tokio::test]
@@ -4266,9 +4266,9 @@ async fn test_take_over_that_ended_is_finished_after_a_stop() {
     let refused = |refusal: Refusal| SignerError::Refused(refusal);
     for cancelled in [false, true] {
         for stop in [
-            EndStops::BeforeItIsKept,
-            EndStops::BeforeTheKey,
-            EndStops::BeforeTheRecords,
+            EndStops::EndNotKept,
+            EndStops::KeyNotDeleted,
+            EndStops::RecordsNotDeleted,
         ] {
             let label = format!("{stop:?}, cancelled {cancelled}");
             let world = World::new();
@@ -4298,15 +4298,15 @@ async fn test_take_over_that_ended_is_finished_after_a_stop() {
             let before = snapshot(&world, &store.inner);
 
             let failure = match stop {
-                EndStops::BeforeItIsKept => {
+                EndStops::EndNotKept => {
                     store.fail_after(Some(0));
                     SignerError::Store(StoreError::Unavailable)
                 }
-                EndStops::BeforeTheKey => {
+                EndStops::KeyNotDeleted => {
                     *one_time.failing_deletes.lock().unwrap() = true;
                     one_time_key_locked()
                 }
-                EndStops::BeforeTheRecords => {
+                EndStops::RecordsNotDeleted => {
                     store.fail_after(Some(1));
                     SignerError::Store(StoreError::Unavailable)
                 }
@@ -4315,8 +4315,8 @@ async fn test_take_over_that_ended_is_finished_after_a_stop() {
             store.fail_after(None);
             *one_time.failing_deletes.lock().unwrap() = false;
             let kept = snapshot(&world, &store.inner);
-            assert_eq!(kept == before, stop == EndStops::BeforeItIsKept, "{label}");
-            let key_deleted = stop == EndStops::BeforeTheRecords;
+            assert_eq!(kept == before, stop == EndStops::EndNotKept, "{label}");
+            let key_deleted = stop == EndStops::RecordsNotDeleted;
             assert_eq!(one_time.is_empty(), key_deleted, "{label}");
 
             // Any other start shows the take-over still, and changes and sends nothing.
@@ -4366,7 +4366,7 @@ async fn test_take_over_that_ended_is_finished_after_a_stop() {
             // Only a take-over not known to have ended asks the Dispatch again.
             assert_eq!(resume().await.unwrap_err(), refused(end), "{label}");
             let asked = world.transport.requests().len() > requests;
-            assert_eq!(asked, stop == EndStops::BeforeItIsKept, "{label}");
+            assert_eq!(asked, stop == EndStops::EndNotKept, "{label}");
             assert!(one_time.is_empty(), "{label}");
             assert!(!holds_records(&store.inner).await, "{label}");
             assert!(!vault_holds(&vault), "{label}");
