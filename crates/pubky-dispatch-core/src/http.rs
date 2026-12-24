@@ -1016,6 +1016,26 @@ pub enum Uncompared {
     NotHosted,
 }
 
+/// Whether an answer is the conflict of a signer request that names another account than the
+/// one the service holds: `409 conflict` with no head and `current` exactly
+/// `{ "created": time }` (Dispatch account binding 1, Dispatch wire 7.1 "Creation conflicts").
+/// `head_present` is as in [`uncompared`].
+pub fn is_creation_conflict(
+    status: u16,
+    code: ErrorCode,
+    current: Option<&serde_json::Value>,
+    head_present: bool,
+) -> bool {
+    status == 409
+        && code == ErrorCode::Conflict
+        && !head_present
+        && current
+            .and_then(serde_json::Value::as_object)
+            .filter(|fields| fields.len() == 1)
+            .and_then(|fields| fields.get("created")?.as_str())
+            .is_some_and(|created| parse_created(created).is_ok())
+}
+
 /// The class of an answer that counts in no comparison of service times, `None` for one
 /// that counts (Dispatch wire 7.1 Timestamp): by the request it answers, `method` and
 /// `path_and_query` as sent and the body field the answer verifies with, and by the answer's
@@ -1048,19 +1068,7 @@ pub fn uncompared(
         return Some(Uncompared::BodyUnread);
     }
     match code {
-        Some(ErrorCode::Conflict)
-            if status == 409
-                && !head_present
-                && current
-                    .and_then(serde_json::Value::as_object)
-                    .is_some_and(|fields| {
-                        fields.len() == 1
-                            && fields
-                                .get("created")
-                                .and_then(serde_json::Value::as_str)
-                                .is_some_and(|created| parse_created(created).is_ok())
-                    }) =>
-        {
+        Some(code) if is_creation_conflict(status, code, current, head_present) => {
             Some(Uncompared::CreationConflict)
         }
         Some(ErrorCode::RecoveryRequired) if status == 503 => Some(Uncompared::Notice),

@@ -226,6 +226,8 @@ The signer can recover with the identity key alone, at the account's service or,
 
 - `Signer::restore_over_unusable` can recover an outstanding document delivery when its locally retained sealed backup also survives at the Homeserver. Show the usual record-loss confirmation. On `Refusal::FlowInProgress` keep the pending operation. After an interrupted replacement, reopen the same store and call `resume`.
 
+- When another install started a lost account of the identity again, the calls of a signer with records of the earlier account answer `SignerError::NotNamed`, with `Alert::ManagedByOtherInstall`, where they returned the service's `409 conflict`. `Signer::take_over_signing` signs here again over those records, and `Signer::restore_own` answers `NotNamed` and changes nothing. The conflict is still the error while the Homeserver shows no other signer or can't be read. No call takes it as a refusal of what was sent: a renewal, a full bundle, a removal or a provider loss stays pending. `ClientError::is_creation_conflict` tells it from any other. For that, `ClientError::Dispatch` has one more field, `head_present`: code that builds the variant adds it, and code that matches every field by name adds it or `..`.
+
 Hosts handling signer storage errors can offer the existing confirmed restore for `RecordsFault::Damaged`. It reports an invalid binding in the stored signer state. A failed store read or write retains its own error.
 
 ### Stores and backups
@@ -312,5 +314,5 @@ The service's store begins every transaction through a helper of its own, becaus
 
 ## Not yet covered by tests or measurements
 
-Some checks for write-lock ownership, recovery evidence and pending work still lack a test that fails when the individual check is removed. Large recovery transactions, slow connections and outbox operations that repeatedly scan and verify retained messages need measurements at realistic sizes. Cleanup remains in duplicated decision logic, test fixtures and host guidance.
+Some checks for write-lock ownership, recovery evidence and pending work still lack a test that fails when the individual check is removed. Large recovery transactions and slow connections need measurements at realistic sizes. Cleanup remains in duplicated decision logic, test fixtures and host guidance.
 

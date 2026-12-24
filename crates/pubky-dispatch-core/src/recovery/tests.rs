@@ -390,6 +390,44 @@ fn test_recovery_claim_attempt_with_a_proof_opens_at_the_proofs_time() {
 }
 
 #[test]
+fn test_recovery_claim_attempt_keeps_its_opening_time_through_later_uploads() {
+    // Whether an entry opened it, an upload without a proof, or one with it: a later upload that
+    // names it again, with another time in its proof, and adds others changes only its outcome.
+    let attempt = |id| entry(id, 0, attempt_kind(Some(NOW + 1)));
+    let mut proved = up(attempt(9), WALLET);
+    let mut shown = claim_with(vec![attempt_of(9, WALLET, Outcome::Open)]);
+    shown.attempts[0].opened_at = NOW - 500;
+    proved.proof = Some(proof_of(&shown, NOW - 500));
+    let by_upload = |uploaded| merge_claim(None, &[uploaded], NOW, 64).claim.unwrap();
+    for (held, opened_at) in [
+        (
+            claim_with(vec![attempt_of(9, WALLET, Outcome::Open)]),
+            NOW - 10_000,
+        ),
+        (by_upload(up(attempt(9), WALLET)), NOW),
+        (by_upload(proved), NOW - 500),
+    ] {
+        assert_eq!(held.attempts[0].opened_at, opened_at);
+        let mut shown = claim_with(vec![attempt_of(9, WALLET, Outcome::Done)]);
+        shown.attempts[0].opened_at = NOW - 700;
+        for kind in [EntryKind::Failed, done(Basis::Owner)] {
+            let mut again = up(attempt(9), WALLET);
+            let mut outcome = up(entry(9, 1, kind), WALLET);
+            for uploaded in [&mut again, &mut outcome] {
+                uploaded.proof = Some(proof_of(&shown, NOW - 700));
+            }
+            let uploaded = [again, outcome, up(attempt(8), PHONE)];
+            let claim = merge_claim(Some(&held), &uploaded, NOW + 1_000, 64)
+                .claim
+                .unwrap();
+            assert_eq!(claim.attempts.len(), 2);
+            assert!(!claim.attempts[0].outcome.unresolved());
+            assert_eq!(claim.attempts[0].opened_at, opened_at);
+        }
+    }
+}
+
+#[test]
 fn test_recovery_claim_attempt_on_a_free_claim_becomes_current() {
     let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Failed)]);
     assert_eq!(held.status(), ClaimStatus::Free);

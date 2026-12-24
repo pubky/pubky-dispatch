@@ -8,6 +8,7 @@ mod append_records;
 mod delivery_inventory;
 mod delivery_lifecycle;
 mod list_order;
+mod retained_copies;
 
 use std::sync::{Arc, Mutex};
 

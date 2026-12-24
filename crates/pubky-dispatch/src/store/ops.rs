@@ -1450,37 +1450,6 @@ pub(super) fn record_of(row: &sqlx::postgres::PgRow) -> Result<StoredRecord, Sto
     Ok(record)
 }
 
-/// The first `steps` entries of a claim, by step (Dispatch wire 7.4.8).
-pub(super) async fn claim_entries_before(
-    pool: &sqlx::PgPool,
-    id: &str,
-    claim_key: &[u8; 32],
-    steps: u64,
-) -> Result<Vec<StoredClaimEntry>, StoreError> {
-    let rows = sqlx::query(
-        "SELECT step, seq, op, proof FROM claim_entries \
-         WHERE account_id = $1 AND claim_key = $2 AND step < $3 ORDER BY step",
-    )
-    .bind(id)
-    .bind(claim_key.as_slice())
-    .bind(to_db(steps, "steps")?)
-    .fetch_all(pool)
-    .await
-    .map_err(db)?;
-    rows.iter()
-        .map(|row| {
-            let op: Vec<u8> = row.try_get("op")?;
-            let proof: Vec<u8> = row.try_get("proof")?;
-            Ok(StoredClaimEntry {
-                step: from_db(row.try_get("step")?, "step")?,
-                seq: from_db(row.try_get("seq")?, "seq")?,
-                op: decode_doc(&op, "claim entry")?,
-                proof: decode_doc(&proof, "claim entry proof")?,
-            })
-        })
-        .collect()
-}
-
 /// The first `steps` entries of a claim at one account lifetime, by step (Dispatch wire 7.4.8).
 /// `None` when the account no longer has that creation time, or `generation` is no longer
 /// in its sequence: a key change in place continues the sequence and its claims (Dispatch

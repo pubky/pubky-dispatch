@@ -76,23 +76,24 @@ impl AskedRenewal {
                 .cloned()
                 .collect()
         };
+        // By the names as signed, one this version doesn't know included, as
+        // [`Self::met_by`] and a reduction compare them (Dispatch wire 3.8 "Reductions").
+        let missing_permissions = |held: &AppCert, from: &AppCert| -> Vec<String> {
+            let held = &held.body().permissions;
+            from.body()
+                .permissions
+                .iter()
+                .filter(|name| !held.contains(name))
+                .cloned()
+                .collect()
+        };
         Self {
             app_id,
             remove: missing(new, old),
-            remove_permissions: old
-                .permissions()
-                .iter()
-                .filter(|permission| !new.has_permission(**permission))
-                .map(|permission| permission.as_str().to_owned())
-                .collect(),
+            remove_permissions: missing_permissions(new, old),
             expires_by: (new.expires_at() < old.expires_at()).then(|| new.expires_at()),
             add: missing(old, new),
-            add_permissions: new
-                .permissions()
-                .iter()
-                .filter(|permission| !old.has_permission(**permission))
-                .map(|permission| permission.as_str().to_owned())
-                .collect(),
+            add_permissions: missing_permissions(old, new),
             expires_from: (new.expires_at() > old.expires_at()).then(|| new.expires_at()),
         }
     }
@@ -1887,6 +1888,52 @@ mod tests {
         assert!(state.cut_off(&held_apart));
         save(&mut owned, &mut state, None).await.unwrap();
         assert_eq!(state.claims, [claim(kept)]);
+    }
+
+    /// What a renewal asked is told by the names as signed, one a later version gave included,
+    /// so it is judged as `met_by` judges it (Dispatch wire 3.8 "Reductions").
+    #[test]
+    fn test_state_asked_renewal_compares_the_permission_names_as_signed() {
+        use pubky_dispatch_core::{
+            keys::{AppKeys, IdentityKey},
+            labels::sig,
+            records::AppCertBody,
+        };
+        let key = IdentityKey::from_secret([1; 32]);
+        let keys = AppKeys::from_secrets([3; 32], [4; 32]);
+        let cert = |permissions: &[&str]| {
+            let mut body = AppCertBody::new(
+                key.public(),
+                keys.signing_public(),
+                keys.bundle_public(),
+                vec!["notes".into()],
+                &[],
+                1_000,
+                2_000,
+            );
+            body.permissions = permissions.iter().map(|name| (*name).to_owned()).collect();
+            let signed = key.sign_doc(sig::APP_CERT, &[], body.to_json().unwrap());
+            AppCert::verify(&signed, &key.public()).unwrap()
+        };
+        let (plain, later) = (
+            cert(&["claims.write"]),
+            cert(&["claims.write", "claims.admin"]),
+        );
+        let app_id = plain.app_id();
+
+        let reduced = AskedRenewal::between(app_id, &later, &plain);
+        assert_eq!(reduced.remove_permissions, ["claims.admin"]);
+        assert!(reduced.add_permissions.is_empty());
+        assert!(reduced.reduction());
+        assert!(reduced.met_by(&plain));
+        assert!(!reduced.met_by(&later));
+
+        let extended = AskedRenewal::between(app_id, &plain, &later);
+        assert_eq!(extended.add_permissions, ["claims.admin"]);
+        assert!(!extended.reduction());
+
+        let same = AskedRenewal::between(app_id, &later, &later);
+        assert!(same.remove_permissions.is_empty() && same.add_permissions.is_empty());
     }
 
     #[test]

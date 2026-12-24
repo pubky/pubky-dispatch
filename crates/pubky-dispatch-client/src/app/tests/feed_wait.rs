@@ -3270,9 +3270,10 @@ async fn test_flush_outbox_tries_a_message_queued_again_as_a_new_one() {
     let (owed, _) = app.send(message).await.unwrap();
     lost.found();
     assert!(app.outbox_record(&owed).await.is_some());
+    // The copy of `sent` is queued now, after `owed`.
+    s.w.clock.advance_ms(1);
     let before = s.peer.received().len();
     for id in [&owed, &sent] {
-        s.w.clock.advance_ms(1);
         app.queue_again(id).await.unwrap();
         assert!(matches!(
             app.delivery(id).await.unwrap(),

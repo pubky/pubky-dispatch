@@ -2025,6 +2025,7 @@ mod tests {
             current,
             known_version: Some(81),
             retry_after: Some(23),
+            head_present: false,
         }
     }
 
@@ -2126,6 +2127,7 @@ mod tests {
             current: not_hosted_current(),
             known_version: None,
             retry_after: None,
+            head_present: false,
         };
         assert!(
             matches!(checked(missing.into()), SignerFfiError::Service { kind: ServiceFailure::ErrorAnswer, not_hosted: true, authenticated: true, status: Some(404), code: Some(code), .. } if code == "not_found")

@@ -20,6 +20,10 @@ use pubky_dispatch_client::transport::BoxFuture;
 ///
 /// Object-safe; the signer holds an `Arc<dyn Homeserver>`. Paths are absolute, such as
 /// `/pub/pubky-dispatch/v1/identity.json` and `/priv/pubky-dispatch/v1/signer-backup.json`.
+///
+/// The host keeps the order of the writes to one file: a `put` or `delete` starts only once the
+/// earlier one to that path has ended, one whose call timed out or was dropped included. A late
+/// one could replace a newer `identity.json` or signer backup.
 pub trait Homeserver: Send + Sync {
     /// The bytes of the identity's file at `path`, `None` when there is no such file. A `/priv`
     /// path is read with the host's session for the identity, whose capabilities cover it.

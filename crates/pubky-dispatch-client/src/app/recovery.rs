@@ -680,6 +680,10 @@ impl App {
             answered: 0,
         };
         tx.put(keys::LOSS, &loss)?;
+        // The next service needn't hold a claim last seen up to here (Dispatch spec 12.6 step 5).
+        if let Some(ended) = doc.body().recovery_from {
+            tx.put(super::claims::LAST_LOSS, &ended)?;
+        }
         Box::pin(self.note_roster_removals(doc, &mut tx)).await?;
         tx.put(key::META, &self.state.meta)?;
         tx.put(key::CURSOR, &self.state.cursor)?;
