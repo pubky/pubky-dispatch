@@ -176,7 +176,7 @@ fn dispatch_lookups_key(pubky: &[u8; 32]) -> String {
 }
 
 /// Where a counterparty's copy came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) enum CopySource {
     /// Its Homeserver, by this read.
     Homeserver(ReadBegan),
@@ -550,13 +550,13 @@ impl App {
             self.read_brought_none(read);
             return None;
         };
-        Some((copy, CopySource::Homeserver(read.began)))
+        Some((copy, CopySource::Homeserver(read.began.clone())))
     }
 
     /// A read of an `identity.json` brought no copy, which stands for the rest of the call
     /// under way.
     fn read_brought_none(&mut self, read: &IdentityRead) {
-        self.peer_read_ended(&read.pubky, read.began, ReadEnd::Failed);
+        self.peer_read_ended(&read.pubky, read.began.clone(), ReadEnd::Failed);
         if self.failed_reads.call.strong_count() > 0 {
             self.failed_reads.identities.insert(read.pubky);
         }
@@ -677,8 +677,10 @@ impl App {
                 homeserver_ms: Some(read.began.at_ms),
                 dispatch_ms: None,
             },
-            // Unless the app holds a fresh copy since.
-            unread: read.copy.is_none() && self.read_is_due(&read.pubky).await?,
+            // Unless the app holds a fresh copy since, or an earlier app value asked.
+            unread: read.copy.is_none()
+                && self.asked_here(&read.began.load)
+                && self.read_is_due(&read.pubky).await?,
         });
         self.looked_up.retain(|held| held.strong_count() > 0);
         self.looked_up.push(Arc::downgrade(&held));
@@ -686,24 +688,19 @@ impl App {
     }
 
     /// Whether this app value asked what marked its answer `load`.
-    fn asked_here(&self, load: &Weak<()>) -> bool {
+    pub(super) fn asked_here(&self, load: &Weak<()>) -> bool {
         std::ptr::eq(load.as_ptr(), Arc::as_ptr(&self.peer_requests.load))
     }
 
     /// Take what a [`PeerAsk`] read of an `identity.json`.
     pub(super) async fn take_identity(&mut self, read: &IdentityRead) -> Result<(), AppError> {
-        let mut began = read.began;
-        if !self.asked_here(&read.load) {
-            // It judges no entry this load met, nor stands for asking its sender once.
-            began.number = 0;
-        }
         // No copy is taken of an identity seen equivocating since, nor ever of the own one
         // here, whose copies have checks of their own.
         if let Some(copy) = &read.copy
             && read.pubky != self.state.meta.identity
             && !self.has_equivocated(&read.pubky).await?
         {
-            let source = CopySource::Homeserver(began);
+            let source = CopySource::Homeserver(read.began.clone());
             let copy = copy.clone();
             match self.observe_peer_copy(&read.pubky, copy, source).await {
                 // Taken, or equivocating, which its message's try is refused for: how the read
@@ -717,7 +714,7 @@ impl App {
             }
         }
         // It brought no copy that could be taken.
-        self.peer_read_ended(&read.pubky, began, ReadEnd::Failed);
+        self.peer_read_ended(&read.pubky, read.began.clone(), ReadEnd::Failed);
         Ok(())
     }
 
@@ -926,7 +923,9 @@ impl App {
         self.ready_local().await?;
         let (pubky, load) = match answer.dispatch() {
             Some(dispatch) => (dispatch.pubky, &dispatch.load),
-            None => answer.identity().map(|read| (read.pubky, &read.load))?,
+            None => answer
+                .identity()
+                .map(|read| (read.pubky, &read.began.load))?,
         };
         if !self.asked_here(load) {
             return self.begin_inner(&pubky, false).await;
@@ -945,7 +944,7 @@ impl App {
         self.refuse_equivocated(&read.pubky).await?;
         let homeserver = match read.copy.clone() {
             Some(copy) => {
-                let source = CopySource::Homeserver(read.began);
+                let source = CopySource::Homeserver(read.began.clone());
                 self.take_peer_copy(&read.pubky, copy, source).await?;
                 HomeserverCopy::Read
             }
@@ -1174,14 +1173,15 @@ impl App {
         let version = doc.version();
         let mut tx = self.tx()?;
         let mut observed = SourceReads::default();
-        match source {
+        match &source {
             CopySource::Homeserver(began) => observed.homeserver_ms = Some(began.at_ms.min(now)),
-            CopySource::Dispatch(at) => observed.dispatch_ms = Some(at.min(now)),
+            CopySource::Dispatch(at) => observed.dispatch_ms = Some((*at).min(now)),
             CopySource::Directory => {}
         }
         let taken = identity::take_peer_read(&reader, &mut tx, doc, held, observed, now).await?;
         self.commit(tx).await?;
-        // Only now can an entry be judged by it.
+        // Only now can an entry be judged by it, if it is still fresh.
+        let now = self.now();
         if let CopySource::Homeserver(began) = source {
             let end = match &taken {
                 Ok((_, reads)) if reads.is_fresh(now) => ReadEnd::Taken,

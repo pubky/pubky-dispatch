@@ -5,18 +5,20 @@
 use std::collections::BTreeSet;
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Waker};
 use std::time::Duration;
 
 use pubky_dispatch_core::keys::IdentityKey;
-use pubky_dispatch_core::records::{AppCert, IdentityDoc, ListedApp};
+use pubky_dispatch_core::records::{AppCert, IDENTITY_PATH, IdentityDoc, ListedApp};
 
 use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, received};
-use super::flows::{denies, join_holding, manager_of};
+use super::flows::{SlowStore, denies, join_holding, manager_of};
 use super::moves::{NEXT, has, next_key};
 use super::shared_flows::ItemsProtocol;
 use super::*;
 use crate::app::directory::CopySource;
+use crate::app::peer::StoredTurn;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
     Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, MAX_UNVERIFIED_AGE_MS,
@@ -554,6 +556,65 @@ async fn test_peers_newer_document_from_elsewhere_judges_a_message() {
     }
 }
 
+/// Two messages of one sender, whose Homeserver is down, and a fresh document that lists the
+/// app of the first alone. That the second was tried by it doesn't keep the first, stored
+/// before the app was loaded or while no fresh copy was held, from being tried by it too.
+#[tokio::test]
+async fn test_peers_message_not_tried_by_the_copy_held_is_tried() {
+    for loaded in [true, false] {
+        let s = Setup::new(false);
+        let store = Arc::new(MemoryStore::new());
+        let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
+        let me = app.app_id();
+        let carol = Sender::new(&s.w, "carol");
+        let unlisted = carol.renewed(&s.w);
+        let doc = s.w.homeserver.identity_doc(&carol.pubky()).unwrap();
+        s.w.homeserver.set_down(true);
+        let from_dispatch = || (doc.clone(), CopySource::Dispatch(s.w.clock.now_ms()));
+        let first = if loaded {
+            app.config.park_after_ms = 0;
+            let first = carol.note(&s.w, me);
+            app.receive(None).await.unwrap();
+            let (copy, source) = from_dispatch();
+            app.observe_peer_copy(&carol.pubky(), copy, source)
+                .await
+                .unwrap();
+            drop(app);
+            app = s.load_latent(store).await.0;
+            carol.note_under(&s.w, &unlisted, me);
+            app.receive(None).await.unwrap();
+            first
+        } else {
+            let (copy, source) = from_dispatch();
+            app.observe_peer_copy(&carol.pubky(), copy, source)
+                .await
+                .unwrap();
+            app.config.park_after_ms = 0;
+            carol.note_under(&s.w, &unlisted, me);
+            app.receive(None).await.unwrap();
+            s.w.clock.advance_ms(DOC_CACHE_MS);
+            let first = carol.note(&s.w, me);
+            app.receive(None).await.unwrap();
+            let (copy, source) = from_dispatch();
+            app.observe_peer_copy(&carol.pubky(), copy, source)
+                .await
+                .unwrap();
+            first
+        };
+        assert!(app.stored_seqs().contains(&first));
+        drive(&mut app).await;
+        assert!(app.awaits_first_answers());
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [first], "{:?}", report.events);
+        // The other waits on, and its sender is asked for it.
+        assert_eq!(report.senders_awaited, 1);
+        let asked = s.reads_of(&carol.pubky());
+        drive(&mut app).await;
+        assert_eq!(s.reads_of(&carol.pubky()), asked + 1);
+        assert!(!app.awaits_first_answers());
+    }
+}
+
 /// An answer with an older document, taken after a newer one, takes nothing back.
 #[tokio::test]
 async fn test_peers_older_answer_after_a_newer_copy() {
@@ -730,7 +791,7 @@ async fn test_peers_read_of_an_earlier_load_drops_nothing() {
         let seq = carol.note_under(&w, &renewed, me);
         let report = app.receive(None).await.unwrap();
         assert_eq!(held(&report.events), [seq]);
-        let _ = app.take_recipient(older).await.unwrap();
+        let _held = app.take_recipient(older).await.unwrap();
         let report = app.receive(None).await.unwrap();
         assert_eq!(held(&report.events), [seq], "{:?}", report.events);
         assert_eq!(report.senders_awaited, 1);
@@ -1044,6 +1105,37 @@ async fn test_peers_receive_and_look_up_tries_a_failed_call_once() {
     assert_eq!(reader.senders_awaited(), 0);
 }
 
+/// The second read of such a call fails: what the first told, the held messages among it, stays
+/// queued. One that goes well tells a message still held once.
+#[tokio::test]
+async fn test_peers_receive_and_look_up_keeps_what_the_first_read_told() {
+    for fails in [true, false] {
+        let s = Setup::new(false);
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()),
+            StoreFault::None,
+        ));
+        let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
+        let me = app.app_id();
+        let [carol, dave] = ["carol", "dave"].map(|name| Sender::new(&s.w, name));
+        s.w.homeserver.remove(dave.pubky(), IDENTITY_PATH);
+        let seqs = [&dave, &carol].map(|sender| sender.note(&s.w, me));
+        if fails {
+            // No message of the first read has an effect.
+            store.fail_put_once(b"pending/effect");
+        }
+        let result = app.receive_and_look_up(None).await;
+        assert_eq!(result.is_err(), fails);
+        let events = result.map_or_else(|_| app.take_events(), |report| report.events);
+        if fails {
+            assert!(held(&events).starts_with(&seqs), "{events:?}");
+        } else {
+            assert_eq!(held(&events), seqs[..1], "{events:?}");
+        }
+        assert_eq!(received(&events) == seqs[1..], !fails);
+    }
+}
+
 /// A restored app isn't caught up before each sender was asked once, those past the places
 /// included. The end of the last request has it read again at once, also with several who don't
 /// answer, and only then. After a load they are asked once more. No sender who can't be read
@@ -1232,6 +1324,104 @@ async fn test_peers_answer_after_a_sleep_has_the_sender_asked_at_once() {
         assert_eq!(received(&report.events), [seq], "{:?}", report.events);
         assert!(!app.awaits_first_answers());
     }
+}
+
+/// A stored message's sender answered, and the try that went first for it fails. It waits for
+/// its turn among the others, so it doesn't end every read, but it isn't judged yet: that
+/// counts until a try is committed, or the message is gone, and ends no wait for the feed.
+#[tokio::test]
+async fn test_peers_failed_first_try_is_still_to_be_judged() {
+    for forgotten in [false, true] {
+        let s = Setup::new(false);
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()),
+            StoreFault::None,
+        ));
+        let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
+        let me = app.app_id();
+        app.config.park_after_ms = 0;
+        let [carol, dave] = ["carol", "dave"].map(|name| Sender::new(&s.w, name));
+        let seqs = [&dave, &carol, &dave].map(|sender| sender.note(&s.w, me));
+        while app.receive(None).await.unwrap().more {}
+        assert_eq!(app.stored_seqs(), seqs);
+        let (work, ask) = ask_of(&mut app, &dave).await;
+        s.w.homeserver.set_down(true);
+        let answer = ask.ask().await;
+        take(&mut app, &work, answer).await;
+        s.w.homeserver.set_down(false);
+        let (work, ask) = ask_of(&mut app, &carol).await;
+        take(&mut app, &work, ask.ask().await).await;
+        // Those of dave's are in the round of them all, and a read tries one.
+        let ids: Vec<u64> = app.state.parked.keys().copied().collect();
+        for id in [ids[0], ids[2]] {
+            app.peer_requests.set_turn(id, StoredTurn::Round);
+        }
+        app.config.call_budget_ms = 0;
+        store.fail_put_once(b"pending/effect");
+        app.receive(None).await.unwrap_err();
+        assert!(app.awaits_first_answers());
+        let report = app.receive(None).await.unwrap();
+        assert!(received(&report.events).is_empty(), "another's turn");
+        assert!(!report.more && app.awaits_first_answers());
+        assert_ne!(app.feed_wait(1).wait().await, Woken::Ready, "it pauses");
+        if forgotten {
+            let entries = app.parked_entries().await.unwrap();
+            let entry = entries.iter().find(|e| e.stored_id == ids[1]).unwrap();
+            app.forget_parked(ids[1], &entry.hash).await.unwrap();
+        } else {
+            let report = app.receive(None).await.unwrap();
+            assert_eq!(received(&report.events), seqs[1..2]);
+        }
+        assert!(!app.awaits_first_answers());
+    }
+}
+
+/// The device slept while the document was committed: it is too old to judge by, as after a
+/// sleep during the request, and its sender is asked again at once.
+#[tokio::test]
+async fn test_peers_document_that_aged_in_its_commit_judges_nothing() {
+    let s = Setup::new(false);
+    let store = Arc::new(SlowStore {
+        inner: MemoryStore::new(),
+        clock: Arc::clone(&s.w.clock),
+        delay_ms: 0.into(),
+    });
+    let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
+    let carol = Sender::new(&s.w, "carol");
+    carol.note(&s.w, app.app_id());
+    app.receive(None).await.unwrap();
+    let (work, ask) = ask_of(&mut app, &carol).await;
+    let answer = ask.ask().await;
+    store.delay_ms.store(DOC_CACHE_MS, Ordering::SeqCst);
+    take(&mut app, &work, answer).await;
+    store.delay_ms.store(0, Ordering::SeqCst);
+    assert!(!app.peer_requests.to_judge());
+    assert_eq!(app.work_due(), [work]);
+}
+
+/// An older request that failed is taken after a newer one, whose document aged on the way: the
+/// sender is still asked again at once for that.
+#[tokio::test]
+async fn test_peers_older_failed_answer_leaves_the_sender_due() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Sender::new(&s.w, "carol");
+    carol.note(&s.w, app.app_id());
+    app.receive(None).await.unwrap();
+    let work = app.work_due().remove(0);
+    let mut answers = Vec::new();
+    for down in [true, false] {
+        s.w.homeserver.set_down(down);
+        let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
+        answers.push(lookup.ask().await);
+    }
+    s.w.clock.advance_ms(DOC_CACHE_MS);
+    // The newer one first.
+    while let Some(answer) = answers.pop() {
+        take(&mut app, &work, answer).await;
+        assert_eq!(app.senders_awaited(), 1);
+    }
+    assert_eq!(app.work_due(), [work]);
 }
 
 /// An answer that was taken counts until a read judged the message by it.
