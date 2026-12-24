@@ -32,7 +32,7 @@ use crate::testing::DISPATCH_ORIGIN as ORIGIN;
 use crate::testing::{Fault, PeerDispatch, Router};
 use crate::transport::Transport;
 
-mod collection_index;
+pub(super) mod collection_index;
 mod seen_marks;
 
 const HOUR: u64 = 3_600_000;

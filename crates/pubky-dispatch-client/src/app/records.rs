@@ -76,6 +76,10 @@ const RECORD_PREFIX: &str = "rec/";
 /// whether the record is held live at a permanent policy, so a listing page checks only
 /// omissions that could mean rollback (Dispatch spec 10.3.1 "Absence").
 const COLLECTION_PREFIX: &str = "recc/";
+/// `rcare/<collection ID>/<key>`: a record the app holds that needs care
+/// ([`App::records_needing_care`]), and `rcare/<collection ID>`: how many of the collection
+/// do, absent for none, so that is known without searching for them.
+const CARE_PREFIX: &str = "rcare/";
 pub(crate) const SEEN_PREFIX: &str = "hw/";
 const NAME_PREFIX: &str = "recname/";
 const FLAG_PREFIX: &str = "flag/";
@@ -377,6 +381,12 @@ pub(crate) fn record_key_of(key: &[u8; 32]) -> String {
 /// Where the index holds the record keys of the collection `id`, each in base64.
 pub(super) fn collection_prefix(id: &[u8; 32]) -> String {
     format!("{COLLECTION_PREFIX}{}/", b64(id))
+}
+
+/// Where the number of the records needing care of the collection `id` is kept, and, after
+/// a `/`, each one's key in base64.
+fn care_key(id: &[u8; 32]) -> String {
+    format!("{CARE_PREFIX}{}", b64(id))
 }
 
 pub(crate) fn seen_key(key: &[u8; 32]) -> String {
@@ -751,6 +761,15 @@ pub(crate) struct DeleteBase {
 }
 
 impl HeldRecord {
+    /// Whether the record as held needs care ([`App::records_needing_care`]), whatever its
+    /// view shows: its value isn't open, no proof or verified stub gives its version, or its
+    /// next write builds on another write than the one held.
+    fn needs_care(&self) -> bool {
+        matches!(self.content, RecordContent::Unreadable(_))
+            || !self.authenticated
+            || self.follow.is_some()
+    }
+
     fn live_permanent(&self) -> bool {
         self.live_in.is_some() && self.content != RecordContent::Deleted
     }
@@ -1595,7 +1614,10 @@ impl App {
 
     /// Write `held` as the record the app holds at `key`, with its row in the index of its
     /// collection (`recc/`): the only place a record is written, so the two never differ.
-    pub(super) fn put_held(
+    /// One that needs care is listed so in the same commit
+    /// ([`App::records_needing_care`]); it leaves that list only once its collection's
+    /// protocol observed it ([`App::observe_readable_record`]).
+    pub(super) async fn put_held(
         &self,
         tx: &mut Tx,
         key: &[u8; 32],
@@ -1603,10 +1625,52 @@ impl App {
     ) -> Result<(), AppError> {
         tx.put(&record_key_of(key), held)?;
         let index = collection_prefix(&self.collection_id(&held.collection));
-        tx.put(&format!("{index}{}", b64(key)), &held.live_permanent())
+        tx.put(&format!("{index}{}", b64(key)), &held.live_permanent())?;
+        if held.needs_care() {
+            self.set_care(key, &held.collection, true, tx).await?;
+        }
+        Ok(())
     }
 
-    async fn held_in(&self, key: &[u8; 32], tx: &Tx) -> Result<Option<HeldRecord>, AppError> {
+    /// List record `key` of `collection` among those needing care, or take it off, with
+    /// their number, `tx`'s writes included.
+    pub(super) async fn set_care(
+        &self,
+        key: &[u8; 32],
+        collection: &str,
+        needed: bool,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        let list = care_key(&self.collection_id(collection));
+        let row = format!("{list}/{}", b64(key));
+        let listed = match tx.pending_state(&row) {
+            Some(listed) => listed,
+            None => self.reader().exists(&row).await?,
+        };
+        if listed == needed {
+            return Ok(());
+        }
+        let count = self.read_in::<u64>(&list, tx).await?.unwrap_or(0);
+        let count = if needed {
+            tx.put(&row, &())?;
+            count.checked_add(1)
+        } else {
+            tx.delete(&row)?;
+            count.checked_sub(1)
+        }
+        .ok_or_else(store_corrupt)?;
+        if count == 0 {
+            tx.delete(&list)
+        } else {
+            tx.put(&list, &count)
+        }
+    }
+
+    pub(super) async fn held_in(
+        &self,
+        key: &[u8; 32],
+        tx: &Tx,
+    ) -> Result<Option<HeldRecord>, AppError> {
         self.check_held(key, self.read_in(&record_key_of(key), tx).await?, None)
     }
 
@@ -1676,6 +1740,54 @@ impl App {
                 .await?
                 .ok_or_else(store_corrupt)?;
             held.check_index(collection, live_permanent)?;
+            if let Some(held) = self.check_held(&key, Some(held), None)? {
+                out.push(held.shared(&key, self.is_divergent(&key).await?));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The records the app holds of `collection` that need care: those the protocol can't go
+    /// by from what [`super::Protocol::observe_record`] was given alone. A record is listed
+    /// in the commit that takes it, or a view of it,
+    ///
+    /// - when its value isn't open ([`RecordContent::Unreadable`]);
+    /// - when only the service's word gives its version ([`SharedRecord::authenticated`]);
+    /// - when its next write builds on another write than the one held
+    ///   ([`SharedRecord::flagged`], [`SharedRecord::not_taken`],
+    ///   [`SharedRecord::different_write_at_held_version`]);
+    /// - when its latest view shows divergent uploads ([`SharedRecord::divergent`]).
+    ///
+    /// It leaves the list in the commit that observes it with none of these left, or, for a
+    /// deleted one, that takes the delete so. So every other record held with a value was
+    /// observed as it is held, and one listed can have none of these left: its flags say.
+    /// A collection's list is complete once the collection is listed ([`App::listing_owed`]),
+    /// as [`App::records_of`] is, whose other records this doesn't read, nor the Dispatch.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn records_needing_care(
+        &self,
+        collection: &str,
+    ) -> Result<Vec<SharedRecord>, AppError> {
+        let reader = self.reader();
+        let list = care_key(&self.collection_id(collection));
+        let Some(count) = reader.get::<u64>(&list).await? else {
+            return Ok(Vec::new());
+        };
+        let rows = reader.scan::<()>(&format!("{list}/")).await?;
+        if u64::try_from(rows.len()).ok() != Some(count) {
+            return Err(store_corrupt());
+        }
+        let mut out = Vec::with_capacity(rows.len());
+        for (rest, ()) in rows {
+            let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
+            let held = reader
+                .get::<HeldRecord>(&record_key_of(&key))
+                .await?
+                .filter(|held| held.collection == collection)
+                .ok_or_else(store_corrupt)?;
             if let Some(held) = self.check_held(&key, Some(held), None)? {
                 out.push(held.shared(&key, self.is_divergent(&key).await?));
             }
@@ -3329,7 +3441,7 @@ impl App {
                     && held.content.waits_for_key()
                 {
                     held.content = RecordContent::Unreadable(Unopened::DoesNotOpen);
-                    self.put_held(tx, &shown_key, &held)?;
+                    self.put_held(tx, &shown_key, &held).await?;
                 }
                 if check == FailedCheck::Grant {
                     self.retire_refused_grant(&shown_key, checked.as_ref(), tx)
@@ -3362,7 +3474,7 @@ impl App {
             Err(Refused::Ignored | Refused::Unheld(_)) => None,
         };
         match refused {
-            Some(RefusedVersion::First(first)) => self.put_held(tx, &shown_key, &first)?,
+            Some(RefusedVersion::First(first)) => self.put_held(tx, &shown_key, &first).await?,
             Some(RefusedVersion::Follow(checked)) => {
                 let (write, placement) = *checked;
                 self.follow_write(&shown_key, write, placement, tx).await?;
@@ -3395,7 +3507,7 @@ impl App {
                 write.applied = held.applied;
                 held.follow = Some(write);
             }
-            self.put_held(tx, key, &held)?;
+            self.put_held(tx, key, &held).await?;
         }
         Ok(())
     }
@@ -3558,7 +3670,7 @@ impl App {
             held.proof = f.proof.clone();
             held.written_at_ms = time.or(held.written_at_ms);
         }
-        self.put_held(tx, key, &held)?;
+        self.put_held(tx, key, &held).await?;
         Ok(())
     }
 
@@ -4653,7 +4765,7 @@ impl App {
                         self.end_record_lifetime(key, &accepted.collection, upgraded.version, tx)?;
                     }
                     if upgraded != *held {
-                        self.put_held(tx, &key, &upgraded)?;
+                        self.put_held(tx, &key, &upgraded).await?;
                     }
                     if let Some(h) = placement.historical && !confirms {
                         return Ok(Taken::Historical(h));
@@ -4795,7 +4907,7 @@ impl App {
                         gone: false,
                         live_in: None,
                     };
-                    self.put_held(tx, &key, &refused)?;
+                    self.put_held(tx, &key, &refused).await?;
                 } else {
                     self.follow_write(&key, accepted.write, placement, tx).await?;
                 }
@@ -4889,7 +5001,7 @@ impl App {
             if placement.historical.is_none() {
                 self.observe_readable_record(&key, &record, held.as_ref(), accepted.observation, !reopened, tx).await?;
             }
-            self.put_held(tx, &key, &record)?;
+            self.put_held(tx, &key, &record).await?;
             self.events.push(AppEvent::RecordChanged { key });
             Ok(if let Some(h) = placement.historical {
                 Taken::Historical(h)
@@ -4940,7 +5052,8 @@ impl App {
 
     /// Commit what the collection owner learned with the accepted record. A protocol
     /// can derive its physical target through the context and carry its own qualified
-    /// observations across a selected backup (Dispatch spec 8.2, 12.4).
+    /// observations across a selected backup (Dispatch spec 8.2, 12.4). A record that needs
+    /// no care now leaves the list of those that do ([`App::records_needing_care`]).
     async fn observe_readable_record(
         &self,
         key: &[u8; 32],
@@ -4950,7 +5063,7 @@ impl App {
         newer: bool,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        if !record.authenticated || record.content.value().is_none() {
+        if !record.authenticated || matches!(record.content, RecordContent::Unreadable(_)) {
             return Ok(());
         }
         let Some(owner) = self.protocols.of_collection(&record.collection) else {
@@ -4971,39 +5084,49 @@ impl App {
             )
             .await?;
         let divergent = source.divergent(current, prior_divergence, newer);
-        let accepted = record.shared(key, divergent);
-        let before = previous.map(|held| held.shared(key, prior_divergence));
-        let input = super::RecordObservation {
-            record: &accepted,
-            previous: before.as_ref(),
-            operation: &record.op,
-            application: record.applied,
-            current,
-        };
-        let context = super::ReceiveContext::new(
-            &self.state,
-            &self.protocols,
-            &owner.name,
-            self.env.store.store().as_ref(),
-            &self.ns,
-            false,
-            &[],
-            tx.pending_local(),
-            tx.pending_writes(),
-        );
-        let local = owner
-            .protocol
-            .observe_record(&input, &context)
-            .map_err(AppError::Protocol)?;
-        let bytes = super::local_writes_bytes(&local);
-        if bytes > super::MAX_STEP_LOCAL_BYTES {
-            return Err(crate::error::StoreError::TooLarge {
-                size: u64::try_from(bytes).unwrap_or(u64::MAX),
-                cap: super::MAX_STEP_LOCAL_BYTES as u64,
+        // A delete makes no call: it has no value to observe.
+        if record.content.value().is_some() {
+            let accepted = record.shared(key, divergent);
+            let before = previous.map(|held| held.shared(key, prior_divergence));
+            let input = super::RecordObservation {
+                record: &accepted,
+                previous: before.as_ref(),
+                operation: &record.op,
+                application: record.applied,
+                current,
+            };
+            let context = super::ReceiveContext::new(
+                &self.state,
+                &self.protocols,
+                &owner.name,
+                self.env.store.store().as_ref(),
+                &self.ns,
+                false,
+                &[],
+                tx.pending_local(),
+                tx.pending_writes(),
+            );
+            let local = owner
+                .protocol
+                .observe_record(&input, &context)
+                .map_err(AppError::Protocol)?;
+            let bytes = super::local_writes_bytes(&local);
+            if bytes > super::MAX_STEP_LOCAL_BYTES {
+                return Err(crate::error::StoreError::TooLarge {
+                    size: u64::try_from(bytes).unwrap_or(u64::MAX),
+                    cap: super::MAX_STEP_LOCAL_BYTES as u64,
+                }
+                .into());
             }
-            .into());
+            tx.local(&super::protocols::qualify(&owner.name, local))?;
         }
-        tx.local(&super::protocols::qualify(&owner.name, local))
+        // The only place a record leaves the list of those needing care: here its protocol
+        // was given the value as held. A write that proves or opens it elsewhere keeps the
+        // record listed until it comes through here ([`App::records_needing_care`]).
+        if !divergent && !record.needs_care() {
+            self.set_care(key, &record.collection, false, tx).await?;
+        }
+        Ok(())
     }
 
     /// The collection as held, registered, or named when building an own write.
@@ -5103,7 +5226,7 @@ impl App {
             self.check_absent(&held, at.generation).await?;
             if from == MissingFrom::Key && (!held.gone || held.observed != at) {
                 held.reconcile_base(at, None);
-                self.put_held(tx, key, &held)?;
+                self.put_held(tx, key, &held).await?;
             }
         }
         if from == MissingFrom::Key {
@@ -5987,6 +6110,7 @@ pub(super) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
     tx.delete_prefixes(&[
         RECORD_PREFIX,
         COLLECTION_PREFIX,
+        CARE_PREFIX,
         SEEN_PREFIX,
         NAME_PREFIX,
         LISTC_PREFIX,
