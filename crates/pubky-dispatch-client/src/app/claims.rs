@@ -430,6 +430,17 @@ impl KeptClaim {
             .unwrap_or(&mut self.shown)
     }
 
+    /// Whether the claim is known not to be there any more ([`ClaimEvidence::gone`]).
+    fn gone(&self, loss: Option<&SinceLoss>) -> bool {
+        match loss {
+            Some(loss) if loss.view_lost() => {
+                let beside = loss.seen.beside.as_ref();
+                beside.is_none_or(|beside| beside.deleted)
+            }
+            _ => self.shown.deleted,
+        }
+    }
+
     /// Until when the evidence of `view`, the kept one, stays: `None` for good, or while an
     /// attempt is unresolved. Never before that of the SETTLED evidence it replaced ends, or
     /// before a service since the loss may delete what it showed beside it.
@@ -553,6 +564,19 @@ struct KeptEntry {
 }
 
 /// The evidence the app keeps for a claim.
+///
+/// Whether the claim is still there and whose word `view` is are two questions (Dispatch spec
+/// 6.3, 12.6):
+///
+/// | `gone` | `view_lost` | The claim |
+/// |---|---|---|
+/// | `false` | `false` | is there, as far as the app knows, as `view` shows it |
+/// | `true` | `false` | was found deleted by a read, at the service that showed `view` |
+/// | `true` | `true` | was at a service lost since, and none after the loss shows one, or a read found that one deleted too |
+/// | `false` | `true` | was SETTLED at a service lost since, and one after the loss shows it otherwise |
+///
+/// Neither says whether an attempt was carried out, which [`App::claim_doubt`] judges, nor that
+/// `view` counts no more: a claim seen SETTLED stays so.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClaimEvidence {
     /// The newest claim view seen.
@@ -564,6 +588,13 @@ pub struct ClaimEvidence {
     /// Until when the app keeps the evidence, service time; `None` for good (an early pin)
     /// or for a claim with an attempt still unresolved.
     pub keep_until_ms: Option<u64>,
+    /// Whether the claim is known not to be there any more. `false` doesn't say that it is:
+    /// only a read does. A SETTLED claim found deleted stays gone when its service starts
+    /// another one under the same key.
+    pub gone: bool,
+    /// Whether the service that showed `view` is lost since. It says nothing of what the one
+    /// followed now shows.
+    pub view_lost: bool,
 }
 
 /// A claim entry read with its proof.
@@ -850,6 +881,8 @@ impl App {
         let keep_until_ms = kept.keep_until(&view, loss.as_ref());
         Ok(Some(ClaimEvidence {
             view,
+            gone: kept.gone(loss.as_ref()),
+            view_lost: loss.is_some_and(|loss| loss.view_lost()),
             settled_proof: kept.settled_proof,
             own_deadline: kept.own_deadline,
             keep_until_ms,

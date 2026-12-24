@@ -19,7 +19,9 @@ use super::moves::{
     third_recovering,
 };
 use super::*;
-use crate::app::{Alarm, AppError, AppEvent, ClaimDoubt, ClaimLookup, ClaimOp, ObligationDeadline};
+use crate::app::{
+    Alarm, AppError, AppEvent, ClaimDoubt, ClaimEvidence, ClaimLookup, ClaimOp, ObligationDeadline,
+};
 use crate::client::answers::ClaimEntryItem;
 use crate::store::client_namespace;
 use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault};
@@ -165,6 +167,16 @@ fn doubt_after(wrote: Wrote) -> ClaimDoubt {
     doubt
 }
 
+/// What a read answers of a claim that is gone, with the evidence `held` of it from the service
+/// lost since.
+fn gone_with_its_service(held: ClaimEvidence) -> ClaimLookup {
+    ClaimLookup::DeletedAfterFinish(Box::new(ClaimEvidence {
+        gone: true,
+        view_lost: true,
+        ..held
+    }))
+}
+
 /// After a provider loss the next service may show nothing for a claim the app saw at the
 /// lost one: no alarm, and the evidence still speaks against another attempt, after a
 /// restart too.
@@ -190,11 +202,7 @@ async fn test_claim_evidence_missing_after_a_loss_is_no_rollback() {
                 app = load(&w, &router, &w.store).await;
             }
             let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
-            assert_eq!(
-                lookup,
-                ClaimLookup::DeletedAfterFinish(Box::new(held.clone())),
-                "{wrote:?}"
-            );
+            assert_eq!(lookup, gone_with_its_service(held.clone()), "{wrote:?}");
             assert_eq!(app.alarm(), None, "{wrote:?}");
             // The lost service's view says itself that a next attempt may be a duplicate.
             let expected = ClaimDoubt {
@@ -239,7 +247,7 @@ async fn test_claim_evidence_read_by_a_restored_copy_before_a_loss_is_no_rollbac
         follow(&mut app).await;
         assert_eq!(app.cursor().generation, 2);
         let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
-        assert_eq!(lookup, ClaimLookup::DeletedAfterFinish(Box::new(held)));
+        assert_eq!(lookup, gone_with_its_service(held));
         assert_eq!(app.alarm(), None, "in place: {in_place}");
     }
 }
@@ -403,7 +411,7 @@ async fn test_claim_evidence_settled_before_a_loss_outlives_the_next_services_cl
             assert_rollback(&mut app, "before its time").await;
             continue;
         }
-        let evidence = ClaimLookup::DeletedAfterFinish(Box::new(held));
+        let evidence = gone_with_its_service(held);
         for _ in 0..2 {
             let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
             assert_eq!(lookup, evidence);
@@ -443,6 +451,104 @@ async fn test_claim_evidence_settled_at_both_services_is_the_next_ones() {
     assert_rollback(&mut app, "settled at both").await;
 }
 
+/// What the evidence says of its view: whether the claim is gone, whether the service that
+/// showed it is lost, and whether it shows the claim SETTLED.
+async fn stands_for(app: &App) -> (bool, bool, bool) {
+    let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
+    let settled = held.view.status == ClaimStatus::Settled;
+    (held.gone, held.view_lost, settled)
+}
+
+/// A claim is there for as long as no read finds it deleted, however long ago its service may
+/// have deleted it, and gone from that read on, until one started again takes its place. A
+/// settled one stays the evidence, and gone, beside the one its service started again.
+#[tokio::test]
+async fn test_claim_evidence_gone_from_the_read_that_finds_it_deleted() {
+    let deleted = DEADLINE + RECONCILIATION_MS;
+    for wrote in EACH {
+        for via in [Via::Read, Via::Own] {
+            let case = format!("{wrote:?}, {via:?}");
+            let settled = wrote == Wrote::Done;
+            let (w, _, mut app, phone) = seen(wrote).await;
+            let service = Arc::clone(&w.dispatch);
+            assert_eq!(stands_for(&app).await, (false, false, settled), "{case}");
+            w.clock.set_ms(deleted - 1);
+            app.read_claim(&CLAIM).await.unwrap().unwrap();
+            w.clock.set_ms(deleted + DAY_MS);
+            app.read_claim(&[99; 32]).await.unwrap();
+            assert_eq!(stands_for(&app).await, (false, false, settled), "{case}");
+            delete(&w, &mut app, &service, deleted + DAY_MS).await;
+            assert_eq!(stands_for(&app).await, (true, false, settled), "{case}");
+
+            // The evidence of a settled claim speaks against an own attempt.
+            if settled && via == Via::Own {
+                continue;
+            }
+            w.clock.advance_ms(DAY_MS);
+            let again = (AGAIN, Wrote::Failed, None);
+            start_again(&w, &mut app, &service, &phone, via, again).await;
+            assert_eq!(stands_for(&app).await, (settled, false, settled), "{case}");
+        }
+    }
+}
+
+/// With its service a claim is gone, until one after the loss shows it. Its view gives way to
+/// that one's, unless it is settled: then it stays the lost service's.
+#[tokio::test]
+async fn test_claim_evidence_gone_with_its_service_until_the_next_one_shows_it() {
+    for wrote in EACH {
+        let case = format!("{wrote:?}");
+        let settled = wrote == Wrote::Done;
+        let (w, router, mut app, phone) = seen(wrote).await;
+        let next = lose(&w, &router, &phone);
+        // A loss the app has read of, but doesn't follow yet, changes nothing.
+        app.refresh_identity().await.unwrap();
+        assert_eq!(stands_for(&app).await, (false, false, settled), "{case}");
+        follow(&mut app).await;
+        assert_eq!(stands_for(&app).await, (true, true, settled), "{case}");
+        write(&w, &next, &phone, ANOTHER, Wrote::Failed);
+        app.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(stands_for(&app).await, (false, settled, settled), "{case}");
+        // Once the next service shows the claim settled too, the view is its own.
+        let again = ClaimOp::attempt(CLAIM, 2, AGAIN, 3600, Some(DEADLINE));
+        next.app_op(&phone, again.kind()).unwrap();
+        let done = ClaimOp::done(CLAIM, 3, AGAIN, Basis::Owner, None).unwrap();
+        next.app_op(&phone, done.kind()).unwrap();
+        app.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(stands_for(&app).await, (false, false, true), "{case}");
+    }
+}
+
+/// The next service shows a claim beside the settled view of the lost one, then deletes it, or
+/// is lost too: the claim is gone again, and the view still the first one's.
+#[tokio::test]
+async fn test_claim_evidence_gone_beside_a_settled_claim_of_a_lost_service() {
+    let early = START + 10 * DAY_MS;
+    for lost_again in [false, true] {
+        let (w, router, mut app, phone) = seen(Wrote::Done).await;
+        let next = lose(&w, &router, &phone);
+        follow(&mut app).await;
+        write_pinned(&w, &next, &phone, ANOTHER, Wrote::Failed, Some(early));
+        app.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(stands_for(&app).await, (false, true, true));
+        if !lost_again {
+            delete(&w, &mut app, &next, early + RECONCILIATION_MS).await;
+            assert_eq!(stands_for(&app).await, (true, true, true));
+            continue;
+        }
+        let third = lose_again(&w, &router, &phone);
+        app.refresh_identity().await.unwrap();
+        app.follow_provider().await.unwrap();
+        assert_eq!(app.cursor().generation, 3);
+        assert_eq!(stands_for(&app).await, (true, true, true));
+        // The app's upload brought the attempt, which it hasn't seen here.
+        third.lock().shared.claims.remove(&CLAIM);
+        write(&w, &third, &phone, AGAIN, Wrote::Failed);
+        app.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(stands_for(&app).await, (false, true, true));
+    }
+}
+
 /// What a service lost since showed beside a settled claim says nothing of the next one: that
 /// one needn't hold it, and is judged by what it shows itself.
 #[tokio::test]
@@ -461,7 +567,7 @@ async fn test_claim_evidence_beside_a_settled_claim_ends_with_its_service() {
     // The app's upload brought the attempt, which it hasn't seen here.
     third.lock().shared.claims.remove(&CLAIM).unwrap();
     let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
-    assert_eq!(lookup, ClaimLookup::DeletedAfterFinish(Box::new(held)));
+    assert_eq!(lookup, gone_with_its_service(held));
     assert_eq!(app.alarm(), None);
 
     write(&w, &third, &phone, [9; 16], Wrote::Open);
