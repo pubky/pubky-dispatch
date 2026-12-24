@@ -3246,6 +3246,12 @@ impl App {
     /// in `busy`. So no recipient that can't be reached holds up the others or the app's other
     /// calls. A pass ends without waiting for them.
     ///
+    /// Two reads of a Homeserver are left in it. A delivery of the own `identity.json` owed to
+    /// a Dispatch the app wrote to reads its identity's document, unless the copy held is at
+    /// most 10 minutes old. And a try reads its recipient's again when the recipient's
+    /// Dispatch answers that the copy is out of date (`409 moved`, a `409 stale_key` with an
+    /// app that copy doesn't name) or its answer doesn't verify with the key named there.
+    ///
     /// # Errors
     ///
     /// Those of [`App::flush_outbox`].
@@ -3333,7 +3339,11 @@ impl App {
                     report.queued.push(msg_id);
                     continue;
                 }
-                if turn == Turn::Apart {
+                // Asked again: a try before it may have lifted its hold, or taken so long that
+                // the copy held of its recipient is due to be read.
+                if turn == Turn::Apart
+                    || (turn == Turn::Now && self.left_to_host(&item, busy).await?)
+                {
                     report.apart.push(item.owed_delivery(false));
                     report.queued.push(msg_id);
                     continue;
@@ -3417,14 +3427,11 @@ impl App {
                 messages.push((msg_id, item, Turn::Over));
                 continue;
             }
+            if self.left_to_host(&item, busy).await? {
+                messages.push((msg_id, item, Turn::Apart));
+                continue;
+            }
             if !self.delivery_waits(&item).await? {
-                if let Some(busy) = busy
-                    && item.delivery_owed()
-                    && (busy.contains(&item.to) || self.read_is_due(&item.to).await?)
-                {
-                    messages.push((msg_id, item, Turn::Apart));
-                    continue;
-                }
                 let last = item.rank() == Rank::Unreached;
                 later |= to_try >= OUTBOX_TRIES_PER_FLUSH || *unread.get_or_insert(last) != last;
                 if !later {
@@ -3442,6 +3449,22 @@ impl App {
             messages,
             recipients,
         })
+    }
+
+    /// Whether a flush leaves the delivery of `item` to the host, which is sending to `busy`
+    /// ([`App::flush_outbox_apart`]): nothing holds it, and its try would look its recipient
+    /// up first.
+    async fn left_to_host(
+        &self,
+        item: &OutboxItem,
+        busy: Option<&BTreeSet<[u8; 32]>>,
+    ) -> Result<bool, AppError> {
+        let Some(busy) = busy else {
+            return Ok(false);
+        };
+        Ok(item.delivery_owed()
+            && (busy.contains(&item.to) || self.read_is_due(&item.to).await?)
+            && !self.delivery_waits(item).await?)
     }
 
     /// The delivery of the message `msg_id` that the outbox owes; `None` once it was accepted

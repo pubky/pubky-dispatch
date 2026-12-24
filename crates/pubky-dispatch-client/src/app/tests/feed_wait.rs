@@ -2879,6 +2879,33 @@ async fn test_flush_outbox_apart_leaves_whom_it_would_look_up() {
     assert_eq!((peers.done.len(), peers.apart.len()), (0, 0));
 }
 
+/// A message whose recipient's copy is due to be read by the time its turn comes, the try before
+/// it having taken long, is left to the host as well.
+#[tokio::test]
+async fn test_flush_outbox_apart_leaves_a_recipient_whose_copy_grew_old_meanwhile() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, _) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let (bob, carol) = (s.w.bob.public(), identity("carol").public());
+    s.slow_failing_counterparty(&app, &store, "carol", 0).await;
+    app.peer_identity(&carol, false).await.unwrap();
+    s.w.clock.advance_ms(5_000);
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS - 5_500);
+    let ids = queue_to(&s, &mut app, &[bob, carol]).await;
+    s.slow_peer(1_000);
+    let reads = s.reads_of(&carol);
+    let nobody = std::collections::BTreeSet::new();
+    let report = app.flush_outbox_apart(&nobody).await.unwrap();
+    assert_eq!((&report.done[..], report.more), (&ids[..1], false));
+    assert_eq!(report.queued, ids[1..]);
+    assert!(report.apart.iter().map(|d| &d.msg_id).eq(&ids[1..]));
+    assert_eq!(tries(&app, &ids[1..]).await, [0]);
+    assert_eq!(s.reads_of(&carol), reads);
+}
+
 /// A payee's document looked up just now, whose Homeserver didn't answer, isn't asked for again
 /// while the answer is held, also not for its app records.
 #[tokio::test]
