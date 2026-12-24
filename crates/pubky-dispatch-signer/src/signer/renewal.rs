@@ -102,7 +102,7 @@ impl Signer {
     /// [`Refusal::NotListed`] for an app the newest `identity.json` doesn't list; the scope
     /// refusals of [`crate::Protocols::terms`] for new scopes;
     /// [`Refusal::WrittenByLaterVersion`] for an app whose certificate names a Dispatch
-    /// permission this version doesn't know, whatever the change; [`Refusal::ScopeTaken`] for a
+    /// permission this version doesn't know or holds `suite_keys`, whatever the change; [`Refusal::ScopeTaken`] for a
     /// new scope only one app at a time may hold that another listed app holds, never for one
     /// this app holds already; [`SignerError::InvalidData`] for an expiry the certificate
     /// rules refuse; otherwise as [`Signer::resume`].
@@ -161,7 +161,7 @@ impl Signer {
             .ok_or(SignerError::Records(RecordsFault::Invariant(
                 "the listed certificate isn't held",
             )))?;
-        check_reads_permissions(&old)?;
+        check_renewable(&old)?;
         let scopes = change.scopes.unwrap_or_else(|| old.scopes().to_vec());
         let terms = self.env.protocols.terms(&scopes)?;
         self.env
@@ -1125,13 +1125,11 @@ impl Signer {
                 continue;
             }
             // A later version's certificate is left as it is (Dispatch spec 12.8).
-            let unknown: Vec<String> = cert.unknown_permissions().map(str::to_owned).collect();
-            if !unknown.is_empty() {
+            if written_by_later_version(cert) {
+                let permissions = cert.unknown_permissions().map(str::to_owned).collect();
                 skipped.push(Alert::RenewalSkipped {
                     app_id: listed.app_id,
-                    reason: RenewalSkip::WrittenByLaterVersion {
-                        permissions: unknown,
-                    },
+                    reason: RenewalSkip::WrittenByLaterVersion { permissions },
                 });
                 continue;
             }
@@ -1397,15 +1395,21 @@ pub(super) fn listed_bundle_ranges(
     (held, stored)
 }
 
-/// Refuse to build on a certificate that names a Dispatch permission this version doesn't know:
-/// a later version of the signer issued it, and a certificate signed over it here would drop
-/// that name (Dispatch spec 12.8; Dispatch wire 3.1).
+/// Whether a later version of the signer issued `cert`: it names a Dispatch permission this
+/// version doesn't know, or holds `suite_keys`, which this version doesn't write. A certificate
+/// signed over it here would drop either (Dispatch spec 12.8; Dispatch wire 3.8).
+fn written_by_later_version(cert: &AppCert) -> bool {
+    cert.unknown_permissions().next().is_some() || cert.body().suite_keys.is_some()
+}
+
+/// Refuse to build on a certificate a later version of the signer issued
+/// ([`written_by_later_version`]).
 ///
 /// # Errors
 ///
 /// [`Refusal::WrittenByLaterVersion`].
-pub(super) fn check_reads_permissions(cert: &AppCert) -> Result<()> {
-    if cert.unknown_permissions().next().is_some() {
+pub(super) fn check_renewable(cert: &AppCert) -> Result<()> {
+    if written_by_later_version(cert) {
         return Err(Refusal::WrittenByLaterVersion.into());
     }
     Ok(())

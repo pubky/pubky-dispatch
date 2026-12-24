@@ -49,9 +49,11 @@ pub enum RenewalSkipFacts {
         now: Vec<String>,
     },
     /// A later version of the signer issued the certificate, with Dispatch permissions this one
-    /// doesn't know: the user updates the app (Dispatch spec 12.8, Dispatch wire 3.1).
+    /// doesn't know or with `suite_keys`: the user updates the app (Dispatch spec 12.8,
+    /// Dispatch wire 3.8).
     WrittenByLaterVersion {
-        /// Those permissions, as the certificate names them (Dispatch wire 3.1).
+        /// The permissions this one doesn't know, as the certificate names them; empty when
+        /// `suite_keys` alone shows the later version (Dispatch wire 3.1).
         permissions: Vec<String>,
     },
     /// The certificate's scopes now fail a scope rule (Dispatch spec 3.2).
