@@ -236,12 +236,25 @@ fn known_through(cx: &ReceiveContext<'_>, place: &Place) -> Result<Option<FeedPo
     Ok(Some(later.unwrap_or(told)))
 }
 
-/// What the app can say of `place` now, from the device alone (Dispatch spec 10.4).
-pub(super) fn standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, AppError> {
+/// What the app can say of `place` now, from the device alone (Dispatch spec 10.4), with how far
+/// it knows the history record ([`known_through`]).
+pub(super) fn standing(
+    cx: &ReceiveContext<'_>,
+    place: &Place,
+) -> Result<(Standing, Option<FeedPosition>), AppError> {
+    let known = known_through(cx, place)?;
+    let standing = match known {
+        Some(_) => current_standing(cx, place)?,
+        None => Standing::Unreadable,
+    };
+    Ok((standing, known))
+}
+
+/// [`standing`], by a history record that isn't older than what else the app knows.
+fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, AppError> {
     let leave = cx.state().leave.as_ref();
     if leave.is_some_and(|leave| leave.keys_deleted_ms.is_some())
         || !cx.cert().holds_scope(place.read_scope())
-        || known_through(cx, place)?.is_none()
     {
         return Ok(Standing::Unreadable);
     }
@@ -336,7 +349,7 @@ impl<'a> Judge<'a> {
         let cx = self.cx;
         let (standing, known) = match self.histories.entry(place.key) {
             Entry::Occupied(known) => known.into_mut(),
-            Entry::Vacant(new) => new.insert((standing(cx, place)?, known_through(cx, place)?)),
+            Entry::Vacant(new) => new.insert(standing(cx, place)?),
         };
         // A record found gone later than the app knows the history record may have moved between.
         let gone = cx.held(key, None)?.and_then(|held| held.gone_at());

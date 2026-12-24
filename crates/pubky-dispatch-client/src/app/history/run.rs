@@ -402,7 +402,7 @@ impl App {
     }
 
     async fn history_step(&mut self, place: &Place, at: &mut At) -> Result<Step, AppError> {
-        let standing = standing(&self.history_view(), place)?;
+        let (standing, _) = standing(&self.history_view(), place)?;
         match standing {
             Standing::None | Standing::Unreadable => Ok(Step::Done),
             Standing::Behind(root) => self.read_index(place, root, at).await,
