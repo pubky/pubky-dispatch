@@ -23,8 +23,11 @@
 //!    and past it give the delivery up as [`AppEvent::DeliveryUnknown`] (or
 //!    [`AppEvent::MessageUndelivered`] with `resend: true` for a re-send), because the
 //!    recipient may no longer keep the processed pair (Dispatch spec 11).
-//! 4. **The append** names the `apps_version`. `409 stale_key` has the records checked and
-//!    the same signed plaintext sealed again; `409 identity_needed` has the own
+//! 4. **The append** names the `apps_version`. It is made without the app, except at the own
+//!    Dispatch, and its answer is taken by what the app holds then: the acceptance of a
+//!    message given up meanwhile changes nothing, and one from an address the counterparty's
+//!    `identity.json` names no more counts as no answer. `409 stale_key` has the records
+//!    checked and the same signed plaintext sealed again; `409 identity_needed` has the own
 //!    `identity.json` delivered and the append retried; `410 moved` has the counterparty's
 //!    `identity.json` read again; `429` and `503` wait for the next flush.
 //!
@@ -84,6 +87,7 @@ use super::{
     App, AppError, KeptReason, LocalWrite, MAX_STEP_LOCAL_BYTES, RecordRead, local_writes_bytes,
 };
 use crate::client::answers::AppendAnswer;
+use crate::client::{AppendCall, DispatchClient};
 use crate::error::{ClientError, StoreError};
 
 /// How long a sent message is kept for re-sends: 30 days from its first acceptance (Dispatch
@@ -1512,6 +1516,29 @@ enum Reread {
     NewApp(Value),
 }
 
+/// What an append to a counterparty's inbox came to, for the address it was made at.
+pub(super) struct Appended {
+    pub(super) at: Address,
+    sent: Sent,
+}
+
+enum Sent {
+    Answered(Result<AppendAnswer, AppError>),
+    /// `401 stale_timestamp`, verified: the request goes once more under the time it named, if
+    /// the message still goes ([`AppendCall::needs_retry`]).
+    Corrected(Box<(DispatchClient, AppendCall)>),
+}
+
+impl Appended {
+    /// How the append failed, if it did.
+    pub(super) fn failed(&self) -> Option<&AppError> {
+        match &self.sent {
+            Sent::Answered(Err(error)) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 impl Trying {
     pub(super) fn of(msg_id: &str) -> Self {
         Self {
@@ -1526,6 +1553,11 @@ impl Trying {
             reread: None,
             unreached: false,
         }
+    }
+
+    /// The append went to an address the recipient left since, which may have accepted it.
+    pub(super) fn answer_lost(&mut self) {
+        self.maybe_accepted = true;
     }
 }
 
@@ -3157,10 +3189,19 @@ impl App {
         trying: &mut Trying,
     ) -> Result<Step, AppError> {
         let failed = lane.failed.take();
+        let appended = lane.appended.take().map(|appended| *appended);
         let item = self.read_outbox(&trying.msg_id).await?;
         let Some(mut item) = item.filter(OutboxItem::delivery_pending) else {
             return Ok(Step::Over);
         };
+        // Accepted is accepted, whatever came to hold the message or end its time meanwhile.
+        if let Some(Appended {
+            sent: Sent::Answered(Ok(answer)),
+            ..
+        }) = &appended
+        {
+            return self.accepted(trying, item, answer).await;
+        }
         // A delivery to a counterparty the host holds, of a message it holds, or one its
         // protocol holds back, isn't tried, a first one or a re-send ([`App::hold_queued`],
         // [`App::hold_message`], [`super::Protocol::may_send`]). Its replay deadline and the
@@ -3178,8 +3219,12 @@ impl App {
             return Ok(Step::Over);
         }
         // Without an answer to its look at its own entry the app asks nobody: the message
-        // stays queued, untried.
-        if !held && let Err(why) = self.may_ask_others().await? {
+        // stays queued, untried. What the recipient answered before counts all the same.
+        let answered = failed.is_some() || appended.is_some();
+        if !held
+            && !answered
+            && let Err(why) = self.may_ask_others().await?
+        {
             if item.last_error.as_ref() != Some(&why) {
                 item.last_error = Some(why);
                 self.save_item(&item).await?;
@@ -3190,10 +3235,18 @@ impl App {
             trying.begun = true;
             trying.sets_deadline = item.replay_until_ms.is_none();
         }
-        let tried = match failed {
+        let tried = match (failed, appended) {
+            (Some(error), _) => self.try_failed(lane, trying, &mut item, error).await?,
+            (None, Some(appended)) => {
+                self.append_answered(lane, trying, &mut item, appended)
+                    .await?
+            }
             _ if held => Tried::Held,
-            Some(error) => self.try_failed(lane, trying, &mut item, error).await?,
-            None => self.deliver(lane, trying, &mut item).await?,
+            (None, None) => self.deliver(lane, trying, &mut item).await?,
+        };
+        let tried = match tried {
+            Tried::Ask(_) | Tried::Again if held => Tried::Held,
+            tried => tried,
         };
         let mut ends = false;
         match tried {
@@ -3201,18 +3254,7 @@ impl App {
             Tried::Again => return Ok(Step::Again),
             Tried::Held => {}
             Tried::Withdraw => ends = true,
-            Tried::Accepted(answer) => {
-                // Every earlier append of this try was refused by a verified answer (such as
-                // `401 stale_timestamp`, `409 stale_key`, or `409 identity_needed`), and this
-                // store holds no earlier send or deadline of the message. So `accept` keeps none
-                // in `sent/`, and later re-sends run for `SENT_RETENTION_MS` from
-                // `accepted_at` (Dispatch spec 11).
-                if trying.sets_deadline && !trying.maybe_accepted {
-                    item.replay_until_ms = None;
-                }
-                self.accept(&item, &answer).await?;
-                return Ok(Step::Over);
-            }
+            Tried::Accepted(answer) => return self.accepted(trying, item, &answer).await,
             Tried::Queued(why) => item.last_error = Some(why),
             Tried::Undeliverable(why, reason) => {
                 item.last_error = Some(why);
@@ -3232,6 +3274,25 @@ impl App {
         } else {
             self.save_item(&item).await?;
         }
+        Ok(Step::Over)
+    }
+
+    /// The recipient's inbox accepted `item`.
+    async fn accepted(
+        &mut self,
+        trying: &mut Trying,
+        mut item: OutboxItem,
+        answer: &AppendAnswer,
+    ) -> Result<Step, AppError> {
+        // Every earlier append of this try was refused by a verified answer (such as `401
+        // stale_timestamp`, `409 stale_key`, or `409 identity_needed`), and this store holds no
+        // earlier send or deadline of the message. So `accept` keeps none in `sent/`, and later
+        // re-sends run for `SENT_RETENTION_MS` from `accepted_at` (Dispatch spec 11).
+        if trying.sets_deadline && !trying.maybe_accepted {
+            item.replay_until_ms = None;
+        }
+        trying.unreached = false;
+        self.accept(&item, answer).await?;
         Ok(Step::Over)
     }
 
@@ -3464,6 +3525,10 @@ impl App {
         if own && let Some(why) = &self.lanes.own_silent {
             return Ok(Tried::Queued(why.clone()));
         }
+        if let Some(why) = &lane.silent {
+            trying.unreached = true;
+            return Ok(Tried::Queued(why.clone()));
+        }
         trying.unreached = self.lanes.just_read(&to, self.now()) == Some(true);
         let doc = match self.lane_doc(&to).await {
             Ok(Some(doc)) => doc,
@@ -3506,7 +3571,7 @@ impl App {
                 OwnIdentity::Needed => OwnIdentity::DeliveredAgain,
                 _ => OwnIdentity::Delivered,
             };
-            return asked(lane, trying, self.ask_lane_hand_over(&to, &doc, invite));
+            return asked(self.ask_lane_hand_over(&to, &doc, invite));
         }
         let mut routed = None;
         if item.sealed.is_none() {
@@ -3542,7 +3607,7 @@ impl App {
                     }
                 }
                 if routed.is_none() {
-                    return asked(lane, trying, self.ask_lane_directory(&to, &doc, invite));
+                    return asked(self.ask_lane_directory(&to, &doc, invite));
                 }
             }
         }
@@ -3724,7 +3789,6 @@ impl App {
         item: &mut OutboxItem,
         doc: &IdentityDoc,
     ) -> Result<Tried, AppError> {
-        let own = item.to == self.state.meta.identity;
         let enforce_deadline = !trying.sets_deadline;
         let Some(sealed) = item.sealed.clone() else {
             return Ok(Tried::Queued("not sealed".into()));
@@ -3760,54 +3824,71 @@ impl App {
         if enforce_deadline && let Some(stopped) = self.replay_deadline_decision(item, None) {
             return Ok(stopped);
         }
-        let peer = if own {
-            None
-        } else {
-            Some(self.peer_client(&item.to, doc)?)
-        };
-        let started = peer
-            .as_ref()
-            .unwrap_or(&self.client)
-            .start_append(
-                sealed.envelope.as_bytes().to_vec(),
-                sealed.apps_version,
-                item.invite_code.as_deref().filter(|_| !own),
-            )
-            .await;
-        let started = if own {
-            self.take(started).await
-        } else {
-            started.map_err(AppError::from)
-        };
-        let result = match started {
+        let (envelope, apps_version) = (sealed.envelope.as_bytes().to_vec(), sealed.apps_version);
+        if item.to != self.state.meta.identity {
+            let client = self.peer_client(&item.to, doc)?;
+            let at = Address::of(doc);
+            let invite = item.invite_code.clone();
+            return Ok(Tried::Ask(Box::pin(async move {
+                let invite = invite.as_deref();
+                let sent = match client.start_append(envelope, apps_version, invite).await {
+                    Ok(call) if call.needs_retry() => Sent::Corrected(Box::new((client, call))),
+                    Ok(call) => {
+                        Sent::Answered(client.finish_append(call).await.map_err(Into::into))
+                    }
+                    Err(error) => Sent::Answered(Err(error.into())),
+                };
+                LaneAnswer::Appended(Box::new(Appended { at, sent }))
+            })));
+        }
+        // The own Dispatch is asked with the app, as for every other write.
+        let started = self.client.start_append(envelope, apps_version, None).await;
+        let result = match self.take(started).await {
             Ok(call) => {
                 if call.needs_retry() {
                     // Keep the first authenticated response before another decision;
                     // a withheld timestamp retry is not a failed or accepted delivery.
-                    if own {
-                        self.keep_observations().await?;
-                    }
+                    self.keep_observations().await?;
                     if let Some(stopped) = self.before_append(item, enforce_deadline).await? {
                         return Ok(stopped);
                     }
                 }
-                let answer = peer
-                    .as_ref()
-                    .unwrap_or(&self.client)
-                    .finish_append(call)
-                    .await;
-                if own {
-                    self.take(answer).await
-                } else {
-                    answer.map_err(AppError::from)
-                }
+                let answer = self.client.finish_append(call).await;
+                self.take(answer).await
             }
             Err(error) => Err(error),
         };
         match result {
             Ok(answer) => Ok(Tried::Accepted(answer)),
-            Err(error) => self.append_failed(lane, trying, item, doc, error).await,
+            Err(error) => self.append_failed(lane, trying, item, error).await,
         }
+    }
+
+    /// Go on after an append the recipient's Dispatch didn't accept. One refused for its
+    /// timestamp by a verified answer goes once more, under the time that answer named, if the
+    /// message still goes.
+    async fn append_answered(
+        &mut self,
+        lane: &mut Lane,
+        trying: &mut Trying,
+        item: &mut OutboxItem,
+        appended: Appended,
+    ) -> Result<Tried, AppError> {
+        let Appended { at, sent } = appended;
+        let (client, call) = match sent {
+            Sent::Corrected(call) => *call,
+            Sent::Answered(Err(error)) => {
+                return self.append_failed(lane, trying, item, error).await;
+            }
+            Sent::Answered(Ok(answer)) => return Ok(Tried::Accepted(answer)),
+        };
+        if let Some(stopped) = self.before_append(item, !trying.sets_deadline).await? {
+            return Ok(stopped);
+        }
+        Ok(Tried::Ask(Box::pin(async move {
+            let sent = Sent::Answered(client.finish_append(call).await.map_err(Into::into));
+            LaneAnswer::Appended(Box::new(Appended { at, sent }))
+        })))
     }
 
     /// The append was refused, or its answer lost.
@@ -3816,7 +3897,6 @@ impl App {
         lane: &mut Lane,
         trying: &mut Trying,
         item: &mut OutboxItem,
-        doc: &IdentityDoc,
         error: AppError,
     ) -> Result<Tried, AppError> {
         let own = item.to == self.state.meta.identity;
@@ -3829,12 +3909,16 @@ impl App {
                 trying.resealed = trying.resealed.saturating_add(1);
                 item.sealed = None;
                 self.save_item(item).await?;
-                if !own && !lane.reread && names_unlisted_app(&item.to, doc, &current) {
+                let doc = match identity::held_copy(&self.reader(), &item.to).await? {
+                    Some((doc, _)) if !own => doc,
+                    _ => self.state.own_doc.clone(),
+                };
+                if !own && !lane.reread && names_unlisted_app(&item.to, &doc, &current) {
                     lane.reread = true;
                     trying.reread = Some(Reread::NewApp(current));
                     return Ok(Tried::Ask(self.ask_lane_doc(&item.to)));
                 }
-                self.take_stale_key(&item.to, doc, &current).await?;
+                self.take_stale_key(&item.to, &doc, &current).await?;
                 Ok(Tried::Again)
             }
             AppError::Dispatch(ClientError::Dispatch {
@@ -4124,17 +4208,8 @@ impl App {
     }
 }
 
-/// Make `request`, unless the recipient's Dispatch gave no answer to it in this turn of its
-/// lane, for the message before.
-fn asked(
-    lane: &Lane,
-    trying: &mut Trying,
-    request: Result<LaneRequest, AppError>,
-) -> Result<Tried, AppError> {
-    if let Some(why) = &lane.silent {
-        trying.unreached = true;
-        return Ok(Tried::Queued(why.clone()));
-    }
+/// The try goes on with the answer to `request`, if it can be made.
+fn asked(request: Result<LaneRequest, AppError>) -> Result<Tried, AppError> {
     match request {
         Ok(request) => Ok(Tried::Ask(request)),
         Err(error) => queued_or(error),

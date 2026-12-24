@@ -34,7 +34,7 @@ use pubky_dispatch_core::records::IdentityDoc;
 use super::directory::{DirectoryRead, HandedOver};
 use super::identity;
 use super::peer::{IdentityAnswer, PEERS_ASKED_AT_ONCE, PeerAsk, read_of};
-use super::send::{Place, Trying, diagnostic, is_local};
+use super::send::{Appended, Place, Trying, diagnostic, is_local};
 use super::state::SourceReads;
 use super::{App, AppError, Refusal, ServiceTimeSample};
 use crate::error::StoreError;
@@ -51,6 +51,8 @@ pub(super) enum LaneAnswer {
     HandedOver(Box<HandedOver>),
     /// Its directory.
     Directory(Box<DirectoryRead>),
+    /// A message, appended to its inbox.
+    Appended(Box<Appended>),
     /// Nothing was asked: the app was only free for its other calls in between.
     Nothing,
 }
@@ -63,8 +65,10 @@ pub(super) struct Lane {
     trying: Option<Trying>,
     /// How the request this try asked for failed.
     pub(super) failed: Option<AppError>,
-    /// Why its Dispatch gave no answer to a request each of its messages needs, for this turn:
-    /// none of them makes it again.
+    /// What the append this try asked for came to.
+    pub(super) appended: Option<Box<Appended>>,
+    /// Why its Dispatch gave no answer, for this turn: the messages after the one that asked
+    /// it don't ask it again, which would take as long for each.
     pub(super) silent: Option<String>,
     /// Its `identity.json` was read again after an answer that puts the copy held in doubt:
     /// once a lane.
@@ -194,6 +198,7 @@ impl Lanes {
             mark,
             trying: None,
             failed: None,
+            appended: None,
             silent: None,
             reread: false,
         })
@@ -366,6 +371,18 @@ impl App {
                         trying.directory = Some(Box::new(directory));
                     }
                 })
+            }
+            LaneAnswer::Appended(appended) => {
+                if self.is_at(&lane.to, &appended.at).await? {
+                    let failed = appended.failed().filter(|error| no_answer(error));
+                    lane.silent = failed.map(diagnostic);
+                    lane.appended = Some(appended);
+                } else if let Some(trying) = &mut lane.trying {
+                    // Accepted where nobody of the counterparty may read it any more: the
+                    // message goes again, to the address named now.
+                    trying.answer_lost();
+                }
+                return Ok(None);
             }
         };
         match taken {
