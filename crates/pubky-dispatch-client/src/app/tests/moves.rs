@@ -3805,6 +3805,27 @@ async fn test_loss_list_step_runs_after_a_read_a_deny_gap_holds() {
     assert!(next.lock().shared.kept.contains(&carol));
 }
 
+#[tokio::test]
+async fn test_loss_own_list_read_before_the_list_upload_tells_the_owed_denials() {
+    // The new service's deny list has no room for the owed upload: a list the app reads
+    // meanwhile lacks its own denial, and the gap that follows tells it all the same
+    // (Dispatch spec 8.3, 12.6 step 2).
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    let permissions = [Permission::ListsRead, Permission::ListsManage];
+    let (w, _router, next, mut app) = owed_upload_of(&permissions, &[], &[dave]).await;
+    let full = many_peers(9, pubky_dispatch_core::ops::MAX_DENY);
+    next.lock().shared.deny.extend(full);
+    app.receive_known(None).await.unwrap();
+    assert_eq!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+    let told = w.protocol.deny_gaps.lock().unwrap().len();
+    assert!(!app.allow_list().await.unwrap().deny.contains(&dave));
+    app.receive_known(None).await.unwrap();
+    assert_eq!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+    let gaps = w.protocol.deny_gaps.lock().unwrap();
+    assert_eq!(gaps.len(), told + 1);
+    assert!(gaps[told].list_read && gaps[told].denied.contains(&dave));
+}
+
 /// Whether the owed list upload waits, refused for a reason that stands.
 #[tokio::test]
 async fn test_loss_list_upload_refused_for_good_waits_for_reads() {
