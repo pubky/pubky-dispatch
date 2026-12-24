@@ -336,7 +336,7 @@ async fn test_receive_need_reads_the_claim_after_the_entries_before_it() {
                 dispatch.app_op(&app_keys("phone"), done.kind()).unwrap();
             }
         });
-        let received = wallet.receive(None).await;
+        let received = wallet.receive_known(None).await;
         if gone {
             let error = received.unwrap_err();
             assert!(
