@@ -725,8 +725,12 @@ impl App {
     }
 
     /// Forget what no entry waits for any more, however the entries left: an awaited sender
-    /// has one held on the feed or stored locally.
+    /// has one held on the feed or stored locally. Nothing after a call that failed: the
+    /// entries it took out in memory alone are there again once the state is loaded.
     pub(super) fn forget_unawaited(&mut self) {
+        if self.reload {
+            return;
+        }
         let now = self.now();
         let state = &self.state;
         let requests = &mut self.peer_requests;

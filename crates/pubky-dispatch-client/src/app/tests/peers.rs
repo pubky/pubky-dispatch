@@ -699,6 +699,48 @@ async fn test_peers_nothing_is_kept_of_senders_no_message_waits_for() {
     }
 }
 
+/// The service lost a message whose sender is awaited, and a commit of the read that passes it
+/// fails, whichever. The message is held again once the state is loaded, so its sender is
+/// awaited on, and no longer once a read passed it.
+#[tokio::test]
+async fn test_peers_senders_are_awaited_on_after_a_failed_commit() {
+    let (mut first, mut last, mut passed) = (0, 0, 0);
+    for nth in 0.. {
+        let fault = match nth {
+            0 => StoreFault::None,
+            _ if first + nth > last => break,
+            _ => StoreFault::FailBefore(first + nth),
+        };
+        let s = Setup::new(false);
+        let store = Arc::new(FaultStore::new(Arc::new(MemoryStore::new()), fault));
+        let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
+        let carol = Sender::new(&s.w, "carol");
+        let seq = carol.note(&s.w, app.app_id());
+        assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+        first = store.commits();
+        s.w.dispatch.lose_entry(seq);
+        loop {
+            match app.receive(None).await {
+                Ok(report) if report.more => {}
+                Ok(_) => break,
+                Err(_) => {
+                    passed += u32::from(!app.state.held.contains_key(&seq));
+                    assert!(app.awaits_first_answers(), "commit {nth}");
+                }
+            }
+        }
+        assert!(!app.awaits_first_answers(), "commit {nth}");
+        assert_eq!(app.peer_requests.sizes()[0], 0);
+        if nth == 0 {
+            last = store.commits();
+        }
+    }
+    assert!(
+        passed > 0,
+        "a commit fails after the message was passed in memory"
+    );
+}
+
 /// 500 unknown senders write: no more than the limit are asked at the same time, also with a
 /// second driver beside the first, and each is asked once.
 #[tokio::test]

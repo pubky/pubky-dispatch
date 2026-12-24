@@ -502,11 +502,11 @@ impl App {
             };
             // A reopening outside a read is tried whenever it is asked for.
             self.reopen_failures = 0;
-            self.forget_unawaited();
             if result.is_err() {
                 self.peer_requests.read_left_out();
                 self.reload = true;
             }
+            self.forget_unawaited();
             let mut report = match result {
                 // A write of this read found the app left behind: the read stopped there,
                 // and the report and the memory show what the store holds.
