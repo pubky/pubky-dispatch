@@ -1101,6 +1101,8 @@ enum Turn {
     Later,
     /// Not in this pass: it was tried in it, or its delivery was refused for good.
     Over,
+    /// Left to the host ([`OutboxReport::apart`]).
+    Apart,
 }
 
 /// What a pass over the outbox has left to do ([`App::outbox_turns`]).
@@ -1120,8 +1122,25 @@ enum Rank {
     New,
     /// Tried before.
     Tried,
-    /// Tried before, and its recipient's `identity.json` couldn't be read.
-    Unread,
+    /// Tried before, and its recipient couldn't be reached.
+    Unreached,
+}
+
+/// A delivery the outbox owes ([`App::outbox_delivery`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OutboxDelivery {
+    /// The message.
+    pub msg_id: String,
+    /// Its recipient.
+    pub to: [u8; 32],
+    /// How many times it was tried: a host that decides on a try later sees here whether
+    /// another call made one since.
+    pub tries: u64,
+    /// The host or its protocol holds it back now, so a try would send nothing.
+    pub waits: bool,
+    /// The recipient couldn't be reached in the last try.
+    pub unreached: bool,
 }
 
 /// What a flush of the outbox did.
@@ -1153,6 +1172,9 @@ pub struct OutboxReport {
     /// `true` stops after one pass, even with messages still queued; it flushes again on its
     /// own triggers ([`App::flush_outbox`]).
     pub more: bool,
+    /// The deliveries [`App::flush_outbox_apart`] left to the host, in the order of the pass.
+    /// They stay queued, and `more` doesn't count them.
+    pub apart: Vec<OutboxDelivery>,
 }
 
 /// The envelope sealed for one try, and where.
@@ -1272,10 +1294,11 @@ pub(crate) struct OutboxItem {
     /// The last pass over the outbox that tried it ([`OutNext::pass`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pass: Option<u64>,
-    /// The recipient's `identity.json` couldn't be read in the last try that needed it,
-    /// whether or not a held copy still routed the message ([`App::recipient_unread`]).
+    /// The recipient couldn't be reached in the last try: its `identity.json` couldn't be
+    /// read, whether or not a held copy still routed the message
+    /// ([`App::recipient_unreached`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    unread: bool,
+    unreached: bool,
 }
 
 impl std::fmt::Debug for OutboxItem {
@@ -1338,10 +1361,20 @@ impl OutboxItem {
     fn rank(&self) -> Rank {
         if self.never_tried() {
             Rank::New
-        } else if self.unread && self.delivery_owed() {
-            Rank::Unread
+        } else if self.unreached && self.delivery_owed() {
+            Rank::Unreached
         } else {
             Rank::Tried
+        }
+    }
+
+    fn owed_delivery(&self, waits: bool) -> OutboxDelivery {
+        OutboxDelivery {
+            msg_id: self.msg_id.clone(),
+            to: self.to,
+            tries: self.tries,
+            waits,
+            unreached: self.unreached,
         }
     }
 
@@ -2700,7 +2733,7 @@ impl App {
             record_batch: None,
             envelope_sent: false,
             pass: None,
-            unread: false,
+            unreached: false,
         })
     }
 
@@ -2755,7 +2788,7 @@ impl App {
             record_batch: None,
             envelope_sent: false,
             pass: None,
-            unread: false,
+            unreached: false,
         })
     }
 
@@ -2764,7 +2797,8 @@ impl App {
     /// is one unit, as [`App::send`]'s. A try whose reply grant is owed sends one kept
     /// batch first, and the entry is written only once no batch is kept; otherwise the call
     /// sends no kept batch beyond the one each write of the try sends first. A read, a write
-    /// or the flushes' passes send the rest.
+    /// or the flushes' passes send the rest. While a pass of the flushes is under way, the try
+    /// is the message's one in it.
     ///
     /// # Errors
     ///
@@ -2774,7 +2808,8 @@ impl App {
             let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            self.flush_item(msg_id, None).await?;
+            let pass = self.open_pass().await?;
+            self.flush_item(msg_id, pass).await?;
             self.delivery(msg_id).await
         })
         .await
@@ -2862,7 +2897,7 @@ impl App {
             item.tries = 0;
             item.last_error = None;
             item.pass = None;
-            item.unread = false;
+            item.unreached = false;
             // A re-send goes only while the recipient keeps the processed pair, 30 days from
             // the first acceptance (Dispatch spec 11).
             item.replay_until_ms = [
@@ -2913,7 +2948,7 @@ impl App {
             record_batch: None,
             envelope_sent: false,
             pass: None,
-            unread: false,
+            unreached: false,
         };
         let mut tx = self.tx()?;
         tx.put(&out_key(&item.msg_id), &item)?;
@@ -3096,6 +3131,30 @@ impl App {
     ///
     /// A store failure, or an alarm. A message that can't be delivered now stays queued.
     pub async fn flush_outbox(&mut self) -> Result<OutboxReport, AppError> {
+        self.flush_pass(None).await
+    }
+
+    /// [`App::flush_outbox`] that asks no recipient's Homeserver: a message whose recipient
+    /// would have to be looked up first ([`App::recipient_lookup`]), or is in `busy`, isn't
+    /// tried. [`OutboxReport::apart`] names them, for the host to look up each recipient
+    /// without the app and then send with [`App::flush_message`], as it does already for those
+    /// in `busy`. So no recipient that can't be reached holds up the others or the app's other
+    /// calls. A pass ends without waiting for them.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::flush_outbox`].
+    pub async fn flush_outbox_apart(
+        &mut self,
+        busy: &BTreeSet<[u8; 32]>,
+    ) -> Result<OutboxReport, AppError> {
+        self.flush_pass(Some(busy)).await
+    }
+
+    async fn flush_pass(
+        &mut self,
+        busy: Option<&BTreeSet<[u8; 32]>>,
+    ) -> Result<OutboxReport, AppError> {
         Box::pin(async move {
             let _reads = self.begin_reads();
             self.ready_local().await?;
@@ -3105,8 +3164,7 @@ impl App {
             // The units this flush started: a delivery of the own `identity.json` or a
             // message's try. Past the budget none starts but the flush's first.
             let mut units = 0usize;
-            let next: Option<OutNext> = self.reader().get(OUT_NEXT).await?;
-            let open_pass = next.filter(|next| next.open).map(|next| next.pass);
+            let open_pass = self.open_pass().await?;
             let messages_open = open_pass.is_some();
             // The two passes go together: a flush that continues one starts no new pass of
             // the other, so a loop "flush while more" tries each delivery and message once.
@@ -3140,7 +3198,7 @@ impl App {
                 pass,
                 messages,
                 mut recipients,
-            } = self.outbox_turns(open_pass).await?;
+            } = self.outbox_turns(open_pass, busy).await?;
             if !run_messages || (units > 0 && self.spent(&budget)) {
                 recipients.clear();
             }
@@ -3167,6 +3225,11 @@ impl App {
                 }
                 // Tried already in this pass, or no pass of the messages in this flush.
                 if !run_messages || turn == Turn::Over {
+                    report.queued.push(msg_id);
+                    continue;
+                }
+                if turn == Turn::Apart {
+                    report.apart.push(item.owed_delivery(false));
                     report.queued.push(msg_id);
                     continue;
                 }
@@ -3211,6 +3274,12 @@ impl App {
         .await
     }
 
+    /// The number of the pass over the outbox under way, if one is.
+    async fn open_pass(&self) -> Result<Option<u64>, AppError> {
+        let next: Option<OutNext> = self.reader().get(OUT_NEXT).await?;
+        Ok(next.filter(|next| next.open).map(|next| next.pass))
+    }
+
     /// Keep where flushing the outbox stands.
     async fn keep_pass(&mut self, next: OutNext) -> Result<(), AppError> {
         let mut tx = self.tx()?;
@@ -3222,8 +3291,13 @@ impl App {
     /// tries it ([`OutboxItem::rank`], the oldest first). A flush tries at most
     /// [`OUTBOX_TRIES_PER_FLUSH`], and none whose recipient couldn't be read together with
     /// others. A held one makes no request for its delivery: it doesn't count towards the
-    /// four, and each flush looks at it again.
-    async fn outbox_turns(&self, open: Option<u64>) -> Result<OutboxTurns, AppError> {
+    /// four, and each flush looks at it again. With `busy`, nor do those left to the host
+    /// ([`App::flush_outbox_apart`]).
+    async fn outbox_turns(
+        &self,
+        open: Option<u64>,
+        busy: Option<&BTreeSet<[u8; 32]>>,
+    ) -> Result<OutboxTurns, AppError> {
         let mut items = self.reader().scan::<OutboxItem>(OUT_PREFIX).await?;
         items.sort_by(|(a_id, a), (b_id, b)| {
             (a.rank(), a.queued_ms, a_id).cmp(&(b.rank(), b.queued_ms, b_id))
@@ -3239,7 +3313,14 @@ impl App {
                 continue;
             }
             if !self.delivery_waits(&item).await? {
-                let last = item.rank() == Rank::Unread;
+                if let Some(busy) = busy
+                    && item.delivery_owed()
+                    && (busy.contains(&item.to) || self.read_is_due(&item.to).await?)
+                {
+                    messages.push((msg_id, item, Turn::Apart));
+                    continue;
+                }
+                let last = item.rank() == Rank::Unreached;
                 later |= to_try >= OUTBOX_TRIES_PER_FLUSH || *unread.get_or_insert(last) != last;
                 if !later {
                     to_try += 1;
@@ -3258,27 +3339,21 @@ impl App {
         })
     }
 
-    /// Whom the next [`App::flush_outbox`] sends to, as the outbox stands now: the recipients
-    /// of the messages it would try. With [`App::recipient_lookup`] a host has them looked up
-    /// before the flush, without the app. A message queued or released since is the flush's
-    /// own to look up.
+    /// The delivery of the message `msg_id` that the outbox owes; `None` once it was accepted
+    /// or ended, and for one the outbox doesn't hold.
     ///
     /// # Errors
     ///
-    /// An alarm, a refusal of a stopped app or a store failure.
-    pub async fn outbox_recipients(&mut self) -> Result<BTreeSet<[u8; 32]>, AppError> {
-        Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            let next: Option<OutNext> = self.reader().get(OUT_NEXT).await?;
-            let open = next.filter(|next| next.open).map(|next| next.pass);
-            // Such a flush only goes on with the deliveries of the own `identity.json`.
-            if open.is_none() && self.peers_pass_open().await? {
-                return Ok(BTreeSet::new());
-            }
-            Ok(self.outbox_turns(open).await?.recipients)
-        })
-        .await
+    /// A store failure.
+    pub async fn outbox_delivery(&self, msg_id: &str) -> Result<Option<OutboxDelivery>, AppError> {
+        let Some(item) = self.read_outbox(msg_id).await? else {
+            return Ok(None);
+        };
+        if !item.delivery_pending() {
+            return Ok(None);
+        }
+        let waits = self.delivery_waits(&item).await?;
+        Ok(Some(item.owed_delivery(waits)))
     }
 
     /// One try of each job of one message. Returns whether a delivery was given up as
@@ -4030,7 +4105,10 @@ impl App {
         // 7.4.10).
         let presented = !own && invite.is_some();
         let doc = self.peer_identity(&to, false).await;
-        item.unread = self.recipient_unread(&to).await?.unwrap_or(item.unread);
+        item.unreached = self
+            .recipient_unreached(&to)
+            .await?
+            .unwrap_or(item.unreached);
         let doc = match doc {
             Ok(doc) => doc,
             Err(error) => return queued_or(error).map(Delivered::Tried),
@@ -4777,7 +4855,7 @@ mod tests {
             record_batch: None,
             envelope_sent: true,
             pass: None,
-            unread: false,
+            unreached: false,
         }
     }
 

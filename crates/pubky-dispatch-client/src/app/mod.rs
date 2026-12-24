@@ -144,7 +144,7 @@ pub use claims::{
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{
     DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, IdentityLookup, Initiator,
-    MayAct, PEER_DELIVERY_MS, PeerIdentity, RecipientCopies, RecipientLookup, UnreadRecipients,
+    LookedUpRecipient, MayAct, PEER_DELIVERY_MS, PeerIdentity, RecipientCopy, RecipientLookup,
 };
 pub use records::{
     Collection, CollectionListed, CurrentCollection, FlaggedWrite, KeptOp, KeptReason,
@@ -153,10 +153,10 @@ pub use records::{
 };
 pub use send::{
     AppendDecision, Delivery, DeliveryOrigin, DeliveryView, MAX_APPEND_RECORDS,
-    MAX_CARRIED_OUTBOX_BYTES, OUTBOX_TRIES_PER_FLUSH, OutboxReport, OutgoingMessage, QueuedMessage,
-    RecordJob, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage, SignedMessage,
-    UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_TRIES, UNDELIVERABLE_TRY_SPACING_MS,
-    UndeliverableReason,
+    MAX_CARRIED_OUTBOX_BYTES, OUTBOX_TRIES_PER_FLUSH, OutboxDelivery, OutboxReport,
+    OutgoingMessage, QueuedMessage, RecordJob, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage,
+    SignedMessage, UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_TRIES,
+    UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -983,13 +983,14 @@ pub struct App {
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
-    /// The recipients a lookup just asked for, with those whose `identity.json` it couldn't
-    /// read from their Homeservers: a send doesn't read these again, and no lookup any of
-    /// them, while the [`UnreadRecipients`] of the lookup is held, by the flush under way or
-    /// by the host. So it ends with a call dropped midway too.
+    /// The recipients just looked up, with whether their `identity.json` couldn't be read from
+    /// their Homeservers: a send doesn't read such a one again, and there is no other lookup,
+    /// while the [`LookedUpRecipient`] is held, by the flush under way or by the host. So it
+    /// ends with a call dropped midway too.
     looked_up: Vec<Weak<directory::LookedUp>>,
-    /// When the own Dispatch last answered a request of this app value with its time, device
-    /// clock: a sign that the app itself isn't offline ([`App::recipient_unread`]).
+    /// When the own Dispatch last answered a request of this app value with its time, or a
+    /// recipient's Homeserver a lookup, device clock: a sign that the app itself isn't offline
+    /// ([`App::recipient_unreached`]).
     answered_ms: Option<u64>,
     /// The identities whose `identity.json` the public call under way couldn't read from their
     /// Homeservers, which it asks no second time ([`App::begin_reads`]).

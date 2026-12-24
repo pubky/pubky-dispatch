@@ -2724,13 +2724,10 @@ async fn held_of(app: &App, pubky: &[u8; 32]) -> Option<(u64, Option<u64>)> {
     Some((doc.version(), reads.latest()))
 }
 
-/// Look up `recipients` without the app, and return what was read.
-async fn look_up<const N: usize>(
-    app: &mut App,
-    recipients: [[u8; 32]; N],
-) -> crate::app::RecipientCopies {
-    let lookup = app.recipient_lookup(recipients.into()).await.unwrap();
-    lookup.read().await
+/// Look up `recipient` without the app, and return what was read.
+async fn look_up(app: &mut App, recipient: &[u8; 32]) -> crate::app::RecipientCopy {
+    let lookup = app.recipient_lookup(recipient).await.unwrap();
+    lookup.expect("due").read().await
 }
 
 /// While a recipient's Homeserver doesn't answer, the app sends, reads and queues. The flush
@@ -2743,11 +2740,8 @@ async fn test_recipient_lookup_leaves_the_app_free() {
     let [carol, dave] = ["carol", "dave"].map(|name| identity(name).public());
     let mut ids = queue_to(&s, &mut app, &[carol]).await;
     *latent.hangs.lock().unwrap() = Some(carol);
-    let to = app.outbox_recipients().await.unwrap();
-    assert_eq!(to, [carol].into());
-    let lookup = app.recipient_lookup(to).await.unwrap();
-    assert_eq!(format!("{lookup:?}"), "RecipientLookup(1)");
-    assert!(!lookup.is_empty());
+    let lookup = app.recipient_lookup(&carol).await.unwrap().unwrap();
+    assert_eq!(format!("{lookup:?}"), "RecipientLookup");
     let reading = tokio::spawn(lookup.read());
     while s.reads_of(&carol) == 0 {
         tokio::task::yield_now().await;
@@ -2762,9 +2756,9 @@ async fn test_recipient_lookup_leaves_the_app_free() {
     assert_eq!(s.reads_of(&carol), 1);
     assert!(!reading.is_finished());
     *latent.hangs.lock().unwrap() = None;
-    let copies = reading.await.unwrap();
-    assert_eq!(format!("{copies:?}"), "RecipientCopies(1)");
-    let unread = app.take_recipients(copies).await.unwrap();
+    let copy = reading.await.unwrap();
+    assert_eq!(format!("{copy:?}"), "RecipientCopy");
+    let unread = app.take_recipient(copy).await.unwrap();
     app.flush_outbox().await.unwrap();
     assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [1, 1]);
     assert_eq!(tries(&app, &ids).await, [1, 1]);
@@ -2776,23 +2770,51 @@ async fn test_recipient_lookup_leaves_the_app_free() {
     assert_eq!(s.reads_of(&carol), 2);
 }
 
-/// A host is told the recipients the next flush reads, in each flush of a pass: at most four
-/// messages, none held, and none for a flush that only goes on with the deliveries of the own
-/// `identity.json`.
+/// A flush that asks no Homeserver tries what it can, however many messages before those need
+/// a lookup, and leaves these to the host in order, with those to a recipient the host is
+/// asking already. They keep no pass open, and a try the host makes in a pass is their one in
+/// it. A held one is neither tried nor left, and a flush that only goes on with the deliveries
+/// of the own `identity.json` leaves nothing.
 #[tokio::test]
-async fn test_outbox_recipients_are_those_the_next_flush_reads() {
+async fn test_flush_outbox_apart_leaves_whom_it_would_look_up() {
     let s = Setup::new(false);
     let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
-    let names = ["carol", "dave", "erin", "frank", "grace", "heidi"];
-    let all = names.map(|name| identity(name).public());
-    let [carol, dave, erin, frank, grace, heidi] = all;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    let [carol, dave, erin] = ["carol", "dave", "erin"].map(|name| identity(name).public());
     app.hold_queued(&dave).await.unwrap();
-    queue_to(
-        &s,
-        &mut app,
-        &[carol, dave, carol, erin, frank, grace, heidi],
-    )
-    .await;
+    let to = [
+        carol, carol, erin, carol, erin, dave, bob, bob, bob, bob, bob,
+    ];
+    let ids = queue_to(&s, &mut app, &to).await;
+    let nobody = std::collections::BTreeSet::new();
+    let left = |report: &crate::app::OutboxReport| -> Vec<_> {
+        let apart = report.apart.iter();
+        apart.map(|d| (d.msg_id.clone(), d.to, d.tries)).collect()
+    };
+    let expected: Vec<_> = (0..5).map(|n| (ids[n].clone(), to[n], 0)).collect();
+    let first = app.flush_outbox_apart(&nobody).await.unwrap();
+    assert_eq!((&first.done[..], first.more), (&ids[6..10], true));
+    assert_eq!(left(&first), expected);
+    // Tried by the host while the pass is under way: not again in it.
+    let copy = look_up(&mut app, &carol).await;
+    let looked_up = app.take_recipient(copy).await.unwrap();
+    app.flush_message(&ids[0]).await.unwrap();
+    drop(looked_up);
+    let second = app.flush_outbox_apart(&nobody).await.unwrap();
+    assert_eq!((&second.done[..], second.more), (&ids[10..], false));
+    assert_eq!(left(&second), expected[1..]);
+    assert_eq!([carol, dave, erin].map(|p| s.reads_of(&p)), [1, 0, 0]);
+    assert_eq!(tries(&app, &ids[..6]).await, [1, 0, 0, 0, 0, 0]);
+    let one = app.outbox_delivery(&ids[0]).await.unwrap().unwrap();
+    assert!(one.unreached && !one.waits, "{one:?}");
+    assert!(app.outbox_delivery(&ids[5]).await.unwrap().unwrap().waits);
+    assert_eq!(app.outbox_delivery(&ids[6]).await.unwrap(), None);
+
+    let again = queue_to(&s, &mut app, &[bob]).await;
+    let busy = app.flush_outbox_apart(&[bob].into()).await.unwrap();
+    assert_eq!((busy.done.len(), busy.apart.len()), (0, 6));
+    assert!(busy.apart.iter().any(|d| d.msg_id == again[0]));
     let mut tx = app.tx().unwrap();
     let own_version = app.state.own_doc.version();
     let going_on = json!({
@@ -2800,28 +2822,29 @@ async fn test_outbox_recipients_are_those_the_next_flush_reads() {
     });
     tx.put("peers_doc", &going_on).unwrap();
     app.commit(tx).await.unwrap();
-    let [ivan, judy, karl] = ["ivan", "judy", "karl"].map(|name| identity(name).public());
-    let all = [&all[..], &[ivan, judy, karl]].concat();
-    let passes = [
-        (vec![], vec![]),
-        (vec![], vec![carol, erin, frank]),
-        (vec![], vec![grace, heidi]),
-        (vec![], vec![carol, erin, frank]),
-        // Never tried: these go first, and alone, since the others couldn't be read.
-        (vec![ivan, judy, karl], vec![ivan, judy, karl]),
-        (vec![], vec![grace, heidi]),
-    ];
-    for (queued, expected) in passes {
-        queue_to(&s, &mut app, &queued).await;
-        let expected: std::collections::BTreeSet<_> = expected.into_iter().collect();
-        assert_eq!(app.outbox_recipients().await.unwrap(), expected);
-        let before: Vec<_> = all.iter().map(|pubky| s.reads_of(pubky)).collect();
-        app.flush_outbox().await.unwrap();
-        let read = std::iter::zip(all.clone(), before)
-            .filter(|(pubky, before)| s.reads_of(pubky) > *before)
-            .map(|(pubky, _)| pubky);
-        assert_eq!(read.collect::<std::collections::BTreeSet<_>>(), expected);
-    }
+    let peers = app.flush_outbox_apart(&nobody).await.unwrap();
+    assert_eq!((peers.done.len(), peers.apart.len()), (0, 0));
+}
+
+/// A payee's document looked up just now, whose Homeserver didn't answer, isn't asked for again
+/// while the answer is held, also not for its app records.
+#[tokio::test]
+async fn test_identity_of_asks_for_nobody_just_looked_up() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let bob = s.w.bob.public();
+    app.identity_of(&bob, false).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    let copy = look_up(&mut app, &bob).await;
+    let looked_up = app.take_recipient(copy).await.unwrap();
+    let reads = s.reads_of(&bob);
+    let held = app.identity_of(&bob, true).await.unwrap();
+    assert_eq!(held.homeserver, crate::app::HomeserverCopy::Unavailable);
+    assert_eq!(s.reads_of(&bob), reads);
+    drop(looked_up);
+    app.identity_of(&bob, true).await.unwrap();
+    assert_eq!(s.reads_of(&bob), reads + 1);
 }
 
 /// A copy taken late, after a reload too, replaces no newer one, whose version stays the
@@ -2835,20 +2858,25 @@ async fn test_recipient_lookup_taken_late_keeps_the_newer_copy() {
     let publish = |doc| s.w.homeserver.publish(&doc).unwrap();
     publish(document("carol", 1, "https://one.example"));
     publish(document("dave", 1, "https://one.example"));
-    let first = look_up(&mut app, [carol]).await;
-    let second = look_up(&mut app, [carol, dave]).await;
+    let first = look_up(&mut app, &carol).await;
+    let second = [
+        look_up(&mut app, &carol).await,
+        look_up(&mut app, &dave).await,
+    ];
     let began = s.w.clock.now_ms();
     s.w.clock.advance_ms(1_000);
     publish(document("carol", 2, "https://two.example"));
     app.peer_identity(&carol, false).await.unwrap();
     let newer = held_of(&app, &carol).await;
     assert_eq!(newer, Some((2, Some(began + 1_000))));
-    let _ = app.take_recipients(first).await.unwrap();
+    let _ = app.take_recipient(first).await.unwrap();
     assert_eq!(held_of(&app, &carol).await, newer);
     drop(app);
     let (mut app, _) = s.load_latent(store).await;
     s.w.clock.set_ms(began + crate::app::DOC_CACHE_MS - 1);
-    let _ = app.take_recipients(second).await.unwrap();
+    for copy in second {
+        let _ = app.take_recipient(copy).await.unwrap();
+    }
     assert_eq!(held_of(&app, &carol).await, newer);
     assert_eq!(held_of(&app, &dave).await, Some((1, Some(began))));
     app.peer_identity(&dave, false).await.unwrap();
@@ -2865,14 +2893,16 @@ async fn test_recipient_lookup_failed_long_ago_or_read_since_is_made_again() {
     let s = Setup::new(false);
     let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
     let [carol, dave] = ["carol", "dave"].map(|name| identity(name).public());
-    let copies = look_up(&mut app, [carol, dave]).await;
+    let carols = look_up(&mut app, &carol).await;
+    let daves = look_up(&mut app, &dave).await;
     s.w.clock.advance_ms(crate::app::DOC_CACHE_MS - 1);
     s.w.homeserver
         .publish(&document("dave", 1, "https://one.example"))
         .unwrap();
     app.peer_identity(&dave, false).await.unwrap();
     assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [1, 2]);
-    let _unread = app.take_recipients(copies).await.unwrap();
+    let _carol = app.take_recipient(carols).await.unwrap();
+    let _dave = app.take_recipient(daves).await.unwrap();
     app.peer_identity(&carol, false).await.unwrap_err();
     app.peer_identity(&dave, true).await.unwrap();
     assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [1, 3]);
@@ -2900,14 +2930,16 @@ async fn test_recipient_lookup_asks_for_nobody_twice_while_held() {
     store.refuse_puts_as_too_large(Some(crate::app::state::key::ident_doc(&dave).as_bytes()));
     let mut held = Vec::new();
     for pubky in [carol, dave] {
-        let copies = look_up(&mut app, [pubky]).await;
-        held.push(app.take_recipients(copies).await.unwrap());
+        let copy = look_up(&mut app, &pubky).await;
+        held.push(app.take_recipient(copy).await.unwrap());
     }
-    let again = app.recipient_lookup([carol, dave].into()).await.unwrap();
-    assert!(again.is_empty(), "{again:?}");
-    drop(held);
-    let again = app.recipient_lookup([carol, dave].into()).await.unwrap();
-    assert_eq!(format!("{again:?}"), "RecipientLookup(2)");
+    for asked in [true, false] {
+        for pubky in [carol, dave] {
+            let again = app.recipient_lookup(&pubky).await.unwrap();
+            assert_eq!(again.is_none(), asked);
+        }
+        held.clear();
+    }
 }
 
 /// No copy is taken of an identity that equivocated meanwhile, nor by an app stopped
@@ -2920,23 +2952,22 @@ async fn test_recipient_lookup_leaves_equivocating_and_stopped_alone() {
     let publish = |doc| s.w.homeserver.publish(&doc).unwrap();
     publish(document("carol", 2, "https://one.example"));
     publish(document("dave", 1, "https://one.example"));
-    let carols = look_up(&mut app, [carol]).await;
-    let daves = look_up(&mut app, [dave]).await;
+    let carols = look_up(&mut app, &carol).await;
+    let daves = look_up(&mut app, &dave).await;
     publish(document("carol", 1, "https://one.example"));
     app.peer_identity(&carol, true).await.unwrap();
     publish(document("carol", 1, "https://two.example"));
     app.peer_identity(&carol, true).await.unwrap_err();
     let held = held_of(&app, &carol).await;
-    let _ = app.take_recipients(carols).await.unwrap();
+    let _ = app.take_recipient(carols).await.unwrap();
     assert_eq!(held_of(&app, &carol).await, held);
-    let nobody = app.recipient_lookup([carol].into()).await.unwrap();
-    assert!(nobody.is_empty(), "{nobody:?}");
+    let nobody = app.recipient_lookup(&carol).await.unwrap();
+    assert!(nobody.is_none(), "{nobody:?}");
     app.raise_rollback("sample", "a rule").await.unwrap();
     let stopped = AppError::Refused(crate::app::Refusal::Stopped);
-    assert_eq!(app.take_recipients(daves).await.unwrap_err(), stopped);
+    assert_eq!(app.take_recipient(daves).await.unwrap_err(), stopped);
     assert_eq!(held_of(&app, &dave).await, None);
-    assert_eq!(app.outbox_recipients().await.unwrap_err(), stopped);
-    let refused = app.recipient_lookup([dave].into()).await;
+    let refused = app.recipient_lookup(&dave).await;
     assert_eq!(refused.unwrap_err(), stopped);
 }
 
@@ -2952,8 +2983,8 @@ async fn test_recipient_lookup_dropped_changes_nothing() {
     let carol = identity("carol").public();
     queue_to(&s, &mut app, &[carol]).await;
     *latent.hangs.lock().unwrap() = Some(carol);
-    let unread = app.recipient_lookup([carol].into()).await.unwrap();
-    let lookup = app.recipient_lookup([carol].into()).await.unwrap();
+    let unread = app.recipient_lookup(&carol).await.unwrap();
+    let lookup = app.recipient_lookup(&carol).await.unwrap().unwrap();
     let before = snapshot(&app, &store);
     drop(unread);
     assert_eq!(s.reads_of(&carol), 0);
@@ -2973,8 +3004,8 @@ async fn test_recipient_lookup_dropped_changes_nothing() {
         ms: 0,
     };
     s.router.add(ORIGIN, Arc::new(down) as Arc<dyn Transport>);
-    let nobody = app.recipient_lookup([carol].into()).await.unwrap();
-    assert!(nobody.is_empty(), "{nobody:?}");
+    let nobody = app.recipient_lookup(&carol).await.unwrap();
+    assert!(nobody.is_none(), "{nobody:?}");
 }
 
 #[tokio::test]
