@@ -24895,6 +24895,65 @@ async fn test_delete_forbidden_refuses_authorized_delete_without_alarm_and_keeps
     );
 }
 
+/// An app that was away for more than 30 days, until the Dispatch let go of that part of its
+/// feed, finds what the records became meanwhile by a listing (Dispatch spec 8.3).
+#[tokio::test]
+async fn test_records_written_in_a_dropped_part_of_the_feed_are_listed() {
+    for reads_lists in [true, false] {
+        let s = Setup::new();
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            at_head: true,
+            ..Default::default()
+        }));
+        let permissions: Vec<_> = ALL_PERMISSIONS
+            .into_iter()
+            .filter(|permission| reads_lists || *permission != Permission::ListsRead)
+            .collect();
+        let mut writer = s.join("writer").await;
+        let mut reader = s.join_with("reader", &permissions).await;
+        let [changed, new] = ["changed", "new"].map(|name| s.target(name));
+        writer
+            .put_record(&changed, &value(&["a"]), vec![])
+            .await
+            .unwrap();
+        reader.receive(None).await.unwrap();
+        writer.receive(None).await.unwrap();
+        let mut last = 0;
+        for target in [&changed, &new] {
+            let written = writer
+                .put_record(target, &value(&["a", "b"]), vec![])
+                .await
+                .unwrap();
+            last = written.version.version;
+        }
+        for _ in 0..2 {
+            s.w.clock.advance_ms(31 * DAY_MS);
+            writer.receive(None).await.unwrap();
+            writer
+                .put_record(&s.target("later"), &value(&["c"]), vec![])
+                .await
+                .unwrap();
+        }
+        let (_, dropped) = s.w.dispatch.retained();
+        assert!(last <= dropped, "the feed still has them");
+        for _ in 0..3 {
+            reader.receive(None).await.unwrap();
+        }
+        assert!(reader.chain_gap());
+        for target in [&changed, &new, &s.target("later")] {
+            let key = writer.record_key(target).unwrap();
+            let there = writer.shared_record(&key).await.unwrap().unwrap();
+            let here = reader.shared_record(&key).await.unwrap().unwrap();
+            assert_eq!(
+                (here.version, here.content),
+                (there.version, there.content),
+                "{reads_lists}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_delete_forbidden_alarms_only_on_proved_delete_without_delete_scope() {
     use std::sync::atomic::Ordering::SeqCst;

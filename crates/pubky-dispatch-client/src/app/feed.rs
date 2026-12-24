@@ -1134,6 +1134,13 @@ impl App {
         if history_gap.is_some() {
             read.tx.delete(key::RECONCILED)?;
         }
+        // Record writes behind a checkpoint never come: a listing is owed, made before any
+        // item of the page, unless this read made one before any item, as after a restore
+        // (Dispatch spec 8.3).
+        let relist = history_gap.is_some() && !self.listed_before_items;
+        if relist {
+            self.owe_item_listing(start, false, None, &mut read).await?;
+        }
         // Items behind a checkpoint never come: the deny list's history has a gap, which
         // the protocol is told, with the list read after it, before anything of the page
         // (Dispatch spec 8.3, 12.4).
@@ -1161,7 +1168,7 @@ impl App {
             self.note_put_backs_passed(page.cursor).await?;
         }
         let mut stopped = None;
-        let mut list_through = None;
+        let mut list_through = relist.then_some(start);
         if let Some(check) = compared.restore {
             // Kept before any item of the page is handled: a move an item's effect sends
             // follows the report, so it takes nothing from the verdict (Dispatch spec 12.4
@@ -1181,14 +1188,16 @@ impl App {
             // protocol is handed it, and a listing is owed, made before any item of the
             // page, unless this read made one before any item, as after a restore (Dispatch
             // spec 8.3 "Ahead", 12.4 condition 4).
-            let listed = self.listed_before_items;
+            let listed = self.listed_before_items || relist;
             self.hand_held_gap(held, position, page.server_time_ms, !listed, &mut read)
                 .await?;
             if !listed {
                 list_through = Some(start);
             }
-            // A protocol that didn't take the gap's call stays before it; when none is left
-            // in step, nothing of the page is handed before it.
+        }
+        if relist || compared.gap.is_some() {
+            // A protocol that waits for the listing, or didn't take the gap's call, stays
+            // before it; when none is left in step, nothing of the page is handed before it.
             self.step_told(start, &read.left, &read.run);
             read.left.clear();
             if !self.any_in_step() && read.run.is_empty() {
