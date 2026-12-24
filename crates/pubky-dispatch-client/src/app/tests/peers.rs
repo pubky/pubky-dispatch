@@ -1410,6 +1410,8 @@ async fn test_peers_page_from_before_a_restored_apps_cursor_move_ends_nothing() 
         .await
         .unwrap();
     while app.receive(None).await.unwrap().more {}
+    app.end_reconcile_all().await.unwrap();
+    assert!(!app.reconcile_mode());
     let restore = |app: &App| app.state.chain.as_ref().unwrap().restore;
     assert_eq!(restore(&app), Some(RestorePending::Cursor));
     app.flush_cursor().await.unwrap();
