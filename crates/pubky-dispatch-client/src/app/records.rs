@@ -2006,6 +2006,21 @@ impl App {
         tx.delete(&seen_key(&key))
     }
 
+    /// Let the copy kept over a delete go ([`SharedRecord::deleted`]): from now on the app is as
+    /// one that joined after the record moved (Dispatch spec 10.4).
+    pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
+        let key = copy.key;
+        let collection = Collection::new(&copy.collection, copy.policy.clone());
+        let mut tx = self.tx()?;
+        self.end_record_lifetime(key, &collection, copy.version, &mut tx)?;
+        self.set_care(&key, &copy.collection, false, &mut tx)
+            .await?;
+        let index = collection_prefix(&self.collection_id(&copy.collection));
+        tx.delete(&format!("{index}{}", b64(&key)))?;
+        tx.delete(&record_key_of(&key))?;
+        self.commit(tx).await
+    }
+
     // ---------------------------------------------------------------------------------
     // Reads from the Dispatch
 
@@ -4496,14 +4511,23 @@ impl App {
     }
 
     async fn kept_certs(&self, app_id: &[u8; 16]) -> Result<Vec<AppCert>, AppError> {
-        let prefix = format!(
+        self.certs_under(&format!(
             "{CERT_PREFIX}{}/",
             pubky_dispatch_core::enc::zbase32_encode(app_id)
-        );
+        ))
+        .await
+    }
+
+    /// The certificates of every own app whose records the app checked.
+    pub(super) async fn own_certs(&self) -> Result<Vec<AppCert>, AppError> {
+        self.certs_under(CERT_PREFIX).await
+    }
+
+    async fn certs_under(&self, prefix: &str) -> Result<Vec<AppCert>, AppError> {
         let identity = self.state.meta.identity;
         Ok(self
             .reader()
-            .scan::<SignedDoc>(&prefix)
+            .scan::<SignedDoc>(prefix)
             .await?
             .into_iter()
             .filter_map(|(_, signed)| AppCert::verify(&signed, &identity).ok())
@@ -6360,7 +6384,7 @@ pub(super) fn check_record_address(
     None
 }
 
-fn store_corrupt() -> AppError {
+pub(super) fn store_corrupt() -> AppError {
     AppError::Store(crate::error::StoreError::Corrupt)
 }
 

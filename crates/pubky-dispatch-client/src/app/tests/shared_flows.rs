@@ -34,6 +34,7 @@ use crate::testing::{Fault, PeerDispatch, Router};
 use crate::transport::Transport;
 
 pub(super) mod collection_index;
+mod histories;
 mod kept_copies;
 mod seen_marks;
 
@@ -289,11 +290,19 @@ impl Protocol for ItemsProtocol {
     }
 
     fn history_of(&self, _: &str, _: &Policy) -> Option<crate::app::History> {
-        let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+        let collections = self.collections.lock().unwrap();
+        let named = collections.iter().flatten().cloned();
+        let record = named
+            .into_iter()
+            .find(|collection| collection.name == "sample.history")
+            .unwrap_or_else(|| {
+                let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+                Collection::new("sample.history", policy)
+            });
         self.has_history
             .load(std::sync::atomic::Ordering::SeqCst)
             .then(|| crate::app::History {
-                record: RecordTarget::new(Collection::new("sample.history", policy), b""),
+                record: RecordTarget::new(record, b""),
                 folder: "/priv/sample/history/".into(),
             })
     }
