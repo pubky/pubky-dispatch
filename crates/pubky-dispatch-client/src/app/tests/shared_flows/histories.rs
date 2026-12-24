@@ -1,5 +1,5 @@
 //! Histories at the identity's Homeserver (Dispatch spec 10.4): reading an index and keeping it on
-//! the device.
+//! the device, and what it says of a record.
 
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -10,13 +10,19 @@ use pubky_dispatch_core::history::{
 
 use super::*;
 use crate::app::{
-    HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader, LeaveMode, UserConfirmed,
+    HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader, LeaveMode, Moved, UserConfirmed,
 };
 use crate::error::TransportError;
 use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
+mod moved;
+
 const FOLDER: &str = "/priv/sample/history/";
+/// Can't tell, but asking again may.
+const MOVED_LATER: Moved = Moved::CantTell { later: true };
+/// Can't tell, and asking again doesn't help.
+const MOVED_LOST: Moved = Moved::CantTell { later: false };
 
 fn history() -> RecordTarget {
     let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
@@ -81,7 +87,19 @@ fn put_file(s: &Setup, app: &App, records: &[(&str, &[&str])]) -> ListedFile {
 
 /// An index of these files: the name of its root.
 fn put_index(s: &Setup, app: &App, files: &[ListedFile]) -> [u8; 32] {
-    let update = Index::with_files(None, files, None).unwrap().unwrap();
+    put_index_after_a_loss(s, app, files, None)
+}
+
+/// An index of these files, whose root says when a part of it was lost.
+fn put_index_after_a_loss(
+    s: &Setup,
+    app: &App,
+    files: &[ListedFile],
+    lost_before: Option<u64>,
+) -> [u8; 32] {
+    let update = Index::with_files(None, files, lost_before)
+        .unwrap()
+        .unwrap();
     let pages: Vec<_> = update
         .pages
         .iter()
@@ -91,9 +109,32 @@ fn put_index(s: &Setup, app: &App, files: &[ListedFile]) -> [u8; 32] {
     put_stored(s, app, StoredKind::Root, &root.to_json().unwrap())
 }
 
+/// Move the record `natural` as an app does: its file, the index and the history record, then its
+/// delete. The file's name.
+async fn move_record(s: &Setup, app: &mut App, natural: &str, held: &[&str]) -> [u8; 32] {
+    let file = put_file(s, app, &[(natural, held)]);
+    let root = put_index(s, app, std::slice::from_ref(&file));
+    name_root(app, root).await;
+    s.protocol.has_history.store(false, SeqCst);
+    app.delete_record(&s.target(natural), vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    file.name
+}
+
 async fn name_root(app: &mut App, root: [u8; 32]) {
     let value = HistoryPointer::new(root).to_json().unwrap();
     app.put_record(&history(), &value, vec![]).await.unwrap();
+}
+
+async fn moved(s: &Setup, app: &App, natural: &str) -> Moved {
+    moved_of(s, app, natural, 0).await
+}
+
+/// As [`moved`], for a record of the time `dated_ms`.
+async fn moved_of(s: &Setup, app: &App, natural: &str, dated_ms: u64) -> Moved {
+    let Collection { name, policy, .. } = s.target(natural).collection;
+    let key = app.record_key(&s.target(natural)).unwrap();
+    app.moved(&name, &policy, &key, dated_ms).await.unwrap()
 }
 
 /// Run `run` at `homeserver` until it has nothing left: how many tasks it had.
@@ -400,6 +441,12 @@ async fn test_history_refuses_a_record_of_other_scopes_or_no_collection() {
             matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
             "{collections:?}"
         );
+        let (Collection { name, policy, .. }, key) = (items(), [1; 32]);
+        let refused = phone.moved(&name, &policy, &key, 0).await;
+        assert!(
+            matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
+            "{collections:?}: {refused:?}"
+        );
     }
 }
 
@@ -443,9 +490,12 @@ async fn test_history_rows_go_when_the_app_leaves() {
     name_root(&mut phone, root).await;
     background(&s, &mut phone).await;
     assert!(kept(&phone).await.0.is_some());
+    assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
     phone
         .leave(LeaveMode::Immediate(UserConfirmed::new()))
         .await
         .unwrap();
     assert_eq!(kept(&phone).await, (None, vec![]));
+    // An app without its keys knows of no history, which isn't that there is none.
+    assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER);
 }

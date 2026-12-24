@@ -3,8 +3,9 @@
 //!
 //! A protocol names the history of a collection ([`super::Protocol::history_of`]). The client
 //! knows its files and its index; what a record means stays with the protocol. The app keeps the
-//! whole index on the device. What has to be read at the Homeserver for that is background work,
-//! which the host runs when idle ([`App::next_history_task`]).
+//! whole index on the device, so asking whether a record was moved needs no request
+//! ([`App::moved`]). What has to be read at the Homeserver for that is background work, which the
+//! host runs when idle ([`App::next_history_task`]).
 //!
 //! No call here waits for the Homeserver while it holds the app: each task runs on the host's own
 //! handles, and its answer comes back in a call of its own.
@@ -13,7 +14,7 @@ mod files;
 mod index;
 mod run;
 
-pub(super) use index::clear_on_leave;
+pub(super) use index::{OpenIndexes, WithheldIndexes, clear_on_leave, judge};
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
 
 use pubky_dispatch_core::history::Binding;
@@ -36,7 +37,9 @@ pub struct History {
 
 /// The app's own identity's Homeserver, for its history files. The host implements it on the
 /// session of the app's grant, which covers each history's folder. Its reads take a file of up to
-/// [`MAX_STORED_LEN`](pubky_dispatch_core::history::MAX_STORED_LEN) bytes.
+/// [`MAX_STORED_LEN`](pubky_dispatch_core::history::MAX_STORED_LEN) bytes, and fail with
+/// [`TransportError::Refused`] only where the grant of the session doesn't cover the folder: the
+/// app takes it that asking again doesn't help ([`Moved::CantTell`]).
 pub trait HistoryHomeserver: HomeserverReader {
     /// Whether these handles are at the Homeserver `identity` names now, looked up past every
     /// cache: a session goes on answering at a Homeserver the user has left.
@@ -45,6 +48,29 @@ pub trait HistoryHomeserver: HomeserverReader {
     ///
     /// A [`TransportError`] when it can't be told now.
     fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>>;
+}
+
+/// Where a record of a collection with a history is, as the device knows it
+/// ([`App::moved`](super::App::moved)).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Moved {
+    /// There is no history record: no record of this history ever moved.
+    NoHistory,
+    /// The index lists it in the history files of these names, in the index's order. In more
+    /// than one after it came back to the Dispatch and moved again.
+    Listed(Vec<[u8; 32]>),
+    /// The device has the whole current index, which doesn't list it.
+    NotListed,
+    /// It can't be said now. Never taken for a record that was never written.
+    CantTell {
+        /// Whether asking again can help. `true` while the app hasn't read what says it, or the
+        /// Homeserver didn't answer: the next [`HistoryRun`] or [`App::receive`] may. `false`
+        /// where there is nothing to wait for: the part of the history that may have the record
+        /// is lost at the Homeserver, or the Homeserver gives this app no access to the folder.
+        ///
+        /// [`App::receive`]: super::App::receive
+        later: bool,
+    },
 }
 
 /// A history of this identity, as the app finds it.

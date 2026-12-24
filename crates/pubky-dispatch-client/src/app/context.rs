@@ -35,13 +35,14 @@
 //! before anything is written.
 
 use pubky_dispatch_core::claims::{ClaimView, EntryKind};
-use pubky_dispatch_core::ident::NamingKey;
+use pubky_dispatch_core::ident::{NamingKey, Policy};
 use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpKind};
 use pubky_dispatch_core::records::AppCert;
 
 use super::admission::{LISTS_AT, SenderDisposition, deny_key, flag_key};
 use super::claims::{ClaimOp, ClaimRead, KeptClaim, ObligationDeadline, claim_key_of};
 use super::error::Refusal;
+use super::order::Positions;
 use super::protocol::{LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use super::protocols::{ProtocolSet, qualified_key, unqualify};
 use super::records::{
@@ -49,7 +50,7 @@ use super::records::{
     seen_key,
 };
 use super::state::{PROTOCOL_PREFIX, decode};
-use super::{AppError, AppState};
+use super::{AppError, AppState, FeedPosition};
 use crate::store::{KeyValue, StateStore, Write};
 
 /// The most entries one store scan returns; scans page through larger sets.
@@ -120,6 +121,8 @@ pub struct ReceiveContext<'a> {
     pending_app: &'a [Write],
     /// See [`ReceiveContext::held_cursor`].
     held_cursor: Option<u64>,
+    /// How far each protocol has been told, `None` for as far as the cursor.
+    told: Option<&'a Positions>,
     writes: ContextWrites,
 }
 
@@ -469,12 +472,19 @@ impl<'a> ReceiveContext<'a> {
             pending,
             pending_app,
             held_cursor: None,
+            told: None,
             writes: ContextWrites::default(),
         }
     }
 
+    /// This context with how far each protocol has been told ([`super::App::told`]).
+    pub(super) fn told(mut self, told: &'a Positions) -> Self {
+        self.told = Some(told);
+        self
+    }
+
     /// This context for a message on a page the service gave with this app's cursor at
-    /// `held_cursor`; `None` for one the app has stored.
+    /// `held_cursor`; `None` for one the app has stored, which is read with no page.
     pub(super) fn on_page(mut self, held_cursor: Option<u64>) -> Self {
         self.held_cursor = held_cursor;
         self
@@ -601,14 +611,18 @@ impl<'a> ReceiveContext<'a> {
 
     // A preceding record in this read may already have updated its value, mark and
     // application. Build the message's effect from the same state it can inspect.
-    fn record_data<T: serde::de::DeserializeOwned>(
+    pub(super) fn record_data<T: serde::de::DeserializeOwned>(
         &self,
         key: &str,
     ) -> Result<Option<T>, AppError> {
         self.app_get(key)?.map(|bytes| decode(&bytes)).transpose()
     }
 
-    fn held(&self, key: &[u8; 32], natural: Option<&[u8]>) -> Result<Option<HeldRecord>, AppError> {
+    pub(super) fn held(
+        &self,
+        key: &[u8; 32],
+        natural: Option<&[u8]>,
+    ) -> Result<Option<HeldRecord>, AppError> {
         HeldRecord::registered(
             self.record_data(&record_key_of(key))?,
             key,
@@ -656,9 +670,43 @@ impl<'a> ReceiveContext<'a> {
         Ok(Some(held.shared(key, divergent, self.protocols)))
     }
 
+    /// Where the record at `key` of `collection` under `policy` is, for a collection with a
+    /// history, as [`super::App::moved`]: a step that finds no record asks it before it takes
+    /// the record for one never written (Dispatch spec 10.4).
+    ///
+    /// # Errors
+    ///
+    /// As [`super::App::moved`].
+    pub fn moved(
+        &self,
+        collection: &str,
+        policy: &Policy,
+        key: &[u8; 32],
+        dated_ms: u64,
+    ) -> Result<super::Moved, AppError> {
+        super::history::judge(self, collection, policy, key, dated_ms)
+    }
+
     /// The app's state, for the parts of the client that read it through a context.
     pub(super) fn state(&self) -> &'a AppState {
         self.state
+    }
+
+    /// The registered protocols.
+    pub(super) fn protocols(&self) -> &'a ProtocolSet {
+        self.protocols
+    }
+
+    /// How far the protocol that gives `collection` has been told of the feed: every write of
+    /// its records up to there is in what this context reads.
+    pub(super) fn told_of(&self, collection: &str) -> FeedPosition {
+        let owner = self.protocols.of_collection(collection);
+        let cursor = self.state.cursor;
+        let told = owner
+            .zip(self.told)
+            .and_then(|(owner, told)| told.get(&owner.name).copied());
+        let (generation, seq) = told.unwrap_or((cursor.generation, cursor.seq));
+        FeedPosition { generation, seq }
     }
 
     /// An app key's committed value, decoded.
