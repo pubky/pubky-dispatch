@@ -37,7 +37,6 @@ use pubky_dispatch_core::records::IdentityDoc;
 
 use super::events::ParkReason;
 use super::feed::SENDER_REREAD_MS;
-use super::state::HoldReason;
 use super::{App, AppError, AppEvent, ReceiveReport, ServiceTimeSample, identity};
 use crate::client::answers::FeedPage;
 use crate::transport::BoxFuture;
@@ -650,8 +649,8 @@ impl App {
         let requests = &mut self.peer_requests;
         let mut senders: Vec<[u8; 32]> = Vec::new();
         for (seq, held) in &self.state.held {
-            if held.reason == Some(HoldReason::Unverifiable) && !self.state.seen.contains(seq) {
-                senders.extend(held.sender);
+            if !self.state.seen.contains(seq) {
+                senders.push(held.sender);
             }
         }
         for (id, entry) in &self.state.parked {
@@ -680,9 +679,11 @@ impl App {
             return;
         }
         let mut judges = requests.awaited.remove(pubky).is_some()
-            && self.state.held.iter().any(|(seq, held)| {
-                held.sender.as_ref() == Some(pubky) && !self.state.seen.contains(seq)
-            });
+            && self
+                .state
+                .held
+                .iter()
+                .any(|(seq, held)| held.sender == *pubky && !self.state.seen.contains(seq));
         for (id, entry) in &mut requests.stored {
             let stored = self.state.parked.get(id);
             if entry.turn == StoredTurn::Waits && stored.is_some_and(|e| e.sender == *pubky) {

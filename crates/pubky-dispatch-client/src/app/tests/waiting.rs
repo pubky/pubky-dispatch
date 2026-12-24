@@ -1,7 +1,7 @@
 //! Protocol admission shares bounded custody with sender and key waiting.
 
 use super::*;
-use crate::app::state::{HeldEntry, HoldReason, key};
+use crate::app::state::key;
 use crate::app::{
     AdmissionCustody, AppBackup, AppEvent, DropReason, EntryReceipt, EventId, MAX_STEP_LOCAL_BYTES,
     MAX_UNVERIFIED_AGE_MS, ParkReason, ReceiveContext, StoreFailure, WaitingReason,
@@ -525,10 +525,11 @@ async fn test_admission_entries_consumed_ahead_keep_their_observations_until_pas
     assert!(app.state.held.is_empty());
 }
 
-/// An entry held for one reason and then for another keeps the last one, through a reload,
-/// and none while its effect is kept. It counts for its sender throughout.
+/// An entry held for its sender's check, then for the protocol's store, then for the answer
+/// to its kept effect counts for its sender throughout, through a reload, until it is
+/// processed.
 #[tokio::test]
-async fn test_admission_held_entry_keeps_the_reason_of_its_last_hold() {
+async fn test_admission_held_entry_counts_for_its_sender_whatever_it_waits_for() {
     let w = World::new();
     let p = Admission::new();
     p.set(Mode::Apply);
@@ -540,7 +541,8 @@ async fn test_admission_held_entry_keeps_the_reason_of_its_last_hold() {
     let (held, _) = w.note(me, "held");
     app.receive_and_look_up(None).await.unwrap();
     let first = app.state.held[&held];
-    assert_eq!(first.reason, Some(HoldReason::Unverifiable));
+    assert!(!app.state.retries.contains_key(&held));
+    assert!(app.has_undecided_from(&bob).await.unwrap());
 
     w.homeserver.set_down(false);
     w.clock.advance_ms(1);
@@ -549,12 +551,8 @@ async fn test_admission_held_entry_keeps_the_reason_of_its_last_hold() {
     let mut app = App::load(w.env(), p.clone(), World::config(), me)
         .await
         .unwrap();
-    // The reason alone changed: when it was first held and its observation stay.
-    let now = HeldEntry {
-        reason: Some(HoldReason::StoreUnavailable),
-        ..first
-    };
-    assert_eq!(app.state.held[&held], now);
+    assert_eq!(app.state.held[&held], first);
+    assert!(app.state.retries.contains_key(&held));
     assert!(app.has_undecided_from(&bob).await.unwrap());
 
     p.hold.store(false, Ordering::SeqCst);
@@ -564,7 +562,6 @@ async fn test_admission_held_entry_keeps_the_reason_of_its_last_hold() {
     drop(app);
     let mut app = App::load(w.env(), p, World::config(), me).await.unwrap();
     assert!(app.state.pending_effect.is_some());
-    assert_eq!(app.state.held[&held].reason, None);
     assert!(app.has_undecided_from(&bob).await.unwrap());
     app.receive_and_look_up(None).await.unwrap();
     assert!(!app.has_undecided_from(&bob).await.unwrap());
