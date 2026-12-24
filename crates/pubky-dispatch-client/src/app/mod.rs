@@ -2174,9 +2174,8 @@ impl App {
         }
     }
 
-    /// Put the outbox in `backup`, as `reader` holds it (Dispatch spec 11): every message the
-    /// app still owes a job, so a restore delivers what was queued before the backup with
-    /// the same `msg_id` and bytes.
+    /// Put the outbox in `backup`, as `reader` holds it (Dispatch spec 11), so a restore
+    /// delivers what was queued before the backup with the same `msg_id` and bytes.
     /// The expiries the protocols asked of the record go with it.
     async fn carry_outbox(
         &self,

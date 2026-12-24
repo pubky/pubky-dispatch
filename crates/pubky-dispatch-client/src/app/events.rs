@@ -12,11 +12,11 @@
 //! "Kept batches"); a kept batch dropped at a provider change and each `attempt` in it
 //! (Dispatch spec 12.5 "Kept batches", 12.6 step 5); a kept batch refused for good, with its
 //! local writes and outbox messages (Dispatch spec 6.4); a message deleted from the outbox
-//! undelivered (Dispatch spec 11), or the record write a sent message named given up; a
-//! shared record a view first shows divergent after a provider loss (Dispatch spec 12.6); a
-//! renewed certificate the app's protocols can't run with, not taken (Dispatch spec 3.2); the
-//! account taken as erased (Dispatch spec 12.7); a recovery notice raised or cleared (Dispatch
-//! spec 12.6); an alarm ended (Dispatch spec 10.1); what a restore in place left behind; the messages a restore holds for their
+//! undelivered (Dispatch spec 11); a shared record a view first shows divergent after a
+//! provider loss (Dispatch spec 12.6); a renewed certificate the app's protocols can't run
+//! with, not taken (Dispatch spec 3.2); the account taken as erased (Dispatch spec 12.7); a
+//! recovery notice raised or cleared (Dispatch spec 12.6); an alarm ended (Dispatch spec
+//! 10.1); what a restore in place left behind; the messages a restore holds for their
 //! protocol to release or withdraw (Dispatch spec 12.4); and restored lists not yet verified,
 //! or left out of a backup, at a restore and at a provider loss (Dispatch spec 7, 12.4,
 //! 12.6). Each carries a stable [`EventId`] and is kept in the
@@ -953,6 +953,8 @@ pub enum AppEvent {
     /// the app registers again at its current service when push is wanted.
     PushRemoved,
     /// The recipient's inbox accepted a message: its delivery is complete (Dispatch spec 11).
+    /// Kept in memory only: after a restart, [`super::App::delivery`] tells the acceptance
+    /// while the sent message is kept.
     MessageAccepted {
         /// The message ID.
         msg_id: String,

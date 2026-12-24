@@ -30,7 +30,13 @@ async fn queue_and_hold_resend(p: &Pair, wallet: &mut App, msg_id: &str) {
         wallet.resend(msg_id).await.unwrap(),
         Delivery::Queued { .. }
     ));
-    assert!(wallet.outbox_record(msg_id).await.unwrap().delivery_owed());
+    assert!(
+        wallet
+            .outbox_record(msg_id)
+            .await
+            .unwrap()
+            .delivery_pending()
+    );
     assert_eq!(
         p.bob.dispatch().entries_from(&p.alice.identity().public()),
         1
@@ -90,7 +96,7 @@ async fn withdrawn_explicit_resend(reachable: bool) {
     let delivery_owed = wallet
         .outbox_record(msg_id)
         .await
-        .is_some_and(|item| item.delivery_owed());
+        .is_some_and(|item| item.delivery_pending());
     assert_eq!(
         (
             inbox_appends(&p) - appends_before,
@@ -143,7 +149,7 @@ async fn test_explicit_resend_expired_message_keeps_one_notice() {
         let delivery_owed = wallet
             .outbox_record(msg_id)
             .await
-            .is_some_and(|item| item.delivery_owed());
+            .is_some_and(|item| item.delivery_pending());
         assert_eq!(
             (
                 inbox_appends(&p) - appends_before,
@@ -162,32 +168,27 @@ async fn test_explicit_resend_expired_message_keeps_one_notice() {
 #[tokio::test]
 async fn test_explicit_resend_before_withdrawal_delivers_again() {
     Box::pin(async {
-        for record_left in [false, true] {
-            let p = Pair::new();
-            let protocol = ApiProtocol::new(Mode::Plain);
-            let (mut wallet, signed) = accepted_resend_message(&p, &protocol).await;
-            if record_left {
-                leave_accepted_record(&mut wallet, &signed).await;
-            }
-            p.clock.advance_ms(MINUTE);
-            assert!(matches!(
-                wallet.resend(signed.msg_id()).await.unwrap(),
-                Delivery::Accepted { .. }
-            ));
-            assert_eq!(
-                p.bob.dispatch().entries_from(&p.alice.identity().public()),
-                2
-            );
-            assert!(
-                undelivered(
-                    &crate::app::tests::pending_events(&mut wallet)
-                        .await
-                        .unwrap(),
-                    signed.msg_id()
-                )
-                .is_empty()
-            );
-        }
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let (mut wallet, signed) = accepted_resend_message(&p, &protocol).await;
+        p.clock.advance_ms(MINUTE);
+        assert!(matches!(
+            wallet.resend(signed.msg_id()).await.unwrap(),
+            Delivery::Accepted { .. }
+        ));
+        assert_eq!(
+            p.bob.dispatch().entries_from(&p.alice.identity().public()),
+            2
+        );
+        assert!(
+            undelivered(
+                &crate::app::tests::pending_events(&mut wallet)
+                    .await
+                    .unwrap(),
+                signed.msg_id()
+            )
+            .is_empty()
+        );
     })
     .await;
 }
@@ -266,7 +267,7 @@ async fn test_explicit_resend_terminal_mark_outlives_retained_plaintext() {
                 loaded
                     .outbox_record(msg_id)
                     .await
-                    .is_some_and(|item| item.delivery_owed()),
+                    .is_some_and(|item| item.delivery_pending()),
                 undelivered(
                     &crate::app::tests::pending_events(&mut loaded)
                         .await
@@ -1020,7 +1021,7 @@ async fn test_resend_rejects_a_mismatched_outbox_index_before_writing() {
             wallet.flush_message(second.msg_id()).await.unwrap(),
             Some(Delivery::Accepted { .. })
         ));
-        leave_accepted_record(&mut wallet, &second).await;
+        wallet.queue_again(second.msg_id()).await.unwrap();
         let item = wallet.outbox_record(second.msg_id()).await.unwrap();
         let mut tx = wallet.tx().unwrap();
         tx.put(&format!("out/{}", first.msg_id()), &item).unwrap();

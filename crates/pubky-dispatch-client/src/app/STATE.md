@@ -267,14 +267,14 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   give-up is undone, by this restore or the next. A fresh restore, onto an empty store or
   another installation's, wipes them too and holds nothing of any message: the first row.
 
-  | The store holds \ the backup carries | nothing | owed a first delivery | owed a re-send | settled (accepted, or refused for good) |
+  | The store holds \ the backup carries | nothing | owed a first delivery | owed a re-send | refused for good |
   |---|---|---|---|---|
   | nothing | nothing (a left-out message is told) | backup's record, **held** | backup's record, **held** | backup's record |
   | only `sent/` (accepted) | stands | stands | backup's record, **held** | stands |
   | only `outgone/` (given up) | stands | stands | stands | stands |
   | `out/` owed a first delivery | stands, **held** | goes on | backup's record goes on | backup's record |
   | `out/` owed a re-send | stands, **held** | goes on | goes on | stands, **held** |
-  | `out/` settled | stands | stands | backup's record, **held** | stands |
+  | `out/` refused for good | stands | stands | backup's record, **held** | stands |
 
   Four rules decide every cell, and `test_outbox_restored_keeps_its_rules_in_every_cell`
   checks them on the record each cell leaves, apart from the table:
@@ -284,7 +284,7 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
      backup owe a delivery of it.
   3. A delivery only one of them owes is held for its protocol, unless the other holds a
      later word that ends it: for a first delivery, the store's acceptance, refusal for
-     good or give-up, or the backup's settled record; for a re-send, only a give-up.
+     good or give-up, or the backup's refusal for good; for a re-send, only a give-up.
   4. Nothing owed vanishes, and no replay deadline moves later.
 
   - *Stands:* nothing is written; the store's record, or its absence, is the outcome.
@@ -298,16 +298,16 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
     held the message under `outheld/` or `outrheld/`, in which case its existing hold
     stands). A newly held message is listed in its protocols' `MessagesHeldAtRestore`
     duty event (`msg_ids`, sorted), one per protocol. A re-send the backup owes and the
-    store never knew, over the store's sent copy or settled record, is held like any
+    store never knew, over the store's sent copy or refusal for good, is held like any
     delivery only the backup owes.
-  - *Backup's record:* a record owed no delivery, written as the backup has it; over an
-    `out/` record owed a first delivery, since a message accepted or refused for good is
-    never owed its first delivery again.
+  - *Backup's record:* a message refused for good, written as the backup has it; over an
+    `out/` record owed a first delivery, since a message refused for good is never owed
+    its first delivery again.
   - Where the delivery was told given up, by a duty event the backup carries, one the
     store still owes, or the store's `outgone/` mark, no delivery is owed in any cell: in
     the cells above that hold, go on or put a re-send back, the record goes, and its
-    `outgone/` mark stays; a backup's settled record still goes back, and the other cells
-    are unchanged.
+    `outgone/` mark stays; a backup's refusal for good still goes back, and the other
+    cells are unchanged.
 
   The store's `outheld/` and `outrheld/` marks are written back for the deliveries still
   owed, kept apart from one another. An `out/`
@@ -351,14 +351,14 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   - An item that carried no deadline in, accepted in the try that committed its first
     possible send with every earlier append of that try a verified refusal (`401
     stale_timestamp`, `409 stale_key`, `409 identity_needed`), has `replay_until_ms`
-    cleared before the acceptance commits, so `out/` and `sent/` carry none and re-sends
-    run for `SENT_RETENTION_MS` from `accepted_at`. Otherwise (accepted in a later try or
-    after an unverified answer, or carrying a deadline from a restore, `App::queue_stored`
-    or a re-send) it stays on `out/` and goes into `sent/`, the earliest kept.
+    cleared before the acceptance commits, so `sent/` carries none and re-sends run for
+    `SENT_RETENTION_MS` from `accepted_at`. Otherwise (accepted in a later try or after an
+    unverified answer, or carrying a deadline from a restore, `App::queue_stored` or a
+    re-send) it goes into `sent/`, the earliest kept.
   - A restored delivery is given the earliest of any deadline it carries already (including
-    one from an earlier first possible send before the backup), its first acceptance plus
-    `SENT_RETENTION_MS` when it was accepted before, and the backup's verified service time
-    (or its device time without one) less the clock tolerance plus `SENT_RETENTION_MS`.
+    one from an earlier first possible send before the backup, and a re-send's from its
+    first acceptance) and the backup's verified service time (or its device time without
+    one) less the clock tolerance plus `SENT_RETENTION_MS`.
   - An `App::queue_stored` copy is given `created_at` less the clock tolerance plus
     `SENT_RETENTION_MS`, and a re-send is given the earliest of its carried deadline and
     its first acceptance plus `SENT_RETENTION_MS`.
@@ -803,8 +803,8 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 
 | Key | Holds | Sensitive |
 |---|---|---|
-| `out/<msg_id>` | a queued message, queued alone, with the answer of the batch that carried it, or again from its stored signed plaintext (`App::queue_stored`, with a replay deadline): its signed plaintext, signed once, the envelope sealed for one try with its `apps_version` and retained content key (checked against its key commitment and exact signed plaintext before use), the invite code its tries present, if any, cleared when the append is accepted or, with the undeliverable mark, once a request that presented it is answered `403 not_admitted` (Dispatch spec 11), its jobs (reply grant, delivery) and where each stands, the last failure's text cut to 512 bytes at a character boundary (and left out of a record the store refuses for its size with it: a failure's text never decides whether the message stays queued), a re-send owed, its `envelope_sent` flag and optional `replay_until_ms` (absent on an untried message queued by this store, committed from the device clock right before the first transport append unless already set by a restore, `App::queue_stored`, or a re-send, cleared when an item with no earlier deadline is accepted in the try that first sent it with every earlier append a verified refusal (`401 stale_timestamp`, `409 stale_key`, `409 identity_needed`), and enforced on every later try; an item with `envelope_sent` set, no `replay_until_ms`, and a delivery still owed is refused as corrupt), when it was refused for good, and when a delivery was first and last answered `403 not_admitted` or `403 not_current`, which of the two the last answer was (`UndeliverableReason`), with the answers counted at least 7.5 days apart; a failed one goes after the sent-message retention; an undeliverable one when a try is answered so again 30 days after that first answer and 5 answers were counted, or at the first flush 45 days after it in any case; the number of the last pass over the outbox that tried it (`pass`, absent before one did), and whether its recipient's `identity.json` couldn't be read in the last try (`unreached`, absent when it could): a pass tries the messages never tried first and these last | yes |
-| `sent/<msg_id>` | a message the recipient's inbox accepted, written in the commit that records the acceptance, kept 30 days from its first acceptance for re-sends, with the replay deadline of the outbox item it came from unless an item with no earlier deadline was accepted in the try that first sent it with every earlier append a verified refusal (`401 stale_timestamp`, `409 stale_key`, `409 identity_needed`), the earliest of those it was accepted from: a re-send queued from it goes only by that deadline, and is given up past it | yes |
+| `out/<msg_id>` | a message whose delivery is owed or was refused for good, deleted in the commit that records its acceptance or gives it up; queued alone, with the answer of the batch that carried it, or again from its stored signed plaintext (`App::queue_stored`, with a replay deadline): its signed plaintext, signed once, the envelope sealed for one try with its `apps_version` and retained content key (checked against its key commitment and exact signed plaintext before use), the invite code its tries present, if any, cleared with the undeliverable mark once a request that presented it is answered `403 not_admitted` (Dispatch spec 11), whether it still owes the reply grant, the last failure's text cut to 512 bytes at a character boundary (and left out of a record the store refuses for its size with it: a failure's text never decides whether the message stays queued), whether it is a re-send, its `envelope_sent` flag and optional `replay_until_ms` (absent on an untried message queued by this store, committed from the device clock right before the first transport append unless already set by a restore, `App::queue_stored`, or a re-send, cleared when an item with no earlier deadline is accepted in the try that first sent it with every earlier append a verified refusal (`401 stale_timestamp`, `409 stale_key`, `409 identity_needed`), and enforced on every later try; an item with `envelope_sent` set and no `replay_until_ms` is refused as corrupt), when it was refused for good, and when a delivery was first and last answered `403 not_admitted` or `403 not_current`, which of the two the last answer was (`UndeliverableReason`), with the answers counted at least 7.5 days apart; a failed one goes after the sent-message retention; an undeliverable one when a try is answered so again 30 days after that first answer and 5 answers were counted, or at the first flush 45 days after it in any case; the number of the last pass over the outbox that tried it (`pass`, absent before one did), and whether its recipient's `identity.json` couldn't be read in the last try (`unreached`, absent when it could): a pass tries the messages never tried first and these last | yes |
+| `sent/<msg_id>` | a message the recipient's inbox accepted, written in the commit that records the acceptance and deletes `out/<msg_id>`, kept 30 days from its first acceptance for re-sends, with the replay deadline of the outbox item it came from unless an item with no earlier deadline was accepted in the try that first sent it with every earlier append a verified refusal (`401 stale_timestamp`, `409 stale_key`, `409 identity_needed`), the earliest of those it was accepted from: a re-send queued from it goes only by that deadline, and is given up past it | yes |
 | `outgone/<msg_id>` | a message whose delivery the app gave up, in the commit that gives it up and keeps its give-up duty event, or that a restore left out: `App::queue_stored` and both explicit and provider-loss re-sends refuse it (`WontDeliver::GivenUp` for the public re-send) until the time it holds, 30 days on, and while an outbox item or sent copy still holds its plaintext; removed when pruning after that time once both copies are gone. | |
 | `outnext` | where flushing the outbox stands: whether a pass over it is under way (`open`), which a flush its budget stopped left with messages untried, and the number of that pass (`pass`, 0 when absent). Committed before the first try of a pass and at its end. A new pass takes a number above those on the messages, so it needs none of the pass before. Each try leaves the number on its message in `out/`, in the commit that ends the try: the next flush tries only the messages of the pass without it, and a try a failure or a crash cut short is made again. The flush that ends the pass, and the deliveries' pass with it (`peers_doc`), says `more` false | |
 | `outhold/<pubky>` | a counterparty whose messages the host holds (`App::hold_queued`), until `App::release_queued`: no delivery of a message to it is tried, a first one or a re-send, those a kept batch puts in the outbox once it settles included; a held message's replay deadline still runs. Carried by a backup; a restore in place also keeps the store's own; deleted on a leave. `App::withdraw_queued` gives those messages up instead, with `outgone/` marks, removing every retained queued copy and its delivery index in the same commit | |

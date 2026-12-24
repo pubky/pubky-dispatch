@@ -1229,7 +1229,7 @@ async fn test_send_sent_message_shows_every_acceptance_time() {
     };
     let all = app.sent_to(&s.w.bob.public(), 0, u64::MAX).await.unwrap();
     assert_eq!(all.len(), 1);
-    assert_eq!(all[0].accepted_at_ms, Some(first));
+    assert_eq!(all[0].accepted_at_ms, first);
     assert_eq!(all[0].resent_at_ms.len(), 2);
     let every = all[0].accepted_times_ms();
     assert_eq!(every.len(), 3);
@@ -13447,34 +13447,49 @@ async fn test_records_view_of_the_held_delete_after_a_404_is_named() {
 
 #[tokio::test]
 async fn test_records_update_returns_the_conflict_when_a_delete_lands() {
-    // A try built on a value never turns into a create over a delete: the call returns
-    // the conflict, and `change` isn't asked again with nothing (Dispatch spec 10.3).
-    let s = Setup::new();
-    let mut wallet = s.join("wallet").await;
-    let mut phone = s.join("phone").await;
-    let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
-    read_on(&mut phone).await;
-    phone.delete_record(&target, vec![]).await.unwrap();
-    let mut asked = Vec::new();
-    let updated = wallet
-        .update_record(&target, vec![], |current| {
-            asked.push(current.map(<[u8]>::to_vec));
-            Some(value(&["a", "b"]))
-        })
-        .await;
-    assert_eq!(
-        updated.as_ref().err().and_then(AppError::code),
-        Some(ErrorCode::Conflict),
-        "{updated:?}"
-    );
-    assert_eq!(asked, vec![Some(value(&["a"]))], "asked once, on the value");
-    let key = wallet.record_key(&target).unwrap();
-    let held = wallet.shared_record(&key).await.unwrap().unwrap();
-    assert_eq!(held.content, RecordContent::Deleted);
+    // A try built on nothing, on a value or on an earlier delete never turns into a create
+    // over a delete that came since: the call returns the conflict, and `change` isn't asked
+    // again (Dispatch spec 10.3).
+    let live = RecordContent::Value(value(&["a"]));
+    for start in [None, Some(live), Some(RecordContent::Deleted)] {
+        let s = Setup::new();
+        let mut wallet = s.join("wallet").await;
+        let mut phone = s.join("phone").await;
+        let target = s.target("n1");
+        let key = wallet.record_key(&target).unwrap();
+        if start.is_some() {
+            let written = wallet.put_record(&target, &value(&["a"]), vec![]).await;
+            written.unwrap();
+        }
+        if start == Some(RecordContent::Deleted) {
+            wallet.delete_record(&target, vec![]).await.unwrap();
+        }
+        let held = wallet.shared_record(&key).await.unwrap();
+        assert_eq!(held.map(|held| held.content), start);
+        read_on(&mut phone).await;
+        let written = phone.put_record(&target, &value(&["a", "c"]), vec![]).await;
+        written.unwrap();
+        phone.delete_record(&target, vec![]).await.unwrap();
+        let mut asked = Vec::new();
+        let updated = wallet
+            .update_record(&target, vec![], |current| {
+                asked.push(current.map(<[u8]>::to_vec));
+                Some(value(&["a", "b"]))
+            })
+            .await;
+        assert_eq!(
+            updated.as_ref().err().and_then(AppError::code),
+            Some(ErrorCode::Conflict),
+            "{start:?}: {updated:?}"
+        );
+        let built_on = match &start {
+            Some(RecordContent::Value(value)) => Some(value.clone()),
+            _ => None,
+        };
+        assert_eq!(asked, vec![built_on], "asked once, on {start:?}");
+        let held = wallet.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(held.content, RecordContent::Deleted, "{start:?}");
+    }
 }
 
 async fn deletion_receipts(app: &App) -> Vec<serde_json::Value> {

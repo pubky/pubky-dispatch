@@ -1725,6 +1725,11 @@ async fn test_outbox_resend_too_large_for_the_store_ends_only_the_resend() {
         "{delivery:?}"
     );
     resend_left_owed(&p, &mut wallet, &msg_id).await;
+    // Bob still can't be reached, and the record of the try is over the store's sizes.
+    p.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "inbox".into(),
+        after: 0,
+    });
     store.refuse_puts_as_too_large(Some(format!("out/{msg_id}").as_bytes()));
     wallet.take_events();
     let report = wallet.flush_outbox().await.unwrap();
@@ -1757,9 +1762,14 @@ async fn test_outbox_give_up_reads_state_again_before_going_on() {
         ),
         "{delivery:?}"
     );
+    // The next try can't reach it either, and its own write is refused as too large, with the
+    // failure's text and without it: given up.
     p.bob.dispatch().lock().faults.clear();
-    // The next try's own write is refused as too large: given up.
-    store.refuse_puts_as_too_large_once(format!("out/{msg_id}").as_bytes());
+    p.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "inbox".into(),
+        after: 0,
+    });
+    store.refuse_puts_as_too_large_times(format!("out/{msg_id}").as_bytes(), 2);
     let report = wallet.flush_outbox().await.unwrap();
     assert_eq!(report.unknown, vec![msg_id]);
     // The refused commit was read past: what the app holds is the store's again, so a
@@ -5327,6 +5337,60 @@ async fn test_outbox_crash_after_the_append_keeps_the_envelope_sent() {
     assert!(crashed_after_the_append > 0);
 }
 
+/// The commit of the acceptance takes the message out of the outbox (Dispatch spec 11): a
+/// crash at it or any later commit of the flush leaves the message accepted, with nothing
+/// of it queued, and the flush that goes on with the pass neither lists nor sends it.
+#[tokio::test]
+async fn test_outbox_crash_after_the_acceptance_leaves_nothing_queued() {
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let (first, last) = {
+        let p = Pair::new();
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()),
+            StoreFault::None,
+        ));
+        let (_, _, queued, flushed) = queued_note_flush(&p, &protocol, &store).await;
+        assert_eq!(flushed.unwrap().done.len(), 1);
+        (queued + 1, store.commits())
+    };
+    let mut accepted = 0;
+    for n in first..=last {
+        let p = Pair::new();
+        let inner = Arc::new(MemoryStore::new());
+        let store = Arc::new(FaultStore::new(
+            Arc::clone(&inner) as Arc<dyn StateStore>,
+            StoreFault::StopAfter(n),
+        ));
+        let (wallet, msg_id, _, flushed) = queued_note_flush(&p, &protocol, &store).await;
+        assert!(store.stopped() && flushed.is_err(), "commit {n}");
+        let app_id = wallet.app_id();
+        drop(wallet);
+        let env = p.env(&p.alice, Arc::clone(&inner) as Arc<dyn StateStore>);
+        let mut loaded = App::load(env, protocol.clone(), config(), app_id)
+            .await
+            .unwrap();
+        // The sent copy is written with the acceptance.
+        let bob = p.bob.identity().public();
+        if loaded.sent_to(&bob, 0, u64::MAX).await.unwrap().is_empty() {
+            continue;
+        }
+        accepted += 1;
+        assert!(
+            matches!(
+                loaded.delivery(&msg_id).await.unwrap(),
+                Some(Delivery::Accepted { .. })
+            ),
+            "commit {n}"
+        );
+        assert!(loaded.outbox_record(&msg_id).await.is_none(), "commit {n}");
+        let report = loaded.flush_outbox().await.unwrap();
+        assert_eq!(report, crate::app::OutboxReport::default(), "commit {n}");
+        let alice = p.alice.identity().public();
+        assert_eq!(p.bob.dispatch().entries_from(&alice), 1, "commit {n}");
+    }
+    assert!(accepted > 1, "stopped at the acceptance and after it");
+}
+
 /// A try whose answer was lost may have been accepted: withdrawing the message then tells
 /// "unknown", and here the recipient's Dispatch does hold it.
 #[tokio::test]
@@ -5865,9 +5929,8 @@ async fn test_outbox_first_send_preserves_existing_restored_replay_deadline() {
     assert_eq!(unknown(&restored.take_events(), &msg_id), 1);
 }
 
-/// Outbox validation accepts an attempted item with a replay deadline and an accepted item
-/// whose pre-send deadline was cleared, and refuses an item with `envelope_sent` set, no
-/// `replay_until_ms`, and a delivery still owed.
+/// Outbox validation accepts an attempted item with a replay deadline, and refuses one with
+/// `envelope_sent` set and no `replay_until_ms`.
 #[tokio::test]
 async fn test_outbox_validation_refuses_attempted_item_without_replay_deadline() {
     let p = Pair::new();
@@ -5892,21 +5955,10 @@ async fn test_outbox_validation_refuses_attempted_item_without_replay_deadline()
     });
     let (msg_id, delivery) = wallet.send(Pair::note(&p.bob, "attempted")).await.unwrap();
     assert!(matches!(delivery, Delivery::Queued { .. }), "{delivery:?}");
-    // Valid accepted item with its pre-send deadline cleared: `envelope_sent` is true,
-    // `replay_until_ms` is None, and no delivery is owed.
-    let signed = wallet.sign_message(Pair::note(&p.bob, "accepted")).unwrap();
-    let accepted_msg_id = wallet.queue_signed(signed.clone()).await.unwrap();
-    assert_eq!(
-        wallet.flush_message(&accepted_msg_id).await.unwrap(),
-        Some(Delivery::Accepted {
-            accepted_at_ms: START,
-        })
-    );
-    leave_accepted_record(&mut wallet, &signed).await;
     let app_id = wallet.app_id();
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
-    // Both valid items pass outbox validation on load and on restore.
+    // The valid item passes outbox validation on load and on restore.
     let mut loaded = App::load(
         p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>),
         protocol.clone(),
@@ -5923,16 +5975,8 @@ async fn test_outbox_validation_refuses_attempted_item_without_replay_deadline()
             .replay_until_ms()
             .is_some()
     );
-    assert_eq!(
-        loaded
-            .outbox_record(&accepted_msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
-        None
-    );
     let _ = restored_wallet(&p, &protocol, &backup).await;
-    // Strip `replay_until_ms` from the attempted, unaccepted outbox item in the store.
+    // Strip `replay_until_ms` from the attempted outbox item in the store.
     let key = format!("out/{msg_id}");
     let mut stored: Value = loaded.reader().get(&key).await.unwrap().unwrap();
     assert_eq!(stored["envelope_sent"], json!(true));
@@ -8558,47 +8602,6 @@ async fn test_backup_outbox_restore_in_place_keeps_an_acknowledged_give_up() {
     assert!(again.held_messages("sample").await.unwrap().is_empty());
 }
 
-/// A restore in place over a store that had a message accepted since the backup, its record
-/// not removed yet, leaves that record: the message is not held, not told and not delivered
-/// again, and the next flush removes the record.
-#[tokio::test]
-async fn test_backup_outbox_restore_in_place_leaves_the_record_of_a_message_accepted_since() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let (mut wallet, _shop, store) = wallet_on_a_fault_store(&p, &protocol).await;
-    let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-    let msg_id = wallet.queue_signed(signed.clone()).await.unwrap();
-    let backup = wallet.backup().await.unwrap();
-    wallet.flush_outbox().await.unwrap();
-    leave_accepted_record(&mut wallet, &signed).await;
-    let alice = p.alice.identity().public();
-    assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
-    drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
-    let kept = restored.outbox_record(&msg_id).await.expect("its record");
-    assert!(!kept.delivery_owed());
-    assert!(matches!(
-        restored.delivery(&msg_id).await.unwrap(),
-        Some(Delivery::Accepted { .. })
-    ));
-    let pending = crate::app::tests::pending_events(&mut restored)
-        .await
-        .unwrap();
-    assert!(held_at_restore(&pending).is_empty());
-    assert!(undelivered(&pending, &msg_id).is_empty());
-    assert_eq!(unknown(&pending, &msg_id), 0);
-    restored.flush_outbox().await.unwrap();
-    assert!(restored.outbox_record(&msg_id).await.is_none());
-    assert_eq!(
-        p.bob.dispatch().entries_from(&alice),
-        1,
-        "not delivered again"
-    );
-}
-
 /// A restore in place from a backup newer than the store keeps the backup's word on a
 /// message it carries refused for good: the store's older copy, still owed there, isn't
 /// delivered in its place.
@@ -8708,48 +8711,6 @@ async fn test_backup_outbox_restore_in_place_leaves_a_record_it_cant_take() {
     assert!(again.outbox_record(&altered).await.is_none());
 }
 
-/// Put back the outbox record of `signed`, which `wallet` had accepted, as the commit of its
-/// acceptance writes it: what an app that ended before it removed the record finds.
-async fn leave_accepted_record(wallet: &mut App, signed: &SignedMessage) {
-    let Some(Delivery::Accepted { accepted_at_ms }) =
-        wallet.delivery(signed.msg_id()).await.unwrap()
-    else {
-        panic!("accepted");
-    };
-    assert!(wallet.outbox_record(signed.msg_id()).await.is_none());
-    let queued = wallet.outbox_item(signed).await.unwrap();
-    let mut stored = serde_json::to_value(queued).unwrap();
-    for (member, accepted) in [
-        ("accepted_at_ms", json!(accepted_at_ms)),
-        ("envelope_sent", json!(true)),
-        ("grant_reply", json!(false)),
-        ("invite_code", Value::Null),
-        ("tries", json!(1)),
-    ] {
-        stored[member] = accepted;
-    }
-    let mut tx = wallet.tx().unwrap();
-    tx.put(&format!("out/{}", signed.msg_id()), &stored)
-        .unwrap();
-    wallet.commit(tx).await.unwrap();
-    let item = wallet.outbox_record(signed.msg_id()).await.unwrap();
-    assert!(!item.delivery_owed());
-}
-
-/// Alice's wallet on a store, a note to bob accepted there with its record not removed yet,
-/// bob's shop, the store, and the note's ID.
-async fn wallet_with_an_accepted_record(
-    p: &Pair,
-    protocol: &Arc<ApiProtocol>,
-) -> (App, App, Arc<FaultStore>, String) {
-    let (mut wallet, shop, store) = wallet_on_a_fault_store(p, protocol).await;
-    let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-    let msg_id = wallet.queue_signed(signed.clone()).await.unwrap();
-    wallet.flush_outbox().await.unwrap();
-    leave_accepted_record(&mut wallet, &signed).await;
-    (wallet, shop, store, msg_id)
-}
-
 /// Ask `wallet` to send `msg_id` again while bob can't be reached: the re-send stays owed.
 async fn resend_left_owed(p: &Pair, wallet: &mut App, msg_id: &str) {
     p.bob.dispatch().fail_next(Fault::Unreachable {
@@ -8764,13 +8725,14 @@ async fn resend_left_owed(p: &Pair, wallet: &mut App, msg_id: &str) {
     );
 }
 
-/// A re-send the store queued after the backup, of a message the backup carries accepted,
-/// doesn't vanish in a restore in place: it stays a re-send, held, its protocol told.
+/// A re-send the store queued after the backup, of a message accepted before it, doesn't
+/// vanish in a restore in place: it stays a re-send, held, its protocol told.
 #[tokio::test]
 async fn test_backup_outbox_restore_in_place_holds_a_resend_queued_since() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let (mut wallet, _shop, store, msg_id) = wallet_with_an_accepted_record(&p, &protocol).await;
+    let (mut wallet, _shop, store) = wallet_on_a_fault_store(&p, &protocol).await;
+    let (msg_id, _) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
     let backup = wallet.backup().await.unwrap();
     resend_left_owed(&p, &mut wallet, &msg_id).await;
     drop(wallet);
@@ -8844,23 +8806,20 @@ async fn test_backup_outbox_restore_in_place_keeps_a_resend_of_a_message_accepte
     assert_eq!(unknown(&events, &msg_id), 0);
 }
 
-/// A message accepted since the backup, with nothing left owed, stays so through any two
-/// restores in place, from a backup that carries it owed and one that carries it accepted,
-/// in either order: the store's sent copy outlives each restore, so the message is neither
-/// delivered, held nor told again.
+/// An accepted message stays so through any two restores in place, from a backup that carries
+/// it owed and one taken once it was accepted, which carries nothing of it, in either order:
+/// the store's sent copy outlives each restore, so the message is neither delivered, held nor
+/// told again.
 #[tokio::test]
 async fn test_backup_outbox_restore_in_place_twice_leaves_an_accepted_message() {
     for order in [[0, 0], [0, 1], [1, 0], [1, 1]] {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
         let (mut wallet, _shop, store) = wallet_on_a_fault_store(&p, &protocol).await;
-        let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-        let msg_id = wallet.queue_signed(signed.clone()).await.unwrap();
+        let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
         let owed = wallet.backup().await.unwrap();
         wallet.flush_outbox().await.unwrap();
-        leave_accepted_record(&mut wallet, &signed).await;
         let accepted = wallet.backup().await.unwrap();
-        wallet.flush_outbox().await.unwrap();
         assert!(wallet.outbox_record(&msg_id).await.is_none());
         drop(wallet);
         let backups = [&owed, &accepted];
@@ -9495,11 +9454,9 @@ async fn test_backup_outbox_restore_in_place_never_undoes_a_give_up_over_a_resen
     let protocol = ApiProtocol::new(Mode::Plain);
     let (mut wallet, _shop, _store) = wallet_on_a_fault_store(&p, &protocol).await;
     let alice = p.alice.identity().public();
-    let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-    let msg_id = wallet.queue_signed(signed.clone()).await.unwrap();
+    let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
     let older = wallet.backup().await.unwrap();
     wallet.flush_outbox().await.unwrap();
-    leave_accepted_record(&mut wallet, &signed).await;
     resend_left_owed(&p, &mut wallet, &msg_id).await;
     let owed: Value =
         serde_json::from_slice(&wallet.backup().await.unwrap().to_bytes().unwrap()).unwrap();
@@ -9578,53 +9535,38 @@ async fn test_backup_outbox_restore_in_place_keeps_the_sent_copy_of_a_message_ac
 
 /// A restore in place keeps a give-up of a re-send the store told and its protocol
 /// acknowledged: the store's mark says it, so the backup's older copy of the re-send is
-/// neither held, delivered nor told again, whether the re-send was asked before or after the
-/// accepted record was removed.
+/// neither held, delivered nor told again.
 #[tokio::test]
 async fn test_backup_outbox_restore_in_place_keeps_an_acknowledged_give_up_of_a_resend() {
-    for record_left in [false, true] {
-        let p = Pair::new();
-        let protocol = ApiProtocol::new(Mode::Plain);
-        let (mut wallet, store, msg_id) = if record_left {
-            let (wallet, _shop, store, msg_id) =
-                wallet_with_an_accepted_record(&p, &protocol).await;
-            (wallet, store, msg_id)
-        } else {
-            let (mut wallet, _shop, store) = wallet_on_a_fault_store(&p, &protocol).await;
-            let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
-            let report = wallet.flush_outbox().await.unwrap();
-            assert_eq!(report.done, vec![msg_id.clone()]);
-            (wallet, store, msg_id)
-        };
-        resend_left_owed(&p, &mut wallet, &msg_id).await;
-        let backup = wallet.backup().await.unwrap();
-        assert!(wallet.withdraw_message("sample", &msg_id).await.unwrap());
-        let told = wallet.unacknowledged_events().await.unwrap();
-        assert_eq!(undelivered(&told, &msg_id), vec![true]);
-        wallet
-            .ack_events(told.last().unwrap().id().unwrap())
-            .await
-            .unwrap();
-        drop(wallet);
-        let alice = p.alice.identity().public();
-        let delivered = p.bob.dispatch().entries_from(&alice);
-        let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-        let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-            .await
-            .unwrap();
-        assert!(
-            restored.queued_messages("sample").await.unwrap().is_empty(),
-            "accepted record left: {record_left}"
-        );
-        assert!(restored.held_messages("sample").await.unwrap().is_empty());
-        let pending = crate::app::tests::pending_events(&mut restored)
-            .await
-            .unwrap();
-        assert!(held_at_restore(&pending).is_empty());
-        assert!(undelivered(&pending, &msg_id).is_empty());
-        restored.flush_outbox().await.unwrap();
-        assert_eq!(p.bob.dispatch().entries_from(&alice), delivered);
-    }
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let (mut wallet, _shop, store) = wallet_on_a_fault_store(&p, &protocol).await;
+    let (msg_id, _) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
+    resend_left_owed(&p, &mut wallet, &msg_id).await;
+    let backup = wallet.backup().await.unwrap();
+    assert!(wallet.withdraw_message("sample", &msg_id).await.unwrap());
+    let told = wallet.unacknowledged_events().await.unwrap();
+    assert_eq!(undelivered(&told, &msg_id), vec![true]);
+    wallet
+        .ack_events(told.last().unwrap().id().unwrap())
+        .await
+        .unwrap();
+    drop(wallet);
+    let alice = p.alice.identity().public();
+    let delivered = p.bob.dispatch().entries_from(&alice);
+    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
+    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
+        .await
+        .unwrap();
+    assert!(restored.queued_messages("sample").await.unwrap().is_empty());
+    assert!(restored.held_messages("sample").await.unwrap().is_empty());
+    let pending = crate::app::tests::pending_events(&mut restored)
+        .await
+        .unwrap();
+    assert!(held_at_restore(&pending).is_empty());
+    assert!(undelivered(&pending, &msg_id).is_empty());
+    restored.flush_outbox().await.unwrap();
+    assert_eq!(p.bob.dispatch().entries_from(&alice), delivered);
 }
 
 /// A restore in place clears the marks of the delivery state it leaves that don't read: a
@@ -9699,7 +9641,7 @@ async fn test_backup_outbox_restore_onto_another_store_wipes_its_delivery_state(
 }
 
 /// A backup listing a held message twice is checked against the copy the restore puts
-/// back, the last: one delivered there carries no hold. So is one listing a held message as
+/// back, the last: one refused for good there carries no hold. So is one listing a held message as
 /// left out past its budget.
 #[tokio::test]
 async fn test_hold_message_backup_whose_held_message_is_not_carried_owed_is_refused() {
@@ -9721,11 +9663,11 @@ async fn test_hold_message_backup_whose_held_message_is_not_carried_owed_is_refu
         async move { App::restore(env, protocol, config(), &backup).await }
     };
     assert!(restore(&value).await.is_ok(), "as taken, it restores");
-    // Twice, the last copy accepted already.
+    // Twice, the last copy refused for good.
     let mut twice = value.clone();
-    let mut accepted = twice["outbox"][0].clone();
-    accepted["accepted_at_ms"] = json!(START);
-    twice["outbox"].as_array_mut().unwrap().push(accepted);
+    let mut refused = twice["outbox"][0].clone();
+    refused["failed"] = json!(["bad_request", START]);
+    twice["outbox"].as_array_mut().unwrap().push(refused);
     let error = restore(&twice).await.unwrap_err();
     assert!(matches!(error, AppError::InvalidData(_)), "{error:?}");
     // Carried and named as left out.
