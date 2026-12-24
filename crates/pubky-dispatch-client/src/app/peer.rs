@@ -181,6 +181,13 @@ impl PeerWork {
     pub fn unreached(&self) -> bool {
         self.unreached
     }
+
+    /// Whether it looks the counterparty up for an entry of theirs that waits to be judged,
+    /// and sends nothing. A host that may send nothing now goes on with these.
+    #[must_use]
+    pub fn looks_up(&self) -> bool {
+        self.kind == WorkKind::Sender
+    }
 }
 
 /// What the app keeps in memory of its requests to others.

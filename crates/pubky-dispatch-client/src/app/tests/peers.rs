@@ -115,6 +115,7 @@ async fn ask_of(app: &mut App, sender: &Sender) -> (PeerWork, PeerAsk) {
     let due = app.work_due();
     let work = due.iter().find(|work| work.contact() == sender.pubky());
     let work = work.expect("the sender is awaited").clone();
+    assert!(work.looks_up());
     let ask = app.peer_step(&work, None).await.unwrap().expect("an ask");
     (work, ask)
 }
@@ -125,6 +126,7 @@ async fn lane_of(s: &Setup, app: &mut App, contact: &Sender) -> (PeerWork, PeerA
     app.flush_message_apart(&ids[0]).await.unwrap();
     let due = app.work_due();
     let lane = due.last().expect("its lane is due").clone();
+    assert!(!lane.looks_up());
     let ask = app.peer_step(&lane, None).await.unwrap().expect("an ask");
     (lane, ask)
 }
