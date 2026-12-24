@@ -95,7 +95,10 @@ pub use events::{
 pub use feed::{FEED_PAGES_PER_READ, ReceiveReport, SENDER_REREAD_MS};
 pub use health::{ProviderHealth, RecoveryNotice};
 pub use held_cursor::HeldCursor;
-pub use history::{History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, Moved};
+pub use history::{
+    Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, LookUp, LookUpRead,
+    Moved, Wanted,
+};
 pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS};
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};
 pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordExpiry};

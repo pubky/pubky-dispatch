@@ -1,5 +1,5 @@
-//! Histories at the identity's Homeserver (Dispatch spec 10.4): reading an index and keeping it on
-//! the device, and what it says of a record.
+//! Histories at the identity's Homeserver (Dispatch spec 10.4): the index on the device, looking
+//! records up, and letting copies go.
 
 use std::sync::atomic::Ordering::SeqCst;
 
@@ -10,19 +10,23 @@ use pubky_dispatch_core::history::{
 
 use super::*;
 use crate::app::{
-    HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader, LeaveMode, Moved, UserConfirmed,
+    Found, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader, LeaveMode, Moved,
+    UserConfirmed, Wanted,
 };
 use crate::error::TransportError;
 use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
+mod look_up;
 mod moved;
 
 const FOLDER: &str = "/priv/sample/history/";
 /// Can't tell, but asking again may.
 const MOVED_LATER: Moved = Moved::CantTell { later: true };
+const FOUND_LATER: Found = Found::CantTell { later: true };
 /// Can't tell, and asking again doesn't help.
 const MOVED_LOST: Moved = Moved::CantTell { later: false };
+const FOUND_LOST: Found = Found::CantTell { later: false };
 
 fn history() -> RecordTarget {
     let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
@@ -135,6 +139,23 @@ async fn moved_of(s: &Setup, app: &App, natural: &str, dated_ms: u64) -> Moved {
     let Collection { name, policy, .. } = s.target(natural).collection;
     let key = app.record_key(&s.target(natural)).unwrap();
     app.moved(&name, &policy, &key, dated_ms).await.unwrap()
+}
+
+fn wanted(s: &Setup, app: &App, natural: &str) -> Wanted {
+    let target = s.target(natural);
+    Wanted {
+        key: app.record_key(&target).unwrap(),
+        collection: target.collection.name,
+        policy: target.collection.policy,
+        dated_ms: 0,
+    }
+}
+
+async fn look_up(s: &Setup, app: &App, natural: &[&str]) -> Vec<Found> {
+    let asked: Vec<_> = natural.iter().map(|n| wanted(s, app, n)).collect();
+    let look_up = app.look_up(&asked).await.unwrap();
+    let read = look_up.read(s.w.homeserver.as_ref()).await;
+    app.finish_look_up(read).await.unwrap()
 }
 
 /// Run `run` at `homeserver` until it has nothing left: how many tasks it had.
@@ -491,6 +512,7 @@ async fn test_history_rows_go_when_the_app_leaves() {
     background(&s, &mut phone).await;
     assert!(kept(&phone).await.0.is_some());
     assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
+    let began = phone.look_up(&[wanted(&s, &phone, "b")]).await.unwrap();
     phone
         .leave(LeaveMode::Immediate(UserConfirmed::new()))
         .await
@@ -498,4 +520,6 @@ async fn test_history_rows_go_when_the_app_leaves() {
     assert_eq!(kept(&phone).await, (None, vec![]));
     // An app without its keys knows of no history, which isn't that there is none.
     assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER);
+    let read = began.read(s.w.homeserver.as_ref()).await;
+    assert_eq!(phone.finish_look_up(read).await.unwrap(), [FOUND_LATER]);
 }
