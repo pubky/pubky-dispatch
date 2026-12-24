@@ -18,6 +18,7 @@ use crate::app::{
     AppError, DOC_CACHE_MS, Delivery, PEERS_ASKED_AT_ONCE, PeerAsk, PeerWork, Refusal, drive_peers,
 };
 use crate::error::TransportError;
+use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::DISPATCH_ORIGIN as ORIGIN;
 use crate::testing::PeerDispatch;
 use crate::transport::{BoxFuture, Request, Response, Transport};
@@ -271,10 +272,11 @@ async fn test_lanes_answer_of_another_lane_changes_nothing() {
             .await;
         assert!(app.work_due().is_empty(), "nothing is due before a flush");
         app.flush_outbox_apart().await.unwrap();
+        let (own_work, own) = lane_after(&mut app, &carol.pubky, 0).await;
         let before = snapshot(&app, &store);
         assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
         assert_eq!(snapshot(&app, &store), before);
-        drive(&mut app).await;
+        finish(&mut app, &own_work, own).await;
         assert_eq!(carol.dispatch.received(), ids, "{answered}");
     }
 }
@@ -292,10 +294,15 @@ async fn test_lanes_contact_that_moved_meanwhile_is_asked_at_its_new_dispatch() 
         let (work, ask) = lane_after(&mut app, &old.pubky, answered).await;
         let new = Contact::at(&s, "carol", "https://new.example");
         app.know(&new.pubky).await;
+        if answered == 2 {
+            // A newer directory read meanwhile stands too.
+            app.directory_of(&new.pubky, None).await.unwrap();
+        }
         finish(&mut app, &work, ask).await;
         assert_eq!(new.dispatch.received(), ids, "{answered}");
-        assert_eq!(new.asked("PUT peers"), 1);
-        assert_eq!(new.asked("GET directory"), 1);
+        let mut asked = new.dispatch.routes();
+        asked.sort_unstable();
+        assert_eq!(asked, ["GET directory", "POST inbox", "PUT peers"]);
         assert!(old.dispatch.received().is_empty());
         assert_eq!(old.asked("PUT peers"), 1);
         assert_eq!(old.asked("GET directory"), answered - 1);
@@ -382,6 +389,33 @@ async fn test_lanes_flush_sends_first_deliveries_before_re_sends() {
     app.flush_outbox().await.unwrap();
     let went = [&sent[..], &new[..], &sent[..]].concat();
     assert_eq!(carol.dispatch.received(), went);
+}
+
+/// What the store can't take of an answer isn't noted, and the message that asked for it stays
+/// queued: only its own size gives a message up.
+#[tokio::test]
+async fn test_lanes_answer_too_large_for_the_store_leaves_the_message_queued() {
+    let s = Setup::new(false);
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
+    let (mut app, _) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    store.refuse_puts_as_too_large(Some(b"peer/"));
+    app.flush_outbox().await.unwrap();
+    assert_eq!(carol.asked("PUT peers"), 1);
+    let queued = app.delivery(&ids[0]).await.unwrap();
+    assert!(
+        matches!(queued, Some(Delivery::Queued { tries: 1, .. })),
+        "{queued:?}"
+    );
+    store.refuse_puts_as_too_large(None);
+    app.flush_outbox().await.unwrap();
+    assert_eq!(carol.dispatch.received(), ids);
 }
 
 /// Loaded again, the app looks at its own entry before it asks a contact anything. While its

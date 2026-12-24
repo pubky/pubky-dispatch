@@ -370,11 +370,11 @@ impl App {
         };
         match taken {
             Ok(()) => Ok(None),
-            // A copy the store can't take: the try that needs it gives its message up for that
-            // ([`App::flush_item`]).
-            Err(AppError::Store(StoreError::TooLarge { size, cap })) => {
+            // What the store can't take isn't noted. Only a message's own size gives it up
+            // ([`App::flush_item`]), so this one stays queued.
+            Err(error @ AppError::Store(StoreError::TooLarge { .. })) => {
                 self.reload_now().await?;
-                Ok(Some(StoreError::TooLarge { size, cap }.into()))
+                Ok(Some(Refusal::NotNow(diagnostic(&error)).into()))
             }
             Err(error) if is_local(&error) => Err(error),
             Err(error) => {
