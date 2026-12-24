@@ -6573,7 +6573,7 @@ async fn test_scripted_feed_visibility_follows_a_listed_renewal() {
 }
 
 /// The deny list changes `protocol` was handed, as (pubky, added) pairs.
-fn denies(protocol: &SampleProtocol) -> Vec<([u8; 32], bool)> {
+pub(super) fn denies(protocol: &SampleProtocol) -> Vec<([u8; 32], bool)> {
     protocol
         .denies
         .lock()
@@ -6584,7 +6584,7 @@ fn denies(protocol: &SampleProtocol) -> Vec<([u8; 32], bool)> {
 }
 
 /// A manager that changes the deny list, and a reader with `lists.read`.
-async fn deny_list_apps(w: &World) -> (App, App) {
+pub(super) async fn deny_list_apps(w: &World) -> (App, App) {
     // The manager has a protocol of its own, so what reaches `w.protocol` is the reader's.
     let manager = join_with(
         w,
@@ -7039,7 +7039,7 @@ impl Protocol for KindsProtocol {
 }
 
 /// A manager with `lists.manage` and a protocol of its own.
-async fn manager_of(w: &World) -> App {
+pub(super) async fn manager_of(w: &World) -> App {
     join_with(
         w,
         "manager",

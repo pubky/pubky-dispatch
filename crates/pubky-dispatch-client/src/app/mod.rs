@@ -1654,7 +1654,7 @@ impl App {
             // What an earlier run kept unsigned is that run's: held aside, and told.
             app.hold_earlier_record_edits().await?;
             app.retell_base_unread().await?;
-            app.await_waiting_senders();
+            app.await_waiting_senders().await?;
             Ok(app)
         })
         .await
@@ -2741,7 +2741,7 @@ impl App {
                             app.events.push(AppEvent::SeenMarksIncomplete { protocol });
                         }
                     }
-                    app.await_waiting_senders();
+                    app.await_waiting_senders().await?;
                     Ok(app)
                 }
                 Restorable::TooLarge(error) => Err(error),
@@ -5476,6 +5476,7 @@ impl App {
         self.state.scope_keys = ScopeKeys::default();
         self.state.parked.clear();
         self.state.held.clear();
+        self.forget_unawaited();
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
         self.events.push(AppEvent::KeysDestroyed);
@@ -5706,6 +5707,7 @@ impl App {
                 protocol: protocol.to_owned(),
                 reason: records::cut_reason(reason.into()),
             };
+            self.peer_requests.forget_page();
             let mut tx = self.tx()?;
             tx.put(key::ALARM, &alarm)?;
             self.commit(tx).await?;

@@ -159,7 +159,7 @@ An ask the host drops is due again at once, and one it neither awaits nor drops 
 
 | Case | What happened and what to do |
 |---|---|
-| `Woken::Ready` | The page has an item or more pages. Read now to verify and handle them. |
+| `Woken::Ready` | The page has an item or more pages, or the `identity.json` of a sender whose message waits came. Read now to verify and handle them. |
 | `Woken::Quiet` | The wait returned an empty page with no read due. Take another wait handle, respecting the pace after a short wait. |
 | `Woken::ReadNow` | A real read is due, or the wait failed, saw a freeze or could not interpret the answer. Call `receive(None)` once with the prescribed pacing. |
 | `Woken::ReadLater` | No wait was sent. The last read stopped, needs keys, or the app is halted or gone. Address that condition and use the pause before another read. |
