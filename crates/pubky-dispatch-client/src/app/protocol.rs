@@ -43,6 +43,7 @@
 //! apply immediately to all protocols, and the highest verified service time remains
 //! current. None of these current views establishes cross-protocol event order.
 
+use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::message::{Message, MessagePlaintext};
 use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion};
 use pubky_dispatch_core::records::{AppCert, AppRecord, Standing};
@@ -1475,13 +1476,26 @@ pub trait Protocol: Send + Sync {
         false
     }
 
+    /// The history the records of `collection` under `policy` belong to (Dispatch spec 10.4),
+    /// asked with a history record's own collection and policy too. `None`, the default, for
+    /// records without one. Always the same answer for the same input. With a history:
+    /// - a record's delete, or its absence at the Dispatch, leaves the app its last copy, which
+    ///   reads as [`super::SharedRecord::deleted`] and names nobody, whichever app deleted it;
+    /// - a local delete is refused as [`super::Refusal::Usage`];
+    /// - a proved delete by a writer that may not delete raises the rollback alarm, as where
+    ///   [`Protocol::delete_forbidden`] says so, which isn't asked for these records.
+    fn history_of(&self, collection: &str, policy: &Policy) -> Option<super::History> {
+        let _ = (collection, policy);
+        None
+    }
+
     /// Whether this protocol forbids deleting records in `collection` (Dispatch spec 1,
     /// 10.3), for example when a policy names a `delete_scope` that no current app
     /// requests. When `true`:
     /// - local delete operations on `collection` are refused as [`Refusal::Usage`];
     /// - an authenticated delete (backed by a current-service transition proof or
-    ///   verified stub) by a writer whose certificates in force do not grant the required
-    ///   write and delete scopes (when the reader holds all such certificates) raises the
+    ///   verified stub) by a writer whose certificates in force do not grant the scopes the
+    ///   policy requires of a delete (when the reader holds all such certificates) raises the
     ///   rollback alarm (Dispatch spec 10.1, 10.3);
     /// - any other delete (including one by a writer holding the delete scope, or an
     ///   unproved delete) is refused under the protocol's rule without raising the

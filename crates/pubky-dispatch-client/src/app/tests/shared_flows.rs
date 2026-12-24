@@ -34,6 +34,7 @@ use crate::testing::{Fault, PeerDispatch, Router};
 use crate::transport::Transport;
 
 pub(super) mod collection_index;
+mod kept_copies;
 mod seen_marks;
 
 const HOUR: u64 = 3_600_000;
@@ -76,6 +77,8 @@ pub(crate) struct ItemsProtocol {
     pub(crate) refuses_deletes: std::sync::atomic::AtomicBool,
     /// Whether the protocol forbids deleting records in its collections altogether.
     pub(crate) forbids_deletes: std::sync::atomic::AtomicBool,
+    /// Whether the finished records of the protocol's collections move to history files.
+    pub(crate) has_history: std::sync::atomic::AtomicBool,
     /// An item no write may hold, seen or not: a check of the protocol's own that a first
     /// write fails too.
     pub(crate) forbidden: std::sync::Mutex<Option<String>>,
@@ -283,6 +286,16 @@ impl Protocol for ItemsProtocol {
             && self
                 .end_mark_at_delete
                 .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn history_of(&self, _: &str, _: &Policy) -> Option<crate::app::History> {
+        let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+        self.has_history
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| crate::app::History {
+                record: RecordTarget::new(Collection::new("sample.history", policy), b""),
+                folder: "/priv/sample/history/".into(),
+            })
     }
 
     fn delete_forbidden(&self, collection: &str) -> bool {
@@ -1045,6 +1058,18 @@ async fn test_flush_outbox_tries_a_refused_message_once_its_recipient_writes() {
     app.receive(None).await.unwrap();
     assert!(flush_asks_bob(&s, &mut app).await);
     assert!(!flush_asks_bob(&s, &mut app).await);
+    // So does one whose effect the app sends again, its first answer lost.
+    let body = json!({ "text": "hello again" });
+    s.peer
+        .send_to(&s.w.dispatch, shop, "sample.note", body, &[app.app_id()])
+        .unwrap();
+    s.w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.receive(None).await.is_err());
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    app.receive(None).await.unwrap();
+    assert!(flush_asks_bob(&s, &mut app).await);
+    assert!(!flush_asks_bob(&s, &mut app).await);
 }
 
 #[tokio::test]
@@ -1157,20 +1182,28 @@ async fn test_flush_outbox_tries_a_refused_resend_hourly_after_the_first_minutes
     assert_eq!(report.done, vec![msg_id], "{report:?}");
 }
 
-/// One message alone is told as the list of all tells it, one the passes leave out too.
+/// One message alone is told as the list of all tells it, one the passes leave out too,
+/// without a read of the others.
 #[tokio::test]
 async fn test_queued_message_tells_of_one_message() {
     let s = Setup::new();
-    let mut app = s.join("wallet").await;
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    let request = s.approve(&app_keys("wallet"), &ALL_PERMISSIONS);
+    let env = s.env_on(store.clone());
+    let mut app = App::join(env, s.protocol.clone(), World::config(), request)
+        .await
+        .unwrap();
     let first = refused_for_a_while(&s, &mut app).await;
     let second = app.queue(s.note("two")).await.unwrap();
     app.hold_message("sample", &second).await.unwrap();
     let all = app.queued_messages("sample").await.unwrap();
     assert_eq!(all.len(), 2);
+    store.fail_scan(b"out/", 0);
     for (msg_id, told) in [first, second.clone()].iter().zip(all) {
         let one = app.queued_message("sample", msg_id).await.unwrap();
         assert_eq!(one, Some(told));
     }
+    assert!(app.queued_messages("sample").await.is_err());
     app.withdraw_message("sample", &second).await.unwrap();
     assert_eq!(app.queued_message("sample", &second).await.unwrap(), None);
     assert!(matches!(
@@ -24612,15 +24645,89 @@ async fn test_delete_forbidden_refuses_authorized_delete_without_alarm_and_keeps
     );
 }
 
+/// An app that was away for more than 30 days, until the Dispatch let go of that part of its
+/// feed, finds what the records became meanwhile by a listing (Dispatch spec 8.3).
+#[tokio::test]
+async fn test_records_written_in_a_dropped_part_of_the_feed_are_listed() {
+    for reads_lists in [true, false] {
+        let s = Setup::new();
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            at_head: true,
+            ..Default::default()
+        }));
+        let permissions: Vec<_> = ALL_PERMISSIONS
+            .into_iter()
+            .filter(|permission| reads_lists || *permission != Permission::ListsRead)
+            .collect();
+        let mut writer = s.join("writer").await;
+        let mut reader = s.join_with("reader", &permissions).await;
+        let [changed, new, deleted] = ["changed", "new", "deleted"].map(|name| s.target(name));
+        for target in [&changed, &deleted] {
+            writer
+                .put_record(target, &value(&["a"]), vec![])
+                .await
+                .unwrap();
+        }
+        reader.receive(None).await.unwrap();
+        writer.receive(None).await.unwrap();
+        let mut last = 0;
+        for target in [&changed, &new] {
+            let written = writer
+                .put_record(target, &value(&["a", "b"]), vec![])
+                .await
+                .unwrap();
+            last = written.version.version;
+        }
+        writer.delete_record(&deleted, vec![]).await.unwrap();
+        for _ in 0..2 {
+            s.w.clock.advance_ms(31 * DAY_MS);
+            writer.receive(None).await.unwrap();
+            writer
+                .put_record(&s.target("later"), &value(&["c"]), vec![])
+                .await
+                .unwrap();
+        }
+        let (_, dropped) = s.w.dispatch.retained();
+        assert!(last <= dropped, "the feed still has them");
+        for _ in 0..3 {
+            reader.receive(None).await.unwrap();
+        }
+        assert!(reader.chain_gap());
+        for target in [&changed, &new, &deleted, &s.target("later")] {
+            let key = writer.record_key(target).unwrap();
+            let there = writer.shared_record(&key).await.unwrap().unwrap();
+            let here = reader.shared_record(&key).await.unwrap().unwrap();
+            assert_eq!(
+                (here.version, here.content),
+                (there.version, there.content),
+                "{reads_lists}"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_delete_forbidden_alarms_only_on_proved_delete_without_delete_scope() {
+    Box::pin(alarms_only_on_proved_delete_without_delete_scope(false)).await;
+}
+
+#[tokio::test]
+async fn test_moved_record_alarms_only_on_proved_delete_without_delete_scope() {
+    Box::pin(alarms_only_on_proved_delete_without_delete_scope(true)).await;
+}
+
+/// In a collection whose deletes the protocol forbids, or one whose finished records move to
+/// history files (`history`).
+async fn alarms_only_on_proved_delete_without_delete_scope(history: bool) {
     use std::sync::atomic::Ordering::SeqCst;
 
     let (s, _creator, reader, target) = Box::pin(delete_scoped_record()).await;
     let key = reader.record_key(&target).unwrap();
     let reader_protocol = Arc::new(ItemsProtocol::default());
     *reader_protocol.collections.lock().unwrap() = Some(vec![target.collection.clone()]);
-    reader_protocol.forbids_deletes.store(true, SeqCst);
+    reader_protocol.forbids_deletes.store(!history, SeqCst);
+    reader_protocol.has_history.store(history, SeqCst);
     let mut guarded = App::join(
         s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
         reader_protocol,
@@ -24732,7 +24839,7 @@ async fn test_delete_forbidden_alarms_only_on_proved_delete_without_delete_scope
         ["original"]
     );
     // Now deliver the same unauthorized delete with its verified chain stub: the service
-    // proved a delete without the required delete scope, raising the rollback alarm while
+    // proved a delete without the required scopes, raising the rollback alarm while
     // keeping the last verified copy intact.
     let alarmed = read_chained_record(&s, &mut guarded, seq).await;
     assert!(
@@ -24754,6 +24861,17 @@ async fn test_delete_forbidden_alarms_only_on_proved_delete_without_delete_scope
 
 #[tokio::test]
 async fn test_delete_forbidden_alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope() {
+    Box::pin(alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope(false)).await;
+}
+
+#[tokio::test]
+async fn test_moved_record_alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope() {
+    Box::pin(alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope(true)).await;
+}
+
+/// In a collection whose deletes the protocol forbids, or one whose finished records move to
+/// history files (`history`).
+async fn alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope(history: bool) {
     use std::sync::atomic::Ordering::SeqCst;
 
     let (s, creator, _reader, target) = Box::pin(delete_scoped_record()).await;
@@ -24761,7 +24879,8 @@ async fn test_delete_forbidden_alarms_when_view_cert_is_closed_renewal_that_drop
     let original_cert = creator.cert().clone();
     let reader_protocol = Arc::new(ItemsProtocol::default());
     *reader_protocol.collections.lock().unwrap() = Some(vec![target.collection.clone()]);
-    reader_protocol.forbids_deletes.store(true, SeqCst);
+    reader_protocol.forbids_deletes.store(!history, SeqCst);
+    reader_protocol.has_history.store(history, SeqCst);
     let mut guarded = App::join(
         s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
         reader_protocol,
@@ -24902,7 +25021,7 @@ async fn test_delete_forbidden_alarms_when_view_cert_is_closed_renewal_that_drop
         matches!(
             &alarmed,
             Err(AppError::Alarm(Alarm::Rollback { reason }))
-                if reason.contains("proved delete without the required delete scope")
+                if reason.contains("proved delete without the required scopes")
         ),
         "{alarmed:?}"
     );
@@ -25123,47 +25242,235 @@ async fn test_records_read_fresh_with_head_gives_the_answers_head() {
     assert_eq!(phone.read_record_fresh(&target).await.unwrap(), read);
 }
 
-/// A read that keeps the earlier copy gives no position: no answer read now dates it.
+/// A `404` gives the position of its own head, for a key the app never held a record at: one
+/// verified at an earlier head compares before a later one (Dispatch wire 6.7, 7.4.9;
+/// Dispatch spec 8.3).
 #[tokio::test]
-async fn test_records_read_fresh_with_head_kept_read_gives_no_position() {
+async fn test_records_read_fresh_with_head_absent_record_gives_the_answers_head() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let absent = s.target("absent");
+    let earlier = tip_position(&s);
+    wallet
+        .put_record(&s.target("n1"), &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    let not_found = RecordRead::Kept {
+        record: None,
+        reason: KeptReason::NotFound,
+    };
+    s.w.dispatch.fail_next(Fault::Head {
+        path: "/records/".into(),
+        at: Some(earlier.seq),
+        forked: false,
+    });
+    let (read, old) = phone.read_record_fresh_with_head(&absent).await.unwrap();
+    assert_eq!(read, not_found);
+    assert_eq!(old, Some(earlier));
+    let (read, now) = phone.read_record_fresh_with_head(&absent).await.unwrap();
+    assert_eq!(read, not_found);
+    assert_eq!(now, Some(tip_position(&s)));
+    assert!(phone.cursor().seq < tip_position(&s).seq);
+    assert_eq!(
+        phone.received_order(old.unwrap(), now.unwrap()),
+        Some(std::cmp::Ordering::Less)
+    );
+}
+
+/// A `404` whose head contradicts one seen before at the same `seq` is the Dispatch's fork
+/// at once, though the stubs haven't reached either (Dispatch wire 6.7).
+#[tokio::test]
+async fn test_records_read_fresh_with_head_forked_absence_at_the_newest_head_alarms() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let absent = s.target("absent");
+    wallet
+        .put_record(&s.target("n1"), &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    let (_, head) = phone.read_record_fresh_with_head(&absent).await.unwrap();
+    assert_eq!(head, Some(tip_position(&s)));
+    assert!(phone.cursor().seq < tip_position(&s).seq);
+    s.w.dispatch.fail_next(Fault::Head {
+        path: "/records/".into(),
+        at: Some(tip_position(&s).seq),
+        forked: true,
+    });
+    let read = phone.read_record_fresh_with_head(&absent).await;
+    assert!(
+        matches!(read, Err(AppError::Alarm(Alarm::Rollback { .. }))),
+        "{read:?}"
+    );
+}
+
+/// A forked head of a `404` between the verified chain and the newest head seen is kept with
+/// the read: the app that loads again finds the fork when the stubs reach it (Dispatch wire
+/// 6.7; Dispatch spec 10.1).
+#[tokio::test]
+async fn test_records_read_fresh_with_head_forked_absence_before_the_newest_head_survives_a_load() {
+    for forked in [false, true] {
+        let s = Setup::new();
+        let mut wallet = s.join("wallet").await;
+        let mut phone = s.join("phone").await;
+        let absent = s.target("absent");
+        for name in ["n1", "n2"] {
+            wallet
+                .put_record(&s.target(name), &value(&["a"]), vec![])
+                .await
+                .unwrap();
+        }
+        phone.read_record_fresh_with_head(&absent).await.unwrap();
+        let between = tip_position(&s).seq - 1;
+        assert!(phone.cursor().seq < between);
+        s.w.dispatch.fail_next(Fault::Head {
+            path: "/records/".into(),
+            at: Some(between),
+            forked,
+        });
+        phone.read_record_fresh_with_head(&absent).await.unwrap();
+        let id = phone.app_id();
+        drop(phone);
+        let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), id)
+            .await
+            .unwrap();
+        let received = phone.receive(None).await;
+        assert_eq!(phone.alarm().is_some(), forked, "{received:?}");
+    }
+}
+
+/// A `404` at a head before the write the app holds says nothing of the record now, so it
+/// gives no position; one that covers that write gives its own, beside the copy the app
+/// keeps (Dispatch spec 10.3, 10.3.1 "Absence").
+#[tokio::test]
+async fn test_records_read_fresh_with_head_absence_before_the_held_write_gives_no_position() {
     let s = Setup::new();
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
+    let before = tip_position(&s);
     wallet
         .put_record(&target, &value(&["a"]), vec![])
         .await
         .unwrap();
     phone.receive(None).await.unwrap();
-    let (read, head) = phone
-        .read_record_fresh_with_head(&s.target("absent"))
-        .await
-        .unwrap();
-    assert!(
-        matches!(
-            read,
-            RecordRead::Kept {
-                record: None,
-                reason: KeptReason::NotFound
-            }
-        ),
-        "{read:?}"
-    );
-    assert_eq!(head, None);
-    s.w.dispatch.fail_next(Fault::Unreachable {
+    let key = phone.record_key(&target).unwrap();
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    s.w.dispatch.drop_record(&key).unwrap();
+    s.w.dispatch.fail_next(Fault::Head {
         path: "/records/".into(),
-        after: 0,
+        at: Some(before.seq),
+        forked: false,
     });
+    assert_eq!(
+        phone.read_record_fresh_with_head(&target).await.unwrap(),
+        (
+            RecordRead::Kept {
+                record: Some(held),
+                reason: KeptReason::Inconclusive
+            },
+            None
+        )
+    );
     let (read, head) = phone.read_record_fresh_with_head(&target).await.unwrap();
     assert!(
         matches!(
             read,
             RecordRead::Kept {
                 record: Some(_),
-                reason: KeptReason::Unreachable(_)
+                reason: KeptReason::NotFound
             }
         ),
         "{read:?}"
     );
+    assert_eq!(head, Some(tip_position(&s)));
+}
+
+/// Of the reads that keep the earlier copy, only the one that finds no record gives a
+/// position: with every other reason no answer read now confirmed the copy or the absence.
+#[tokio::test]
+async fn test_records_read_fresh_with_head_kept_read_gives_a_position_only_when_not_found() {
+    let (s, mut wallet, mut phone, target, _, older) = Box::pin(older_write_held()).await;
+    let another = wallet
+        .put_record(&s.target("n2"), &value(&["c"]), vec![])
+        .await
+        .unwrap();
+    let another = raw_view(&wallet, &another.key).await;
+    let mut limited = join_scoped(&s, "tablet", &["sample-b"]).await;
+    let kept = |(read, head): (RecordRead, Option<crate::app::FeedPosition>)| match read {
+        RecordRead::Kept { reason, .. } => (reason, head),
+        fresh => panic!("not kept: {fresh:?}"),
+    };
+    let error = |code, current| Fault::Error {
+        path: "/records/".into(),
+        code,
+        current,
+    };
+
+    show_older(&s, &phone, &target, older.clone(), true);
+    s.w.dispatch.fail_next(Fault::Head {
+        path: "/records/".into(),
+        at: Some(older.seq),
+        forked: false,
+    });
+    let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+    assert!(matches!(reason, KeptReason::Overtaken { .. }), "{reason:?}");
     assert_eq!(head, None);
+
+    show_older(&s, &phone, &target, older, false);
+    let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+    assert!(matches!(reason, KeptReason::Older(_)), "{reason:?}");
+    assert_eq!(head, None);
+
+    s.w.dispatch.fail_next(Fault::Replace {
+        path: "/records/".into(),
+        member: "op".into(),
+        value: another["op"].clone(),
+    });
+    let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+    assert_eq!((reason, head), (KeptReason::Refused, None));
+
+    s.w.dispatch
+        .fail_next(error(ErrorCode::BadRequest, Value::Null));
+    let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+    let code = ErrorCode::BadRequest;
+    assert_eq!((reason, head), (KeptReason::DispatchRefused { code }, None));
+
+    // No answer, a `503`, a `404` for an identity the Dispatch doesn't host, and a `404`
+    // without a head.
+    for fault in [
+        Fault::Unreachable {
+            path: "/records/".into(),
+            after: 0,
+        },
+        error(ErrorCode::Unavailable, Value::Null),
+        error(
+            ErrorCode::NotFound,
+            pubky_dispatch_core::http::not_hosted_current(),
+        ),
+        Fault::Head {
+            path: "/records/".into(),
+            at: None,
+            forked: false,
+        },
+    ] {
+        if matches!(fault, Fault::Head { .. }) {
+            let key = phone.record_key(&target).unwrap();
+            s.w.dispatch.drop_record(&key).unwrap();
+        }
+        s.w.dispatch.fail_next(fault);
+        let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+        assert!(matches!(reason, KeptReason::Unreachable(_)), "{reason:?}");
+        assert_eq!(head, None);
+    }
+
+    // The same `404`: to an app without the record's read scope, and to one with it.
+    let (reason, head) = kept(limited.read_record_fresh_with_head(&target).await.unwrap());
+    assert_eq!((reason, head), (KeptReason::Inconclusive, None));
+    let (reason, head) = kept(phone.read_record_fresh_with_head(&target).await.unwrap());
+    assert_eq!(
+        (reason, head),
+        (KeptReason::NotFound, Some(tip_position(&s)))
+    );
 }

@@ -118,6 +118,8 @@ pub struct ReceiveContext<'a> {
     /// Every write of the same read not yet committed, such as a deny list change the feed
     /// showed before this entry.
     pending_app: &'a [Write],
+    /// See [`ReceiveContext::held_cursor`].
+    held_cursor: Option<u64>,
     writes: ContextWrites,
 }
 
@@ -375,7 +377,7 @@ impl<'a> RestoreContext<'a> {
                 local.ns,
                 self.cert,
                 self.naming,
-                local.name,
+                (local.name, previous.protocols),
                 members,
             )
         })
@@ -457,8 +459,16 @@ impl<'a> ReceiveContext<'a> {
             fetched,
             pending,
             pending_app,
+            held_cursor: None,
             writes: ContextWrites::default(),
         }
+    }
+
+    /// This context for a message on a page the service gave with this app's cursor at
+    /// `held_cursor`; `None` for one the app has stored.
+    pub(super) fn on_page(mut self, held_cursor: Option<u64>) -> Self {
+        self.held_cursor = held_cursor;
+        self
     }
 
     pub(crate) fn into_writes(self) -> ContextWrites {
@@ -501,6 +511,16 @@ impl<'a> ReceiveContext<'a> {
     /// `None` before any verified answer.
     pub fn highest_service_time(&self) -> Option<u64> {
         self.state.service_time.map(|time| time.highest_ms)
+    }
+
+    /// The `seq` of this app's cursor at the service when it gave the page the message is on
+    /// (Dispatch spec 8.3), `None` for a message the app handles from its own store. No
+    /// install of this app has moved past a message with a greater `seq`: this is the first
+    /// time the app acts on it, and the service still keeps every delete made since (Dispatch
+    /// spec 10.3). After a restore from an older backup, a message at or before it may have
+    /// been acted on already.
+    pub fn held_cursor(&self) -> Option<u64> {
+        self.held_cursor
     }
 
     /// Whether the app is in reconcile mode: after a restore, or with continuity unverified
@@ -624,7 +644,7 @@ impl<'a> ReceiveContext<'a> {
         let divergent = self
             .app_get(&super::uploaded::divergent_key(key))?
             .is_some();
-        Ok(Some(held.shared(key, divergent)))
+        Ok(Some(held.shared(key, divergent, self.protocols)))
     }
 
     /// The protocol's mark of what the app has seen in record `key`, its high water.
@@ -882,11 +902,8 @@ impl<'a> ReceiveContext<'a> {
     ) -> Result<[u8; 32], AppError> {
         self.room()?;
         super::records::refuse_foreign_collection(self.protocols, self.name, member)?;
-        if value.is_none() && self.protocols.delete_forbidden(&member.name) {
-            return Err(Refusal::Usage(
-                "protocol forbids deleting records in this collection".into(),
-            )
-            .into());
+        if value.is_none() {
+            self.protocols.check_delete(member)?;
         }
         super::records::refuse_non_json(value)?;
         if let Some(value) = value {

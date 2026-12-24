@@ -284,6 +284,8 @@ struct Entry {
 /// The read in progress: the writes since the last commit and where the cursor is held.
 struct Read {
     tx: Tx,
+    /// The cursor the service held for this app when it gave the page being handled.
+    held_cursor: Option<u64>,
     admission_declined: BTreeSet<u64>,
     /// The lowest `seq` held in this read (held entries, or entries retried next read).
     blocked: Option<u64>,
@@ -335,6 +337,7 @@ impl Read {
     fn new(tx: Tx, blocked: Option<u64>) -> Self {
         Self {
             tx,
+            held_cursor: None,
             admission_declined: BTreeSet::new(),
             blocked,
             epoch_rose: false,
@@ -1134,15 +1137,28 @@ impl App {
         if history_gap.is_some() {
             read.tx.delete(key::RECONCILED)?;
         }
-        // Items behind a checkpoint never come: the deny list's history has a gap, which
-        // the protocol is told, with the list read after it, before anything of the page
-        // (Dispatch spec 8.3, 12.4).
+        // Items behind a checkpoint never come: a listing is owed, made before any item of
+        // the page. Only an app that has moved no cursor since a restore or a registration
+        // can count one this read made before any item, begun at the checkpoint or later: it
+        // holds no record from before that listing, where another may hold one whose delete
+        // never comes. The deny list's history has a gap, which the protocol is told after
+        // the listing, with the list read for it, before anything of the page too (Dispatch
+        // spec 8.3, 12.4).
+        let relist = checked.gap.is_some_and(|(_, checkpoint_seq)| {
+            let checkpoint = self.feed_order(self.state.cursor.generation, checkpoint_seq);
+            restore_at_read.is_none()
+                || !self.listed_before_items
+                || self
+                    .listed_since
+                    .is_some_and(|(g, seq)| self.feed_order(g, seq) < checkpoint)
+        });
         if let Some(verified_seq) = history_gap
             && self
-                .note_deny_gap(self.state.cursor.generation, verified_seq, &mut read.tx)
+                .note_chain_gap(verified_seq, relist, &mut read.tx)
                 .await?
         {
             self.end_page(read).await?;
+            self.note_listing_due().await?;
             self.read_short = true;
             return Ok(None);
         }
@@ -1157,11 +1173,12 @@ impl App {
         // The cursor the service holds, before anything of the page is processed, and not
         // a frozen service's (Dispatch spec 8.3, 12.4).
         let compared = self.compare_held_cursor(page.cursor).await?;
+        read.held_cursor = Some(page.cursor);
         if self.state.restore_cursor.is_some() || self.state.device.multi_device {
             self.note_put_backs_passed(page.cursor).await?;
         }
         let mut stopped = None;
-        let mut list_through = None;
+        let mut list_through = relist.then_some(start);
         if let Some(check) = compared.restore {
             // Kept before any item of the page is handled: a move an item's effect sends
             // follows the report, so it takes nothing from the verdict (Dispatch spec 12.4
@@ -1181,7 +1198,7 @@ impl App {
             // protocol is handed it, and a listing is owed, made before any item of the
             // page, unless this read made one before any item, as after a restore (Dispatch
             // spec 8.3 "Ahead", 12.4 condition 4).
-            let listed = self.listed_before_items;
+            let listed = self.listed_before_items || relist;
             self.hand_held_gap(held, position, page.server_time_ms, !listed, &mut read)
                 .await?;
             if !listed {
@@ -1224,7 +1241,7 @@ impl App {
             if seq <= start {
                 continue;
             }
-            if list_through.is_some() && !matches!(item, FeedItem::Missed { .. }) {
+            if relist || (list_through.is_some() && !matches!(item, FeedItem::Missed { .. })) {
                 break;
             }
             // Past the call's time budget the read stops between two items, once it has
@@ -1510,6 +1527,9 @@ impl App {
         let epoch_rose = read.epoch_rose;
         *blocked = read.blocked;
         self.end_page(read).await?;
+        if relist {
+            self.note_listing_due().await?;
+        }
         if self.state.pause.is_some() {
             return Ok(None);
         }
@@ -2050,7 +2070,8 @@ impl App {
                     &fetched,
                     read.tx.pending_local(),
                     read.tx.pending_writes(),
-                );
+                )
+                .on_page(read.held_cursor.filter(|_| entry.stored.is_none()));
                 let outcome = protocol.receive(&message, &mut cx);
                 (outcome, cx.into_writes())
             };
@@ -2382,13 +2403,34 @@ impl App {
     }
 
     fn received_event(&mut self, entry: &Entry, received: &Received) {
-        self.retry_refused_by(&entry.sender);
+        let message = &received.message;
+        let (kind, msg_id) = (message.kind.clone(), message.msg_id.clone());
+        self.tell_received(entry.receipt, entry.seq, entry.sender, kind, msg_id);
+    }
+
+    /// [`App::tell_received`] for a kept effect found applied.
+    pub(super) fn effect_received(&mut self, effect: PendingEffect) {
+        let (receipt, seq) = (effect.entry.receipt, effect.seq);
+        self.tell_received(receipt, seq, effect.sender, effect.kind, effect.msg_id);
+    }
+
+    /// Tell the host of a message received. Its sender may admit the app now, so the next
+    /// pass over the outbox tries what its Dispatch refused.
+    fn tell_received(
+        &mut self,
+        receipt: EntryReceipt,
+        seq: u64,
+        sender: [u8; 32],
+        kind: String,
+        msg_id: String,
+    ) {
+        self.retry_refused_by(&sender);
         self.events.push(AppEvent::MessageReceived {
-            receipt: entry.receipt,
-            seq: entry.seq,
-            kind: received.message.kind.clone(),
-            msg_id: received.message.msg_id.clone(),
-            sender: entry.sender,
+            receipt,
+            seq,
+            kind,
+            msg_id,
+            sender,
         });
     }
 
@@ -2720,13 +2762,7 @@ impl App {
             Err(error) => return Err(error),
         };
         self.commit_effect(&pending, batch, &proofs, None).await?;
-        self.events.push(AppEvent::MessageReceived {
-            receipt: pending.entry.receipt,
-            seq: pending.seq,
-            kind: pending.kind,
-            msg_id: pending.msg_id,
-            sender: pending.sender,
-        });
+        self.effect_received(pending);
         Ok(())
     }
 
@@ -2851,13 +2887,7 @@ impl App {
             return self.resend_earlier_effect(pending, &batch).await;
         }
         match self.run_effect(pending.clone(), &batch, true).await? {
-            Sent::Applied => self.events.push(AppEvent::MessageReceived {
-                receipt: pending.entry.receipt,
-                seq: pending.seq,
-                kind: pending.kind,
-                msg_id: pending.msg_id,
-                sender: pending.sender,
-            }),
+            Sent::Applied => self.effect_received(pending),
             // The entry is read again from the cursor, which didn't pass it, or from the
             // local store, and its effect built again.
             Sent::Conflict(_)
@@ -3857,6 +3887,28 @@ impl App {
             .await
     }
 
+    /// Note a gap in the chain, the last item verified before it at `verified_seq`, in `tx`:
+    /// the items the Dispatch dropped never come (Dispatch spec 8.3). With `list`, every
+    /// protocol is owed a listing of its collections, for the record writes among them. It is
+    /// owed outside the feed, so it comes before anything else handed and takes no protocol
+    /// back to a position before it. The deny list changes among them are a gap in that
+    /// list's history, after what the protocols were told: a page a read stopped in can have
+    /// verified more. Whether that gap was noted now ([`App::note_deny_gap`]).
+    pub(crate) async fn note_chain_gap(
+        &self,
+        verified_seq: u64,
+        list: bool,
+        tx: &mut Tx,
+    ) -> Result<bool, AppError> {
+        if list {
+            let names = self.protocols.names();
+            super::records::owe_listing_again(&self.reader(), tx, &names).await?;
+        }
+        let seq = verified_seq.min(self.furthest_told());
+        self.note_deny_gap(self.state.cursor.generation, seq, tx)
+            .await
+    }
+
     /// Note a gap in the deny list's history after `generation` and `seq`, in `tx`, for an
     /// app holding `lists.read`: every protocol is told of it, with the lists read after it,
     /// before anything later ([`super::Protocol::deny_list_gap`]). The earliest gap owed is kept.
@@ -3917,15 +3969,16 @@ impl App {
         if owed.to.len() != owners.len() || owners.iter().any(|name| !owed.to.contains(name)) {
             return Err(AppError::Store(crate::error::StoreError::Corrupt));
         }
-        // A gap goes to every protocol after everything at or before it: while one isn't
-        // told through its position, a call or a listing from before it being kept for it,
-        // the gap waits, and the read holds for every protocol, as for a deny list change
-        // one of them can't take yet (Dispatch spec 8.3).
+        // A gap goes to every protocol after everything at or before it: while a call or a
+        // listing from there is kept for one, the gap waits, and the read holds for every
+        // protocol, as for a deny list change one of them can't take yet. A protocol told
+        // less, with nothing kept, isn't waited for: only the feed would take it further, and
+        // that is read once the gap is told (Dispatch spec 8.3).
         let through = self.feed_order(owed.generation, owed.seq);
         if !owed
             .to
             .iter()
-            .all(|name| self.ready_at(name, through, Handover::Through))
+            .all(|name| self.ready_at(name, through, Handover::Gap))
         {
             return Ok(true);
         }
@@ -5036,6 +5089,81 @@ mod tests {
     use crate::app::tests::World;
     use crate::testing::Fault;
     use pubky_dispatch_core::records::DAY_MS;
+
+    /// The stub still binds the item when the app skips its contents (Dispatch spec
+    /// 13.6, Dispatch wire 6.3).
+    #[tokio::test]
+    async fn test_feed_skips_unknown_operations_conditions_and_transitions() {
+        use crate::app::tests::{START, app_keys};
+        use pubky_dispatch_core::chain::item_hash;
+        use pubky_dispatch_core::ident::Policy;
+        use pubky_dispatch_core::labels::sig;
+        use pubky_dispatch_core::ops::{BatchRef, OpBody};
+        use serde_json::{Value, json};
+
+        let world = World::new();
+        let mut app = world.join("reader").await;
+        let identity = world.alice.public();
+        let keys = app_keys("reader");
+        let batch = BatchRef {
+            id: [1; 16],
+            count: 1,
+        };
+        let collection = Collection::new("sample.items", Policy::new("sample-a", &["sample-a"]));
+        let (put, _) =
+            crate::app::records::record_put(&app.state, &collection, [2; 32], Some(b"{}"), None)
+                .unwrap();
+        let body = OpBody {
+            identity,
+            app_id: Some(app.app_id()),
+            generation: 1,
+            batch,
+            conditions: vec![],
+            kind: OpKind::RecordPut(put),
+        };
+        let mut write: Value = serde_json::from_slice(&body.to_json().unwrap()).unwrap();
+        let mut operation = write.clone();
+        operation["op"] = json!("later.put");
+        write["conditions"] = json!([{"later": {}}]);
+        let sign = |v: &Value| keys.sign_doc(sig::OP, &[&identity], serde_json::to_vec(v).unwrap());
+        let mut transition = ServiceTransition::Leave {
+            app_id: app.app_id(),
+            at: START,
+        }
+        .to_value();
+        transition["type"] = json!("later");
+        let service = SignedDoc::sign_bytes(
+            &world.dispatch.lock().service,
+            sig::SERVICE_OP,
+            &[&identity],
+            serde_json::to_vec(&transition).unwrap(),
+        );
+        let tip = world.dispatch.lock().tip;
+        let seq = tip.seq + 1;
+        for (item_type, item, batch) in [
+            (ItemType::Op, sign(&operation), Some(batch)),
+            (ItemType::Op, sign(&write), Some(batch)),
+            (ItemType::Service, service, None),
+        ] {
+            let hash = item_hash(item_type, &item.doc_bytes().unwrap());
+            let (stub, _) = tip.append(seq, START, item_type, hash, batch).unwrap();
+            let envelope = stub.open().unwrap();
+            let item = ChainItem {
+                seq,
+                stub,
+                item_type,
+                item,
+                proof: None,
+            };
+            let mut read = Read::new(Tx::new(&app.ns), None);
+            if item_type == ItemType::Op {
+                assert!(SignedOp::peek(&item.item).is_err());
+            }
+            let step = app.handle_chain(&item, &envelope, START, &mut read).await;
+            assert_eq!(step.unwrap(), Step::Pass);
+            assert!(read.tx.is_empty());
+        }
+    }
 
     #[tokio::test]
     async fn test_processed_copy_reservation_covers_release_before_settlement() {

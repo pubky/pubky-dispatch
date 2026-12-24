@@ -1115,7 +1115,8 @@ pub enum AppEvent {
         /// How many messages.
         messages: u64,
     },
-    /// The app took a newer write of a shared record (Dispatch spec 10.3).
+    /// The app took a newer write of a shared record (Dispatch spec 10.3), or learned that the
+    /// Dispatch no longer holds one it keeps a copy of ([`super::SharedRecord::deleted`]).
     RecordChanged {
         /// The record key.
         key: [u8; 32],
