@@ -1534,13 +1534,7 @@ impl App {
         }
         self.commit_effect(&pending, &batch, &[], Some(lists))
             .await?;
-        self.events.push(AppEvent::MessageReceived {
-            receipt: pending.entry.receipt,
-            seq: pending.seq,
-            kind: pending.kind,
-            msg_id: pending.msg_id,
-            sender: pending.sender,
-        });
+        self.effect_received(pending);
         Ok(())
     }
 
