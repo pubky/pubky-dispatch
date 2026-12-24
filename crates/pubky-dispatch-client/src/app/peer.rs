@@ -299,18 +299,24 @@ impl PeerRequests {
         self.stored.retain(|id, _| tried(*id));
     }
 
-    /// A read begins. It judges what it meets by the copies that came until now, so only a
-    /// part it leaves out keeps the next wait for the feed from waiting: a read that can't
-    /// reach the entries doesn't make the host read again at once, over and over.
+    /// A read begins. What came to judge by counts on until it gets to the entries
+    /// ([`PeerRequests::entries_met`]): it may end before.
     pub(super) fn read_begins(&mut self, last_read: Option<Arc<ReadCoverage>>) {
-        self.read_judges = std::mem::take(&mut self.to_judge);
+        self.read_judges = self.to_judge;
         if let Some(kept) = &mut self.page {
             kept.coverage = last_read;
         }
     }
 
-    /// The read goes on where an earlier one stopped, past the entries held before it.
-    pub(super) fn read_resumes(&mut self) {
+    /// The read gets to the entries. It judges what it meets by the copies that came until now,
+    /// so only a part it leaves out keeps the next wait for the feed from waiting.
+    pub(super) fn entries_met(&mut self) {
+        self.to_judge = false;
+    }
+
+    /// The read left out entries a copy came for: it goes on where an earlier one stopped, past
+    /// those held before it, or it failed.
+    pub(super) fn read_left_out(&mut self) {
         self.to_judge |= self.read_judges;
     }
 

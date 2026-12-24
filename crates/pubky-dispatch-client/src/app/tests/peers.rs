@@ -24,7 +24,7 @@ use crate::app::{
     SENDER_REREAD_MS, Woken, drive_peers,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
-use crate::testing::{DISPATCH_ORIGIN, Retention};
+use crate::testing::{DISPATCH_ORIGIN, Fault, Retention};
 use crate::transport::Transport;
 
 /// Another person with one app, who writes to alice.
@@ -1018,6 +1018,40 @@ async fn test_peers_answer_counts_until_the_message_is_judged() {
     assert!(app.work_due().is_empty() && app.awaits_first_answers());
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [seq]);
+    assert!(!app.awaits_first_answers());
+}
+
+/// A read that ends before it gets to the message, at a call the protocol fails or a request
+/// that does, leaves the answer to the next one.
+#[tokio::test]
+async fn test_peers_answer_counts_on_after_a_read_that_did_not_get_there() {
+    let w = World::new();
+    let mut manager = manager_of(&w).await;
+    let permissions = [Permission::ListsRead, Permission::ReplyAdd];
+    let mut reader = join_holding(&w, "reader", &permissions).await;
+    let (seq, _) = w.note(reader.app_id(), "hello");
+    manager.deny(&[1; 32]).await.unwrap();
+    *w.protocol.failing_deny.lock().unwrap() = 2;
+    assert!(reader.receive(None).await.unwrap().stopped);
+    drive(&mut reader).await;
+    let report = reader.receive(None).await.unwrap();
+    assert!(report.stopped && received(&report.events).is_empty());
+    assert!(reader.awaits_first_answers());
+    let report = reader.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+    assert!(!reader.awaits_first_answers());
+
+    let s = Setup::new(false);
+    let (mut app, _, _, seq) = answered(&s, Arc::new(MemoryStore::new())).await;
+    // The feed's head moved, so the page kept no longer counts and the read asks.
+    app.invite(&s.w.bob.public()).await.unwrap();
+    s.w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "/feed?".to_owned(),
+    });
+    app.receive(None).await.unwrap_err();
+    assert!(app.awaits_first_answers());
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq], "{:?}", report.events);
     assert!(!app.awaits_first_answers());
 }
 
