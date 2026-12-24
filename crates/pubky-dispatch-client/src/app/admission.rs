@@ -24,7 +24,7 @@ use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{b64, pubky_id, random_bytes, serde_b64};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ident::{invite_code_hash, invite_code_uri};
-use pubky_dispatch_core::ops::{InviteCodePut, OpKind};
+use pubky_dispatch_core::ops::{InviteCodePut, OpKind, Position};
 use pubky_dispatch_core::scopes::Permission;
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +78,14 @@ pub(super) const LIST_POSITION: &str = "lc/list_position";
 /// refresh the copy it owes; [`App::allow_list`] still does. A refresh that fits, a
 /// provider change and a restore remove it.
 pub(crate) const LISTS_TOO_LARGE: &str = "lc/too_large";
+
+/// What the app keeps in memory of the answer to its own list read ([`App::allow_list`]),
+/// until a read tells the gap that call noted ([`App::take_own_lists`]).
+pub(super) struct OwnLists {
+    deny: Vec<[u8; 32]>,
+    position: Position,
+    at_ms: u64,
+}
 
 /// How long a read waits, in service time, before it tries again a refresh of the lists
 /// whose answer didn't fit one commit: a day. The answer of such lists is 16 MB or more, so
@@ -383,10 +391,13 @@ impl App {
     ///
     /// The copy is taken whole, so the protocol is given the same list (Dispatch spec 8.3):
     /// once the answer is read, a deny list gap at the cursor is committed first, on its own,
-    /// and the copy replaced after it. The next read tells that gap after the owed calls,
-    /// with the lists read for it, and takes the copy again from the same answer
-    /// ([`super::Protocol::deny_list_gap`]): a crash between the two commits, or lists too large
-    /// for one, leaves the gap owed, and the copy and the protocol end set from one list.
+    /// and the copy replaced after it. The next read tells that gap after the owed calls
+    /// ([`super::Protocol::deny_list_gap`]), from this answer and with no request of its own
+    /// while the answer still stands. It reads the lists again, and takes the copy again from
+    /// what it reads, when a gap was owed before this call, another gap or a deny list change
+    /// came since, a protocol failed the gap, or the app was loaded again. A crash between the
+    /// two commits, or lists too large for one, leaves the gap owed, and the copy and the
+    /// protocol end set from one list.
     /// The gap is told by a read, not by this call, so it comes after what the protocol is
     /// owed, in feed order.
     ///
@@ -434,6 +445,9 @@ impl App {
             self.need(Permission::ListsRead).await?;
             let result = self.client.observed_allow().await;
             let list = self.take(result).await?;
+            self.own_lists = None;
+            // A gap owed already has its lists read by the read that tells it.
+            let gap_owed = self.reader().exists(DENY_GAP).await?;
             // The gap before the copy, each in its own commit: whatever stops between them,
             // the protocol is owed the list the copy is then taken from (Dispatch spec 8.3).
             // The gap deletes `lc/lists_at`, which the copy's commit writes again.
@@ -446,9 +460,50 @@ impl App {
                 generation: at.generation,
                 seq: at.seq,
             });
-            self.take_lists(&list).await.map(|()| (list.list, head))
+            self.take_lists(&list).await?;
+            if !gap_owed {
+                self.own_lists = list.position.map(|position| OwnLists {
+                    deny: list.list.deny.clone(),
+                    position,
+                    at_ms: list.at_ms,
+                });
+            }
+            Ok((list.list, head))
         })
         .await
+    }
+
+    /// The deny list of the app's own list read, for the gap that read noted, while it
+    /// still stands: the gap is told from it and the lists aren't read again (Dispatch spec
+    /// 8.3). Taken once, so a tell that doesn't complete reads the lists anew.
+    ///
+    /// `None` unless all of these hold, since a list older than what the gap covers would let
+    /// a denied sender through:
+    /// - the copy of the lists is still known complete from that answer: every gap noted
+    ///   since, a provider loss and a renewal that adds `lists.read` delete `lc/lists_at`;
+    /// - the answer's head is of the current generation, and at or past the newest head the
+    ///   app has seen and the chain it has verified. An answer from before the app's own
+    ///   acknowledged deny would take that deny out of the copy, and the feed's item of it
+    ///   wouldn't put it back;
+    /// - no deny list change since is in the copy, the app's own included, nor an entry a
+    ///   provider loss's upload still owes.
+    pub(super) async fn take_own_lists(&mut self) -> Result<Option<Vec<[u8; 32]>>, AppError> {
+        let Some(own) = self.own_lists.take() else {
+            return Ok(None);
+        };
+        let seen = self.state.chain.as_ref().map(|chain| {
+            let newest = chain.newest.map_or(0, |head| head.seq);
+            newest.max(chain.verified_seq())
+        });
+        if self.reader().get::<u64>(LISTS_AT).await? != Some(own.at_ms)
+            || own.position.generation != self.state.cursor.generation
+            || seen.is_none_or(|seen| own.position.seq < seen)
+        {
+            return Ok(None);
+        }
+        let mut read = own.deny.clone();
+        read.sort_unstable();
+        Ok((self.lists_copy().await?.deny == read).then_some(own.deny))
     }
 
     /// The refresh a read owes when the copy of the lists isn't known to be complete
