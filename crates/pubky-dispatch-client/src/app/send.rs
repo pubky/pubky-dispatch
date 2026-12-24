@@ -1099,9 +1099,9 @@ pub(crate) struct OutboxItem {
     /// the retention of sent messages.
     failed: Option<(String, u64)>,
     last_error: Option<String>,
-    /// The tries that ended and weren't held from the start, but for those that changed
-    /// nothing else in this record ([`App::differs_in_tries_alone`]). A re-send counts its own
-    /// from 0.
+    /// The tries that ended, weren't held from the start and lacked no service time, but for
+    /// those that changed nothing else in this record ([`App::differs_in_tries_alone`]). A
+    /// re-send counts its own from 0.
     tries: u64,
     queued_ms: u64,
     /// The first `403 not_admitted` or `403 not_current` answer to a delivery, or refusal of
@@ -1474,6 +1474,8 @@ enum Tried {
     Withdraw,
     Accepted(AppendAnswer),
     Queued(String),
+    /// Queued without a verified service time to judge its replay deadline by, which is no try.
+    Untimed(String),
     /// Queued after `403 not_admitted`, `403 not_current` or a refusal with an unknown code,
     /// for a bounded time.
     Undeliverable(String, UndeliverableReason),
@@ -3396,6 +3398,7 @@ impl App {
             Tried::Ask(_) | Tried::Again if held => Tried::Held,
             tried => tried,
         };
+        let counts = !matches!(tried, Tried::Untimed(_));
         let (mut ends, mut refused) = (false, false);
         match tried {
             Tried::Ask(request) => return Ok(Step::Ask(request)),
@@ -3403,7 +3406,7 @@ impl App {
             Tried::Held => {}
             Tried::Withdraw => ends = true,
             Tried::Accepted(answer) => return self.accepted(trying, item, &answer).await,
-            Tried::Queued(why) => item.last_error = Some(why),
+            Tried::Queued(why) | Tried::Untimed(why) => item.last_error = Some(why),
             Tried::Undeliverable(why, reason) => {
                 item.last_error = Some(why);
                 item.count_undeliverable(self.now(), reason);
@@ -3416,7 +3419,7 @@ impl App {
             self.give_up_outbox(item).await?;
             return Ok(Step::Over);
         }
-        item.tries = item.tries.saturating_add(1);
+        item.tries = item.tries.saturating_add(u64::from(counts));
         item.unreached = trying.unreached;
         if item.failed.is_some() {
             self.keep_refused(&item).await?;
@@ -3822,7 +3825,7 @@ impl App {
             if !self.is_fresh(self.time_fresh_at.as_ref())
                 && let Some(why) = &self.lanes.own_silent
             {
-                return Ok(Some(Tried::Queued(why.clone())));
+                return Ok(Some(Tried::Untimed(why.clone())));
             }
             let sampled = self.fresh_service_time().await;
             if matches!(&sampled, Err(error) if is_local(error)) {
@@ -3834,7 +3837,7 @@ impl App {
             }
             if let Err(error) = sampled {
                 self.note_own_silent(&error);
-                return Ok(Some(Tried::Queued(diagnostic(&error))));
+                return Ok(Some(Tried::Untimed(diagnostic(&error))));
             }
         }
         if !item.grant_reply {

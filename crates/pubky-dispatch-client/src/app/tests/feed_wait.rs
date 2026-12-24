@@ -2779,7 +2779,7 @@ async fn test_flush_outbox_cut_short_leaves_its_messages_to_the_next() {
 }
 
 /// Six messages that need the service time, and an own Dispatch that gives no answer: a flush
-/// asks it once, not once for each, and every message stays queued.
+/// asks it once, not once for each, and every message stays queued, untried.
 #[tokio::test]
 async fn test_flush_outbox_asks_a_silent_own_dispatch_once() {
     let s = Setup::new(false);
@@ -2797,11 +2797,11 @@ async fn test_flush_outbox_asks_a_silent_own_dispatch_once() {
         ms: 10_000,
     };
     s.router.add(ORIGIN, Arc::new(down) as Arc<dyn Transport>);
-    for flush in 1..=2 {
+    for _ in 0..2 {
         let started = s.w.clock.now_ms();
         app.flush_outbox().await.unwrap();
         assert_eq!(s.w.clock.now_ms() - started, 10_000);
-        assert_eq!(tries(&app, &ids).await, [flush; 6]);
+        assert_eq!(tries(&app, &ids).await, [0; 6]);
     }
     assert!(s.peer.received().is_empty());
 }

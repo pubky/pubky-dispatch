@@ -15,6 +15,7 @@ use super::feed_wait::{
     Latent, Setup, SlowFailing, note_to, note_to_bob, queue_to, received, snapshot, tries,
 };
 use super::*;
+use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
     AppError, AppEvent, DOC_CACHE_MS, Delivery, PEERS_ASKED_AT_ONCE, PeerAsk, PeerWork, Refusal,
     ReplyGrantOnRelease, SENT_RETENTION_MS, drive_peers,
@@ -22,7 +23,7 @@ use crate::app::{
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::DISPATCH_ORIGIN as ORIGIN;
-use crate::testing::PeerDispatch;
+use crate::testing::{Fault, PeerDispatch};
 use crate::transport::{BoxFuture, Request, Response, Transport};
 
 /// The requests of a first message to a contact, in the order its lane makes them: its
@@ -952,6 +953,30 @@ async fn test_lanes_acceptance_at_an_address_left_since_is_lost() {
     assert_eq!(sent, Some(Delivery::Accepted { accepted_at_ms }));
     let deadline = app.sent_replay_until_ms(&ids[0]).await;
     assert!(deadline.is_some(), "the first one may have arrived too");
+}
+
+/// Without a verified service time to judge its deadline by, a message that may have arrived
+/// waits. That is no try, and says nothing of its contact.
+#[tokio::test]
+async fn test_lanes_message_without_a_service_time_is_not_tried() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    *carol.silent.fails.lock().unwrap() = Some("inbox");
+    app.flush_outbox().await.unwrap();
+    *carol.silent.fails.lock().unwrap() = None;
+    s.w.clock.advance_ms(FRESH_SERVICE_TIME_MS + 1);
+    s.w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    for (tries, unreached) in [(1, true), (1, false)] {
+        let left = app.outbox_delivery(&ids[0]).await.unwrap().unwrap();
+        assert_eq!((left.tries, left.unreached), (tries, unreached));
+        app.flush_outbox().await.unwrap();
+    }
+    assert_eq!(carol.dispatch.received(), ids);
 }
 
 /// The acceptance of a message counts though its time to be sent again ended while it was out.
