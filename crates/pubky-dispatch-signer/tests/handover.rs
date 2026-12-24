@@ -4333,10 +4333,16 @@ async fn test_take_over_that_ended_is_finished_after_a_stop() {
             assert_eq!(change.unwrap_err(), in_progress, "{label}");
             let revoked = opened.revoke(s.app_id(), None, confirmed()).await;
             assert_eq!(revoked.unwrap_err(), waits, "{label}");
+            // Check 3 comes before any version is kept here, and a loss is declared on one.
+            let no_loss = if cancelled {
+                waits
+            } else {
+                refused(Refusal::NotSetUp)
+            };
             let lost = opened
                 .declare_provider_loss("https://recovery.example", confirmed())
                 .await;
-            assert_eq!(lost.unwrap_err(), waits, "{label}");
+            assert_eq!(lost.unwrap_err(), no_loss, "{label}");
             assert_eq!(
                 opened.restore(confirmed()).await.unwrap_err(),
                 in_progress,

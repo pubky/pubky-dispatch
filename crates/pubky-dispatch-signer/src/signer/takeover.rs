@@ -32,7 +32,7 @@
 //!   ahead. The one-time key, the records and the flow are deleted, and the secret, never in
 //!   the vault, goes with the keyring. The records say first that the take-over ended, so that
 //!   [`Signer::resume_take_over`] finishes a deletion that was cut short, and answers the same.
-//!   After a check 3 that refused it is the same.
+//!   A take-over that check 3 refused, before anything was sent, ends in the same way.
 //! - Anything else decides nothing and deletes nothing: a refusal of the caller, a rate limit,
 //!   a server error, or a `409` whose copy is missing, older or doesn't verify. The delivery
 //!   is sent again. A refusal for good, a `400`, a `403` or a `409 conflict`, also raises
@@ -136,10 +136,10 @@ impl Signer {
     /// [`SignerError::InvalidData`] for one that fails check 1 or 2, or names another
     /// Dispatch; [`Refusal::StaleHandOver`] when check 3 fails, or, with nothing changed, when
     /// the first delivery wouldn't be above the one that a take-over this one replaces signed;
-    /// [`Refusal::TakeOverCancelled`] when the delivery lost; otherwise the Dispatch's, the store's or the vault's error, the
-    /// take-over kept for [`Signer::resume_take_over`]. So does an error from the backup or the
-    /// publication, once the take-over has won and ended; [`Signer::open`] with the vault's
-    /// keyring goes on from there too.
+    /// [`Refusal::TakeOverCancelled`] when the delivery lost; otherwise the Dispatch's, the
+    /// store's or the vault's error, the take-over kept for [`Signer::resume_take_over`]. So
+    /// does an error from the backup or the publication, once the take-over has won and ended;
+    /// [`Signer::open`] with the vault's keyring goes on from there too.
     pub async fn receive_hand_over(
         env: SignerEnv,
         app: &ReceivingApp,

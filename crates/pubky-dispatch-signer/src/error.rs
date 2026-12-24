@@ -358,7 +358,7 @@ pub enum Refusal {
     /// nothing received is kept. Or the hand-over would replace a take-over whose first
     /// delivery it isn't above, as from an old signer whose records went back: nothing changes,
     /// and the old signer aborts it.
-    #[error("refused: the version handed over isn't the newest")]
+    #[error("refused: the version handed over isn't the current one")]
     StaleHandOver,
     /// The Dispatch holds a newer version naming `install`, but the proof that it holds the
     /// identity isn't there yet: its signer backup on the Homeserver, holding a newer version
