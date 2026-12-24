@@ -675,7 +675,7 @@ async fn test_receive_context_shows_the_cursor_the_service_held() {
         .unwrap();
     assert!(before < seq);
     p.set(Mode::Retry);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     p.set(Mode::Consume);
     app.receive(None).await.unwrap();
     assert_eq!(
@@ -690,6 +690,6 @@ async fn test_receive_context_shows_the_cursor_the_service_held() {
     let mut restored = App::restore(env, p.clone(), World::config(), &backup)
         .await
         .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_and_look_up(None).await.unwrap();
     assert_eq!(*p.cursors.lock().unwrap(), [(seq, Some(held))]);
 }
