@@ -498,7 +498,9 @@ fn seal_parts(
         .checked_sub(out.len())
         .and_then(|rest| rest.checked_sub(NONCE_LEN + TAG_LEN))
         .ok_or_else(|| Error::Crypto("Dispatch wire 4.1: the bucket doesn't fit".into()))?;
-    let mut padded = Zeroizing::new(plaintext.to_vec());
+    // Room for all of it at once: a buffer that grew would leave a copy behind, not zeroized.
+    let mut padded = Zeroizing::new(Vec::with_capacity(padded_len.max(plaintext.len())));
+    padded.extend_from_slice(plaintext);
     padded.resize(padded_len, 0);
     let ciphertext = XChaCha20Poly1305::new(content_key.into())
         .encrypt(
@@ -748,15 +750,17 @@ fn check_content_key(header: &Header, content_key: &[u8; CONTENT_KEY_LEN]) -> Re
 }
 
 /// Frame a JSON document for an envelope: `u32_be(len(JSON)) || JSON`, which sealing pads with
-/// zeros (Dispatch wire 4.5). Key bundles, hand-over parts and backups use it.
+/// zeros (Dispatch wire 4.5). Key bundles, hand-over parts and backups use it, which hold
+/// keys, so it is zeroized when dropped.
 ///
 /// # Errors
 ///
 /// [`Error::Invalid`] for a document whose length doesn't fit 32 bits.
-pub fn frame(json: &[u8]) -> Result<Vec<u8>> {
+pub fn frame(json: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let len = u32::try_from(json.len())
         .map_err(|_| Error::Invalid("Dispatch wire 4.5: a document over 4 GiB".into()))?;
-    let mut out = Vec::with_capacity(json.len().saturating_add(FRAME_PREFIX_LEN));
+    let framed_len = json.len().saturating_add(FRAME_PREFIX_LEN);
+    let mut out = Zeroizing::new(Vec::with_capacity(framed_len));
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(json);
     Ok(out)
@@ -1233,7 +1237,7 @@ mod tests {
     #[test]
     fn test_framed_round_trips_and_refuses_bad_padding() {
         let mut framed = frame(b"{}").unwrap();
-        assert_eq!(framed, [0, 0, 0, 2, b'{', b'}']);
+        assert_eq!(*framed, [0, 0, 0, 2, b'{', b'}']);
         framed.extend_from_slice(&[0, 0]);
         assert_eq!(unframe(&framed).unwrap(), b"{}");
         framed.push(1);
