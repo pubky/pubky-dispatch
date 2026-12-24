@@ -7817,7 +7817,8 @@ async fn test_claims_open_missing_is_doubtful_whatever_its_orphan_after() {
     assert_eq!(doubt.orphaned, vec![ATTEMPT]);
     assert!(doubt.doubtful());
     assert_eq!(app.doubtful_claims().await.unwrap().len(), 1);
-    // Another attempt is taken, so the claim is there again and its attempt isn't orphaned.
+    // Another attempt is taken, so the claim is there again and its attempt isn't orphaned. The
+    // one before may still have been carried out.
     let later = deadline + 60 * DAY_MS;
     app.write_claim(
         ClaimOp::attempt(CLAIM, 0, [7; 16], long, Some(later)),
@@ -7827,7 +7828,7 @@ async fn test_claims_open_missing_is_doubtful_whatever_its_orphan_after() {
     .await
     .unwrap();
     let doubt = app.claim_doubt(&CLAIM).await.unwrap().unwrap();
-    assert!(!doubt.doubtful(), "{doubt:?}");
+    assert_eq!(doubt.orphaned, vec![ATTEMPT]);
 }
 
 #[tokio::test]
@@ -7854,7 +7855,10 @@ async fn test_claims_finished_missing_counts_from_the_last_read_that_showed_it_o
         report_as(&mut phone, CLAIM, 1, ATTEMPT, true).await;
         let read = wallet.read_claim(&CLAIM).await.unwrap().unwrap();
         assert!(read.view.tombstone && read.entries.is_empty());
+        // The evidence that tells the two apart stays at least as long.
         s.w.clock.set_ms(gone_at);
+        wallet.read_claim(&CLAIM).await.unwrap().unwrap();
+        assert_eq!(wallet.prune_claim_evidence().await.unwrap(), 0, "{gone_at}");
         s.w.dispatch.lock().shared.claims.remove(&CLAIM);
         let read = wallet.read_claim_with_evidence(&CLAIM).await;
         if rollback {
