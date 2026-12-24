@@ -10,7 +10,7 @@ use super::super::{App, AppError, SharedRecord, WriteBase};
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE};
 use super::index::KeptIndex;
-use super::run::{At, Step};
+use super::run::{At, Step, Work};
 
 impl App {
     /// Read the history files of the copies kept over a delete.
@@ -32,7 +32,7 @@ impl App {
         Ok(if files.is_empty() {
             Step::Done
         } else {
-            Step::Read(StoredKind::File, files)
+            Step::Task(Work::Read(StoredKind::File, files))
         })
     }
 

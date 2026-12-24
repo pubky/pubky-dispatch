@@ -4711,14 +4711,23 @@ impl App {
     }
 
     async fn kept_certs(&self, app_id: &[u8; 16]) -> Result<Vec<AppCert>, AppError> {
-        let prefix = format!(
+        self.certs_under(&format!(
             "{CERT_PREFIX}{}/",
             pubky_dispatch_core::enc::zbase32_encode(app_id)
-        );
+        ))
+        .await
+    }
+
+    /// The certificates of every own app whose records the app checked.
+    pub(super) async fn own_certs(&self) -> Result<Vec<AppCert>, AppError> {
+        self.certs_under(CERT_PREFIX).await
+    }
+
+    async fn certs_under(&self, prefix: &str) -> Result<Vec<AppCert>, AppError> {
         let identity = self.state.meta.identity;
         Ok(self
             .reader()
-            .scan::<SignedDoc>(&prefix)
+            .scan::<SignedDoc>(prefix)
             .await?
             .into_iter()
             .filter_map(|(_, signed)| AppCert::verify(&signed, &identity).ok())

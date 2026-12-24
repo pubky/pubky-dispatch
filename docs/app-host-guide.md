@@ -330,9 +330,9 @@ To read the values, call `App::look_up` with the records, `LookUp::read` with yo
 | `Found::CantTell { later: true }` | As for `Moved`, or the Homeserver didn't answer for a file that may have the record. Keep the state unknown and look it up again. |
 | `Found::CantTell { later: false }` | As for `Moved`, or a file that may have the record is lost or refused to the app. |
 
-Implement `HistoryHomeserver` on the session of the app's grant, whose capabilities must cover the protocol's history folder. Return `TransportError::Refused` only where the Homeserver says that the grant doesn't cover the folder, since the app then takes it that there is nothing to wait for. Return another error for a session that has to be opened again. `is_current` resolves the identity's Homeserver past every cache and compares it with the one the session is at. A session goes on answering at a Homeserver the user has left.
+Implement `HistoryHomeserver` on the session of the app's grant, whose capabilities must cover the protocol's history folder. `list` returns every page of a listing, and an empty list only when the Homeserver answered that the folder is empty or absent. Return `TransportError::Refused` only where the Homeserver says that the grant doesn't cover the folder, since the app then takes it that there is nothing to wait for. Return another error for a session that has to be opened again. `is_current` resolves the identity's Homeserver past every cache and compares it with the one the session is at. A session goes on answering at a Homeserver the user has left.
 
-Run the background work when the app is idle:
+Run the background work when the app is idle, and once after a restore or a provider loss:
 
 ```rust,ignore
 let mut run = HistoryRun::reading();
@@ -342,7 +342,7 @@ while let Some(task) = app.next_history_task(&mut run).await? {
 }
 ```
 
-It reads a changed index, and lets go of each copy that a history file accounts for. With nothing to do it makes no request. No user call needs to wait for it: until it has run, `App::moved` can answer `CantTell { later: true }`. For a record the user waits for, run `HistoryRun::index_of` in the same loop: it reads the current index of that record's history where the device hasn't all of it, and nothing else, also beside the background work. Otherwise an app has one run at a time. A run that a Homeserver failure ends, or that is dropped, loses nothing, and the next one goes on.
+It reads a changed index, joins the indexes after a provider loss, and lets go of each copy that a history file accounts for. With nothing to do it makes no request. No user call needs to wait for it: until it has run, `App::moved` can answer `CantTell { later: true }`. For a record the user waits for, run `HistoryRun::index_of` in the same loop: it reads the current index of that record's history where the device hasn't all of it, and nothing else, also beside the background work. Otherwise an app has one run at a time. A run that a Homeserver failure ends, or that is dropped, loses nothing, and the next one goes on.
 
 Use `record_op` to build a write in a batch, `put_record` or `delete_record` for a single change, and `update_record` for a bounded read/modify/write. A protocol's update function can be called again on conflict. Build an `OpBatch` with operations and conditions, optionally local writes and queued messages, then `submit_batch`. Use `for_protocol` to identify the owner of local state. Use `record_condition` and `claim_condition` for the version or step the change depends on. Add operations with `op`, `op_if` or `entry` and conditions with `when`. `server_time_in` constrains service time to a half-open interval. `obligation_deadline`, `local`, `locals` and `queue` attach the deadline, local changes and deliveries to settle with the batch. Inspect `ops`, `len` and `is_empty`, or take the operations with `into_ops`.
 
