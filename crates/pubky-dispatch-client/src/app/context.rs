@@ -484,7 +484,7 @@ impl<'a> ReceiveContext<'a> {
     }
 
     /// This context for a message on a page the service gave with this app's cursor at
-    /// `held_cursor`; `None` for one the app has stored.
+    /// `held_cursor`; `None` for one the app has stored, which is read with no page.
     pub(super) fn on_page(mut self, held_cursor: Option<u64>) -> Self {
         self.held_cursor = held_cursor;
         self
