@@ -12,15 +12,19 @@ use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{AppCert, IdentityDoc, ListedApp};
 
 use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, received};
+use super::flows::{denies, deny_list_apps, manager_of};
 use super::moves::has;
+use super::shared_flows::ItemsProtocol;
 use super::*;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
-    Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, PARKED_RETRIES_PER_READ,
-    PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerWork, ReceiveReport, SENDER_REREAD_MS, Woken,
-    drive_peers,
+    Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, MAX_UNVERIFIED_AGE_MS,
+    PARKED_RETRIES_PER_READ, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerWork, ReceiveReport,
+    SENDER_REREAD_MS, Woken, drive_peers,
 };
-use crate::testing::DISPATCH_ORIGIN;
+use crate::store::{Fault as StoreFault, FaultStore};
+use crate::testing::{DISPATCH_ORIGIN, Retention};
+use crate::transport::Transport;
 
 /// Another person with one app, who writes to alice.
 struct Sender {
@@ -430,6 +434,82 @@ async fn test_peers_renewal_right_after_a_look_up() {
     assert_eq!(received(&report.events), [seq], "{:?}", report.events);
 }
 
+/// The sender's new document came, but its commit failed: the read judges nothing. The message
+/// under the certificate only that document lists is held, and comes once they were asked again.
+#[tokio::test]
+async fn test_peers_answer_that_is_not_committed_drops_nothing() {
+    for lookup in [false, true] {
+        let s = Setup::new(false);
+        let inner = Arc::new(MemoryStore::new());
+        let store = Arc::new(FaultStore::new(inner, StoreFault::None));
+        let (mut app, _) = s
+            .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+            .await;
+        let carol = Sender::new(&s.w, "carol");
+        app.know(&carol.pubky()).await;
+        s.w.clock.advance_ms(1_000);
+        let renewed = carol.renewed(&s.w);
+        carol.publish(&s.w, &[&renewed]);
+        let seq = carol.note_under(&s.w, &renewed, app.app_id());
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(held(&report.events), [seq]);
+        s.w.clock.advance_ms(1_000);
+        store.fail_put_once(b"ident/");
+        let failed = if lookup {
+            let begun = app.begin_identity_lookup(&carol.pubky(), true).await;
+            let answer = begun.unwrap().ask.unwrap().ask().await;
+            app.continue_identity_lookup(answer).await.is_err()
+        } else {
+            let (work, ask) = ask_of(&mut app, &carol).await;
+            app.peer_step(&work, Some(ask.ask().await)).await.is_err()
+        };
+        assert!(failed);
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(held(&report.events), [seq], "{:?}", report.events);
+        assert_eq!(report.senders_awaited, 1);
+        drive(&mut app).await;
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+    }
+}
+
+/// A read already under way as the message is met may bring a document older than it, so it
+/// drops nothing, also when the device clock shows the same time for both, or was set back in
+/// between. The next read does judge it.
+#[tokio::test]
+async fn test_peers_read_open_as_a_message_is_met_drops_nothing() {
+    for (stored, back_ms) in [(false, 0), (false, 1_000), (true, 0), (true, 1_000)] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Sender::new(&s.w, "carol");
+        app.know(&carol.pubky()).await;
+        s.w.clock.advance_ms(DOC_CACHE_MS);
+        let renewed = carol.renewed(&s.w);
+        if stored {
+            app.config.park_after_ms = 0;
+        }
+        let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
+        s.w.clock.advance_ms(2_000);
+        let older = lookup.ask().await;
+        let began_ms = s.w.clock.now_ms();
+        s.w.clock.set_ms(began_ms - back_ms);
+        carol.publish(&s.w, &[&renewed]);
+        let seq = carol.note_under(&s.w, &renewed, app.app_id());
+        app.receive(None).await.unwrap();
+        assert_eq!(app.stored_seqs() == [seq], stored);
+        s.w.clock.set_ms(began_ms);
+        let _ = app.take_recipient(older).await.unwrap();
+        for _ in 0..2 {
+            let report = app.receive(None).await.unwrap();
+            assert!(!dropped(&report.events, seq), "{:?}", report.events);
+            assert_eq!(report.senders_awaited, 1);
+        }
+        drive(&mut app).await;
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+    }
+}
+
 /// An answer with an older document, taken after a newer one, takes nothing back.
 #[tokio::test]
 async fn test_peers_older_answer_after_a_newer_copy() {
@@ -577,6 +657,76 @@ async fn test_peers_senders_of_stored_messages_are_asked_again_in_turn() {
     for awaited in [16, 32, 40, 40] {
         let report = app.receive(None).await.unwrap();
         assert_eq!(report.senders_awaited, awaited);
+    }
+}
+
+/// A read asked for before the app was closed may bring a document older than a message met
+/// since the load, so it drops nothing. The next read does judge it.
+#[tokio::test]
+async fn test_peers_read_of_an_earlier_load_drops_nothing() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    let carol = Sender::new(&w, "carol");
+    app.know(&carol.pubky()).await;
+    w.clock.advance_ms(DOC_CACHE_MS);
+    let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
+    let older = lookup.ask().await;
+    drop(app);
+    let mut app = App::load(w.env(), w.protocol.clone(), World::config(), me)
+        .await
+        .unwrap();
+    w.clock.advance_ms(1_000);
+    let renewed = carol.renewed(&w);
+    carol.publish(&w, &[&renewed]);
+    let seq = carol.note_under(&w, &renewed, me);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(held(&report.events), [seq]);
+    let _ = app.take_recipient(older).await.unwrap();
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(held(&report.events), [seq], "{:?}", report.events);
+    assert_eq!(report.senders_awaited, 1);
+    drive(&mut app).await;
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+}
+
+/// Once the messages of senders who never answered are gone, evicted by the bounds of saved
+/// inputs or forgotten by the host, nothing is kept of those senders.
+#[tokio::test]
+async fn test_peers_nothing_is_kept_of_senders_no_message_waits_for() {
+    for forgotten in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let me = app.app_id();
+        for n in 0..40 {
+            Sender::new(&s.w, &format!("away {n}")).note(&s.w, me);
+        }
+        while app.receive(None).await.unwrap().more {}
+        s.w.clock.advance_ms(app.config.park_after_ms + 1);
+        while app.receive(None).await.unwrap().more {}
+        assert_eq!(app.stored_seqs().len(), 40);
+        s.w.homeserver.set_down(true);
+        drive(&mut app).await;
+        assert_eq!(app.receive(None).await.unwrap().senders_awaited, 16);
+        assert_eq!(app.peer_requests.sizes(), [40, 40, 0, 40]);
+        if forgotten {
+            s.w.clock.advance_ms(DOC_CACHE_MS);
+            for entry in app.parked_entries().await.unwrap() {
+                app.forget_parked(entry.stored_id, &entry.hash)
+                    .await
+                    .unwrap();
+            }
+        } else {
+            // The first read brings the service time they are too old by.
+            s.w.clock.advance_ms(MAX_UNVERIFIED_AGE_MS);
+            app.receive(None).await.unwrap();
+            assert_eq!(app.receive(None).await.unwrap().senders_awaited, 0);
+        }
+        assert!(app.stored_seqs().is_empty());
+        assert_eq!(app.peer_requests.sizes(), [0; 4]);
+        assert!(app.peer_requests.page.is_none());
+        assert!(app.work_due().is_empty());
     }
 }
 
@@ -733,6 +883,94 @@ async fn test_peers_receive_and_look_up_reports_both_reads() {
     }
 }
 
+/// A read that stopped would stop there again, so nobody is asked and it isn't made twice: the
+/// call the protocol failed is tried once. An app halted since has nobody asked either.
+#[tokio::test]
+async fn test_peers_receive_and_look_up_tries_a_failed_call_once() {
+    let w = World::new();
+    let (mut manager, mut reader) = deny_list_apps(&w).await;
+    let bob = w.bob.public();
+    let (seq, _) = w.note(reader.app_id(), "hello");
+    manager.deny(&[1; 32]).await.unwrap();
+    *w.protocol.failing_deny.lock().unwrap() = 1;
+    let report = reader.receive_and_look_up(None).await.unwrap();
+    assert!(report.stopped);
+    assert_eq!(held(&report.events), [seq]);
+    assert_eq!(report.senders_awaited, 1);
+    assert_eq!(w.homeserver.identity_reads(&bob), 0);
+    assert!(denies(&w.protocol).is_empty(), "not tried again");
+    assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
+    let reason = "test".to_owned();
+    reader.raise(Alarm::Rollback { reason }).await;
+    assert_eq!(reader.senders_awaited(), 0);
+}
+
+/// A restored app isn't caught up before each sender was asked once, those past the places
+/// included. The end of the last request has it read again at once, also with several who don't
+/// answer, and only then. After a load they are asked once more. No sender who can't be read
+/// holds it up after that.
+#[tokio::test]
+async fn test_peers_restored_app_is_caught_up_once_all_were_asked() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    let me = app.app_id();
+    drop(app);
+    let senders: Vec<Sender> = (0..PEERS_ASKED_AT_ONCE + 3)
+        .map(|n| Sender::new(&w, &format!("sender {n}")))
+        .collect();
+    let seqs: Vec<u64> = senders.iter().map(|sender| sender.note(&w, me)).collect();
+    let env = w.env();
+    let mut app = App::restore(env.clone(), w.protocol.clone(), World::config(), &backup)
+        .await
+        .unwrap();
+    let mut woken = Vec::new();
+    for loaded in [false, true] {
+        if loaded {
+            drop(app);
+            app = App::load(env.clone(), w.protocol.clone(), World::config(), me)
+                .await
+                .unwrap();
+        }
+        while app.receive(None).await.unwrap().more {}
+        assert!(app.reconcile_mode() && app.awaits_first_answers());
+        assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE);
+        w.homeserver.set_down(true);
+        for left in (0..senders.len()).rev() {
+            let work = app.work_due().into_iter().find(|work| !work.unreached());
+            let work = work.expect("a sender not asked yet");
+            // One dropped halfway counts on, and is asked again.
+            drop(app.peer_step(&work, None).await.unwrap().unwrap());
+            assert!(app.awaits_first_answers());
+            let ask = app.peer_step(&work, None).await.unwrap().unwrap();
+            let answer = ask.ask().await;
+            assert!(app.awaits_first_answers(), "not taken yet");
+            assert!(!app.peer_requests.to_judge());
+            take(&mut app, &work, answer).await;
+            assert_eq!(app.peer_requests.to_judge(), left == 0);
+        }
+        assert!(app.awaits_first_answers(), "not read yet");
+        woken.push(app.feed_wait(1).wait().await);
+        let report = app.receive_and_look_up(None).await.unwrap();
+        assert_eq!(held(&report.events), seqs);
+        assert!(!app.awaits_first_answers());
+        assert!(!app.peer_requests.to_judge(), "read again once");
+        w.homeserver.set_down(false);
+    }
+    assert_eq!(woken, [Woken::Ready; 2]);
+}
+
+/// An answer that was taken counts until a read judged the message by it.
+#[tokio::test]
+async fn test_peers_answer_counts_until_the_message_is_judged() {
+    let s = Setup::new(false);
+    let (mut app, _, _, seq) = answered(&s, Arc::new(MemoryStore::new())).await;
+    assert!(app.work_due().is_empty() && app.awaits_first_answers());
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert!(!app.awaits_first_answers());
+}
+
 fn feed_requests(s: &Setup) -> usize {
     let log = s.router.log();
     log.iter().filter(|r| r.contains("/feed?")).count()
@@ -865,6 +1103,68 @@ async fn test_peers_page_brings_a_message_the_service_lost_since() {
     assert_eq!(received(&report.events), [seq]);
     while app.receive(None).await.unwrap().more {}
     assert!(app.cursor().seq >= missed);
+}
+
+/// The page with the message begins with a gap in the chain, after a time away. What the gap
+/// owes, a read of the deny list among it, is asked for once, as when the page kept doesn't
+/// count and the feed is asked anew, and the message comes once.
+#[tokio::test]
+async fn test_peers_page_after_a_gap_in_the_chain() {
+    for reads_lists in [true, false] {
+        let mut asked = Vec::new();
+        for keeps in [true, false] {
+            let s = Setup::new(false);
+            s.w.dispatch.set_retention(Some(Retention {
+                checkpoint_behind: 1,
+                at_head: true,
+                ..Retention::default()
+            }));
+            let permissions = [Permission::ListsRead, Permission::ReplyAdd];
+            let permissions = &permissions[usize::from(!reads_lists)..];
+            let spec = AppSpec::new(&["sample-a"]).with_permissions(permissions);
+            let signer = &s.w.signer;
+            let request = signer.approve(&app_keys("reader"), &spec).unwrap();
+            let transport = Arc::clone(&s.router) as Arc<dyn Transport>;
+            let env = signer.env_with(Arc::new(MemoryStore::new()), transport);
+            let protocol = Arc::new(ItemsProtocol::default());
+            let mut app = App::join(env, protocol, World::config(), request)
+                .await
+                .unwrap();
+            app.receive(None).await.unwrap();
+            // Nothing of the app's own moves the feed's head as it comes back.
+            app.config.rotation_interval_ms = u64::MAX;
+            let mut manager = manager_of(&s.w).await;
+            for n in 0..2 {
+                s.w.clock.advance_ms(31 * 24 * 60 * 60 * 1000);
+                manager.receive(None).await.unwrap();
+                manager.deny(&[n; 32]).await.unwrap();
+            }
+            assert!(s.w.dispatch.retained().1 > app.cursor().seq, "none dropped");
+            let seq = Sender::new(&s.w, "carol").note(&s.w, app.app_id());
+
+            let before = s.router.log().len();
+            let (mut events, mut page_kept) = (Vec::new(), false);
+            for _ in 0..5 {
+                let report = app.receive(None).await.unwrap();
+                page_kept |= report.page_kept;
+                events.extend(report.events);
+                drive(&mut app).await;
+                if !keeps {
+                    app.peer_requests.forget_page();
+                }
+            }
+            assert!(app.chain_gap());
+            // A listing made before the page has the feed asked anew.
+            assert!(page_kept == keeps || !reads_lists);
+            assert_eq!(received(&events), [seq]);
+            let mut log = s.router.log().split_off(before);
+            log.retain(|request| !request.contains("/feed?"));
+            let of_the_list = log.iter().filter(|r| r.contains("/allow")).count();
+            assert_eq!(of_the_list, usize::from(reads_lists), "{log:?}");
+            asked.push(log);
+        }
+        assert_eq!(asked[0], asked[1]);
+    }
 }
 
 /// What a message costs until it is processed, in requests to the own Dispatch and to the

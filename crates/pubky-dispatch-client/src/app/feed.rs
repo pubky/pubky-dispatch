@@ -502,6 +502,7 @@ impl App {
             };
             // A reopening outside a read is tried whenever it is asked for.
             self.reopen_failures = 0;
+            self.forget_unawaited();
             if result.is_err() {
                 self.reload = true;
             }
@@ -525,7 +526,7 @@ impl App {
                 self.next_wait = super::wait::NextWait::Later;
             }
             self.read_done_ms = Some(self.now());
-            report.senders_awaited = self.peer_requests.senders_awaited();
+            report.senders_awaited = self.senders_awaited();
             report.events = self.take_events();
             Ok(report)
         })
@@ -1656,10 +1657,9 @@ impl App {
             service_key: page.service_key,
             read_at_ms: page.server_time_ms,
         };
-        let since_ms = self.now();
-        self.peer_requests.entry_met(&entry.sender, since_ms);
+        self.peer_requests.entry_met(entry.seq);
         let held = HeldEntry {
-            since_ms,
+            since_ms: self.now(),
             receipt,
             accepted_at_ms: entry.accepted_at,
             sender: entry.sender,
@@ -1889,7 +1889,7 @@ impl App {
                 }
                 self.await_sender(&entry.sender, doc.is_some()).await?;
                 if let Some(id) = entry.stored {
-                    self.sender_waits_since(entry);
+                    self.peer_requests.stored_met(id);
                     self.peer_requests.set_turn(id, StoredTurn::Waits);
                     return Ok(Step::Hold);
                 }
@@ -1954,25 +1954,18 @@ impl App {
         )
     }
 
-    /// Since when `entry` waits for its sender's check: from when it was first held on the
-    /// feed, or, stored locally, from when this app value first tried it or had it stored.
-    fn sender_waits_since(&mut self, entry: &Entry) -> u64 {
-        let now = self.now();
-        match entry.stored {
-            Some(id) => self.peer_requests.stored_since(id, now),
-            None => self.state.held.get(&entry.seq).map_or(now, |h| h.since_ms),
-        }
-    }
-
-    /// Whether the Homeserver of the sender of `entry` answered a request that began after the
-    /// entry was first held: only then may the newest copy held drop it. So no entry is dropped
-    /// on an answer older than itself, and one whose sender's Homeserver doesn't answer waits
-    /// (Dispatch wire 5.1 "A sender that can't be checked", Dispatch spec 8.2).
+    /// Whether the Homeserver of the sender of `entry` answered a request made after the entry
+    /// was first held, or, stored locally, after this app value first tried it or had it
+    /// stored: only then may the newest copy held drop it. So no entry is dropped on an answer
+    /// older than itself, and one whose sender's Homeserver doesn't answer waits (Dispatch wire
+    /// 5.1 "A sender that can't be checked", Dispatch spec 8.2).
     fn sender_read_since_held(&mut self, entry: &Entry) -> bool {
-        let since_ms = self.sender_waits_since(entry);
-        let now = self.now();
-        self.peer_requests
-            .answered_since(&entry.sender, since_ms, now)
+        let requests = &mut self.peer_requests;
+        let met = match entry.stored {
+            Some(id) => requests.stored_met(id),
+            None => requests.met(entry.seq),
+        };
+        requests.answered_since(&entry.sender, met)
     }
 
     /// An entry whose message was processed before (check 9): passed, and gone if it was
@@ -3023,12 +3016,14 @@ impl App {
         // Held since its first hold, whatever that waited for; the read keeps its
         // observation as it holds it.
         if self.feed_wait_elapsed(entry.seq) {
-            let since_ms = self.sender_waits_since(entry);
             let custody = self
                 .park_waiting(entry, plaintext, ParkReason::Unverifiable, None, &[], read)
                 .await?;
-            self.peer_requests.stored_since(custody.id, since_ms);
-            self.peer_requests.set_turn(custody.id, StoredTurn::Waits);
+            if custody.retained {
+                let met = self.peer_requests.met(entry.seq);
+                self.peer_requests.store_met(custody.id, met);
+                self.peer_requests.set_turn(custody.id, StoredTurn::Waits);
+            }
             return Ok(Step::Pass);
         }
         self.events.push(AppEvent::Held { seq: entry.seq });
