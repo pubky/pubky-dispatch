@@ -317,8 +317,7 @@ The client keeps the index of each such history on the device, so `App::moved` s
 | `Moved::NoHistory` | No record of this history ever moved. A record the Dispatch doesn't hold was never written, or was deleted. |
 | `Moved::Listed` | The index lists it in these history files. Look it up to read its values. |
 | `Moved::NotListed` | The app has the whole current index, and it doesn't list the record. Read it as `NoHistory`. |
-| `Moved::CantTell { later: true }` | The app hasn't read the current index or can't go by it yet, or the Homeserver didn't answer. Never take it for a record that was never written: run the background work below and ask again. |
-| `Moved::CantTell { later: false }` | The Homeserver answered, and asking again doesn't help: the part of the index that may have listed the record is lost, or the app has no access to the history's folder. Decide without the history, and still never take it for a record that was never written. |
+| `Moved::CantTell` | Never take it for a record that was never written. With `later: true` the app hasn't read the current index or can't go by it yet, or the Homeserver didn't answer: run the background work below and ask again. With `later: false` the Homeserver answered, and asking again doesn't help: the part of the index that may have listed the record is lost, or the app has no access to the history's folder. Decide without the history. |
 
 To read the values, call `App::look_up` with the records, `LookUp::read` with your `HistoryHomeserver`, and `App::finish_look_up`. One look-up reads each file once and up to eight at a time, so ask for many records together. `LookUp::read` doesn't borrow the app, so its other calls go on meanwhile.
 
@@ -327,8 +326,7 @@ To read the values, call `App::look_up` with the records, `LookUp::read` with yo
 | `Found::Values` | The record's value in each file that has it, one at least. Nobody has checked them since the app that moved the record: check each as one of a live record. |
 | `Found::NotListed` | As `Moved::NotListed`. |
 | `Found::NoHistory` | As `Moved::NoHistory`. |
-| `Found::CantTell { later: true }` | As for `Moved`, or the Homeserver didn't answer for a file that may have the record. Keep the state unknown and look it up again. |
-| `Found::CantTell { later: false }` | As for `Moved`, or a file that may have the record is lost or refused to the app. |
+| `Found::CantTell` | As for `Moved`. With `later: true` it can also be that the Homeserver didn't answer for a file that may have the record: keep the state unknown and look it up again. With `later: false` it can also be that such a file is lost or refused to the app. |
 
 Implement `HistoryHomeserver` on the session of the app's grant, whose capabilities must cover the protocol's history folder. `list` returns every page of a listing, and an empty list only when the Homeserver answered that the folder is empty or absent. Return `TransportError::Refused` only where the Homeserver says that the grant doesn't cover the folder, since the app then takes it that there is nothing to wait for. Return another error for a session that has to be opened again. `is_current` resolves the identity's Homeserver past every cache and compares it with the one the session is at. A session goes on answering at a Homeserver the user has left.
 

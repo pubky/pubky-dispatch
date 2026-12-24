@@ -1,6 +1,6 @@
 //! Letting copies go that a history file accounts for (Dispatch spec 8.2, 10.4).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pubky_dispatch_core::history::StoredKind;
 use pubky_dispatch_core::ops::RecordVersion;
@@ -9,26 +9,30 @@ use super::super::records::{Collection, refuse_unmarkable};
 use super::super::{App, AppError, SharedRecord, WriteBase};
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE};
-use super::index::KeptIndex;
-use super::run::{At, Step, Work};
+use super::index::{KeptIndex, Standing, standing};
+use super::run::{Step, Work};
+
+/// The copies that a history file doesn't account for: the file, the record's key and the version
+/// of the copy. A file never changes, so none is read again for the same copy. In memory only, so
+/// a restart compares them again.
+#[derive(Clone, Debug, Default)]
+pub(in crate::app) struct ComparedCopies(BTreeSet<([u8; 32], [u8; 32], RecordVersion)>);
 
 impl App {
     /// Read the history files of the copies kept over a delete.
     pub(super) async fn compare_copies(
-        &mut self,
+        &self,
         place: &Place,
         index: &KeptIndex,
-        at: &At,
     ) -> Result<Step, AppError> {
+        let compared = &self.state.compared_copies.0;
         let mut files = BTreeSet::new();
         for copy in self.kept_copies(place).await? {
-            files.extend(index.files_of(&copy.key));
+            let mut listed = index.files_of(&copy.key);
+            listed.retain(|file| !compared.contains(&(*file, copy.key, copy.version)));
+            files.extend(listed);
         }
-        let files: Vec<_> = files
-            .into_iter()
-            .filter(|file| !at.compared.contains(file))
-            .take(READS_AT_ONCE)
-            .collect();
+        let files: Vec<_> = files.into_iter().take(READS_AT_ONCE).collect();
         Ok(if files.is_empty() {
             Step::Done
         } else {
@@ -36,12 +40,14 @@ impl App {
         })
     }
 
-    /// The copies this app keeps over a delete, of records of the history `place`.
+    /// The copies this app keeps over a delete, of records of the history `place`, but for those
+    /// no file can account for: a divergent one, and one whose value the app can't read.
     async fn kept_copies(&self, place: &Place) -> Result<Vec<SharedRecord>, AppError> {
         let mut copies = Vec::new();
         for name in self.protocols.collection_names() {
             for record in self.records_needing_care(&name).await? {
-                if !record.deleted || record.key == place.key {
+                let comparable = !record.divergent && record.content.value().is_some();
+                if !record.deleted || !comparable || record.key == place.key {
                     continue;
                 }
                 let member = Collection::new(&record.collection, record.policy.clone());
@@ -62,25 +68,33 @@ impl App {
         &mut self,
         place: &Place,
         files: Vec<([u8; 32], Option<Vec<u8>>)>,
-        at: &mut At,
     ) -> Result<(), AppError> {
-        let mut opened = Vec::with_capacity(files.len());
-        for (name, bytes) in files {
-            at.compared.insert(name);
-            let file = self.open_history_file(place, &name, bytes.as_deref());
-            if let Opened::File(file) = file {
-                opened.push(file);
-            }
-        }
+        // Without the index a later run compares them.
+        let (Standing::Whole(index), _) = standing(&self.history_view(), place)? else {
+            return Ok(());
+        };
+        let files: BTreeMap<_, _> = files
+            .into_iter()
+            .map(|(name, bytes)| {
+                let file = self.open_history_file(place, &name, bytes.as_deref());
+                (name, file)
+            })
+            .collect();
         for copy in self.kept_copies(place).await? {
-            for file in &opened {
-                if let Some(filed) = file.record(&copy.key)
+            for name in index.files_of(&copy.key) {
+                let Some(file) = files.get(&name) else {
+                    continue;
+                };
+                if let Opened::File(file) = file
+                    && let Some(filed) = file.record(&copy.key)
                     && filed.collection == copy.collection
                     && self.accounts_for(&copy, filed.value()).await?
                 {
                     self.let_copy_go(&copy).await?;
                     break;
                 }
+                let compared = &mut self.state.compared_copies.0;
+                compared.insert((name, copy.key, copy.version));
             }
         }
         Ok(())
@@ -90,9 +104,6 @@ impl App {
     /// the rules the protocol has for a write of another app that builds on nothing held
     /// (Dispatch spec 8.2).
     async fn accounts_for(&self, copy: &SharedRecord, value: &[u8]) -> Result<bool, AppError> {
-        if copy.divergent || copy.content.value().is_none() {
-            return Ok(false);
-        }
         if copy.content.value() == Some(value) {
             return Ok(true);
         }
