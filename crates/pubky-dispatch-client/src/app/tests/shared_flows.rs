@@ -24912,11 +24912,13 @@ async fn test_records_written_in_a_dropped_part_of_the_feed_are_listed() {
             .collect();
         let mut writer = s.join("writer").await;
         let mut reader = s.join_with("reader", &permissions).await;
-        let [changed, new] = ["changed", "new"].map(|name| s.target(name));
-        writer
-            .put_record(&changed, &value(&["a"]), vec![])
-            .await
-            .unwrap();
+        let [changed, new, deleted] = ["changed", "new", "deleted"].map(|name| s.target(name));
+        for target in [&changed, &deleted] {
+            writer
+                .put_record(target, &value(&["a"]), vec![])
+                .await
+                .unwrap();
+        }
         reader.receive(None).await.unwrap();
         writer.receive(None).await.unwrap();
         let mut last = 0;
@@ -24927,6 +24929,7 @@ async fn test_records_written_in_a_dropped_part_of_the_feed_are_listed() {
                 .unwrap();
             last = written.version.version;
         }
+        writer.delete_record(&deleted, vec![]).await.unwrap();
         for _ in 0..2 {
             s.w.clock.advance_ms(31 * DAY_MS);
             writer.receive(None).await.unwrap();
@@ -24941,7 +24944,7 @@ async fn test_records_written_in_a_dropped_part_of_the_feed_are_listed() {
             reader.receive(None).await.unwrap();
         }
         assert!(reader.chain_gap());
-        for target in [&changed, &new, &s.target("later")] {
+        for target in [&changed, &new, &deleted, &s.target("later")] {
             let key = writer.record_key(target).unwrap();
             let there = writer.shared_record(&key).await.unwrap().unwrap();
             let here = reader.shared_record(&key).await.unwrap().unwrap();
