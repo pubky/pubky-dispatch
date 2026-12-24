@@ -96,7 +96,7 @@ fn target() -> RecordTarget {
 }
 
 /// Another copy's key `n` of the wallet, as a service names it.
-fn other_key(app: &App, n: u64) -> ReceiveKeyRecord {
+pub(super) fn other_key(app: &App, n: u64) -> ReceiveKeyRecord {
     let key = ReceiveKey::from_secret(n, [48; 32]);
     ReceiveKeyRecord::sign(
         &app_keys("wallet"),
