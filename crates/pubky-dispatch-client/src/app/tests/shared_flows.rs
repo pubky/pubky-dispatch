@@ -25087,6 +25087,68 @@ async fn test_records_read_fresh_with_head_absent_record_gives_the_answers_head(
     );
 }
 
+/// A `404` whose head contradicts one seen before at the same `seq` is the Dispatch's fork
+/// at once, though the stubs haven't reached either (Dispatch wire 6.7).
+#[tokio::test]
+async fn test_records_read_fresh_with_head_forked_absence_at_the_newest_head_alarms() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut phone = s.join("phone").await;
+    let absent = s.target("absent");
+    wallet
+        .put_record(&s.target("n1"), &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    let (_, head) = phone.read_record_fresh_with_head(&absent).await.unwrap();
+    assert_eq!(head, Some(tip_position(&s)));
+    assert!(phone.cursor().seq < tip_position(&s).seq);
+    s.w.dispatch.fail_next(Fault::Head {
+        path: "/records/".into(),
+        at: Some(tip_position(&s).seq),
+        forked: true,
+    });
+    let read = phone.read_record_fresh_with_head(&absent).await;
+    assert!(
+        matches!(read, Err(AppError::Alarm(Alarm::Rollback { .. }))),
+        "{read:?}"
+    );
+}
+
+/// A forked head of a `404` between the verified chain and the newest head seen is kept with
+/// the read: the app that loads again finds the fork when the stubs reach it (Dispatch wire
+/// 6.7; Dispatch spec 10.1).
+#[tokio::test]
+async fn test_records_read_fresh_with_head_forked_absence_before_the_newest_head_survives_a_load() {
+    for forked in [false, true] {
+        let s = Setup::new();
+        let mut wallet = s.join("wallet").await;
+        let mut phone = s.join("phone").await;
+        let absent = s.target("absent");
+        for name in ["n1", "n2"] {
+            wallet
+                .put_record(&s.target(name), &value(&["a"]), vec![])
+                .await
+                .unwrap();
+        }
+        phone.read_record_fresh_with_head(&absent).await.unwrap();
+        let between = tip_position(&s).seq - 1;
+        assert!(phone.cursor().seq < between);
+        s.w.dispatch.fail_next(Fault::Head {
+            path: "/records/".into(),
+            at: Some(between),
+            forked,
+        });
+        phone.read_record_fresh_with_head(&absent).await.unwrap();
+        let id = phone.app_id();
+        drop(phone);
+        let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), id)
+            .await
+            .unwrap();
+        let received = phone.receive(None).await;
+        assert_eq!(phone.alarm().is_some(), forked, "{received:?}");
+    }
+}
+
 /// A `404` at a head before the write the app holds says nothing of the record now, so it
 /// gives no position; one that covers that write gives its own, beside the copy the app
 /// keeps (Dispatch spec 10.3, 10.3.1 "Absence").

@@ -2391,9 +2391,11 @@ impl App {
         })
     }
 
-    /// Keep the newest observed head before a key read takes effect. A listing can
-    /// learn it in memory before a local read interrupts its first commit. Only a tip
-    /// already saved by an earlier observation can confirm an inbox-only advance.
+    /// Keep the observed head before a key read takes effect: the newest one, and one before
+    /// it that the stubs haven't reached, so that a fork it shows is still found after a
+    /// restart (Dispatch wire 6.7). A listing can learn the newest in memory before a local
+    /// read interrupts its first commit. Only a tip already saved by an earlier observation
+    /// can confirm an inbox-only advance.
     async fn keep_record_tip(&mut self, head: SignedHead) -> Result<bool, AppError> {
         let Some(chain) = &self.state.chain else {
             return Ok(false);
@@ -2409,7 +2411,9 @@ impl App {
             if saved.last_seq > tip.seq {
                 return Ok(false);
             }
-            if let Some(value) = saved.newest {
+            let kept =
+                head.seq <= chain.verified_seq() || saved.pending_heads.contains(&head.to_value());
+            if let Some(value) = saved.newest.filter(|_| kept) {
                 let prior = SignedHead::from_value(&value)
                     .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
                 if prior == tip {
