@@ -2398,13 +2398,34 @@ impl App {
     }
 
     fn received_event(&mut self, entry: &Entry, received: &Received) {
-        self.retry_refused_by(&entry.sender);
+        let message = &received.message;
+        let (kind, msg_id) = (message.kind.clone(), message.msg_id.clone());
+        self.tell_received(entry.receipt, entry.seq, entry.sender, kind, msg_id);
+    }
+
+    /// [`App::tell_received`] for a kept effect found applied.
+    pub(super) fn effect_received(&mut self, effect: PendingEffect) {
+        let (receipt, seq) = (effect.entry.receipt, effect.seq);
+        self.tell_received(receipt, seq, effect.sender, effect.kind, effect.msg_id);
+    }
+
+    /// Tell the host of a message received. Its sender may admit the app now, so the next
+    /// pass over the outbox tries what its Dispatch refused.
+    fn tell_received(
+        &mut self,
+        receipt: EntryReceipt,
+        seq: u64,
+        sender: [u8; 32],
+        kind: String,
+        msg_id: String,
+    ) {
+        self.retry_refused_by(&sender);
         self.events.push(AppEvent::MessageReceived {
-            receipt: entry.receipt,
-            seq: entry.seq,
-            kind: received.message.kind.clone(),
-            msg_id: received.message.msg_id.clone(),
-            sender: entry.sender,
+            receipt,
+            seq,
+            kind,
+            msg_id,
+            sender,
         });
     }
 
@@ -2736,13 +2757,7 @@ impl App {
             Err(error) => return Err(error),
         };
         self.commit_effect(&pending, batch, &proofs, None).await?;
-        self.events.push(AppEvent::MessageReceived {
-            receipt: pending.entry.receipt,
-            seq: pending.seq,
-            kind: pending.kind,
-            msg_id: pending.msg_id,
-            sender: pending.sender,
-        });
+        self.effect_received(pending);
         Ok(())
     }
 
@@ -2867,13 +2882,7 @@ impl App {
             return self.resend_earlier_effect(pending, &batch).await;
         }
         match self.run_effect(pending.clone(), &batch, true).await? {
-            Sent::Applied => self.events.push(AppEvent::MessageReceived {
-                receipt: pending.entry.receipt,
-                seq: pending.seq,
-                kind: pending.kind,
-                msg_id: pending.msg_id,
-                sender: pending.sender,
-            }),
+            Sent::Applied => self.effect_received(pending),
             // The entry is read again from the cursor, which didn't pass it, or from the
             // local store, and its effect built again.
             Sent::Conflict(_)
