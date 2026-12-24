@@ -75,6 +75,7 @@ mod writer_certs;
 
 mod admission;
 mod batch;
+mod calls;
 mod claims;
 mod context;
 mod directory;
@@ -85,6 +86,7 @@ mod send;
 #[cfg(test)]
 mod tests;
 
+pub use calls::{WaitingCall, WaitingCalls};
 pub use chain::{HELD_MARKS, STUBS_KEPT_FOR_MS};
 pub use display::{DisplayRead, DisplayReceipt};
 pub use error::{Alarm, AppError, KeptAhead, Refusal, WontDeliver};
@@ -166,6 +168,7 @@ pub use send::{
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
@@ -262,16 +265,31 @@ pub const DEFAULT_CALL_BUDGET_MS: u64 = 20_000;
 /// The time budget of one bounded call ([`AppConfig::call_budget_ms`]): when it began, by
 /// the app's clock. Passed down to the loops of the call, so a call made inside another
 /// keeps its own and a dropped call leaves nothing behind.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct CallBudget {
     began_ms: u64,
     budget_ms: u64,
+    /// The calls one of which spends the budget by waiting: of a read alone
+    /// ([`App::receive_until_called`]).
+    calls: Option<WaitingCalls>,
+    /// Whether one did, so that something was left for it.
+    gave_way: AtomicBool,
 }
 
 impl CallBudget {
-    /// Whether the call has spent its budget at `now_ms`: it starts no further request.
+    /// Whether the call has spent its budget at `now_ms`: it starts no further request. Asked
+    /// only with something left to do.
     pub(crate) fn spent(&self, now_ms: u64) -> bool {
+        if self.calls.as_ref().is_some_and(WaitingCalls::any) {
+            self.gave_way.store(true, Ordering::Relaxed);
+            return true;
+        }
         now_ms.saturating_sub(self.began_ms) >= self.budget_ms
+    }
+
+    /// Whether the call left something because another one waited.
+    pub(crate) fn gave_way(&self) -> bool {
+        self.gave_way.load(Ordering::Relaxed)
     }
 }
 
@@ -5599,6 +5617,8 @@ impl App {
         CallBudget {
             began_ms: self.now(),
             budget_ms: self.config.call_budget_ms,
+            calls: None,
+            gave_way: AtomicBool::new(false),
         }
     }
 

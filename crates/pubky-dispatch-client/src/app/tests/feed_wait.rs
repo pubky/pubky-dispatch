@@ -131,7 +131,7 @@ pub(super) struct Setup {
     shop: [u8; 16],
     gate: Arc<Gate>,
     pub(super) router: Arc<Router>,
-    protocol: Arc<ItemsProtocol>,
+    pub(super) protocol: Arc<ItemsProtocol>,
 }
 
 impl Setup {
@@ -177,7 +177,7 @@ impl Setup {
         Arc::clone(&self.gate) as Arc<dyn Transport>
     }
 
-    async fn join_on(&self, name: &str, store: Arc<dyn StateStore>) -> App {
+    pub(super) async fn join_on(&self, name: &str, store: Arc<dyn StateStore>) -> App {
         let app = AppSpec::new(&["sample-a"]).with_permissions(&Permission::ALL);
         let request = self.w.signer.approve(&app_keys(name), &app).unwrap();
         let env = self
@@ -199,7 +199,7 @@ impl Setup {
         assert!(app.state.cursor.deferred_since_ms.is_none());
     }
 
-    async fn join(&self, name: &str) -> App {
+    pub(super) async fn join(&self, name: &str) -> App {
         self.join_on(name, Arc::new(MemoryStore::new())).await
     }
 
