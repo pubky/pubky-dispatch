@@ -620,10 +620,10 @@ impl hpke::rand_core::TryCryptoRng for IkmSource {}
 /// (Dispatch wire 4.3). Returns the padded plaintext, which [`unframe`] or the message
 /// plaintext reader parse (step 6).
 ///
-/// `recipient_identity` is the opener's own identity. The secret is a receive key's, a bundle
-/// key's or the backup key's; its kid follows from its public key. A recipient doesn't check
-/// that the length is a bucket: the inbox refused anything else, and the key commitment and
-/// the tag bind every byte.
+/// `recipient_identity` is the opener's own identity. The secret is that of a receive key, a
+/// bundle key, the backup key or a hand-over's one-time key; its kid follows from its public
+/// key. A recipient doesn't check that the length is a bucket: the inbox refused anything
+/// else, and the key commitment and the tag bind every byte.
 ///
 /// # Errors
 ///

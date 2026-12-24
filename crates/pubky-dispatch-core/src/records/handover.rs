@@ -632,10 +632,9 @@ impl SealedParts {
         .map_err(|e| at_check(1, e))
     }
 
-    /// Open every envelope with `secret` and concatenate the parts, in order (check 1). The
-    /// signature verified first, so an envelope of a later version or suite is a later
-    /// signer's, not a damaged one.
-    fn open(&self, identity: &[u8; 32], secret: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
+    /// Refuse an envelope of a later version or suite. The signature verified first, so it is a
+    /// later signer's, not a damaged one.
+    fn check_version(&self) -> Result<()> {
         if self
             .envelopes
             .iter()
@@ -643,6 +642,11 @@ impl SealedParts {
         {
             return later("Dispatch wire 3.12 check 1: an envelope of a later version or suite");
         }
+        Ok(())
+    }
+
+    /// Open every envelope with `secret` and concatenate the parts, in order (check 1).
+    fn open(&self, identity: &[u8; 32], secret: &[u8; 32]) -> Result<Zeroizing<Vec<u8>>> {
         let mut json = Zeroizing::new(Vec::new());
         for envelope in &self.envelopes {
             let part =
@@ -825,20 +829,22 @@ impl SignerHandover {
         self.verify(identity, target)
     }
 
-    /// Whether every envelope is for the one-time key `handover_key` alone. A new signer that
-    /// made another key since can't open the hand-over (Dispatch wire 3.12).
+    /// Whether it holds envelopes and each is for the one-time key `handover_key` alone. A new
+    /// signer that made another key since can't open the hand-over (Dispatch wire 3.12).
     pub fn is_sealed_to(&self, handover_key: &HandoverKey) -> bool {
         let recipient = kid(&handover_key.public());
-        self.0.envelopes.iter().all(|envelope| {
-            envelope::check_at_inbox(envelope).is_ok_and(|header| header.kids().eq([recipient]))
-        })
+        let envelopes = &self.0.envelopes;
+        !envelopes.is_empty()
+            && envelopes.iter().all(|envelope| {
+                envelope::parse_header(envelope).is_ok_and(|header| header.kids().eq([recipient]))
+            })
     }
 
     /// The new signer's checks 1 and 2 (Dispatch wire 3.12), refusing at the first failure:
-    /// the count and the signature over its own App ID `app_id`; every envelope opens with
-    /// its one-time key and the parts, concatenated in order, parse as the records
-    /// ([`SignerRecords::parse`]); and `identity_doc` lists the new signer's app. Check 3 is
-    /// [`check_handover_copies`].
+    /// the count and the signature over its own App ID `app_id`; every envelope is for its
+    /// one-time key alone, which is checked before any is opened, and opens with it; the parts,
+    /// concatenated in order, parse as the records ([`SignerRecords::parse`]); and
+    /// `identity_doc` lists the new signer's app. Check 3 is [`check_handover_copies`].
     ///
     /// A new signer that refuses a hand-over once an envelope has opened deletes what it
     /// received and tells the user; nothing here keeps a copy of the secret.
@@ -853,10 +859,13 @@ impl SignerHandover {
         handover_key: &HandoverKey,
     ) -> Result<SignerRecords> {
         self.verify(identity, app_id)?;
-        let json = self.0.open(identity, handover_key.secret())?;
+        self.0.check_version()?;
         if !self.is_sealed_to(handover_key) {
-            return invalid("Dispatch wire 3.12 check 1: an envelope for a second recipient");
+            return invalid(
+                "Dispatch wire 3.12 check 1: an envelope that isn't for the one-time key alone",
+            );
         }
+        let json = self.0.open(identity, handover_key.secret())?;
         let records = SignerRecords::parse(&json, identity)?;
         if records.identity_doc.listed_cert(app_id).is_none() {
             return invalid(
@@ -1072,6 +1081,7 @@ impl SignerBackup {
     pub fn open(&self, key: &IdentityKey) -> Result<SignerRecords> {
         let identity = key.public();
         self.verify(&identity)?;
+        self.0.check_version()?;
         let secret = Zeroizing::new(key.backup_secret());
         let json = self.0.open(&identity, &secret)?;
         SignerRecords::parse_backup(&json, key)
@@ -1849,10 +1859,38 @@ mod tests {
         signed_for(&[one_time])
             .open(&id, &target, &handover_key())
             .unwrap();
-        let error = signed_for(&[one_time, Recipient::new(mine.bundle_key())])
-            .open(&id, &target, &handover_key())
-            .unwrap_err();
-        assert!(error.to_string().contains("a second recipient"), "{error}");
+        // Refused before anything is opened: the body doesn't decrypt either.
+        let mut envelope =
+            signed_for(&[one_time, Recipient::new(mine.bundle_key())]).envelopes()[0].clone();
+        *envelope.last_mut().unwrap() ^= 1;
+        let two = SignerHandover(SealedParts::signed(
+            &identity(),
+            Some(&target),
+            vec![envelope],
+        ));
+        let error = two.open(&id, &target, &handover_key()).unwrap_err();
+        assert!(
+            error.to_string().contains("for the one-time key alone"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_handover_is_sealed_to_a_key_by_its_recipients_only() {
+        let one_time = Recipient::new(handover_key().public());
+        let part = envelope::frame(b"{}").unwrap();
+        let id = identity().public();
+        let good = envelope::seal(&id, &[one_time], &part, false).unwrap();
+        let mut longer = good.clone();
+        longer.push(0);
+        assert!(envelope::check_at_inbox(&longer).is_err());
+        let sealed = |envelopes| {
+            SignerHandover::from_parts(envelopes, [0; 64]).is_sealed_to(&handover_key())
+        };
+        assert!(sealed(vec![good.clone()]));
+        assert!(sealed(vec![good.clone(), longer]));
+        assert!(!sealed(vec![good, b"PDI1".to_vec()]));
+        assert!(!sealed(Vec::new()));
     }
 
     #[test]
