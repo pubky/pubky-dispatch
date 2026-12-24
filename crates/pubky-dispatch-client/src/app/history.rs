@@ -15,7 +15,7 @@ mod index;
 mod look_up;
 mod run;
 
-pub(super) use index::{clear_on_leave, judge};
+pub(super) use index::{OpenIndexes, clear_on_leave, judge};
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
 
@@ -38,7 +38,8 @@ pub struct History {
 }
 
 /// The app's own identity's Homeserver, for its history files. The host implements it on the
-/// session of the app's grant, which covers each history's folder.
+/// session of the app's grant, which covers each history's folder. Its reads take a file of up to
+/// [`MAX_STORED_LEN`](pubky_dispatch_core::history::MAX_STORED_LEN) bytes.
 pub trait HistoryHomeserver: HomeserverReader + HomeserverWriter {
     /// The names of all files directly in `folder` of `identity`, each the last part of its path,
     /// from every page of the listing. A folder that isn't there is an empty list.

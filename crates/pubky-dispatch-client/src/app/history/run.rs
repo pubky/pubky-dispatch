@@ -22,7 +22,7 @@ use pubky_dispatch_core::scopes::split;
 use super::super::records::{Collection, refuse_unmarkable};
 use super::super::{App, AppError, SharedRecord, WriteBase};
 use super::index::{KeptIndex, Standing, pointer, standing};
-use super::look_up::{READS_AT_ONCE, read_all};
+use super::look_up::{FileRead, READS_AT_ONCE, read_all};
 use super::{HistoryHomeserver, Place};
 use crate::error::TransportError;
 
@@ -51,19 +51,18 @@ struct At {
     roots: BTreeMap<[u8; 32], IndexRoot>,
     /// The names of the roots the Homeserver has, once listed.
     listed: Option<BTreeSet<[u8; 32]>>,
-    /// The roots and pages that were gone when they were read, after the folder was listed.
-    missed: BTreeSet<[u8; 32]>,
+    /// Whether it listed them again.
+    listed_again: bool,
     /// The history files whose records were compared with the copies.
     compared: BTreeSet<[u8; 32]>,
 }
 
 impl At {
-    /// Whether to list the folder again, since these roots or pages of it are gone for the first
-    /// time: an app that replaced a root after the listing has removed it and its last page.
-    fn list_again(&mut self, gone: &[[u8; 32]]) -> bool {
-        let known = self.missed.len();
-        self.missed.extend(gone);
-        self.missed.len() == known + gone.len() && self.listed.take().is_some()
+    /// Whether to list the roots again, since a root or page of the listing is gone: an app that
+    /// replaced a root after it has removed that root and its last page. Once in each history and
+    /// run, so that a Homeserver that names other files each time can't keep a run going.
+    fn list_again(&mut self) -> bool {
+        self.listed.take().is_some() && !std::mem::replace(&mut self.listed_again, true)
     }
 }
 
@@ -127,10 +126,7 @@ enum Outcome {
     /// The names in the folder of roots of the identity's current Homeserver.
     Listed(Vec<String>),
     /// What each file read gave.
-    Read(
-        StoredKind,
-        Vec<([u8; 32], Result<Option<Vec<u8>>, TransportError>)>,
-    ),
+    Read(StoredKind, Vec<([u8; 32], FileRead)>),
     /// The identity's current Homeserver gives back what was written.
     Written(Box<NewIndex>),
     /// The Homeserver failed, or isn't the identity's any more.
@@ -668,9 +664,14 @@ impl App {
                 } else if unread.closed || !unread.gone.is_empty() {
                     // Another app's index may have taken the place of the one just read.
                     match self.read_again(&place).await? {
-                        Step::Done if !unread.closed && run.at.list_again(&unread.gone) => {}
+                        Step::Done if !unread.closed && run.at.list_again() => {}
                         Step::Done => run.leave(),
-                        _ => run.at = At::default(),
+                        _ => {
+                            run.at = At {
+                                listed_again: run.at.listed_again,
+                                ..At::default()
+                            }
+                        }
                     }
                 }
             }

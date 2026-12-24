@@ -4,11 +4,13 @@
 //! in full. The files a record is in are looked for in all of them: a later root without a file
 //! an earlier one named never takes that file away, and this app names it again at its next write.
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
 use pubky_dispatch_core::history::{
-    HistoryPointer, Index, IndexPage, IndexRoot, ListedFile, key_prefix,
+    HistoryPointer, Index, IndexPage, IndexRoot, KEY_PREFIX_LEN, ListedFile, key_prefix,
 };
 use pubky_dispatch_core::ident::Policy;
 use serde::de::IgnoredAny;
@@ -59,28 +61,93 @@ pub(super) enum Standing {
     /// The history record names this root, whose pages the device hasn't in full.
     Behind([u8; 32]),
     /// The device has the current index.
-    Whole(Box<KeptIndex>),
+    Whole(Arc<KeptIndex>),
 }
 
 /// A current index as the device has it.
 pub(super) struct KeptIndex {
-    /// The root it names, with its pages.
+    /// The name of its root.
+    name: [u8; 32],
+    /// The root, with its pages.
     pub(super) index: Index,
     /// The files of earlier roots that this one doesn't name.
     pub(super) others: Vec<ListedFile>,
+    /// The names of all these files, the index's own first.
+    files: Vec<[u8; 32]>,
+    /// The first bytes of each record's key, with the place in `files` of a file that lists it,
+    /// in this order: finding a record doesn't go through all of them.
+    keys: Vec<([u8; KEY_PREFIX_LEN], usize)>,
 }
 
 impl KeptIndex {
+    /// `index`, the one of the root `name`, with the other files the device knows of.
+    fn open(name: [u8; 32], index: Index, others: Vec<ListedFile>) -> Self {
+        let mut names = BTreeSet::new();
+        let mut files = Vec::new();
+        let mut keys = Vec::new();
+        for file in index.files().chain(&others) {
+            if names.insert(file.name) {
+                keys.extend(file.keys().iter().map(|key| (*key, files.len())));
+                files.push(file.name);
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        Self {
+            name,
+            index,
+            others,
+            files,
+            keys,
+        }
+    }
+
     /// The names of the files that may hold the record at `key`, the index's own first.
     pub(super) fn files_of(&self, key: &[u8; 32]) -> Vec<[u8; 32]> {
         let prefix = key_prefix(key);
-        let mut names = BTreeSet::new();
-        self.index
-            .files()
-            .chain(&self.others)
-            .filter(|file| file.keys().contains(&prefix) && names.insert(file.name))
-            .map(|file| file.name)
-            .collect()
+        let first = self.keys.partition_point(|(key, _)| *key < prefix);
+        let listed = self.keys.iter().skip(first);
+        let listed = listed.take_while(|(key, _)| *key == prefix);
+        let files = listed.filter_map(|(_, file)| self.files.get(*file));
+        files.copied().collect()
+    }
+}
+
+/// The current index of each history that was asked about, by its history record's key, in memory
+/// only: opening one reads every page the device keeps of it, which grow with what has moved. The
+/// store's rows decide. An index is dropped before each commit that changes them, and once the
+/// history record names another root.
+#[derive(Clone, Default)]
+pub(in crate::app) struct OpenIndexes(Arc<Mutex<BTreeMap<[u8; 32], Arc<KeptIndex>>>>);
+
+impl OpenIndexes {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<[u8; 32], Arc<KeptIndex>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The open index of the history `key`, when its root is `root`.
+    fn get(&self, key: &[u8; 32], root: &[u8; 32]) -> Option<Arc<KeptIndex>> {
+        let mut open = self.lock();
+        if open.get(key).is_some_and(|index| index.name != *root) {
+            open.remove(key);
+        }
+        open.get(key).cloned()
+    }
+
+    fn close(&self, key: &[u8; 32]) {
+        self.lock().remove(key);
+    }
+
+    /// Close every index, as [`clear_on_leave`] removes their rows.
+    pub(in crate::app) fn clear(&self) {
+        self.lock().clear();
+    }
+}
+
+impl std::fmt::Debug for OpenIndexes {
+    // An index says which records there are, which stays out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "OpenIndexes({})", self.lock().len())
     }
 }
 
@@ -124,16 +191,17 @@ pub(super) fn standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standin
         return Ok(Standing::Unreadable);
     }
     let lost = cx.state().own_doc.body().recovery_from;
-    let row = index_row(cx, place)?;
     let Some(record) = cx.record(&place.target)? else {
         if cx.committed::<IgnoredAny>(LIST_DUE)?.is_some() {
             return Ok(Standing::Unreadable);
         }
-        return Ok(if lost.is_some() && row.none_after != lost {
-            Standing::Unjoined
-        } else {
-            Standing::None
-        });
+        return Ok(
+            if lost.is_some() && index_row(cx, place)?.none_after != lost {
+                Standing::Unjoined
+            } else {
+                Standing::None
+            },
+        );
     };
     let value = record.content.value();
     if value.is_none_or(|value| HistoryPointer::read(value).is_err()) {
@@ -145,15 +213,19 @@ pub(super) fn standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standin
     else {
         return Ok(Standing::Unjoined);
     };
-    let behind = Standing::Behind(pointer.index);
-    let Some(root) = row.root.filter(|root| root.name == pointer.index) else {
-        return Ok(behind);
+    let name = pointer.index;
+    if let Some(open) = cx.state().open_indexes.get(&place.key, &name) {
+        return Ok(Standing::Whole(open));
+    }
+    let row = index_row(cx, place)?;
+    let Some(root) = row.root.filter(|root| root.name == name) else {
+        return Ok(Standing::Behind(name));
     };
     let root = IndexRoot::read(root.json.as_bytes()).map_err(|_| store_corrupt())?;
     let mut kept = pages(cx, place)?;
     let named: Option<Vec<IndexPage>> = root.pages().iter().map(|name| kept.remove(name)).collect();
     let Some(named) = named else {
-        return Ok(behind);
+        return Ok(Standing::Behind(name));
     };
     let index = Index::new(root, named).map_err(|_| store_corrupt())?;
     let names: BTreeSet<_> = index.files().map(|file| file.name).collect();
@@ -162,7 +234,10 @@ pub(super) fn standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standin
         .flat_map(|page| page.files().to_vec())
         .filter(|file| !names.contains(&file.name))
         .collect();
-    Ok(Standing::Whole(Box::new(KeptIndex { index, others })))
+    let open = Arc::new(KeptIndex::open(name, index, others));
+    let indexes = &cx.state().open_indexes;
+    indexes.lock().insert(place.key, Arc::clone(&open));
+    Ok(Standing::Whole(open))
 }
 
 /// What the index on the device says of a record.
@@ -181,20 +256,41 @@ pub(in crate::app) fn judge(
     key: &[u8; 32],
     dated_ms: u64,
 ) -> Result<Moved, AppError> {
-    Ok(judge_index(cx, collection, policy, key, dated_ms)?.moved)
+    let place = Place::of(cx.protocols(), cx.state(), collection, policy)?;
+    Ok(Judge::new(cx).judge(place.as_ref(), key, dated_ms)?.moved)
 }
 
-pub(super) fn judge_index(
-    cx: &ReceiveContext<'_>,
-    collection: &str,
-    policy: &Policy,
-    key: &[u8; 32],
-    dated_ms: u64,
-) -> Result<Judged, AppError> {
-    let mut lost = false;
-    let moved = match Place::of(cx.protocols(), cx.state(), collection, policy)? {
-        None => Moved::NoHistory,
-        Some(place) => match standing(cx, &place)? {
+/// Says of records what the index on the device does, going by each history's record once.
+pub(super) struct Judge<'a> {
+    cx: &'a ReceiveContext<'a>,
+    standings: BTreeMap<[u8; 32], Standing>,
+}
+
+impl<'a> Judge<'a> {
+    pub(super) fn new(cx: &'a ReceiveContext<'a>) -> Self {
+        Self {
+            cx,
+            standings: BTreeMap::new(),
+        }
+    }
+
+    /// What the index of `place`, the record's history, says of the record at `key`.
+    pub(super) fn judge(
+        &mut self,
+        place: Option<&Place>,
+        key: &[u8; 32],
+        dated_ms: u64,
+    ) -> Result<Judged, AppError> {
+        let mut lost = false;
+        let Some(place) = place else {
+            let moved = Moved::NoHistory;
+            return Ok(Judged { moved, lost });
+        };
+        let standing = match self.standings.entry(place.key) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(standing(self.cx, place)?),
+        };
+        let moved = match standing {
             Standing::None => Moved::NoHistory,
             Standing::Unreadable | Standing::Unjoined | Standing::Behind(_) => Moved::CantTell,
             Standing::Whole(index) => {
@@ -205,9 +301,9 @@ pub(super) fn judge_index(
                     _ => Moved::NotListed,
                 }
             }
-        },
-    };
-    Ok(Judged { moved, lost })
+        };
+        Ok(Judged { moved, lost })
+    }
 }
 
 impl App {
@@ -222,7 +318,8 @@ impl App {
     /// before that may have been listed there.
     ///
     /// As a record's absence, the answer is as of what the app has read of the Dispatch: check
-    /// first that the app has read on to its head.
+    /// first that the app has read on to its head, or has read the history record since it found
+    /// the record gone ([`App::look_up`]).
     ///
     /// [`Moved::CantTell`] while:
     /// - the app can't go by the history record: its key isn't there yet, its value is of a later
@@ -280,6 +377,7 @@ impl App {
         for (name, page) in pages {
             let mut tx = self.tx()?;
             tx.put(&format!("{}{}", page_prefix(place), b64(&name)), &page)?;
+            self.state.open_indexes.close(&place.key);
             self.commit(tx).await?;
         }
         Ok(())
@@ -314,6 +412,7 @@ impl App {
             ..index_row(&self.history_view(), place)?
         };
         tx.put(&format!("{INDEX_PREFIX}{}", b64(&place.key)), &row)?;
+        self.state.open_indexes.close(&place.key);
         self.commit(tx).await
     }
 

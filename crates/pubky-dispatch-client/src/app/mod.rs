@@ -813,6 +813,8 @@ pub(crate) struct AppState {
     pub(crate) held: BTreeMap<u64, HeldEntry>,
     deletions: deletion::Observations,
     deletion_receipts: deletion::Receipts,
+    /// The indexes of histories opened from the store. In memory only.
+    open_indexes: history::OpenIndexes,
     put_backs: put_back::Holds,
     pub(crate) retries: BTreeMap<u64, RetryEntry>,
     /// The counts of the store's retries at entries stored locally, by local ID.
@@ -1339,6 +1341,7 @@ impl App {
                 held: BTreeMap::new(),
                 deletions: BTreeMap::new(),
                 deletion_receipts: BTreeMap::new(),
+                open_indexes: history::OpenIndexes::default(),
                 put_backs: BTreeMap::new(),
                 retries: BTreeMap::new(),
                 stored_retries: BTreeMap::new(),
@@ -1758,6 +1761,7 @@ impl App {
             held: reader.scan_numbered("held/").await?,
             deletions: deletion::load(reader).await?,
             deletion_receipts: deletion::load_receipts(reader).await?,
+            open_indexes: history::OpenIndexes::default(),
             put_backs: put_back::load(reader).await?,
             retries: reader.scan_numbered("retry/").await?,
             stored_retries: reader.scan_numbered("sretry/").await?,
@@ -3445,6 +3449,7 @@ impl App {
                 held: backup.waiting.held.iter().copied().collect(),
                 deletions,
                 deletion_receipts,
+                open_indexes: history::OpenIndexes::default(),
                 put_backs,
                 retries: backup.waiting.feed_retries.iter().copied().collect(),
                 stored_retries: backup.waiting.retries.iter().copied().collect(),
@@ -5485,6 +5490,7 @@ impl App {
         self.state.held.clear();
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
+        self.state.open_indexes.clear();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
     }

@@ -1,14 +1,22 @@
 //! Histories at the identity's Homeserver (Dispatch spec 10.4): the index on the device, looking
 //! records up, joining indexes after a provider loss, and letting copies go.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::SeqCst;
 
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::history::{
     Binding, HistoryFile, HistoryPointer, Index, ListedFile, StoredKind,
 };
 
 use super::*;
-use crate::app::{Found, HistoryRun, HistoryTask, LeaveMode, Moved, UserConfirmed, Wanted};
+use crate::app::{
+    Found, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader, HomeserverWriter,
+    LeaveMode, Moved, UserConfirmed, Wanted,
+};
+use crate::error::TransportError;
+use crate::testing::TestHomeserver;
+use crate::transport::BoxFuture;
 
 const FOLDER: &str = "/priv/sample/history/";
 
@@ -120,11 +128,19 @@ async fn look_up(s: &Setup, app: &App, natural: &[&str]) -> Vec<Found> {
 
 /// Run `run` until it has nothing left: how many tasks it had.
 async fn finish(s: &Setup, app: &mut App, run: &mut HistoryRun) -> usize {
+    finish_at(s.w.homeserver.as_ref(), app, run).await
+}
+
+async fn finish_at(
+    homeserver: &dyn HistoryHomeserver,
+    app: &mut App,
+    run: &mut HistoryRun,
+) -> usize {
     let mut tasks = 0;
     while let Some(task) = app.next_history_task(run).await.unwrap() {
         tasks += 1;
         assert!(tasks < 50, "the run doesn't end");
-        let answer = task.run(s.w.homeserver.as_ref()).await;
+        let answer = task.run(homeserver).await;
         app.finish_history_task(run, answer).await.unwrap();
     }
     tasks
@@ -137,6 +153,79 @@ async fn background(s: &Setup, app: &mut App) -> usize {
 fn file_reads(s: &Setup, name: &[u8; 32]) -> u64 {
     s.w.homeserver
         .reads(&s.w.alice.public(), &StoredKind::File.path(FOLDER, name))
+}
+
+/// The Homeserver, but that every listing names more files, which aren't there.
+struct NamesMore<'a> {
+    homeserver: &'a TestHomeserver,
+    /// The names, by how many listings came before.
+    more: fn(u64) -> Vec<[u8; 32]>,
+    listings: AtomicU64,
+}
+
+impl<'a> NamesMore<'a> {
+    fn new(s: &'a Setup, more: fn(u64) -> Vec<[u8; 32]>) -> Self {
+        Self {
+            homeserver: &s.w.homeserver,
+            more,
+            listings: AtomicU64::new(0),
+        }
+    }
+}
+
+/// Another name at each listing.
+fn another_root(listings: u64) -> Vec<[u8; 32]> {
+    let mut name = [0; 32];
+    name[..8].copy_from_slice(&listings.to_be_bytes());
+    vec![name]
+}
+
+impl HomeserverReader for NamesMore<'_> {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        self.homeserver.get(identity, path)
+    }
+}
+
+impl HomeserverWriter for NamesMore<'_> {
+    fn put(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        HomeserverWriter::put(self.homeserver, identity, path, bytes)
+    }
+
+    fn delete(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.homeserver.delete(identity, path)
+    }
+}
+
+impl HistoryHomeserver for NamesMore<'_> {
+    fn list(
+        &self,
+        identity: [u8; 32],
+        folder: String,
+    ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
+        let more = (self.more)(self.listings.fetch_add(1, SeqCst));
+        Box::pin(async move {
+            let mut names = self.homeserver.list(identity, folder).await?;
+            names.extend(more.iter().map(|name| b64(name)));
+            Ok(names)
+        })
+    }
+
+    fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
+        self.homeserver.is_current(identity)
+    }
 }
 
 /// Replace the bytes of a stored file, or remove it.
@@ -395,6 +484,52 @@ async fn test_history_join_lists_again_when_a_root_goes_meanwhile() {
         moved(&s, &phone, "a").await,
         Moved::Listed(vec![first.name])
     );
+    assert_eq!(
+        moved(&s, &phone, "b").await,
+        Moved::Listed(vec![second.name])
+    );
+}
+
+/// A run lists the folder again once, whatever the Homeserver names.
+#[tokio::test]
+async fn test_history_join_ends_when_every_listing_names_another_root() {
+    let s = with_history();
+    let mut phone = s.join("phone").await;
+    lose_service(&s, 1);
+    follow_the_loss(&mut phone).await;
+    let homeserver = NamesMore::new(&s, another_root);
+    for run in 1..=2 {
+        finish_at(&homeserver, &mut phone, &mut HistoryRun::reading()).await;
+        assert_eq!(homeserver.listings.load(SeqCst), 2 * run);
+        assert_eq!(moved(&s, &phone, "a").await, Moved::CantTell);
+    }
+}
+
+/// The index is read from the store once, and again after its rows changed.
+#[tokio::test]
+async fn test_history_index_is_opened_once_until_it_changes() {
+    let s = with_history();
+    let mut phone = s.join("phone").await;
+    let first = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&first));
+    name_root(&mut phone, root).await;
+    background(&s, &mut phone).await;
+    let listed = Moved::Listed(vec![first.name]);
+    assert_eq!(moved(&s, &phone, "a").await, listed);
+    // Without its rows the store has no index any more: what answers now is in memory.
+    let mut tx = phone.tx().unwrap();
+    tx.delete_prefixes(&["hist/", "histp/"]).unwrap();
+    phone.commit(tx).await.unwrap();
+    assert_eq!(moved(&s, &phone, "a").await, listed);
+    assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
+    let second = put_file(&s, &phone, &[("b", &["2"])]);
+    let root = put_index(&s, &phone, &[first, second.clone()]);
+    name_root(&mut phone, root).await;
+    for natural in ["a", "b"] {
+        assert_eq!(moved(&s, &phone, natural).await, Moved::CantTell);
+    }
+    background(&s, &mut phone).await;
+    assert_eq!(moved(&s, &phone, "a").await, listed);
     assert_eq!(
         moved(&s, &phone, "b").await,
         Moved::Listed(vec![second.name])

@@ -7,14 +7,17 @@ use futures_util::StreamExt;
 use pubky_dispatch_core::history::{HistoryFile, StoredKind};
 use pubky_dispatch_core::ident::Policy;
 
-use super::super::{App, AppError, ReceiveContext};
-use super::index::{Judged, judge_index};
+use super::super::{App, AppError};
+use super::index::{Judge, Judged};
 use super::{HistoryHomeserver, Moved, Place};
 use crate::error::TransportError;
 
 /// How many files one call reads at the same time. A stored file is at most 343 KiB, so they
 /// take less than 3 MiB of memory together.
 pub(super) const READS_AT_ONCE: usize = 8;
+
+/// What a read of one file gave: its bytes, `None` where it isn't there.
+pub(super) type FileRead = Result<Option<Vec<u8>>, TransportError>;
 
 /// A record to look up in its history ([`App::look_up`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,12 +30,6 @@ pub struct Wanted {
     pub key: [u8; 32],
     /// The time the protocol gives the record, as for [`App::moved`].
     pub dated_ms: u64,
-}
-
-impl Wanted {
-    fn judge(&self, cx: &ReceiveContext<'_>) -> Result<Judged, AppError> {
-        judge_index(cx, &self.collection, &self.policy, &self.key, self.dated_ms)
-    }
 }
 
 /// What the history says of a [`Wanted`] record.
@@ -76,7 +73,7 @@ pub struct LookUp {
 /// What came of a [`LookUp`], for [`App::finish_look_up`].
 pub struct LookUpRead {
     look_up: LookUp,
-    files: Vec<Result<Option<Vec<u8>>, TransportError>>,
+    files: Vec<FileRead>,
 }
 
 impl LookUp {
@@ -105,7 +102,7 @@ pub(super) async fn read_all(
     homeserver: &dyn HistoryHomeserver,
     identity: [u8; 32],
     paths: Vec<String>,
-) -> Vec<Result<Option<Vec<u8>>, TransportError>> {
+) -> Vec<FileRead> {
     futures_util::stream::iter(paths)
         .map(|path| homeserver.get(identity, path))
         .buffered(READS_AT_ONCE)
@@ -118,19 +115,28 @@ impl App {
     /// each record, from the device alone. Then read them ([`LookUp::read`]), and give what came
     /// of it to [`App::finish_look_up`].
     ///
+    /// **After a read by key** that found the record gone, the history record the app holds may be
+    /// from before the move, and this call doesn't read it. Read it by its key first, with
+    /// [`App::read_record_fresh`]. Go on at [`RecordRead::Fresh`], and at
+    /// [`KeptReason::NotFound`] where the app holds none. After anything else the record can't be
+    /// told. An app that has read the feed on to its head since needs no such read.
+    ///
+    /// [`RecordRead::Fresh`]: super::super::RecordRead::Fresh
+    /// [`KeptReason::NotFound`]: super::super::KeptReason::NotFound
+    ///
     /// # Errors
     ///
     /// As [`App::moved`].
     pub async fn look_up(&self, wanted: &[Wanted]) -> Result<LookUp, AppError> {
         let view = self.history_view();
+        let mut index = Judge::new(&view);
         let mut seen = BTreeSet::new();
         let mut files = Vec::new();
         let mut asked = Vec::with_capacity(wanted.len());
         for record in wanted {
-            let judged = record.judge(&view)?;
-            if let Moved::Listed(names) = &judged.moved
-                && let Some(place) = self.place_of(&record.collection, &record.policy)?
-            {
+            let place = self.place_of(&record.collection, &record.policy)?;
+            let judged = index.judge(place.as_ref(), &record.key, record.dated_ms)?;
+            if let (Moved::Listed(names), Some(place)) = (&judged.moved, place) {
                 for name in names {
                     if seen.insert((place.key, *name)) {
                         files.push((place.clone(), *name));
@@ -156,6 +162,7 @@ impl App {
     pub async fn finish_look_up(&self, read: LookUpRead) -> Result<Vec<Found>, AppError> {
         let LookUpRead { look_up, files } = read;
         let view = self.history_view();
+        let mut index = Judge::new(&view);
         let mut opened = BTreeMap::new();
         for ((place, name), bytes) in look_up.files.iter().zip(files) {
             let file = bytes
@@ -179,11 +186,11 @@ impl App {
                         None => Found::CantTell,
                     }
                 }
-                (moved, _) => {
-                    let now = wanted.judge(&view)?.moved;
+                (moved, place) => {
+                    let now = index.judge(place.as_ref(), &wanted.key, wanted.dated_ms)?;
                     match moved {
-                        Moved::NoHistory if now == moved => Found::NoHistory,
-                        Moved::NotListed if now == moved => Found::NotListed,
+                        Moved::NoHistory if now.moved == moved => Found::NoHistory,
+                        Moved::NotListed if now.moved == moved => Found::NotListed,
                         _ => Found::CantTell,
                     }
                 }
