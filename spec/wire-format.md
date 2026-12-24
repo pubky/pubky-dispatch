@@ -1846,7 +1846,7 @@ So an answer verifies only for the request the service received, whether or not 
 | `POST /freeze`, `POST /unfreeze`, `POST /import/activate`, `POST /recovery/admission`, `POST /apps/{app_id}/revoke`, `POST /apps/{app_id}/leave`, `POST /apps/{app_id}/keys`, `PUT /push`, `POST /erase` | 16 KiB |
 | every `GET`, `POST /connect`, `DELETE /connect/{pubky}` | none (0 bytes) |
 
-**Answer sizes.** No answer has a cap of its own; its size follows from the limits on what it carries (Section 9). A paged answer is bounded by a byte budget: a feed page (7.4.4) and a list page (7.4.9) end before the item that would take their items past `max_page_bytes`, 8 MiB (9.2), and always hold at least one, but a feed page with `limit=0` (7.4.4), which holds none. A single item is under 1 MiB (a record view is the largest, 921,935 bytes by the `record` part's bound, 10.3), and a batch's items together under 5 MiB, so a page with its other members stays under 8.1 MiB. The other answers aren't paged. At the default limits (9.2) the largest are:
+**Answer sizes.** No answer has a cap of its own; its size follows from the limits on what it carries (Section 9). A paged answer is bounded by a byte budget: a feed page (7.4.4) and a list page (7.4.8, 7.4.9) end before the item that would take their items past `max_page_bytes`, 8 MiB (9.2), and always hold at least one, but a feed page with `limit=0` (7.4.4), which holds none. A single item is under 1 MiB (a record view is the largest, 921,935 bytes by the `record` part's bound, 10.3), and a batch's items together under 5 MiB, so a page with its other members stays under 8.1 MiB. The other answers aren't paged. At the default limits (9.2) the largest are:
 
 | Answer | At most | What bounds it |
 |---|---|---|
@@ -2031,7 +2031,7 @@ What the mark doesn't cover: the writes the count leaves out (The state), each b
 | `GET /v1/{id}/connect` | own app with `lists.read` | 7.4.7 |
 | `DELETE /v1/{id}/connect/{pubky}` | own app with `reply.add` | 7.4.7 |
 | `POST /v1/{id}/ops` | own app, signer | 6.4 |
-| `GET /v1/{id}/claims/{claim_key}` | own app with `claims.read` | 7.4.8 |
+| `GET /v1/{id}/claims/{claim_key}`, `GET /v1/{id}/claims` | own app with `claims.read` | 7.4.8 |
 | `GET /v1/{id}/records/{key}`, `GET /v1/{id}/records` | own app | 7.4.9 |
 | `GET /v1/{id}/directory` | own app, admitted app of another identity | 7.4.10 |
 | `GET /v1/{id}/apps/{app_id}/keys` | that app | 7.4.11 |
@@ -2270,10 +2270,12 @@ A reply grant carries `written_by`, optional `code_hash`, `at` and optional `las
 - **`GET /v1/{id}/connect`** (own app with `lists.read`). Answer `{ "requests": [ { "pubky", "at": time } ], "max_pending": int, "full": bool }`: the requests oldest first, the cap that applies, and whether the list is full, so the app can offer the user to clear it or block senders.
 - **`DELETE /v1/{id}/connect/{pubky}`** (own app with `reply.add`). Answer `{ "declined": pubky }`; `404` when no request is pending from it.
 
-#### 7.4.8 `GET /v1/{id}/claims/{claim_key}`
+#### 7.4.8 `GET /v1/{id}/claims/{claim_key}` and `GET /v1/{id}/claims`
 
 - **Answer:** `{ "claim": claim view (6.8), "entries": [ { "step": int, "seq": int, "op": signed operation, "proof": transition proof } ] }`, an entry's `step` being the claim's step before it, its operation's `expected_step`. A tombstone has no entries. A claim rebuilt from uploads after a provider loss (7.4.14) lists the entries written at the service, before its rebuild and after it: an upload's change is no entry, so their `step`s skip the one each upload took. `404` when the service holds nothing for the claim key.
 - **Readers** check the entries as any operation they read (6.2, 6.5): each is a `claim` operation of this claim key at its `step`, signed by its writer where the reader knows the writer's certificate, and its proof names it, with `step` one more. Each proof is checked with the service key of its own generation, the one its stub names: the key `identity.json` names, for a stub of the generation it names, or the key `identity.json` lists for an earlier generation in `service_keys` (3.3). A proof of the current generation that doesn't verify is misbehaviour. A proof of an earlier generation that can't be checked, because no key is listed for it or it doesn't verify with the listed one, counts as no evidence, whatever other key it verifies with: the reader takes nothing from it, neither a state nor a time, and judges the entry by its signed operation and the claim view alone. The claim's `step` is one more than the last entry's, or later on a claim rebuilt from uploads after a provider loss (7.4.14), whose upload steps have no entry: a reader takes a later `step` only on a claim whose view is `rebuilt`, for an identity whose `identity.json` carries `recovery_from`, which it keeps from then on (10.5). A signed answer that fails these checks is misbehaviour (spec 10.1).
+- **`GET /claims?after=<claim_key>&limit=<n>`** lists the claims the service holds, tombstones included, each as its claim view (6.8) without entries, ordered by the 32 bytes of their keys. `after` is exclusive and compares the same way; `limit` is 1 to 1000, default 1000. A page also ends before a claim view that would take the bytes of its `claims` past `max_page_bytes`, 8 MiB (9.2); its first claim view is shown whatever its size. Answer `{ "claims": [claim view], "seq": int, "next": claim_key | null }`, `seq` and `next` as for `GET /records` (7.4.9). A claim that may be deleted (6.8) isn't listed, whether or not the service has deleted it yet.
+- **Readers of the list** have read all of it at the page whose `next` is `null`. A claim no page shows had none at the service when its place was read, as a `404` says for one. A page is of the generation of the one before it and no older, by its `seq` and its `Dispatch-Head`; otherwise the reader lists again from the start. A page whose claims aren't in order after `after`, or whose `next` isn't the key of its last claim, is misbehaviour (spec 10.1). A claim view without entries proves nothing by itself: a reader that needs a claim's entries, such as for one that isn't finished, reads that claim.
 
 #### 7.4.9 `GET /v1/{id}/records/{key}` and `GET /v1/{id}/records`
 
@@ -2821,8 +2823,8 @@ Spec 6.3. For every kind of state the service keeps, how long it keeps it, which
 | `max_invite_uses` | 100 | the most uses an `invite_code.put` may name (6.2); more is `400` | not yet |
 | `identity_reads_per_min` | 6000 | public reads of `identity.json` (7.4.15) per account per minute, from all sources together: the backstop above the per-source limit | not yet |
 | `identity_reads_per_source_per_min` | 60 | public reads of `identity.json` per network source (an IPv4 address or an IPv6 /64) per account per minute | not yet |
-| `list_page` | 1000 | most records per `GET /records` page (7.4.9) | not yet |
-| `max_page_bytes` | 8388608 | most bytes of the items of one feed page (7.4.4) and of the record views of one `GET /records` page (7.4.9), 8 MiB; a page still holds its first item, or its first batch, whatever its size | not yet |
+| `list_page` | 1000 | most claims per `GET /claims` page (7.4.8) and records per `GET /records` page (7.4.9) | not yet |
+| `max_page_bytes` | 8388608 | most bytes of the items of one feed page (7.4.4), of the claim views of one `GET /claims` page (7.4.8) and of the record views of one `GET /records` page (7.4.9), 8 MiB; a page still holds its first item, or its first batch, whatever its size | not yet |
 | `checkpoint_behind` | 1000 | chain items that may go before the service signs a checkpoint, or with `checkpoint_at_head` chain items added since the last one (7.4.4) | not yet |
 | `retention_per_request` | 1000 | chain stubs one request reads and drops for chain stub retention, oldest first (9.1) | not yet |
 | `chain_retention` | on | sign checkpoints and drop chain stubs by the chain stub row (9.1, 7.4.4); off keeps every stub and signs no checkpoint | not yet |
