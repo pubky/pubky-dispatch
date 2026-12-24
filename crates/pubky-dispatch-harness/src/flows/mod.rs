@@ -447,7 +447,7 @@ pub fn flow_of(call: &Call) -> Option<&'static str> {
         }
         Call::Ops | Call::Feed | Call::GetKeys(_) | Call::GetAllow => Some("join"),
         Call::Append | Call::PutPeers | Call::Directory => Some("messaging"),
-        Call::GetClaim(_) => Some("claim"),
+        Call::GetClaim(_) | Call::ListClaims => Some("claim"),
         Call::Revoke(_) => Some("revocation"),
         Call::Leave(_) => Some("departure"),
         Call::PutHandover | Call::GetHandover => Some("hand-over"),

@@ -907,8 +907,11 @@ impl Signer {
     /// A run that completes erasure returns the resume result. If resume fails with a pending
     /// flow or any error other than a Homeserver error, try to send pending revocations and
     /// return the resume error. Otherwise, continue the routine steps within their limits.
-    /// Store refresh and cursor-save errors return immediately. Otherwise return the first
-    /// routine error, or the deferred Homeserver error if the routine steps succeeded.
+    /// Store refresh and cursor-save errors return immediately. So does the service's answer
+    /// that it holds another account of the identity, a pending revocation's included, or what
+    /// a copy then shows, such as another install that signs (Dispatch spec 12.8). Otherwise
+    /// return the first routine error, or the deferred Homeserver error if the routine steps
+    /// succeeded.
     ///
     /// # Limits
     ///
@@ -941,6 +944,7 @@ impl Signer {
     /// The steps of [`Signer::run_due`], within its budget.
     async fn run_due_steps(&mut self) -> Result<RunDue> {
         let began = self.env.clock.now_ms();
+        self.conflict_judged = false;
         // While a hand-over or a take-over is in progress, only its own step runs: nothing
         // routine is signed, and what is owed stays owed (Dispatch wire 3.12).
         self.refresh().await?;
@@ -965,12 +969,21 @@ impl Signer {
         {
             // A pending revocation still goes to the Dispatch: it signs nothing new, and
             // cutting the app off is the safe step. What it can't send stays pending.
-            let _ = self.revoke_at_dispatch().await;
+            if !self.ends_the_call(error)
+                && let Err(error) = self.revoke_at_dispatch().await
+                && self.ends_the_call(&error)
+            {
+                return Err(error);
+            }
             return resumed.map(|()| self.left);
         }
         // One step's failure holds back no other: the steps after it run all the same, and the
-        // first error is returned once they have.
-        let mut failed = self.complete_removals().await.err();
+        // first error is returned once they have. Only what is about the account every step
+        // asks for ends the run where it is met ([`Signer::ends_the_call`]).
+        let mut failed = match self.complete_removals().await {
+            Err(error) if self.ends_the_call(&error) => return Err(error),
+            removed => removed.err(),
+        };
         // The later steps start only within the run's time, and the next run does the rest,
         // from the step this one didn't start, or from the one after a step that failed, so
         // that one goes last. Past the run's time, a step that had nothing to do passes the
@@ -996,6 +1009,7 @@ impl Signer {
             };
             match did {
                 Ok(did) => worked |= did,
+                Err(error) if self.ends_the_call(&error) => return Err(error),
                 Err(error) => {
                     worked = true;
                     if failed.is_none() {
@@ -1228,6 +1242,7 @@ impl Signer {
                     | Refusal::UnknownScopes { .. }
                     | Refusal::ProtocolRule { .. },
                 )) if self.flow.is_none() => {}
+                Err(error) if error.is_creation_conflict() => return Err(error),
                 // The Dispatch refused it for good, and its flow has ended with the alert: the
                 // next app's renewal goes on, as a refusal for one app doesn't concern another,
                 // and the first refusal is returned once the others are made.

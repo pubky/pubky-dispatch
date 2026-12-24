@@ -1,6 +1,7 @@
 //! `GET /v1/{id}/records/{key}` and `GET /v1/{id}/records` (Dispatch wire 7.4.9): an own app
 //! reads a shared record by key, or lists the current records of a collection, each as a
-//! record view, and only those whose `read_scope` its certificate holds (3.1, 7.5).
+//! record view, and only those whose `read_scope` its certificate holds (3.1, 7.5). The
+//! page of a list is shared with `GET /v1/{id}/claims` (7.4.8, [`ListRead`]).
 
 use std::collections::BTreeMap;
 
@@ -11,7 +12,7 @@ use pubky_dispatch_core::{
 
 use super::{
     AccountOutcome, Answer, PageRead, Service,
-    batch::state::{HeldRecord, record_view},
+    batch::state::{HeldRecord, OpsState, record_view},
     store_error,
 };
 use crate::{
@@ -20,9 +21,9 @@ use crate::{
     store::{AccountTxn, SnapshotRead, StoredRecord},
 };
 
-/// Records read from the snapshot at a time while a page is built: a record view is under
+/// Records or claims read from the snapshot at a time while a page is built: a view is under
 /// 1 MiB (wire 7.1), so a read holds a few tens of MiB at most, whatever the page's `limit`.
-const RECORDS_PER_READ: u64 = 32;
+const VIEWS_PER_READ: u64 = 32;
 
 fn only_apps() -> ApiError {
     ApiError::new(
@@ -37,40 +38,34 @@ fn view_json(record: StoredRecord) -> Result<Vec<u8>, ApiError> {
         .map_err(|_| ApiError::unavailable("7.6: a temporary failure"))
 }
 
-/// The query of a list (wire 7.4.9). Parameters the list doesn't define are ignored, as at
-/// the feed (7.4.4).
+/// Where a list page starts and ends (wire 7.4.8, 7.4.9). Parameters the list doesn't define
+/// are ignored, as at the feed (7.4.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct RecordsQuery {
-    collection: [u8; 32],
-    /// The key the page starts after, as its text.
-    after: Option<String>,
+pub(super) struct PageQuery {
+    /// The key the page starts after.
+    after: Option<[u8; 32]>,
     limit: u64,
 }
 
-impl RecordsQuery {
-    /// Read the query; `max_limit` is `list_page` (9.2), the default and the most `limit`
-    /// may name.
+impl PageQuery {
+    /// Read the query of the list `section` defines; `max_limit` is `list_page` (9.2), the
+    /// default and the most `limit` may name.
     ///
     /// # Errors
     ///
-    /// `400` for a missing or malformed `collection`, a malformed `after`, or a `limit` that
-    /// isn't an integer from 1 to `max_limit`.
+    /// `400` for a malformed `after`, or a `limit` that isn't an integer from 1 to
+    /// `max_limit`.
     pub(super) fn parse(
         query: &BTreeMap<String, String>,
         max_limit: u64,
+        section: &str,
     ) -> Result<Self, ApiError> {
-        let collection = query
-            .get("collection")
-            .ok_or_else(|| ApiError::bad_request("7.4.9: collection is required"))?;
-        let collection = unb64_array::<32>(collection)
-            .map_err(|_| ApiError::bad_request("7.4.9: collection is a collection ID, b64(32)"))?;
-        // A key has one text (wire 1.2), so the one given is the text keys compare with.
         let after = query
             .get("after")
-            .map(|text| unb64_array::<32>(text).map(|key| b64(&key)))
+            .map(|text| unb64_array::<32>(text))
             .transpose()
-            .map_err(|_| ApiError::bad_request("7.4.9: after is a record key, b64(32)"))?;
-        let limit_range = || ApiError::bad_request(format!("7.4.9: limit is 1 to {max_limit}"));
+            .map_err(|_| ApiError::bad_request(format!("{section}: after is a key, b64(32)")))?;
+        let limit_range = || ApiError::bad_request(format!("{section}: limit is 1 to {max_limit}"));
         let limit = match query.get("limit") {
             None => max_limit,
             Some(text) => {
@@ -83,28 +78,104 @@ impl RecordsQuery {
                     .ok_or_else(limit_range)?
             }
         };
-        Ok(Self {
-            collection,
-            after,
-            limit,
-        })
+        Ok(Self { after, limit })
     }
 }
 
-/// A list page taken under the lock, whose records are read after it from the snapshot of
+/// The collection a list of records names, which it must (wire 7.4.9).
+fn collection_of(query: &BTreeMap<String, String>) -> Result<[u8; 32], ApiError> {
+    let collection = query
+        .get("collection")
+        .ok_or_else(|| ApiError::bad_request("7.4.9: collection is required"))?;
+    unb64_array::<32>(collection)
+        .map_err(|_| ApiError::bad_request("7.4.9: collection is a collection ID, b64(32)"))
+}
+
+/// What a list page shows.
+#[derive(Debug)]
+pub(super) enum Listed {
+    /// The records of a collection that the reader may read.
+    Records {
+        collection: [u8; 32],
+        /// The scopes of the reader's certificate, the one its request was checked against:
+        /// the page shows the records whose `read_scope` they hold (3.1).
+        scopes: Vec<String>,
+    },
+    /// The account's claims.
+    Claims {
+        /// The apps as of the request, for the claims' views.
+        apps: Box<OpsState>,
+        /// The time base: a claim that is due by it isn't shown (7.3).
+        base_ms: u64,
+        max_claim_age_ms: u64,
+        /// The service time the views are of.
+        time_ms: u64,
+    },
+}
+
+impl Listed {
+    /// The member of the answer that holds the views.
+    fn member(&self) -> &'static str {
+        match self {
+            Self::Records { .. } => "records",
+            Self::Claims { .. } => "claims",
+        }
+    }
+
+    /// Up to `want` keys after `after`, in the list's order, each with its view as JSON.
+    async fn read(
+        &self,
+        snapshot: &mut SnapshotRead,
+        after: Option<&[u8; 32]>,
+        want: u64,
+    ) -> Result<Vec<([u8; 32], Vec<u8>)>, ApiError> {
+        match self {
+            Self::Records { collection, scopes } => {
+                // A key has one text (wire 1.2), the one keys compare by.
+                let after = after.map(|key| b64(key)).unwrap_or_default();
+                snapshot
+                    .readable_records(collection, scopes, &after, want)
+                    .await
+                    .map_err(|e| store_error(&e))?
+                    .into_iter()
+                    .map(|record| Ok((record.state.key, view_json(record)?)))
+                    .collect()
+            }
+            Self::Claims {
+                apps,
+                base_ms,
+                max_claim_age_ms,
+                time_ms,
+            } => {
+                let current = |app: &[u8; 16]| apps.is_served(app);
+                snapshot
+                    .claims_after(after, *base_ms, *max_claim_age_ms, want)
+                    .await
+                    .map_err(|e| store_error(&e))?
+                    .into_iter()
+                    .map(|(key, claim)| {
+                        serde_json::to_vec(&claim.view(&key, *time_ms, &current).to_value())
+                            .map(|view| (key, view))
+                            .map_err(|_| ApiError::unavailable("7.6: a temporary failure"))
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+/// A list page taken under the lock, whose views are read after it from the snapshot of
 /// the state under it, so a long page holds no lock other requests wait for.
 #[derive(Debug)]
-pub(super) struct RecordsRead {
+pub(super) struct ListRead {
     snapshot: SnapshotRead,
-    query: RecordsQuery,
-    /// The scopes of the reader's certificate, the one its request was checked against:
-    /// the page shows the records whose `read_scope` they hold (3.1).
-    scopes: Vec<String>,
+    query: PageQuery,
+    listed: Listed,
     /// `max_page_bytes` (9.2).
     budget: u64,
 }
 
-/// A page, built in key order from the records the reader may read: it ends after `limit`
+/// A page, built in key order from what the reader may read: it ends after `limit`
 /// views, or before a view that would take the bytes of its views past the budget, its
 /// first view shown whatever its size.
 #[derive(Debug, Default)]
@@ -112,7 +183,7 @@ struct Page {
     views: Vec<Vec<u8>>,
     bytes: u64,
     last: Option<[u8; 32]>,
-    /// The limit or the budget ended it, with a record left after it.
+    /// The limit or the budget ended it, with a view left after it.
     cut: bool,
 }
 
@@ -131,10 +202,10 @@ impl Page {
         true
     }
 
-    /// `{ "records": [...], "seq": int, "next": key | null }`: `next` is the last key of a
-    /// page with more after it.
-    fn body(self, seq: u64) -> Vec<u8> {
-        let mut out = b"{\"records\":[".to_vec();
+    /// `{ member: [...], "seq": int, "next": key | null }`: `next` is the last key of a page
+    /// with more after it.
+    fn body(self, member: &str, seq: u64) -> Vec<u8> {
+        let mut out = format!("{{\"{member}\":[").into_bytes();
         for (i, view) in self.views.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
@@ -193,9 +264,7 @@ impl Service {
     }
 
     /// `GET /v1/{id}/records?collection=&after=&limit=` (Dispatch wire 7.4.9) under the lock,
-    /// for the own app `reader`. The page is read after the lock ([`Service::records_body`])
-    /// from the snapshot this transaction exports under it: every write to the records takes
-    /// the account's lock, so the page is the state at the request's stamped service time.
+    /// for the own app `reader`.
     pub(super) async fn list_records(
         &self,
         txn: &mut AccountTxn,
@@ -204,54 +273,67 @@ impl Service {
         query: &BTreeMap<String, String>,
     ) -> Result<AccountOutcome, ApiError> {
         let reader = reader.ok_or_else(only_apps)?;
-        let query = RecordsQuery::parse(query, self.limits.list_page)?;
+        let listed = Listed::Records {
+            collection: collection_of(query)?,
+            scopes: reader.scopes().to_vec(),
+        };
+        let query = PageQuery::parse(query, self.limits.list_page, "7.4.9")?;
+        self.list(txn, signer, query, listed).await
+    }
+
+    /// The page `query` asks of `listed`, read after the lock ([`Service::list_body`]) from
+    /// the snapshot this transaction exports under it: every write to the records and claims
+    /// takes the account's lock, so the page is the state at the request's stamped service
+    /// time.
+    pub(super) async fn list(
+        &self,
+        txn: &mut AccountTxn,
+        signer: &ServiceSigner,
+        query: PageQuery,
+        listed: Listed,
+    ) -> Result<AccountOutcome, ApiError> {
         let head = self
             .head(txn, signer)
             .await
             .ok_or_else(|| ApiError::unavailable("7.6: a temporary failure"))?;
         let snapshot = txn.snapshot_read().map_err(|e| store_error(&e))?;
         Ok(AccountOutcome::page(
-            PageRead::Records(RecordsRead {
+            PageRead::List(ListRead {
                 snapshot,
                 query,
-                scopes: reader.scopes().to_vec(),
+                listed,
                 budget: self.limits.max_page_bytes,
             }),
             head,
         ))
     }
 
-    /// The page of `read` (Dispatch wire 7.4.9): the current records of its collection the
-    /// reader may read, deleted ones left out, by the text of their keys after `after`; and
-    /// `seq`, the newest `seq` in the snapshot the page is read from.
-    pub(super) async fn records_body(read: RecordsRead) -> Result<Vec<u8>, ApiError> {
-        let RecordsRead {
+    /// The page of `read` (Dispatch wire 7.4.8, 7.4.9): what it lists after its `after`, in key
+    /// order, deleted records and claims that are due left out; and `seq`, the newest `seq` in
+    /// the snapshot the page is read from.
+    pub(super) async fn list_body(read: ListRead) -> Result<Vec<u8>, ApiError> {
+        let ListRead {
             mut snapshot,
             query,
-            scopes,
+            listed,
             budget,
         } = read;
         snapshot.start().await;
-        let fail = |e: &crate::store::StoreError| store_error(e);
-        let mut after = query.after.unwrap_or_default();
+        let mut after = query.after;
         let mut page = Page::default();
         'page: loop {
             let taken = u64::try_from(page.views.len()).unwrap_or(u64::MAX);
-            // One past the limit, so a full page knows whether a record follows it.
+            // One past the limit, so a full page knows whether a view follows it.
             let want = query
                 .limit
                 .saturating_sub(taken)
                 .saturating_add(1)
-                .min(RECORDS_PER_READ);
-            let records = snapshot
-                .readable_records(&query.collection, &scopes, &after, want)
-                .await
-                .map_err(|e| fail(&e))?;
-            let read = u64::try_from(records.len()).unwrap_or(u64::MAX);
-            for record in records {
-                let key = record.state.key;
-                after = b64(&key);
-                if !page.take(key, view_json(record)?, query.limit, budget) {
+                .min(VIEWS_PER_READ);
+            let views = listed.read(&mut snapshot, after.as_ref(), want).await?;
+            let read = u64::try_from(views.len()).unwrap_or(u64::MAX);
+            for (key, view) in views {
+                after = Some(key);
+                if !page.take(key, view, query.limit, budget) {
                     break 'page;
                 }
             }
@@ -259,9 +341,9 @@ impl Service {
                 break;
             }
         }
-        let seq = snapshot.last_seq().await.map_err(|e| fail(&e))?;
-        snapshot.finish().await.map_err(|e| fail(&e))?;
-        Ok(page.body(seq))
+        let seq = snapshot.last_seq().await.map_err(|e| store_error(&e))?;
+        snapshot.finish().await.map_err(|e| store_error(&e))?;
+        Ok(page.body(listed.member(), seq))
     }
 }
 
@@ -279,33 +361,27 @@ mod tests {
     #[test]
     fn test_records_query_bounds() {
         let collection = b64(&[7; 32]);
-        let parsed = RecordsQuery::parse(&query(&[("collection", &collection)]), 1000)
-            .expect("collection alone");
-        assert_eq!(parsed.limit, 1000);
-        assert_eq!(parsed.after, None);
-        let after = b64(&[9; 32]);
-        let parsed = RecordsQuery::parse(
-            &query(&[
-                ("collection", &collection),
-                ("after", &after),
-                ("limit", "1"),
-            ]),
-            1000,
-        )
-        .expect("every parameter");
         assert_eq!(
-            (parsed.after.as_deref(), parsed.limit),
-            (Some(after.as_str()), 1)
+            collection_of(&query(&[("collection", &collection)])).expect("collection"),
+            [7; 32]
         );
+        for bad in [query(&[]), query(&[("collection", "not-a-key")])] {
+            let refused = collection_of(&bad).expect_err("refused");
+            assert_eq!(refused.code, ErrorCode::BadRequest, "{bad:?}");
+        }
+        let parsed = PageQuery::parse(&query(&[]), 1000, "7.4.9").expect("no parameter");
+        assert_eq!((parsed.after, parsed.limit), (None, 1000));
+        let after = b64(&[9; 32]);
+        let parsed = PageQuery::parse(&query(&[("after", &after), ("limit", "1")]), 1000, "7.4.9")
+            .expect("every parameter");
+        assert_eq!((parsed.after, parsed.limit), (Some([9; 32]), 1));
         for bad in [
-            query(&[]),
-            query(&[("collection", "not-a-key")]),
-            query(&[("collection", &collection), ("after", "")]),
-            query(&[("collection", &collection), ("limit", "0")]),
-            query(&[("collection", &collection), ("limit", "1001")]),
-            query(&[("collection", &collection), ("limit", "+5")]),
+            query(&[("after", "")]),
+            query(&[("limit", "0")]),
+            query(&[("limit", "1001")]),
+            query(&[("limit", "+5")]),
         ] {
-            let refused = RecordsQuery::parse(&bad, 1000).expect_err("refused");
+            let refused = PageQuery::parse(&bad, 1000, "7.4.9").expect_err("refused");
             assert_eq!(refused.code, ErrorCode::BadRequest, "{bad:?}");
         }
     }
@@ -317,7 +393,7 @@ mod tests {
         assert!(page.take([1; 32], vec![b'x'; 10], 5, 4));
         assert!(!page.take([2; 32], vec![b'x'; 1], 5, 4));
         assert_eq!(page.views.len(), 1);
-        let body = String::from_utf8(page.body(3)).expect("utf-8");
+        let body = String::from_utf8(page.body("records", 3)).expect("utf-8");
         assert_eq!(
             body,
             format!(
@@ -334,7 +410,7 @@ mod tests {
         // A page that ran out of records has no next.
         let mut page = Page::default();
         assert!(page.take([1; 32], b"{}".to_vec(), 2, 100));
-        let body = String::from_utf8(page.body(0)).expect("utf-8");
-        assert_eq!(body, "{\"records\":[{}],\"seq\":0,\"next\":null}");
+        let body = String::from_utf8(page.body("claims", 0)).expect("utf-8");
+        assert_eq!(body, "{\"claims\":[{}],\"seq\":0,\"next\":null}");
     }
 }
