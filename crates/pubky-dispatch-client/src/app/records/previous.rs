@@ -11,7 +11,7 @@ use super::{
     store_corrupt,
 };
 use crate::app::state::{SCAN_PAGE, decode, key};
-use crate::app::{AppError, uploaded};
+use crate::app::{AppError, ProtocolSet, uploaded};
 use crate::store::StateStore;
 
 /// Each stored record may be several MiB: hold one at a time, of the collection `members`
@@ -21,7 +21,7 @@ pub(in crate::app) fn records<'a>(
     ns: &'a str,
     selected: &'a AppCert,
     naming: &'a pubky_dispatch_core::ident::NamingKey,
-    owner: &'a str,
+    (owner, protocols): (&'a str, &'a ProtocolSet),
     members: Vec<Collection>,
 ) -> impl Iterator<Item = Result<SharedRecord, AppError>> + 'a {
     let index = members
@@ -72,7 +72,7 @@ pub(in crate::app) fn records<'a>(
                     &key,
                     decode(&value)?,
                     (installed, selected),
-                    naming,
+                    (naming, protocols),
                     &members,
                 )
             });
@@ -125,9 +125,9 @@ fn read(
     store: &dyn StateStore,
     ns: &str,
     key: &[u8; 32],
-    live_permanent: bool,
+    live: bool,
     (installed, selected): (&AppCert, &AppCert),
-    naming: &pubky_dispatch_core::ident::NamingKey,
+    (naming, protocols): (&pubky_dispatch_core::ident::NamingKey, &ProtocolSet),
     members: &[Collection],
 ) -> Result<Option<SharedRecord>, AppError> {
     let bytes = store
@@ -135,7 +135,7 @@ fn read(
         .ok_or_else(store_corrupt)?;
     let held: HeldRecord = decode(&bytes)?;
     for member in members {
-        held.check_index(&member.name, live_permanent)?;
+        held.check_index(&member.name, live)?;
     }
     let scope = &held.policy.read_scope;
     if !installed.holds_scope(scope) || !selected.holds_scope(scope) {
@@ -183,5 +183,5 @@ fn read(
     let divergent = store
         .get(ns, uploaded::divergent_key(key).as_bytes())?
         .is_some();
-    Ok(Some(held.shared(key, divergent)))
+    Ok(Some(held.shared(key, divergent, protocols)))
 }
