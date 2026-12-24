@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use pubky_dispatch_core::claims::{Basis, ClaimStatus, RECONCILIATION_MS};
+use pubky_dispatch_core::claims::{Basis, ClaimStatus, ClaimView, Outcome, RECONCILIATION_MS};
 use pubky_dispatch_core::enc::{b64, unb64_array};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
@@ -513,4 +513,161 @@ async fn test_claim_list_page_out_of_order_is_refused() {
     assert!(ok(None, &other), "{}", b64(&other.claims[0].claim_key));
     other.claims.swap(0, 1);
     assert!(!ok(None, &other), "out of order");
+}
+
+/// Past its time budget the call asks for no other page and reads no claim, and names only what
+/// it learned: a claim it didn't reach isn't one nobody wrote.
+#[tokio::test]
+async fn test_claim_list_stops_at_its_time_budget() {
+    for page_bytes in [Some(1), None] {
+        let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+        leave(&w, &w.dispatch, &phone, 2, Wrote::Done, DEADLINE);
+        leave(&w, &w.dispatch, &phone, 3, Wrote::Open, DEADLINE);
+        if let Some(bytes) = page_bytes {
+            w.dispatch.lock().max_page_bytes = bytes;
+        }
+        app.refresh_identity().await.unwrap();
+        let budget = std::mem::replace(&mut app.config.call_budget_ms, 0);
+        let asked = [1, 2, 3].map(|key| [key; 32]);
+        let from = router.log().len();
+        let found = app.read_claims(&asked).await.unwrap();
+        assert_eq!(reads(&router, from), (1, 0));
+        assert!(matches!(found[&[2; 32]], ClaimLookup::Found { .. }));
+        assert_eq!(found.get(&[3; 32]), None, "shown unfinished, or not shown");
+        // Only a list read to its end says that nobody wrote a claim.
+        let nobody = page_bytes.is_none().then_some(&ClaimLookup::Absent);
+        assert_eq!(found.get(&[1; 32]), nobody);
+        app.config.call_budget_ms = budget;
+        assert_eq!(app.read_claims(&asked).await.unwrap().len(), 3);
+    }
+}
+
+/// The claims asked for are read before the others the app keeps evidence of.
+#[tokio::test]
+async fn test_claim_list_reads_the_claims_asked_for_first() {
+    let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+    for key in [2, 3] {
+        leave(&w, &w.dispatch, &phone, key, Wrote::Open, DEADLINE);
+    }
+    app.refresh_identity().await.unwrap();
+    app.read_claim(&[2; 32]).await.unwrap().unwrap();
+    let from = router.log().len();
+    assert_eq!(app.read_claims(&[[3; 32]]).await.unwrap().len(), 2);
+    let log = router.log();
+    let place = |key: u8| {
+        let path = format!("/claims/{}", b64(&[key; 32]));
+        log[from..].iter().position(|line| line.contains(&path))
+    };
+    assert!(place(3).unwrap() < place(2).unwrap());
+}
+
+/// The head a page came with is kept with what was taken from the page, also where a later page
+/// ends the call: a restart forgets neither.
+#[tokio::test]
+async fn test_claim_list_keeps_the_head_of_each_page() {
+    let older = |at| Fault::Head {
+        path: "claims?after".into(),
+        at: Some(at),
+        forked: false,
+    };
+    let unavailable = |_| Fault::Error {
+        path: "claims?after".into(),
+        code: ErrorCode::Unavailable,
+        current: json!(null),
+    };
+    let faults: [Option<&dyn Fn(u64) -> Fault>; 3] = [None, Some(&older), Some(&unavailable)];
+    for fault in faults {
+        let store = Arc::new(MemoryStore::new());
+        let (w, router, mut app, phone) =
+            wallet_and_phone(Arc::clone(&store) as Arc<dyn StateStore>).await;
+        app.receive(None).await.unwrap();
+        for key in [2, 3] {
+            leave(&w, &w.dispatch, &phone, key, Wrote::Done, DEADLINE);
+        }
+        let newest = |app: &App| app.state.chain.as_ref().unwrap().newest.unwrap().seq;
+        let (before, tip) = (newest(&app), w.dispatch.lock().seq);
+        assert!(before < tip);
+        w.dispatch.lock().max_page_bytes = 1;
+        if let Some(fault) = fault {
+            w.dispatch.fail_next(fault(tip - 1));
+        }
+        let read = app.read_claims(&[[2; 32], [3; 32]]).await;
+        assert_eq!(read.is_ok(), fault.is_none(), "{read:?}");
+        let me = app.app_id();
+        drop(app);
+        let env = router.env(&w, store as Arc<dyn StateStore>);
+        let app = App::load(env, w.protocol.clone(), World::config(), me)
+            .await
+            .unwrap();
+        assert!(app.claim_evidence(&[2; 32]).await.unwrap().is_some());
+        assert_eq!(newest(&app), tip);
+    }
+}
+
+/// A tombstone is a finished claim's (Dispatch wire 6.8): one of any other is a rollback, in the
+/// list and in a read of the claim.
+#[tokio::test]
+async fn test_claim_list_refuses_a_tombstone_of_an_unfinished_claim() {
+    let (w, _, app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+    leave(&w, &w.dispatch, &phone, 2, Wrote::Done, DEADLINE);
+    leave(&w, &w.dispatch, &phone, 3, Wrote::Failed, DEADLINE);
+    let page = app.client.claims(None, None).await.unwrap();
+    check_claim_page(None, &page).unwrap();
+    let refused = |claim: usize, change: &dyn Fn(&mut ClaimView)| {
+        let mut other = page.clone();
+        other.claims[claim].tombstone = true;
+        change(&mut other.claims[claim]);
+        check_claim_page(None, &other).unwrap_err();
+    };
+    refused(1, &|_| ());
+    refused(1, &|view| view.status = ClaimStatus::Settled);
+    refused(0, &|view| view.status = ClaimStatus::Attempting);
+    refused(0, &|view| view.attempts.clear());
+    refused(0, &|view| view.attempts[0].outcome = Outcome::Unknown);
+    refused(0, &|view| view.owner = Some([9; 16]));
+    refused(0, &|view| view.attempt_id = Some([9; 16]));
+    refused(0, &|view| view.next_possibly_duplicate = true);
+
+    for list in [true, false] {
+        let (w, _, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+        leave(&w, &w.dispatch, &phone, 2, Wrote::Open, DEADLINE);
+        app.refresh_identity().await.unwrap();
+        let page = app.client.claims(None, None).await.unwrap();
+        let mut view = page.claims[0].to_value();
+        view["tombstone"] = json!(true);
+        let (path, member, value) = if list {
+            ("/claims", "claims", json!([view]))
+        } else {
+            ("/claims/", "claim", view)
+        };
+        w.dispatch.fail_next(Fault::Replace {
+            path: path.into(),
+            member: member.into(),
+            value,
+        });
+        let error = if list {
+            app.read_claims(&[[2; 32]]).await.unwrap_err()
+        } else {
+            app.read_claim(&[2; 32]).await.unwrap_err()
+        };
+        assert!(
+            matches!(error, AppError::Alarm(Alarm::Rollback { .. })),
+            "{list}: {error:?}"
+        );
+        assert!(app.claim_evidence(&[2; 32]).await.unwrap().is_none());
+    }
+}
+
+/// A page that doesn't say whether another follows isn't the last one.
+#[tokio::test]
+async fn test_claim_list_page_without_next_is_refused() {
+    let (w, _, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+    leave(&w, &w.dispatch, &phone, 2, Wrote::Done, DEADLINE);
+    w.dispatch.fail_next(Fault::LeaveOut {
+        path: "/claims".into(),
+        member: "next".into(),
+    });
+    app.read_claims(&[[2; 32]]).await.unwrap_err();
+    assert_eq!(app.alarm(), None);
+    assert_eq!(app.read_claims(&[[2; 32]]).await.unwrap().len(), 1);
 }

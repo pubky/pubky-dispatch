@@ -582,7 +582,7 @@ impl ClaimPage {
         Ok(Self {
             claims: o.required_each("claims", |view| ClaimView::from_value(view).ok())?,
             seq: o.u64("seq")?,
-            next: o.opt_b64n("next")?,
+            next: o.nullable_b64n("next")?,
             head,
         })
     }

@@ -745,7 +745,8 @@ fn deletable_from(view: &ClaimView, last_entry: Option<u64>) -> Option<u64> {
 
 /// Whether the claims of `page` come after `after`, the key it was asked for after, in the
 /// order of their keys, the last one its `next` where it has one (Dispatch wire 7.4.8): so a
-/// listing gets on with each page. `Err` names the contradiction.
+/// listing gets on with each page; and whether each is a tombstone only as a finished claim is
+/// ([`check_tombstone`]). `Err` names the contradiction.
 pub(super) fn check_claim_page(
     after: Option<[u8; 32]>,
     page: &ClaimPage,
@@ -756,9 +757,25 @@ pub(super) fn check_claim_page(
             return Err("Dispatch wire 7.4.8: a page of claims out of order");
         }
         last = Some(view.claim_key);
+        check_tombstone(view)?;
     }
     if page.next.is_some() && (page.claims.is_empty() || page.next != last) {
         return Err("Dispatch wire 7.4.8: a page of claims whose next isn't its last claim");
+    }
+    Ok(())
+}
+
+/// Whether `view`, if it is a tombstone, is one of a finished claim: SETTLED by a `done`, with
+/// every attempt `done` or `failed`, none current and no next one (Dispatch wire 6.8). `Err`
+/// names the contradiction.
+fn check_tombstone(view: &ClaimView) -> Result<(), &'static str> {
+    let compacted = finished(view)
+        && view.attempts.iter().any(|a| a.outcome == Outcome::Done)
+        && view.owner.is_none()
+        && view.attempt_id.is_none()
+        && !view.next_possibly_duplicate;
+    if view.tombstone && !compacted {
+        return Err("Dispatch wire 6.8: a tombstone of a claim that isn't finished");
     }
     Ok(())
 }
@@ -1230,7 +1247,7 @@ impl App {
     /// 7.4.8), then one by one what the list can't answer for. It is for an app that needs the
     /// state of many claims at once, as after a restore (Dispatch spec 12.4 step 2).
     ///
-    /// The map holds a lookup for each of those claims, and the app keeps what it learned, as
+    /// The map holds a lookup for each claim it read, and the app keeps what it learned, as
     /// if [`Self::read_claim_with_evidence`] had read each. A tombstone is taken from the
     /// list. A claim the list shows unfinished is read with `GET /claims/{claim_key}`, for its
     /// entries; so is one the app keeps evidence of that the list doesn't show, to check that
@@ -1238,14 +1255,18 @@ impl App {
     /// [`ClaimLookup::Absent`]. Nothing is kept of any other claim the list shows: it may be
     /// another protocol's.
     ///
-    /// Nothing is returned unless every page and claim was read. What was read before a
+    /// The call is bounded: once it asked for one page, it starts no request past its time
+    /// budget ([`super::AppConfig::call_budget_ms`]), and it reads the claims of `claim_keys`
+    /// one by one before the others. **A claim of `claim_keys` the map lacks wasn't reached,**
+    /// which says nothing about it: read it with [`Self::read_claim`]. What was read before a
     /// failure stays kept, and the next call starts again at the first page.
     ///
     /// # Errors
     ///
-    /// As [`Self::read_claim`]; a rollback also for a page whose head contradicts the chain or
-    /// whose claims aren't in order; [`Refusal::NotNow`] for a page of another generation than
-    /// the one the app follows, or older than the page before it: call again.
+    /// As [`Self::read_claim`]; a rollback also for a page whose head contradicts the chain,
+    /// whose claims aren't in order or that shows as a tombstone a claim that isn't finished;
+    /// [`Refusal::NotNow`] for a page of another generation than the one the app follows, or
+    /// older than the page before it: call again.
     pub async fn read_claims(
         &mut self,
         claim_keys: &[[u8; 32]],
@@ -1259,10 +1280,9 @@ impl App {
     ) -> Result<BTreeMap<[u8; 32], ClaimLookup>, AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
-        let mut found: BTreeMap<_, _> = claim_keys
-            .iter()
-            .map(|claim_key| (*claim_key, ClaimLookup::Absent))
-            .collect();
+        let budget = self.begin_budget();
+        let asked: BTreeSet<_> = claim_keys.iter().copied().collect();
+        let mut found = BTreeMap::new();
         // What is read one by one: the claims the app keeps evidence of, but for those the
         // list shows finished, and the claims it shows unfinished.
         let mut singly = BTreeSet::new();
@@ -1271,35 +1291,47 @@ impl App {
                 .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
             singly.insert(claim_key);
         }
-        if found.is_empty() && singly.is_empty() {
+        if asked.is_empty() && singly.is_empty() {
             return Ok(found);
         }
         let mut before: Option<ClaimPage> = None;
         loop {
+            if before.is_some() && self.spent(&budget) {
+                return Ok(found);
+            }
             let after = before.as_ref().and_then(|page| page.next);
             let result = self.client.claims(after.as_ref(), None).await;
             let page = self.take(result).await?;
             let followed = page.head.generation == self.state.meta.generation;
-            if followed && let Err(alarm) = self.note_answer_head(page.head, &[]) {
-                return Err(self.raise(alarm).await);
+            let mut tx = self.tx()?;
+            if followed {
+                if let Err(alarm) = self.note_answer_head(page.head, &[]) {
+                    return Err(self.raise(alarm).await);
+                }
+                // Before anything taken from the page can be kept without the head it came
+                // with (Dispatch spec 10.1).
+                if let Some(chain) = self.state.chain.as_mut() {
+                    chain.write(&mut tx)?;
+                }
             }
             let older = before
                 .as_ref()
                 .is_some_and(|before| page.head.seq < before.head.seq || page.seq < before.seq);
             if !followed || older {
+                self.commit(tx).await?;
                 return Err(Refusal::NotNow(
                     "a page of claims isn't of the state the ones before it are of".into(),
                 )
                 .into());
             }
             if let Err(reason) = check_claim_page(after, &page) {
+                self.commit(tx).await?;
                 let reason = reason.into();
                 return Err(self.raise(Alarm::Rollback { reason }).await);
             }
-            let mut tx = self.tx()?;
             for view in &page.claims {
                 let claim_key = view.claim_key;
-                if !found.contains_key(&claim_key) && !singly.contains(&claim_key) {
+                if !asked.contains(&claim_key) && !singly.contains(&claim_key) {
                     continue;
                 }
                 if !view.tombstone {
@@ -1322,17 +1354,24 @@ impl App {
                 let entries = Vec::new();
                 found.insert(claim_key, ClaimLookup::Found { read, entries });
             }
-            if !tx.is_empty() {
-                self.commit(tx).await?;
-            }
+            self.commit(tx).await?;
             if page.next.is_none() {
                 break;
             }
             before = Some(page);
         }
-        for claim_key in singly {
-            let lookup = self.read_claim_inner(&claim_key).await?;
-            found.insert(claim_key, lookup);
+        for claim_key in &asked {
+            if !found.contains_key(claim_key) && !singly.contains(claim_key) {
+                found.insert(*claim_key, ClaimLookup::Absent);
+            }
+        }
+        let (first, others): (Vec<_>, Vec<_>) = singly.iter().partition(|key| asked.contains(*key));
+        for claim_key in first.into_iter().chain(others) {
+            if self.spent(&budget) {
+                break;
+            }
+            let lookup = self.read_claim_inner(claim_key).await?;
+            found.insert(*claim_key, lookup);
         }
         Ok(found)
     }
@@ -1428,6 +1467,9 @@ impl App {
         let generation = self.state.meta.generation;
         if answer.claim.claim_key != *claim_key {
             return Ok(Err("Dispatch wire 7.4.8: a claim of another key".into()));
+        }
+        if let Err(reason) = check_tombstone(&answer.claim) {
+            return Ok(Err(reason.into()));
         }
         let mut entries = Vec::new();
         let mut next = None;
