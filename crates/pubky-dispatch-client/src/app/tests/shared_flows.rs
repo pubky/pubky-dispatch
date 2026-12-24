@@ -34,6 +34,7 @@ use crate::testing::{Fault, PeerDispatch, Router};
 use crate::transport::Transport;
 
 pub(super) mod collection_index;
+mod kept_copies;
 mod seen_marks;
 
 const HOUR: u64 = 3_600_000;
@@ -76,6 +77,8 @@ pub(crate) struct ItemsProtocol {
     pub(crate) refuses_deletes: std::sync::atomic::AtomicBool,
     /// Whether the protocol forbids deleting records in its collections altogether.
     pub(crate) forbids_deletes: std::sync::atomic::AtomicBool,
+    /// Whether the finished records of the protocol's collections move to history files.
+    pub(crate) has_history: std::sync::atomic::AtomicBool,
     /// An item no write may hold, seen or not: a check of the protocol's own that a first
     /// write fails too.
     pub(crate) forbidden: std::sync::Mutex<Option<String>>,
@@ -283,6 +286,16 @@ impl Protocol for ItemsProtocol {
             && self
                 .end_mark_at_delete
                 .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn history_of(&self, _: &str, _: &Policy) -> Option<crate::app::History> {
+        let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+        self.has_history
+            .load(std::sync::atomic::Ordering::SeqCst)
+            .then(|| crate::app::History {
+                record: RecordTarget::new(Collection::new("sample.history", policy), b""),
+                folder: "/priv/sample/history/".into(),
+            })
     }
 
     fn delete_forbidden(&self, collection: &str) -> bool {
@@ -24624,13 +24637,25 @@ async fn test_records_written_in_a_dropped_part_of_the_feed_are_listed() {
 
 #[tokio::test]
 async fn test_delete_forbidden_alarms_only_on_proved_delete_without_delete_scope() {
+    Box::pin(alarms_only_on_proved_delete_without_delete_scope(false)).await;
+}
+
+#[tokio::test]
+async fn test_moved_record_alarms_only_on_proved_delete_without_delete_scope() {
+    Box::pin(alarms_only_on_proved_delete_without_delete_scope(true)).await;
+}
+
+/// In a collection whose deletes the protocol forbids, or one whose finished records move to
+/// history files (`history`).
+async fn alarms_only_on_proved_delete_without_delete_scope(history: bool) {
     use std::sync::atomic::Ordering::SeqCst;
 
     let (s, _creator, reader, target) = Box::pin(delete_scoped_record()).await;
     let key = reader.record_key(&target).unwrap();
     let reader_protocol = Arc::new(ItemsProtocol::default());
     *reader_protocol.collections.lock().unwrap() = Some(vec![target.collection.clone()]);
-    reader_protocol.forbids_deletes.store(true, SeqCst);
+    reader_protocol.forbids_deletes.store(!history, SeqCst);
+    reader_protocol.has_history.store(history, SeqCst);
     let mut guarded = App::join(
         s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
         reader_protocol,
@@ -24764,6 +24789,17 @@ async fn test_delete_forbidden_alarms_only_on_proved_delete_without_delete_scope
 
 #[tokio::test]
 async fn test_delete_forbidden_alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope() {
+    Box::pin(alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope(false)).await;
+}
+
+#[tokio::test]
+async fn test_moved_record_alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope() {
+    Box::pin(alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope(true)).await;
+}
+
+/// In a collection whose deletes the protocol forbids, or one whose finished records move to
+/// history files (`history`).
+async fn alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope(history: bool) {
     use std::sync::atomic::Ordering::SeqCst;
 
     let (s, creator, _reader, target) = Box::pin(delete_scoped_record()).await;
@@ -24771,7 +24807,8 @@ async fn test_delete_forbidden_alarms_when_view_cert_is_closed_renewal_that_drop
     let original_cert = creator.cert().clone();
     let reader_protocol = Arc::new(ItemsProtocol::default());
     *reader_protocol.collections.lock().unwrap() = Some(vec![target.collection.clone()]);
-    reader_protocol.forbids_deletes.store(true, SeqCst);
+    reader_protocol.forbids_deletes.store(!history, SeqCst);
+    reader_protocol.has_history.store(history, SeqCst);
     let mut guarded = App::join(
         s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
         reader_protocol,

@@ -312,6 +312,8 @@ struct Entry {
 /// The read in progress: the writes since the last commit and where the cursor is held.
 struct Read {
     tx: Tx,
+    /// The cursor the service held for this app when it gave the page being handled.
+    held_cursor: Option<u64>,
     admission_declined: BTreeSet<u64>,
     /// The lowest `seq` held in this read (held entries, or entries retried next read).
     blocked: Option<u64>,
@@ -363,6 +365,7 @@ impl Read {
     fn new(tx: Tx, blocked: Option<u64>) -> Self {
         Self {
             tx,
+            held_cursor: None,
             admission_declined: BTreeSet::new(),
             blocked,
             epoch_rose: false,
@@ -1228,6 +1231,7 @@ impl App {
         // The cursor the service holds, before anything of the page is processed, and not
         // a frozen service's (Dispatch spec 8.3, 12.4).
         let compared = self.compare_held_cursor(page.cursor).await?;
+        read.held_cursor = Some(page.cursor);
         if self.state.restore_cursor.is_some() || self.state.device.multi_device {
             self.note_put_backs_passed(page.cursor).await?;
         }
@@ -2096,7 +2100,8 @@ impl App {
                     &fetched,
                     read.tx.pending_local(),
                     read.tx.pending_writes(),
-                );
+                )
+                .on_page(read.held_cursor.filter(|_| entry.stored.is_none()));
                 let outcome = protocol.receive(&message, &mut cx);
                 (outcome, cx.into_writes())
             };
