@@ -393,6 +393,22 @@ async fn test_lanes_call_waits_for_its_own_message_alone() {
     }
 }
 
+/// The contact of a message a call sends by itself needs no free place, but takes one: a flush
+/// has that many fewer contacts asked meanwhile.
+#[tokio::test]
+async fn test_lanes_contact_of_a_message_sent_by_itself_takes_a_place() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let to: Vec<_> = (0..PEERS_ASKED_AT_ONCE + 2)
+        .map(|n| Contact::new(&s, &format!("contact-{n}")).pubky)
+        .collect();
+    let ids = queue_to(&s, &mut app, &to).await;
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    let _open = lane_after(&mut app, &to[0], 0).await;
+    app.flush_outbox_apart().await.unwrap();
+    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE - 1);
+}
+
 /// While a lane works through what a flush noted, a message sent by itself goes right after the
 /// one being tried, whether it is new or was due there already. Two of them go in the order of
 /// the calls.

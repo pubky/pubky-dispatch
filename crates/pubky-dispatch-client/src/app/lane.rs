@@ -187,9 +187,7 @@ impl Lanes {
     pub(super) fn to_open(&self, now: u64) -> Vec<([u8; 32], bool)> {
         let places = |unreached| {
             let due = self.due.iter();
-            let taken = due.filter(|(to, due)| {
-                due.now.is_empty() && due.unreached == unreached && self.is_open(to, now)
-            });
+            let taken = due.filter(|(to, due)| due.unreached == unreached && self.is_open(to, now));
             PEERS_ASKED_AT_ONCE.saturating_sub(taken.count())
         };
         let (mut others, mut unreached) = (places(false), places(true));
