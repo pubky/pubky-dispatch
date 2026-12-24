@@ -1562,10 +1562,11 @@ async fn test_own_record_leave_of_a_paused_app_ends_on_its_device() {
         assert_eq!(refused, Err(AppError::Refused(Refusal::Paused)));
     }
     let requests = transport.requests().len();
-    assert_eq!(app.leave(now).await.unwrap(), LeaveReport::Done);
+    assert_eq!(app.leave(now).await.unwrap(), LeaveReport::EndedHere);
+    assert_eq!(app.leave(now).await.unwrap(), LeaveReport::EndedHere);
     assert_eq!(transport.requests().len(), requests);
     assert!(app.receive_key_numbers().is_empty());
-    assert_eq!(app.finish_leave().await.unwrap(), LeaveReport::Done);
+    assert_eq!(app.finish_leave().await.unwrap(), LeaveReport::EndedHere);
     drop(app);
     let loaded = App::load(w.env(), w.protocol.clone(), publishing(), me).await;
     assert!(matches!(
@@ -1594,12 +1595,7 @@ async fn test_own_record_leave_the_service_refuses_keeps_another_copys_record() 
                     current: json!(null),
                 });
             }
-            let report = app.leave(mode).await.unwrap();
-            if mode == LeaveMode::TwoStep {
-                assert_eq!(report, LeaveReport::AwaitingRemoval);
-                // The removal may never come: an immediate leave ends the wait.
-                assert_eq!(app.leave(now).await.unwrap(), LeaveReport::Done);
-            }
+            assert_eq!(app.leave(mode).await.unwrap(), LeaveReport::EndedHere);
             assert!(app.receive_key_numbers().is_empty(), "{code:?} {mode:?}");
             assert_eq!(w.published(me), Some(published));
         }
@@ -1620,7 +1616,7 @@ async fn test_own_record_leave_with_an_expired_certificate_deletes_the_own_recor
         .leave(LeaveMode::Immediate(UserConfirmed::new()))
         .await
         .unwrap();
-    assert_eq!(report, LeaveReport::Done);
+    assert_eq!(report, LeaveReport::EndedHere);
     assert_eq!(w.published(me), None);
     assert!(app.receive_key_numbers().is_empty());
 }

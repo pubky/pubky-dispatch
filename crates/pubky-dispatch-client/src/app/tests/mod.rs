@@ -12,6 +12,7 @@ mod forget;
 mod held_cursor;
 mod held_reads;
 mod kept_status;
+mod leave;
 pub(crate) mod moves;
 mod not_registered;
 mod order_model;
