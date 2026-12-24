@@ -950,6 +950,31 @@ async fn test_lanes_acceptance_at_an_address_left_since_is_lost() {
     let sent = app.delivery(&ids[0]).await.unwrap();
     let accepted_at_ms = s.w.clock.now_ms();
     assert_eq!(sent, Some(Delivery::Accepted { accepted_at_ms }));
+    let deadline = app.sent_replay_until_ms(&ids[0]).await;
+    assert!(deadline.is_some(), "the first one may have arrived too");
+}
+
+/// The acceptance of a message counts though its time to be sent again ended while it was out.
+#[tokio::test]
+async fn test_lanes_acceptance_counts_past_the_replay_deadline() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+    let answer = ask.ask().await;
+    let accepted_at_ms = s.w.clock.now_ms();
+    s.w.clock.advance_ms(SENT_RETENTION_MS);
+    app.take_events();
+    assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+    let events = app.take_events();
+    assert!(
+        matches!(&events[..], [AppEvent::MessageAccepted { msg_id, .. }] if *msg_id == ids[0]),
+        "{events:?}"
+    );
+    let sent = app.delivery(&ids[0]).await.unwrap();
+    assert_eq!(sent, Some(Delivery::Accepted { accepted_at_ms }));
 }
 
 /// Refused for its time by a verified answer, a message goes once more under the time that one
