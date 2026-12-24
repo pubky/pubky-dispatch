@@ -364,13 +364,28 @@ impl ProtocolSet {
     /// Whether the records of `collection` under `policy` belong to a history
     /// ([`Protocol::history_of`]).
     pub(crate) fn has_history(&self, collection: &str, policy: &Policy) -> bool {
-        self.of_collection(collection)
-            .is_some_and(|r| r.protocol.history_of(collection, policy).is_some())
+        self.history_of(collection, policy).is_some()
     }
 
     /// The names of the registered collections.
     pub(crate) fn collection_names(&self) -> BTreeSet<String> {
         self.collections().into_iter().map(|c| c.name).collect()
+    }
+
+    /// The history the records of `collection` under `policy` belong to
+    /// ([`Protocol::history_of`]).
+    pub(crate) fn history_of(&self, collection: &str, policy: &Policy) -> Option<super::History> {
+        self.of_collection(collection)
+            .and_then(|r| r.protocol.history_of(collection, policy))
+    }
+
+    /// The names of the collections that hold history records.
+    pub(crate) fn history_collections(&self) -> BTreeSet<String> {
+        self.collections()
+            .iter()
+            .filter_map(|c| self.history_of(&c.name, &c.policy))
+            .map(|history| history.record.collection.name)
+            .collect()
     }
 
     /// Refuse a local delete in a collection whose protocol forbids it, or whose records leave
