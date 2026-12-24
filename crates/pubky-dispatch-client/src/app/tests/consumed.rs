@@ -21,6 +21,8 @@ struct Consuming {
     mode: Mutex<Mode>,
     calls: Mutex<Vec<(String, bool, bool)>>,
     forgets: Mutex<Vec<Result<bool, crate::app::AppError>>>,
+    /// The `seq` of each message, with the cursor the service held.
+    cursors: Mutex<Vec<(u64, Option<u64>)>>,
 }
 
 impl Consuming {
@@ -30,6 +32,7 @@ impl Consuming {
             mode: Mutex::new(Mode::Consume),
             calls: Mutex::new(Vec::new()),
             forgets: Mutex::new(Vec::new()),
+            cursors: Mutex::new(Vec::new()),
         })
     }
 
@@ -77,6 +80,7 @@ impl Protocol for Consuming {
             .lock()
             .unwrap()
             .push((m.message.msg_id.clone(), m.parked, m.released));
+        self.cursors.lock().unwrap().push((m.seq, cx.held_cursor()));
         if m.message.body.get("park").is_some() {
             return Outcome::Retry(StoreFailure::of_entry(StoreError::Corrupt));
         }
@@ -643,4 +647,49 @@ async fn test_consume_requires_authenticated_input_and_preserves_applied_identit
     );
     assert_eq!(p.calls(&message.msg_id), 2);
     assert_eq!(w.effects(), 1);
+}
+
+/// A message says whether the service's cursor of this app has passed it: not at its first
+/// read, and again after a restore from an older backup. One the app stored doesn't say.
+#[tokio::test]
+async fn test_receive_context_shows_the_cursor_the_service_held() {
+    let w = World::new();
+    let p = Consuming::new();
+    let mut app = wallet(&w, &p, w.store.clone()).await;
+    // Another app that never reads keeps the message at the service.
+    let phone = w.join("phone").await.app_id();
+    app.receive(None).await.unwrap();
+    app.flush_cursor().await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let before = w.dispatch.app(&app.app_id()).cursor;
+    let (seq, _) = w
+        .dispatch
+        .send(
+            &w.bob,
+            &w.bob_keys,
+            &w.bob_cert,
+            "sample.note",
+            json!({"text": "both"}),
+            &[app.app_id(), phone],
+        )
+        .unwrap();
+    assert!(before < seq);
+    p.set(Mode::Retry);
+    app.receive(None).await.unwrap();
+    p.set(Mode::Consume);
+    app.receive(None).await.unwrap();
+    assert_eq!(
+        std::mem::take(&mut *p.cursors.lock().unwrap()),
+        [(seq, Some(before)), (seq, None)]
+    );
+    app.flush_cursor().await.unwrap();
+    let held = w.dispatch.app(&app.app_id()).cursor;
+    assert!(held >= seq);
+    drop(app);
+    let env = w.env_on(Arc::new(MemoryStore::new()));
+    let mut restored = App::restore(env, p.clone(), World::config(), &backup)
+        .await
+        .unwrap();
+    restored.receive(None).await.unwrap();
+    assert_eq!(*p.cursors.lock().unwrap(), [(seq, Some(held))]);
 }

@@ -24,6 +24,7 @@
 
 use std::sync::Arc;
 
+use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::json::OpaqueMember;
 use pubky_dispatch_core::message::{Message, MessagePlaintext};
 use pubky_dispatch_core::receive::KindRules;
@@ -357,6 +358,31 @@ impl ProtocolSet {
     ) -> Option<String> {
         self.of_collection(collection)
             .and_then(|r| r.protocol.record_regression(collection, seen, value, base))
+    }
+
+    /// Whether the records of `collection` under `policy` belong to a history
+    /// ([`Protocol::history_of`]).
+    pub(crate) fn has_history(&self, collection: &str, policy: &Policy) -> bool {
+        self.of_collection(collection)
+            .is_some_and(|r| r.protocol.history_of(collection, policy).is_some())
+    }
+
+    /// Refuse a local delete in a collection whose protocol forbids it, or whose records leave
+    /// the Dispatch only through their history (Dispatch spec 10.3, 10.4).
+    pub(crate) fn check_delete(&self, collection: &Collection) -> Result<(), Refusal> {
+        if self.has_history(&collection.name, &collection.policy) {
+            return Err(Refusal::Usage(
+                "Dispatch spec 10.3: records of this collection leave the Dispatch through their \
+                 history only"
+                    .into(),
+            ));
+        }
+        if self.delete_forbidden(&collection.name) {
+            return Err(Refusal::Usage(
+                "protocol forbids deleting records in this collection".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Whether the owning protocol forbids deleting records in `collection`.
