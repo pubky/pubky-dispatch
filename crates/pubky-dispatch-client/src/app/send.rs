@@ -4208,10 +4208,7 @@ impl App {
         // 7.4.10).
         let presented = !own && invite.is_some();
         let doc = self.peer_identity(&to, false).await;
-        item.unreached = self
-            .recipient_unreached(&to)
-            .await?
-            .unwrap_or(item.unreached);
+        item.unreached = self.recipient_unreached(&to, item.unreached).await?;
         let doc = match doc {
             Ok(doc) => doc,
             Err(error) => return queued_or(error).map(Delivered::Tried),

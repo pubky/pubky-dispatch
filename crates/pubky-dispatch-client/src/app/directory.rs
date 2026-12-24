@@ -650,21 +650,19 @@ impl App {
             .max()
     }
 
-    /// Whether `pubky` can't be reached, for the order of the messages to it; `None` when the
-    /// app can't tell. A failed lookup of its `identity.json` shows it, but only once
+    /// Whether `pubky` can't be reached, for the order of the messages to it, when the last
+    /// try said `before`. A failed lookup of its `identity.json` shows it, but only once
     /// something else answered since that read began, the own Dispatch or the lookup of
-    /// another: otherwise the app itself may be offline.
+    /// another: otherwise the app itself may be offline, and `before` stands.
     pub(super) async fn recipient_unreached(
         &self,
         pubky: &[u8; 32],
-    ) -> Result<Option<bool>, AppError> {
-        if !self.read_is_due(pubky).await? {
-            return Ok(Some(false));
-        }
+        before: bool,
+    ) -> Result<bool, AppError> {
         let mut held = self.looked_up.iter().filter_map(Weak::upgrade);
         let unreached = held
             .any(|lookup| lookup.pubky == *pubky && self.answered_ms >= lookup.read.homeserver_ms);
-        Ok(unreached.then_some(true))
+        Ok((before || unreached) && self.read_is_due(pubky).await?)
     }
 
     /// Whether a send to `pubky` would read its `identity.json` ([`App::peer_identity`]).
