@@ -1154,6 +1154,14 @@ impl OutboxItem {
             .filter(|message| message.kind == self.kind && message.msg_id == self.msg_id)
     }
 
+    fn place(&self) -> Place {
+        Place {
+            resend: self.resend_queued,
+            queued_ms: self.queued_ms,
+            msg_id: self.msg_id.clone(),
+        }
+    }
+
     fn owed_delivery(&self, waits: bool) -> OutboxDelivery {
         OutboxDelivery {
             msg_id: self.msg_id.clone(),
@@ -1448,10 +1456,20 @@ enum Tried {
     Failed(String),
 }
 
+/// Where a flush has a message to one recipient go: the first deliveries before the re-sends,
+/// which the recipient may have already, and of each the oldest first. Between messages the
+/// Dispatch promises no order (Dispatch spec 5).
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Place {
+    resend: bool,
+    queued_ms: u64,
+    pub(super) msg_id: String,
+}
+
 /// What one try of a message keeps from one turn of its lane to the next (`lane.rs`). A try
 /// cut short keeps nothing: the next begins again, with what the outbox holds.
 pub(super) struct Trying {
-    msg_id: String,
+    pub(super) msg_id: String,
     /// Nothing held the message when the try began: from then on it counts as one.
     begun: bool,
     /// The message carried no replay deadline when the try began, so the try commits one before
@@ -2638,12 +2656,13 @@ impl App {
     }
 
     /// Try the delivery of the queued message `msg_id` once, as [`App::flush_outbox`] does for
-    /// every message, and return where it is; `None` for one the app doesn't keep. The older
-    /// messages queued for the same recipient go before it. The call holds the app until the
-    /// recipient's servers answered, or gave no answer in the time the host allows them, so a
-    /// host that uses the app for anything else meanwhile calls [`App::flush_message_apart`].
-    /// A message to a recipient the host is already sending to apart from the app goes with
-    /// that, and is still queued when the call returns.
+    /// every message, and return where it is; `None` for one the app doesn't keep. The other
+    /// messages queued for the same recipient wait for the next flush, unless one noted them
+    /// already ([`App::flush_outbox_apart`]). The call holds the app until the recipient's
+    /// servers answered, or gave no answer in the time the host allows them, so a host that
+    /// uses the app for anything else meanwhile calls [`App::flush_message_apart`]. A message
+    /// to a recipient the host is already sending to apart from the app goes with that, and is
+    /// still queued when the call returns.
     ///
     /// A try whose reply grant is owed sends one kept batch first, and the entry is written
     /// only once no batch is kept; otherwise the call sends no kept batch beyond the one each
@@ -2663,8 +2682,9 @@ impl App {
     }
 
     /// [`App::flush_message`] that asks nobody anything: it notes that `msg_id` is to be sent,
-    /// and [`super::drive_peers`] sends it, at once whatever else is being sent. Nothing
-    /// happens for a message whose delivery the outbox doesn't owe.
+    /// and [`super::drive_peers`] sends it, at once whatever is being sent to others. If a
+    /// message to the same recipient is being sent it goes right after that one, before all
+    /// others due there. Nothing happens for a message whose delivery the outbox doesn't owe.
     ///
     /// # Errors
     ///
@@ -2686,33 +2706,16 @@ impl App {
         }
     }
 
-    /// Note that `msg_id` is to be sent now, after the older messages queued for the same
-    /// recipient. Returns that recipient, `None` when the outbox owes no delivery of it.
+    /// Note that `msg_id` is to be sent now. Returns its recipient, `None` when the outbox owes
+    /// no delivery of it.
     async fn note_message(&mut self, msg_id: &str) -> Result<Option<[u8; 32]>, AppError> {
         let item = self.read_outbox(msg_id).await?;
         let Some(item) = item.filter(OutboxItem::delivery_pending) else {
             return Ok(None);
         };
-        let queued = self.queued_in_order().await?;
-        let before =
-            |other: &OutboxItem| (other.queued_ms, &other.msg_id) <= (item.queued_ms, &item.msg_id);
         self.lanes.asked_to_send();
-        for other in queued.iter().filter(|other| other.to == item.to) {
-            if other.delivery_pending() && before(other) {
-                self.lanes
-                    .message_due(other.to, &other.msg_id, other.unreached);
-            }
-        }
-        self.lanes.send_now(item.to);
+        self.lanes.send_now(item.to, msg_id, item.unreached);
         Ok(Some(item.to))
-    }
-
-    /// The outbox, the oldest first: the order in which the messages to one recipient go.
-    async fn queued_in_order(&self) -> Result<Vec<OutboxItem>, AppError> {
-        let items = self.reader().scan::<OutboxItem>(OUT_PREFIX).await?;
-        let mut items: Vec<_> = items.into_iter().map(|(_, item)| item).collect();
-        items.sort_by(|a, b| (a.queued_ms, &a.msg_id).cmp(&(b.queued_ms, &b.msg_id)));
-        Ok(items)
     }
 
     /// Send again a message sent in the last 30 days: the same signed plaintext, and so the
@@ -2857,7 +2860,12 @@ impl App {
         for msg_id in &again {
             if self.prepare_resend(msg_id).await? {
                 queued = queued.saturating_add(1);
-                self.lanes.message_due(*pubky, msg_id, false);
+                let place = Place {
+                    resend: true,
+                    queued_ms: self.now(),
+                    msg_id: msg_id.clone(),
+                };
+                self.lanes.message_due(*pubky, place, false);
             }
         }
         if queued > 0 {
@@ -3028,7 +3036,10 @@ impl App {
         self.note_owed_identities().await?;
         let cutoff = self.now().saturating_sub(SENT_RETENTION_MS);
         let mut msg_ids = Vec::new();
-        for item in self.queued_in_order().await? {
+        let items = self.reader().scan::<OutboxItem>(OUT_PREFIX).await?;
+        let mut items: Vec<_> = items.into_iter().map(|(_, item)| item).collect();
+        items.sort_by_cached_key(OutboxItem::place);
+        for item in items {
             match &item.failed {
                 // Forgotten, plaintext and all, after the retention of sent messages.
                 Some((_, failed_ms)) if *failed_ms <= cutoff => {
@@ -3040,7 +3051,7 @@ impl App {
                 Some(_) => {}
                 None => self
                     .lanes
-                    .message_due(item.to, &item.msg_id, item.unreached),
+                    .message_due(item.to, item.place(), item.unreached),
             }
             msg_ids.push(item.msg_id);
         }

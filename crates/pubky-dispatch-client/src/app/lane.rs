@@ -14,6 +14,9 @@
 //! Dispatch. What a try keeps from one turn to the next is in its [`Trying`], which goes along
 //! with the request.
 //!
+//! A message a call sends by itself goes next in its counterparty's lane, before those of a
+//! flush, which may be hundreds after a restore.
+//!
 //! The app knows a lane by its mark alone, for as long as somebody holds its request or the
 //! answer. An answer counts only for the lane that is open: one of a lane that was dropped, or
 //! of another [`App`] value, is as good as lost, and the message goes again under its
@@ -23,7 +26,7 @@
 //! Dispatches owed the own `identity.json`. After a load nothing is due until the host
 //! flushes the outbox.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::records::IdentityDoc;
@@ -31,7 +34,7 @@ use pubky_dispatch_core::records::IdentityDoc;
 use super::directory::{DirectoryRead, HandedOver};
 use super::identity;
 use super::peer::{IdentityAnswer, PEERS_ASKED_AT_ONCE, PeerAsk, read_of};
-use super::send::{Trying, diagnostic, is_local};
+use super::send::{Place, Trying, diagnostic, is_local};
 use super::state::SourceReads;
 use super::{App, AppError, Refusal, ServiceTimeSample};
 use crate::error::StoreError;
@@ -56,7 +59,7 @@ pub(super) enum LaneAnswer {
 pub(super) struct Lane {
     pub(super) to: [u8; 32],
     mark: Arc<()>,
-    /// The try of the first message due, once it asked for something.
+    /// The try of a message, once it asked for something.
     trying: Option<Trying>,
     /// How the request this try asked for failed.
     pub(super) failed: Option<AppError>,
@@ -87,12 +90,13 @@ pub(super) struct Lanes {
 /// What is due to one counterparty.
 #[derive(Default)]
 struct Due {
-    /// The messages, in the order they go.
-    messages: Vec<String>,
+    /// The messages a call sends by themselves, in the order of the calls. They go before the
+    /// others, and no limit holds them up.
+    now: Vec<String>,
+    /// The messages of a flush.
+    messages: BTreeSet<Place>,
     /// Its Dispatch is owed the own `identity.json`.
     identity: bool,
-    /// A call sends one of the messages by itself: no limit holds it up.
-    now: bool,
     /// Its servers gave no answer in the last try of a message.
     unreached: bool,
 }
@@ -117,19 +121,21 @@ impl Lanes {
         self.own_silent = None;
     }
 
-    /// `msg_id` is to be sent to `to`, after what is due there already.
-    pub(super) fn message_due(&mut self, to: [u8; 32], msg_id: &str, unreached: bool) {
+    /// The message at `place` in the outbox is to be sent to `to` with the others due there.
+    pub(super) fn message_due(&mut self, to: [u8; 32], place: Place, unreached: bool) {
         let due = self.due.entry(to).or_default();
         due.unreached |= unreached;
-        if !due.messages.iter().any(|id| id == msg_id) {
-            due.messages.push(msg_id.to_owned());
-        }
+        due.messages.insert(place);
     }
 
-    /// A call sends a message to `to` by itself: the limit on how many lanes are open doesn't
-    /// hold it up.
-    pub(super) fn send_now(&mut self, to: [u8; 32]) {
-        self.due.entry(to).or_default().now = true;
+    /// A call sends `msg_id` to `to` by itself: right after the message being tried, if there is
+    /// one, and those of earlier such calls.
+    pub(super) fn send_now(&mut self, to: [u8; 32], msg_id: &str, unreached: bool) {
+        let due = self.due.entry(to).or_default();
+        due.unreached |= unreached;
+        if !due.now.iter().any(|id| id == msg_id) {
+            due.now.push(msg_id.to_owned());
+        }
     }
 
     /// `to`'s Dispatch is owed the own `identity.json`.
@@ -147,8 +153,9 @@ impl Lanes {
     pub(super) fn to_open(&self) -> Vec<([u8; 32], bool)> {
         let places = |unreached| {
             let due = self.due.iter();
-            let taken =
-                due.filter(|(to, due)| !due.now && due.unreached == unreached && self.is_open(to));
+            let taken = due.filter(|(to, due)| {
+                due.now.is_empty() && due.unreached == unreached && self.is_open(to)
+            });
             PEERS_ASKED_AT_ONCE.saturating_sub(taken.count())
         };
         let (mut others, mut unreached) = (places(false), places(true));
@@ -159,7 +166,7 @@ impl Lanes {
             } else {
                 &mut others
             };
-            if !due.now {
+            if due.now.is_empty() {
                 let Some(left) = places.checked_sub(1) else {
                     continue;
                 };
@@ -211,15 +218,18 @@ impl Lanes {
         Some(failed)
     }
 
-    fn next_message(&self, to: &[u8; 32]) -> Option<String> {
-        self.due.get(to)?.messages.first().cloned()
+    fn next_message(&self, to: &[u8; 32]) -> Option<&str> {
+        let due = self.due.get(to)?;
+        let first = due.messages.first().map(|place| &place.msg_id);
+        due.now.first().or(first).map(String::as_str)
     }
 
-    /// The try of the first message due to `to` ended.
-    fn message_tried(&mut self, to: &[u8; 32], msg_id: &str, unreached: bool) {
+    /// `trying`, the try of a message to `to`, ended.
+    fn message_tried(&mut self, to: &[u8; 32], trying: &Trying) {
         if let Some(due) = self.due.get_mut(to) {
-            due.messages.retain(|id| id != msg_id);
-            due.unreached = unreached;
+            due.now.retain(|id| *id != trying.msg_id);
+            due.messages.retain(|place| place.msg_id != trying.msg_id);
+            due.unreached = trying.unreached;
         }
     }
 
@@ -281,15 +291,16 @@ impl App {
     ) -> Result<Option<LaneRequest>, AppError> {
         lane.silent = None;
         lane.failed = self.take_lane_answer(lane, answer).await?;
-        while let Some(msg_id) = self.lanes.next_message(&lane.to) {
-            let trying = lane.trying.take();
-            let mut trying = trying.unwrap_or_else(|| Trying::of(&msg_id));
+        loop {
+            let next = || self.lanes.next_message(&lane.to).map(Trying::of);
+            let Some(mut trying) = lane.trying.take().or_else(next) else {
+                break;
+            };
             if let Step::Ask(request) = self.flush_item(lane, &mut trying).await? {
                 lane.trying = Some(trying);
                 return Ok(Some(request));
             }
-            self.lanes
-                .message_tried(&lane.to, &msg_id, trying.unreached);
+            self.lanes.message_tried(&lane.to, &trying);
             // A message to the own apps goes within a turn: the app is free for its other calls
             // between two of them.
             if lane.to == self.state.meta.identity && self.lanes.next_message(&lane.to).is_some() {

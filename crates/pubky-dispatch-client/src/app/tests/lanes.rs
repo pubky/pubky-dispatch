@@ -329,22 +329,59 @@ async fn test_lanes_message_queued_meanwhile_goes_after_the_first() {
     }
 }
 
-/// A message sent by itself goes after the older ones to the same contact, and takes no newer
-/// one along, nor one to anybody else.
+/// A message sent by itself takes no other along, neither to the same contact nor to anybody
+/// else.
 #[tokio::test]
-async fn test_lanes_message_sent_by_itself_goes_after_the_older_ones() {
+async fn test_lanes_message_sent_by_itself_goes_alone() {
     let s = Setup::new(false);
     let (mut app, _) = latent_app(&s).await;
     let [carol, dave] = ["carol", "dave"].map(|name| Contact::new(&s, name));
     let to = [carol.pubky, dave.pubky, carol.pubky, carol.pubky];
-    let ids = queue_to(&s, &mut app, &to).await;
+    let mut ids = queue_to(&s, &mut app, &to).await;
     let sent = app.flush_message(&ids[2]).await.unwrap();
     assert!(matches!(sent, Some(Delivery::Accepted { .. })), "{sent:?}");
-    let sent = [ids[0].clone(), ids[2].clone()];
-    assert_eq!(carol.dispatch.received(), sent);
-    let left = [ids[1].clone(), ids[3].clone()];
-    assert_eq!(tries(&app, &left).await, [0, 0]);
+    assert_eq!(carol.dispatch.received(), [ids.remove(2)]);
+    assert_eq!(tries(&app, &ids).await, [0, 0, 0]);
     assert!(app.work_due().is_empty());
+}
+
+/// While a lane works through what a flush noted, a message sent by itself goes right after the
+/// one being tried, whether it is new or was due there already. Two of them go in the order of
+/// the calls.
+#[tokio::test]
+async fn test_lanes_message_sent_by_itself_goes_next() {
+    for answered in 0..FIRST_MESSAGE.len() {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky; 5]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let new = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_message_apart(&new[0]).await.unwrap();
+        app.flush_message_apart(&ids[3]).await.unwrap();
+        finish(&mut app, &work, ask).await;
+        let went = [&ids[0], &new[0], &ids[3], &ids[1], &ids[2], &ids[4]];
+        assert_eq!(carol.dispatch.received(), went.map(String::clone));
+    }
+}
+
+/// A flush sends the first deliveries before the re-sends, the oldest first.
+#[tokio::test]
+async fn test_lanes_flush_sends_first_deliveries_before_re_sends() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let sent = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+    app.flush_outbox().await.unwrap();
+    for id in &sent {
+        s.w.clock.advance_ms(1);
+        app.queue_again(id).await.unwrap();
+    }
+    let new = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+    app.flush_outbox().await.unwrap();
+    let went = [&sent[..], &new[..], &sent[..]].concat();
+    assert_eq!(carol.dispatch.received(), went);
 }
 
 /// Loaded again, the app looks at its own entry before it asks a contact anything. While its

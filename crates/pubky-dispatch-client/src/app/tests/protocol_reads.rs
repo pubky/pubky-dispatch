@@ -1863,8 +1863,7 @@ async fn test_sends_to_reads_the_local_state() {
         )
         .await
         .unwrap();
-    // The message held back until now goes with the next one to bob, before it.
     let (_, sent) = wallet.send(Pair::note(&p.bob, "two")).await.unwrap();
     assert!(matches!(sent, Delivery::Accepted { .. }), "{sent:?}");
-    assert_eq!(p.bob.dispatch().entries_from(&alice), 2);
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
 }

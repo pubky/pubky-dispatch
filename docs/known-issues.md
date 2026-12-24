@@ -260,7 +260,7 @@ The service's store begins every transaction through a helper of its own, becaus
 
 `App::receive` no longer reads a sender's `identity.json` from their Homeserver. A message of a sender whose copy is missing or over 10 minutes old is held until the host has the sender asked: run `drive_peers` after a `receive` whose `ReceiveReport::senders_awaited` isn't 0, or call `App::receive_and_look_up` in its place. `Woken::Ready` also says that such a message can be judged.
 
-Messages are sent through the same `drive_peers`. `App::flush_outbox_apart` no longer sends: it notes what the outbox owes, takes no argument and returns nothing, and `App::flush_message_apart` does so for one message. Run `drive_peers` after either. `App::recipient_lookup`, `App::take_recipient` and `LookedUpRecipient` are gone, as `drive_peers` reads the recipients' documents too. `App::flush_outbox` tries every message in one call, so `OUTBOX_TRIES_PER_FLUSH`, `OutboxReport::more` and `OutboxReport::apart` are gone: a host flushes once, not until `more` is false. `App::flush_message`, and `App::send` with it, first sends the older messages queued for the same recipient.
+Messages are sent through the same `drive_peers`. `App::flush_outbox_apart` no longer sends: it notes what the outbox owes, takes no argument and returns nothing, and `App::flush_message_apart` does so for one message. Run `drive_peers` after either. `App::recipient_lookup`, `App::take_recipient` and `LookedUpRecipient` are gone, as `drive_peers` reads the recipients' documents too. `App::flush_outbox` tries every message in one call, so `OUTBOX_TRIES_PER_FLUSH`, `OutboxReport::more` and `OutboxReport::apart` are gone: a host flushes once, not until `more` is false.
 
 ## Known issues
 

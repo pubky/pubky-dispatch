@@ -108,6 +108,36 @@ async fn test_outbox_reads_do_not_grow_with_the_sent_messages() {
     .await;
 }
 
+/// A message sent by itself costs the same however many others wait, to the same recipient too.
+#[tokio::test]
+async fn test_single_send_reads_do_not_grow_with_the_outbox() {
+    Box::pin(async {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let store = Arc::new(RowCount {
+            inner: MemoryStore::new(),
+            rows: AtomicUsize::new(0),
+        });
+        let mut wallet = p
+            .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
+            .await;
+        let mut shop = p.join(&p.bob, "shop", &protocol).await;
+        shop.invite(&p.alice.identity().public()).await.unwrap();
+        send_accepted(&mut wallet, &p.bob, "first").await;
+        let mut read = Vec::new();
+        for waiting in [0usize, 40] {
+            for _ in 0..waiting {
+                wallet.queue(Pair::note(&p.bob, "waits")).await.unwrap();
+            }
+            store.rows.store(0, SeqCst);
+            send_accepted(&mut wallet, &p.bob, "measured").await;
+            read.push(store.rows.swap(0, SeqCst));
+        }
+        assert_eq!(read[0], read[1], "rows read by a send");
+    })
+    .await;
+}
+
 /// Damage to one message's sent copy leaves calls about other messages alone, and a load, a
 /// backup and a restore find it.
 #[tokio::test]
