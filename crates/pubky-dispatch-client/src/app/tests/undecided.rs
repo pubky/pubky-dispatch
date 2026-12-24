@@ -8,7 +8,6 @@ use super::moves::has;
 use super::sender_document::{note_under, publish_renewal};
 use super::unverified::peer;
 use super::*;
-use crate::app::state::key;
 use crate::app::{AppError, AppEvent, DropReason, MAX_UNVERIFIED_AGE_MS, ParkReason};
 use crate::error::StoreError;
 use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, Write, WriteBatch};
