@@ -4,7 +4,7 @@ Pubky Dispatch is in development and is not yet safe for real keys or funds. Thi
 
 ## What will still change
 
-`RecordJob`, `OutgoingMessage::record`, `SignedMessage::record`, `SignedMessage::with_record`, `Protocol::sent_record`, `AppEvent::RecordJobDropped` and `AppEvent::RecordJobStopped` are removed. Write a record that reflects a message in the batch that queues the message (`OpBatch::queue`), or call `App::update_record` after `AppEvent::MessageAccepted`. That event is kept in memory only, so a protocol that writes a record after it keeps its own durable note of what it still owes. A store or backup that still holds one of the two removed events unacknowledged is not read.
+`RecordJob`, `OutgoingMessage::record`, `SignedMessage::record`, `SignedMessage::with_record`, `Protocol::sent_record`, `AppEvent::RecordJobDropped` and `AppEvent::RecordJobStopped` are removed. Write a record that reflects a message in the batch that queues the message (`OpBatch::queue`), or call `App::update_record` after `AppEvent::MessageAccepted`. That event is kept in memory only, so a host that writes a record after it keeps its own durable note of what it still owes, or looks at `App::delivery` or `App::sent_to` after a restart. A store or backup that still holds one of the two removed events unacknowledged is not read.
 
 `SentMessage::accepted_at_ms` is a `u64`, no longer an `Option`: every sent message was accepted. Drop the unwrapping.
 
@@ -91,6 +91,8 @@ Every restore registers a receive key of its own at its first `receive`, also wh
 The client's `RESIDUAL_WINDOW_MS` is now `LOSS_WINDOW_MS` and is the whole residual window after a provider loss, 35 minutes (Dispatch spec 12.6). A protocol that added clock tolerances or a measured offset to the old constant uses the new one alone: an obligation that could be attempted before `declared_at_ms + LOSS_WINDOW_MS`, which is `uncertain_until_ms`, is uncertain. The client no longer measures the offset between the two services' clocks, and its stored recovery state and backups no longer hold it. `declared_at_ms` and `uncertain_until_ms` are both 0 while the loss isn't dated yet: treat every obligation as uncertain then.
 
 A service without trusted time answers every API request with `503 unavailable`, where it answered some before (Dispatch spec 10.1, wire 7.3). Clients retry it like any other `503`. `GET /health/ready` answers `503` then too, `pubky_dispatch_time_refusals_total` has no `call` label any more, and `trusted_time.max_uncertainty_ms` and `trusted_time.max_disagreement_ms` may be at most 5 minutes. Operators read "Without trusted time" in `docs/configuration.md`. An embedded service needs `TrustedTime::run_sampler` with a time source running, or `trusted_time.required = false` in tests.
+
+`App::read_claims` and `DispatchClient::claims` use `GET /v1/{id}/claims`, the list of an account's claims (Dispatch wire 7.4.8). A service built before it answers the call with an error, so update the service before an app that uses it. Apps that only call `read_claim` are unchanged.
 
 The core no longer has `ops::depends_on_time` and `claims::entry_depends_on_time`, since no answer depends on the operation any more: a service without trusted time refuses the request before reading it. `Claim::deletable` takes the time base as `u64`, in place of `Option<u64>`.
 

@@ -179,7 +179,7 @@ pub struct DispatchApp {
     pub purged: bool,
 }
 
-/// The byte budget of a feed page's items and of a record page's views: 8 MiB (Dispatch wire
+/// The byte budget of a feed page's items and of a list page's views: 8 MiB (Dispatch wire
 /// 9.2 `max_page_bytes`).
 pub const MAX_PAGE_BYTES: usize = 8 * 1024 * 1024;
 
@@ -427,7 +427,7 @@ pub(crate) struct Inner {
     /// Feed reads answered before every later one is `503 unavailable`: a bound for tests
     /// of reads that must end.
     pub(crate) feed_limit: Option<u64>,
-    /// The byte budget of a feed page's items and a record page's views, [`MAX_PAGE_BYTES`]
+    /// The byte budget of a feed page's items and a list page's views, [`MAX_PAGE_BYTES`]
     /// unless a test lowers it (Dispatch wire 7.4.4, 7.4.9).
     pub(crate) max_page_bytes: usize,
     /// The most items or batches a feed page scans, shown to the reader or not, unless

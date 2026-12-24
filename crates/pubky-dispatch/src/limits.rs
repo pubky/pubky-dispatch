@@ -106,9 +106,9 @@ pub struct Limits {
     pub uploads_per_app_per_hour: u32,
     /// Bytes of one staged import. Announced at enrollment.
     pub max_import_bytes: u64,
-    /// Most bytes of the items of one feed page and of the record views of one
-    /// `GET /records` page; a page still holds its first item, or its first batch, whatever
-    /// its size (Dispatch wire 7.4.4, 7.4.9).
+    /// Most bytes of the items of one feed page and of the views of one
+    /// `GET /records` or `GET /claims` page; a page still holds its first item, or its first
+    /// batch, whatever its size (Dispatch wire 7.4.4, 7.4.8, 7.4.9).
     pub max_page_bytes: u64,
     /// Appends per sender identity per minute.
     pub sender_per_min: u32,
@@ -132,7 +132,7 @@ pub struct Limits {
     pub identity_reads_per_min: u32,
     /// Public reads of `identity.json` per network source per account per minute.
     pub identity_reads_per_source_per_min: u32,
-    /// Most records per `GET /records` page.
+    /// Most records per `GET /records` page, and claims per `GET /claims` page.
     pub list_page: u64,
     /// Chain items that may go before the service signs a checkpoint, or, with
     /// `checkpoint_at_head`, chain items added since the last one.

@@ -79,21 +79,6 @@ fn later_records(world: &World, how: &str, json: &[u8], doc: &IdentityDoc) -> Ve
     serde_json::to_vec(&value).unwrap()
 }
 
-/// `json` sealed and signed as the signer backup.
-fn sealed_backup(world: &World, json: &[u8], suite: Option<u8>) -> Vec<u8> {
-    let identity = world.key.public();
-    let recipient = Recipient::new(world.key.backup_public());
-    let mut envelope = seal_framed(&identity, &recipient, json).unwrap();
-    if let Some(suite) = suite {
-        envelope[5] = suite;
-    }
-    let count = 1u32.to_be_bytes();
-    let sig = world
-        .key
-        .sign(sig::SIGNER_BACKUP, &[&identity, &count, &envelope]);
-    serde_json::to_vec(&SignerBackup::from_parts(vec![envelope], sig)).unwrap()
-}
-
 /// The backup on the Homeserver as a later version writes it.
 fn later_backup(world: &World, how: &str) -> Vec<u8> {
     let records = world.backup();

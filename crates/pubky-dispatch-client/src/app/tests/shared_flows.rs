@@ -1276,14 +1276,14 @@ async fn test_send_sent_messages_go_after_30_days() {
     assert!(app.resend(&msg_id).await.is_err());
 }
 
-/// One run of the sending scenario: join, then one message to bob. Returns at the first
-/// error, as a process that died.
+/// One run of the sending scenario: join, then one message to bob. Returns the report of its
+/// last flush, or at the first error, as a process that died.
 async fn send_scenario(
     s: &Setup,
     store: Arc<dyn StateStore>,
     approval: &mut Option<JoinRequest>,
     queued: &mut Option<String>,
-) -> Result<(), AppError> {
+) -> Result<crate::app::OutboxReport, AppError> {
     let keys = app_keys("wallet");
     let env = s.env_on(Arc::clone(&store));
     let mut app = match App::load(
@@ -1305,16 +1305,16 @@ async fn send_scenario(
     };
     app.receive_known(None).await?;
     // A message queued before a crash whose answer the host didn't get is in the outbox.
-    let report = app.flush_outbox().await?;
+    let mut report = app.flush_outbox().await?;
     if queued.is_none() {
         *queued = report.done.first().or(report.queued.first()).cloned();
     }
     if queued.is_none() {
         let msg_id = app.queue(s.note("hello")).await?;
         *queued = Some(msg_id);
-        app.flush_outbox().await?;
+        report = app.flush_outbox().await?;
     }
-    Ok(())
+    Ok(report)
 }
 
 #[tokio::test]
@@ -1359,7 +1359,7 @@ async fn test_send_crash_at_each_commit_point_never_sends_twice() {
             .await;
             assert!(fault.stopped(), "commit {n} of {commits} is reached");
             assert!(first.is_err());
-            send_scenario(
+            let report = send_scenario(
                 &s,
                 Arc::clone(&inner) as Arc<dyn StateStore>,
                 &mut approval,
@@ -1367,6 +1367,7 @@ async fn test_send_crash_at_each_commit_point_never_sends_twice() {
             )
             .await
             .unwrap_or_else(|e| panic!("restart after commit {n} ({stop_after}): {e}"));
+            assert!(report.queued.is_empty(), "commit {n} ({stop_after})");
             let received = s.peer.received();
             assert_eq!(received.len(), 1, "commit {n} ({stop_after}): {received:?}");
             assert_eq!(Some(&received[0]), queued.as_ref());
@@ -1386,6 +1387,7 @@ async fn test_send_crash_at_each_commit_point_never_sends_twice() {
             assert!(accepted(
                 &app.delivery(&received[0]).await.unwrap().unwrap()
             ));
+            assert!(app.outbox_record(&received[0]).await.is_none());
         }
     }
 }
@@ -9458,7 +9460,7 @@ async fn test_send_acceptance_committed_before_the_follow_ups() {
     };
     let mut approval = approval;
     let mut queued = queued;
-    send_scenario(
+    let report = send_scenario(
         &s,
         Arc::clone(&inner) as Arc<dyn StateStore>,
         &mut approval,
@@ -9466,6 +9468,7 @@ async fn test_send_acceptance_committed_before_the_follow_ups() {
     )
     .await
     .unwrap();
+    assert!(report.queued.is_empty(), "{report:?}");
     assert_eq!(appends(&s), 1, "the commit after the append is {n}");
     let app = App::load(
         s.env_on(inner as Arc<dyn StateStore>),
@@ -9477,6 +9480,7 @@ async fn test_send_acceptance_committed_before_the_follow_ups() {
     .unwrap();
     let msg_id = queued.unwrap();
     assert!(accepted(&app.delivery(&msg_id).await.unwrap().unwrap()));
+    assert!(app.outbox_record(&msg_id).await.is_none());
 }
 
 /// A counterparty whose Pubky ID sorts before bob's, so it is met first.
@@ -10450,6 +10454,30 @@ async fn test_scripted_records_query_and_key_are_read_as_the_service_reads_them(
         format!("records?collection={escaped}&limit=%35"),
     ] {
         assert_eq!(scripted_get(&s, me, &rest).0, 200, "{rest}");
+    }
+}
+
+#[tokio::test]
+async fn test_scripted_claims_query_is_read_as_the_service_reads_it() {
+    let s = Setup::new();
+    let phone = s.join("phone").await;
+    let me = Some(phone.app_id());
+    let key = pubky_dispatch_core::enc::b64(&CLAIM);
+    for rest in [
+        "claims?after=AAAA".to_owned(),
+        format!("claims?after={key}="),
+        "claims?limit=+5".to_owned(),
+        "claims?limit=0".to_owned(),
+        "claims?limit=1001".to_owned(),
+        "claims?limit=5&limit=5".to_owned(),
+        "claims?limit=%zz".to_owned(),
+    ] {
+        let refused = (400, json!("bad_request"), true);
+        assert_eq!(scripted_get(&s, me, &rest), refused, "{rest}");
+    }
+    for rest in ["claims".to_owned(), format!("claims?after={key}&limit=%35")] {
+        let page = scripted_page(&s, me, &rest);
+        assert_eq!((&page["claims"], &page["next"]), (&json!([]), &json!(null)));
     }
 }
 
@@ -11804,6 +11832,7 @@ async fn test_scripted_first_call_without_a_record_is_refused_alike_at_every_rou
         ("GET", "feed".to_owned()),
         ("GET", "allow".to_owned()),
         ("GET", format!("claims/{claim}")),
+        ("GET", "claims".to_owned()),
         ("POST", "recovery/upload".to_owned()),
         ("GET", "directory".to_owned()),
         ("GET", "apps".to_owned()),
