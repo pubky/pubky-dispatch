@@ -317,8 +317,7 @@ The client keeps the index of each such history on the device, so `App::moved` s
 | `Moved::NoHistory` | No record of this history ever moved. A record the Dispatch doesn't hold was never written, or was deleted. |
 | `Moved::Listed` | The index lists it in these history files. |
 | `Moved::NotListed` | The app has the whole current index, and it doesn't list the record. Read it as `NoHistory`. |
-| `Moved::CantTell { later: true }` | The app hasn't read the current index or can't go by it yet, or the Homeserver didn't answer. Never take it for a record that was never written: run the background work below and ask again. |
-| `Moved::CantTell { later: false }` | The Homeserver answered, and asking again doesn't help: the part of the index that may have listed the record is lost, or the app has no access to the history's folder. Decide without the history, and still never take it for a record that was never written. |
+| `Moved::CantTell` | Never take it for a record that was never written. With `later: true` the app hasn't read the current index or can't go by it yet, or the Homeserver didn't answer: run the background work below and ask again. With `later: false` the Homeserver answered, and asking again doesn't help: the part of the index that may have listed the record is lost, or the app has no access to the history's folder. Decide without the history. |
 
 Implement `HistoryHomeserver` on the session of the app's grant, whose capabilities must cover the protocol's history folder. Return `TransportError::Refused` only where the Homeserver says that the grant doesn't cover the folder, since the app then takes it that there is nothing to wait for. Return another error for a session that has to be opened again. `is_current` resolves the identity's Homeserver past every cache and compares it with the one the session is at. A session goes on answering at a Homeserver the user has left.
 
