@@ -2911,6 +2911,68 @@ async fn test_recipient_lookup_failed_long_ago_or_read_since_is_made_again() {
     assert_eq!(s.reads_of(&carol), 2);
 }
 
+/// A message to a recipient written to before, looked up without the app while its Homeserver
+/// didn't answer: its try finds the recipient away, though nothing else was asked meanwhile
+/// and the recipient's Dispatch answers on the copy held.
+#[tokio::test]
+async fn test_recipient_lookup_that_failed_marks_the_message_it_was_for() {
+    let s = Setup::new(false);
+    let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.homeserver.set_down(true);
+    s.peer.set_staged(true);
+    let ids = queue_to(&s, &mut app, &[bob]).await;
+    let requests = s.router.log().len();
+    let nobody = std::collections::BTreeSet::new();
+    let left = app.flush_outbox_apart(&nobody).await.unwrap().apart;
+    assert!(left.len() == 1 && !left[0].unreached, "{left:?}");
+    let copy = look_up(&mut app, &bob).await;
+    let looked_up = app.take_recipient(copy).await.unwrap();
+    app.flush_message(&ids[0]).await.unwrap();
+    drop(looked_up);
+    let owed = app.outbox_delivery(&ids[0]).await.unwrap().unwrap();
+    assert!(owed.unreached && owed.tries == 1, "{owed:?}");
+    assert_eq!(s.sent_since(requests), Vec::<String>::new());
+    assert!(s.router.log().len() > requests);
+}
+
+/// A lookup that read a document says its recipient is there, also when the copy is older than
+/// the one held, so the next send reads again, and when one that failed before it is held too.
+#[tokio::test]
+async fn test_recipient_lookup_that_read_a_copy_marks_no_message() {
+    for failed_before in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = s.join_latent(Arc::new(MemoryStore::new())).await;
+        let carol = identity("carol").public();
+        let publish = |version| {
+            let doc = document("carol", version, "https://one.example");
+            s.w.homeserver.publish(&doc).unwrap();
+        };
+        publish(2);
+        app.peer_identity(&carol, false).await.unwrap();
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        let ids = queue_to(&s, &mut app, &[carol]).await;
+        s.w.homeserver.set_down(true);
+        let failed = look_up(&mut app, &carol).await;
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(1);
+        publish(1);
+        let read = look_up(&mut app, &carol).await;
+        let mut held = vec![app.take_recipient(read).await.unwrap()];
+        if failed_before {
+            held.push(app.take_recipient(failed).await.unwrap());
+        }
+        let reads = s.reads_of(&carol);
+        app.flush_message(&ids[0]).await.unwrap();
+        drop(held);
+        let owed = app.outbox_delivery(&ids[0]).await.unwrap().unwrap();
+        assert!(!owed.unreached && owed.tries == 1, "{owed:?}");
+        assert!(s.reads_of(&carol) > reads);
+    }
+}
+
 /// While the answer to a lookup is held, no other lookup asks for the same recipient, also
 /// where the app couldn't take the copy, so a host that looks up until nobody is left ends.
 #[tokio::test]
@@ -3260,39 +3322,77 @@ async fn test_flush_outbox_tries_a_message_queued_again_as_a_new_one() {
     assert_eq!(s.peer.received()[before..], [owed, sent]);
 }
 
-/// Three recipients whose Homeserver never answers, each read taking 3.6 s, tried once with
-/// the network up. A message to another, queued and tried in an outage, goes with the first
-/// flush after it, which waits for no lookup of the three. They go with the next one.
+/// Four recipients whose Homeserver doesn't answer, each read taking 3.6 s, and messages to them
+/// older than one to another that was tried as well. All were written to before, so nothing
+/// but their Homeservers is asked. From the pass after the one that finds them away, a flush
+/// tries the other message first and waits for none of the four.
 #[tokio::test]
 async fn test_flush_outbox_waits_for_no_recipient_that_cant_be_read() {
     let s = Setup::new(false);
-    let (mut app, latent) = s.join_latent(Arc::new(MemoryStore::new())).await;
-    let bob = s.w.bob.public();
-    let away = ["carol", "dave", "erin"].map(|name| identity(name).public());
-    for pubky in away {
-        latent.ms.lock().unwrap().insert(pubky, 3_600);
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, latent) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let mut away = Vec::new();
+    for name in ["carol", "dave", "erin", "frank"] {
+        away.push(s.slow_failing_counterparty(&app, &store, name, 0).await);
     }
-    let ids = queue_to(&s, &mut app, &away).await;
-    let sent = queue_to(&s, &mut app, &[bob]).await;
-    assert_eq!(app.flush_outbox().await.unwrap().done, sent);
+    let bob = s.w.bob.public();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
+    s.peer.set_staged(true);
+    let mut ids = queue_to(&s, &mut app, &away).await;
+    ids.extend(queue_to(&s, &mut app, &[bob]).await);
+    s.flush_while_more(&mut app).await;
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    for pubky in &away {
+        s.w.homeserver
+            .remove(*pubky, pubky_dispatch_core::records::IDENTITY_PATH);
+        latent.ms.lock().unwrap().insert(*pubky, 3_600);
+    }
+    let requests = s.router.log().len();
+    let started = s.w.clock.now_ms();
+    assert!(app.flush_outbox().await.unwrap().more);
+    assert_eq!(tries(&app, &ids).await, [2, 2, 2, 2, 1]);
+    assert_eq!(s.w.clock.now_ms() - started, 3_600);
+    assert_eq!(s.sent_since(requests), Vec::<String>::new());
+    assert!(!app.flush_outbox().await.unwrap().more);
+    s.peer.set_staged(false);
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!((&report.done[..], report.more), (&ids[4..], true));
+    assert_eq!(tries(&app, &ids[..4]).await, [2; 4]);
+    assert_eq!(s.w.clock.now_ms() - started, 3_600);
+    assert!(!app.flush_outbox().await.unwrap().more);
+    assert_eq!(tries(&app, &ids[..4]).await, [3; 4]);
+    assert_eq!(s.w.clock.now_ms() - started, 2 * 3_600);
+}
 
+/// The messages an app tried while it was offline itself, one to a recipient that can't be
+/// reached either: the first flush once it is back looks up both kinds, and all but that one
+/// go in the first pass.
+#[tokio::test]
+async fn test_flush_outbox_after_an_outage_sends_every_message_that_can_go() {
+    let s = Setup::new(false);
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, latent) = s
+        .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+        .await;
+    let carol = s.slow_failing_counterparty(&app, &store, "carol", 0).await;
+    let (first, _) = app.send(note_to(carol, "first")).await.unwrap();
+    app.send(note_to_bob(&s, "first")).await.unwrap();
     s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
     network(&s, false);
-    let missed = queue_to(&s, &mut app, &[bob]).await;
+    let mut ids = vec![first];
+    ids.extend(queue_to(&s, &mut app, &[s.w.bob.public(); 5]).await);
     s.flush_while_more(&mut app).await;
-    assert_eq!(tries(&app, &missed).await, [1]);
-
+    assert_eq!(tries(&app, &ids).await, [2, 1, 1, 1, 1, 1]);
     network(&s, true);
-    let (before, started) = (tries(&app, &ids).await, s.w.clock.now_ms());
-    let report = app.flush_outbox().await.unwrap();
-    assert_eq!(report.done, missed);
-    assert_eq!(s.w.clock.now_ms(), started);
-    assert_eq!(tries(&app, &ids).await, before);
-    assert!(report.more);
-    assert!(!app.flush_outbox().await.unwrap().more);
+    s.w.homeserver
+        .remove(carol, pubky_dispatch_core::records::IDENTITY_PATH);
+    latent.ms.lock().unwrap().insert(carol, 3_600);
+    let started = s.w.clock.now_ms();
+    assert_eq!(s.flush_all(&mut app, 2).await, ids[1..]);
+    assert_eq!(tries(&app, &ids[..1]).await, [3]);
     assert_eq!(s.w.clock.now_ms() - started, 3_600);
-    let again: Vec<_> = before.iter().map(|tries| tries + 1).collect();
-    assert_eq!(tries(&app, &ids).await, again);
 }
 
 /// The order of a pass over new messages, some that keep failing and some to recipients that

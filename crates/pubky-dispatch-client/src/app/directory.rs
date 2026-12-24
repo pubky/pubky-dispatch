@@ -466,7 +466,6 @@ impl RecipientLookup {
         RecipientCopy {
             pubky: self.pubky,
             started_ms,
-            ended_ms: self.clock.now_ms(),
             copy: read.ok().flatten(),
         }
     }
@@ -478,7 +477,6 @@ impl RecipientLookup {
 pub struct RecipientCopy {
     pubky: [u8; 32],
     started_ms: u64,
-    ended_ms: u64,
     copy: Option<IdentityDoc>,
 }
 
@@ -639,30 +637,23 @@ impl App {
     }
 
     /// Whether this call couldn't read `pubky`'s `identity.json`, or a lookup of it whose
-    /// [`LookedUpRecipient`] is still held was made, and then whether one couldn't read it.
+    /// [`LookedUpRecipient`] is still held was made, and then whether the latest one couldn't.
     fn just_looked_up(&self, pubky: &[u8; 32], now: u64) -> Option<bool> {
         if self.read_failed(pubky) {
             return Some(true);
         }
         let held = self.looked_up.iter().filter_map(Weak::upgrade);
         held.filter(|lookup| lookup.pubky == *pubky && lookup.read.is_fresh(now))
+            .max_by_key(|lookup| lookup.read.homeserver_ms)
             .map(|lookup| lookup.unread)
-            .max()
     }
 
-    /// Whether `pubky` can't be reached, for the order of the messages to it, when the last
-    /// try said `before`. A failed lookup of its `identity.json` shows it, but only once
-    /// something else answered since that read began, the own Dispatch or the lookup of
-    /// another: otherwise the app itself may be offline, and `before` stands.
-    pub(super) async fn recipient_unreached(
-        &self,
-        pubky: &[u8; 32],
-        before: bool,
-    ) -> Result<bool, AppError> {
-        let mut held = self.looked_up.iter().filter_map(Weak::upgrade);
-        let unreached = held
-            .any(|lookup| lookup.pubky == *pubky && self.answered_ms >= lookup.read.homeserver_ms);
-        Ok((before || unreached) && self.read_is_due(pubky).await?)
+    /// Whether the try under way couldn't read `pubky`'s `identity.json` and holds no fresh copy
+    /// of it, for the order of the messages to it. An app that is offline itself finds so of
+    /// everyone it tries.
+    pub(super) async fn recipient_unreached(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
+        let unread = self.just_looked_up(pubky, self.now()) == Some(true);
+        Ok(unread && self.read_is_due(pubky).await?)
     }
 
     /// Whether a send to `pubky` would read its `identity.json` ([`App::peer_identity`]).
@@ -744,7 +735,6 @@ impl App {
             // Unless the app holds a fresh copy since.
             None => self.read_is_due(&pubky).await?,
             Some(copy) => {
-                self.answered_ms = self.answered_ms.max(Some(read.ended_ms));
                 // No copy is taken of an identity seen equivocating since, nor ever of the own
                 // one here, whose copies have checks of their own.
                 if pubky != self.state.meta.identity

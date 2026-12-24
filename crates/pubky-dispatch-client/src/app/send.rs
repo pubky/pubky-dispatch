@@ -1144,7 +1144,8 @@ pub struct OutboxDelivery {
     pub tries: u64,
     /// The host or its protocol holds it back now, so a try would send nothing.
     pub waits: bool,
-    /// The recipient couldn't be reached in the last try.
+    /// The recipient's `identity.json` couldn't be read in the last try: it can't be reached,
+    /// or the app itself was offline.
     pub unreached: bool,
 }
 
@@ -3218,7 +3219,8 @@ impl App {
     /// - A pass tries the messages never tried first, also those queued since it began. Last
     ///   come those whose recipient's `identity.json` couldn't be read in their last try, and
     ///   no flush tries one of these with others: a message that can go waits for no lookup
-    ///   of a recipient that can't be reached. Within each kind the oldest go first.
+    ///   of a recipient that can't be reached. What an app tried while it was offline itself is
+    ///   of that kind too, until its next try. Within each kind the oldest go first.
     ///   An owed delivery that failed goes behind those not tried yet. A held message
     ///   ([`App::hold_queued`]) makes no request for its delivery and doesn't count towards
     ///   the four.
@@ -4208,7 +4210,7 @@ impl App {
         // 7.4.10).
         let presented = !own && invite.is_some();
         let doc = self.peer_identity(&to, false).await;
-        item.unreached = self.recipient_unreached(&to, item.unreached).await?;
+        item.unreached = self.recipient_unreached(&to).await?;
         let doc = match doc {
             Ok(doc) => doc,
             Err(error) => return queued_or(error).map(Delivered::Tried),

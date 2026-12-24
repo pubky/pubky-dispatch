@@ -988,10 +988,6 @@ pub struct App {
     /// while the [`LookedUpRecipient`] is held, by the flush under way or by the host. So it
     /// ends with a call dropped midway too.
     looked_up: Vec<Weak<directory::LookedUp>>,
-    /// When the own Dispatch last answered a request of this app value with its time, or a
-    /// recipient's Homeserver a lookup, device clock: a sign that the app itself isn't offline
-    /// ([`App::recipient_unreached`]).
-    answered_ms: Option<u64>,
     /// The identities whose `identity.json` the public call under way couldn't read from their
     /// Homeservers, which it asks no second time ([`App::begin_reads`]).
     failed_reads: directory::FailedReads,
@@ -1400,7 +1396,6 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 looked_up: Vec::new(),
-                answered_ms: None,
                 failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
@@ -1619,7 +1614,6 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 looked_up: Vec::new(),
-                answered_ms: None,
                 failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
@@ -3630,7 +3624,6 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 looked_up: Vec::new(),
-                answered_ms: None,
                 failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
@@ -5758,7 +5751,6 @@ impl App {
             Some(time) => {
                 let local = self.clock.sample();
                 let now = local.at_ms;
-                self.answered_ms = Some(now);
                 self.time_fresh_at = Some(ServiceTimeSample {
                     local,
                     service_ms: time,
