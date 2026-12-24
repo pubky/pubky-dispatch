@@ -240,7 +240,7 @@ async fn check_ownership(raw: bool) {
                 if raw {
                     p.chat.raw_ops.lock().unwrap().push(write);
                     let seq = p.send(app.app_id(), "chat.item");
-                    let report = app.receive(None).await.unwrap();
+                    let report = app.receive_known(None).await.unwrap();
                     assert_eq!(
                         report
                             .events

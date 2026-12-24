@@ -149,6 +149,14 @@ The client verifies the envelope and signed message, recipient, sender standing,
 
 Use `feed_wait(seconds)` and its `wait()` between reads. The handle makes no change to the app, even when cancelled. Use `WaitPace::after_wait` with the requested seconds and elapsed time. Use `after_failed_read` for a retryable read failure. The host supplies the timer.
 
+`receive` never waits for another person's server. A message is judged by its sender's `identity.json`, and a copy the app read less than 10 minutes ago is enough. For any other sender the message is held (`AppEvent::Held`), the messages of everyone else go on, and `ReceiveReport::senders_awaited` says how many senders are to be asked. Asking them is the host's part, and nothing else brings those messages: a host that never does it loses none before the bounds of saved inputs, but doesn't get them either.
+
+- **A host with other work for the app,** such as a server or an open wallet, starts `drive_peers` in a task of its own after each `receive` whose `senders_awaited` isn't 0. It asks everyone at the same time and needs the app only for short turns, which the host runs under its lock or on the task that owns the app. A sender who doesn't answer holds up only their own messages, for as long as the host's `HomeserverReader` allows. When an answer lets a message be judged, `feed_wait` ends with `Woken::Ready` and the next `receive` has it. A second `drive_peers` beside a running one asks nobody twice.
+- **An app woken for one read,** as by a push notification, calls `receive_and_look_up` in place of `receive`. It asks the senders and reads again in the same call, and holds the app until the slowest has answered.
+- **A host with a scheduler of its own** takes `work_due`, which reads memory only, and calls `peer_step` for each: without an answer it gives the `PeerAsk` to await, with the answer it takes it.
+
+An ask the host drops is due again at once, and one it neither awaits nor drops keeps that contact from being asked. A failed request judges nothing, and the next `receive` that meets the message has it made again. A message whose sender's copy doesn't list its app is dropped only by a request that began after the message was first held, at most one a minute for one sender. A message that waited is judged by the lists as they are then, so one that came just before a block of its sender is judged with the block.
+
 | Case | What happened and what to do |
 |---|---|
 | `Woken::Ready` | The page has an item or more pages. Read now to verify and handle them. |

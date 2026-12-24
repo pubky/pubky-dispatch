@@ -159,7 +159,7 @@ async fn test_testing_app_joins_and_receives_a_peer_message() {
             &[me],
         )
         .unwrap();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_and_look_up(None).await.unwrap();
     assert!(
         report.events.iter().any(
             |e| matches!(e, AppEvent::MessageReceived { seq: s, msg_id, .. }
@@ -191,7 +191,7 @@ async fn test_testing_app_refuses_a_kind_the_protocol_does_not_accept() {
             &[me],
         )
         .unwrap();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_and_look_up(None).await.unwrap();
     assert!(
         report
             .events
@@ -447,7 +447,7 @@ fn items_of(answer: &Response) -> usize {
 async fn test_testing_holding_transport_holds_a_waiting_read_until_an_item_comes() {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     let me = app.app_id();
     let dispatch = s.alice.dispatch();
     let transport = dispatch.holding_transport();
@@ -482,8 +482,8 @@ async fn test_testing_held_read_doesnt_hold_up_other_requests() {
     s.router.add(DISPATCH_ORIGIN, Arc::clone(&transport));
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
-    wallet.receive(None).await.unwrap();
-    phone.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
+    phone.receive_and_look_up(None).await.unwrap();
     let mut first = transport.send(waiting_read(&s, &wallet, "25"));
     assert!(poll_once(&mut first).is_none());
     let mut second = transport.send(waiting_read(&s, &phone, "25"));
@@ -515,7 +515,7 @@ async fn test_testing_held_read_doesnt_hold_up_other_requests() {
 async fn test_testing_holding_transport_answers_a_waiting_read_once_its_wait_passed() {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     let dispatch = s.alice.dispatch();
     let transport = dispatch.holding_transport();
 
@@ -538,7 +538,7 @@ async fn test_testing_holding_transport_answers_a_waiting_read_once_its_wait_pas
 async fn test_testing_waiting_read_is_not_held_without_cause() {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     let me = app.app_id();
     let dispatch = s.alice.dispatch();
     let holding = dispatch.holding_transport();
@@ -622,12 +622,12 @@ fn note(s: &Setup, to: &[[u8; 16]]) -> u64 {
 async fn test_testing_entry_goes_once_its_reader_passed_it() {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     let before = app.cursor().seq;
     // Read and not yet passed: the entry waits for its target (Dispatch wire 9.1).
     note(&s, &[app.app_id()]);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     assert_eq!(feed_past(&s, &app, before).await.0, ["entry"]);
     // Passed: it goes.
     app.flush_cursor().await.unwrap();
@@ -636,7 +636,7 @@ async fn test_testing_entry_goes_once_its_reader_passed_it() {
     s.alice.dispatch().keep_passed_entries();
     let before = app.cursor().seq;
     note(&s, &[app.app_id()]);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     assert_eq!(feed_past(&s, &app, before).await.0, ["entry"]);
 }
@@ -651,7 +651,7 @@ async fn test_testing_lagging_app_is_marked_and_told_what_it_missed() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     for app in [&mut wallet, &mut phone] {
-        app.receive(None).await.unwrap();
+        app.receive_and_look_up(None).await.unwrap();
         app.flush_cursor().await.unwrap();
     }
     let both = [wallet.app_id(), phone.app_id()];
@@ -659,13 +659,13 @@ async fn test_testing_lagging_app_is_marked_and_told_what_it_missed() {
 
     // The wallet reads each note; the phone reads none.
     note(&s, &both);
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     wallet.flush_cursor().await.unwrap();
     assert!(!dispatch.app(&phone.app_id()).lagging, "within its share");
     note(&s, &both);
     assert!(dispatch.app(&phone.app_id()).lagging, "past its share");
     assert!(!dispatch.app(&wallet.app_id()).lagging, "the wallet reads");
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     wallet.flush_cursor().await.unwrap();
 
     // One `missed` item covers both notes, shown to the phone alone.
@@ -690,7 +690,7 @@ async fn test_testing_entry_without_a_reader_becomes_unreadable_with_its_entry_i
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     for app in [&mut wallet, &mut phone] {
-        app.receive(None).await.unwrap();
+        app.receive_and_look_up(None).await.unwrap();
         app.flush_cursor().await.unwrap();
     }
     let start = wallet.cursor().seq;
@@ -755,7 +755,7 @@ fn code_of(answer: &Response) -> String {
 /// A wallet that has read to the end, and its read with `wait`, held by the Dispatch.
 async fn held_read(s: &Setup) -> (App, Request) {
     let mut app = s.join("wallet").await;
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     let request = waiting_read(s, &app, "25");
     (app, request)
@@ -878,7 +878,7 @@ async fn two_apps_at_a_small_quota(s: &Setup) -> (App, App) {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     for app in [&mut wallet, &mut phone] {
-        app.receive(None).await.unwrap();
+        app.receive_and_look_up(None).await.unwrap();
         app.flush_cursor().await.unwrap();
     }
     (wallet, phone)
@@ -886,7 +886,7 @@ async fn two_apps_at_a_small_quota(s: &Setup) -> (App, App) {
 
 /// `app` reads its feed and moves its cursor past what it read.
 async fn read_and_pass(app: &mut App) {
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     app.flush_cursor().await.unwrap();
 }
 

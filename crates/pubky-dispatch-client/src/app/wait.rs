@@ -14,11 +14,15 @@
 //! copy is zeroized when the handle is dropped and never shown in `Debug`; the handle holds
 //! nothing else secret: no scope key, no naming key, no store.
 
+use std::pin::pin;
+use std::sync::Arc;
 use std::time::Duration;
 
+use futures_util::future::{Either, select};
 use pubky_dispatch_core::ops::Position;
 
 use super::App;
+use super::peer::WaitEnd;
 use crate::client::DispatchClient;
 use crate::client::answers::FeedQuery;
 
@@ -46,7 +50,8 @@ pub const MAX_PAUSE_MS: u64 = 60_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Woken {
-    /// The feed shows something past the position waited from: the host calls
+    /// The feed shows something past the position waited from, or a sender's `identity.json`
+    /// came that a waiting entry can be judged by ([`super::drive_peers`]): the host calls
     /// [`App::receive`] with no wait.
     Ready,
     /// The wait passed with nothing to show: the host takes a fresh handle and waits again.
@@ -116,6 +121,9 @@ pub(crate) struct WaitFrom {
 /// loop {
 ///     match app.receive(None).await {
 ///         Ok(report) if report.more => continue,   // a per-call budget stopped the read
+///         Ok(report) if report.senders_awaited > 0 => {
+///             // drive_peers in a task of its own: an answer ends the wait below
+///         }
 ///         Ok(_) => {}
 ///         Err(_) => {                               // Left is for good, Stopped may end
 ///             sleep(pace.after_failed_read()).await;
@@ -135,9 +143,10 @@ pub(crate) struct WaitFrom {
 /// }
 /// ```
 pub struct FeedWait {
-    /// What the wait is at once when it sends nothing: [`Woken::ReadNow`] or
-    /// [`Woken::ReadLater`].
+    /// What the wait is at once when it sends nothing.
     held: Result<Held, Woken>,
+    /// Ends the wait when an entry can be judged.
+    end: Arc<WaitEnd>,
 }
 
 struct Held {
@@ -176,8 +185,9 @@ impl FeedWait {
     /// answer (Dispatch wire 7.1, 7.4.4). [`Woken::Ready`] for a page with an item or with
     /// `more`, [`Woken::Quiet`] for an empty one, and [`Woken::ReadNow`] for anything else:
     /// a refusal, an answer that doesn't verify, a frozen account, a transport error. A
-    /// handle taken when no wait can tell anything sends nothing and is
-    /// [`Woken::ReadNow`] or [`Woken::ReadLater`] at once ([`App::feed_wait`]).
+    /// handle taken when no wait can tell anything sends nothing and is one of these or
+    /// [`Woken::ReadLater`] at once ([`App::feed_wait`]). It is [`Woken::Ready`] too, before the
+    /// Dispatch answers, once an awaited sender's document came.
     ///
     /// The handle commits no app state and moves no cursor. The foreground owner receives
     /// verified recovery evidence in request order before acting. Dropping an unanswered
@@ -193,7 +203,12 @@ impl FeedWait {
                 limit: Some(1),
                 wait: Some(held.seconds),
             };
-            match held.client.feed(query).await {
+            let page = pin!(held.client.feed(query));
+            let page = match select(pin!(self.end.ended()), page).await {
+                Either::Left(_) => return Woken::Ready,
+                Either::Right((page, _)) => page,
+            };
+            match page {
                 Ok(page) if page.freeze.is_some() => Woken::ReadNow,
                 Ok(page) if !page.items.is_empty() || page.more => Woken::Ready,
                 Ok(_) if held.read_after => Woken::ReadNow,
@@ -265,7 +280,8 @@ impl App {
     /// 7.4.4). It waits from the position the last read was shown through, past the
     /// entries the cursor stays before, or from the cursor.
     ///
-    /// A handle taken when no wait can tell anything sends nothing. It is
+    /// A handle taken when no wait can tell anything sends nothing. It is [`Woken::Ready`] at
+    /// once when a sender's document came that the next read judges an entry by. It is
     /// [`Woken::ReadNow`] at once after a failed call, whose state the next read loads
     /// again, and for an app not registered yet. It is [`Woken::ReadLater`] at once after a
     /// read that stopped or whose listing waits for a key, until a read gets further, and
@@ -274,6 +290,7 @@ impl App {
     pub fn feed_wait(&self, seconds: u32) -> FeedWait {
         FeedWait {
             held: self.held_wait(seconds),
+            end: self.peer_requests.new_wait(),
         }
     }
 
@@ -297,6 +314,9 @@ impl App {
             || self.next_wait == NextWait::Later
         {
             return Err(Woken::ReadLater);
+        }
+        if self.peer_requests.to_judge() {
+            return Err(Woken::Ready);
         }
         if self.state.chain.is_none() {
             return Err(Woken::ReadNow);

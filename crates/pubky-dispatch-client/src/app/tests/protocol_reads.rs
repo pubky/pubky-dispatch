@@ -278,7 +278,7 @@ async fn test_receive_need_reads_the_claim_and_settles_it_with_the_cursor() {
     let mut phone = join(&w, protocol.clone(), "phone").await;
     let claim_key = attempt_elsewhere(&mut phone).await;
     let (seq, _) = w.note(wallet.app_id(), "receipt");
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert!(seen[0].fetched.is_none(), "asked first");
@@ -311,7 +311,7 @@ async fn test_receive_need_of_an_absent_claim_applies_without_it() {
     let protocol = ReadsProtocol::new(Mode::Settle);
     let mut wallet = join(&w, protocol.clone(), "wallet").await;
     let (seq, _) = w.note(wallet.app_id(), "receipt");
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[1].fetched, Some(ClaimFetch::Absent));
@@ -330,7 +330,7 @@ async fn test_receive_need_refused_read_is_handed_over_with_its_code() {
         code: ErrorCode::PermissionMissing,
         current: json!(null),
     });
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(
         seen[1].fetched,
@@ -362,7 +362,7 @@ async fn test_receive_need_unknown_code_is_handed_over_or_waits_by_its_status() 
             code: "teapot".into(),
             retry_after: None,
         });
-        wallet.receive(None).await.unwrap();
+        wallet.receive_known(None).await.unwrap();
         assert_eq!(wallet.cursor().seq < seq, waits, "{status}");
         if !waits {
             assert_eq!(
@@ -371,7 +371,7 @@ async fn test_receive_need_unknown_code_is_handed_over_or_waits_by_its_status() 
                 "{status}"
             );
         }
-        wallet.receive(None).await.unwrap();
+        wallet.receive_known(None).await.unwrap();
         assert_eq!(wallet.cursor().seq, seq, "{status}");
     }
 }
@@ -389,11 +389,11 @@ async fn test_receive_need_failing_for_now_holds_the_entry() {
         code: ErrorCode::Unavailable,
         current: json!(null),
     });
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     assert!(wallet.cursor().seq < seq, "the entry waits");
     assert_eq!(w.dispatch.claim(&claim_key).unwrap().step, 1);
     // Read again at the next read of the feed, and settled then.
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     assert_eq!(wallet.cursor().seq, seq);
     assert_eq!(w.dispatch.claim(&claim_key).unwrap().step, 2);
 }
@@ -404,7 +404,7 @@ async fn test_receive_need_asked_again_parks_the_entry() {
     let protocol = ReadsProtocol::new(Mode::NeedAgain);
     let mut wallet = join(&w, protocol.clone(), "wallet").await;
     let (seq, _) = w.note(wallet.app_id(), "receipt");
-    let report = wallet.receive(None).await.unwrap();
+    let report = wallet.receive_known(None).await.unwrap();
     // One read, then the same need again: stored and passed, no loop.
     assert_eq!(protocol.seen().len(), 2);
     assert!(report.events.iter().any(|e| matches!(
@@ -413,7 +413,7 @@ async fn test_receive_need_asked_again_parks_the_entry() {
     )));
     assert_eq!(wallet.cursor().seq, seq);
     // Not tried again.
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 2);
 }
 
@@ -423,7 +423,7 @@ async fn test_receive_need_past_the_bound_reads_nothing() {
     let protocol = ReadsProtocol::new(Mode::NeedTooMany);
     let mut wallet = join(&w, protocol.clone(), "wallet").await;
     let (seq, _) = w.note(wallet.app_id(), "receipt");
-    let report = wallet.receive(None).await.unwrap();
+    let report = wallet.receive_known(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 1);
     assert!(report.events.iter().any(|e| matches!(
         e,
@@ -459,7 +459,7 @@ async fn need_scenario(
             }
             Err(error) => return Err(error),
         };
-    wallet.receive(None).await?;
+    wallet.receive_known(None).await?;
     if phone.is_none() {
         let mut other = join(w, protocol.clone(), "phone").await;
         attempt_elsewhere(&mut other).await;
@@ -468,8 +468,8 @@ async fn need_scenario(
     if sent.is_none() {
         *sent = Some(w.note(wallet.app_id(), "receipt").0);
     }
-    wallet.receive(None).await?;
-    wallet.receive(None).await?;
+    wallet.receive_known(None).await?;
+    wallet.receive_known(None).await?;
     Ok(())
 }
 
@@ -830,7 +830,7 @@ async fn epoch_scenario(
             }
             Err(error) => return Err(error),
         };
-    app.receive(None).await?;
+    app.receive_known(None).await?;
     let held = app.read_record(&inbox()).await?;
     if held.is_some_and(|r| ids(r.content.value()) == vec!["a"]) {
         return Ok(());

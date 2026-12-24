@@ -220,7 +220,7 @@ async fn uncertain_write_held_until_its_generation_serves(fault: Fault, applied:
     let w = World::new();
     let mut app = w.join("wallet").await;
     let me = app.app_id();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let peer = w.bob.public();
     w.dispatch.fail_next(fault);
     let failure = app.submit_batch(reply_grant(peer)).await.unwrap_err();
@@ -260,7 +260,7 @@ async fn uncertain_write_held_until_its_generation_serves(fault: Fault, applied:
         path: "/ops".into(),
         after: 0,
     });
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     assert_eq!(app.recovery_required(), Some(notice));
     assert_eq!(app.kept_batches().await.unwrap()[0].1.body, original);
     assert!(w.dispatch.unreached_bodies().is_empty());
@@ -279,9 +279,9 @@ async fn uncertain_write_held_until_its_generation_serves(fault: Fault, applied:
         ProviderStatus::Current
     );
     assert!(app.recovery_required().is_none());
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(w.dispatch.unreached_bodies(), [original]);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     // The same bytes went again and the answer settled them as applied, not dropped.
     assert!(matches!(
         app.kept_batch(id).await.unwrap(),
@@ -608,7 +608,7 @@ async fn reads_refused_for_now(w: &World, app: &mut App, path: &str, reads: usiz
     use crate::app::ProviderHealth;
     for _ in 0..reads {
         unavailable_at(w, path);
-        let error = app.receive(None).await.unwrap_err();
+        let error = app.receive_known(None).await.unwrap_err();
         assert_eq!(error.code(), Some(ErrorCode::Unavailable), "{error:?}");
         w.clock.advance_ms(60_000);
     }
@@ -640,10 +640,10 @@ async fn test_app_join_waits_for_a_service_unavailable() {
     reads_refused_for_now(&w, &mut app, "/ops", 3).await;
     let me = app.app_id();
     assert!(w.dispatch.app(&me).receive_key.is_none());
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(w.dispatch.app(&me).receive_key.is_some());
     let (seq, _) = w.note(me, "hello");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
 }
 
@@ -721,18 +721,18 @@ async fn scenario(
         Err(error) => return Err(error),
     };
     // The registration may still be owed: the first read finishes it.
-    app.receive(None).await?;
+    app.receive_known(None).await?;
     while sent.len() < 2 {
         let text = format!("note {}", sent.len());
         sent.push(w.note(app.app_id(), &text).0);
     }
-    app.receive(None).await?;
+    app.receive_known(None).await?;
     if app.receive_key_numbers().last() == Some(&0) {
         w.clock.advance_ms(25 * HOUR);
-        app.receive(None).await?;
+        app.receive_known(None).await?;
     }
-    app.receive(None).await?;
-    app.receive(None).await?;
+    app.receive_known(None).await?;
+    app.receive_known(None).await?;
     Ok(())
 }
 
@@ -821,11 +821,11 @@ async fn test_app_rotation_registers_then_deletes_after_the_cursor_passes() {
     let me = app.app_id();
     // Nothing opened yet: no rotation, however long the wait.
     w.clock.advance_ms(30 * HOUR);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.receive_key_numbers(), vec![0]);
     // An opened envelope, then a day: the read rotates.
     w.note(me, "one");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(e, AppEvent::Rotated { n: 1 })),
         "{:?}",
@@ -837,7 +837,7 @@ async fn test_app_rotation_registers_then_deletes_after_the_cursor_passes() {
     assert!(app.cursor().seq < registration);
     // A message sealed to the old key before the registration still opens: the order is
     // read, register, read past the registration, delete.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq >= registration);
     assert!(has(&report.events, |e| matches!(
         e,
@@ -846,7 +846,7 @@ async fn test_app_rotation_registers_then_deletes_after_the_cursor_passes() {
     assert_eq!(app.receive_key_numbers(), vec![1]);
     // A note sealed to the new key opens.
     let (seq, _) = w.note(me, "two");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq));
 }
 
@@ -877,7 +877,7 @@ async fn test_app_two_devices_rotating_at_once_one_discards_its_key() {
     )
     .await
     .unwrap();
-    b.receive(None).await.unwrap();
+    b.receive_known(None).await.unwrap();
     b.end_reconcile_all().await.unwrap();
     a.take_device_keys(b.device_keys()).await.unwrap();
     // Device A rotates; B doesn't know A's key yet: it waits for device sync.
@@ -889,7 +889,7 @@ async fn test_app_two_devices_rotating_at_once_one_discards_its_key() {
     b.take_device_keys(a.device_keys()).await.unwrap();
     assert!(b.receive_key_numbers().contains(&2));
     let (seq, _) = w.note(me, "to both");
-    let report = b.receive(None).await.unwrap();
+    let report = b.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
 }
 
@@ -1599,7 +1599,7 @@ async fn test_app_resend_call_the_protocol_fails_is_made_again() {
 #[tokio::test]
 async fn test_app_holds_then_parks_an_unverifiable_sender() {
     let w = World::new();
-    let mut wallet = w.join("wallet").await;
+    let mut wallet = w.join_knowing_nobody("wallet").await;
     let phone = w.join("phone").await;
     let me = wallet.app_id();
     w.homeserver.set_down(true);
@@ -1616,7 +1616,7 @@ async fn test_app_holds_then_parks_an_unverifiable_sender() {
             &[me],
         )
         .unwrap();
-    let report = wallet.receive(None).await.unwrap();
+    let report = wallet.receive_known(None).await.unwrap();
     assert!(has(
         &report.events,
         |e| matches!(e, AppEvent::Held { seq } if *seq == held)
@@ -1625,11 +1625,11 @@ async fn test_app_holds_then_parks_an_unverifiable_sender() {
     // The cursor stays before the held entry, so the inbox keeps it.
     assert!(wallet.cursor().seq < held);
     // Read again: the held one is still held, the later one isn't processed twice.
-    let report = wallet.receive(None).await.unwrap();
+    let report = wallet.receive_known(None).await.unwrap();
     assert!(!received(&report.events, later));
     // After the bounded wait it is stored locally and passed.
     w.clock.advance_ms(25 * HOUR);
-    let report = wallet.receive(None).await.unwrap();
+    let report = wallet.receive_known(None).await.unwrap();
     let stored_id = report
         .events
         .iter()
@@ -1649,7 +1649,7 @@ async fn test_app_holds_then_parks_an_unverifiable_sender() {
     assert_eq!(w.effects(), 0, "{:?}", report.events);
     // Once the sender can be checked, it is applied.
     w.homeserver.set_down(false);
-    let report = wallet.receive(None).await.unwrap();
+    let report = wallet.receive_known(None).await.unwrap();
     assert!(has(
         &report.events,
         |e| matches!(e, AppEvent::Unparked { seq, stored_id: s } if *seq == held && *s == stored_id)
@@ -2213,7 +2213,7 @@ async fn test_kept_effect_window_holds_with_the_device_clock_ahead_at_the_keep()
             path: "ops".into(),
             after,
         });
-        let _ = app.receive(None).await;
+        let _ = app.receive_known(None).await;
         w.dispatch.lock().faults.clear();
         if app.state.pending_effect.is_some() {
             break;
@@ -2233,7 +2233,7 @@ async fn test_kept_effect_window_holds_with_the_device_clock_ahead_at_the_keep()
         current: json!(null),
     });
     let built = w.protocol.received.lock().unwrap().len();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     // Past the window: not sent again, stored as uncertain, never built again.
     assert!(
         has(&report.events, |e| matches!(
@@ -2644,7 +2644,7 @@ async fn test_parked_retry_effect_is_kept_at_a_fresh_service_time() {
         code: ErrorCode::QuotaExceeded,
         current: json!(null),
     });
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         app.stored_at(seq).map(|p| p.reason),
         Some(ParkReason::Quota)
@@ -2654,7 +2654,7 @@ async fn test_parked_retry_effect_is_kept_at_a_fresh_service_time() {
     w.clock.advance_ms(30 * 24 * HOUR);
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    let _ = app.receive(None).await;
+    let _ = app.receive_known(None).await;
     let pending = app.state.pending_effect.as_ref().unwrap();
     assert_eq!(pending.seq, seq);
     let age = w.clock.now_ms() - pending.kept_ms;
@@ -2795,7 +2795,7 @@ async fn test_kept_effect_window_holds_with_the_device_clock_behind_at_the_resen
     let (seq, _) = w.note(me, "before");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     // A fresh load, the service time it holds from before; 30 days and half an hour on,
     // the device clock reads two hours behind.
     let mut env = w.env();
@@ -2812,7 +2812,7 @@ async fn test_kept_effect_window_holds_with_the_device_clock_behind_at_the_resen
         current: json!(null),
     });
     let built = w.protocol.received.lock().unwrap().len();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     // A service time read first shows it past the window: not sent again.
     assert!(
         has(&report.events, |e| matches!(
@@ -2843,12 +2843,12 @@ async fn test_app_kept_effect_refused_for_an_expired_certificate_waits_for_the_r
     let (seq, _) = w.note(me, "before");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert_eq!(w.effects(), 1);
     // The certificate expires: the resend is refused about the caller, so the effect stays.
     w.clock.set_ms(old.expires_at() + 1);
     let Err(AppError::Dispatch(crate::ClientError::Dispatch { code, .. })) =
-        app.receive(None).await
+        app.receive_known(None).await
     else {
         panic!("an expired app is refused");
     };
@@ -2891,7 +2891,7 @@ async fn test_app_kept_effect_refused_for_an_expired_certificate_waits_for_the_r
     // The renewal is taken, the same bytes go again and show the effect applied: once.
     let mut events = Vec::new();
     for _ in 0..2 {
-        if let Ok(report) = app.receive(None).await {
+        if let Ok(report) = app.receive_known(None).await {
             events.extend(report.events);
         }
     }
@@ -3075,11 +3075,11 @@ async fn test_app_lifecycle_operation_in_an_effect_doesnt_stall_the_feed() {
         .await
         .unwrap();
     let (first, _) = w.note(app.app_id(), "note");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     lifecycle_effect_refused(&mut app, &report, first).await;
     // Later entries go on, and the stored one isn't tried again.
     let (second, _) = w.note(app.app_id(), "later note");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq >= second);
     assert!(
         !has(&report.events, |e| matches!(e, AppEvent::Unparked { .. })),
@@ -3110,7 +3110,7 @@ async fn test_app_lifecycle_operation_in_a_stored_entrys_effect_stores_it_for_go
         code: ErrorCode::QuotaExceeded,
         current: json!(null),
     });
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         app.stored_at(seq).map(|p| p.reason),
         Some(ParkReason::Quota)
@@ -3121,7 +3121,7 @@ async fn test_app_lifecycle_operation_in_a_stored_entrys_effect_stores_it_for_go
         .active
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let applied = w.dispatch.applied().len();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     lifecycle_effect_refused(&mut app, &report, seq).await;
     assert_eq!(w.dispatch.applied().len(), applied);
 }
@@ -3152,7 +3152,7 @@ async fn test_app_entry_stored_for_good_drops_its_retry_count() {
     app.commit(tx).await.unwrap();
     app.state.retries.insert(seq, retry);
     // Stored for good, its effect carrying a lifecycle operation: the count goes with it.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     lifecycle_effect_refused(&mut app, &report, seq).await;
     assert!(app.no_retries(), "{:?}", app.state.retries);
     let loaded = w.load(app.app_id()).await;
@@ -3182,7 +3182,7 @@ async fn test_app_refuses_lifecycle_operations_in_a_protocol_effect() {
                 .unwrap();
             let (seq, _) = w.note(app.app_id(), "note");
             let applied = w.dispatch.applied().len();
-            let report = app.receive(None).await.unwrap();
+            let report = app.receive_known(None).await.unwrap();
             if in_context {
                 // The context refuses it; the effect goes without it.
                 assert_eq!(*protocol.answers.lock().unwrap(), vec![false]);
@@ -3663,9 +3663,9 @@ async fn test_app_skips_a_bundle_part_with_another_naming_key() {
 async fn backup_then_rotate(w: &World, app: &mut App) -> AppBackup {
     let backup = app.backup().await.unwrap();
     w.note(app.app_id(), "before the rotation");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(25 * HOUR);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.receive_key_numbers().last(), Some(&1));
     backup
 }
@@ -3777,7 +3777,7 @@ async fn test_app_restore_takes_registrations_since_the_backup_as_its_own() {
     let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     let (mut restored, _) = restored(&w, &backup).await;
     assert!(restored.reconcile_mode());
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     // The host is told once, with the time the registration was accepted at.
     let told = elsewhere(&report.events);
     assert!(matches!(told[..], [(1, Some(_))]), "{told:?}");
@@ -3790,7 +3790,7 @@ async fn test_app_restore_takes_registrations_since_the_backup_as_its_own() {
     assert!(restored.may_attempt(false).is_ok());
     // A note sealed to the new key arrives.
     let (seq, _) = w.note(restored.app_id(), "after the restore");
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq));
     assert!(elsewhere(&report.events).is_empty());
     assert_eq!(restored.pause(), None);
@@ -3836,15 +3836,15 @@ async fn restored_three_rotations_on(w: &World) -> App {
     }
     for _ in 0..3 {
         w.note(app.app_id(), "before the rotation");
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         w.clock.advance_ms(25 * HOUR);
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert_eq!(app.receive_key_numbers().last(), Some(&3));
     drop(app);
     let (mut restored, _) = restored(w, &backup).await;
     restored.config.page_size = 1;
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     assert!(report.more);
     assert_eq!(taken(&restored), vec![3]);
     assert!(elsewhere(&report.events).is_empty());
@@ -3855,7 +3855,7 @@ async fn restored_three_rotations_on(w: &World) -> App {
 async fn read_to_the_end(app: &mut App) -> Vec<(u64, Option<u64>)> {
     let mut told = Vec::new();
     loop {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         told.extend(elsewhere(&report.events));
         if !report.more {
             return told;
@@ -4748,7 +4748,7 @@ async fn test_peek_after_a_partial_page_shows_the_uncommitted_notice() {
 #[tokio::test]
 async fn test_peek_and_sign_message_after_a_feed_connection_failure() {
     let w = World::new();
-    let mut app = w.join("wallet").await;
+    let mut app = w.join_knowing_nobody("wallet").await;
     app.receive(None).await.unwrap();
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/feed".into(),
@@ -5052,7 +5052,7 @@ async fn refuse_next(w: &World, app: &mut App) -> Vec<AppEvent> {
         code: ErrorCode::PermissionMissing,
         current: json!(null),
     });
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     report
         .events
         .into_iter()
@@ -5113,7 +5113,7 @@ async fn test_duty_event_ids_after_a_restore_on_a_fresh_store_are_new() {
     .await
     .unwrap();
     assert!(restored.take_events().is_empty());
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let after = refuse_next(&w, &mut restored).await;
     assert_eq!(after.len(), before.len(), "{after:?}");
     // The same counters, under a new epoch: no ID equals one from before.
@@ -5148,7 +5148,7 @@ async fn test_duty_events_and_owed_calls_carried_across_a_restore_in_place() {
     let now = w.clock.now_ms();
     let seq = w.dispatch.push_missed(3, now - HOUR, now);
     *w.protocol.failing.lock().unwrap() = 1;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(w.protocol.missed.lock().unwrap().is_empty());
     // Restored in place from the older backup: what the app still owes its protocol stays,
     // with its IDs, and is delivered again.
@@ -5158,7 +5158,7 @@ async fn test_duty_events_and_owed_calls_carried_across_a_restore_in_place() {
         .unwrap();
     assert_eq!(restored.take_events(), duties);
     assert_eq!(restored.unacknowledged_events().await.unwrap(), duties);
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     // Its next duty events continue the store's epoch and counter.
     let last = last_id(&duties);
     let next = refuse_next(&w, &mut restored).await;
@@ -5170,7 +5170,7 @@ async fn test_duty_events_and_owed_calls_carried_across_a_restore_in_place() {
             "{id} after {last}"
         );
     }
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert!(
         w.protocol
             .missed
@@ -5682,7 +5682,7 @@ async fn test_app_effect_over_one_batch_is_parked_and_the_feed_goes_on() {
         .unwrap();
     let (first, _) = w.note(app.app_id(), "wide");
     let (second, _) = w.note(app.app_id(), "wide again");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     for seq in [first, second] {
         assert!(has(&report.events, |e| matches!(
             e,
@@ -5700,7 +5700,7 @@ async fn test_app_effect_over_one_batch_is_parked_and_the_feed_goes_on() {
             .iter()
             .all(|op| !matches!(op.body().kind, OpKind::DenyPut { .. }))
     );
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(protocol.0.received.lock().unwrap().len(), 2);
 }
 
@@ -5823,7 +5823,7 @@ async fn big_effect_is_parked_with(protocol: Arc<BigProtocol>) {
         .unwrap();
     let (big, _) = w.note(app.app_id(), "big");
     let (plain, _) = w.note(app.app_id(), "plain");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::Parked { id: Some(_), seq: s, reason: ParkReason::EffectTooLarge, .. } if *s == big
@@ -5842,7 +5842,7 @@ async fn big_effect_is_parked_with(protocol: Arc<BigProtocol>) {
             .unwrap()
             .is_none()
     );
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
 }
 
 /// The key `big/0` [`BigProtocol`] writes first.
@@ -5866,7 +5866,7 @@ async fn test_effect_at_the_bound_with_operations_is_kept_and_applied() {
         .await
         .unwrap();
     let (seq, _) = w.note(app.app_id(), "big");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     assert_eq!(w.effects(), 1);
     assert_eq!(
@@ -5890,7 +5890,7 @@ async fn test_step_local_writes_at_the_bound_are_applied() {
         .await
         .unwrap();
     let (seq, _) = w.note(app.app_id(), "big");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     assert_eq!(
         app.protocol_get("sample", b"big/0")
@@ -5955,7 +5955,7 @@ async fn test_app_stale_timestamp_is_retried_once_at_the_service_time() {
     // The Dispatch refuses the timestamp, and the client signs the call again at the time
     // the refusal names.
     let (seq, _) = w.note(app.app_id(), "hello");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     // Only once: a retry whose timestamp the Dispatch refuses again is the answer.
     w.dispatch.fail_next(Fault::Error {
@@ -5964,7 +5964,7 @@ async fn test_app_stale_timestamp_is_retried_once_at_the_service_time() {
         current: json!({ "server_time": pubky_dispatch_core::time::rfc3339(w.clock.now_ms() + 3_600_000) }),
     });
     let Err(AppError::Dispatch(crate::ClientError::Dispatch { code, .. })) =
-        app.receive(None).await
+        app.receive_known(None).await
     else {
         panic!("a second stale timestamp is the answer");
     };
@@ -6227,7 +6227,7 @@ async fn test_page_full_of_effects_near_the_bound_and_entries_stored_goes_on() {
         huge.push(w.note(app.app_id(), &format!("huge{pad}")).0);
     }
     let (plain, _) = w.note(app.app_id(), "plain");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq >= plain, "the feed goes on");
     for seq in &filled {
         let key = format!("fill/{seq}");
@@ -6256,13 +6256,13 @@ async fn test_missed_local_writes_near_the_bound_on_one_page_go_on() {
     });
     let mut app = fill_app(&w, &protocol).await;
     w.note(app.app_id(), "first");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let now = w.clock.now_ms();
     let missed: Vec<u64> = (0..9)
         .map(|_| w.dispatch.push_missed(1, now - HOUR, now))
         .collect();
     let (plain, _) = w.note(app.app_id(), "plain");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq >= plain, "the feed goes on");
     for seq in missed {
         let key = format!("missed/{seq}");
@@ -6291,7 +6291,7 @@ async fn test_page_of_effects_at_the_bound_between_entries_stored_goes_on() {
     }
     let (plain, _) = w.note(app.app_id(), "plain");
     for _ in 0..3 {
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert!(app.cursor().seq >= plain, "the feed goes on");
 }
@@ -6305,13 +6305,13 @@ async fn test_missed_local_writes_at_the_bound_on_one_page_go_on() {
     });
     let mut app = fill_app(&w, &protocol).await;
     w.note(app.app_id(), "first");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let now = w.clock.now_ms();
     for _ in 0..9 {
         w.dispatch.push_missed(1, now - HOUR, now);
     }
     let (plain, _) = w.note(app.app_id(), "plain");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq >= plain, "the feed goes on");
     assert!(
         !app.kept_duties()
@@ -6332,11 +6332,11 @@ async fn test_missed_local_writes_over_the_bound_are_refused_and_the_feed_goes_o
     });
     let mut app = fill_app(&w, &protocol).await;
     w.note(app.app_id(), "first");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let now = w.clock.now_ms();
     let seq = w.dispatch.push_missed(1, now - HOUR, now);
     let (plain, _) = w.note(app.app_id(), "plain");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq >= plain, "the feed goes on");
     let key = format!("missed/{seq}");
     assert!(
@@ -6357,7 +6357,7 @@ async fn test_missed_local_writes_over_the_bound_are_refused_and_the_feed_goes_o
         report.events
     );
     // Not made again.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(
         app.kept_duties()
             .await
@@ -6377,15 +6377,15 @@ async fn test_owed_call_local_writes_over_the_bound_are_refused_once() {
     });
     let mut app = fill_app(&w, &protocol).await;
     w.note(app.app_id(), "first");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let now = w.clock.now_ms();
     let seq = w.dispatch.push_missed(1, now - HOUR, now);
     // The call fails: owed, made again by the next read, whose answer is over the bound.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.owed_protocol_calls().await.unwrap(), 1);
     w.clock.advance_ms(1000);
     let (plain, _) = w.note(app.app_id(), "plain");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, plain), "{:?}", report.events);
     assert_eq!(app.owed_protocol_calls().await.unwrap(), 0);
     assert!(has(&report.events, |e| matches!(
@@ -6814,12 +6814,12 @@ async fn test_deny_list_change_owed_comes_before_a_later_message() {
     .await;
     let bob = w.bob.public();
     manager.deny(&bob).await.unwrap();
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     manager.undeny(&bob).await.unwrap();
     w.note(reader.app_id(), "after the undeny");
     *ordered.sample.failing_deny.lock().unwrap() = 1;
-    reader.receive(None).await.unwrap();
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     let log = ordered.log.lock().unwrap().clone();
     assert_eq!(log.len(), 3, "{log:?}");
     assert!(log.windows(2).all(|pair| pair[0].1 < pair[1].1), "{log:?}");
@@ -7190,10 +7190,10 @@ async fn restored_with_a_carried_deny_change(
         Arc::clone(kinds) as Arc<dyn Protocol>,
     )
     .await;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     if denied_at_end {
         manager.deny(&x).await.unwrap();
-        reader.receive(None).await.unwrap();
+        reader.receive_known(None).await.unwrap();
     }
     let backup = reader.backup().await.unwrap();
     if denied_at_end {
@@ -7201,14 +7201,14 @@ async fn restored_with_a_carried_deny_change(
     } else {
         manager.deny(&x).await.unwrap();
     }
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     if denied_at_end {
         manager.deny(&x).await.unwrap();
     } else {
         manager.undeny(&x).await.unwrap();
     }
     *kinds.sample.failing_deny.lock().unwrap() = 1;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
     assert_eq!(
         reader.lists_copy().await.unwrap().deny.contains(&x),
@@ -7294,7 +7294,7 @@ async fn test_deny_list_carried_change_keeps_the_copy_of_the_lists_right_for_a_d
 /// The restored reader's reads after a restore in place.
 async fn carried_deny_change_reads(app: &mut App) -> Result<(), AppError> {
     for _ in 0..4 {
-        app.receive(None).await?;
+        app.receive_known(None).await?;
     }
     Ok(())
 }
@@ -7321,12 +7321,12 @@ async fn restored_from_a_newer_backup(
         Arc::clone(kinds) as Arc<dyn Protocol>,
     )
     .await;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     manager.deny(&x).await.unwrap();
     if !denied_at_end {
         manager.undeny(&x).await.unwrap();
     }
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     let older = reader.backup().await.unwrap();
     if denied_at_end {
         manager.undeny(&x).await.unwrap();
@@ -7335,7 +7335,7 @@ async fn restored_from_a_newer_backup(
         manager.deny(&x).await.unwrap();
         manager.undeny(&x).await.unwrap();
     }
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     assert_eq!(
         reader.lists_copy().await.unwrap().deny.contains(&x),
         denied_at_end
@@ -7355,7 +7355,7 @@ async fn restored_from_a_newer_backup(
     let mut restored = restore(&older).await;
     *kinds.sample.failing_deny.lock().unwrap() = 1;
     for _ in 0..4 {
-        let _ = restored.receive(None).await;
+        let _ = restored.receive_known(None).await;
         if restored.owed_protocol_calls().await.unwrap() == 1 {
             break;
         }
@@ -7602,13 +7602,13 @@ async fn owed_across_a_restore_and_key_changes(
     )
     .await
     .unwrap();
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     let backup = reader.backup().await.unwrap();
     manager.deny(&[7; 32]).await.unwrap();
     let now = w.clock.now_ms();
     w.dispatch.push_missed(2, now, now);
     *kinds.sample.failing.lock().unwrap() = 1;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
     drop(reader);
     kinds.log.lock().unwrap().clear();
@@ -7639,7 +7639,7 @@ async fn owed_across_a_restore_and_key_changes(
         );
         dispatch = changed;
         for _ in 0..3 {
-            let _ = restored.receive(None).await;
+            let _ = restored.receive_known(None).await;
         }
         assert_eq!(restored.cursor().generation, generation);
     }
@@ -7746,7 +7746,7 @@ async fn restored_reader(
     .await
     .unwrap();
     for _ in 0..2 {
-        let _ = restored.receive(None).await;
+        let _ = restored.receive_known(None).await;
     }
     restored
 }
@@ -7856,7 +7856,7 @@ async fn reader_owing_an_unchecked_deny_change(
         Arc::clone(&protocol) as Arc<dyn Protocol>,
     )
     .await;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     manager.deny(&x).await.unwrap();
     let ns = crate::store::client_namespace(&reader.app_id());
     let mut batch = crate::store::WriteBatch::new();
@@ -7875,7 +7875,7 @@ async fn reader_owing_an_unchecked_deny_change(
         path: "/directory".into(),
         after: 0,
     });
-    let _ = reader.receive(None).await;
+    let _ = reader.receive_known(None).await;
     let owed = reader
         .reader()
         .scan::<crate::app::feed::Owed>(crate::app::state::key::OWED_PREFIX)
@@ -7921,7 +7921,7 @@ async fn assert_edited_unchecked_deny_change_fails_closed(
     )
     .unwrap();
     reader.commit(tx).await.unwrap();
-    let read = reader.receive(None).await;
+    let read = reader.receive_known(None).await;
     assert!(
         matches!(
             read,
@@ -8009,13 +8009,13 @@ async fn test_deny_list_gap_waits_no_longer_than_the_lists_refresh() {
         Arc::new(SampleProtocol::default()) as Arc<dyn Protocol>,
     )
     .await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
     for i in 1..=5u8 {
         wallet.deny(&[i; 32]).await.unwrap();
     }
     w.note(wallet.app_id(), "past");
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     wallet.deny(&[0xee; 32]).await.unwrap();
     assert!(w.dispatch.retained().1 > 0, "nothing dropped");
     drop(wallet);
@@ -8043,7 +8043,7 @@ async fn test_deny_list_gap_waits_no_longer_than_the_lists_refresh() {
     let after_note = w.note(restored.app_id(), "after the gap").0;
     let mut stopped = 0;
     for _ in 0..5 {
-        if restored.receive(None).await.unwrap().stopped {
+        if restored.receive_known(None).await.unwrap().stopped {
             stopped += 1;
         }
     }
@@ -8206,14 +8206,14 @@ async fn test_deny_list_owed_call_past_a_held_entry_keeps_the_entry() {
         Arc::clone(&kinds) as Arc<dyn Protocol>,
     )
     .await;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     *kinds.retries.lock().unwrap() = 2;
     let note = w.note(reader.app_id(), "held").0;
     let now = w.clock.now_ms();
     let missed = w.dispatch.push_missed(2, now, now);
     *kinds.sample.failing.lock().unwrap() = 1;
     for _ in 0..6 {
-        let _ = reader.receive(None).await;
+        let _ = reader.receive_known(None).await;
     }
     let log = kinds.log.lock().unwrap().clone();
     assert!(
@@ -8239,13 +8239,13 @@ async fn restored_before_a_deny_list_gap() -> (World, App, Arc<SampleProtocol>) 
         Arc::new(SampleProtocol::default()) as Arc<dyn Protocol>,
     )
     .await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     let backup = wallet.backup().await.unwrap();
     for i in 1..=5u8 {
         wallet.deny(&[i; 32]).await.unwrap();
     }
     w.note(wallet.app_id(), "past");
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     wallet.deny(&[0xee; 32]).await.unwrap();
     assert!(w.dispatch.retained().1 > 0, "nothing dropped");
     drop(wallet);
@@ -8259,7 +8259,7 @@ async fn restored_before_a_deny_list_gap() -> (World, App, Arc<SampleProtocol>) 
     .await
     .unwrap();
     // The first read meets the gap and notes it; the next reads the lists for it.
-    let _ = restored.receive(None).await;
+    let _ = restored.receive_known(None).await;
     (w, restored, protocol)
 }
 
@@ -8437,7 +8437,7 @@ async fn backup_taken_while_a_deny_change_is_owed(
     if denied_at_end {
         manager.undeny(&x).await.unwrap();
     }
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     assert_eq!(layer_denies(&reader, &x).await, !denied_at_end);
     *protocol.sample.failing_deny.lock().unwrap() = 1;
     if denied_at_end {
@@ -8445,14 +8445,14 @@ async fn backup_taken_while_a_deny_change_is_owed(
     } else {
         manager.undeny(&x).await.unwrap();
     }
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
     let backup = if layered {
         reader.backup_layered().await.unwrap()
     } else {
         reader.backup().await.unwrap()
     };
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 0);
     assert_eq!(layer_denies(&reader, &x).await, denied_at_end);
     backup
@@ -8474,7 +8474,7 @@ async fn restored_and_read(
     .await
     .unwrap();
     for _ in 0..4 {
-        restored.receive(None).await.unwrap();
+        restored.receive_known(None).await.unwrap();
     }
     restored
 }
@@ -8630,7 +8630,7 @@ async fn test_deny_list_restore_tells_a_gap_owed_when_the_backup_was_taken() {
 /// The steps after a restore that commit: four reads, then its reconcile ended.
 async fn restore_steps(app: &mut App) -> Result<(), AppError> {
     for _ in 0..4 {
-        app.receive(None).await?;
+        app.receive_known(None).await?;
     }
     app.end_reconcile_all().await
 }
@@ -8765,10 +8765,10 @@ async fn owing_a_change_and_a_gap_at_the_cursor(
         Arc::clone(&kinds) as Arc<dyn Protocol>,
     )
     .await;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     manager.deny(&[8; 32]).await.unwrap();
     *kinds.sample.failing_deny.lock().unwrap() = 1;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
     let cursor = reader.cursor();
     drop(reader);
@@ -8846,10 +8846,10 @@ async fn reader_owing_a_deny_change_at_a_loss(
     )
     .await
     .unwrap();
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     manager.deny(&x).await.unwrap();
     *kinds.sample.failing_deny.lock().unwrap() = 1;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
     kinds.log.lock().unwrap().clear();
     let next = super::moves::third_recovering(w, &router, 2, 1);
@@ -9083,7 +9083,7 @@ async fn reader_owing_a_gap(
     )
     .await
     .unwrap();
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     let cursor = reader.cursor();
     let mut tx = reader.tx().unwrap();
     tx.put(
@@ -9123,7 +9123,7 @@ fn change_the_key_in_place(w: &World, router: &super::moves::Router) {
 async fn read_events(app: &mut App, reads: usize) -> Vec<AppEvent> {
     let mut events = Vec::new();
     for _ in 0..reads {
-        if let Ok(report) = app.receive(None).await {
+        if let Ok(report) = app.receive_known(None).await {
             events.extend(report.events);
         }
     }
@@ -9198,7 +9198,7 @@ async fn router_reader_owing_an_unchecked_change_behind(
     )
     .await
     .unwrap();
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     manager.deny(&x).await.unwrap();
     let ns = crate::store::client_namespace(&reader.app_id());
     let mut batch = crate::store::WriteBatch::new();
@@ -9217,7 +9217,7 @@ async fn router_reader_owing_an_unchecked_change_behind(
         path: "/directory".into(),
         after: 0,
     });
-    let _ = reader.receive(None).await;
+    let _ = reader.receive_known(None).await;
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
     unchecked_deny_change_behind_the_cursor(&mut reader, |_| {}).await;
     // The join's own gap was told by the first read.
@@ -9317,11 +9317,11 @@ async fn reader_owing_a_missed_call(
         Arc::clone(kinds) as Arc<dyn Protocol>,
     )
     .await;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     let now = w.clock.now_ms();
     w.dispatch.push_missed(2, now, now);
     *kinds.sample.failing.lock().unwrap() = 1;
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
     let seq = reader.cursor().seq;
     kinds.log.lock().unwrap().clear();
@@ -9344,7 +9344,7 @@ async fn restored_kinds(
     .await
     .unwrap();
     for _ in 0..3 {
-        restored.receive(None).await.unwrap();
+        restored.receive_known(None).await.unwrap();
     }
     restored
 }
@@ -9775,7 +9775,7 @@ async fn restore_gap_then_a_checkpoint(
     let mut manager = manager_of(&w).await;
     let mut reader = join_holding(&w, "reader", &[Permission::ListsRead]).await;
     manager.deny(&[1; 32]).await.unwrap();
-    reader.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
     let backup = reader.backup().await.unwrap();
     drop(reader);
     let protocol = Arc::new(SampleProtocol::default());
@@ -9791,7 +9791,7 @@ async fn restore_gap_then_a_checkpoint(
         path: "/feed".into(),
         after: 0,
     });
-    assert!(restored.receive(None).await.is_err());
+    assert!(restored.receive_known(None).await.is_err());
     assert_eq!(protocol.deny_gaps.lock().unwrap().len(), 1);
     manager.deny(&y).await.unwrap();
     for i in 0..5u8 {
@@ -9801,7 +9801,7 @@ async fn restore_gap_then_a_checkpoint(
     manager.deny(&[0xb0; 32]).await.unwrap();
     manager.deny(&[0xb1; 32]).await.unwrap();
     for _ in 0..4 {
-        let _ = restored.receive(None).await;
+        let _ = restored.receive_known(None).await;
     }
     (w, restored, protocol)
 }
@@ -10221,7 +10221,7 @@ async fn renew_with(w: &World, app: &mut App, permissions: &[Permission]) {
             cert: renewed.signed().clone(),
         })
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.next_doc(|body| {
         body.apps.retain(|a| a.app_id != me);
         body.apps.push(ListedApp {
@@ -10234,7 +10234,7 @@ async fn renew_with(w: &World, app: &mut App, permissions: &[Permission]) {
             until: None,
         });
     });
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.cert().hash(), renewed.hash());
 }
 

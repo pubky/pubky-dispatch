@@ -1298,7 +1298,7 @@ async fn wallet_missing_phone_certificate(w: &World, store: &Arc<MemoryStore>) -
         .get_mut(&phone.app_id_bytes())
         .unwrap()
         .record = None;
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     (app, phone)
 }
 
@@ -1526,12 +1526,12 @@ async fn test_upload_past_the_mark_cap_lists_before_a_later_entry() {
         path: "records?collection".into(),
         after: 0,
     });
-    app.receive(None).await.unwrap_err();
+    app.receive_known(None).await.unwrap_err();
     assert_eq!(handed(&lost), 0);
     assert!(store_of(&store, "list_due"));
     assert!(app.cursor().seq < seq);
     let listings = lost.next.lock().shared.listings;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(lost.next.lock().shared.listings > listings, "listed");
     assert_eq!(handed(&lost), 1);
     assert!(app.cursor().seq >= seq);
@@ -1554,13 +1554,13 @@ async fn holding_a_record(
         &Permission::ALL,
     )
     .await;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let target = RecordTarget::new(items(), b"n1");
     app.put_record(&target, &value(&["a"]), vec![])
         .await
         .unwrap();
     let key = app.record_key(&target).unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     (app, key)
 }
 

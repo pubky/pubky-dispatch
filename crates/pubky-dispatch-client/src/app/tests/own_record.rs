@@ -277,7 +277,7 @@ async fn receive_after_reconnect(w: &World, device: &DeviceClock, app: &mut App)
     let service = w.clock.now_ms();
     device.fast.store(true, std::sync::atomic::Ordering::SeqCst);
     let id = app.app_id();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let delivered = AppRecord::verify(&w.held(id).unwrap(), &app.identity()).unwrap();
     assert_eq!(delivered.updated_at(), service);
     assert_eq!(w.published(id), Some(bytes_of(delivered.signed())));
@@ -1523,7 +1523,7 @@ async fn test_own_record_only_a_two_step_leave_waits_for_the_delete() {
 async fn left_behind_a_renewal(w: &World) -> ([u8; 16], u64, Vec<u8>) {
     let mut old = w.join_publishing("wallet").await;
     let me = old.app_id();
-    old.receive(None).await.unwrap();
+    old.receive_known(None).await.unwrap();
     let expires = old.cert().expires_at();
     let backup = old.backup().await.unwrap();
     w.clock.advance_ms(200 * 24 * 3_600_000);
@@ -1531,7 +1531,7 @@ async fn left_behind_a_renewal(w: &World) -> ([u8; 16], u64, Vec<u8>) {
     drop(old);
     let mut other = restored_publishing(w, &backup).await;
     for _ in 0..2 {
-        other.receive(None).await.unwrap();
+        other.receive_known(None).await.unwrap();
     }
     other.rotate().await.unwrap();
     assert!(other.cert().expires_at() > expires);
@@ -3273,7 +3273,7 @@ async fn test_own_record_look_that_fails_lets_the_read_go_on() {
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let old = app.cert().clone();
     w.clock.advance_ms(1_000);
     let renewed = cert_for(
@@ -3289,7 +3289,7 @@ async fn test_own_record_look_that_fails_lets_the_read_go_on() {
         path: "/directory".into(),
         after: 0,
     });
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         report
             .events

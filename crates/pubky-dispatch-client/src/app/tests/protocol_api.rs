@@ -439,7 +439,7 @@ async fn test_receive_context_writes_the_record_with_the_cursor_move() {
     let protocol = ApiProtocol::new(Mode::Record);
     let mut app = join(&w, &protocol, "wallet").await;
     let (seq, note) = w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     // One batch: the record write, carrying the cursor past the entry.
     assert_eq!(record_puts(&w), 1);
     assert_eq!(w.dispatch.app(&app.app_id()).cursor, seq);
@@ -473,13 +473,13 @@ async fn test_receive_context_condition_names_zero_for_a_held_delete() {
         version: RecordVersion::NONE,
     };
     w.note(app.app_id(), "one");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let live = app.shared_record(&key).await.unwrap().unwrap().version;
     w.note(app.app_id(), "two");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let deleted = app.delete_record(&inbox(), vec![]).await.unwrap().version;
     w.note(app.app_id(), "three");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(seen.len(), 3, "{seen:?}");
     assert_eq!(seen[0].condition, Some(zero), "absent");
@@ -505,7 +505,7 @@ async fn test_receive_context_second_message_builds_on_the_first() {
     let mut app = join(&w, &protocol, "wallet").await;
     let (_, first) = w.note(app.app_id(), "one");
     let (second_seq, second) = w.note(app.app_id(), "two");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(record_puts(&w), 2);
     let seen = protocol.seen();
     assert_eq!(seen.len(), 2, "no conflict: {seen:?}");
@@ -536,7 +536,7 @@ async fn conflict_reads_again_and_builds_again() {
     let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
     let mut wallet = join_on(&w, &protocol, "wallet", &["sample-a"], store).await;
     let mut phone = join(&w, &protocol, "phone").await;
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     let (_, note) = w.note(wallet.app_id(), "hello");
     // Another own app writes the record after the note: the wallet's effect, built on
     // what it holds, meets `409 conflict`.
@@ -544,7 +544,7 @@ async fn conflict_reads_again_and_builds_again() {
         .put_record(&inbox(), &value(&["other"]), vec![])
         .await
         .unwrap();
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     let seen: Vec<Seen> = protocol
         .seen()
         .into_iter()
@@ -573,7 +573,7 @@ async fn test_receive_context_without_the_current_key_waits_for_it() {
     // A new data epoch whose keys haven't reached the app yet.
     w.next_doc(|body| body.data_epoch = 2);
     let (seq, note) = w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(record_puts(&w), 0);
     // The entry waits for the key stored locally, with the cursor past it.
     assert_eq!(
@@ -593,7 +593,7 @@ async fn test_receive_context_without_the_current_key_waits_for_it() {
             }))
             .unwrap();
     }
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(record_puts(&w), 1);
     assert!(app.stored_at(seq).is_none());
     let key = app.record_key(&inbox()).unwrap();
@@ -607,7 +607,7 @@ async fn test_receive_context_refuses_a_second_write_of_one_record() {
     let protocol = ApiProtocol::new(Mode::RecordTwice);
     let mut app = join(&w, &protocol, "wallet").await;
     w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let seen = protocol.seen();
     assert!(seen[0].writes[0].is_ok());
     let second = seen[0].writes[1].as_ref().unwrap_err();
@@ -622,7 +622,7 @@ async fn test_receive_context_without_a_write_scope_is_refused() {
     let protocol = ApiProtocol::new(Mode::OtherWriteScope);
     let mut app = join(&w, &protocol, "wallet").await;
     let (seq, _) = w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let seen = protocol.seen();
     let refused = seen[0].writes[0].as_ref().unwrap_err();
     assert!(
@@ -643,7 +643,7 @@ async fn test_receive_context_write_whose_mark_wont_fit_is_refused() {
     let mut app = join(&w, &protocol, "wallet").await;
     *protocol.items.pad.lock().unwrap() = MAX_SEEN_MARK_BYTES;
     let (seq, _) = w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let refused = protocol.seen()[0].writes[0].clone().unwrap_err();
     assert!(refused.contains("mark"), "{refused}");
     assert_eq!(record_puts(&w), 0);
@@ -659,7 +659,7 @@ async fn test_receive_context_value_that_isnt_json_is_refused_before_the_mark() 
     // was never asked to mark the value.
     protocol.items.pads.lock().unwrap().push_back(0);
     w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let refused = protocol.seen()[0].writes[0].clone().unwrap_err();
     assert!(refused.contains("JSON"), "{refused}");
     assert_eq!(protocol.items.pads.lock().unwrap().len(), 1);
@@ -672,7 +672,7 @@ async fn test_receive_context_writes_go_only_with_apply() {
     let protocol = ApiProtocol::new(Mode::DropAfterWrite);
     let mut app = join(&w, &protocol, "wallet").await;
     let (seq, note) = w.note(app.app_id(), "hello");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         report
             .events
@@ -696,7 +696,7 @@ async fn test_receive_context_claim_goes_in_the_effect_and_is_checked() {
     let protocol = ApiProtocol::new(Mode::Attempt);
     let mut app = join(&w, &protocol, "wallet").await;
     let (seq, _) = w.note(app.app_id(), "done");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(protocol.seen()[0].writes[0].is_ok());
     assert!(
         !report
@@ -725,7 +725,7 @@ async fn test_receive_context_attempt_refused_in_reconcile_mode() {
         .unwrap();
     assert!(app.reconcile_mode());
     w.note(app.app_id(), "done");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let refused = protocol.seen()[0].writes[0].clone().unwrap_err();
     assert!(refused.contains("no attempt"), "{refused}");
     assert!(w.dispatch.claim(&CLAIM).is_none());
@@ -753,13 +753,13 @@ async fn receive_scenario(
             }
             Err(error) => return Err(error),
         };
-    app.receive(None).await?;
+    app.receive_known(None).await?;
     while sent.len() < 2 {
         let (seq, note) = w.note(app.app_id(), &format!("note {}", sent.len()));
         sent.push((seq, note.msg_id));
     }
-    app.receive(None).await?;
-    app.receive(None).await?;
+    app.receive_known(None).await?;
+    app.receive_known(None).await?;
     Ok(())
 }
 
@@ -1098,13 +1098,13 @@ async fn test_check_attempt_writes_failed_for_a_bound_proof_of_another_state() {
 /// Stop `app` on equivocation: another body at the version of its own `identity.json`.
 async fn stop_on_equivocation(w: &World, app: &mut App) {
     let doc = w.next_doc(|_| {});
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let mut body = doc.body().clone();
     body.data_epoch += 1;
     w.dispatch
         .deliver_identity(&IdentityDoc::sign(&w.alice, body).unwrap())
         .unwrap();
-    let error = app.receive(None).await.unwrap_err();
+    let error = app.receive_known(None).await.unwrap_err();
     assert!(matches!(error, AppError::Alarm(_)), "{error:?}");
     assert_eq!(app.may_attempt(false), Err(Refusal::Stopped));
 }
@@ -1939,7 +1939,7 @@ async fn test_scripted_inbox_admits_after_an_invite_and_delivers() {
     // A retry of the same bytes gets the original answer, and no second entry. The entry is
     // counted before its reader passes it, which is when the Dispatch lets it go.
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(seen.last().unwrap().msg_id, msg_id);
 }
@@ -1959,7 +1959,7 @@ async fn test_scripted_inbox_invite_code_admits_once_with_its_hash() {
         "{delivery:?}"
     );
     assert_eq!(p.bob.dispatch().invite_uses_left(&code.code), Some(0));
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(seen.last().unwrap().invite_code_hash, Some(code.code_hash));
     // The service's reply grant admits the sender from then on, without the code.
@@ -2019,7 +2019,7 @@ async fn test_invited_append_retry_and_resend_with_an_owed_record() {
     let resent = wallet.resend(&id).await.unwrap();
     assert!(matches!(resent, Delivery::Accepted { .. }), "{resent:?}");
     assert_eq!(p.bob.dispatch().entries_from(&alice), 2);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(seen.len(), 1, "the same signed message is applied once");
     assert_eq!(seen[0].msg_id, id);
@@ -2045,7 +2045,7 @@ async fn test_scripted_inbox_invitations_reach_both_targets_and_a_restored_walle
             &[],
         )
         .await;
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let backup = shop.backup().await.unwrap();
     let first = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
     let second = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
@@ -2078,7 +2078,7 @@ async fn test_scripted_inbox_invitations_reach_both_targets_and_a_restored_walle
     for (app, protocol) in [(&mut till, &sibling), (&mut restored, &managing)] {
         let mut delivered = Vec::new();
         for _ in 0..3 {
-            let report = app.receive(None).await.unwrap();
+            let report = app.receive_and_look_up(None).await.unwrap();
             delivered.extend(report.events.into_iter().filter_map(|event| match event {
                 AppEvent::MessageReceived {
                     msg_id, receipt, ..
@@ -2197,7 +2197,7 @@ async fn test_send_refused_invite_code_goes_without_it_once_admitted() {
         !later.iter().any(presents_code),
         "no later request presents it"
     );
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = protocol.seen();
     let received = seen.iter().find(|s| s.msg_id == msg_id).unwrap();
     assert_eq!(received.invite_code_hash, None);
@@ -2263,7 +2263,7 @@ async fn test_send_directory_read_refused_with_invite_code_goes_without_it() {
         !later.iter().any(presents_code),
         "no later request presents it"
     );
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = protocol.seen();
     let received = seen.iter().find(|s| s.msg_id == msg_id).unwrap();
     assert_eq!(received.invite_code_hash, None);
@@ -2461,7 +2461,7 @@ async fn test_send_invite_code_is_kept_after_other_answers() {
         "{delivery:?}"
     );
     assert_eq!(p.bob.dispatch().invite_uses_left(&code.code), Some(0));
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = protocol.seen();
     let received = seen.iter().find(|s| s.msg_id == msg_id).unwrap();
     assert_eq!(received.invite_code_hash, Some(code.code_hash));
@@ -3030,7 +3030,7 @@ async fn test_scripted_inbox_stale_key_names_an_app_added_since() {
     );
     // Refused with the app's records, sealed again, accepted.
     assert_eq!(inbox_appends(&p) - appends_before, 2);
-    kiosk.receive(None).await.unwrap();
+    kiosk.receive_and_look_up(None).await.unwrap();
     assert!(protocol.seen().iter().any(|s| s.msg_id == second));
 }
 
@@ -3328,7 +3328,7 @@ async fn test_signed_message_queued_with_the_record_built_from_its_hash() {
         matches!(delivery, Some(Delivery::Accepted { .. })),
         "{delivery:?}"
     );
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert!(protocol.seen().iter().any(|s| s.msg_id == signed.msg_id()));
 }
 
@@ -3466,7 +3466,7 @@ async fn test_queue_stored_restored_app_delivers_a_kept_batchs_message_once() {
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_and_look_up(None).await.unwrap();
     // The record holds the message; no outbox does, and nothing delivered it.
     assert_eq!(restored.delivery(signed.msg_id()).await.unwrap(), None);
     let key = restored.record_key(&target).unwrap();
@@ -3486,7 +3486,7 @@ async fn test_queue_stored_restored_app_delivers_a_kept_batchs_message_once() {
     assert_eq!(restored.queue_stored(&plaintext).await.unwrap(), msg_id);
     restored.flush_outbox().await.unwrap();
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen: Vec<Seen> = protocol
         .seen()
         .into_iter()
@@ -3619,7 +3619,7 @@ async fn test_queue_stored_leaves_a_message_the_outbox_holds_or_sent() {
         "{report:?}"
     );
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert_eq!(
         protocol
             .seen()
@@ -4140,7 +4140,7 @@ async fn signed_scenario(
             }
             Err(error) => return Err(error),
         };
-    app.receive(None).await?;
+    app.receive_known(None).await?;
     // A kept batch is sent again, and what it queued delivered.
     app.flush_outbox().await?;
     let kept = match msg_id {
@@ -4366,7 +4366,7 @@ async fn test_sender_disposition_neither_after_a_refresh() {
     shop.deny(&carol).await.unwrap();
     shop.allow_list().await.unwrap();
     let as_of = shop.highest_service_time();
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = last_disposition(&protocol);
     assert!(!seen.blocked && !seen.flagged, "{seen:?}");
     assert!(as_of.is_some());
@@ -4381,7 +4381,7 @@ async fn test_sender_disposition_blocked() {
     // Denied after the inbox accepted the note.
     shop.deny(&p.alice.identity().public()).await.unwrap();
     shop.allow_list().await.unwrap();
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = last_disposition(&protocol);
     assert!(seen.blocked && !seen.flagged, "{seen:?}");
 }
@@ -4395,7 +4395,7 @@ async fn test_sender_disposition_flagged() {
     p.bob.dispatch().lock().shared.flagged.insert(alice, 4);
     let list = shop.allow_list().await.unwrap();
     assert_eq!(list.flagged.len(), 1);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = last_disposition(&protocol);
     assert!(seen.flagged && !seen.blocked, "{seen:?}");
     assert!(seen.lists_as_of_ms.is_some());
@@ -4414,7 +4414,7 @@ async fn test_sender_disposition_refresh_clears_a_flag() {
     p.bob.dispatch().lock().shared.flagged.clear();
     p.clock.advance_ms(MINUTE);
     shop.allow_list().await.unwrap();
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = last_disposition(&protocol);
     assert!(!seen.flagged && !seen.blocked, "{seen:?}");
     assert!(seen.lists_as_of_ms.unwrap() >= first + MINUTE, "{seen:?}");
@@ -4441,7 +4441,7 @@ async fn test_sender_disposition_never_refreshed_shows_only_own_deny_changes() {
     // The service flags alice; only the shop's own deny shows, and the copy is unknown.
     p.bob.dispatch().lock().shared.flagged.insert(alice, 3);
     shop.deny(&alice).await.unwrap();
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = last_disposition(&protocol);
     assert_eq!(seen.lists_as_of_ms, None);
     assert!(seen.blocked && !seen.flagged, "{seen:?}");
@@ -4455,7 +4455,7 @@ async fn test_sender_disposition_first_read_refreshes_a_copy_never_refreshed() {
     let alice = p.alice.identity().public();
     p.bob.dispatch().lock().shared.flagged.insert(alice, 3);
     // No allow_list(): the read refreshes the copy before it hands the note over.
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = last_disposition(&protocol);
     assert!(seen.flagged, "{seen:?}");
     assert!(seen.lists_as_of_ms.is_some());
@@ -4485,7 +4485,7 @@ async fn test_sender_disposition_lists_as_of_is_service_time() {
     shop.invite(&p.alice.identity().public()).await.unwrap();
     wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
     shop.allow_list().await.unwrap();
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let as_of = last_disposition(&protocol).lists_as_of_ms.unwrap();
     assert_eq!(as_of, p.clock.now_ms());
     assert_ne!(as_of, device.now_ms());
@@ -4500,7 +4500,7 @@ async fn test_sender_disposition_answer_without_flagged_replaces_nothing() {
     p.bob.dispatch().lock().shared.flagged.insert(alice, 3);
     shop.allow_list().await.unwrap();
     // The read tells the gap `allow_list` owes, the copy taken again from its answer.
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let as_of = shop.highest_service_time();
     // A faulty answer leaves `flagged` out: malformed, so the copy stays as it was.
     p.clock.advance_ms(MINUTE);
@@ -4515,7 +4515,7 @@ async fn test_sender_disposition_answer_without_flagged_replaces_nothing() {
         ),
         "{error:?}"
     );
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = last_disposition(&protocol);
     assert!(seen.flagged, "{seen:?}");
     assert_eq!(seen.lists_as_of_ms, as_of);
@@ -4544,9 +4544,9 @@ async fn shop_restored_after_a_deny(
     wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
     // The store rejects the note: it is stored locally, and stays so at the next read.
     *protocol.reject.lock().unwrap() = 2;
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     shop.deny(&alice).await.unwrap();
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let backup = shop.backup_layered().await.unwrap();
     let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     protocol.seen.lock().unwrap().clear();
@@ -4572,7 +4572,7 @@ fn refreshed(store: &MemoryStore, shop: &App) -> bool {
 /// is handed over.
 async fn restored_disposition(shop: &mut App, protocol: &ApiProtocol) -> SenderDisposition {
     for _ in 0..3 {
-        shop.receive(None).await.unwrap();
+        shop.receive_and_look_up(None).await.unwrap();
         if let Some(seen) = protocol.seen().last() {
             return seen.disposition.unwrap();
         }
@@ -4620,7 +4620,7 @@ async fn test_sender_disposition_failed_refresh_after_a_restore_holds_the_read()
         code: ErrorCode::Unavailable,
         current: json!(null),
     });
-    let held = shop.receive(None).await.unwrap();
+    let held = shop.receive_and_look_up(None).await.unwrap();
     assert!(held.stopped);
     assert!(protocol.seen().is_empty());
     assert!(!refreshed(&store, &shop));
@@ -4646,7 +4646,7 @@ async fn test_sender_disposition_lists_too_large_for_one_commit_let_the_read_go_
     }
     // The owed refresh fails the same way at every read, and the reads go on.
     for _ in 0..2 {
-        let result = shop.receive(None).await;
+        let result = shop.receive_and_look_up(None).await;
         assert!(result.is_ok(), "the read goes on: {result:?}");
     }
     let seen = last_disposition(&protocol);
@@ -4704,7 +4704,7 @@ async fn shop_with_lists_too_large(
         }
     }
     let before = allow_reads(p);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert_eq!(allow_reads(p), before + 1);
     assert!(lists_key(store, &shop, b"lc/too_large"));
     assert!(!lists_key(store, &shop, b"lc/lists_at"));
@@ -4723,7 +4723,7 @@ async fn test_lists_too_large_refresh_isnt_tried_again_by_the_next_read() {
     let store = Arc::new(MemoryStore::new());
     let mut shop = shop_with_lists_too_large(&p, &protocol, &store).await;
     let reads = allow_reads(&p);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert_eq!(allow_reads(&p), reads);
     // Still nothing known, so still `None`.
     assert_eq!(last_disposition(&protocol).lists_as_of_ms, None);
@@ -4825,7 +4825,7 @@ async fn test_sender_disposition_sees_an_undeny_earlier_in_the_same_read() {
     );
     // The shop's copy still holds its own deny until the feed's undeny commits, which is in
     // the same read as the note.
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = protocol.seen();
     let seen = seen.iter().find(|s| s.msg_id == msg_id).unwrap();
     assert!(!seen.disposition.unwrap().blocked, "{seen:?}");
@@ -4866,7 +4866,7 @@ async fn test_sender_disposition_flagged_list_is_kept_whole() {
     let ns = crate::store::client_namespace(&shop.app_id());
     let kept = store.scan(&ns, b"lc/flag/", None, 10_000).unwrap();
     assert_eq!(kept.len(), 1_001);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert!(last_disposition(&protocol).flagged);
 }
 
@@ -5224,7 +5224,7 @@ async fn test_backup_outbox_restore_holds_a_queued_message_until_released() {
         .unwrap();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0].plaintext.encode(), signed.plaintext().encode());
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].msg_id, msg_id);
@@ -5240,7 +5240,7 @@ async fn test_backup_outbox_message_delivered_since_the_backup_is_a_harmless_dup
     shop.invite(&p.alice.identity().public()).await.unwrap();
     let report = wallet.flush_outbox().await.unwrap();
     assert_eq!(report.done, vec![signed.msg_id().to_owned()]);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 1);
     // Read, the entry is gone from bob's inbox.
     let alice = p.alice.identity().public();
@@ -5254,7 +5254,7 @@ async fn test_backup_outbox_message_delivered_since_the_backup_is_a_harmless_dup
     let report = restored.flush_outbox().await.unwrap();
     assert_eq!(report.done, vec![signed.msg_id().to_owned()]);
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 1, "applied once");
     assert!(
         protocol.seen().iter().all(|seen| !seen.conflict),
@@ -5494,7 +5494,7 @@ async fn test_outbox_first_send_lost_answer_gives_up_as_unknown_past_replay_dead
             .replay_until_ms(),
         Some(expected_deadline)
     );
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 1);
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0);
     // Just past day 30 less the clock tolerance from the first possible send, the message
@@ -5519,7 +5519,7 @@ async fn test_outbox_first_send_lost_answer_gives_up_as_unknown_past_replay_dead
         .count();
     assert_eq!(appends, 0);
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 1, "not applied a second time");
 }
 
@@ -5731,7 +5731,7 @@ async fn test_outbox_first_send_lost_answer_accepted_on_retry_keeps_replay_deadl
     // Bob processes the first delivery so his Dispatch drops the inbox entry. Clear the
     // scripted Dispatch's content-retry map to match the service dropping a passed entry's
     // stored answer (Dispatch spec 11).
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 1);
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0);
     p.bob.dispatch().lock().appended.clear();
@@ -6367,7 +6367,7 @@ async fn test_send_first_try_stale_key_reseal_clears_replay_deadline() {
         None
     );
     assert_eq!(wallet.sent_replay_until_ms(&msg_id).await, None);
-    kiosk.receive(None).await.unwrap();
+    kiosk.receive_and_look_up(None).await.unwrap();
     assert!(protocol.seen().iter().any(|s| s.msg_id == msg_id));
     // Past the pre-send margin (`START + 30d - 5m`) yet inside 30 days from acceptance,
     // a re-send still goes.
@@ -6426,7 +6426,7 @@ async fn test_backup_outbox_restored_in_time_and_tried_past_the_window_isnt_sent
     let backup = wallet.backup().await.unwrap();
     shop.invite(&p.alice.identity().public()).await.unwrap();
     assert_eq!(wallet.flush_outbox().await.unwrap().done.len(), 1);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     drop(wallet);
     p.clock.advance_ms(29 * DAY_MS);
     let mut restored = restored_wallet(&p, &protocol, &backup).await;
@@ -6437,7 +6437,7 @@ async fn test_backup_outbox_restored_in_time_and_tried_past_the_window_isnt_sent
     p.clock.advance_ms(2 * DAY_MS);
     let report = restored.flush_outbox().await.unwrap();
     assert_eq!(report.unknown, vec![signed.msg_id().to_owned()]);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 1, "applied once");
 }
 
@@ -7198,7 +7198,7 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
         wallet.flush_outbox().await.unwrap().done,
         vec![existing.msg_id().to_owned()]
     );
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 1);
     drop(wallet);
 
@@ -7224,7 +7224,7 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
     );
     // Persist an older snapshot service time `stored_time` and queue a fresh message.
     let stored_time = START + 60 * MINUTE;
-    running.receive(None).await.unwrap();
+    running.receive_and_look_up(None).await.unwrap();
     let fresh = running.sign_message(Pair::note(&p.bob, "fresh")).unwrap();
     running.queue_signed(fresh.clone()).await.unwrap();
     assert_eq!(
@@ -7262,7 +7262,7 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
 
     // Real time moves past `earlier_deadline` and bob's processed-pair retention expires.
     p.clock.set_ms(START + 32 * DAY_MS);
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
 
     // Restore onto a device whose clock is behind `earlier_deadline` and whose own Dispatch
     // is unreachable, so the restored wallet has no fresh trusted time.
@@ -7305,7 +7305,7 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
         p.alice.dispatch().lock().faults.is_empty(),
         "each replay-bounded delivery attempted one fresh_service_time read"
     );
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     assert!(
         report.done.is_empty() && report.unknown.is_empty(),
         "replay-bounded deliveries must wait without fresh trusted time: {report:?}"
@@ -7342,7 +7342,7 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
         "{report:?}"
     );
     assert_eq!(report.done, vec![fresh.msg_id().to_owned()], "{report:?}");
-    shop.receive(None).await.unwrap();
+    shop.receive_and_look_up(None).await.unwrap();
     let seen: Vec<String> = protocol.seen().into_iter().map(|m| m.msg_id).collect();
     assert_eq!(
         seen,
@@ -8812,7 +8812,7 @@ async fn kept_batch_message_queued_again(signed_again: bool) {
     for _ in 0..3 {
         wallet.flush_outbox().await.unwrap();
     }
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     wallet.flush_outbox().await.unwrap();
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0, "held");
     wallet
@@ -10613,7 +10613,7 @@ fn test_receive_runs_on_a_one_mebibyte_stack() {
             let protocol = ApiProtocol::new(mode);
             let mut app = join(&w, &protocol, "wallet").await;
             w.note(app.app_id(), "hello");
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
             assert!(!protocol.seen().is_empty());
         });
     }
@@ -10666,7 +10666,7 @@ async fn test_receive_context_reports_reconcile_mode_and_chain_gap() {
     assert!(!app.reconcile_mode());
     assert!(!app.chain_gap());
     w.note(app.app_id(), "normal");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let first = protocol.seen().pop().unwrap();
     assert!(!first.reconcile_mode);
     assert!(!first.chain_gap);
@@ -10676,7 +10676,7 @@ async fn test_receive_context_reports_reconcile_mode_and_chain_gap() {
     assert!(app.reconcile_mode());
     assert!(app.chain_gap());
     w.note(app.app_id(), "with-gap");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let with_gap = protocol.seen().pop().unwrap();
     assert!(with_gap.reconcile_mode);
     assert!(with_gap.chain_gap);
@@ -10692,7 +10692,7 @@ async fn test_receive_context_reports_reconcile_mode_and_chain_gap() {
     assert!(restored.reconcile_mode());
     assert!(!restored.chain_gap());
     w.note(restored.app_id(), "restored");
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let after_restore = protocol.seen().pop().unwrap();
     assert!(after_restore.reconcile_mode);
     assert!(!after_restore.chain_gap);

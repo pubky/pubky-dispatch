@@ -41,7 +41,7 @@ async fn join_through(w: &World, transport: Arc<MockTransport>) -> App {
     let mut app = App::join(env, w.protocol.clone(), World::config(), request)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     app
 }
@@ -611,15 +611,15 @@ async fn two_copies(w: &World) -> (App, App) {
     let mut old = w.join("wallet").await;
     let me = old.app_id();
     w.note(me, "one");
-    old.receive(None).await.unwrap();
+    old.receive_known(None).await.unwrap();
     old.flush_cursor().await.unwrap();
     let backup = old.backup().await.unwrap();
     w.note(me, "two");
-    old.receive(None).await.unwrap();
+    old.receive_known(None).await.unwrap();
     old.flush_cursor().await.unwrap();
     let mut new = restore_elsewhere(w, &backup).await;
     new.refresh_identity().await.unwrap();
-    new.receive(None).await.unwrap();
+    new.receive_known(None).await.unwrap();
     assert_eq!(new.pause(), None);
     assert_eq!(new.receive_key_numbers().last(), Some(&1));
     (old, new)
@@ -629,11 +629,11 @@ async fn two_copies(w: &World) -> (App, App) {
 async fn test_pause_of_the_old_copy_that_reads_on() {
     let w = World::new();
     let (mut old, mut new) = two_copies(&w).await;
-    assert!(old.receive(None).await.unwrap().stopped);
+    assert!(old.receive_known(None).await.unwrap().stopped);
     assert_eq!(old.pause().map(|pause| pause.n), Some(1));
     // The new copy goes on.
     let (note, _) = w.note(new.app_id(), "three");
-    let report = new.receive(None).await.unwrap();
+    let report = new.receive_known(None).await.unwrap();
     assert!(super::flows::received(&report.events, note));
     assert_eq!(new.pause(), None);
 }
@@ -656,7 +656,7 @@ async fn rotated_twice(w: &World, router: &Router) -> App {
     for n in 1..=2 {
         w.clock.advance_ms(1_000);
         assert!(app.rotate().await.unwrap());
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         assert_eq!(app.receive_key_numbers().last(), Some(&n));
     }
     app
@@ -1614,7 +1614,7 @@ async fn test_restore_whose_number_is_taken_registers_above_it() {
 async fn read_to_the_end(app: &mut App) -> Vec<AppEvent> {
     let mut events = Vec::new();
     loop {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         events.extend(report.events);
         if !report.more {
             return events;
@@ -1634,12 +1634,12 @@ async fn test_restore_keeps_its_unanswered_key_until_the_feed_passes_the_next_on
     let mut restored = restore_elsewhere(&w, &backup).await;
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(restored.receive(None).await.is_err());
+    assert!(restored.receive_known(None).await.is_err());
     let (note, _) = w.note(app.app_id(), "to the restore's first key");
     other_copy_registers(&w.dispatch, &app.cert().clone(), 2);
     w.clock.advance_ms(BATCH_PROOFS_MS);
     // This read finds the number taken, and the next one registers above it.
-    assert!(restored.receive(None).await.is_err());
+    assert!(restored.receive_known(None).await.is_err());
     let events = read_to_the_end(&mut restored).await;
     assert!(super::flows::received(&events, note), "{events:?}");
     assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(3));
@@ -1671,12 +1671,12 @@ async fn test_restore_key_the_directory_shows_is_registered() {
         path: "ops".into(),
         after: 0,
     });
-    assert!(restored.receive(None).await.is_err());
+    assert!(restored.receive_known(None).await.is_err());
     assert!(!restored.restore_key_open());
     other_copy_registers(&w.dispatch, &app.cert().clone(), 2);
     let mut events = Vec::new();
     for _ in 0..3 {
-        if let Ok(report) = restored.receive(None).await {
+        if let Ok(report) = restored.receive_known(None).await {
             events.extend(report.events);
         }
     }
@@ -1724,7 +1724,7 @@ async fn test_device_sync_brings_the_key_registered_under_an_unanswered_number()
         path: "ops".into(),
         after: 0,
     });
-    assert!(device.receive(None).await.is_err());
+    assert!(device.receive_known(None).await.is_err());
     assert_eq!(device.receive_key_numbers().last(), Some(&1));
     assert!(app.rotate().await.unwrap());
     let (note, _) = w.note(app.app_id(), "to the other device's key");
@@ -1841,7 +1841,7 @@ async fn test_device_sync_keeps_a_later_key_registered_with_the_unanswered_one()
     });
     assert!(app.rotate().await.is_err());
     device.take_device_keys(app.device_keys()).await.unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.rotate().await.unwrap());
     assert_eq!(app.receive_key_numbers(), [1, 2]);
     let (note, _) = w.note(app.app_id(), "to the other device's key");

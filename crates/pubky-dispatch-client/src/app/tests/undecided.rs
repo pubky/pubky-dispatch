@@ -11,10 +11,10 @@ use crate::app::{AppEvent, ParkReason};
 
 /// Bob's note to a new app, read while no Homeserver can be reached.
 async fn app_with_bobs_note_held(w: &World) -> (App, u64) {
-    let mut app = w.join("wallet").await;
+    let mut app = w.join_knowing_nobody("wallet").await;
     w.homeserver.set_down(true);
     let (seq, _) = w.note(app.app_id(), "waits");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(
         &report.events,
         |e| matches!(e, AppEvent::Held { seq: s } if *s == seq)
@@ -26,7 +26,7 @@ async fn app_with_bobs_note_held(w: &World) -> (App, u64) {
 async fn app_with_bobs_note_stored(w: &World) -> (App, u64) {
     let (mut app, seq) = app_with_bobs_note_held(w).await;
     w.clock.advance_ms(World::config().park_after_ms + 1);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).unwrap().reason, ParkReason::Unverifiable);
     assert!(app.state.held.is_empty());
     (app, seq)
@@ -51,7 +51,7 @@ async fn test_undecided_held_entry_counts_for_its_sender_until_processed() {
     assert_eq!(w.homeserver.identity_reads(&bob), reads);
 
     w.homeserver.set_down(false);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(
         &report.events,
         |e| matches!(e, AppEvent::MessageReceived { seq: s, .. } if *s == seq)
@@ -119,7 +119,7 @@ async fn test_undecided_entry_without_its_sender_counts_for_nobody() {
     assert_eq!(app.state.held[&seq], kept);
     assert!(!app.has_undecided_from(&bob).await.unwrap());
     w.homeserver.set_down(false);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq >= seq);
 }
 
@@ -136,11 +136,11 @@ async fn test_undecided_stored_entry_counts_until_its_sender_is_checked() {
     let me = app.app_id();
     drop(app);
     let mut app = w.load(me).await;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.has_undecided_from(&bob).await.unwrap());
 
     w.homeserver.set_down(false);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(
         &report.events,
         |e| matches!(e, AppEvent::MessageReceived { seq: s, .. } if *s == seq)
@@ -155,18 +155,18 @@ async fn test_undecided_stored_entry_counts_until_its_sender_is_checked() {
 async fn test_undecided_stored_entry_counts_until_it_is_dropped() {
     let w = World::new();
     let bob = w.bob.public();
-    let mut app = w.join("wallet").await;
+    let mut app = w.join_knowing_nobody("wallet").await;
     let unlisted = cert_for(&w.bob, &w.bob_keys, w.clock.now_ms(), &["sample-a"]);
     w.homeserver.set_down(true);
     let seq = note_under(&w, &w.bob_cert, app.app_id(), "waits");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(World::config().park_after_ms + 1);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.has_undecided_from(&bob).await.unwrap());
 
     publish_renewal(&w, &unlisted);
     w.homeserver.set_down(false);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.stored_at(seq).is_none());
     assert!(w.protocol.received.lock().unwrap().is_empty());
     assert!(!app.has_undecided_from(&bob).await.unwrap());

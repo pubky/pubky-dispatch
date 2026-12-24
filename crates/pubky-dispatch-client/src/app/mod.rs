@@ -100,7 +100,7 @@ pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordEx
 pub use parked::{ParkedMessage, ParkedSummary};
 pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
-pub use peer::{PeerAnswer, PeerAsk};
+pub use peer::{PeerAnswer, PeerAsk, PeerTurn, PeerWork, drive_peers};
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
     FeedPosition, LOCAL_WRITE_OVERHEAD_BYTES, LocalWrite, MAX_CLAIM_READS, MAX_LOSS_REPLY_PEERS,
@@ -977,10 +977,6 @@ pub struct App {
     /// The end of the wait a recovery upload's `429 rate_limited` asked, device clock: no
     /// upload of a provider loss's steps goes before it. In memory only.
     loss_upload_wait: Option<u64>,
-    /// When a failed check 7 last had each sender's `identity.json` read again
-    /// (`feed.rs`, [`SENDER_REREAD_MS`]). Kept in memory only: it bounds the reads, and a
-    /// restart may read once more.
-    sender_rereads: HashMap<[u8; 32], feed::SenderReread>,
     /// When an answer of each recipient's Dispatch that didn't verify last had its
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
@@ -997,7 +993,8 @@ pub struct App {
     /// The identities whose `identity.json` the public call under way couldn't read from their
     /// Homeservers, which it asks no second time ([`App::begin_reads`]).
     failed_reads: directory::FailedReads,
-    /// The requests to other people's servers under way (`peer.rs`).
+    /// The requests to other people's servers, and who waits for one (`peer.rs`). In memory
+    /// only.
     peer_requests: peer::PeerRequests,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
@@ -1396,7 +1393,6 @@ impl App {
                 time_fresh_at: None,
                 kept_rate_limited: None,
                 loss_upload_wait: None,
-                sender_rereads: HashMap::new(),
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
@@ -1616,7 +1612,6 @@ impl App {
                 time_fresh_at: None,
                 kept_rate_limited: None,
                 loss_upload_wait: None,
-                sender_rereads: HashMap::new(),
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
@@ -1651,6 +1646,7 @@ impl App {
             // What an earlier run kept unsigned is that run's: held aside, and told.
             app.hold_earlier_record_edits().await?;
             app.retell_base_unread().await?;
+            app.await_waiting_senders();
             Ok(app)
         })
         .await
@@ -2738,6 +2734,7 @@ impl App {
                             app.events.push(AppEvent::SeenMarksIncomplete { protocol });
                         }
                     }
+                    app.await_waiting_senders();
                     Ok(app)
                 }
                 Restorable::TooLarge(error) => Err(error),
@@ -3628,7 +3625,6 @@ impl App {
                 time_fresh_at: None,
                 kept_rate_limited: None,
                 loss_upload_wait: None,
-                sender_rereads: HashMap::new(),
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,

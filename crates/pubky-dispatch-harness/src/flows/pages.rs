@@ -158,7 +158,7 @@ pub async fn pages(world: &World) -> FlowResult {
 /// `app` follows its feed to the end and moves its cursor: the events it raises at this
 /// read, and where it stands.
 async fn look(world: &World, app: &mut App, name: &str) -> FlowResult {
-    let report = app.receive(None).await?;
+    let report = app.receive_and_look_up(None).await?;
     app.flush_cursor().await?;
     world.outcome(
         name,

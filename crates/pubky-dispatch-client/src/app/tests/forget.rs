@@ -181,12 +181,12 @@ async fn test_forget_processed_in_a_step_redelivers_the_evicted_message() {
     let me = app.app_id();
     let (_, kept) = s.note(me, json!({ "text": "kept" }));
     let (_, other) = s.note(me, json!({ "text": "other" }));
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(note_kept(&app, &kept.msg_id).await);
     // A note whose step gives up the first: its pair goes with the local delete, in the
     // step's commit.
     let (evicting, _) = s.note(me, json!({ "text": "evict", "evict": kept.msg_id }));
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, evicting), "{:?}", report.events);
     assert_eq!(*s.protocol.forgot.lock().unwrap(), vec![true]);
     assert!(!note_kept(&app, &kept.msg_id).await);
@@ -194,7 +194,7 @@ async fn test_forget_processed_in_a_step_redelivers_the_evicted_message() {
     let effects = s.w.effects();
     let again = s.again(me, &kept);
     let other_again = s.again(me, &other);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, again), "{:?}", report.events);
     assert!(!duplicate(&report.events, again));
     assert!(
@@ -212,16 +212,16 @@ async fn test_forget_processed_with_a_dropped_step_forgets_nothing() {
     let mut app = s.wallet().await;
     let me = app.app_id();
     let (_, kept) = s.note(me, json!({ "text": "kept" }));
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     // The step forgets, deletes and then drops the message: neither is committed.
     s.note(
         me,
         json!({ "text": "evict", "evict": kept.msg_id, "drop": true }),
     );
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(note_kept(&app, &kept.msg_id).await);
     let again = s.again(me, &kept);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(duplicate(&report.events, again), "{:?}", report.events);
 }
 
@@ -231,13 +231,13 @@ async fn test_forget_processed_waits_with_a_kept_effect() {
     let mut app = s.wallet().await;
     let me = app.app_id();
     let (_, kept) = s.note(me, json!({ "text": "kept" }));
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     // The evicting step's batch is taken and its answer lost: the effect is kept, and the
     // forget with it, so the pair is still held.
     s.note(me, json!({ "text": "evict", "evict": kept.msg_id }));
     s.w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    app.receive(None).await.unwrap_err();
+    app.receive_known(None).await.unwrap_err();
     let ns = crate::store::client_namespace(&me);
     let pair = crate::app::state::key::processed(&s.w.bob.public(), &kept.msg_id);
     assert!(s.w.store.get(&ns, pair.as_bytes()).unwrap().is_some());
@@ -245,11 +245,11 @@ async fn test_forget_processed_waits_with_a_kept_effect() {
     let mut app = App::load(s.w.env(), s.protocol.clone(), World::config(), me)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(s.w.store.get(&ns, pair.as_bytes()).unwrap().is_none());
     assert!(!note_kept(&app, &kept.msg_id).await);
     let again = s.again(me, &kept);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, again), "{:?}", report.events);
 }
 
@@ -261,7 +261,7 @@ async fn test_forget_processed_refused_while_its_effect_is_kept() {
     let (_, note) = s.note(me, json!({ "text": "kept" }));
     s.w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    app.receive(None).await.unwrap_err();
+    app.receive_known(None).await.unwrap_err();
     let error = app
         .forget_processed("sample", s.w.bob.public(), &note.msg_id, &[])
         .await
@@ -279,7 +279,7 @@ async fn test_forget_processed_outside_a_step_commits_with_the_eviction() {
     let me = app.app_id();
     let (_, kept) = s.note(me, json!({ "text": "kept" }));
     let (_, other) = s.note(me, json!({ "text": "other" }));
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let evict = [LocalWrite::Delete {
         key: format!("notes/{}", kept.msg_id).into_bytes(),
     }];
@@ -300,7 +300,7 @@ async fn test_forget_processed_outside_a_step_commits_with_the_eviction() {
         .unwrap()
     );
     let again = s.again(me, &kept);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(duplicate(&report.events, again), "{:?}", report.events);
     // The forget and the eviction in one commit.
     assert!(
@@ -327,7 +327,7 @@ async fn test_forget_processed_outside_a_step_commits_with_the_eviction() {
     );
     let again = s.again(me, &kept);
     let other_again = s.again(me, &other);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, again), "{:?}", report.events);
     assert!(
         duplicate(&report.events, other_again),
@@ -344,7 +344,7 @@ async fn test_forget_processed_and_its_writes_fail_together() {
     let mut app = App::load(s.w.env(), s.protocol.clone(), World::config(), me)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     drop(app);
     let faulty = Arc::new(FaultStore::new(
         Arc::clone(&s.w.store) as Arc<dyn StateStore>,
@@ -368,7 +368,7 @@ async fn test_forget_processed_and_its_writes_fail_together() {
     // Neither went: the note is kept and its re-send is a duplicate.
     assert!(note_kept(&app, &kept.msg_id).await);
     let again = s.again(me, &kept);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(duplicate(&report.events, again), "{:?}", report.events);
 }
 
@@ -379,7 +379,7 @@ async fn test_forget_processed_stays_forgotten_across_a_reload_and_a_restore() {
     let me = app.app_id();
     let (_, kept) = s.note(me, json!({ "text": "kept" }));
     let (_, other) = s.note(me, json!({ "text": "other" }));
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(
         app.forget_processed("sample", s.w.bob.public(), &kept.msg_id, &[])
             .await
@@ -402,7 +402,7 @@ async fn test_forget_processed_stays_forgotten_across_a_reload_and_a_restore() {
     .unwrap();
     let again = s.again(me, &kept);
     let other_again = s.again(me, &other);
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     assert!(received(&report.events, again), "{:?}", report.events);
     assert!(
         duplicate(&report.events, other_again),
@@ -419,7 +419,7 @@ async fn test_forget_processed_refused_while_an_entry_stored_locally_holds_it() 
     let (_, note) = s.note(me, json!({ "text": "kept" }));
     s.w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    app.receive(None).await.unwrap_err();
+    app.receive_known(None).await.unwrap_err();
     // The kept effect's entry stored locally, its fate uncertain, as after a move.
     let mut app = App::load(s.w.env(), s.protocol.clone(), World::config(), me)
         .await
@@ -492,14 +492,14 @@ async fn test_forget_processed_past_the_step_bound_is_refused() {
     let mut app = s.wallet().await;
     let me = app.app_id();
     let (_, first) = s.note(me, json!({ "text": "first" }));
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     // Room left for a little more, not for the forget's two keys.
     let pad = MAX_STEP_LOCAL_BYTES - crate::app::LOCAL_WRITE_OVERHEAD_BYTES - b"pad".len() - 16;
     s.note(
         me,
         json!({ "text": "evict", "evict": first.msg_id, "pad": pad }),
     );
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let refused = s.protocol.refused.lock().unwrap().clone();
     assert!(
         matches!(refused.as_slice(), [AppError::Refused(Refusal::Usage(_))]),
@@ -514,7 +514,7 @@ async fn test_forget_processed_past_the_step_bound_is_refused() {
             .any(|entry| entry.reason == ParkReason::EffectTooLarge),
     );
     let again = s.again(me, &first);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(duplicate(&report.events, again), "{:?}", report.events);
 }
 
@@ -536,11 +536,11 @@ async fn test_forget_processed_settled_at_a_move_forgets_the_pair() {
     .await;
     let me = app.app_id();
     let (_, kept) = s.note(me, json!({ "text": "kept" }));
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     s.note(me, json!({ "text": "evict", "evict": kept.msg_id }));
     s.w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    app.receive(None).await.unwrap_err();
+    app.receive_known(None).await.unwrap_err();
     let ns = crate::store::client_namespace(&me);
     let pair = crate::app::state::key::processed(&s.w.bob.public(), &kept.msg_id);
     assert!(s.w.store.get(&ns, pair.as_bytes()).unwrap().is_some());
@@ -549,7 +549,7 @@ async fn test_forget_processed_settled_at_a_move_forgets_the_pair() {
     s.w.dispatch.freeze(&freeze_for(&s.w, &n_key, 2)).unwrap();
     let next = s.w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    let _ = app.receive(None).await;
+    let _ = app.receive_known(None).await;
     publish_at(
         &s.w,
         &next,
@@ -557,7 +557,7 @@ async fn test_forget_processed_settled_at_a_move_forgets_the_pair() {
         2,
         None,
     );
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.state.pending_effect.is_none());
     assert!(s.w.store.get(&ns, pair.as_bytes()).unwrap().is_none());
     assert!(!note_kept(&app, &kept.msg_id).await);
