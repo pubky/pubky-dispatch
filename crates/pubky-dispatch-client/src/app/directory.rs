@@ -39,7 +39,7 @@ use super::context::LocalView;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::identity::{self, DOC_CACHE_MS};
-use super::peer::{IdentityRead, ReadBegan};
+use super::peer::{IdentityRead, ReadBegan, ReadEnd};
 use super::state::{SourceReads, Tx};
 use super::{App, AppError};
 use crate::client::answers::{Directory, PeersAnswer};
@@ -576,7 +576,7 @@ impl App {
         let read = self.ask_identity(pubky).await;
         let began = read.began;
         let Some(copy) = read.copy else {
-            self.peer_read_ended(pubky, began, false);
+            self.peer_read_ended(pubky, began, ReadEnd::Failed);
             if self.failed_reads.call.strong_count() > 0 {
                 self.failed_reads.identities.insert(*pubky);
             }
@@ -615,17 +615,20 @@ impl App {
             && !self.has_equivocated(&read.pubky).await?
         {
             let source = CopySource::Homeserver(read.began);
-            match self.take_peer_copy(&read.pubky, copy.clone(), source).await {
+            let copy = copy.clone();
+            match self.observe_peer_copy(&read.pubky, copy, source).await {
+                // Taken, or equivocating, for which every use of the document is refused: how
+                // the read ended is noted with it.
+                Ok(_) => return Ok(()),
                 // As good as not read: the copy held, if any, still stands.
                 Err(AppError::Store(StoreError::TooLarge { .. })) => self.reload_now().await?,
                 // The read counts as not made: a sender is due again.
                 Err(error) if super::send::is_local(&error) => return Err(error),
-                // Taken, or equivocating, for which every use of the document is refused.
-                _ => {}
+                Err(_) => {}
             }
         }
-        // It brought no copy that could be taken, unless one was, which is noted already.
-        self.peer_read_ended(&read.pubky, read.began, false);
+        // It brought no copy that could be taken.
+        self.peer_read_ended(&read.pubky, read.began, ReadEnd::Failed);
         Ok(())
     }
 
@@ -973,6 +976,7 @@ impl App {
         let reader = self.reader();
         let held = identity::held_copy(&reader, pubky).await?;
         let now = self.now();
+        let version = doc.version();
         let mut tx = self.tx()?;
         let mut observed = SourceReads::default();
         match source {
@@ -984,11 +988,17 @@ impl App {
         self.commit(tx).await?;
         // Only now can an entry be judged by it.
         if let CopySource::Homeserver(began) = source {
-            self.peer_read_ended(pubky, began, true);
+            let end = match &taken {
+                Ok((_, reads)) if reads.is_fresh(now) => ReadEnd::Taken,
+                Ok((held, _)) if held.version() == version => ReadEnd::Aged,
+                Ok(_) => ReadEnd::Older,
+                Err(_) => ReadEnd::Taken,
+            };
+            self.peer_read_ended(pubky, began, end);
         }
         match taken {
             Ok((doc, reads)) => {
-                self.sender_read(pubky, reads.is_fresh(now));
+                self.sender_read(pubky, reads.is_fresh(now).then(|| doc.version()));
                 Ok(Some(doc))
             }
             Err(equivocation) => {
