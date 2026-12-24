@@ -334,6 +334,47 @@ async fn test_retention_a_gap_that_isnt_saved_is_told_once_it_is() {
     assert_eq!(events.iter().filter(told).count(), 1, "{events:?}");
 }
 
+/// Without this the host could tell the user twice that items may be missing, for the one gap
+/// in a frozen service's chain: once for a gap the store never saved (Dispatch spec 8.3,
+/// 12.5 step 3).
+#[tokio::test]
+async fn test_retention_a_gap_at_a_frozen_service_that_isnt_saved_is_told_once_it_is() {
+    use super::moves::{NEXT, Router, freeze_for, next_key};
+    let w = World::new();
+    w.dispatch.set_retention(retention(3));
+    let router = Router::of(&w);
+    let mut wallet = writer(&w, "wallet").await;
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
+    let request = w.approve(&app_keys("phone"), &["sample-a"]);
+    let env = router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>);
+    let mut phone = App::join(env, w.protocol.clone(), World::config(), request)
+        .await
+        .unwrap();
+    phone.receive(None).await.unwrap();
+    write(&mut wallet, 5).await;
+    w.clock.advance_ms(31 * DAY);
+    write(&mut wallet, 1).await;
+    let key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &key, 2)).unwrap();
+    router.add(NEXT, &w.dispatch.import_into(key.to_bytes()));
+    // The page that shows the freeze ends short of the checkpoint: the gap is met in the
+    // read of the frozen service's feed to its end.
+    w.dispatch.lock().positions_per_page = 2;
+    store.fail_put_once(b"list_due");
+    phone.receive(None).await.unwrap_err();
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        events.extend(phone.receive(None).await.unwrap().events);
+    }
+    assert!(phone.chain_gap());
+    assert_eq!(phone.cursor().generation, 1, "read at the frozen service");
+    let told = |event: &&AppEvent| matches!(event, AppEvent::ContinuityUnverified { .. });
+    assert_eq!(events.iter().filter(told).count(), 1, "{events:?}");
+}
+
 /// The `seq`s of the batch of three operations in the Dispatch's chain.
 fn batch_of_three(w: &World) -> Vec<u64> {
     w.dispatch

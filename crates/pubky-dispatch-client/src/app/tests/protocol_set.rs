@@ -1831,6 +1831,73 @@ async fn test_protocol_set_restore_lists_again_after_a_listing_from_before_a_che
     assert_eq!(listings(&app, log), [2, 2], "{log:?}");
 }
 
+/// Without this a record another app deleted while a restored app wasn't reading would stay
+/// shown as live. The app moved its cursor since the restore and holds records from before the
+/// listing it then makes, so it lists again past a gap in the chain (Dispatch spec 8.3).
+#[tokio::test]
+async fn test_protocol_set_restore_lists_again_past_a_gap_met_after_its_cursor_moved() {
+    let p = listed_pair();
+    let mut writer = p.join_with(&[]).await;
+    let router = super::moves::Router::of(&p.w);
+    let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+    let backup = app.backup_layered().await.unwrap();
+    drop(app);
+    let target = crate::app::RecordTarget::new(list_of("tasks"), b"deleted");
+    writer.put_record(&target, b"{}", vec![]).await.unwrap();
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut config = World::config();
+    config.page_size = 1;
+    let env = router.env(&p.w, Arc::clone(&store));
+    let mut app = App::restore(env, p.set(), config, &backup).await.unwrap();
+    let me = app.app_id();
+    for _ in 0..3 {
+        p.send(me, "chat.item");
+    }
+    // The restored app lists the record, reads one page and moves its cursor.
+    p.w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 1,
+    });
+    assert!(app.receive(None).await.is_err());
+    app.flush_cursor().await.unwrap();
+    let pending = app.state.chain.as_ref().unwrap().restore;
+    assert_eq!(pending, Some(crate::app::state::RestorePending::Read));
+    assert!(app.state.cursor.at_service > 0);
+    let key = app.record_key(&target).unwrap();
+    assert!(app.shared_record(&key).await.unwrap().is_some());
+    // A `missed` item owes a listing, which fails, short of the feed's end.
+    let now = p.w.clock.now_ms();
+    p.w.dispatch.push_missed(1, now, now);
+    for _ in 0..2 {
+        p.send(me, "chat.item");
+    }
+    p.w.dispatch.fail_next(Fault::Unreachable {
+        path: "records?collection".into(),
+        after: 0,
+    });
+    let failed = loop {
+        match app.receive(None).await {
+            Ok(report) if report.more => continue,
+            other => break other,
+        }
+    };
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(app.listing_owed().await.unwrap());
+    let pending = app.state.chain.as_ref().unwrap().restore;
+    assert_eq!(pending, Some(crate::app::state::RestorePending::Read));
+    writer.delete_record(&target, vec![]).await.unwrap();
+    write_after_a_long_time_away(&p, &mut writer).await;
+    // With full pages, the first one after the listing shows the gap.
+    drop(app);
+    let env = router.env(&p.w, store);
+    let mut app = App::load(env, p.set(), World::config(), me).await.unwrap();
+    while app.receive(None).await.unwrap().more {}
+    read(&mut app, 2).await;
+    assert!(app.chain_gap());
+    let held = app.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(held.content, crate::app::RecordContent::Deleted);
+}
+
 #[tokio::test]
 async fn test_protocol_set_restore_that_reads_no_collection_checks_again_past_a_checkpoint() {
     // The restored app's certificate reads none of its protocols' collections, so its
