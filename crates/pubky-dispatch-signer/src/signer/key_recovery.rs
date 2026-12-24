@@ -320,10 +320,10 @@ pub(super) enum Held {
 }
 
 /// The identity's two published files. A valid backup's exact bytes can bind a user's choice.
-struct PublishedCopies {
-    opened: Option<Option<BackupView>>,
+pub(super) struct PublishedCopies {
+    pub(super) opened: Option<Option<BackupView>>,
     backup_hash: Option<[u8; 32]>,
-    published: Option<IdentityDoc>,
+    pub(super) published: Option<IdentityDoc>,
 }
 
 /// A survey, with what the recovery signs on.
@@ -462,7 +462,7 @@ fn stop(stop: KeyRecoveryStop) -> SignerError {
 /// request while it has no trusted time, or a code this signer doesn't know whose status asks
 /// to try again later (Dispatch wire 7.3, 7.6): the same call is made again. It is never a
 /// [`KeyRecoveryStop`], which can lead the user to declare the provider lost.
-fn unavailable(error: &ClientError) -> bool {
+pub(super) fn unavailable(error: &ClientError) -> bool {
     matches!(error, ClientError::Transport(_))
         || error.code() == Some(ErrorCode::Unavailable)
         || matches!(error, ClientError::UnknownCode { .. } if error.retry().is_some())
@@ -1338,7 +1338,7 @@ impl Signer {
 
     /// The signer backup on the Homeserver, `Some(None)` for one that doesn't open, and the
     /// Homeserver's `identity.json` where the identity key signed it.
-    async fn read_published(&self) -> Result<PublishedCopies> {
+    pub(super) async fn read_published(&self) -> Result<PublishedCopies> {
         let identity = self.state.identity;
         let homeserver = &self.env.homeserver;
         let (opened, backup_hash) = match homeserver
@@ -1993,7 +1993,7 @@ impl Signer {
     /// Client construction can fail in the outer result. The inner result holds the creation
     /// time and app list, the request's `ClientError`, or `ClientError::Usage` if the
     /// observation identifies no account.
-    async fn apps_of(
+    pub(super) async fn apps_of(
         &self,
         origin: &str,
         observation: &AccountObservation,

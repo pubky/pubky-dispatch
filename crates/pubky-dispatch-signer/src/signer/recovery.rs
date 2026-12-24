@@ -35,20 +35,22 @@
 
 use pubky_dispatch_core::enc::random_bytes;
 use pubky_dispatch_core::records::{
-    AccountObservation, CLOCK_TOLERANCE_MS, Enrollment, EnrollmentBody, IDENTITY_PATH,
-    IdentityBody, IdentityDoc, IdentityPolicy, Inbox,
+    AccountAssociation, AccountObservation, CLOCK_TOLERANCE_MS, Enrollment, EnrollmentBody,
+    IDENTITY_PATH, IdentityBody, IdentityDoc, IdentityPolicy, Inbox,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
 use pubky_dispatch_client::ClientError;
+use pubky_dispatch_client::client::answers::AppsAnswer;
 
 use super::clients::{RequestClient, Target};
 use super::erasure::withdraw_reminders;
+use super::key_recovery::unavailable;
 use super::revocation::UserConfirmed;
-use super::{Signer, answers_binding, check_discovered_key, gate, restore};
+use super::{Signer, Verdict, answers_binding, check_discovered_key, gate, restore};
 use crate::alert::{Alert, Source};
-use crate::error::{RecordsFault, Refusal, Result, SignerError};
+use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
 use crate::state::{self, DeliverStep, Flow, RecoveryEnrollment, Service, SignerState};
 
 /// How many times in all a run sends a recovery's enrollment, the same bytes each time,
@@ -681,9 +683,105 @@ impl Signer {
         let observation = RequestClient::new(&self.env, &target, &self.keyring, &self.store)?
             .observe_account()
             .await?;
+        self.check_found_account(origin, &observation).await?;
         self.keep_recovery_enrollment(origin, *nonce, *policy, revoked_apps.clone(), &observation)
             .await?;
         Ok(())
+    }
+
+    /// Before the recovery is signed for the account `observation` shows at `origin`: one these
+    /// records don't name may be another install's, which started the lost account again since
+    /// the loss was declared. The version it holds and the Homeserver's copies tell, and one
+    /// that shows this install's records behind stops the recovery (Dispatch spec 12.6 step 1,
+    /// 12.8). Where the discovery shows no account, or one the records name, nothing is asked.
+    async fn check_found_account(
+        &mut self,
+        origin: &str,
+        observation: &AccountObservation,
+    ) -> Result<()> {
+        let found = observation.body();
+        let mut named = self
+            .state
+            .service
+            .iter()
+            .chain(&self.state.recovery_services);
+        if found.association != AccountAssociation::Account
+            || named.any(|s| s.origin == origin && Some(s.created) == found.created)
+        {
+            return Ok(());
+        }
+        let served = match self.apps_of(origin, observation).await? {
+            Ok((_, answer)) => verified_copy(&answer, &self.state.identity),
+            // Whose account it is can't be told for now, so nothing is signed for it.
+            Err(error) if unavailable(&error) => return Err(error.into()),
+            Err(_) => None,
+        };
+        if self.restores_next {
+            return self.check_shown(served.as_ref()).await;
+        }
+        self.check_recovery_copies().await?;
+        match served {
+            Some(copy) if self.is_past(&copy)? => self.confirm_copy(Some(copy.signed())).await,
+            _ => Ok(()),
+        }
+    }
+
+    /// Read the Homeserver's copies again, as at the declaration, before the recovery signs
+    /// for what its service showed since ([`Signer::check_homeserver_copy`]). A removal the
+    /// backup shows is held apart: the enrollment refuses the App IDs the declaration named
+    /// (Dispatch account binding 3).
+    async fn check_recovery_copies(&mut self) -> Result<()> {
+        if let Some(read) = self.read_backup_copy().await? {
+            self.keep_removals(read).await?;
+        }
+        if !self.state.homeserver_copy_waived {
+            let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
+            self.check_homeserver_copy(&newest, false).await?;
+        }
+        Ok(())
+    }
+
+    /// Before a provider loss that has nothing left to send is handed back by a restore or a
+    /// take-over, as after its service refused the version for good: the Homeserver's copies
+    /// and the service these records name are asked whether this install still signs (Dispatch
+    /// spec 12.8). It changes nothing, and a service that doesn't answer shows nothing.
+    pub(super) async fn check_refused_recovery(&self) -> Result<()> {
+        let served = match &self.state.service {
+            Some(service) => match self.account_client(service)?.apps().await {
+                Ok(answer) => verified_copy(&answer, &self.state.identity),
+                Err(error) if error.is_creation_conflict() => return Err(error.into()),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        self.check_shown(served.as_ref()).await
+    }
+
+    /// Whether the Homeserver's copies, or `served`, the service's, show this install's records
+    /// behind: then [`KeyRecoveryStop::SurveyChanged`], on which the restore or the take-over
+    /// that comes next settles who signs. It reads, and writes nothing.
+    async fn check_shown(&self, served: Option<&IdentityDoc>) -> Result<()> {
+        let held = self.read_published().await?;
+        let backup = held.opened.flatten().map(|view| view.identity_doc);
+        for copy in backup.iter().chain(&held.published).chain(served) {
+            if self.is_past(copy)? {
+                return Err(Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `copy`, which the identity key signed, shows this install's records behind:
+    /// another install's version past their mark, or another body at it, or a version of this
+    /// install's own above every one they signed.
+    fn is_past(&self, copy: &IdentityDoc) -> Result<bool> {
+        if copy.body().signer == self.state.install {
+            return Ok(copy.version() > self.state.signed_through);
+        }
+        Ok(matches!(
+            self.judge_copy(Some(copy))?,
+            Ok(Verdict::Newer) | Err(Alert::Equivocation { .. })
+        ))
     }
 
     /// Sign the recovery's enrollment for the account `observation` shows, and keep both
@@ -760,15 +858,7 @@ impl Signer {
         if !same || now.observed_at < old.expires_at {
             return Ok(None);
         }
-        // A removal the backup shows is held apart: the renewed enrollment refuses the App IDs
-        // the original one did (Dispatch account binding 3).
-        if let Some(read) = self.read_backup_copy().await? {
-            self.keep_removals(read).await?;
-        }
-        if !self.state.homeserver_copy_waived {
-            let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
-            self.check_homeserver_copy(&newest, false).await?;
-        }
+        self.check_recovery_copies().await?;
         let policy = expired.body().policy;
         let revoked_apps = expired.revoked_apps().to_vec();
         self.keep_recovery_enrollment(origin, random_bytes()?, policy, revoked_apps, &observation)
@@ -985,6 +1075,12 @@ impl Signer {
         }
         Ok(())
     }
+}
+
+/// The `identity.json` the service's `answer` shows, where the key of `identity` signed it.
+fn verified_copy(answer: &AppsAnswer, identity: &[u8; 32]) -> Option<IdentityDoc> {
+    let signed = answer.identity.as_ref()?;
+    IdentityDoc::verify(signed, identity).ok()
 }
 
 /// The key the service at `origin` served generation `lost` with, as `published`, the
