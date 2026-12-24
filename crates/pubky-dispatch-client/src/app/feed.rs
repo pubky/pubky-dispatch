@@ -167,7 +167,8 @@ pub struct ReceiveReport {
     /// listing the next read makes, feed pages beyond [`FEED_PAGES_PER_READ`], claims or
     /// records to read again beyond [`CLAIM_REREADS_PER_READ`](super::CLAIM_REREADS_PER_READ)
     /// or [`RECORD_REREADS_PER_READ`](super::RECORD_REREADS_PER_READ), or any of these left
-    /// once the time budget was spent ([`super::AppConfig::call_budget_ms`]). Entries stored
+    /// once the time budget was spent ([`super::AppConfig::call_budget_ms`]). So does a read
+    /// that asked for no new page ([`ReceiveReport::page_kept`]). Entries stored
     /// locally that a read didn't retry don't set it: they are retried at the next read
     /// whenever it comes. The host calls [`App::receive`] again without waiting.
     pub more: bool,
@@ -181,16 +182,24 @@ pub struct ReceiveReport {
     /// all others go on. Nothing of them is lost or dropped before the bounds of Dispatch
     /// spec 8.2, also when nobody asks.
     pub senders_awaited: usize,
+    /// The read judged again the page the read before it got, once a sender's `identity.json`
+    /// came, and asked for no new one: it shows nothing the feed got since, and no newer
+    /// service time. [`App::receive`] then says `more`.
+    pub page_kept: bool,
 }
 
 impl ReceiveReport {
     /// The report of two reads made by one call, this one after `first`, whose events this one
-    /// has already. All else is as this read left it, but for what is told of every page.
+    /// has already. All else is as this read left it, but for what is told of every page, and
+    /// the end of the feed, which the first reached if this one judged its page again.
     pub(super) fn after(mut self, first: &Self) -> Self {
         self.held_cursor = match (first.held_cursor, self.held_cursor) {
             (Some(first), Some(second)) => Some(first.worse(second)),
             (first, second) => second.or(first),
         };
+        if self.page_kept {
+            self.coverage.clone_from(&first.coverage);
+        }
         self
     }
 }
@@ -465,6 +474,14 @@ impl App {
     /// restored; a failed call or commit, after which nothing past the last commit counts
     /// and the next read resumes from the store.
     pub async fn receive(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
+        let mut report = self.read_feed(wait).await?;
+        report.more |= report.page_kept;
+        Ok(report)
+    }
+
+    /// [`App::receive`], which may leave `more` unset for a page kept
+    /// ([`ReceiveReport::page_kept`]).
+    pub(super) async fn read_feed(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
             self.last_collection_read = None;
             self.ready_local().await?;
@@ -857,20 +874,28 @@ impl App {
                 }
                 feed_pages += 1;
                 let generation = self.state.cursor.generation;
-                let query = FeedQuery {
-                    after: Some(Position {
-                        generation,
-                        seq: after,
-                    }),
-                    limit: Some(self.config.page()),
-                    wait: wait.take(),
+                let first = feed_pages == 1 && after == self.state.cursor.seq;
+                let kept = self.take_page().filter(|_| first);
+                report.page_kept = kept.is_some();
+                let page = match kept {
+                    Some(page) => page,
+                    None => {
+                        let query = FeedQuery {
+                            after: Some(Position {
+                                generation,
+                                seq: after,
+                            }),
+                            limit: Some(self.config.page()),
+                            wait: wait.take(),
+                        };
+                        let result = self.client.feed(query).await;
+                        self.take(result).await?
+                    }
                 };
-                let result = self.client.feed(query).await;
-                let page = self.take(result).await?;
                 let scanned = page.scanned_through;
                 let head = page.head;
                 let ended = self
-                    .process_page(page, after, &mut blocked, Some(budget), admission_declined)
+                    .process_page(&page, after, &mut blocked, Some(budget), admission_declined)
                     .await;
                 self.listed_before_items = false;
                 match ended? {
@@ -883,10 +908,16 @@ impl App {
                         // cursor again, and meets them.
                         let seq = after.max(scanned);
                         reached = Some(Position { generation, seq });
+                        if report.page_kept {
+                            break;
+                        }
                         if scanned >= after {
                             end_head = Some(head);
                         }
                         self.feed_read_to_end().await?;
+                        if first {
+                            self.keep_page(page);
+                        }
                         break;
                     }
                     Some(PageEnd::Budget(through)) => {
@@ -964,7 +995,7 @@ impl App {
         // An own entry that didn't verify is read a second time once the feed's end is
         // reached, and gone on over; the record signed for it goes now, and is published
         // below (Dispatch spec 4.2, 12.4).
-        if reached.is_some() && self.state.alarm.is_none() {
+        if reached.is_some() && !report.page_kept && self.state.alarm.is_none() {
             if Box::pin(self.go_on_from_held_record()).await? {
                 self.deliver_pending_record().await?;
             } else {
@@ -976,7 +1007,7 @@ impl App {
         }
         // A member change the read after a load took whose item the walk didn't meet, once
         // the feed's end is reached.
-        if !report.more && !report.stopped {
+        if !report.more && !report.stopped && !report.page_kept {
             self.tell_owed_member_changes().await?;
         }
         if self.state.alarm.is_none() {
@@ -1005,7 +1036,7 @@ impl App {
                 let records_left = self.reread_records(Some(budget)).await?;
                 report.more |= claims_left || records_left;
                 self.fetch_entry_writers().await?;
-                if !published {
+                if !published && !report.page_kept {
                     self.publish_owed(false, true).await?;
                 }
             }
@@ -1053,7 +1084,7 @@ impl App {
         // unread page may hold a removal the upload must leave out. A read a protocol holds,
         // at a deny gap or a key wait, still runs it, since only the protocol's answer ends
         // that (Dispatch spec 12.6 step 3).
-        if !report.more && !unfinished && !self.read_short {
+        if !report.more && !report.page_kept && !unfinished && !self.read_short {
             self.list_step_after_read().await?;
         }
         Ok(report)
@@ -1087,7 +1118,7 @@ impl App {
     /// ended, or `None` when the read stops on it.
     fn process_page<'a>(
         &'a mut self,
-        page: FeedPage,
+        page: &'a FeedPage,
         after: u64,
         blocked: &'a mut Option<u64>,
         budget: Option<&'a super::CallBudget>,
@@ -1099,7 +1130,7 @@ impl App {
 
     async fn process_page_body(
         &mut self,
-        page: FeedPage,
+        page: &FeedPage,
         after: u64,
         blocked: &mut Option<u64>,
         budget: Option<&super::CallBudget>,
@@ -1111,7 +1142,7 @@ impl App {
             return Err(Refusal::NotNow("the app isn't registered".into()).into());
         };
         let restore_at_read = chain.restore;
-        let checked = match chain.feed_page(&page, now, multi) {
+        let checked = match chain.feed_page(page, now, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),
@@ -1124,7 +1155,7 @@ impl App {
         // verified answer: the cursor and the observation stay as they were, the chain view
         // is read again from the store at the next call, and the alarm stops the app until
         // the user resolves it (Dispatch spec 10.1, wire 7.4.4).
-        if let Some(seq) = self.contradicted_observation(&page) {
+        if let Some(seq) = self.contradicted_observation(page) {
             return Err(self
                 .raise(Alarm::Rollback {
                     reason: format!(
@@ -1318,7 +1349,7 @@ impl App {
             }
             let step = match item {
                 FeedItem::Entry(entry) => {
-                    let receipt = self.observe_entry(entry, &page, &mut read.tx)?;
+                    let receipt = self.observe_entry(entry, page, &mut read.tx)?;
                     if kept_call || self.state.seen.contains(&seq) {
                         Step::Pass
                     } else {

@@ -313,12 +313,7 @@ impl App {
     ///
     /// The read's: the age isn't judged, and the kept batch stays as it is.
     pub(crate) async fn fresh_service_time(&mut self) -> Result<(), AppError> {
-        let fresh = self
-            .time_fresh_at
-            .as_ref()
-            .and_then(|sample| self.clock.elapsed(&sample.local))
-            .is_some_and(|elapsed| elapsed <= FRESH_SERVICE_TIME_MS);
-        if fresh {
+        if self.is_fresh(self.time_fresh_at.as_ref()) {
             return Ok(());
         }
         let query = crate::client::answers::FeedQuery {
@@ -332,6 +327,13 @@ impl App {
         let result = self.client.feed(query).await;
         self.take(result).await?;
         Ok(())
+    }
+
+    /// Whether `sample` came within [`FRESH_SERVICE_TIME_MS`] on the device clock.
+    pub(super) fn is_fresh(&self, sample: Option<&super::ServiceTimeSample>) -> bool {
+        sample
+            .and_then(|sample| self.clock.elapsed(&sample.local))
+            .is_some_and(|elapsed| elapsed <= FRESH_SERVICE_TIME_MS)
     }
 
     /// The time a kept batch's age is measured at: the later of the device clock and the

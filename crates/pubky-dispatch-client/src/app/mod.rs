@@ -860,6 +860,7 @@ pub(crate) struct AppState {
     pub(crate) erasing: Option<provider::ErasingRecord>,
 }
 
+#[derive(Clone)]
 struct ServiceTimeSample {
     local: ClockSample,
     service_ms: u64,
@@ -5657,6 +5658,7 @@ impl App {
 
     /// Raise an alarm: keep it, stop, and return it as the error. The first one is kept.
     pub(crate) async fn raise(&mut self, alarm: Alarm) -> AppError {
+        self.peer_requests.forget_page();
         if self.state.alarm.is_none() {
             self.state.alarm = Some(alarm.clone());
             self.alarm_dirty = true;

@@ -13,8 +13,9 @@ use pubky_dispatch_core::records::{AppCert, IdentityDoc, ListedApp};
 use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, received};
 use super::moves::has;
 use super::*;
+use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
-    AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk,
+    Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk,
     PeerWork, ReceiveReport, SENDER_REREAD_MS, Woken, drive_peers,
 };
 use crate::testing::DISPATCH_ORIGIN;
@@ -420,6 +421,7 @@ async fn test_peers_older_answer_after_a_newer_copy() {
     let second = carol.note_under(&s.w, &renewed, me);
     let report = app.receive(None).await.unwrap();
     assert!(dropped(&report.events, first), "{:?}", report.events);
+    let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [second]);
 }
 
@@ -670,10 +672,115 @@ async fn test_peers_receive_and_look_up_reports_both_reads() {
     }
 }
 
+fn feed_requests(s: &Setup) -> usize {
+    let log = s.router.log();
+    log.iter().filter(|r| r.contains("/feed?")).count()
+}
+
+/// The app read a message of carol's, whose document came since: the next read can judge it.
+async fn answered(s: &Setup, store: Arc<MemoryStore>) -> (App, Arc<Latent>, Sender, u64) {
+    let (mut app, latent) = s.join_latent(store).await;
+    let carol = Sender::new(&s.w, "carol");
+    let seq = carol.note(&s.w, app.app_id());
+    assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+    drive(&mut app).await;
+    (app, latent, carol, seq)
+}
+
+/// The page that left a message waiting is judged again once the sender's document came,
+/// without a request for the feed, and for one read only. It never counts as newer than it is:
+/// the read says that there is more, and the next one asks and brings what came meanwhile.
+#[tokio::test]
+async fn test_peers_page_is_judged_again_once_without_a_request() {
+    let s = Setup::new(false);
+    let (mut app, _, carol, seq) = answered(&s, Arc::new(MemoryStore::new())).await;
+    let meanwhile = carol.note(&s.w, app.app_id());
+    s.w.clock.advance_ms(1_000);
+    let asked = feed_requests(&s);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(feed_requests(&s), asked);
+    assert!(report.more && report.page_kept && report.coverage.is_none());
+
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [meanwhile]);
+    assert_eq!(feed_requests(&s), asked + 1);
+    assert!(!report.more && !report.page_kept && report.coverage.is_some());
+}
+
+/// The message comes all the same, by a request for the feed, when the page no longer counts:
+/// another read came between, a write of the app's moved the feed's head, the app was loaded
+/// anew, or the page's service time no longer counts as fresh.
+#[tokio::test]
+async fn test_peers_page_is_dropped_once_something_changed() {
+    for case in ["read", "write", "load", "time"] {
+        let s = Setup::new(false);
+        let store = Arc::new(MemoryStore::new());
+        let (mut app, _) = s.join_latent(store.clone()).await;
+        let carol = Sender::new(&s.w, "carol");
+        let seq = carol.note(&s.w, app.app_id());
+        assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+        if case == "time" {
+            s.w.clock.advance_ms(FRESH_SERVICE_TIME_MS + 1);
+        }
+        let (work, ask) = ask_of(&mut app, &carol).await;
+        let answer = ask.ask().await;
+        if case == "read" {
+            // Nothing came yet to judge by, so this read asks too.
+            let asked = feed_requests(&s);
+            assert!(received(&app.receive(None).await.unwrap().events).is_empty());
+            assert_eq!(feed_requests(&s), asked + 1);
+        }
+        take(&mut app, &work, answer).await;
+        match case {
+            "write" => {
+                let bob = s.w.bob.public();
+                app.invite(&bob).await.unwrap();
+            }
+            "load" => {
+                drop(app);
+                app = s.load_latent(store).await.0;
+            }
+            _ => {}
+        }
+        let asked = feed_requests(&s);
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [seq], "{case}");
+        // The read between kept its own page.
+        let requests = usize::from(case != "read");
+        assert_eq!(feed_requests(&s), asked + requests, "{case}");
+    }
+}
+
+/// An alarm ends the page, also one that the user resolved since.
+#[tokio::test]
+async fn test_peers_page_is_dropped_by_an_alarm() {
+    let s = Setup::new(false);
+    let (mut app, ..) = answered(&s, Arc::new(MemoryStore::new())).await;
+    let reason = "test".to_owned();
+    app.raise(Alarm::Rollback { reason }).await;
+    app.state.alarm = None;
+    app.reads_begun += 1;
+    assert!(app.take_page().is_none());
+}
+
+/// The service no longer shows the message it showed before, but that it is missed: the app
+/// has it from the page it kept, and goes past the gap with the next reads.
+#[tokio::test]
+async fn test_peers_page_brings_a_message_the_service_lost_since() {
+    let s = Setup::new(false);
+    let (mut app, _, _, seq) = answered(&s, Arc::new(MemoryStore::new())).await;
+    let missed = s.w.dispatch.lose_entry(seq);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    while app.receive(None).await.unwrap().more {}
+    assert!(app.cursor().seq >= missed);
+}
+
 /// What a message costs until it is processed, in requests to the own Dispatch and to the
 /// sender's Homeserver. A fresh copy costs nothing more; an aged or unknown one costs one read
-/// of the Homeserver and one more read of the feed; a sender who can't be read costs its own
-/// requests alone.
+/// of the Homeserver, and the page that brought the message is judged again; a sender who
+/// can't be read costs its own requests alone.
 #[tokio::test]
 async fn test_peers_requests_of_a_message() {
     let s = Setup::new(false);
@@ -702,9 +809,9 @@ async fn test_peers_requests_of_a_message() {
     }
     let fresh = counts[1].1;
     let expected = [
-        ("unknown", fresh + 1, 1),
+        ("unknown", fresh, 1),
         ("fresh", fresh, 0),
-        ("aged", fresh + 1, 1),
+        ("aged", fresh, 1),
         ("down", counts[3].1, 1),
     ];
     assert_eq!(counts, expected);

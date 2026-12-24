@@ -16,7 +16,8 @@
 //! are what [`App::work_due`] lists. [`App::peer_step`] gives the ask for one and takes its
 //! answer, [`drive_peers`] does both for all of them. An answer a waiting entry can be judged
 //! by ends the waits for the feed ([`super::FeedWait`]), and the next read judges the entry
-//! (Dispatch spec 8.2). An answer that brings none does nothing: the next read that meets the
+//! (Dispatch spec 8.2), from the page the last one got if nothing else changed
+//! ([`ReceiveReport::page_kept`]). An answer that brings none does nothing: the next read that meets the
 //! entry notes its sender again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -31,12 +32,14 @@ use futures_util::lock::Mutex as TurnLock;
 use futures_util::stream::FuturesUnordered;
 use futures_util::task::AtomicWaker;
 use futures_util::{FutureExt, StreamExt};
+use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::IdentityDoc;
 
 use super::events::ParkReason;
 use super::feed::SENDER_REREAD_MS;
 use super::state::HoldReason;
-use super::{App, AppError, AppEvent, ReceiveReport, identity};
+use super::{App, AppError, AppEvent, ReceiveReport, ServiceTimeSample, identity};
+use crate::client::answers::FeedPage;
 use crate::transport::BoxFuture;
 
 type SharedRead = Shared<BoxFuture<'static, IdentityRead>>;
@@ -145,6 +148,20 @@ pub(super) struct PeerRequests {
     read_judges: bool,
     /// The waits for the feed handed out ([`super::FeedWait`]).
     waits: Mutex<Vec<Weak<WaitEnd>>>,
+    /// The one page of the last read, when a sender is awaited.
+    page: Option<KeptPage>,
+}
+
+/// The page of the feed that left an entry waiting for its sender. The next read judges it
+/// again in place of a new request, once the sender's document came.
+struct KeptPage {
+    page: FeedPage,
+    /// The cursor after it.
+    cursor: Position,
+    /// The number of its read ([`App::reads_begun`]).
+    read: u64,
+    /// The service time it brought.
+    time: Option<ServiceTimeSample>,
 }
 
 #[derive(Clone, Copy)]
@@ -249,6 +266,11 @@ impl PeerRequests {
     /// The read tried entries stored locally, and left some whose turn is first.
     pub(super) fn stored_tried(&mut self) {
         self.to_judge |= self.stored.values().any(|e| e.turn == StoredTurn::First);
+    }
+
+    /// The page kept no longer counts.
+    pub(super) fn forget_page(&mut self) {
+        self.page = None;
     }
 
     /// Whether the next read judges an entry by a copy that came since the last.
@@ -384,6 +406,44 @@ where
 }
 
 impl App {
+    /// Keep the only page the read under way got, if a sender is awaited: what lies past the
+    /// cursor, as a new request would show it now.
+    pub(super) fn keep_page(&mut self, mut page: FeedPage) {
+        if self.peer_requests.awaited.is_empty() {
+            return;
+        }
+        let cursor = self.cursor();
+        page.items.retain(|item| item.seq() > cursor.seq);
+        self.peer_requests.page = Some(KeptPage {
+            page,
+            cursor,
+            read: self.reads_begun,
+            time: self.time_fresh_at.clone(),
+        });
+    }
+
+    /// The page the read before this one kept, for this read alone: if a copy came to judge an
+    /// entry by, the page's service time still counts as fresh, and neither the cursor nor the
+    /// service's head the app knows moved since. The page brings that time with it, as old as
+    /// it is ([`App::fresh_service_time`]). A restore and an app whose devices share its cursor always ask.
+    pub(super) fn take_page(&mut self) -> Option<FeedPage> {
+        let kept = self.peer_requests.page.take()?;
+        let chain = self.state.chain.as_ref()?;
+        let usable = self.peer_requests.read_judges
+            && self.is_fresh(kept.time.as_ref())
+            && kept.read.wrapping_add(1) == self.reads_begun
+            && kept.cursor == self.cursor()
+            && chain.newest == Some(kept.page.head)
+            && self.state.restore_cursor.is_none()
+            && !self.state.restore_page_owed
+            && !self.state.device.multi_device;
+        if !usable {
+            return None;
+        }
+        self.time_fresh_at = self.time_fresh_at.take().or(kept.time);
+        Some(kept.page)
+    }
+
     /// The read of `pubky`'s `identity.json`, the one place the app asks for one: that under
     /// way, or a new one.
     pub(super) fn ask_identity(&mut self, pubky: &[u8; 32]) -> PeerAsk {
@@ -513,7 +573,7 @@ impl App {
             if self.peer_requests.to_judge() {
                 self.events
                     .retain(|event| !matches!(event, AppEvent::Held { .. }));
-                return Ok(self.receive(None).await?.after(&report));
+                return Ok(self.read_feed(None).await?.after(&report));
             }
             report.senders_awaited = self.peer_requests.senders_awaited();
             report.events = self.take_events();
