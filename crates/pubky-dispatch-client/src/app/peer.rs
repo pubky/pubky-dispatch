@@ -158,7 +158,8 @@ pub(super) struct PeerRequests {
     stored: BTreeMap<u64, AwaitingEntry>,
     /// The last sender noted for an entry stored locally ([`App::await_stored_senders`]).
     stored_noted: [u8; 32],
-    /// A copy came that the next read can judge an entry by.
+    /// A copy came that the next read can judge an entry by, or none is to come any more that
+    /// a restored app waits for.
     to_judge: bool,
     /// What `to_judge` was as the last read began.
     read_judges: bool,
@@ -379,6 +380,13 @@ impl PeerRequests {
             now.saturating_sub(read.began.at_ms) < super::DOC_CACHE_MS
                 || (!read.answered && awaited.contains_key(pubky))
         });
+    }
+
+    /// Whether a sender is to be asked, or being asked, whose last read didn't fail.
+    fn asks_first(&self) -> bool {
+        let failed = |pubky| self.ended.get(pubky).is_some_and(|read| !read.answered);
+        let mut awaited = self.awaited.iter();
+        awaited.any(|(pubky, sender)| sender.due && !failed(pubky))
     }
 
     /// Whether `sender`'s entries can be judged by the fresh copy held.
@@ -644,10 +652,34 @@ impl App {
         .await
     }
 
-    /// [`PeerRequests::note_ended`], now.
+    /// Whether an entry may still be judged once its sender answers: a sender is to be asked, or
+    /// being asked, and didn't fail to answer the last time, or an answer came that the next
+    /// read judges by. After a restore a host is caught up only once a read reached the end of
+    /// the feed and this is `false`: until then such an entry may be the very one the restored
+    /// protocol has to know of before it goes on (Dispatch spec 12.4).
+    ///
+    /// A sender who can't be read holds this up for that one request, and once more after a
+    /// load, though [`ReceiveReport::senders_awaited`] goes on to count them. In reconcile mode
+    /// the end of the last such request ends the wait for the feed too
+    /// ([`super::Woken::Ready`]), so the next read comes at once. A dropped [`PeerAsk`] is due
+    /// again, as after any read. `false` for an app that is stopped. From memory alone.
+    #[must_use]
+    pub fn awaits_first_answers(&self) -> bool {
+        self.refuse_when_stopped().is_ok()
+            && (self.peer_requests.to_judge || self.peer_requests.asks_first())
+    }
+
+    /// [`PeerRequests::note_ended`]. The last of those a restored app waits for has the next
+    /// read come at once, also without an answer.
     pub(super) fn peer_read_ended(&mut self, pubky: &[u8; 32], began: ReadBegan, answered: bool) {
+        let waited = self.peer_requests.asks_first();
         let now = self.now();
-        self.peer_requests.note_ended(pubky, began, answered, now);
+        let requests = &mut self.peer_requests;
+        requests.note_ended(pubky, began, answered, now);
+        if waited && !requests.asks_first() && self.reconcile_mode() {
+            self.peer_requests.to_judge = true;
+            self.peer_requests.end_waits();
+        }
     }
 
     /// How many senders are to be asked, or being asked: none for an app that is stopped

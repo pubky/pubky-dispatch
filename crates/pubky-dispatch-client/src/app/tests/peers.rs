@@ -873,6 +873,72 @@ async fn test_peers_receive_and_look_up_tries_a_failed_call_once() {
     assert_eq!(reader.senders_awaited(), 0);
 }
 
+/// A restored app isn't caught up before each sender was asked once, those past the places
+/// included. The end of the last request has it read again at once, also with several who don't
+/// answer, and only then. After a load they are asked once more. No sender who can't be read
+/// holds it up after that.
+#[tokio::test]
+async fn test_peers_restored_app_is_caught_up_once_all_were_asked() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    let me = app.app_id();
+    drop(app);
+    let senders: Vec<Sender> = (0..PEERS_ASKED_AT_ONCE + 3)
+        .map(|n| Sender::new(&w, &format!("sender {n}")))
+        .collect();
+    let seqs: Vec<u64> = senders.iter().map(|sender| sender.note(&w, me)).collect();
+    let env = w.env();
+    let mut app = App::restore(env.clone(), w.protocol.clone(), World::config(), &backup)
+        .await
+        .unwrap();
+    let mut woken = Vec::new();
+    for loaded in [false, true] {
+        if loaded {
+            drop(app);
+            app = App::load(env.clone(), w.protocol.clone(), World::config(), me)
+                .await
+                .unwrap();
+        }
+        while app.receive(None).await.unwrap().more {}
+        assert!(app.reconcile_mode() && app.awaits_first_answers());
+        assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE);
+        w.homeserver.set_down(true);
+        for left in (0..senders.len()).rev() {
+            let work = app.work_due().into_iter().find(|work| !work.unreached());
+            let work = work.expect("a sender not asked yet");
+            // One dropped halfway counts on, and is asked again.
+            drop(app.peer_step(&work, None).await.unwrap().unwrap());
+            assert!(app.awaits_first_answers());
+            let ask = app.peer_step(&work, None).await.unwrap().unwrap();
+            let answer = ask.ask().await;
+            assert!(app.awaits_first_answers(), "not taken yet");
+            assert!(!app.peer_requests.to_judge());
+            take(&mut app, &work, answer).await;
+            assert_eq!(app.peer_requests.to_judge(), left == 0);
+        }
+        assert!(app.awaits_first_answers(), "not read yet");
+        woken.push(app.feed_wait(1).wait().await);
+        let report = app.receive_and_look_up(None).await.unwrap();
+        assert_eq!(held(&report.events), seqs);
+        assert!(!app.awaits_first_answers());
+        assert!(!app.peer_requests.to_judge(), "read again once");
+        w.homeserver.set_down(false);
+    }
+    assert_eq!(woken, [Woken::Ready; 2]);
+}
+
+/// An answer that was taken counts until a read judged the message by it.
+#[tokio::test]
+async fn test_peers_answer_counts_until_the_message_is_judged() {
+    let s = Setup::new(false);
+    let (mut app, _, _, seq) = answered(&s, Arc::new(MemoryStore::new())).await;
+    assert!(app.work_due().is_empty() && app.awaits_first_answers());
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert!(!app.awaits_first_answers());
+}
+
 fn feed_requests(s: &Setup) -> usize {
     let log = s.router.log();
     log.iter().filter(|r| r.contains("/feed?")).count()
