@@ -410,6 +410,7 @@ mod tests {
             current: serde_json::json!({ "reason": "behind" }),
             known_version: None,
             retry_after: None,
+            head_present: false,
         };
         let shown = shown_without_messages(&refused("Dispatch wire 7.3: \"quoted\" Words"));
         assert!(

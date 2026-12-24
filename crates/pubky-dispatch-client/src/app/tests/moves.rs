@@ -8406,6 +8406,7 @@ fn refused(code: ErrorCode) -> AppError {
         current: json!(null),
         known_version: None,
         retry_after: None,
+        head_present: false,
     })
 }
 

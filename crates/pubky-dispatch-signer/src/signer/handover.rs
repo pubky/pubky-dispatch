@@ -320,6 +320,7 @@ impl Signer {
             .put_handover(&stored)
             .await
         };
+        let answer = self.answered(answer).await?;
         let sent = match &answer {
             Ok(stored) if stored.app_id == handing.to_app => HandOverSent::Stored,
             Ok(_) => {
@@ -661,6 +662,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: None,
+            head_present: false,
         };
         for error in [
             dispatch(400, ErrorCode::BadRequest),

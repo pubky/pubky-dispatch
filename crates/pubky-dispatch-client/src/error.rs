@@ -163,6 +163,9 @@ pub enum ClientError {
         known_version: Option<u64>,
         /// `retry_after` in seconds, on `429 rate_limited` (Dispatch wire 7.6).
         retry_after: Option<u64>,
+        /// Whether the answer carried a head, which a creation conflict never does (Dispatch
+        /// wire 7.1).
+        head_present: bool,
     },
     /// An error answer checked as [`ClientError::Dispatch`] is, whose code this client doesn't
     /// know, as a later service may give one: a refusal of this request, read by its status
@@ -300,6 +303,27 @@ impl ClientError {
             } if *current == pubky_dispatch_core::http::not_hosted_current()
         )
     }
+
+    /// The service answered that it holds another account of the identity than the one the
+    /// request names ([`pubky_dispatch_core::http::is_creation_conflict`]). It is the service's
+    /// word alone, checked with the pinned service key.
+    pub fn is_creation_conflict(&self) -> bool {
+        match self {
+            ClientError::Dispatch {
+                status,
+                code,
+                current,
+                head_present,
+                ..
+            } => pubky_dispatch_core::http::is_creation_conflict(
+                *status,
+                *code,
+                Some(current),
+                *head_present,
+            ),
+            _ => false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -315,6 +339,7 @@ mod tests {
             current: serde_json::Value::Null,
             known_version: None,
             retry_after: Some(37),
+            head_present: false,
         };
         assert_eq!(error.retry(), Some(Retry::AfterRetryAfter));
         assert_eq!(error.code(), Some(ErrorCode::RateLimited));
@@ -330,6 +355,7 @@ mod tests {
             current,
             known_version: None,
             retry_after: None,
+            head_present: false,
         };
         assert!(not_found(pubky_dispatch_core::http::not_hosted_current()).is_not_hosted());
         // The `404` of a missing object at a hosted account, and one nobody can check, aren't.
