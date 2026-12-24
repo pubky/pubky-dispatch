@@ -2403,8 +2403,8 @@ pub(super) async fn queue_to(s: &Setup, app: &mut App, to: &[[u8; 32]]) -> Vec<S
 }
 
 /// Four recipients that publish no `identity.json`, each read taking 3.6 s: a flush waits for
-/// one read, not four, reads each once, and tries each message. Nothing of it is kept: the
-/// next flush reads them again.
+/// one read, not four, and reads each once. Nothing of it is kept but that each message was
+/// tried: the next flush reads them again.
 #[tokio::test]
 async fn test_flush_outbox_waits_for_the_slowest_recipient_read() {
     let s = Setup::new(false);
@@ -2419,7 +2419,7 @@ async fn test_flush_outbox_waits_for_the_slowest_recipient_read() {
         app.flush_outbox().await.unwrap();
         assert_eq!(s.w.clock.now_ms() - started, 3_600);
         assert_eq!(to.map(|pubky| s.reads_of(&pubky)), [flush; 4]);
-        assert_eq!(tries(&app, &ids).await, [flush; 4]);
+        assert_eq!(tries(&app, &ids).await, [1; 4]);
     }
 }
 
@@ -2744,14 +2744,14 @@ async fn test_flush_outbox_after_an_outage_sends_every_message_that_can_go() {
     let mut ids = vec![first];
     ids.extend(queue_to(&s, &mut app, &[s.w.bob.public(); 5]).await);
     app.flush_outbox().await.unwrap();
-    assert_eq!(tries(&app, &ids).await, [2, 1, 1, 1, 1, 1]);
+    assert_eq!(tries(&app, &ids).await, [1; 6]);
     network(&s, true);
     s.w.homeserver
         .remove(carol, pubky_dispatch_core::records::IDENTITY_PATH);
     latent.ms.lock().unwrap().insert(carol, 3_600);
     let started = s.w.clock.now_ms();
     assert_eq!(app.flush_outbox().await.unwrap().done, ids[1..]);
-    assert_eq!(tries(&app, &ids[..1]).await, [3]);
+    assert_eq!(tries(&app, &ids[..1]).await, [1]);
     assert_eq!(s.w.clock.now_ms() - started, 3_600);
 }
 

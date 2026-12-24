@@ -52,7 +52,8 @@
 //! of it can have reached the recipient's Dispatch, else [`AppEvent::DeliveryUnknown`]. Whatever the
 //! tries, it is deleted so at [`UNDELIVERABLE_MAX_MS`] from that first answer, at the next
 //! flush, without another try: plaintext at rest has a firm bound, and a forward jump of
-//! the clock shorter than that still deletes nothing. A failed message
+//! the clock shorter than that still deletes nothing. The flushes try it often in its first
+//! minutes and seldom after them ([`UNDELIVERABLE_QUICK_MS`]). A failed message
 //! is forgotten, plaintext and all, after the retention of sent messages.
 //!
 //! A try that presented the message's invite code on a request answered `403 not_admitted`
@@ -111,6 +112,23 @@ pub const UNDELIVERABLE_TRY_SPACING_MS: u64 = UNDELIVERABLE_MS / 4;
 /// clock, from the first such answer, however few tries confirmed [`UNDELIVERABLE_MS`]: 45
 /// days. Then it is deleted, plaintext and all, without another try.
 pub const UNDELIVERABLE_MAX_MS: u64 = 45 * DAY_MS;
+
+/// How long, app clock, from its first `403 not_admitted` or `403 not_current` answer every
+/// flush of the outbox tries a message again: people who add each other do it within
+/// minutes. Then it is tried once after each load, and otherwise once
+/// [`UNDELIVERABLE_RETRY_MS`] passed since such an answer, or when something suggests another
+/// one: a message from the recipient, one that its Dispatch accepted, or a renewal of the
+/// own certificate. [`App::flush_message`] always tries it.
+pub const UNDELIVERABLE_QUICK_MS: u64 = 5 * 60_000;
+
+/// The least time, app clock, between two tries that the flushes of the outbox make of a
+/// message whose [`UNDELIVERABLE_QUICK_MS`] are over.
+pub const UNDELIVERABLE_RETRY_MS: u64 = 60 * 60_000;
+
+/// Whether less than `span` passed from `from` to `now`; never for a time still to come.
+fn is_within(now: u64, from: u64, span: u64) -> bool {
+    now.checked_sub(from).is_some_and(|gone| gone < span)
+}
 
 /// How many times one delivery seals again after `409 stale_key` before it waits for the
 /// next flush.
@@ -953,7 +971,8 @@ impl std::fmt::Debug for SentMessage {
 pub enum Delivery {
     /// In the outbox, to be tried again.
     Queued {
-        /// How many times it was tried.
+        /// How many times it was tried. A try that finds the recipient still out of reach may
+        /// not count.
         tries: u64,
         /// The last failure, without content: at most 512 bytes of its text, and `None`
         /// when the record didn't fit the store with it.
@@ -1020,7 +1039,7 @@ pub struct OutboxDelivery {
     /// Its recipient.
     pub to: [u8; 32],
     /// How many times it was tried: a host that decides on a try later sees here whether
-    /// another call made one since.
+    /// another call made one since. A try that still didn't reach the recipient may not count.
     pub tries: u64,
     /// The host or its protocol holds it back now, so a try would send nothing.
     pub waits: bool,
@@ -1080,7 +1099,9 @@ pub(crate) struct OutboxItem {
     /// the retention of sent messages.
     failed: Option<(String, u64)>,
     last_error: Option<String>,
-    /// The tries that ended and weren't held from the start. A re-send counts its own from 0.
+    /// The tries that ended and weren't held from the start, but for those that changed
+    /// nothing else in this record ([`App::differs_in_tries_alone`]). A re-send counts its own
+    /// from 0.
     tries: u64,
     queued_ms: u64,
     /// The first `403 not_admitted` or `403 not_current` answer to a delivery, or refusal of
@@ -2203,9 +2224,49 @@ impl App {
     /// [`Refusal::Usage`] for an unregistered protocol; [`Refusal::NotNow`] while a failed
     /// commit requires reload; a store failure or inconsistent retained copies.
     pub async fn queued_messages(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
+        self.queued_where(protocol, None, |_| true).await
+    }
+
+    /// The messages of [`App::queued_messages`] that the next flush of the outbox tries:
+    /// without those it leaves out for now ([`UNDELIVERABLE_QUICK_MS`]), whose protocol isn't
+    /// asked about them.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::queued_messages`].
+    pub async fn queued_for_flush(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
+        let goes = |item: &OutboxItem| !self.rests(item);
+        self.queued_where(protocol, None, goes).await
+    }
+
+    /// The message `msg_id` of [`App::queued_messages`]; `None` when its delivery isn't owed.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::queued_messages`].
+    pub async fn queued_message(
+        &self,
+        protocol: &str,
+        msg_id: &str,
+    ) -> Result<Option<QueuedMessage>, AppError> {
+        let queued = self.queued_where(protocol, Some(msg_id), |_| true);
+        Ok(queued.await?.pop())
+    }
+
+    /// The owed deliveries of `protocol`, or only that of the message `only`, for which
+    /// `counts` holds.
+    async fn queued_where(
+        &self,
+        protocol: &str,
+        only: Option<&str>,
+        counts: impl Fn(&OutboxItem) -> bool,
+    ) -> Result<Vec<QueuedMessage>, AppError> {
         self.check_registered(protocol)?;
         self.require_loaded()?;
-        self.check_queued().await?;
+        match only {
+            Some(msg_id) => self.check_message(msg_id).await?,
+            None => self.check_queued().await?,
+        }
         let reader = self.reader();
         let mut outbox = reader.scan::<OutboxItem>(OUT_PREFIX).await?;
         outbox.sort_by(|a, b| (a.1.queued_ms, &a.0).cmp(&(b.1.queued_ms, &b.0)));
@@ -2228,7 +2289,10 @@ impl App {
         }
         let mut result = Vec::new();
         for (item, kept_batch) in owed {
-            if !self.owns_kind(protocol, &item.kind) {
+            if only.is_some_and(|only| only != item.msg_id)
+                || !self.owns_kind(protocol, &item.kind)
+                || !counts(&item)
+            {
                 continue;
             }
             let holds = self.delivery_holds(&item).await?;
@@ -3015,7 +3079,9 @@ impl App {
     ///   is held.
     /// - A server that gives no answer to a request every message to its account needs isn't
     ///   asked for it again in the call.
-    /// - A held message ([`App::hold_queued`]) makes no request for its delivery.
+    /// - A held message ([`App::hold_queued`]) makes no request for its delivery, nor does one
+    ///   the recipient's Dispatch refused as not admitted or not current more than a few
+    ///   minutes ago, which most flushes leave out ([`UNDELIVERABLE_QUICK_MS`]).
     /// - The first batch kept from an earlier call is sent again before the messages. A message
     ///   whose reply grant is owed goes once no batch is kept, in a later flush, sooner when a
     ///   read or another write sends them. A batch past its answer window gets its end
@@ -3089,6 +3155,7 @@ impl App {
                     continue;
                 }
                 Some(_) => {}
+                None if self.rests(&item) => {}
                 None => self
                     .lanes
                     .message_due(item.to, item.place(), item.unreached),
@@ -3126,6 +3193,51 @@ impl App {
             list.push(id);
         }
         Ok(report)
+    }
+
+    /// Whether the flushes leave a message out for now: it was refused as not admitted or not
+    /// current for longer than [`UNDELIVERABLE_QUICK_MS`], the last time less than
+    /// [`UNDELIVERABLE_RETRY_MS`] ago, and nothing suggests another answer since. One past its
+    /// replay deadline or its firm bound goes to its end.
+    fn rests(&self, item: &OutboxItem) -> bool {
+        let now = self.now();
+        let last = self.refused.get(&item.msg_id).map(|(_, at)| *at);
+        let deadline = item.replay_until_ms;
+        deadline.is_none_or(|deadline| self.kept_window_now() <= deadline)
+            && last.is_some_and(|last| is_within(now, last, UNDELIVERABLE_RETRY_MS))
+            && item.undeliverable_ms.is_some_and(|since| {
+                !is_within(now, since, UNDELIVERABLE_QUICK_MS)
+                    && is_within(now, since, UNDELIVERABLE_MAX_MS)
+            })
+    }
+
+    /// Note that a message was refused as not admitted or not current at `now`.
+    fn note_refused(&mut self, item: &OutboxItem, now: u64) {
+        self.refused
+            .retain(|_, (_, at)| is_within(now, *at, UNDELIVERABLE_RETRY_MS));
+        self.refused.insert(item.msg_id.clone(), (item.to, now));
+    }
+
+    /// `peer` wrote to the app or took a message from it, so it may admit the app now: the
+    /// next flush tries what it refused.
+    pub(super) fn retry_refused_by(&mut self, peer: &[u8; 32]) {
+        self.refused.retain(|_, (to, _)| to != peer);
+    }
+
+    /// `peer` took a message: those it refused, which the flushes leave out meanwhile, go
+    /// right after it.
+    async fn send_refused_by(&mut self, peer: &[u8; 32]) -> Result<(), AppError> {
+        let refused = self.refused.iter().filter(|(_, (to, _))| to == peer);
+        let msg_ids: Vec<String> = refused.map(|(msg_id, _)| msg_id.clone()).collect();
+        for msg_id in msg_ids {
+            let item = self.read_outbox(&msg_id).await?;
+            if let Some(item) = item.filter(|item| item.delivery_pending() && self.rests(item)) {
+                self.lanes
+                    .message_due(item.to, item.place(), item.unreached);
+            }
+        }
+        self.retry_refused_by(peer);
+        Ok(())
     }
 
     /// The delivery of the message `msg_id` that the outbox owes; `None` once it was accepted
@@ -3252,7 +3364,7 @@ impl App {
             Tried::Ask(_) | Tried::Again if held => Tried::Held,
             tried => tried,
         };
-        let mut ends = false;
+        let (mut ends, mut refused) = (false, false);
         match tried {
             Tried::Ask(request) => return Ok(Step::Ask(request)),
             Tried::Again => return Ok(Step::Again),
@@ -3264,6 +3376,7 @@ impl App {
                 item.last_error = Some(why);
                 item.count_undeliverable(self.now(), reason);
                 ends = self.undeliverable(&item);
+                refused = reason != UndeliverableReason::UnknownCode;
             }
             Tried::Failed(why) => item.failed = Some((why, self.now())),
         }
@@ -3275,8 +3388,11 @@ impl App {
         item.unreached = trying.unreached;
         if item.failed.is_some() {
             self.keep_refused(&item).await?;
-        } else {
+        } else if !(item.unreached && self.differs_in_tries_alone(&item).await?) {
             self.save_item(&item).await?;
+        }
+        if refused {
+            self.note_refused(&item, self.now());
         }
         Ok(Step::Over)
     }
@@ -3362,6 +3478,18 @@ impl App {
         }
     }
 
+    /// Whether the row of `item` holds it already but for the number of its tries. A try that
+    /// finds the recipient still out of reach then writes nothing and isn't counted: there
+    /// may be many of both.
+    async fn differs_in_tries_alone(&self, item: &OutboxItem) -> Result<bool, AppError> {
+        let row = self.reader().get(&out_key(&item.msg_id)).await?;
+        let Some(mut row): Option<OutboxItem> = row else {
+            return Ok(false);
+        };
+        row.tries = item.tries;
+        Ok(super::state::encode(&row)? == super::state::encode(item)?)
+    }
+
     async fn put_item(&mut self, item: &OutboxItem) -> Result<(), AppError> {
         let mut tx = self.tx()?;
         tx.put(&out_key(&item.msg_id), item)?;
@@ -3431,6 +3559,7 @@ impl App {
             msg_id: item.msg_id.clone(),
             accepted_at_ms: at,
         });
+        self.send_refused_by(&item.to).await?;
         if !own {
             self.after_accepted(&item.to, answer).await?;
         }
@@ -3542,7 +3671,10 @@ impl App {
             trying.unreached = true;
             return Ok(Tried::Queued(why.clone()));
         }
-        trying.unreached = self.lanes.just_read(&to, self.now()) == Some(true);
+        // A fresh copy that another read brought meanwhile stands for the one the lane couldn't
+        // read.
+        trying.unreached =
+            self.lanes.just_read(&to, self.now()) == Some(true) && self.read_is_due(&to).await?;
         let doc = match self.lane_doc(&to).await {
             Ok(Some(doc)) => doc,
             Ok(None) => return Ok(Tried::Ask(self.ask_lane_doc(&to))),

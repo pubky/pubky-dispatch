@@ -211,6 +211,7 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_its_message() {
             assert_corrupt(wallet.resend(&msg_id).await, &key);
             assert_corrupt(wallet.queue_again(&msg_id).await, &key);
             assert_corrupt(wallet.outbox_delivery(&msg_id).await, &key);
+            assert_corrupt(wallet.queued_message("sample", &msg_id).await, &key);
             assert_corrupt(wallet.queue_signed(signed.clone()).await, &key);
             assert_corrupt(wallet.queue_stored(signed.plaintext()).await, &key);
             assert_corrupt(
@@ -268,6 +269,7 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_the_queue() {
             let appends = p.bob.dispatch().entries_from(&p.alice.identity().public());
 
             assert_corrupt(wallet.queued_messages("sample").await, &key);
+            assert_corrupt(wallet.queued_for_flush("sample").await, &key);
             assert_corrupt(wallet.held_messages("sample").await, &key);
             assert_corrupt(wallet.restore_held_messages("sample").await, &key);
             assert_corrupt(wallet.flush_outbox().await, &key);

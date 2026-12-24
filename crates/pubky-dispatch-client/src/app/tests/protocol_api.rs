@@ -1725,10 +1725,11 @@ async fn test_outbox_resend_too_large_for_the_store_ends_only_the_resend() {
         "{delivery:?}"
     );
     resend_left_owed(&p, &mut wallet, &msg_id).await;
-    // Bob still can't be reached, and the record of the try is over the store's sizes.
-    p.bob.dispatch().fail_next(Fault::Unreachable {
+    // Bob's Dispatch can't take it now, and the record of the try is over the store's sizes.
+    p.bob.dispatch().fail_next(Fault::Error {
         path: "inbox".into(),
-        after: 0,
+        code: ErrorCode::Unavailable,
+        current: json!(null),
     });
     store.refuse_puts_as_too_large(Some(format!("out/{msg_id}").as_bytes()));
     wallet.take_events();
@@ -1762,12 +1763,13 @@ async fn test_outbox_give_up_reads_state_again_before_going_on() {
         ),
         "{delivery:?}"
     );
-    // The next try can't reach it either, and its own write is refused as too large, with the
-    // failure's text and without it: given up.
+    // It can't take the next try, whose own write is refused as too large, with the failure's
+    // text and without it: given up.
     p.bob.dispatch().lock().faults.clear();
-    p.bob.dispatch().fail_next(Fault::Unreachable {
+    p.bob.dispatch().fail_next(Fault::Error {
         path: "inbox".into(),
-        after: 0,
+        code: ErrorCode::Unavailable,
+        current: json!(null),
     });
     store.refuse_puts_as_too_large_times(format!("out/{msg_id}").as_bytes(), 2);
     let report = wallet.flush_outbox().await.unwrap();

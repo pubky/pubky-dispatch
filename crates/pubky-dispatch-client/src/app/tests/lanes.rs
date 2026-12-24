@@ -593,6 +593,30 @@ async fn test_lanes_failed_read_marks_the_messages_it_was_for() {
     }
 }
 
+/// A try that finds its recipient still out of reach writes nothing and isn't counted.
+#[tokio::test]
+async fn test_lanes_try_writes_nothing_while_the_contact_stays_out_of_reach() {
+    let s = Setup::new(false);
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
+    let (mut app, _) = s.join_latent(store.clone()).await;
+    app.receive(None).await.unwrap();
+    let carol = identity("carol").public();
+    let ids = queue_to(&s, &mut app, &[carol]).await;
+    for first in [true, false, false] {
+        let (reads, commits) = (s.reads_of(&carol), store.commits());
+        app.flush_outbox().await.unwrap();
+        assert_eq!(s.reads_of(&carol), reads + 1);
+        // The first try marks the message.
+        assert_eq!(store.commits() > commits, first);
+        assert_eq!(tries(&app, &ids).await, [1]);
+        app.flush_message(&ids[0]).await.unwrap();
+        assert_eq!(tries(&app, &ids).await, [1]);
+    }
+}
+
 /// A lane sends nothing to an identity whose documents contradict each other, which it reads no
 /// more, and an app stopped meanwhile takes no answer and asks nobody.
 #[tokio::test]
