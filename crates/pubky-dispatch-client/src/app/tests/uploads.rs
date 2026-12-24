@@ -12,8 +12,8 @@ use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Value, json};
 
 use super::moves::{
-    ATTEMPT, CLAIM, Lost, NEXT, follow_loss, lost_world_with, third_recovering, upload_at_next,
-    upload_beside,
+    ATTEMPT, CLAIM, Lost, NEXT, follow_loss, load_loss, lost_world_with, third_recovering,
+    upload_at_next, upload_beside,
 };
 use super::shared_flows::collection_index::needing_care;
 use super::shared_flows::{ids, items, value};
@@ -1030,6 +1030,51 @@ fn cap_record_reads(lost: &Lost) {
             .to_value(),
         )
         .unwrap();
+}
+
+#[tokio::test]
+async fn test_loss_followed_past_a_checkpoint_of_the_next_service_lists_the_records() {
+    // Another app wrote a record at the next service more than 30 days before this one
+    // follows the loss, and the service let go of that part of its chain. The app's first
+    // look there, for the recovery record's time, meets the gap: the listing it owes brings
+    // the record, which the feed doesn't, and the host is told.
+    let store = Arc::new(MemoryStore::new());
+    let lost = lost_world_with(store.clone(), &Permission::ALL, false, false).await;
+    *lost.protocol.collections.lock().unwrap() = vec![items()];
+    lost.next.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    let phone = app_keys("phone");
+    let record = lost.w.dispatch.app(&phone.app_id_bytes()).record.unwrap();
+    lost.next.app_op(&phone, OpKind::AppPut { record }).unwrap();
+    let mut app = load_loss(&lost, store.clone()).await.unwrap();
+    let target = RecordTarget::new(items(), b"while away");
+    let (_, kind) = app
+        .record_op(&target, Some(&value(&["b"])), vec![])
+        .await
+        .unwrap();
+    lost.next.app_op(&phone, kind).unwrap();
+    let written = lost.next.seq();
+    lost.w
+        .clock
+        .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    let deny = |n: u8| OpKind::DenyPut { pubky: [n; 32] };
+    for n in 1..4 {
+        lost.next.app_op(&phone, deny(n)).unwrap();
+    }
+    drop(app);
+    let (mut app, mut events) = follow_loss(&lost, store).await.unwrap();
+    assert!(lost.next.retained().1 >= written, "nothing dropped");
+    for _ in 0..3 {
+        events.extend(app.receive(None).await.unwrap().events);
+    }
+    assert!(app.chain_gap());
+    let key = app.record_key(&target).unwrap();
+    assert!(app.shared_record(&key).await.unwrap().is_some());
+    let told = |event: &&AppEvent| matches!(event, AppEvent::ContinuityUnverified { .. });
+    assert_eq!(events.iter().filter(told).count(), 1, "{events:?}");
+    assert_eq!(app.alarm(), None);
 }
 
 #[tokio::test]

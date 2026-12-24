@@ -964,9 +964,11 @@ impl App {
             self.commit(tx).await?;
         };
         let mut tx = self.tx()?;
-        // First what can fail on the network: the notes below change memory.
+        // First what can fail on the network: the notes below change memory, and so does a
+        // gap the look at the sequence's start met.
+        let reload = self.reload;
         loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
-        let reload = std::mem::replace(&mut self.reload, true);
+        self.reload = true;
         if let Some(record) = &accepted {
             self.note_accepted(record, &mut tx)?;
         }
@@ -1041,6 +1043,21 @@ impl App {
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),
         };
+        // The service let go of the start of its sequence: the records written there never
+        // come in the feed, and no later page shows the gap again (Dispatch spec 8.3).
+        if let Some((verified_seq, checkpoint_seq)) = checked.gap {
+            // Until the caller's commit, only memory holds it: a failure reads the store again.
+            self.reload = true;
+            self.events.push(AppEvent::ContinuityUnverified {
+                verified_seq,
+                checkpoint_seq,
+            });
+            self.note_chain_gap((verified_seq, checkpoint_seq), true, tx)
+                .await?;
+            if let Some(chain) = self.state.chain.as_mut() {
+                chain.write(tx)?;
+            }
+        }
         let Some(first @ FeedItem::Chain(item)) = page.items.first() else {
             return fallback();
         };
@@ -1056,7 +1073,9 @@ impl App {
         }
         if item.seq == 1 && page.more {
             // The roster's historical read does not advance the ordinary feed position.
-            let mut history = chain.clone();
+            let Some(mut history) = self.state.chain.clone() else {
+                return fallback();
+            };
             match self
                 .recovery_prefix_page(&mut history, generation, 1, 1)
                 .await

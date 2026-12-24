@@ -118,8 +118,9 @@ fn listc_key(id: &[u8; 32]) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ListDue {
     pub(crate) to: Vec<(String, Option<(u64, u64)>)>,
-    /// A page settling an upload must cover this transition, even when a protocol's
-    /// earlier handover remains outstanding.
+    /// A page settling a listing must cover this position, even when a protocol's earlier
+    /// handover remains outstanding: that of an `upload` transition, or of the checkpoint
+    /// after a gap in the chain, whichever is later.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) upload: Option<FeedPosition>,
 }
@@ -172,19 +173,6 @@ pub(crate) fn owe_listing(tx: &mut Tx, names: &[String]) -> Result<(), AppError>
     let due = ListDue {
         to: names.iter().map(|name| (name.clone(), None)).collect(),
         upload: None,
-    };
-    put_list_due(tx, &due)
-}
-
-/// [`owe_listing`], still covering the upload an earlier listing owed has to cover.
-pub(crate) async fn owe_listing_again(
-    reader: &super::state::Reader,
-    tx: &mut Tx,
-    names: &[String],
-) -> Result<(), AppError> {
-    let due = ListDue {
-        to: names.iter().map(|name| (name.clone(), None)).collect(),
-        upload: list_due_in(reader, tx).await?.upload,
     };
     put_list_due(tx, &due)
 }
@@ -2713,7 +2701,14 @@ impl App {
                     &mut checkpoint,
                 )?;
             }
-            progress.reached(&scope, next.as_ref(), page.seq);
+            // How far the page covers the feed: no further than the head signed with it, and
+            // nowhere for one of another generation.
+            let read_at = if page.head.generation == progress.generation {
+                upload_at.seq
+            } else {
+                0
+            };
+            progress.reached(&scope, next.as_ref(), read_at);
             checkpoint.put(progress_key, progress)?;
             self.append_listing_writes(&mut tx, checkpoint).await?;
             if !tx.is_empty() {

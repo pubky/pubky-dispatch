@@ -1338,8 +1338,8 @@ impl App {
             self.keep_list_placements(&checked, &mut tx).await?;
             // The records written there never come, and the deny list's history has the same
             // gap (Dispatch spec 8.3).
-            if let Some((verified_seq, _)) = checked.gap {
-                self.note_chain_gap(verified_seq, true, &mut tx).await?;
+            if let Some(gap) = checked.gap {
+                self.note_chain_gap(gap, true, &mut tx).await?;
             }
             if let Some(chain) = self.state.chain.as_mut() {
                 chain.write(&mut tx)?;

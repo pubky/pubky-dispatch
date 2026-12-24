@@ -1014,8 +1014,8 @@ pub struct App {
     /// [`AppEvent::HeldCursorAhead`], so a report isn't told again at every page; cleared by
     /// a page that isn't ahead. In memory only.
     held_ahead_told: Option<(u64, u64)>,
-    /// The read under way made a listing before handing any item: it covers a gap ahead its
-    /// first page shows (`feed.rs`). In memory only.
+    /// The read under way made a listing before handing any item, or before any of the page
+    /// it reads next: it covers a gap ahead that page shows (`feed.rs`). In memory only.
     listed_before_items: bool,
     /// Whether a protocol's listing waits for a scope key while the read under way goes on
     /// for the others, as its listing step left it. In memory only.

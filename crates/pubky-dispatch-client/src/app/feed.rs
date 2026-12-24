@@ -323,8 +323,9 @@ struct Read {
 enum PageEnd {
     /// Processed to its end; whether the feed has more.
     Read { more: bool },
-    /// Processed through the `missed` item at this `seq`, which owes a listing of the
-    /// collections, made before any later item is processed (Dispatch wire 7.4.4).
+    /// Processed through the `missed` item at this `seq`, or up to the page's first item
+    /// after a gap: a listing of the collections is owed, made before any later item is
+    /// processed (Dispatch wire 7.4.4).
     ListFirst(u64),
     /// Processed through the item at this `seq`, and stopped there on the call's time
     /// budget: the next read goes on after it.
@@ -901,7 +902,12 @@ impl App {
                             waits_told = true;
                         }
                         match listing {
-                            Listing::Listed => listed = true,
+                            Listing::Listed => {
+                                listed = true;
+                                // Nothing of the page came before it: it covers a gap ahead
+                                // the page shows when it is read again.
+                                self.listed_before_items = self.listed_every && through <= after;
+                            }
                             Listing::Unfinished => {
                                 self.feed_goes_on(after.max(through), blocked).await?;
                                 report.more = true;
@@ -1108,7 +1114,6 @@ impl App {
                 })
                 .await);
         }
-        let history_gap = checked.gap.map(|(verified_seq, _)| verified_seq);
         if let Some((verified_seq, checkpoint_seq)) = checked.gap {
             self.events.push(AppEvent::ContinuityUnverified {
                 verified_seq,
@@ -1131,7 +1136,7 @@ impl App {
         }
         // Continuity unverified starts reconcile mode anew: every protocol reconciles again,
         // whichever ended the mode before (Dispatch spec 12.4 step 2.4).
-        if history_gap.is_some() {
+        if checked.gap.is_some() {
             read.tx.delete(key::RECONCILED)?;
         }
         // Items behind a checkpoint never come: a listing is owed, made before any item of
@@ -1149,10 +1154,8 @@ impl App {
                     .listed_since
                     .is_some_and(|(g, seq)| self.feed_order(g, seq) < checkpoint)
         });
-        if let Some(verified_seq) = history_gap
-            && self
-                .note_chain_gap(verified_seq, relist, &mut read.tx)
-                .await?
+        if let Some(gap) = checked.gap
+            && self.note_chain_gap(gap, relist, &mut read.tx).await?
         {
             self.end_page(read).await?;
             self.note_listing_due().await?;
@@ -1167,6 +1170,14 @@ impl App {
             self.note_freeze(freeze).await?;
             return Ok(None);
         }
+        // The listing comes before anything the page hands over, a gap ahead of the cursor
+        // included: the page is read again after it.
+        if relist {
+            *blocked = read.blocked;
+            self.end_page(read).await?;
+            self.note_listing_due().await?;
+            return Ok(Some(PageEnd::ListFirst(start)));
+        }
         // The cursor the service holds, before anything of the page is processed, and not
         // a frozen service's (Dispatch spec 8.3, 12.4).
         let compared = self.compare_held_cursor(page.cursor).await?;
@@ -1174,7 +1185,7 @@ impl App {
             self.note_put_backs_passed(page.cursor).await?;
         }
         let mut stopped = None;
-        let mut list_through = relist.then_some(start);
+        let mut list_through = None;
         if let Some(check) = compared.restore {
             // Kept before any item of the page is handled: a move an item's effect sends
             // follows the report, so it takes nothing from the verdict (Dispatch spec 12.4
@@ -1194,7 +1205,7 @@ impl App {
             // protocol is handed it, and a listing is owed, made before any item of the
             // page, unless this read made one before any item, as after a restore (Dispatch
             // spec 8.3 "Ahead", 12.4 condition 4).
-            let listed = self.listed_before_items || relist;
+            let listed = self.listed_before_items;
             self.hand_held_gap(held, position, page.server_time_ms, !listed, &mut read)
                 .await?;
             if !listed {
@@ -1237,7 +1248,7 @@ impl App {
             if seq <= start {
                 continue;
             }
-            if relist || (list_through.is_some() && !matches!(item, FeedItem::Missed { .. })) {
+            if list_through.is_some() && !matches!(item, FeedItem::Missed { .. }) {
                 break;
             }
             // Past the call's time budget the read stops between two items, once it has
@@ -1523,9 +1534,6 @@ impl App {
         let epoch_rose = read.epoch_rose;
         *blocked = read.blocked;
         self.end_page(read).await?;
-        if relist {
-            self.note_listing_due().await?;
-        }
         if self.state.pause.is_some() {
             return Ok(None);
         }
@@ -3886,18 +3894,32 @@ impl App {
     /// the items the Dispatch dropped never come (Dispatch spec 8.3). With `list`, every
     /// protocol is owed a listing of its collections, for the record writes among them. It is
     /// owed outside the feed, so it comes before anything else handed and takes no protocol
-    /// back to a position before it. The deny list changes among them are a gap in that
+    /// back to a position before it. A page from before the checkpoint at `checkpoint_seq`
+    /// counts for nothing in it: it may lack those writes too. The deny list changes among them are a gap in that
     /// list's history, after what the protocols were told: a page a read stopped in can have
     /// verified more. Whether that gap was noted now ([`App::note_deny_gap`]).
     pub(crate) async fn note_chain_gap(
         &self,
-        verified_seq: u64,
+        (verified_seq, checkpoint_seq): (u64, u64),
         list: bool,
         tx: &mut Tx,
     ) -> Result<bool, AppError> {
         if list {
+            let checkpoint = FeedPosition {
+                generation: self.state.cursor.generation,
+                seq: checkpoint_seq,
+            };
+            let owed = super::records::list_due_in(&self.reader(), tx).await?;
+            let upload = match owed.upload {
+                Some(earlier) => self.latest_upload(checkpoint, earlier)?,
+                None => checkpoint,
+            };
             let names = self.protocols.names();
-            super::records::owe_listing_again(&self.reader(), tx, &names).await?;
+            let due = super::records::ListDue {
+                to: names.into_iter().map(|name| (name, None)).collect(),
+                upload: Some(upload),
+            };
+            super::records::put_list_due(tx, &due)?;
         }
         let seq = verified_seq.min(self.furthest_told());
         self.note_deny_gap(self.state.cursor.generation, seq, tx)
