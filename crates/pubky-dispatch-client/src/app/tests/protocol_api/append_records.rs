@@ -178,6 +178,29 @@ async fn test_append_records_are_local_during_enumeration_and_read_for_each_time
     .await;
 }
 
+impl Sending {
+    /// Queue another message, whose records let it go. Returns their keys.
+    async fn queue_another(&mut self) -> Vec<String> {
+        let note = OutgoingMessage::new(
+            self.pair.bob.identity().public(),
+            "sample.note",
+            json!({"text":"again"}).as_object().unwrap().clone(),
+        );
+        let signed = self.wallet.sign_message(note).unwrap();
+        let targets = self.gate.targets(signed.msg_id().as_bytes());
+        self.wallet
+            .put_record(&targets[0], &value(&[signed.msg_id()]), vec![])
+            .await
+            .unwrap();
+        self.pair.clock.advance_ms(1);
+        self.wallet.queue_signed(signed).await.unwrap();
+        targets
+            .iter()
+            .map(|target| pubky_dispatch_core::enc::b64(&self.wallet.record_key(target).unwrap()))
+            .collect()
+    }
+}
+
 /// A message refused for its timestamp and held meanwhile, by the host or by its protocol, has
 /// none of its records read, and nothing is noted of a failure.
 #[tokio::test]
@@ -229,6 +252,37 @@ async fn test_append_records_of_a_message_held_since_its_refusal_are_not_read() 
                 ),
                 "{kept:?}"
             );
+        })
+        .await;
+    }
+}
+
+/// While the own Dispatch gives no answer at all, no other message of the flush asks it. One
+/// that answers, but can't serve a read for now, is asked for the next message's records.
+#[tokio::test]
+async fn test_append_records_are_read_for_the_next_message_unless_the_dispatch_is_silent() {
+    for silent in [false, true] {
+        Box::pin(async {
+            let mut setup = Sending::new().await;
+            let next = setup.queue_another().await;
+            let path = "/records/".to_owned();
+            setup.pair.alice.dispatch().fail_next(if silent {
+                Fault::Unreachable { path, after: 0 }
+            } else {
+                Fault::Error {
+                    path,
+                    code: ErrorCode::RateLimited,
+                    current: json!(null),
+                }
+            });
+            let from = setup.pair.router.log().len();
+            setup.wallet.flush_outbox().await.unwrap();
+            let mut expected = setup.keys.clone();
+            if !silent {
+                expected.extend(next);
+                expected.push("append".into());
+            }
+            assert_eq!(requests(&setup.pair, from), expected, "silent: {silent}");
         })
         .await;
     }

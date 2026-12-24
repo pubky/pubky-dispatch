@@ -85,9 +85,7 @@ use super::identity;
 use super::lane::{Corrected, Lane, LaneAnswer, LaneRequest, Step, no_answer};
 use super::peer::Part;
 use super::state::key;
-use super::{
-    App, AppError, KeptReason, LocalWrite, MAX_STEP_LOCAL_BYTES, RecordRead, local_writes_bytes,
-};
+use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use crate::client::answers::AppendAnswer;
 use crate::error::{ClientError, StoreError};
 
@@ -4239,13 +4237,9 @@ impl App {
         let authority = self.authority();
         let mut records = Vec::with_capacity(targets.len());
         for target in targets {
-            let read = Box::pin(self.read_record_fresh(&target)).await?;
-            if let RecordRead::Kept {
-                reason: KeptReason::Unreachable(why),
-                ..
-            } = &read
-            {
-                self.lanes.own_silent = Some(diagnostic(why));
+            let (read, _, failed) = Box::pin(self.read_record_failing(&target)).await?;
+            if let Some(error) = &failed {
+                self.note_own_silent(error);
             }
             records.push((target, read));
         }
