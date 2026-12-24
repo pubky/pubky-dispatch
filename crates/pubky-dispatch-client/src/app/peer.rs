@@ -188,8 +188,13 @@ pub(super) struct KeptPage {
 pub(super) enum ReadEnd {
     /// No copy that could be taken.
     Failed,
-    /// A copy older than the one held, which isn't fresh: no entry can be judged by either.
+    /// A copy older than the one held, by its version or its generation, and that one isn't
+    /// fresh: no entry can be judged by either.
     Older,
+    /// The newest copy there is, taken so long after it was asked for that it isn't fresh any
+    /// more, as when the device slept. The sender is asked again at once. Each such round takes
+    /// as long as a copy counts as fresh ([`super::DOC_CACHE_MS`]).
+    Aged,
     /// The newest copy there is.
     Taken,
 }
@@ -364,7 +369,7 @@ impl PeerRequests {
 
     /// Note how a read of `pubky`'s document ended, once for each read, and once the copy it
     /// brought is committed. A sender whom it could help isn't asked again before a read of
-    /// the feed says so.
+    /// the feed says so, unless the copy aged on the way.
     fn note_ended(&mut self, pubky: &[u8; 32], began: ReadBegan, end: ReadEnd, now: u64) {
         self.forget_ended(now);
         let last = self.ended.get(pubky);
@@ -385,6 +390,7 @@ impl PeerRequests {
             self.ended.insert(*pubky, ended);
         }
         if let Some(sender) = &mut sender
+            && end != ReadEnd::Aged
             && again.is_none_or(|since| began.number > since)
         {
             sender.due = false;
@@ -414,7 +420,7 @@ impl PeerRequests {
     /// Whether a sender is to be asked, or being asked, whose last read wasn't in vain.
     fn asks_first(&self) -> bool {
         let last = |pubky| self.ended.get(pubky).map(|read| read.end);
-        let in_vain = |pubky| last(pubky).is_some_and(|end| end != ReadEnd::Taken);
+        let in_vain = |pubky| matches!(last(pubky), Some(ReadEnd::Failed | ReadEnd::Older));
         let mut awaited = self.awaited.iter();
         awaited.any(|(pubky, sender)| sender.due && !in_vain(pubky))
     }

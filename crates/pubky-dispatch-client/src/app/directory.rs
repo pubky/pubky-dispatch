@@ -1107,10 +1107,10 @@ impl App {
         // Only now can an entry be judged by it.
         if let CopySource::Homeserver(began) = source {
             let end = match &taken {
-                Ok((held, reads)) if held.version() > version && !reads.is_fresh(now) => {
-                    ReadEnd::Older
-                }
-                _ => ReadEnd::Taken,
+                Ok((_, reads)) if reads.is_fresh(now) => ReadEnd::Taken,
+                Ok((held, _)) if held.version() == version => ReadEnd::Aged,
+                Ok(_) => ReadEnd::Older,
+                Err(_) => ReadEnd::Taken,
             };
             self.peer_read_ended(pubky, began, end);
         }
