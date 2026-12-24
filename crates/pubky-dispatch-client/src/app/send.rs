@@ -49,7 +49,8 @@
 //! of it can have reached the recipient's Dispatch, else [`AppEvent::DeliveryUnknown`]. Whatever the
 //! tries, it is deleted so at [`UNDELIVERABLE_MAX_MS`] from that first answer, at the next
 //! flush, without another try: plaintext at rest has a firm bound, and a forward jump of
-//! the clock shorter than that still deletes nothing. A failed message
+//! the clock shorter than that still deletes nothing. The passes of the flushes try it often
+//! in its first minutes and seldom after them ([`UNDELIVERABLE_QUICK_MS`]). A failed message
 //! is forgotten, plaintext and all, after the retention of sent messages.
 //!
 //! A try that presented the message's invite code on a request answered `403 not_admitted`
@@ -102,6 +103,23 @@ pub const UNDELIVERABLE_TRY_SPACING_MS: u64 = UNDELIVERABLE_MS / 4;
 /// clock, from the first such answer, however few tries confirmed [`UNDELIVERABLE_MS`]: 45
 /// days. Then it is deleted, plaintext and all, without another try.
 pub const UNDELIVERABLE_MAX_MS: u64 = 45 * DAY_MS;
+
+/// How long, app clock, from its first `403 not_admitted` or `403 not_current` answer every
+/// pass over the outbox tries a message again: people who add each other do it within
+/// minutes. Then it is tried once after each load, and otherwise once
+/// [`UNDELIVERABLE_RETRY_MS`] passed since such an answer, or when something suggests another
+/// one: a message from the recipient, one that its Dispatch accepted, or a renewal of the
+/// own certificate. [`App::flush_message`] always tries it.
+pub const UNDELIVERABLE_QUICK_MS: u64 = 5 * 60_000;
+
+/// The least time, app clock, between two tries that the passes over the outbox make of a
+/// message whose [`UNDELIVERABLE_QUICK_MS`] are over.
+pub const UNDELIVERABLE_RETRY_MS: u64 = 60 * 60_000;
+
+/// Whether less than `span` passed from `from` to `now`; never for a time still to come.
+fn is_within(now: u64, from: u64, span: u64) -> bool {
+    now.checked_sub(from).is_some_and(|gone| gone < span)
+}
 
 /// How many times one delivery seals again after `409 stale_key` before it waits for the
 /// next flush.
@@ -945,7 +963,8 @@ impl std::fmt::Debug for SentMessage {
 pub enum Delivery {
     /// In the outbox, to be tried again.
     Queued {
-        /// How many times it was tried.
+        /// How many times it was tried. A try that finds the recipient still out of reach may
+        /// not count.
         tries: u64,
         /// The last failure, without content: at most 512 bytes of its text, and `None`
         /// when the record didn't fit the store with it.
@@ -1033,7 +1052,8 @@ enum Turn {
     Now,
     /// In a later flush of the pass.
     Later,
-    /// Not in this pass: it was tried in it, or its delivery was refused for good.
+    /// Not in this pass: it was tried in it, its delivery was refused for good, or it rests
+    /// ([`App::rests`]).
     Over,
     /// Left to the host ([`OutboxReport::apart`]).
     Apart,
@@ -1069,7 +1089,7 @@ pub struct OutboxDelivery {
     /// Its recipient.
     pub to: [u8; 32],
     /// How many times it was tried: a host that decides on a try later sees here whether
-    /// another call made one since.
+    /// another call made one since. A try that still didn't reach the recipient may not count.
     pub tries: u64,
     /// The host or its protocol holds it back now, so a try would send nothing.
     pub waits: bool,
@@ -1103,9 +1123,10 @@ pub struct OutboxReport {
     /// can't be read, with messages of its pass, or owed deliveries of the own
     /// `identity.json`, it didn't try: the host flushes again at once, and the next flush
     /// tries only those and the messages never tried. It is `false` once the pass is over, every
-    /// message queued and every owed delivery tried in it, so a host that flushes while it is
-    /// `true` stops after one pass, even with messages still queued; it flushes again on its
-    /// own triggers ([`App::flush_outbox`]).
+    /// message queued and every owed delivery tried in it, but for the messages that rest
+    /// ([`UNDELIVERABLE_QUICK_MS`]). So a host that flushes while it is `true` stops after one
+    /// pass, even with messages still queued; it flushes again on its own triggers
+    /// ([`App::flush_outbox`]).
     pub more: bool,
     /// The deliveries [`App::flush_outbox_apart`] left to the host, in the order of the pass.
     /// They stay queued, and `more` doesn't count them.
@@ -1141,8 +1162,9 @@ pub(crate) struct OutboxItem {
     /// the retention of sent messages.
     failed: Option<(String, u64)>,
     last_error: Option<String>,
-    /// Tries begun while unheld. A hold discovered after earlier work does not undo that
-    /// work or its try. A re-send counts its own from 0.
+    /// Tries begun while unheld, but for those that changed nothing else in this record
+    /// ([`App::differs_in_tries_alone`]). A hold discovered after earlier work does not undo
+    /// that work or its try. A re-send counts its own from 0.
     tries: u64,
     queued_ms: u64,
     /// The first `403 not_admitted` or `403 not_current` answer to a delivery, or refusal of
@@ -2178,9 +2200,49 @@ impl App {
     /// [`Refusal::Usage`] for an unregistered protocol; [`Refusal::NotNow`] while a failed
     /// commit requires reload; a store failure or inconsistent retained copies.
     pub async fn queued_messages(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
+        self.queued_where(protocol, None, |_| true).await
+    }
+
+    /// The messages of [`App::queued_messages`] that the next pass over the outbox looks at:
+    /// without those it leaves out for now ([`UNDELIVERABLE_QUICK_MS`]), whose protocol isn't
+    /// asked about them.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::queued_messages`].
+    pub async fn queued_for_flush(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
+        let looks_at = |item: &OutboxItem| !self.rests(item);
+        self.queued_where(protocol, None, looks_at).await
+    }
+
+    /// The message `msg_id` of [`App::queued_messages`]; `None` when its delivery isn't owed.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::queued_messages`].
+    pub async fn queued_message(
+        &self,
+        protocol: &str,
+        msg_id: &str,
+    ) -> Result<Option<QueuedMessage>, AppError> {
+        let queued = self.queued_where(protocol, Some(msg_id), |_| true);
+        Ok(queued.await?.pop())
+    }
+
+    /// The owed deliveries of `protocol`, or only that of the message `only`, for which
+    /// `counts` holds.
+    async fn queued_where(
+        &self,
+        protocol: &str,
+        only: Option<&str>,
+        counts: impl Fn(&OutboxItem) -> bool,
+    ) -> Result<Vec<QueuedMessage>, AppError> {
         self.check_registered(protocol)?;
         self.require_loaded()?;
-        self.check_queued().await?;
+        match only {
+            Some(msg_id) => self.check_message(msg_id).await?,
+            None => self.check_queued().await?,
+        }
         let reader = self.reader();
         let mut outbox = reader.scan::<OutboxItem>(OUT_PREFIX).await?;
         outbox.sort_by(|a, b| (a.1.queued_ms, &a.0).cmp(&(b.1.queued_ms, &b.0)));
@@ -2203,7 +2265,10 @@ impl App {
         }
         let mut result = Vec::new();
         for (item, kept_batch) in owed {
-            if !self.owns_kind(protocol, &item.kind) {
+            if only.is_some_and(|only| only != item.msg_id)
+                || !self.owns_kind(protocol, &item.kind)
+                || !counts(&item)
+            {
                 continue;
             }
             let holds = self.delivery_holds(&item).await?;
@@ -2966,7 +3031,9 @@ impl App {
     ///   of that kind too, until its next try. Within each kind the oldest go first.
     ///   An owed delivery that failed goes behind those not tried yet. A held message
     ///   ([`App::hold_queued`]) makes no request for its delivery and doesn't count towards
-    ///   the four.
+    ///   the four. Nor does one the recipient's Dispatch refused as not admitted or not
+    ///   current more than a few minutes ago, which most passes leave out
+    ///   ([`UNDELIVERABLE_QUICK_MS`]).
     /// - Each try leaves the number of its pass on its message, so a flush cut short goes on
     ///   with the messages the pass hasn't tried. A try that a failure or a crash cut short
     ///   is made again in the same pass.
@@ -3163,7 +3230,7 @@ impl App {
         let (mut messages, mut recipients) = (Vec::with_capacity(items.len()), BTreeSet::new());
         let (mut to_try, mut unread, mut later) = (0usize, None, false);
         for (msg_id, item) in items {
-            if item.failed.is_some() || item.pass == Some(pass) {
+            if item.failed.is_some() || item.pass == Some(pass) || self.rests(&item) {
                 messages.push((msg_id, item, Turn::Over));
                 continue;
             }
@@ -3204,6 +3271,35 @@ impl App {
             (busy.contains(&item.to) || self.read_is_due(&item.to).await?)
                 && !self.delivery_waits(item).await?,
         )
+    }
+
+    /// Whether the passes leave a message out for now: it was refused as not admitted or not
+    /// current for longer than [`UNDELIVERABLE_QUICK_MS`], the last time less than
+    /// [`UNDELIVERABLE_RETRY_MS`] ago, and nothing suggests another answer since. One past its
+    /// replay deadline or its firm bound goes to its end.
+    fn rests(&self, item: &OutboxItem) -> bool {
+        let now = self.now();
+        let last = self.refused.get(&item.msg_id).map(|(_, at)| *at);
+        let deadline = item.replay_until_ms;
+        deadline.is_none_or(|deadline| self.kept_window_now() <= deadline)
+            && last.is_some_and(|last| is_within(now, last, UNDELIVERABLE_RETRY_MS))
+            && item.undeliverable_ms.is_some_and(|since| {
+                !is_within(now, since, UNDELIVERABLE_QUICK_MS)
+                    && is_within(now, since, UNDELIVERABLE_MAX_MS)
+            })
+    }
+
+    /// Note that a message was refused as not admitted or not current at `now`.
+    fn note_refused(&mut self, item: &OutboxItem, now: u64) {
+        self.refused
+            .retain(|_, (_, at)| is_within(now, *at, UNDELIVERABLE_RETRY_MS));
+        self.refused.insert(item.msg_id.clone(), (item.to, now));
+    }
+
+    /// `peer` wrote to the app or took a message from it, so it may admit the app now: the
+    /// next pass tries what it refused.
+    pub(super) fn retry_refused_by(&mut self, peer: &[u8; 32]) {
+        self.refused.retain(|_, (to, _)| to != peer);
     }
 
     /// The delivery of the message `msg_id` that the outbox owes; `None` once it was accepted
@@ -3374,12 +3470,18 @@ impl App {
                 Tried::Accepted(answer) => self.accept(&item, &answer).await?,
                 Tried::Queued(why) => {
                     item.last_error = Some(why);
-                    self.save_item(&item).await?;
+                    if !(item.unreached && self.differs_in_tries_alone(&item).await?) {
+                        self.save_item(&item).await?;
+                    }
                 }
                 Tried::Undeliverable(why, reason) => {
                     item.last_error = Some(why);
-                    item.count_undeliverable(self.now(), reason);
+                    let now = self.now();
+                    item.count_undeliverable(now, reason);
                     self.save_item(&item).await?;
+                    if reason != UndeliverableReason::UnknownCode {
+                        self.note_refused(&item, now);
+                    }
                     if self.undeliverable(&item) {
                         return self.give_up_outbox(item).await.map(Some);
                     }
@@ -3444,6 +3546,18 @@ impl App {
             }
             saved => saved,
         }
+    }
+
+    /// Whether the row of `item` holds it already but for the number of its tries. A try that
+    /// finds the recipient still out of reach then writes nothing and isn't counted: there
+    /// may be many of both.
+    async fn differs_in_tries_alone(&self, item: &OutboxItem) -> Result<bool, AppError> {
+        let row = self.reader().get(&out_key(&item.msg_id)).await?;
+        let Some(mut row): Option<OutboxItem> = row else {
+            return Ok(false);
+        };
+        row.tries = item.tries;
+        Ok(super::state::encode(&row)? == super::state::encode(item)?)
     }
 
     async fn put_item(&mut self, item: &OutboxItem) -> Result<(), AppError> {
@@ -3511,6 +3625,7 @@ impl App {
             super::directory::put_peer(&mut tx, &item.to, &peer)?;
         }
         self.commit(tx).await?;
+        self.retry_refused_by(&item.to);
         self.events.push(AppEvent::MessageAccepted {
             msg_id: item.msg_id.clone(),
             accepted_at_ms: at,

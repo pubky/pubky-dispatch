@@ -2897,6 +2897,11 @@ impl Inner {
             // The leave is the app's latest request past authentication (Dispatch wire 7.4.12
             // `last_seen`), seen before it departs the app.
             ("POST", r) if r == own_leave => {
+                // For a current app with an unexpired certificate only, as any call of an own
+                // app (Dispatch wire 7.2).
+                if let Err(refusal) = self.own_call(&app) {
+                    return Ok(batch::refused(&refusal));
+                }
                 self.seen(request);
                 match self.leave(app)? {
                     Some(proof) => (

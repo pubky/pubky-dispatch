@@ -871,7 +871,7 @@ impl App {
                 feed_pages += 1;
                 let generation = self.state.cursor.generation;
                 let first = feed_pages == 1 && after == self.state.cursor.seq;
-                let kept = self.take_page().filter(|_| first);
+                let kept = if first { self.take_page() } else { None };
                 report.page_kept = kept.is_some();
                 let page = match kept {
                     Some(page) => page,
@@ -2416,6 +2416,7 @@ impl App {
     }
 
     fn received_event(&mut self, entry: &Entry, received: &Received) {
+        self.retry_refused_by(&entry.sender);
         self.events.push(AppEvent::MessageReceived {
             receipt: entry.receipt,
             seq: entry.seq,

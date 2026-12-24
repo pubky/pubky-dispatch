@@ -2,6 +2,7 @@
 //! sender (Dispatch spec 8.2), one silent sender delays only its own messages, one request
 //! serves all who want it, and what a waiting entry is judged by (Dispatch wire 5.1 check 7).
 
+use std::collections::BTreeSet;
 use std::pin::pin;
 use std::sync::Arc;
 use std::task::{Context, Waker};
@@ -15,8 +16,9 @@ use super::moves::has;
 use super::*;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
-    Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk,
-    PeerWork, ReceiveReport, SENDER_REREAD_MS, Woken, drive_peers,
+    Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, PARKED_RETRIES_PER_READ,
+    PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerWork, ReceiveReport, SENDER_REREAD_MS, Woken,
+    drive_peers,
 };
 use crate::testing::DISPATCH_ORIGIN;
 
@@ -543,6 +545,39 @@ async fn test_peers_senders_who_do_not_answer_take_no_turn_of_another() {
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [seq]);
     assert_eq!(app.stored_seqs().len(), 127);
+}
+
+/// The messages of 40 senders who don't answer are stored. A read has only some of them asked
+/// again, and the reads go round them all.
+#[tokio::test]
+async fn test_peers_senders_of_stored_messages_are_asked_again_in_turn() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let me = app.app_id();
+    for n in 0..40 {
+        Sender::new(&s.w, &format!("away {n}")).note(&s.w, me);
+    }
+    while app.receive(None).await.unwrap().more {}
+    s.w.clock.advance_ms(app.config.park_after_ms + 1);
+    while app.receive(None).await.unwrap().more {}
+    assert_eq!(app.stored_seqs().len(), 40);
+    s.w.homeserver.set_down(true);
+    drive(&mut app).await;
+
+    let mut asked = BTreeSet::new();
+    for _ in 0..3 {
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(report.senders_awaited, PARKED_RETRIES_PER_READ);
+        asked.extend(app.work_due().iter().map(PeerWork::contact));
+        drive(&mut app).await;
+    }
+    assert_eq!(asked.len(), 40);
+
+    // Those still to be asked take no place of another's.
+    for awaited in [16, 32, 40, 40] {
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(report.senders_awaited, awaited);
+    }
 }
 
 /// 500 unknown senders write: no more than the limit are asked at the same time, also with a

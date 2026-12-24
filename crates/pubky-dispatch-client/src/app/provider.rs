@@ -37,7 +37,7 @@ use pubky_dispatch_core::claims::ClaimType;
 use pubky_dispatch_core::enc::{b64, pubky_key, serde_b64, serde_b64_vec};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpBody, OpKind, Position};
-use pubky_dispatch_core::records::{DAY_MS, Freeze, IdentityDoc, Inbox};
+use pubky_dispatch_core::records::{DAY_MS, Freeze, IdentityDoc, Inbox, VersionOrder};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
@@ -207,6 +207,23 @@ pub(crate) enum TakeOver {
     Done(Result<ReceiveReport, AppError>),
     /// A move or a provider change was followed: read once more, at the service followed.
     ReadAgain,
+}
+
+/// What a `403 not_current` says about the app by the newest own `identity.json` (Dispatch wire
+/// 7.2 "How an own app reads it").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum NotCurrent {
+    /// Nothing: the document names another service or a later generation than the one the app
+    /// follows, and a service the identity has left may say anything.
+    Elsewhere,
+    /// The document lists the app with another certificate than the one it holds, a renewal.
+    Renewed,
+    /// The service only holds no record of the app: the refusal came without the head, before
+    /// the request verified (Dispatch wire 7.1 "`Dispatch-Head` on refusals").
+    NoRecord,
+    /// The app is revoked, departed or dropped: listed in `removed` or not listed, with the
+    /// head or without, or listed with its own certificate and refused with the head.
+    Out,
 }
 
 /// What a `404` means that the pinned service key didn't sign, or that it signed for an identity
@@ -650,76 +667,29 @@ impl App {
                 code: ErrorCode::NotCurrent,
                 ..
             }) => {
-                // Without a verified head the refusal came before the request verified: the
-                // service holds no record of the app to check it with (Dispatch wire 7.1
-                // "`Dispatch-Head` on refusals", 7.2 "Where an own app gets `403
-                // not_current`"). That is an app never registered there, or one purged after
-                // its revocation or departure: the newest identity.json tells them apart.
-                let unverified = self.client.latest_server_time().is_none();
+                // Before the next call replaces it: whether the refusal carries the head. An
+                // app never registered there gets it without, and so does one purged after its
+                // revocation or departure.
+                let headed = self.client.latest_server_time().is_some();
                 self.reload_now().await?;
                 if self.state.leave.is_some() {
                     return Ok(TakeOver::Done(Err(error)));
                 }
-                // Dispatch wire 7.2 "How an own app reads it": final only from the service and
-                // generation the newest identity.json names, and unless it lists the app with
-                // another certificate than the one it holds, a renewal it takes before it
-                // asks again. Listed in `removed` or not listed, it is revoked, departed or
-                // dropped (Dispatch spec 12.2, 12.3), with the head or without. Listed with its
-                // own, the head says the service counts it as revoked or departed; without
-                // the head the service only holds no record of it: the read fails, and a
-                // registration owed goes again at the next one. A service the identity has
-                // left may say anything: the app follows the newer document instead.
-                // Without a read of the Homeserver, the newest isn't known: the answer
-                // stands for now.
-                let identity = self.state.meta.identity;
-                match identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await {
-                    Ok(Some(doc)) => {
-                        self.take_own_copy(doc).await?;
-                    }
-                    Ok(None) => {}
-                    Err(_) => return Ok(TakeOver::Done(Err(error))),
-                }
-                if self.identity_elsewhere() {
-                    return Ok(TakeOver::ReadAgain);
-                }
-                let me = self.state.meta.app_id;
-                if !unverified
-                    && self.state.own_doc.listed_cert(&me) == Some(self.state.cert.hash())
-                {
-                    // A signer delivers a version to the service before it publishes it
-                    // (Dispatch wire 3.8): the service's own copy may be the one that explains
-                    // the refusal. Without it the newest isn't known either.
-                    let public = self.client.public_identity().await;
-                    match self.take_unbound(public).await {
-                        Ok(public) => self.take_own_copy(public.identity).await?,
-                        Err(AppError::Dispatch(_) | AppError::Transport(_)) => {
-                            return Ok(TakeOver::Done(Err(error)));
-                        }
-                        // An alarm or a store failure is this app's own, never hidden
-                        // behind the service's refusal.
-                        Err(other) => return Err(other),
-                    };
-                    if self.identity_elsewhere() {
-                        return Ok(TakeOver::ReadAgain);
-                    }
-                }
-                let doc = &self.state.own_doc;
-                if !doc.lists_removed(&me)
-                    && doc
-                        .listed_cert(&me)
-                        .is_some_and(|listed| listed != self.state.cert.hash())
-                {
-                    // The refusal says the Dispatch holds a record under the listed
-                    // certificate now: the next read looks for it in the directory, whenever
-                    // it last looked.
-                    self.renewal_looked_ms = None;
+                // Without the newest identity.json the answer stands for now.
+                let Some(doc) = self.newest_own_doc(headed).await? else {
                     return Ok(TakeOver::Done(Err(error)));
-                }
-                if unverified
-                    && !doc.lists_removed(&me)
-                    && doc.listed_cert(&me) == Some(self.state.cert.hash())
-                {
-                    return Ok(TakeOver::Done(Err(error)));
+                };
+                match self.read_not_current(&doc, headed) {
+                    NotCurrent::Elsewhere => return Ok(TakeOver::ReadAgain),
+                    NotCurrent::Renewed => {
+                        // The refusal says the Dispatch holds a record under the listed
+                        // certificate now: the next read looks for it in the directory,
+                        // whenever it last looked.
+                        self.renewal_looked_ms = None;
+                        return Ok(TakeOver::Done(Err(error)));
+                    }
+                    NotCurrent::NoRecord => return Ok(TakeOver::Done(Err(error))),
+                    NotCurrent::Out => {}
                 }
                 self.mark_gone(GoneReason::NotCurrent).await?;
                 Ok(TakeOver::Done(Ok(self.stopped_report())))
@@ -754,11 +724,88 @@ impl App {
         }
     }
 
-    /// Whether the newest own `identity.json` names a later generation, or another service,
-    /// than the app follows.
-    fn identity_elsewhere(&self) -> bool {
+    /// The newest own `identity.json`, by which the app reads a refusal of its service
+    /// (Dispatch wire 7.2 "How an own app reads it"): the Homeserver's, and where that one
+    /// lists the app with the certificate it holds, the service's too, since a signer delivers
+    /// a version before it publishes it (Dispatch wire 3.8). A refusal that isn't `headed`
+    /// is read by the Homeserver's alone. `None` when one of them can't be read: the newest
+    /// isn't known then.
+    ///
+    /// The app takes the copies it reads. During a leave it only compares them: taking one may
+    /// adopt a renewal and send a record for it, fetch keys or raise an alarm.
+    pub(super) async fn newest_own_doc(
+        &mut self,
+        headed: bool,
+    ) -> Result<Option<IdentityDoc>, AppError> {
+        let mut newest = self.state.own_doc.clone();
+        let identity = self.state.meta.identity;
+        match identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await {
+            Ok(Some(doc)) => {
+                if !self.take_or_compare(&mut newest, doc).await? {
+                    return Ok(None);
+                }
+            }
+            Ok(None) if self.state.leave.is_none() => {}
+            Ok(None) | Err(_) => return Ok(None),
+        }
+        if !headed
+            || self.identity_elsewhere(&newest)
+            || newest.listed_cert(&self.state.meta.app_id) != Some(self.state.cert.hash())
+        {
+            return Ok(Some(newest));
+        }
+        let public = self.client.public_identity().await;
+        let known = match self.take_unbound(public).await {
+            Ok(public) => self.take_or_compare(&mut newest, public.identity).await?,
+            Err(AppError::Dispatch(_) | AppError::Transport(_)) => false,
+            // An alarm or a store failure is this app's own, never hidden behind the
+            // service's refusal.
+            Err(other) => return Err(other),
+        };
+        Ok(known.then_some(newest))
+    }
+
+    /// Put `doc` in `newest` if it is newer, taking it as the own copy but during a leave.
+    /// Returns `false` for a copy that can't follow the newest, which shows no newest one.
+    async fn take_or_compare(
+        &mut self,
+        newest: &mut IdentityDoc,
+        doc: IdentityDoc,
+    ) -> Result<bool, AppError> {
+        if self.state.leave.is_none() {
+            self.take_own_copy(doc).await?;
+            newest.clone_from(&self.state.own_doc);
+            return Ok(true);
+        }
+        match newest.compare(&doc) {
+            VersionOrder::Newer if newest.check_successor(&doc).is_ok() => *newest = doc,
+            VersionOrder::Newer | VersionOrder::Equivocation => return Ok(false),
+            VersionOrder::Older | VersionOrder::Same | VersionOrder::SameBody => {}
+        }
+        Ok(true)
+    }
+
+    /// What a `403 not_current` says about the app by `doc`, the newest own `identity.json`
+    /// ([`App::newest_own_doc`]). `headed`: whether it carries the account's head.
+    pub(super) fn read_not_current(&self, doc: &IdentityDoc, headed: bool) -> NotCurrent {
+        let me = self.state.meta.app_id;
+        if self.identity_elsewhere(doc) {
+            NotCurrent::Elsewhere
+        } else if Self::own_unlisted_in(doc, &me) {
+            NotCurrent::Out
+        } else if doc.listed_cert(&me) != Some(self.state.cert.hash()) {
+            NotCurrent::Renewed
+        } else if headed {
+            NotCurrent::Out
+        } else {
+            NotCurrent::NoRecord
+        }
+    }
+
+    /// Whether `doc`, the newest own `identity.json`, names a later generation, or another
+    /// service, than the app follows.
+    fn identity_elsewhere(&self, doc: &IdentityDoc) -> bool {
         let meta = &self.state.meta;
-        let doc = &self.state.own_doc;
         doc.generation() > meta.generation
             || doc.inbox() != &Inbox::new(&meta.origin, meta.service_key)
     }
