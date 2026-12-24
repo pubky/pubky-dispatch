@@ -495,7 +495,7 @@ async fn unowned_dropped_then_written_again(kept: bool) {
     )
     .await
     .unwrap();
-    a.receive(None).await.unwrap();
+    a.receive_known(None).await.unwrap();
     a.end_reconcile_all().await.unwrap();
     b.take_device_keys(a.device_keys()).await.unwrap();
     let room = object(json!({ "room": 1 }));
@@ -509,18 +509,18 @@ async fn unowned_dropped_then_written_again(kept: bool) {
     let first = renew_to(&p, &b, &["tasks", "tasks_assign"]);
     for _ in 0..2 {
         p.w.clock.advance_ms(1000);
-        b.receive(None).await.unwrap();
+        b.receive_known(None).await.unwrap();
     }
     for _ in 0..2 {
         p.w.clock.advance_ms(1000);
-        a.receive(None).await.unwrap();
+        a.receive_known(None).await.unwrap();
     }
     assert_eq!(a.cert().hash(), first.hash());
     assert_eq!(members(&a)["chat"], json!(room));
     // `a` takes a renewal without `tasks_assign`: its record drops `chat`.
     p.w.clock.advance_ms(1000);
     let second = renew_to(&p, &a, &["tasks"]);
-    let report = a.receive(None).await.unwrap();
+    let report = a.receive_known(None).await.unwrap();
     assert_eq!(a.cert().hash(), second.hash());
     assert_eq!(dropped(&report.events), ["chat"]);
     assert!(!members(&a).contains_key("chat"));
@@ -539,7 +539,7 @@ async fn unowned_dropped_then_written_again(kept: bool) {
     // refusal of that change under the earlier one.
     for _ in 0..3 {
         p.w.clock.advance_ms(1000);
-        let Ok(report) = b.receive(None).await else {
+        let Ok(report) = b.receive_known(None).await else {
             assert!(kept);
             continue;
         };
@@ -719,13 +719,13 @@ async fn test_renewal_member_other_device_change_waits_for_earlier_message() {
     p.w.clock.advance_ms(1000);
     a.set_protocol_member("tasks", None, None).await.unwrap();
     p.send(me, "chat.item");
-    let report = b.receive(None).await.unwrap();
+    let report = b.receive_known(None).await.unwrap();
     assert!(p.tasks.received.lock().unwrap().is_empty());
     assert_eq!(kinds(&p.chat), ["chat.item"]);
     assert!(changed(report.events).is_empty());
 
     *p.tasks.failing_missed.lock().unwrap() = 0;
-    let report = b.receive(None).await.unwrap();
+    let report = b.receive_known(None).await.unwrap();
     assert_eq!(*p.tasks.taken.lock().unwrap(), [gap, first]);
     assert_eq!(
         *p.tasks.received.lock().unwrap(),

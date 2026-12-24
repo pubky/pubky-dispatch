@@ -205,9 +205,9 @@ async fn stored_unverified(w: &World, app: &mut App, peers: &[(&Peer, usize)]) -
         }
         seqs.push(sent);
     }
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(World::config().park_after_ms + 1);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     for seq in seqs.iter().flatten() {
         if let Some(stored) = app.stored_at(*seq) {
             assert_eq!(stored.reason, ParkReason::Unverifiable, "{seq}");
@@ -560,7 +560,7 @@ async fn test_unverified_bound_runs_before_the_retries() {
     // Bob can be checked again: the next read's retries would process his entries, the one
     // accepted earliest first. The bound goes before them and drops that one instead.
     w.homeserver.set_down(false);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(
         dropped(&app.kept_duties().await.unwrap()),
         vec![(seqs[0][0], DropReason::PerSender)]
@@ -666,7 +666,7 @@ async fn over_with_a_kept_effect(w: &World, app: &mut App) -> u64 {
     w.homeserver.set_down(false);
     w.dispatch
         .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     let kept = app.state.pending_effect.as_ref().and_then(|p| p.stored);
     assert_eq!(kept, app.stored_id_at(earliest));
     let now = w.clock.now_ms();
@@ -715,7 +715,7 @@ async fn held_uncertain_then_released(app: &mut App, protocol: &BackedUp, seq: u
         app.state.parked.get(&id).map(|e| e.reason),
         Some(ParkReason::Uncertain)
     );
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_id_at(seq), Some(id));
     let entry = app
         .parked_entries()
@@ -730,7 +730,7 @@ async fn held_uncertain_then_released(app: &mut App, protocol: &BackedUp, seq: u
         if app.stored_id_at(seq).is_none() {
             break;
         }
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert_eq!(app.stored_id_at(seq), None);
     let target: Vec<bool> = protocol
@@ -790,7 +790,7 @@ async fn test_unverified_bound_backup_of_a_feed_entrys_kept_effect_never_applies
     let (seq, _) = w.note(app.app_id(), "kept");
     w.dispatch
         .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert!(
         app.state
             .pending_effect
@@ -814,7 +814,7 @@ async fn test_unverified_bound_backup_of_a_feed_entrys_kept_effect_never_applies
     // its `seq` is in the backup's `seen`, as the app passes an entry it stores, so the
     // effect isn't built or applied again, whatever the age of the processed pair.
     let (mut restored, protocol) = restored_from(&w, &backup).await;
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     assert!(
         !has(
             &report.events,
@@ -858,7 +858,7 @@ async fn test_unverified_bound_restore_keeps_the_retry_round() {
     app.commit(tx).await.unwrap();
     let backup = app.backup_layered().await.unwrap();
     let (mut restored, protocol) = restored_from(&w, &backup).await;
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(restored.stored_id_at(10_000), None);
     assert_eq!(protocol.released.lock().unwrap().len(), 1);
 }
@@ -874,7 +874,7 @@ async fn copy_and_next_entry_restored_in_place(halted: bool) {
     let (kept_seq, _) = w.note(app.app_id(), "kept");
     w.dispatch
         .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     if halted {
         app.state.alarm = Some(crate::app::Alarm::Rollback {
             reason: "test".into(),
@@ -882,7 +882,7 @@ async fn copy_and_next_entry_restored_in_place(halted: bool) {
     }
     let backup = app.backup_layered().await.unwrap();
     app.state.alarm = None;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let (other_seq, _) = w.note(app.app_id(), "refused");
     for _ in 0..3 {
         w.dispatch.fail_next(crate::testing::Fault::Error {
@@ -890,7 +890,7 @@ async fn copy_and_next_entry_restored_in_place(halted: bool) {
             code: pubky_dispatch_core::http::ErrorCode::PermissionMissing,
             current: serde_json::json!(null),
         });
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         if app.stored_id_at(other_seq).is_some() {
             break;
         }

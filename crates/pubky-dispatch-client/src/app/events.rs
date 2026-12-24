@@ -269,7 +269,8 @@ pub enum AppEvent {
         conflicting: bool,
     },
     /// An entry whose sender can't be checked yet is held; later entries go on (Dispatch
-    /// spec 8.2).
+    /// spec 8.2). Each read that meets it says so again, also the one that has its sender
+    /// looked up first ([`super::ReceiveReport::senders_awaited`]).
     Held {
         /// The entry's `seq`.
         seq: u64,
@@ -1116,13 +1117,15 @@ pub enum AppEvent {
         messages: u64,
     },
     /// The app took a newer write of a shared record (Dispatch spec 10.3), or learned that the
-    /// Dispatch no longer holds one it keeps a copy of ([`super::SharedRecord::deleted`]).
+    /// Dispatch no longer holds one it keeps a copy of ([`super::SharedRecord::deleted`]), or
+    /// holds it again.
     RecordChanged {
         /// The record key.
         key: [u8; 32],
     },
     /// The Dispatch's current write of a shared record the app holds is one it didn't take
-    /// on the service's word only, a missing date or the certificate the service chose: it
+    /// on the service's word only, a missing date or the certificate the service chose, or may
+    /// be a delete whose key it doesn't hold yet ([`super::SharedRecord::not_taken`]): it
     /// names nobody, the record keeps what the app trusts and reads as
     /// [`super::SharedRecord::not_taken`], and the app's next write builds on that write's
     /// version (Dispatch spec 8.2). Told when the app follows a newer such write; a read

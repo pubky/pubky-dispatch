@@ -4,6 +4,7 @@
 //! and sends while it waits. Then the read's per-call budgets, which keep a read short: the
 //! kept batches it sends again and the pages of an owed listing.
 
+use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -124,19 +125,19 @@ impl Transport for Gate {
 }
 
 /// Alice's account behind a gate, bob's Dispatch for sending, and the items protocol.
-struct Setup {
-    w: World,
+pub(super) struct Setup {
+    pub(super) w: World,
     peer: Arc<PeerDispatch>,
     shop: [u8; 16],
     gate: Arc<Gate>,
-    router: Arc<Router>,
+    pub(super) router: Arc<Router>,
     protocol: Arc<ItemsProtocol>,
 }
 
 impl Setup {
     /// With `holding`, the Dispatch holds a waiting read as the service does; otherwise it
     /// answers one at once.
-    fn new(holding: bool) -> Self {
+    pub(super) fn new(holding: bool) -> Self {
         let w = World::new();
         let peer = PeerDispatch::new(
             identity("bob"),
@@ -187,9 +188,9 @@ impl Setup {
 
     /// Read the feed to its end and send the deferred cursor move.
     async fn settle(&self, app: &mut App) {
-        app.receive(None).await.unwrap();
+        app.receive_and_look_up(None).await.unwrap();
         self.w.clock.advance_ms(3_000);
-        app.receive(None).await.unwrap();
+        app.receive_and_look_up(None).await.unwrap();
         assert!(app.state.cursor.deferred_since_ms.is_none());
     }
 
@@ -229,7 +230,7 @@ impl Setup {
     }
 }
 
-fn received(events: &[AppEvent]) -> Vec<u64> {
+pub(super) fn received(events: &[AppEvent]) -> Vec<u64> {
     events
         .iter()
         .filter_map(|e| match e {
@@ -240,7 +241,7 @@ fn received(events: &[AppEvent]) -> Vec<u64> {
 }
 
 /// Poll `wait` once, as a host's select does before another branch wins.
-fn poll_once(wait: &mut std::pin::Pin<Box<impl Future<Output = Woken>>>) -> Poll<Woken> {
+pub(super) fn poll_once(wait: &mut std::pin::Pin<Box<impl Future<Output = Woken>>>) -> Poll<Woken> {
     wait.as_mut().poll(&mut Context::from_waker(Waker::noop()))
 }
 
@@ -270,7 +271,7 @@ async fn test_feed_wait_is_ready_quiet_or_read_now() {
     // An entry: ready, and the read takes it.
     let note = s.note(app.app_id());
     assert_eq!(app.feed_wait(25).wait().await, Woken::Ready);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(received(&report.events), vec![note]);
     s.settle(&mut app).await;
     assert_eq!(app.feed_wait(25).wait().await, Woken::Quiet);
@@ -582,11 +583,11 @@ async fn test_feed_wait_taken_before_a_read_wakes_to_nothing_new() {
     let mut app = s.join("wallet").await;
     let early = app.feed_wait(25);
     let note = s.note(app.app_id());
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(received(&report.events), vec![note]);
     // The early handle waits from before the entry: it wakes, and the read finds nothing.
     assert_eq!(early.wait().await, Woken::Ready);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events).is_empty(), "{:?}", report.events);
     // A handle taken now waits past it.
     s.settle(&mut app).await;
@@ -603,7 +604,7 @@ async fn test_feed_wait_goes_past_an_entry_the_cursor_stays_before() {
     let mut app = s.join("wallet").await;
     s.w.homeserver.set_down(true);
     let held = s.note(app.app_id());
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_and_look_up(None).await.unwrap();
     assert!(
         report
             .events
@@ -615,7 +616,7 @@ async fn test_feed_wait_goes_past_an_entry_the_cursor_stays_before() {
     assert_eq!(s.gate.last("after"), format!("1:{held}"));
     // Once the sender can be checked, the read takes it, and the wait is quiet again.
     s.w.homeserver.set_down(false);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_and_look_up(None).await.unwrap();
     assert_eq!(received(&report.events), vec![held]);
     s.settle(&mut app).await;
     assert_eq!(app.feed_wait(25).wait().await, Woken::Quiet);
@@ -711,7 +712,7 @@ async fn test_feed_wait_dropped_at_any_point_leaves_nothing_behind() {
     assert_eq!(snapshot(&app, &store), before);
     // The app reads on as before.
     let note = s.note(app.app_id());
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(received(&report.events), vec![note]);
 }
 
@@ -928,13 +929,13 @@ async fn test_receive_lists_within_its_page_budget_and_goes_on_at_the_next_read(
     let before = pages();
     let budget = LISTING_PAGES_PER_READ as usize;
     for read in 1..=2 {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert!(report.more, "read {read}");
         assert_eq!(pages() - before, read * budget, "read {read}");
         assert!(received(&report.events).is_empty(), "{:?}", report.events);
         assert!(app.listing_owed().await.unwrap());
     }
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(!report.more);
     assert_eq!(pages() - before, 10, "the listing goes on, not again");
     assert!(!app.listing_owed().await.unwrap());
@@ -969,7 +970,7 @@ async fn host_loop(s: &Setup, app: &mut App, steps: usize) -> LoopRun {
     'reads: while run.steps < steps {
         run.steps += 1;
         run.reads += 1;
-        match app.receive(None).await {
+        match app.receive_known(None).await {
             Ok(report) if report.more => continue,
             Ok(_) => {}
             Err(_) => {
@@ -1030,9 +1031,9 @@ async fn listing_waiting_for_a_key(s: &Setup, store: &Arc<MemoryStore>) -> App {
     app.commit(tx).await.unwrap();
     s.w.dispatch.push_missed(3, START, START + 1);
     s.note(app.app_id());
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.listing_owed().await.unwrap());
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(waits_for_key(&report), "{:?}", report.events);
     app
 }
@@ -1289,7 +1290,7 @@ async fn test_feed_wait_on_a_page_of_items_not_shown_with_more_is_ready() {
     s.w.dispatch.lock().max_page_scan = Some(1);
     assert_eq!(app.feed_wait(25).wait().await, Woken::Ready);
     s.w.dispatch.lock().max_page_scan = None;
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(received(&report.events).len(), 1, "{:?}", report.events);
 }
 
@@ -1398,7 +1399,7 @@ async fn test_receive_goes_on_with_a_listing_across_a_restart() {
             .count()
     };
     let before = pages();
-    assert!(app.receive(None).await.unwrap().more);
+    assert!(app.receive_known(None).await.unwrap().more);
     assert_eq!(pages() - before, 4);
     drop(app);
     let env =
@@ -1407,8 +1408,8 @@ async fn test_receive_goes_on_with_a_listing_across_a_restart() {
     let mut app = App::load(env, s.protocol.clone(), World::config(), id)
         .await
         .unwrap();
-    assert!(app.receive(None).await.unwrap().more);
-    let report = app.receive(None).await.unwrap();
+    assert!(app.receive_known(None).await.unwrap().more);
+    let report = app.receive_known(None).await.unwrap();
     assert!(!report.more);
     assert_eq!(pages() - before, 10, "the listing goes on, not again");
     assert_eq!(received(&report.events), vec![note]);
@@ -1524,7 +1525,7 @@ impl Setup {
     }
 
     /// Freeze alice's account, so every write is kept and answered `410 moved`.
-    fn freeze(&self) -> Freeze {
+    pub(super) fn freeze(&self) -> Freeze {
         let next = SigningKey::from_bytes(&seed("service/alice/next"));
         let freeze = Freeze::sign(
             &self.w.alice,
@@ -1652,7 +1653,7 @@ async fn test_receive_on_a_slow_dispatch_stops_on_its_time_budget_and_goes_on() 
     s.slow(9_000);
     let mut handed = Vec::new();
     let started = s.w.clock.now_ms();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.more, "{:?}", report.events);
     handed.extend(received(&report.events));
     assert!(
@@ -1674,7 +1675,7 @@ async fn test_receive_on_a_slow_dispatch_stops_on_its_time_budget_and_goes_on() 
         .unwrap();
     for _ in 0..20 {
         let from = s.router.log().len();
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         handed.extend(received(&report.events));
         // Each read goes on past what the one before handed over.
         let after = s.sent_since(from);
@@ -1693,7 +1694,7 @@ async fn test_receive_reads_at_most_its_page_budget() {
     let notes: Vec<u64> = (0..6).map(|_| s.note(app.app_id())).collect();
     app.config.page_size = 1;
     let from = s.router.log().len();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.more);
     let pages = s
         .sent_since(from)
@@ -1703,7 +1704,7 @@ async fn test_receive_reads_at_most_its_page_budget() {
     assert_eq!(pages, crate::app::FEED_PAGES_PER_READ as usize);
     let mut handed = received(&report.events);
     for _ in 0..4 {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         handed.extend(received(&report.events));
         if !report.more {
             break;
@@ -1883,7 +1884,7 @@ async fn test_receive_stopped_on_its_budget_goes_on_past_a_held_entry() {
     let held = s.note(app.app_id());
     let notices: Vec<u64> = (0..6).map(|_| s.notice(&phone, app.app_id())).collect();
     app.config.page_size = 1;
-    let first = app.receive(None).await.unwrap();
+    let first = app.receive_and_look_up(None).await.unwrap();
     assert!(first.more, "{:?}", first.events);
     assert!(
         first
@@ -1907,7 +1908,7 @@ async fn test_receive_stopped_on_its_budget_goes_on_past_a_held_entry() {
         .await
         .unwrap();
     let from = s.router.log().len();
-    let second = app.receive(None).await.unwrap();
+    let second = app.receive_and_look_up(None).await.unwrap();
     assert!(
         !second
             .events
@@ -1931,7 +1932,7 @@ async fn test_receive_stopped_on_its_budget_goes_on_past_a_held_entry() {
     s.w.homeserver.set_down(false);
     let mut later = Vec::new();
     for _ in 0..4 {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_and_look_up(None).await.unwrap();
         later.extend(received(&report.events));
         if !report.more {
             break;
@@ -2078,9 +2079,9 @@ async fn test_receive_with_its_time_spent_still_retries_every_stored_entry() {
         }
     }
     assert_eq!(carols, 1);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     s.w.clock.advance_ms(app.config.park_after_ms + 1);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_and_look_up(None).await.unwrap();
     let parked = report
         .events
         .iter()
@@ -2096,7 +2097,7 @@ async fn test_receive_with_its_time_spent_still_retries_every_stored_entry() {
     app.config.call_budget_ms = 0;
     let mut unparked = 0;
     for _ in 0..64 {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_and_look_up(None).await.unwrap();
         unparked += report
             .events
             .iter()
@@ -2223,7 +2224,7 @@ async fn test_outbox_writes_no_reply_grant_behind_kept_batches() {
 // Bounded calls: the outbox and a peek
 
 /// A note from alice's app to bob.
-fn note_to_bob(s: &Setup, text: &str) -> OutgoingMessage {
+pub(super) fn note_to_bob(s: &Setup, text: &str) -> OutgoingMessage {
     let mut body = Map::new();
     body.insert("text".into(), json!(text));
     OutgoingMessage::new(s.w.bob.public(), "sample.note", body)
@@ -2346,14 +2347,36 @@ async fn test_flush_outbox_on_a_slow_dispatch_stops_on_its_time_budget() {
 
 /// A Homeserver whose reads of some identities each take a time of their own on the app's
 /// clock. Reads under way together end together: each ends its own time after it began.
-struct Latent {
+pub(super) struct Latent {
     inner: Arc<crate::testing::TestHomeserver>,
     clock: Arc<crate::clock::TestClock>,
     ms: Mutex<std::collections::HashMap<[u8; 32], u64>>,
     /// The identity whose reads don't end, while it is set.
-    hangs: Mutex<Option<[u8; 32]>>,
+    pub(super) hangs: Mutex<Option<[u8; 32]>>,
     /// The gate closed once this identity was read.
     pauses: Mutex<Option<([u8; 32], Arc<Gate>)>>,
+    /// The identities whose reads don't end, while they are in it.
+    pub(super) silent: Mutex<BTreeSet<[u8; 32]>>,
+    /// The reads under way, and the most there were at once.
+    pub(super) under_way: Mutex<(usize, usize)>,
+}
+
+/// One read under way.
+struct UnderWay<'a>(&'a Mutex<(usize, usize)>);
+
+impl<'a> UnderWay<'a> {
+    fn new(reads: &'a Mutex<(usize, usize)>) -> Self {
+        let mut now = reads.lock().unwrap();
+        now.0 += 1;
+        now.1 = now.1.max(now.0);
+        Self(reads)
+    }
+}
+
+impl Drop for UnderWay<'_> {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().0 -= 1;
+    }
 }
 
 impl Latent {
@@ -2370,13 +2393,16 @@ impl crate::app::HomeserverReader for Latent {
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         let ms = self.ms.lock().unwrap().get(&identity).copied();
         Box::pin(async move {
+            let _under_way = UnderWay::new(&self.under_way);
             if let Some(ms) = ms {
                 let ends = self.clock.now_ms() + ms;
                 tokio::task::yield_now().await;
                 self.clock.set_ms(ends.max(self.clock.now_ms()));
             }
             let answer = self.inner.get(identity, path).await;
-            while *self.hangs.lock().unwrap() == Some(identity) {
+            while *self.hangs.lock().unwrap() == Some(identity)
+                || self.silent.lock().unwrap().contains(&identity)
+            {
                 tokio::task::yield_now().await;
             }
             if let Some((paused, gate)) = &*self.pauses.lock().unwrap()
@@ -2399,20 +2425,22 @@ fn note_to(to: [u8; 32], text: &str) -> OutgoingMessage {
 impl Setup {
     /// The wallet, joined on `store` and loaded again with a [`Latent`] Homeserver, with its
     /// own entry looked at since.
-    async fn join_latent(&self, store: Arc<dyn StateStore>) -> (App, Arc<Latent>) {
+    pub(super) async fn join_latent(&self, store: Arc<dyn StateStore>) -> (App, Arc<Latent>) {
         drop(self.join_on("wallet", Arc::clone(&store)).await);
         let (mut app, latent) = self.load_latent(store).await;
         self.settle(&mut app).await;
         (app, latent)
     }
 
-    async fn load_latent(&self, store: Arc<dyn StateStore>) -> (App, Arc<Latent>) {
+    pub(super) async fn load_latent(&self, store: Arc<dyn StateStore>) -> (App, Arc<Latent>) {
         let latent = Arc::new(Latent {
             inner: Arc::clone(&self.w.homeserver),
             clock: Arc::clone(&self.w.clock),
             ms: Mutex::default(),
             hangs: Mutex::default(),
             pauses: Mutex::default(),
+            silent: Mutex::default(),
+            under_way: Mutex::default(),
         });
         let mut env = self
             .w
@@ -2427,7 +2455,7 @@ impl Setup {
     }
 
     /// How many times `pubky`'s `identity.json` was read.
-    fn reads_of(&self, pubky: &[u8; 32]) -> u64 {
+    pub(super) fn reads_of(&self, pubky: &[u8; 32]) -> u64 {
         self.w.homeserver.identity_reads(pubky)
     }
 }
@@ -2782,9 +2810,9 @@ async fn held_of(app: &App, pubky: &[u8; 32]) -> Option<(u64, Option<u64>)> {
 }
 
 /// Look up `recipient` without the app, and return what was read.
-async fn look_up(app: &mut App, recipient: &[u8; 32]) -> crate::app::RecipientCopy {
+async fn look_up(app: &mut App, recipient: &[u8; 32]) -> crate::app::PeerAnswer {
     let lookup = app.recipient_lookup(recipient).await.unwrap();
-    lookup.expect("due").read().await
+    lookup.expect("due").ask().await
 }
 
 /// While a recipient's Homeserver doesn't answer, the app sends, reads and queues. The flush
@@ -2798,8 +2826,8 @@ async fn test_recipient_lookup_leaves_the_app_free() {
     let mut ids = queue_to(&s, &mut app, &[carol]).await;
     *latent.hangs.lock().unwrap() = Some(carol);
     let lookup = app.recipient_lookup(&carol).await.unwrap().unwrap();
-    assert_eq!(format!("{lookup:?}"), "RecipientLookup");
-    let reading = tokio::spawn(lookup.read());
+    assert_eq!(format!("{lookup:?}"), "PeerAsk");
+    let reading = tokio::spawn(lookup.ask());
     while s.reads_of(&carol) == 0 {
         tokio::task::yield_now().await;
     }
@@ -2814,7 +2842,7 @@ async fn test_recipient_lookup_leaves_the_app_free() {
     assert!(!reading.is_finished());
     *latent.hangs.lock().unwrap() = None;
     let copy = reading.await.unwrap();
-    assert_eq!(format!("{copy:?}"), "RecipientCopy");
+    assert_eq!(format!("{copy:?}"), "PeerAnswer");
     let unread = app.take_recipient(copy).await.unwrap();
     app.flush_outbox().await.unwrap();
     assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [1, 1]);
@@ -3160,7 +3188,7 @@ async fn test_recipient_lookup_dropped_changes_nothing() {
     let before = snapshot(&app, &store);
     drop(unread);
     assert_eq!(s.reads_of(&carol), 0);
-    let mut read = Box::pin(lookup.read());
+    let mut read = Box::pin(lookup.ask());
     let mut cx = Context::from_waker(Waker::noop());
     assert!(read.as_mut().poll(&mut cx).is_pending());
     drop(read);

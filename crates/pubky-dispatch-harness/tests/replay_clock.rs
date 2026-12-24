@@ -74,7 +74,7 @@ async fn join(world: &World, who: &TestIdentity, name: &str) -> (App, Arc<TestPr
     ))
     .await
     .unwrap();
-    Box::pin(app.receive(None)).await.unwrap();
+    Box::pin(app.receive_and_look_up(None)).await.unwrap();
     (app, protocol)
 }
 
@@ -144,7 +144,7 @@ async fn prepare_at_deadline(world: &World, elapsed: u64) {
         assert_eq!(appends, 0, "preparation exhausted the replay window");
         assert_eq!(report.unknown, vec![signed.msg_id().to_owned()]);
     }
-    Box::pin(shop.receive(None)).await.unwrap();
+    Box::pin(shop.receive_and_look_up(None)).await.unwrap();
     assert_eq!(shop_protocol.received().len(), usize::from(elapsed == 1));
 }
 

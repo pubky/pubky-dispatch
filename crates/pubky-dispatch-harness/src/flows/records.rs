@@ -166,7 +166,7 @@ pub(crate) fn shown(record: Option<&SharedRecord>) -> Value {
 /// `app` follows its feed and moves its cursor: the events it raises at this read, and
 /// where it stands.
 pub(crate) async fn look(world: &World, app: &mut App, name: &str) -> FlowResult {
-    let report = app.receive(None).await?;
+    let report = app.receive_and_look_up(None).await?;
     app.flush_cursor().await?;
     world.outcome(
         name,
@@ -513,9 +513,9 @@ mod tests {
         let repair =
             br#"{"list":"shopping list","items":["milk"],"notes":{"original":"bring a bag","added":"use the back door"}}"#;
         Box::pin(writer.put_record(&target, source, vec![])).await?;
-        Box::pin(witnessed.receive(None)).await?;
+        Box::pin(witnessed.receive_and_look_up(None)).await?;
         let deletion = Box::pin(writer.delete_record(&target, vec![])).await?;
-        Box::pin(witnessed.receive(None)).await?;
+        Box::pin(witnessed.receive_and_look_up(None)).await?;
         Box::pin(witnessed.flush_cursor()).await?;
         assert!(witnessed.service_cursor().seq < deletion.version.version);
         let delete_application = exact_application(&writer, &deletion, true).await?;
@@ -550,7 +550,7 @@ mod tests {
         ))
         .await?;
         witnessed.refresh_identity().await?;
-        Box::pin(witnessed.receive(None)).await?;
+        Box::pin(witnessed.receive_and_look_up(None)).await?;
         let id = witnessed.app_id();
         drop(witnessed);
         let when = if how == ListRepair::VersionOnlyLive {
@@ -573,7 +573,7 @@ mod tests {
             id,
         ))
         .await?;
-        Box::pin(witnessed.receive(None)).await?;
+        Box::pin(witnessed.receive_and_look_up(None)).await?;
         let held = Box::pin(witnessed.read_record(&target))
             .await?
             .ok_or("missing repaired record")?;
@@ -596,7 +596,7 @@ mod tests {
             witnessed
                 .protocol_commit(crate::parties::NOTES, &[approval])
                 .await?;
-            Box::pin(witnessed.receive(None)).await?;
+            Box::pin(witnessed.receive_and_look_up(None)).await?;
             let held = Box::pin(witnessed.read_record(&target))
                 .await?
                 .ok_or("missing approved list")?;

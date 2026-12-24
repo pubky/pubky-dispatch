@@ -387,6 +387,7 @@ impl App {
                 self.state.parked.remove(gone);
                 self.state.stored_retries.remove(gone);
             }
+            self.forget_unawaited();
             Ok(u64::try_from(going.len()).unwrap_or(u64::MAX))
         })
         .await

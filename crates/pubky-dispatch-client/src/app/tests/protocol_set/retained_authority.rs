@@ -142,7 +142,7 @@ async fn retained_deny_for_both_owners() -> (Pair, App, App) {
     *p.tasks.failing_deny.lock().unwrap() = 1;
     *p.chat.failing_deny.lock().unwrap() = 1;
     writer.deny(&[92; 32]).await.unwrap();
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     assert_eq!(app.owed_protocol_calls().await.unwrap(), 1);
     assert!(!app.lists_copy().await.unwrap().deny.contains(&[92; 32]));
     assert!(p.tasks.denies.lock().unwrap().is_empty());
@@ -169,6 +169,8 @@ async fn test_retained_deny_registered_owners_complete_after_a_newer_list_read()
     writer.undeny(&[92; 32]).await.unwrap();
     let removal = p.w.dispatch.seq();
     assert!(!app.allow_list().await.unwrap().deny.contains(&[92; 32]));
+    // Loaded again, the app reads the lists for the gap.
+    let mut app = Box::pin(p.load(app.app_id())).await.unwrap();
     // Hold the gap's next read so neither another list read nor the removal's feed
     // item can repair the copy after the original callbacks complete.
     p.w.dispatch.fail_next(Fault::Unreachable {

@@ -209,7 +209,7 @@ async fn parked_as(
 ) -> (ParkedSummary, Message) {
     protocol.set(mode);
     let (seq, message) = w.note(app.app_id(), "parked note");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     protocol.set(Mode::Plain);
     let id = app.stored_id_at(seq).unwrap();
     (listed(app, id).await.unwrap(), message)
@@ -221,10 +221,10 @@ async fn uncertain(w: &World, app: &mut App) -> (ParkedSummary, Message) {
     let (seq, message) = w.note(app.app_id(), "uncertain note");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     w.clock.advance_ms(31 * DAY_MS);
     w.dispatch.lock().batches.clear();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
     let entry = listed(app, id).await.unwrap();
     assert_eq!(entry.reason, ParkReason::Uncertain);
@@ -246,7 +246,7 @@ fn resend(w: &World, app: &App, message: &Message) -> u64 {
 /// Bob sends `message` again; returns whether the read took it as a duplicate.
 async fn resent_is_duplicate(w: &World, app: &mut App, message: &Message) -> bool {
     let again = resend(w, app, message);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     has(
         &report.events,
         |e| matches!(e, AppEvent::Duplicate { seq, conflicting: false } if *seq == again),
@@ -330,7 +330,7 @@ async fn test_parked_forget_removes_every_stored_copy_of_the_message() {
     let (wide, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     protocol.set(Mode::Rejected);
     let again = resend(&w, &app, &message);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     protocol.set(Mode::Plain);
     let copy = app.stored_id_at(again).unwrap();
     assert_eq!(
@@ -355,7 +355,7 @@ async fn test_parked_forget_removes_every_stored_copy_of_the_message() {
     // Both copies went in the commit: none is left to run after a reload.
     let mut app = load_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
     assert_eq!(app.stored_id_at(again), None);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(protocol.handed(), handed + 1);
 }
 
@@ -425,7 +425,7 @@ async fn test_parked_forget_of_an_entry_stored_for_any_reason() {
         code: pubky_dispatch_core::http::ErrorCode::QuotaExceeded,
         current: serde_json::json!({}),
     });
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
     let quota = listed(&mut app, id).await.unwrap();
     assert_eq!(quota.reason, ParkReason::Quota);
@@ -437,9 +437,9 @@ async fn test_parked_forget_of_an_entry_stored_for_any_reason() {
     // Tried again: the protocol's store unavailable past the bounded wait.
     protocol.set(Mode::Unavailable);
     let (seq, message) = w.note(app.app_id(), "unavailable");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(World::config().park_after_ms + 1);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     protocol.set(Mode::Plain);
     let id = app.stored_id_at(seq).unwrap();
     let unavailable = listed(&mut app, id).await.unwrap();
@@ -476,9 +476,9 @@ async fn test_parked_forget_of_an_unverifiable_copy_keeps_a_checked_message_proc
     w.homeserver.set_down(true);
     w.clock.advance_ms(11 * 60_000);
     let again = resend(&w, &app, &message);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(25 * 3_600_000);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(again).unwrap();
     let unverified = listed(&mut app, id).await.unwrap();
     assert_eq!(unverified.reason, ParkReason::Unverifiable);
@@ -506,9 +506,9 @@ async fn test_parked_forget_of_an_unverifiable_entry_keeps_no_processed_pair() {
     let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
     w.homeserver.set_down(true);
     let (seq, message) = w.note(app.app_id(), "unverifiable note");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(25 * 3_600_000);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
     let entry = listed(&mut app, id).await.unwrap();
     assert_eq!(entry.reason, ParkReason::Unverifiable);
@@ -575,7 +575,7 @@ async fn test_parked_release_of_an_uncertain_entry_runs_it_once() {
     app.release_parked(id, &entry.hash).await.unwrap();
     assert_eq!(reasons(&mut app).await, vec![(id, ParkReason::Released)]);
     // The next read runs it as a fresh receive, once, telling the protocol it was released.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         has(
             &report.events,
@@ -587,7 +587,7 @@ async fn test_parked_release_of_an_uncertain_entry_runs_it_once() {
     assert_eq!(protocol.handed(), handed + 1);
     assert_eq!(protocol.released().last(), Some(&true));
     assert!(app.parked_entries().await.unwrap().is_empty());
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(protocol.handed(), handed + 1);
     // After its run, a re-send is a duplicate again, and not a released run.
     assert!(resent_is_duplicate(&w, &mut app, &message).await);
@@ -606,7 +606,7 @@ async fn test_parked_release_declined_by_the_protocol_stays_processed() {
     app.release_parked(entry.stored_id, &entry.hash)
         .await
         .unwrap();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::MessageDropped { check: 10, .. }
@@ -634,7 +634,7 @@ async fn resent_before_the_released_run(
         .await
         .unwrap();
     let again = resend(w, app, &message);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, again), "{:?}", report.events);
     assert_eq!(w.effects(), applied + 1);
     (entry, applied + 1)
@@ -647,7 +647,7 @@ async fn test_parked_resend_between_release_and_run_is_applied_once() {
     let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
     let (_, applied) = resent_before_the_released_run(&w, &mut app, &protocol).await;
     // The released entry runs next, and is a duplicate: not applied again.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(w.effects(), applied, "applied twice");
     assert!(app.parked_entries().await.unwrap().is_empty());
 }
@@ -658,7 +658,7 @@ async fn test_parked_released_entry_run_as_a_duplicate_keeps_a_duty_event() {
     let protocol = ParkingProtocol::new(Mode::Plain);
     let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
     let (entry, _) = resent_before_the_released_run(&w, &mut app, &protocol).await;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     // Kept, so the host learns how its release ended after a reload too.
     let mut app = load_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
     let kept = app.unacknowledged_events().await.unwrap();
@@ -783,7 +783,7 @@ async fn test_parked_release_crash_is_all_or_nothing() {
     );
     // The processed pair went in the same commit: the next read runs the entry.
     let handed = protocol.handed();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(protocol.handed(), handed + 1);
 }
 
@@ -797,7 +797,7 @@ async fn test_parked_forget_while_its_effect_is_kept_is_refused_until_a_read_set
     // Its retry builds the effect, keeps it and sends it: applied, the answer lost.
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     ack_all(&mut app).await;
     let error = app
         .forget_parked(entry.stored_id, &entry.hash)
@@ -809,7 +809,7 @@ async fn test_parked_forget_while_its_effect_is_kept_is_refused_until_a_read_set
     );
     assert_eq!(listed(&mut app, entry.stored_id).await, Some(entry));
     // The next read settles it: the effect applied, the entry is processed and gone.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
             e,
@@ -839,9 +839,9 @@ async fn forged_copy(w: &World, app: &mut App, message: &Message) -> ParkedSumma
         .dispatch
         .send_plaintext(w.bob.public(), &cert, &plaintext, &[app.app_id()])
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(25 * 3_600_000);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.homeserver.set_down(false);
     let id = app.stored_id_at(seq).unwrap();
     let entry = listed(app, id).await.unwrap();
@@ -915,10 +915,13 @@ async fn released_then_stored(
             current: serde_json::json!({}),
         }),
         ParkReason::StoreRejected => protocol.set(Mode::Rejected),
-        ParkReason::Unverifiable => w.homeserver.set_down(true),
+        ParkReason::Unverifiable => {
+            w.homeserver.set_down(true);
+            w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        }
         _ => unreachable!(),
     }
-    let _ = app.receive(None).await;
+    let _ = app.receive_and_look_up(None).await;
     protocol.set(Mode::Plain);
     w.homeserver.set_down(false);
     // A quota stores it again for its own reason; a store that refuses its state, or a
@@ -941,7 +944,7 @@ async fn next_run_is_released(
 ) {
     protocol.set(Mode::DeclineReleased);
     let effects = w.effects();
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     assert_eq!(protocol.released().last(), Some(&true));
     assert_eq!(w.effects(), effects);
     assert!(listed(app, entry.stored_id).await.is_none());
@@ -1008,7 +1011,7 @@ async fn test_parked_backup_of_a_kept_effect_whose_stored_entry_is_gone_is_corru
         .unwrap();
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     let mut tx = app.tx().unwrap();
     tx.delete(&crate::app::state::key::parked(entry.stored_id))
         .unwrap();
@@ -1030,7 +1033,7 @@ async fn test_parked_release_survives_a_backup_of_its_kept_effect() {
         .unwrap();
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert_eq!(
         app.state.pending_effect.as_ref().and_then(|p| p.stored),
         Some(entry.stored_id)
@@ -1061,7 +1064,7 @@ async fn test_parked_backup_of_a_kept_effect_never_hands_its_entry_over_again() 
     let (seq, _) = w.note(app.app_id(), "kept note");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert!(
         app.state
             .pending_effect
@@ -1082,13 +1085,13 @@ async fn test_parked_backup_of_a_kept_effect_never_hands_its_entry_over_again() 
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(
         restored_protocol.handed(),
         0,
         "the entry was handed over again"
     );
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(
         restored_protocol.handed(),
         0,
@@ -1101,7 +1104,7 @@ async fn test_parked_backup_of_a_kept_effect_never_hands_its_entry_over_again() 
         .release_parked(entry.stored_id, &entry.hash)
         .await
         .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(restored_protocol.handed(), 1);
     assert_eq!(restored_protocol.released(), vec![true]);
 }
@@ -1120,7 +1123,7 @@ async fn test_parked_backup_of_a_released_kept_effect_never_hands_its_entry_over
         .unwrap();
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert_eq!(
         app.state.pending_effect.as_ref().and_then(|p| p.stored),
         Some(entry.stored_id)
@@ -1141,8 +1144,8 @@ async fn test_parked_backup_of_a_released_kept_effect_never_hands_its_entry_over
     .unwrap();
     assert!(!restored.state.seen.contains(&entry.seq));
     assert!(restored.cursor().seq >= entry.seq, "the entry was passed");
-    restored.receive(None).await.unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(restored_protocol.handed(), 0, "handed over again");
     assert_eq!(w.effects(), effects);
     let copy = listed(&mut restored, entry.stored_id).await.unwrap();
@@ -1151,7 +1154,7 @@ async fn test_parked_backup_of_a_released_kept_effect_never_hands_its_entry_over
         .release_parked(copy.stored_id, &copy.hash)
         .await
         .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(restored_protocol.handed(), 1);
     assert_eq!(restored_protocol.released(), vec![true]);
 }
@@ -1166,7 +1169,7 @@ async fn test_parked_backup_of_a_kept_effect_leaves_the_live_store_to_settle_it(
     let (seq, _) = w.note(app.app_id(), "kept note");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert!(
         app.state
             .pending_effect
@@ -1190,7 +1193,7 @@ async fn test_parked_backup_of_a_kept_effect_leaves_the_live_store_to_settle_it(
         stored_before
     );
     assert!(app.state.pending_effect.is_some());
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(app.state.pending_effect.is_none(), "the kept effect stayed");
     assert!(app.cursor().seq >= seq);
     assert!(has(
@@ -1214,7 +1217,7 @@ async fn stored_copies(w: &World, app: &mut App, protocol: &ParkingProtocol) -> 
         .body
         .insert("text".into(), Value::from("another body"));
     resend(w, app, &different);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.parked_entries().await.unwrap().len(), 2);
     message
 }
@@ -1228,13 +1231,13 @@ async fn test_parked_processing_retires_all_copies_with_local_effect() {
     let (_, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     protocol.set(Mode::Wide);
     resend(&w, &app, &message);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let (after, _) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     let duties = app.unacknowledged_events().await.unwrap();
     let handed = protocol.handed();
     protocol.set(Mode::Local);
     resend(&w, &app, &message);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         reasons(&mut app).await,
         vec![
@@ -1262,12 +1265,12 @@ async fn test_parked_processing_retires_conflicting_copies_after_effect_settles(
     resend(&w, &app, &message);
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert_eq!(app.parked_entries().await.unwrap().len(), 2);
     assert!(!processed(&app, &message).await);
     let applied = w.effects();
     let mut app = load_on(&w, &protocol, w.store.clone()).await;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.parked_entries().await.unwrap().is_empty());
     assert_eq!(w.effects(), applied);
     assert!(processed(&app, &message).await);
@@ -1281,10 +1284,10 @@ async fn test_parked_processing_from_a_retry_retires_other_copies() {
     let (_, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     protocol.set(Mode::Rejected);
     resend(&w, &app, &message);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.parked_entries().await.unwrap().len(), 2);
     protocol.set(Mode::Local);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.parked_entries().await.unwrap().is_empty());
     assert!(processed(&app, &message).await);
 }
@@ -1295,11 +1298,11 @@ async fn test_parked_processed_copy_waiting_for_sender_is_dropped() {
     let protocol = ParkingProtocol::new(Mode::Local);
     let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
     let (_, message) = w.note(app.app_id(), "kept");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.homeserver.set_down(true);
     w.clock.advance_ms(11 * 60_000);
     let seq = resend(&w, &app, &message);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(
         &report.events,
         |e| matches!(e, AppEvent::Duplicate { seq: got, conflicting: false } if *got == seq)
@@ -1348,7 +1351,7 @@ async fn test_parked_processing_retires_copies_atomically_at_every_commit() {
 
         let store = Arc::new(FaultStore::new(w.store.clone(), fault));
         let mut app = load_on(&w, &protocol, store.clone()).await;
-        let result = app.receive(None).await;
+        let result = app.receive_known(None).await;
         (w, protocol, message, store, result)
     };
     let commits = {
@@ -1382,7 +1385,7 @@ async fn test_parked_processing_retires_copies_atomically_at_every_commit() {
                 applied,
                 "the processed pair and local effect share the completion commit"
             );
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
             assert!(app.parked_entries().await.unwrap().is_empty());
             assert!(processed(&app, &message).await);
         }
@@ -1410,11 +1413,11 @@ async fn test_parked_processing_keeps_the_same_id_from_another_sender() {
             &[app.app_id()],
         )
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let other = app.stored_id_at(seq).unwrap();
     protocol.set(Mode::Local);
     resend(&w, &app, &message);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |event| matches!(
         event,
         AppEvent::Duplicate {
@@ -1434,7 +1437,7 @@ async fn test_parked_processed_pair_drops_unchecked_changed_bytes_without_confli
     let protocol = ParkingProtocol::new(Mode::Local);
     let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
     let (_, message) = w.note(app.app_id(), "kept");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let keys = app_keys("unlisted-app");
     let cert = cert_for(&w.bob, &keys, w.clock.now_ms(), &["sample-a"]);
     let mut changed = message.clone();
@@ -1451,7 +1454,7 @@ async fn test_parked_processed_pair_drops_unchecked_changed_bytes_without_confli
             &[app.app_id()],
         )
         .unwrap();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(
         &report.events,
         |e| matches!(e, AppEvent::MessageDropped { seq: got, check: 9, .. } if *got == seq)
@@ -1481,11 +1484,11 @@ async fn test_parked_processing_refused_effect_keeps_copies_until_success() {
         code: pubky_dispatch_core::http::ErrorCode::QuotaExceeded,
         current: serde_json::json!({}),
     });
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.parked_entries().await.unwrap().len(), 3);
     assert!(!processed(&app, &message).await);
     protocol.set(Mode::Local);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.parked_entries().await.unwrap().is_empty());
     assert!(processed(&app, &message).await);
 }
@@ -1500,7 +1503,7 @@ async fn test_parked_processing_backup_keeps_unknown_effect_and_copies() {
     resend(&w, &app, &message);
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     let backup = app.backup_layered().await.unwrap();
     let mut restored = App::restore(
         w.env_on(Arc::new(MemoryStore::new())),
@@ -1511,7 +1514,7 @@ async fn test_parked_processing_backup_keeps_unknown_effect_and_copies() {
     .await
     .unwrap();
     let applied = w.effects();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let entries = restored.parked_entries().await.unwrap();
     assert_eq!(entries.len(), 3);
     assert_eq!(
@@ -1528,7 +1531,7 @@ async fn test_parked_processing_backup_keeps_unknown_effect_and_copies() {
             .await,
         Err(AppError::Refused(Refusal::NotNow(_)))
     ));
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.parked_entries().await.unwrap().is_empty());
     assert_eq!(w.effects(), applied);
 }
@@ -1541,7 +1544,7 @@ async fn rejected_completion(mode: Mode) {
     let duties = app.unacknowledged_events().await.unwrap();
     protocol.set(mode);
     resend(&w, &app, &message);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(
         app.parked_entries().await.unwrap().is_empty(),
         "rejection completes all eligible copies"
@@ -1669,7 +1672,7 @@ async fn test_parked_forget_preserves_pending_and_uncertain_effect_locals() {
     let (_, message) = w.note(app.app_id(), "pending");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert!(!processed(&app, &message).await);
     let local = [LocalWrite::Put {
         key: b"evicted".to_vec(),
@@ -1698,7 +1701,7 @@ async fn test_parked_forget_preserves_pending_and_uncertain_effect_locals() {
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let entry = restored.parked_entries().await.unwrap().pop().unwrap();
     assert_eq!(entry.reason, ParkReason::Uncertain);
     assert!(
@@ -1718,7 +1721,7 @@ async fn test_parked_forget_preserves_pending_and_uncertain_effect_locals() {
             .is_none()
     );
     w.clock.advance_ms(super::super::PROCESSED_RETENTION_MS + 1);
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert!(
         !processed(&restored, &message).await,
         "the ordinary retention path removes the pair"
@@ -1752,7 +1755,7 @@ async fn test_parked_completion_keeps_release_ended_and_existing_duties() {
     resend(&w, &app, &message);
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     let backup = app.backup_layered().await.unwrap();
     let mut restored = App::restore(
         w.env_on(Arc::new(MemoryStore::new())),
@@ -1762,7 +1765,7 @@ async fn test_parked_completion_keeps_release_ended_and_existing_duties() {
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let entry = restored
         .parked_entries()
         .await
@@ -1777,7 +1780,7 @@ async fn test_parked_completion_keeps_release_ended_and_existing_duties() {
         .unwrap();
     protocol.set(Mode::RetryFirstStoredRun);
     resend(&w, &restored, &message);
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert!(
         restored.parked_entries().await.unwrap().is_empty(),
         "the completed copy retires the released sibling"
@@ -1804,7 +1807,7 @@ async fn test_parked_completion_keeps_an_independently_uncertain_copy() {
     let (_, mut message) = w.note(app.app_id(), "uncertain");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     let backup = app.backup_layered().await.unwrap();
     let mut restored = App::restore(
         w.env_on(Arc::new(MemoryStore::new())),
@@ -1814,11 +1817,11 @@ async fn test_parked_completion_keeps_an_independently_uncertain_copy() {
     )
     .await
     .unwrap();
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     let original = restored.parked_entries().await.unwrap().pop().unwrap();
     assert_eq!(original.reason, ParkReason::Uncertain);
     w.clock.advance_ms(super::super::PROCESSED_RETENTION_MS + 1);
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert!(!processed(&restored, &message).await);
     // A newly signed copy after pair retention is judged by the protocol's own state.
     message.created_at_ms = w.clock.now_ms();
@@ -1827,7 +1830,7 @@ async fn test_parked_completion_keeps_an_independently_uncertain_copy() {
         .insert("text".into(), Value::from("a new copy"));
     protocol.set(Mode::Local);
     resend(&w, &restored, &message);
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert!(
         processed(&restored, &message).await,
         "the eligible new copy completed"
@@ -1871,7 +1874,7 @@ async fn test_parked_move_settlement_retires_prior_copies() {
     let seq = resend(&w, &app, &message);
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     app.ready_local().await.unwrap();
     assert_eq!(app.parked_entries().await.unwrap(), stored);
     assert!(!processed(&app, &message).await);
@@ -1892,7 +1895,7 @@ async fn test_parked_move_settlement_retires_prior_copies() {
         2,
         None,
     );
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |event| matches!(
         event,
         AppEvent::ProviderFollowed { generation: 2 }
@@ -2097,7 +2100,7 @@ impl PendingCompletion {
         self.world
             .dispatch
             .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(self.app.receive(None).await.is_err());
+        assert!(self.app.receive_known(None).await.is_err());
         self.app.ready_local().await.unwrap();
         assert!(self.app.state.pending_effect.is_some());
         assert!(!processed(&self.app, &self.message).await);
@@ -2144,7 +2147,7 @@ impl PendingCompletion {
         )
         .await
         .unwrap();
-        self.app.receive(None).await.unwrap();
+        self.app.receive_known(None).await.unwrap();
         let copy = self
             .app
             .parked_entries()
@@ -2156,7 +2159,7 @@ impl PendingCompletion {
         self.world
             .clock
             .advance_ms(crate::app::PROCESSED_RETENTION_MS + 1);
-        self.app.receive(None).await.unwrap();
+        self.app.receive_known(None).await.unwrap();
         assert!(!processed(&self.app, &self.message).await);
         self.message.created_at_ms = self.world.clock.now_ms();
         copy
@@ -2171,7 +2174,7 @@ async fn test_provider_completion_preserves_independent_uncertainty() {
     let duties = pending.app.unacknowledged_events().await.unwrap();
     let effects = pending.world.effects();
     pending.publish_move();
-    pending.app.receive(None).await.unwrap();
+    pending.app.receive_known(None).await.unwrap();
     pending.reload(pending.store.clone()).await;
     assert!(processed(&pending.app, &pending.message).await);
     assert!(pending.app.state.pending_effect.is_none());
@@ -2204,7 +2207,7 @@ async fn test_provider_completion_release_remains_owed() {
     );
     pending.reload(store.clone()).await;
     pending.publish_move();
-    pending.app.receive(None).await.unwrap();
+    pending.app.receive_known(None).await.unwrap();
     pending.reload(pending.store.clone()).await;
     assert!(
         pending.app.parked_entries().await.unwrap().is_empty(),
@@ -2298,7 +2301,7 @@ async fn test_provider_completion_failure_and_unknown_are_atomic() {
                     CompletionStore::new(pending.store.clone(), &pending.message, fault, at);
                 pending.reload(store.clone()).await;
                 pending.publish_move();
-                let error = pending.app.receive(None).await.unwrap_err();
+                let error = pending.app.receive_known(None).await.unwrap_err();
                 assert!(matches!(
                     error,
                     AppError::Store(StoreError::Unavailable | StoreError::Unknown)
@@ -2367,7 +2370,7 @@ async fn test_provider_completion_failure_and_unknown_are_atomic() {
                 if fresh {
                     pending.app = loaded;
                 }
-                pending.app.receive(None).await.unwrap();
+                pending.app.receive_known(None).await.unwrap();
                 assert!(pending.app.parked_entries().await.unwrap().is_empty());
                 assert!(processed(&pending.app, &pending.message).await);
                 assert_eq!(
@@ -2405,7 +2408,7 @@ async fn test_provider_loss_completion_retires_prior_copies() {
     );
     pending.reload(store.clone()).await;
     pending.publish_move();
-    assert!(pending.app.receive(None).await.is_err());
+    assert!(pending.app.receive_known(None).await.is_err());
     assert_eq!(store.completed.lock().unwrap().len(), 1);
     // The old authenticated chain is retained, but neither completion nor the provider
     // transaction committed. A declared loss supersedes the follow (Dispatch spec 12.6).
@@ -2431,7 +2434,7 @@ async fn test_provider_loss_completion_retires_prior_copies() {
     );
     pending.world.dispatch.lock().not_hosted_unpinned = true;
     pending.app.refresh_identity().await.unwrap();
-    pending.app.receive(None).await.unwrap();
+    pending.app.receive_known(None).await.unwrap();
     pending.reload(pending.store.clone()).await;
     assert_eq!(pending.app.state.meta.generation, 3);
     assert!(processed(&pending.app, &pending.message).await);
@@ -2455,7 +2458,7 @@ async fn test_effect_replay_retires_its_observation_before_another_page() {
             let (seq, _) = w.note(app.app_id(), "effect with a lost answer");
             w.dispatch
                 .fail_next(Fault::LoseAnswer { path: "ops".into() });
-            assert!(app.receive(None).await.is_err());
+            assert!(app.receive_known(None).await.is_err());
             assert!(app.state.held.contains_key(&seq));
             if uncertain {
                 w.clock.advance_ms(31 * DAY_MS);
@@ -2464,7 +2467,7 @@ async fn test_effect_replay_retires_its_observation_before_another_page() {
             drop(app);
             let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::StopAfter(cut)));
             let mut app = load_on(&w, &protocol, store).await;
-            let _ = app.receive(None).await;
+            let _ = app.receive_known(None).await;
             drop(app);
             let app = load_on(&w, &protocol, w.store.clone()).await;
             if app.state.pending_effect.is_none() && app.cursor().seq >= seq {
