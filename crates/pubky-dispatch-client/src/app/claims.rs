@@ -8,7 +8,7 @@
 //!   for a batch, with conditions; [`App::write_claim`] writes one and checks an `attempt`'s
 //!   proof before the protocol carries the attempt out (Dispatch wire 6.5 "Binding").
 //! - [`App::read_claim`] reads a claim and checks its entries and proofs (Dispatch wire
-//!   7.4.8).
+//!   7.4.8); [`App::read_claims`] reads many at once, from the list of claims.
 //! - The app keeps, per claim key, the newest claim view and the proof that shows it
 //!   SETTLED, with the deadline it computes itself for the obligation, as evidence until
 //!   the later of the bounds of Dispatch wire 6.8 "Pinned deadline and evidence" has passed
@@ -20,6 +20,8 @@
 //!   `clseen/<claim_key>`; Dispatch spec 12.6 step 5).
 //! - [`App::claim_doubt`] answers the doubtful and orphaned rules (Dispatch spec 10.2, 12.2
 //!   step 3; Dispatch wire 6.8 "Doubtful claims"): no automatic attempt on such a claim.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use pubky_dispatch_core::chain::{ChainEnvelope, TransitionProof, check_attempt_proof};
 use pubky_dispatch_core::claims::{
@@ -42,7 +44,7 @@ use super::records::KeptOp;
 use super::state::{Tx, key};
 use super::writer_certs::WriterCertCache;
 use super::{App, AppError};
-use crate::client::answers::{ChainItem, ClaimAnswer};
+use crate::client::answers::{ChainItem, ClaimAnswer, ClaimEntryItem, ClaimPage};
 use crate::error::ClientError;
 
 const CLAIM_PREFIX: &str = "claim/";
@@ -601,7 +603,7 @@ pub enum ClaimLookup {
         /// The checked claim view and entries.
         read: ClaimRead,
         /// The signed entries and proofs from that same service answer.
-        entries: Vec<crate::client::answers::ClaimEntryItem>,
+        entries: Vec<ClaimEntryItem>,
     },
     /// The Dispatch returned `404` after the claim's deletion time while this app still
     /// keeps evidence of the claim (until its own retention bound, Dispatch wire 6.8), or
@@ -739,6 +741,26 @@ fn deletable_from(view: &ClaimView, last_entry: Option<u64>) -> Option<u64> {
         Some(pinned) => Some(pinned.saturating_add(RECONCILIATION_MS)),
         None => last_entry.map(|last| last.saturating_add(MAX_CLAIM_AGE_MS)),
     }
+}
+
+/// Whether the claims of `page` come after `after`, the key it was asked for after, in the
+/// order of their keys, the last one its `next` where it has one (Dispatch wire 7.4.8): so a
+/// listing gets on with each page. `Err` names the contradiction.
+pub(super) fn check_claim_page(
+    after: Option<[u8; 32]>,
+    page: &ClaimPage,
+) -> Result<(), &'static str> {
+    let mut last = after;
+    for view in &page.claims {
+        if last.is_some_and(|last| view.claim_key <= last) {
+            return Err("Dispatch wire 7.4.8: a page of claims out of order");
+        }
+        last = Some(view.claim_key);
+    }
+    if page.next.is_some() && (page.claims.is_empty() || page.next != last) {
+        return Err("Dispatch wire 7.4.8: a page of claims whose next isn't its last claim");
+    }
+    Ok(())
 }
 
 /// Whether the app holds a claim as finished: SETTLED with every attempt `done` or
@@ -1156,6 +1178,23 @@ impl App {
             Err(reason) => return Err(self.raise(Alarm::Rollback { reason }).await),
         };
         let mut tx = self.tx()?;
+        self.keep_claim_read(claim_key, &read, &answer.entries, &mut tx)
+            .await?;
+        self.commit(tx).await?;
+        Ok(ClaimLookup::Found {
+            read,
+            entries: answer.entries,
+        })
+    }
+
+    /// Keep a checked read of a claim, with the signed `entries` it came with.
+    async fn keep_claim_read(
+        &self,
+        claim_key: &[u8; 32],
+        read: &ClaimRead,
+        entries: &[ClaimEntryItem],
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
         let mut kept = self.kept_claim(claim_key).await?.unwrap_or_default();
         let mut loss = self.since_loss(claim_key, None).await?;
         // A kept SETTLED view keeps its times and proof too, while the returned entries and
@@ -1163,8 +1202,8 @@ impl App {
         let generation = self.state.meta.generation;
         let now = self.service_now();
         let shown = kept.take(&read.view, now, true, generation, loss.as_mut());
-        let taken = shown.map(|shown| shown.note_read(&read, now)).is_some();
-        for (entry, item) in read.entries.iter().zip(&answer.entries) {
+        let taken = shown.map(|shown| shown.note_read(read, now)).is_some();
+        for (entry, item) in read.entries.iter().zip(entries) {
             // Read before, by the checks of the answer.
             let proof = TransitionProof::peek(&item.proof)?;
             tx.put(
@@ -1175,20 +1214,127 @@ impl App {
                     seq: item.seq,
                 },
             )?;
-            self.note_entry_writer(&item.op, &mut tx).await?;
+            self.note_entry_writer(&item.op, tx).await?;
             let state = ClaimView::from_value(&proof.body().state).ok();
             if taken && state.is_some_and(|s| s.status == ClaimStatus::Settled) {
                 kept.keep_settled_proof(&proof);
             }
         }
-        Self::put_claim(&mut tx, claim_key, &kept, loss.as_ref())?;
+        Self::put_claim(tx, claim_key, &kept, loss.as_ref())?;
         // Any read of the claim is the read again a stub asked for (Dispatch wire 7.5).
-        tx.delete(&reread_key(claim_key))?;
-        self.commit(tx).await?;
-        Ok(ClaimLookup::Found {
-            read,
-            entries: answer.entries,
-        })
+        tx.delete(&reread_key(claim_key))
+    }
+
+    /// Read the claims of `claim_keys`, and every other claim this app keeps evidence of, in
+    /// few requests: from the pages of the list of claims (`GET /claims`, Dispatch wire
+    /// 7.4.8), then one by one what the list can't answer for. It is for an app that needs the
+    /// state of many claims at once, as after a restore (Dispatch spec 12.4 step 2).
+    ///
+    /// The map holds a lookup for each of those claims, and the app keeps what it learned, as
+    /// if [`Self::read_claim_with_evidence`] had read each. A tombstone is taken from the
+    /// list. A claim the list shows unfinished is read with `GET /claims/{claim_key}`, for its
+    /// entries; so is one the app keeps evidence of that the list doesn't show, to check that
+    /// the Dispatch may have deleted it. A claim of `claim_keys` that neither shows is
+    /// [`ClaimLookup::Absent`]. Nothing is kept of any other claim the list shows: it may be
+    /// another protocol's.
+    ///
+    /// Nothing is returned unless every page and claim was read. What was read before a
+    /// failure stays kept, and the next call starts again at the first page.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::read_claim`]; a rollback also for a page whose head contradicts the chain or
+    /// whose claims aren't in order; [`Refusal::NotNow`] for a page of another generation than
+    /// the one the app follows, or older than the page before it: call again.
+    pub async fn read_claims(
+        &mut self,
+        claim_keys: &[[u8; 32]],
+    ) -> Result<BTreeMap<[u8; 32], ClaimLookup>, AppError> {
+        Box::pin(self.read_claims_inner(claim_keys)).await
+    }
+
+    async fn read_claims_inner(
+        &mut self,
+        claim_keys: &[[u8; 32]],
+    ) -> Result<BTreeMap<[u8; 32], ClaimLookup>, AppError> {
+        self.ready_local().await?;
+        self.refuse_when_stopped()?;
+        let mut found: BTreeMap<_, _> = claim_keys
+            .iter()
+            .map(|claim_key| (*claim_key, ClaimLookup::Absent))
+            .collect();
+        // What is read one by one: the claims the app keeps evidence of, but for those the
+        // list shows finished, and the claims it shows unfinished.
+        let mut singly = BTreeSet::new();
+        for (rest, _) in self.reader().scan_raw(CLAIM_PREFIX).await? {
+            let claim_key = unb64_array::<32>(&rest)
+                .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+            singly.insert(claim_key);
+        }
+        if found.is_empty() && singly.is_empty() {
+            return Ok(found);
+        }
+        let mut before: Option<ClaimPage> = None;
+        loop {
+            let after = before.as_ref().and_then(|page| page.next);
+            let result = self.client.claims(after.as_ref(), None).await;
+            let page = self.take(result).await?;
+            let followed = page.head.generation == self.state.meta.generation;
+            if followed && let Err(alarm) = self.note_answer_head(page.head, &[]) {
+                return Err(self.raise(alarm).await);
+            }
+            let older = before
+                .as_ref()
+                .is_some_and(|before| page.head.seq < before.head.seq || page.seq < before.seq);
+            if !followed || older {
+                return Err(Refusal::NotNow(
+                    "a page of claims isn't of the state the ones before it are of".into(),
+                )
+                .into());
+            }
+            if let Err(reason) = check_claim_page(after, &page) {
+                let reason = reason.into();
+                return Err(self.raise(Alarm::Rollback { reason }).await);
+            }
+            let mut tx = self.tx()?;
+            for view in &page.claims {
+                let claim_key = view.claim_key;
+                if !found.contains_key(&claim_key) && !singly.contains(&claim_key) {
+                    continue;
+                }
+                if !view.tombstone {
+                    singly.insert(claim_key);
+                    continue;
+                }
+                singly.remove(&claim_key);
+                // One commit a page, but for a page whose claims don't fit one.
+                if tx.size() > crate::store::MAX_BATCH_BYTES / 2 {
+                    let full = std::mem::replace(&mut tx, self.tx()?);
+                    self.commit(full).await?;
+                }
+                // A tombstone has no entries (Dispatch wire 7.4.8).
+                let read = ClaimRead {
+                    view: view.clone(),
+                    entries: Vec::new(),
+                };
+                self.keep_claim_read(&claim_key, &read, &[], &mut tx)
+                    .await?;
+                let entries = Vec::new();
+                found.insert(claim_key, ClaimLookup::Found { read, entries });
+            }
+            if !tx.is_empty() {
+                self.commit(tx).await?;
+            }
+            if page.next.is_none() {
+                break;
+            }
+            before = Some(page);
+        }
+        for claim_key in singly {
+            let lookup = self.read_claim_inner(&claim_key).await?;
+            found.insert(claim_key, lookup);
+        }
+        Ok(found)
     }
 
     /// At the end of a read: read again the claims the app follows, after its feed showed
