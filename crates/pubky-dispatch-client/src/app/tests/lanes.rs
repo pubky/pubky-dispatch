@@ -39,10 +39,12 @@ struct Contact {
     silent: Arc<Silent>,
 }
 
-/// A Dispatch that never answers the requests to one of its routes, while one is set.
+/// A Dispatch that never answers the requests to one of its routes, or can't be reached for
+/// them, while one is set.
 struct Silent {
     inner: Arc<dyn Transport>,
     route: Mutex<Option<&'static str>>,
+    fails: Mutex<Option<&'static str>>,
 }
 
 impl Transport for Silent {
@@ -52,6 +54,9 @@ impl Transport for Silent {
             let route = path.rsplit('/').next().unwrap_or_default().to_owned();
             while *self.route.lock().unwrap() == Some(route.as_str()) {
                 tokio::task::yield_now().await;
+            }
+            if *self.fails.lock().unwrap() == Some(route.as_str()) {
+                return Err(TransportError::Timeout);
             }
             self.inner.send(request).await
         })
@@ -76,6 +81,7 @@ impl Contact {
         let silent = Arc::new(Silent {
             inner: dispatch.transport(),
             route: Mutex::default(),
+            fails: Mutex::default(),
         });
         s.router
             .add(origin, Arc::clone(&silent) as Arc<dyn Transport>);
@@ -619,28 +625,70 @@ async fn test_lanes_failed_read_marks_the_messages_it_was_for() {
     }
 }
 
-/// A try that finds its recipient still out of reach writes nothing and isn't counted.
+/// Whichever request a contact's servers leave unanswered, once a message is marked, a try that
+/// finds the contact still out of reach writes nothing and isn't counted: only a newer copy of
+/// its `identity.json` is kept, in one commit. No turn of a lane scans the store.
 #[tokio::test]
 async fn test_lanes_try_writes_nothing_while_the_contact_stays_out_of_reach() {
-    let s = Setup::new(false);
-    let store = Arc::new(FaultStore::new(
-        Arc::new(MemoryStore::new()),
-        StoreFault::None,
-    ));
-    let (mut app, _) = s.join_latent(store.clone()).await;
-    app.receive(None).await.unwrap();
-    let carol = identity("carol").public();
-    let ids = queue_to(&s, &mut app, &[carol]).await;
-    for first in [true, false, false] {
-        let (reads, commits) = (s.reads_of(&carol), store.commits());
+    for (answered, part) in FIRST_MESSAGE.into_iter().enumerate() {
+        let s = Setup::new(false);
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()),
+            StoreFault::None,
+        ));
+        let (mut app, _) = s.join_latent(store.clone()).await;
+        let carol = Contact::new(&s, "carol");
+        s.w.homeserver.set_down(answered == 0);
+        *carol.silent.fails.lock().unwrap() = Some(part);
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
         app.flush_outbox().await.unwrap();
-        assert_eq!(s.reads_of(&carol), reads + 1);
-        // The first try marks the message.
-        assert_eq!(store.commits() > commits, first);
-        assert_eq!(tries(&app, &ids).await, [1]);
-        app.flush_message(&ids[0]).await.unwrap();
-        assert_eq!(tries(&app, &ids).await, [1]);
+        for (aged, commits) in [(0, 0), (DOC_CACHE_MS, u64::from(answered > 0)), (0, 0)] {
+            s.w.clock.advance_ms(aged);
+            app.flush_outbox_apart().await.unwrap();
+            let (committed, scanned) = (store.commits(), store.scans());
+            drive(&mut app).await;
+            assert_eq!(store.commits() - committed, commits, "{part}");
+            assert_eq!(store.scans(), scanned, "{part}");
+            assert_eq!(tries(&app, &ids).await, [1], "{part}");
+            let left = app.outbox_delivery(&ids[0]).await.unwrap().unwrap();
+            assert!(left.unreached, "{part}");
+        }
     }
+}
+
+/// What a flush reads to note what is due doesn't grow with the messages queued, but for the
+/// one scan of them, and each lane reads what its own message needs.
+#[tokio::test]
+async fn test_lanes_flush_reads_the_outbox_once() {
+    let mut costs = Vec::new();
+    for contacts in [1, 47] {
+        let s = Setup::new(false);
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()),
+            StoreFault::None,
+        ));
+        let (mut app, _) = s.join_latent(store.clone()).await;
+        s.w.homeserver.set_down(true);
+        let to: Vec<_> = (0..contacts)
+            .map(|n| identity(&format!("contact {n}")).public())
+            .collect();
+        queue_to(&s, &mut app, &to).await;
+        app.flush_outbox().await.unwrap();
+        let counts = || (store.gets(), store.scans(), store.commits());
+        let before = counts();
+        app.flush_outbox_apart().await.unwrap();
+        let noted = counts();
+        assert_eq!(app.messages_to_send().len(), contacts);
+        drive(&mut app).await;
+        let tried = counts();
+        costs.push((
+            (noted.0 - before.0, noted.1 - before.1, noted.2 - before.2),
+            (tried.0 - noted.0, tried.1 - noted.1, tried.2 - noted.2),
+        ));
+    }
+    // Values read by key, scans and commits, first of the flush, then of the lanes.
+    let (flush, lane) = ((1, 5, 0), 17);
+    assert_eq!(costs, [(flush, (lane, 0, 0)), (flush, (47 * lane, 0, 0))]);
 }
 
 /// A lane sends nothing to an identity whose documents contradict each other, which it reads no

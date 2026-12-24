@@ -242,7 +242,8 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_its_message() {
 }
 
 /// A call about everything the app still has to send checks each queued message with its
-/// sent copy, whichever message is damaged.
+/// sent copy, whichever message is damaged. A flush apart checks the sent copy once it is the
+/// message's turn: it stops the messages to that recipient alone.
 #[tokio::test]
 async fn test_outbox_damaged_copy_is_refused_by_every_call_about_the_queue() {
     Box::pin(async {
@@ -263,6 +264,8 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_the_queue() {
                 Delivery::Queued { .. }
             ));
             p.bob.dispatch().lock().faults.clear();
+            // Whose Dispatches lack the own `identity.json` is noted then.
+            wallet.flush_outbox_apart().await.unwrap();
             let key = format!("{}/{msg_id}", if sent { "sent" } else { "out" });
             damage(&mut wallet, &key).await;
             let before = wallet.reader().scan_raw("").await.unwrap();
@@ -273,7 +276,14 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_the_queue() {
             assert_corrupt(wallet.held_messages("sample").await, &key);
             assert_corrupt(wallet.restore_held_messages("sample").await, &key);
             assert_corrupt(wallet.flush_outbox().await, &key);
-            assert_corrupt(wallet.flush_outbox_apart().await, &key);
+            if sent {
+                wallet.flush_outbox_apart().await.unwrap();
+                let work = wallet.work_due().remove(0);
+                assert_corrupt(wallet.peer_step(&work, None).await.map(drop), &key);
+                assert!(wallet.work_due().is_empty());
+            } else {
+                assert_corrupt(wallet.flush_outbox_apart().await, &key);
+            }
             let carol = p.carol.identity().public();
             assert_corrupt(wallet.withdraw_queued(&carol).await, &key);
 

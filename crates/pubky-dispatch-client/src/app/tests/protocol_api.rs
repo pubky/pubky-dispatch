@@ -5574,81 +5574,50 @@ async fn test_outbox_first_send_retry_reopen_and_restore_keep_replay_deadline() 
     assert_eq!(unknown(&restored.take_events(), &msg_id), 1);
 }
 
-/// If the pre-transport hold fires right after `envelope_sent` and its replay deadline are
-/// committed, no transport call follows and the rollback restores the prior deadline.
+/// The first append leaves with `envelope_sent` and the replay deadline committed together. A
+/// hold found later keeps both: the message may have arrived, and withdrawn it is told so.
 #[tokio::test]
-async fn test_outbox_first_send_pre_transport_hold_restores_replay_deadline() {
+async fn test_outbox_first_send_commits_its_replay_deadline_before_transport() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let store = Arc::new(MemoryStore::new());
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::clone(&store) as Arc<dyn StateStore>,
-        )
-        .await;
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
     let mut shop = p.join(&p.bob, "shop", &protocol).await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
     let msg_id = wallet.queue_signed(signed).await.unwrap();
-    assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
-        None
-    );
     let try_at = START + 3 * DAY_MS;
     p.clock.set_ms(try_at);
-    let ns = crate::store::client_namespace(&wallet.app_id());
-    let store_for_check = Arc::clone(&store);
-    let observed_deadline: Arc<Mutex<Option<Option<u64>>>> = Arc::new(Mutex::new(None));
-    let observed_for_check = Arc::clone(&observed_deadline);
-    *protocol.delivery_check.lock().unwrap() = Some(Arc::new(move |delivery| {
-        let key = format!("out/{}", delivery.message().msg_id);
-        let sent = store_for_check
-            .get(&ns, key.as_bytes())
+    let deadline = try_at - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS;
+    wallet.flush_message_apart(&msg_id).await.unwrap();
+    let work = wallet.work_due().remove(0);
+    let mut ask = wallet.peer_step(&work, None).await.unwrap().unwrap();
+    let is_marked = |item| serde_json::to_value(item).unwrap()["envelope_sent"] == json!(true);
+    // The own `identity.json`, the directory and the append follow the read of bob's.
+    for sent in [false, false, true] {
+        let answer = ask.ask().await;
+        ask = wallet
+            .peer_step(&work, Some(answer))
+            .await
             .unwrap()
-            .and_then(|bytes| crate::app::state::decode::<Value>(&bytes).ok())
-            .is_some_and(|item| {
-                let sent = item["envelope_sent"].as_bool() == Some(true);
-                if sent {
-                    *observed_for_check.lock().unwrap() = Some(item["replay_until_ms"].as_u64());
-                }
-                sent
-            });
-        Ok(!sent)
-    }));
+            .unwrap();
+        let record = wallet.outbox_record(&msg_id).await.unwrap();
+        assert_eq!(record.replay_until_ms(), sent.then_some(deadline));
+        assert_eq!(is_marked(record), sent);
+    }
+    drop(ask);
+    *protocol.delivery_check.lock().unwrap() = Some(Arc::new(|_| Ok(false)));
     let delivery = wallet.flush_message(&msg_id).await.unwrap();
     assert!(
         matches!(delivery, Some(Delivery::Queued { .. })),
         "{delivery:?}"
     );
-    assert_eq!(
-        *observed_deadline.lock().unwrap(),
-        Some(Some(try_at - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS)),
-        "envelope_sent and replay_until_ms commit together before transport"
-    );
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0);
-    assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
-        None,
-        "pre-transport rollback restores the previous deadline"
-    );
-    *protocol.delivery_check.lock().unwrap() = None;
+    let record = wallet.outbox_record(&msg_id).await.unwrap();
+    assert_eq!(record.replay_until_ms(), Some(deadline));
     wallet.take_events();
     assert!(wallet.withdraw_message("sample", &msg_id).await.unwrap());
-    let events = wallet.take_events();
-    assert_eq!(undelivered(&events, &msg_id), vec![false]);
-    assert_eq!(unknown(&events, &msg_id), 0);
+    assert_eq!(unknown(&wallet.take_events(), &msg_id), 1);
 }
 
 /// If a lost-answer first send is accepted as a fresh entry on a later retry, the sent copy

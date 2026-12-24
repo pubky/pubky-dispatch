@@ -1792,8 +1792,32 @@ pub(crate) async fn kept_message_owed(
 
 impl App {
     async fn read_outbox(&self, msg_id: &str) -> Result<Option<OutboxItem>, AppError> {
-        self.check_message(msg_id).await?;
-        self.reader().get(&out_key(msg_id)).await
+        let kept = super::batch::kept_queued(&self.reader()).await?;
+        self.read_row(msg_id, &kept).await
+    }
+
+    /// The outbox record of `msg_id`, checked against its sent copy and those among `kept`,
+    /// what the kept batches queue. A turn of a lane goes without them: they were checked when
+    /// the message was queued, and are again before a kept batch is used
+    /// ([`App::kept_batches`]).
+    async fn read_row(
+        &self,
+        msg_id: &str,
+        kept: &[OutboxItem],
+    ) -> Result<Option<OutboxItem>, AppError> {
+        let (reader, meta, cert) = (self.reader(), &self.state.meta, &self.state.cert);
+        let item = reader.get::<OutboxItem>(&out_key(msg_id)).await?;
+        let mut copies = BTreeMap::new();
+        if let Some(item) = &item {
+            check_queued_copy(msg_id.to_owned(), item, meta, cert, &mut copies)?;
+        }
+        if let Some(sent) = reader.get::<SentStored>(&sent_key(msg_id)).await? {
+            check_sent_copy(msg_id.to_owned(), sent, meta, cert, &mut copies)?;
+        }
+        for kept in kept.iter().filter(|kept| kept.msg_id == msg_id) {
+            check_queued_copy(msg_id.to_owned(), kept, meta, cert, &mut copies)?;
+        }
+        Ok(item)
     }
 
     async fn read_sent(&self, msg_id: &str) -> Result<Option<SentStored>, AppError> {
@@ -2808,7 +2832,7 @@ impl App {
     /// Note that `msg_id` is to be sent now. Returns its recipient, `None` when it isn't tried:
     /// the outbox owes no delivery of it, it is held, or it is too old, which ends it here.
     async fn note_message(&mut self, msg_id: &str) -> Result<Option<[u8; 32]>, AppError> {
-        let item = self.read_outbox(msg_id).await?;
+        let item = self.read_row(msg_id, &[]).await?;
         let Some(item) = item.filter(OutboxItem::delivery_pending) else {
             return Ok(None);
         };
@@ -3128,7 +3152,6 @@ impl App {
     async fn note_outbox(&mut self) -> Result<Vec<String>, AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
-        self.check_queued().await?;
         self.lanes.asked_to_send();
         // One kept batch goes first, as before any write: a message whose reply grant is in
         // it, or that it would queue, goes with this flush, and one past its answer window gets
@@ -3141,12 +3164,18 @@ impl App {
                 Ok(_) => {}
             }
         }
+        // The one read of the outbox: each lane reads the record of a message again, with its
+        // other copies, once it is its turn.
+        let mut items = Vec::new();
+        for (msg_id, item) in self.reader().scan::<OutboxItem>(OUT_PREFIX).await? {
+            let (meta, cert) = (&self.state.meta, &self.state.cert);
+            check_queued_copy(msg_id, &item, meta, cert, &mut BTreeMap::new())?;
+            items.push(item);
+        }
+        items.sort_by_cached_key(OutboxItem::place);
         self.note_owed_identities().await?;
         let cutoff = self.now().saturating_sub(SENT_RETENTION_MS);
         let mut msg_ids = Vec::new();
-        let items = self.reader().scan::<OutboxItem>(OUT_PREFIX).await?;
-        let mut items: Vec<_> = items.into_iter().map(|(_, item)| item).collect();
-        items.sort_by_cached_key(OutboxItem::place);
         for item in items {
             match &item.failed {
                 // Forgotten, plaintext and all, after the retention of sent messages.
@@ -3204,13 +3233,11 @@ impl App {
     fn rests(&self, item: &OutboxItem) -> bool {
         let now = self.now();
         let last = self.refused.get(&item.msg_id).map(|(_, at)| *at);
-        let deadline = item.replay_until_ms;
-        deadline.is_none_or(|deadline| self.kept_window_now() <= deadline)
+        !self.is_too_old(item)
             && last.is_some_and(|last| is_within(now, last, UNDELIVERABLE_RETRY_MS))
-            && item.undeliverable_ms.is_some_and(|since| {
-                !is_within(now, since, UNDELIVERABLE_QUICK_MS)
-                    && is_within(now, since, UNDELIVERABLE_MAX_MS)
-            })
+            && item
+                .undeliverable_ms
+                .is_some_and(|since| !is_within(now, since, UNDELIVERABLE_QUICK_MS))
     }
 
     /// Note that a message was refused as not admitted or not current at `now`.
@@ -3232,7 +3259,7 @@ impl App {
         let refused = self.refused.iter().filter(|(_, (to, _))| to == peer);
         let msg_ids: Vec<String> = refused.map(|(msg_id, _)| msg_id.clone()).collect();
         for msg_id in msg_ids {
-            let item = self.read_outbox(&msg_id).await?;
+            let item = self.read_row(&msg_id, &[]).await?;
             if let Some(item) = item.filter(|item| item.delivery_pending() && self.rests(item)) {
                 self.lanes
                     .message_due(item.to, item.place(), item.unreached);
@@ -3312,7 +3339,7 @@ impl App {
     ) -> Result<Step, AppError> {
         let failed = lane.failed.take();
         let appended = lane.appended.take().map(|appended| *appended);
-        let item = self.read_outbox(&trying.msg_id).await?;
+        let item = self.read_row(&trying.msg_id, &[]).await?;
         let Some(mut item) = item.filter(OutboxItem::delivery_pending) else {
             return Ok(Step::Over);
         };
@@ -3327,7 +3354,10 @@ impl App {
         // A delivery to a counterparty the host holds, of a message it holds, or one its
         // protocol holds back, isn't tried, a first one or a re-send ([`App::hold_queued`],
         // [`App::hold_message`], [`super::Protocol::may_send`]). Its replay deadline and the
-        // firm bound of an undeliverable one still run.
+        // firm bound of an undeliverable one still run. Nothing else goes on with the app until
+        // the turn ends, so the try asks again only after a request it made itself to the own
+        // Dispatch whose answer can change that: a batch, the records the protocol judges by, or
+        // an append.
         let held = self.delivery_waits(&item).await?;
         if self.is_too_old(&item) {
             self.give_up_outbox(item).await?;
@@ -3822,19 +3852,22 @@ impl App {
         // batch goes first and the holds are read again after it: the entry and the
         // delivery go by this one decision, with nothing kept settled after it.
         let mut settled = Ok(());
-        if item.grant_reply && self.reply_grant_owed(&item.to).await? {
+        let owed = item.grant_reply && self.reply_grant_owed(&item.to).await?;
+        if owed {
             if let Some(why) = &self.lanes.own_silent {
                 return Ok(Some(Tried::Queued(why.clone())));
             }
-            settled = self
-                .resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None)
-                .await
-                .map(drop);
-            if matches!(&settled, Err(error) if is_local(error)) {
-                return settled.map(|()| None);
-            }
-            if self.delivery_waits(item).await? {
-                return Ok(Some(Tried::Held));
+            if self.kept_ahead().await?.is_some() {
+                settled = self
+                    .resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None)
+                    .await
+                    .map(drop);
+                if matches!(&settled, Err(error) if is_local(error)) {
+                    return settled.map(|()| None);
+                }
+                if self.delivery_waits(item).await? {
+                    return Ok(Some(Tried::Held));
+                }
             }
         }
         if item.grant_reply {
@@ -3852,7 +3885,8 @@ impl App {
             }
         }
         self.save_item(item).await?;
-        Ok(None)
+        let waits = owed && self.delivery_waits(item).await?;
+        Ok(waits.then_some(Tried::Held))
     }
 
     /// A request of the try to the recipient's Dispatch failed. One that presented the
@@ -3940,32 +3974,19 @@ impl App {
         let Some(sealed) = item.sealed.clone() else {
             return Ok(Tried::Queued("not sealed".into()));
         };
-        // Sealing and the reply grant may write state. The owning protocol checks the
-        // resulting state before each actual append, including every retry, for both own and
-        // peer recipients.
         if let Some(stopped) = self.before_append(item, enforce_deadline).await? {
             return Ok(stopped);
         }
-        // A prepared envelope can be held or withdrawn before its first attempt.
         // Commit possible delivery and its replay deadline (anchored at this first
         // possible send unless the item already carries one) immediately before the
         // first transport call, so a crash or lost answer can neither be reported as
         // definite non-delivery nor outlive the duplicate window (Dispatch spec 11).
         if !item.envelope_sent {
-            let previous_deadline = item.replay_until_ms;
             if item.replay_until_ms.is_none() {
                 item.replay_until_ms = Some(replay_deadline(self.now()));
             }
             item.envelope_sent = true;
             self.save_item(item).await?;
-            if self.delivery_waits(item).await? {
-                // No transport call followed this new mark. Restore the known
-                // non-delivery and any earlier deadline before exposing the stopped
-                // item to another caller.
-                item.envelope_sent = false;
-                item.replay_until_ms = previous_deadline;
-                return Ok(Tried::Held);
-            }
         }
         // Persisting the possible send may also have used the remaining window.
         if enforce_deadline && let Some(stopped) = self.replay_deadline_decision(item, None) {
@@ -3997,6 +4018,9 @@ impl App {
                     // Keep the first authenticated response before another decision;
                     // a withheld timestamp retry is not a failed or accepted delivery.
                     self.keep_observations().await?;
+                    if self.delivery_waits(item).await? {
+                        return Ok(Tried::Held);
+                    }
                     if let Some(stopped) = self.before_append(item, enforce_deadline).await? {
                         return Ok(stopped);
                     }
@@ -4231,7 +4255,7 @@ impl App {
         item: &OutboxItem,
         enforce_deadline: bool,
     ) -> Result<Option<Tried>, AppError> {
-        let decision = self.append_decision(item).await?;
+        let decision = self.judge_append(item).await?;
         if enforce_deadline {
             Ok(self.replay_deadline_decision(item, decision))
         } else {
@@ -4239,12 +4263,11 @@ impl App {
         }
     }
 
-    /// Read only this message owner's registered policies and keep their observations
-    /// in this attempt. A retry, including the signed timestamp retry, starts here anew.
-    async fn append_decision(&mut self, item: &OutboxItem) -> Result<Option<Tried>, AppError> {
-        if self.delivery_waits(item).await? {
-            return Ok(Some(Tried::Held));
-        }
+    /// What the protocol of `item` says of the append by the records it names, read now
+    /// ([`super::Protocol::append_records`]). Read only this message owner's registered
+    /// policies and keep their observations in this attempt. A retry, including the signed
+    /// timestamp retry, starts here anew.
+    async fn judge_append(&mut self, item: &OutboxItem) -> Result<Option<Tried>, AppError> {
         let Some(owner) = self.protocols.of_kind(&item.kind).cloned() else {
             return Ok(None);
         };
