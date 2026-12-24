@@ -125,9 +125,22 @@ async fn test_leave_with_an_expired_certificate_ends_here() {
     }
 }
 
-/// The signer renewed the app's certificate, and the app didn't take it yet: the service
-/// refuses the app for the record that still carries the old one, and the App ID stays listed
-/// under the new one.
+/// The signer renewed the app's certificate with the same keys, and the app didn't take it yet:
+/// the service takes its leave all the same.
+#[tokio::test]
+async fn test_leave_before_a_renewal_is_taken_is_done() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    w.clock.advance_ms(HOUR);
+    let renewed = renew_listed(&w, &app);
+    assert_ne!(renewed.hash(), app.cert().hash());
+    assert_eq!(app.leave(now()).await, Ok(LeaveReport::Done));
+    assert!(w.dispatch.app(&app.app_id()).departed);
+    assert_ended(&w, app, LeaveReport::Done).await;
+}
+
+/// The service refuses the app as not current, and `identity.json` lists it with another
+/// certificate than the one it holds: the App ID stays in use under that one.
 #[tokio::test]
 async fn test_leave_under_a_replaced_certificate_ends_here() {
     for mode in [now(), LeaveMode::TwoStep] {
@@ -151,8 +164,9 @@ async fn test_leave_under_a_replaced_certificate_ends_here() {
     }
 }
 
-/// The app took its renewed certificate and couldn't deliver its record under it: the
-/// service refuses it for the record it still holds, not because the app is out.
+/// The app took its renewed certificate and couldn't deliver its record under it. A refusal
+/// as not current may then be for the record the service still holds, so it doesn't show that
+/// the app is out.
 #[tokio::test]
 async fn test_leave_before_the_renewed_record_is_delivered_ends_here() {
     let w = World::new();

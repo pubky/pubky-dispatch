@@ -5417,9 +5417,9 @@ impl App {
     /// list it, or lists the certificate it holds although the service, past the request's
     /// checks, answered that it isn't current, which says revoked or departed, as after a
     /// leave whose answer was lost (Dispatch wire 7.2 "Where an own app gets `403
-    /// not_current`"). After any other refusal the App ID may stay in use: under a renewed
-    /// certificate the app didn't take or whose record it still owes the service, under an
-    /// expired one, or at a service that holds no record of the app yet. A document that
+    /// not_current`"). After any other refusal the App ID may stay in use: under another
+    /// certificate than the one the app holds, with a record it still owes the service, under
+    /// an expired certificate, or at a service that holds no record of the app yet. A document that
     /// can't be read shows nothing either.
     async fn out_already(&mut self, code: ErrorCode) -> Result<bool, AppError> {
         let me = self.state.meta.app_id;
