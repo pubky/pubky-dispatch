@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use ed25519_dalek::SigningKey;
 use pubky_dispatch_core::admission::PeerReason;
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::ops::{OpKind, Position};
 use pubky_dispatch_core::records::{
@@ -2540,6 +2541,58 @@ async fn test_flush_outbox_reads_no_recipient_it_wont_send_to() {
     s.router.add(ORIGIN, Arc::new(down) as Arc<dyn Transport>);
     app.flush_outbox().await.unwrap();
     assert_eq!([carol, dave].map(|p| s.reads_of(&p)), [0, 1]);
+}
+
+/// Loaded again, the app looks at its own entry once before it looks up the four recipients of a
+/// flush, not once for each. When its Dispatch is silent it looks up nobody, and the look and
+/// the first message's own spend the time budget. When the Dispatch shows nothing of the app,
+/// it looks them up, and each try looks at the entry again.
+#[tokio::test]
+async fn test_flush_outbox_looks_at_the_own_entry_once_before_its_lookups() {
+    for silent in [true, false] {
+        let s = Setup::new(false);
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+        let (mut app, _) = s.join_latent(Arc::clone(&store)).await;
+        let to = ["carol", "dave", "erin", "frank"].map(|name| identity(name).public());
+        let ids = queue_to(&s, &mut app, &to).await;
+        // Their reply grants are written now, so a later try asks for its delivery alone.
+        app.flush_outbox().await.unwrap();
+        drop(app);
+        let (mut app, _) = s.load_latent(store).await;
+        if silent {
+            let silent = SlowFailing {
+                clock: Arc::clone(&s.w.clock),
+                ms: crate::app::DEFAULT_CALL_BUDGET_MS / 2,
+            };
+            s.router.add(ORIGIN, Arc::new(silent) as Arc<dyn Transport>);
+        } else {
+            for _ in 0..8 {
+                s.w.dispatch.fail_next(Fault::Error {
+                    path: "directory".into(),
+                    code: ErrorCode::NotCurrent,
+                    current: Value::Null,
+                });
+            }
+        }
+        let (requests, started) = (s.router.log().len(), s.w.clock.now_ms());
+        let report = app.flush_outbox().await.unwrap();
+        let looks = s.sent_since(requests);
+        let looks = looks
+            .iter()
+            .filter(|line| line.contains("directory"))
+            .count();
+        let waited = s.w.clock.now_ms() - started;
+        if silent {
+            assert_eq!((looks, waited), (2, crate::app::DEFAULT_CALL_BUDGET_MS));
+            assert_eq!(to.map(|pubky| s.reads_of(&pubky)), [1; 4]);
+            assert_eq!(tries(&app, &ids).await, [2, 1, 1, 1]);
+        } else {
+            assert_eq!((looks, waited), (1 + ids.len(), 0));
+            assert_eq!(to.map(|pubky| s.reads_of(&pubky)), [2; 4]);
+            assert_eq!(tries(&app, &ids).await, [2; 4]);
+        }
+        assert_eq!(report.more, silent);
+    }
 }
 
 /// A flush dropped midway leaves nothing behind: the next call reads a recipient it couldn't.

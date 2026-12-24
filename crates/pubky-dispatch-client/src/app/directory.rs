@@ -685,28 +685,37 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            self.lookup_due(recipient).await
+            Ok(self.lookups_due([*recipient].into()).await?.pop())
         })
         .await
     }
 
-    async fn lookup_due(&mut self, pubky: &[u8; 32]) -> Result<Option<RecipientLookup>, AppError> {
-        let asked = self.just_looked_up(pubky, self.now()).is_some();
-        if asked || !self.read_is_due(pubky).await? {
-            return Ok(None);
+    /// The lookups of those of `recipients` a send would read now.
+    async fn lookups_due(
+        &mut self,
+        recipients: BTreeSet<[u8; 32]>,
+    ) -> Result<Vec<RecipientLookup>, AppError> {
+        let mut due = Vec::new();
+        for pubky in recipients {
+            let asked = self.just_looked_up(&pubky, self.now()).is_some();
+            if !asked && self.read_is_due(&pubky).await? {
+                due.push(RecipientLookup {
+                    homeserver: Arc::clone(&self.env.homeserver),
+                    clock: Arc::clone(&self.env.clock),
+                    pubky,
+                });
+            }
         }
-        // A try looks at the own entry before it reads the recipient's document, and goes no
-        // further when that fails.
+        if due.is_empty() {
+            return Ok(due);
+        }
+        // A try looks at the own entry before it reads its recipient's document, and goes no
+        // further when that fails. One look stands for all of them.
         match self.check_own_key().await {
-            Ok(_) => {}
-            Err(error) if super::send::is_local(&error) => return Err(error),
-            Err(_) => return Ok(None),
+            Ok(_) => Ok(due),
+            Err(error) if super::send::is_local(&error) => Err(error),
+            Err(_) => Ok(Vec::new()),
         }
-        Ok(Some(RecipientLookup {
-            homeserver: Arc::clone(&self.env.homeserver),
-            clock: Arc::clone(&self.env.clock),
-            pubky: *pubky,
-        }))
     }
 
     /// Take what a [`RecipientLookup`] read, however long ago and whatever the app did since:
@@ -787,10 +796,7 @@ impl App {
         recipients: BTreeSet<[u8; 32]>,
         budget: &mut super::CallBudget,
     ) -> Result<Vec<LookedUpRecipient>, AppError> {
-        let mut lookups = Vec::new();
-        for pubky in recipients {
-            lookups.extend(self.lookup_due(&pubky).await?);
-        }
+        let lookups = self.lookups_due(recipients).await?;
         let started = self.now();
         let reads = lookups.into_iter().map(RecipientLookup::read);
         let copies = futures_util::future::join_all(reads).await;
