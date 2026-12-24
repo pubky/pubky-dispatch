@@ -201,7 +201,7 @@ pub(crate) fn put_list_due(tx: &mut Tx, due: &ListDue) -> Result<(), AppError> {
 /// ([`App::receive`]): a listing that needs more goes on at the next read from the page
 /// it reached, and the read stops before any entry meanwhile (Dispatch spec 8.2, wire
 /// 7.4.4).
-pub const LISTING_PAGES_PER_READ: u32 = 4;
+pub const LISTING_PAGES_PER_READ: u32 = 8;
 
 /// What one call of [`App::list_collection`] took.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
