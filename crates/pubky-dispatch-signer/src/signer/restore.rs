@@ -1102,6 +1102,7 @@ impl Signer {
             flow: None,
             unsure: false,
             restores_next: false,
+            conflict_judged: false,
             left: super::RunDue::default(),
             run: std::sync::Arc::default(),
         })

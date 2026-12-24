@@ -279,6 +279,54 @@ impl ConditionState for Before<'_> {
     }
 }
 
+fn undecoded() -> Answer {
+    bad(
+        ErrorCode::BadRequest,
+        "the query doesn't decode",
+        json!(null),
+    )
+}
+
+/// The `after` and `limit` of a list (Dispatch wire 7.4.8, 7.4.9), as the service reads them
+/// (`crates/pubky-dispatch/src/service/records.rs`, `PageQuery::parse`).
+fn page_params(params: &BTreeMap<String, String>) -> Result<(Option<[u8; 32]>, usize), Answer> {
+    let after = params
+        .get("after")
+        .map(|text| unb64_array::<32>(text))
+        .transpose()
+        .map_err(|_| bad(ErrorCode::BadRequest, "after", json!(null)))?;
+    let limit = match params.get("limit") {
+        None => 1000,
+        Some(text) => match text.parse::<usize>() {
+            Ok(value @ 1..=1000)
+                if text.len() <= 16 && text.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                value
+            }
+            _ => return Err(bad(ErrorCode::BadRequest, "limit", json!(null))),
+        },
+    };
+    Ok((after, limit))
+}
+
+/// The page of `listed`, views in order with their keys' texts, and its `next`: `limit`, or
+/// the byte budget, ends it; its first view is shown whatever its size.
+fn cut_page(listed: Vec<(String, Value)>, limit: usize, budget: usize) -> (Vec<Value>, Value) {
+    let mut views = Vec::new();
+    let mut bytes = 0usize;
+    let mut last = None;
+    for (key, view) in listed {
+        let size = view.to_string().len();
+        if views.len() >= limit || (!views.is_empty() && bytes.saturating_add(size) > budget) {
+            return (views, json!(last));
+        }
+        bytes = bytes.saturating_add(size);
+        views.push(view);
+        last = Some(key);
+    }
+    (views, json!(null))
+}
+
 /// A record's view, as `GET /records` returns it (Dispatch wire 7.4.9): its `cert` is the one
 /// the write was checked against, or for a record held without it, the one the writer's
 /// record carries.
@@ -1079,9 +1127,14 @@ impl Inner {
             ("GET", r) if r.starts_with("records/") => {
                 self.record_answer(caller, r.trim_start_matches("records/"))
             }
-            ("GET", r) if r.starts_with("claims/") => {
-                // Only an own app holding `claims.read`, before the key is read
-                // (`crates/pubky-dispatch/src/service/claims.rs`, `get_claim`).
+            ("GET", r) if r == "claims" || r.starts_with("claims/") => {
+                // The query is read before the caller is, as `list_records` says; then only an
+                // own app holding `claims.read`, before the key or the page is read
+                // (`crates/pubky-dispatch/src/service/claims.rs`, `check_reader`).
+                let params = parse_query(query);
+                if r == "claims" && params.is_none() {
+                    return Some(undecoded());
+                }
                 let reads = caller
                     .and_then(|app| self.checked_cert(&app))
                     .is_some_and(|cert| cert.has_permission(Permission::ClaimsRead));
@@ -1089,6 +1142,9 @@ impl Inner {
                     return Some(permission_missing(
                         "7.4.8: reading claims needs claims.read",
                     ));
+                }
+                if r == "claims" {
+                    return Some(self.list_claims(&params.unwrap_or_default()));
                 }
                 match unb64_array::<32>(r.trim_start_matches("claims/")) {
                     Ok(claim_key) => self.claim_answer(&claim_key),
@@ -1153,41 +1209,25 @@ impl Inner {
         // The query is read before the caller is: percent-decoded, a parameter given twice
         // refused (`crates/pubky-dispatch/src/http/route.rs`, `parse_query`; Dispatch wire 7.1).
         let Some(params) = parse_query(query) else {
-            return bad(
-                ErrorCode::BadRequest,
-                "the query doesn't decode",
-                json!(null),
-            );
+            return undecoded();
         };
         let cert = match self.record_reader(caller) {
             Ok(cert) => cert,
             Err(refused) => return refused,
         };
-        let param = |name: &str| params.get(name).map(String::as_str);
-        let Some(collection) = param("collection") else {
+        let Some(collection) = params.get("collection") else {
             return bad(ErrorCode::BadRequest, "collection is required", json!(null));
         };
         let Ok(collection) = unb64_array::<32>(collection) else {
             return bad(ErrorCode::BadRequest, "collection", json!(null));
         };
+        let (after, limit) = match page_params(&params) {
+            Ok(page) => page,
+            Err(refused) => return refused,
+        };
         // A key has one text (Dispatch wire 1.2): the one given, read, is what keys compare
         // with, as unpadded base64url text in ASCII order.
-        let after = match param("after").map(unb64_array::<32>) {
-            None => None,
-            Some(Ok(key)) => Some(b64(&key)),
-            Some(Err(_)) => return bad(ErrorCode::BadRequest, "after", json!(null)),
-        };
-        let limit = match param("limit") {
-            None => 1000,
-            Some(text) => match text.parse::<usize>() {
-                Ok(value @ 1..=1000)
-                    if text.len() <= 16 && text.bytes().all(|b| b.is_ascii_digit()) =>
-                {
-                    value
-                }
-                _ => return bad(ErrorCode::BadRequest, "limit", json!(null)),
-            },
-        };
+        let after = after.map(|key| b64(&key));
         // Ordered by the base64url text of their keys, after `after` (Dispatch wire 7.4.9).
         let mut listed: Vec<(String, Value)> = self
             .shared
@@ -1212,24 +1252,7 @@ impl Inner {
             .filter(|(key, _)| after.as_ref().is_none_or(|after| key > after))
             .collect();
         listed.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut views = Vec::new();
-        let mut bytes = 0usize;
-        let mut last = None;
-        let mut more = false;
-        for (key, view) in listed {
-            let size = view.to_string().len();
-            // `limit`, or the byte budget, ends the page; its first view is shown whatever
-            // its size.
-            if views.len() >= limit
-                || (!views.is_empty() && bytes.saturating_add(size) > self.max_page_bytes)
-            {
-                more = true;
-                break;
-            }
-            bytes = bytes.saturating_add(size);
-            views.push(view);
-            last = Some(key);
-        }
+        let (views, next) = cut_page(listed, limit, self.max_page_bytes);
         self.shared.listings += 1;
         let next = match self.shared.alternate_next {
             Some((a, b)) if self.shared.listings <= 50 => {
@@ -1239,12 +1262,35 @@ impl Inner {
                     &b
                 }))
             }
-            _ if more => json!(last),
-            _ => json!(null),
+            _ => next,
         };
         (
             200,
             json!({ "records": views, "seq": self.seq, "next": next }),
+        )
+    }
+
+    /// `GET /claims?after=&limit=` (Dispatch wire 7.4.8), for a caller that may read claims:
+    /// ordered by key, without the claims that are due.
+    fn list_claims(&mut self, params: &BTreeMap<String, String>) -> Answer {
+        let (after, limit) = match page_params(params) {
+            Ok(page) => page,
+            Err(refused) => return refused,
+        };
+        let now = self.now();
+        let current = |app: &[u8; 16]| self.app_current(&self.apps, app);
+        let listed = self
+            .shared
+            .claims
+            .iter()
+            .filter(|(key, _)| after.is_none_or(|after| **key > after))
+            .filter(|(_, claim)| !claim.deletable(now, MAX_CLAIM_AGE_MS))
+            .map(|(key, claim)| (b64(key), claim.view(key, now, &current).to_value()))
+            .collect();
+        let (views, next) = cut_page(listed, limit, self.max_page_bytes);
+        (
+            200,
+            json!({ "claims": views, "seq": self.seq, "next": next }),
         )
     }
 

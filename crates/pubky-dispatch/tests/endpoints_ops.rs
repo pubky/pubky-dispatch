@@ -1383,6 +1383,230 @@ async fn test_claims_deletion_is_bounded_and_kept() {
     replay.db.drop_database().await.expect("drop");
 }
 
+/// `GET /claims` with `query`, as the wallet at `at`.
+async fn list_claims(replay: &Replay, query: &str, at: &str) -> (u16, Value) {
+    let keys = vectors("keys.json");
+    let path = format!("/v1/{}/claims{query}", alice_id());
+    let request = app_request(app(&keys, "wallet"), "GET", &path, Vec::new(), ms(at));
+    let (status, body, head) = answer_of(replay.service.handle(request).await);
+    assert!(head.is_some(), "{query}: {body}");
+    (status, body)
+}
+
+/// The first byte of each key of a page of claims.
+fn listed_keys(page: &Value) -> Vec<u8> {
+    let claims = page["claims"].as_array().expect("claims");
+    claims
+        .iter()
+        .map(|claim| {
+            let key = claim["claim_key"].as_str().expect("key");
+            pubky_dispatch_core::enc::unb64_array::<32>(key).expect("key")[0]
+        })
+        .collect()
+}
+
+/// Claims whose keys order by their bytes as here, and not so by their text: open, done,
+/// failed, open, done, failed.
+const LISTED: [u8; 6] = [1, 7, 100, 200, 250, 255];
+
+async fn write_listed(replay: &Replay) {
+    let deadline = Some(ms(AT) + 60_000);
+    for (n, key) in (0u8..).zip(LISTED) {
+        let mut entries = vec![claim_at(key, ClaimType::Attempt, 0, deadline)];
+        match n % 3 {
+            0 => {}
+            1 => entries.push(claim_at(key, ClaimType::Done, 1, None)),
+            _ => entries.push(claim_at(key, ClaimType::Failed, 1, None)),
+        }
+        let ops = wallet_batch(40 + n, 1, entries);
+        let (status, body) = post_app(replay, "wallet", &ops, None, AT).await;
+        assert_eq!(status, 200, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn test_claims_list_shows_what_single_reads_show_in_key_order() {
+    let Some(replay) = registered(Limits::default(), false).await else {
+        return;
+    };
+    let empty = list_claims(&replay, "", AT).await;
+    assert_eq!((empty.0, listed_keys(&empty.1)), (200, Vec::new()));
+    assert_eq!(empty.1["next"], Value::Null);
+    write_listed(&replay).await;
+    // Another account's claims at the same service.
+    let bob = serve_bob(&replay).await;
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    let copied = sqlx::query(
+        "INSERT INTO claims (account_id, claim_key, state, creator, tombstone, open_owners) \
+         SELECT $2, decode(repeat('03', 32), 'hex'), state, creator, tombstone, open_owners \
+         FROM claims WHERE account_id = $1 AND tombstone LIMIT 1",
+    )
+    .bind(alice_id())
+    .bind(bob)
+    .execute(&mut conn)
+    .await
+    .expect("bob's claim");
+    assert_eq!(copied.rows_affected(), 1);
+    conn.close().await.expect("close");
+
+    let (status, page) = list_claims(&replay, "", AT).await;
+    assert_eq!((status, listed_keys(&page)), (200, LISTED.to_vec()));
+    assert_eq!(page["next"], Value::Null);
+    assert_eq!(page["seq"].as_u64(), Some(last_seq(&replay).await));
+    let keys = vectors("keys.json");
+    let mut tombstones = 0;
+    for claim in page["claims"].as_array().expect("claims") {
+        let key = claim["claim_key"].as_str().expect("key");
+        let path = format!("/v1/{}/claims/{key}", alice_id());
+        let request = app_request(app(&keys, "wallet"), "GET", &path, Vec::new(), ms(AT));
+        let (status, single, _) = answer_of(replay.service.handle(request).await);
+        assert_eq!((status, &single["claim"]), (200, claim));
+        tombstones += usize::from(claim["tombstone"] == true);
+    }
+    assert_eq!(tombstones, 2);
+    replay.db.drop_database().await.expect("drop");
+}
+
+/// The newest `seq` of alice's chain.
+async fn last_seq(replay: &Replay) -> u64 {
+    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("conn");
+    let seq: i64 = sqlx::query_scalar("SELECT last_seq FROM accounts WHERE id = $1")
+        .bind(alice_id())
+        .fetch_one(&mut conn)
+        .await
+        .expect("seq");
+    conn.close().await.expect("close");
+    u64::try_from(seq).expect("seq")
+}
+
+#[tokio::test]
+async fn test_claims_list_pages_end_at_the_limit_or_the_byte_budget() {
+    let Some(replay) = registered(Limits::default(), false).await else {
+        return;
+    };
+    write_listed(&replay).await;
+    let after = |key: u8| format!("after={}", pubky_dispatch_core::enc::b64(&[key; 32]));
+    // `after` is exclusive, and needn't be a claim's key; a page with nothing after it has no
+    // `next`.
+    for (query, keys, more) in [
+        ("?limit=2".to_owned(), &LISTED[..2], true),
+        (format!("?limit=2&{}", after(7)), &LISTED[2..4], true),
+        (format!("?{}&limit=2", after(200)), &LISTED[4..], false),
+        (format!("?{}", after(8)), &LISTED[2..], false),
+        (format!("?limit=1000&{}", after(255)), &LISTED[6..], false),
+    ] {
+        let (status, page) = list_claims(&replay, &query, AT).await;
+        assert_eq!(
+            (status, listed_keys(&page)),
+            (200, keys.to_vec()),
+            "{query}"
+        );
+        let last = more.then(|| pubky_dispatch_core::enc::b64(&[keys[keys.len() - 1]; 32]));
+        assert_eq!(page["next"].as_str(), last.as_deref(), "{query}");
+    }
+    for query in [
+        "?limit=0",
+        "?limit=1001",
+        "?limit=+5",
+        "?limit=2&limit=2",
+        "?limit=%zz",
+        "?after=AAAA",
+    ] {
+        let (status, body) = list_claims(&replay, query, AT).await;
+        let refused = (status, body["code"].as_str());
+        assert_eq!(refused, (400, Some("bad_request")), "{query}");
+    }
+    replay.db.drop_database().await.expect("drop");
+
+    // A budget smaller than any view: each page holds its first view, whatever its size.
+    let limits = Limits {
+        max_page_bytes: 1,
+        ..Limits::default()
+    };
+    let Some(replay) = registered(limits, false).await else {
+        return;
+    };
+    write_listed(&replay).await;
+    let mut query = String::new();
+    for (n, key) in LISTED.into_iter().enumerate() {
+        let (_, page) = list_claims(&replay, &query, AT).await;
+        assert_eq!(listed_keys(&page), [key]);
+        assert_eq!(page["next"].is_null(), n + 1 == LISTED.len());
+        query = format!("?{}", after(key));
+    }
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_claims_list_refusals() {
+    let Some(replay) = registered(Limits::default(), false).await else {
+        return;
+    };
+    let path = format!("/v1/{}/claims", alice_id());
+    let refused = (403, Some("permission_missing"));
+    // The signer holds no claims.read, and only own apps read claims.
+    let request = signer_request("GET", &path, Vec::new(), ms(AT));
+    let (status, body, _) = answer_of(replay.service.handle(request).await);
+    assert_eq!((status, body["code"].as_str()), refused);
+    let request = other_request("shop", ORIGIN, "GET", &path, Vec::new(), None, ms(AT));
+    let (status, body, head) = answer_of(replay.service.handle(request).await);
+    assert_eq!((status, body["code"].as_str()), refused);
+    assert!(head.is_none(), "no head");
+    // An own app without claims.read.
+    let permissions = vec!["claims.write".to_owned()];
+    renew_wallet_with(&replay, ms("2027-06-01T00:00:00.000Z"), permissions).await;
+    let (status, body) = list_claims(&replay, "", AT).await;
+    assert_eq!((status, body["code"].as_str()), refused);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_claims_list_leaves_out_claims_past_their_deletion_time() {
+    let limits = Limits {
+        max_claims: 1_000,
+        claim_share_percent: 100,
+        open_attempts_per_app: 1_000,
+        ..Limits::default()
+    };
+    let Some(replay) = registered(limits, false).await else {
+        return;
+    };
+    // 68 tombstones pinned to one deadline, and an open attempt.
+    let deadline = Some(ms(AT) + 60_000);
+    for batch in 0..17u8 {
+        let entries = (0..4u8)
+            .flat_map(|n| {
+                let key = 100 + batch * 4 + n;
+                [
+                    claim_at(key, ClaimType::Attempt, 0, deadline),
+                    claim_at(key, ClaimType::Done, 1, None),
+                ]
+            })
+            .collect();
+        let ops = wallet_batch(50 + batch, 1, entries);
+        let (status, body) = post_app(&replay, "wallet", &ops, None, AT).await;
+        assert_eq!(status, 200, "{body}");
+    }
+    let ops = wallet_batch(80, 1, vec![claim_at(200, ClaimType::Attempt, 0, deadline)]);
+    let (status, body) = post_app(&replay, "wallet", &ops, None, AT).await;
+    assert_eq!(status, 200, "{body}");
+    let (_, page) = list_claims(&replay, "", AT).await;
+    let all: Vec<u8> = (100..168).chain([200]).collect();
+    assert_eq!(listed_keys(&page), all);
+    // All tombstones are due. The request deletes a bounded batch of them, and shows none of
+    // those it leaves for a later request.
+    let due = pubky_dispatch_core::time::rfc3339(ms(AT) + 60_000 + 31 * DAY_MS);
+    set_time(&replay.clock, &due);
+    let (_, page) = list_claims(&replay, "", &due).await;
+    assert_eq!(listed_keys(&page), [200]);
+    assert_eq!(claim_count(&replay).await, 5);
+    replay.db.drop_database().await.expect("drop");
+}
+
 async fn revoke_wallet(replay: &Replay) {
     let keys = vectors("keys.json");
     let wallet = app(&keys, "wallet")["app_id"]
@@ -1618,6 +1842,7 @@ async fn test_own_app_refusals_carry_the_head_at_every_call() {
             ),
             Vec::new(),
         ),
+        ("GET", format!("/v1/{}/claims", alice_id()), Vec::new()),
         (
             "POST",
             ops_path(),

@@ -124,7 +124,7 @@ The flows send every call the service serves, each at both Dispatches. What they
   (`max_divergent_uploads`, `max_kept_peers`, the fixed deny limit, `max_attempts_per_claim`).
 - **Faults in front of most reads.** The retries above are the ones covered. No answer is
   lost and no connection fails in front of `GET /allow`, `/claims/{claim_key}`,
-  `/directory`, `/apps/{app_id}/keys`, `/records`, `/records/{key}`, `/handover` or the
+  `/claims`, `/directory`, `/apps/{app_id}/keys`, `/records`, `/records/{key}`, `/handover` or the
   public `/identity`, nor in front of `POST /apps/{app_id}/keys` or a record write.
 - **A list that `limit` ends.** The `pages` flow reads a feed in pages that `limit` ends
   and that the byte budget ends, and a records list in pages the byte budget ends; a
