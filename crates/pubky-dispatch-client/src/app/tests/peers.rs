@@ -510,6 +510,49 @@ async fn test_peers_read_open_as_a_message_is_met_drops_nothing() {
     }
 }
 
+/// The sender's Homeserver is down, and a newer document came from their Dispatch. A message
+/// waits under a certificate the copy held didn't list, on the feed or stored: it is tried by
+/// the newer one, and accepted if that lists it. If it doesn't, only the Homeserver's answer to
+/// a later request drops it.
+#[tokio::test]
+async fn test_peers_newer_document_from_elsewhere_judges_a_message() {
+    for (stored, lists) in [(false, true), (true, true), (false, false), (true, false)] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Sender::new(&s.w, "carol");
+        app.know(&carol.pubky()).await;
+        s.w.clock.advance_ms(1_000);
+        let renewed = carol.renewed(&s.w);
+        if stored {
+            app.config.park_after_ms = 0;
+        }
+        let seq = carol.note_under(&s.w, &renewed, app.app_id());
+        assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+        assert_eq!(app.stored_seqs() == [seq], stored);
+        s.w.homeserver.set_down(true);
+        drive(&mut app).await;
+        carol.publish(&s.w, &[if lists { &renewed } else { &carol.cert }]);
+        let newer = s.w.homeserver.identity_doc(&carol.pubky()).unwrap();
+        let source = CopySource::Dispatch(s.w.clock.now_ms());
+        app.observe_peer_copy(&carol.pubky(), newer, source)
+            .await
+            .unwrap();
+        assert_eq!(app.feed_wait(1).wait().await, Woken::Ready);
+        let report = app.receive(None).await.unwrap();
+        assert!(!dropped(&report.events, seq), "{:?}", report.events);
+        assert_eq!(received(&report.events) == [seq], lists);
+        if lists {
+            continue;
+        }
+        s.w.clock.advance_ms(SENDER_REREAD_MS);
+        s.w.homeserver.set_down(false);
+        assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+        drive(&mut app).await;
+        let report = app.receive(None).await.unwrap();
+        assert!(dropped(&report.events, seq), "{:?}", report.events);
+    }
+}
+
 /// An answer with an older document, taken after a newer one, takes nothing back.
 #[tokio::test]
 async fn test_peers_older_answer_after_a_newer_copy() {

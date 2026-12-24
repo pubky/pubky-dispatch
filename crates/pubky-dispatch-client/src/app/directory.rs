@@ -1116,7 +1116,7 @@ impl App {
         }
         match taken {
             Ok((doc, reads)) => {
-                self.sender_read(pubky, reads.is_fresh(now));
+                self.sender_read(pubky, reads.is_fresh(now).then(|| doc.version()));
                 Ok(Some(doc))
             }
             Err(equivocation) => {

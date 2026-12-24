@@ -205,11 +205,21 @@ struct EndedRead {
 
 #[derive(Default)]
 struct AwaitedSender {
-    /// The copy held is fresh but doesn't list an entry's certificate: only a read asked for
-    /// since this count helps. `None` where any fresh copy does.
-    asked_since: Option<u64>,
+    /// The fresh copy held doesn't list an entry's certificate. `None` where any fresh copy
+    /// helps.
+    unlisted: Option<Unlisted>,
     /// To be asked for now. Otherwise the next read of the feed that meets the entry says so.
     due: bool,
+}
+
+/// What helps an entry whose certificate the fresh copy held doesn't list: a newer copy, wherever
+/// it came from, or the answer to a read asked for since, by which alone it may be dropped.
+#[derive(Clone, Copy)]
+struct Unlisted {
+    /// The version of that copy.
+    version: u64,
+    /// The count of reads then ([`PeerRequests::reads`]).
+    asked: u64,
 }
 
 struct AwaitingEntry {
@@ -359,7 +369,9 @@ impl PeerRequests {
         self.forget_ended(now);
         let last = self.ended.get(pubky);
         let mut sender = self.awaited.get_mut(pubky);
-        let again = sender.as_ref().and_then(|sender| sender.asked_since);
+        let again = sender
+            .as_ref()
+            .and_then(|sender| Some(sender.unlisted?.asked));
         let again_ms = again
             .filter(|since| began.number > *since)
             .map(|_| began.at_ms)
@@ -407,11 +419,11 @@ impl PeerRequests {
         awaited.any(|(pubky, sender)| sender.due && !in_vain(pubky))
     }
 
-    /// Whether `sender`'s entries can be judged by the fresh copy held.
-    fn helps(&self, pubky: &[u8; 32], sender: &AwaitedSender) -> bool {
-        sender
-            .asked_since
-            .is_none_or(|since| self.answered_since(pubky, since))
+    /// Whether `sender`'s entries can be tried by the fresh copy held, of `version`.
+    fn helps(&self, pubky: &[u8; 32], sender: &AwaitedSender, version: u64) -> bool {
+        sender.unlisted.is_none_or(|unlisted| {
+            version > unlisted.version || self.answered_since(pubky, unlisted.asked)
+        })
     }
 }
 
@@ -766,10 +778,11 @@ impl App {
         let Some(sender) = requests.awaited.get(pubky).filter(|sender| sender.due) else {
             return Ok(None);
         };
-        let helps = requests.helps(pubky, sender);
         if !self.has_equivocated(pubky).await? {
-            let fresh = !self.read_is_due(pubky).await?;
-            if !(fresh && helps) && self.just_looked_up(pubky, self.now()) != Some(true) {
+            let fresh = self.fresh_sender_doc(pubky).await?;
+            let fresh = fresh.map(|doc| doc.version());
+            let helped = fresh.is_some_and(|version| requests.helps(pubky, sender, version));
+            if !helped && self.just_looked_up(pubky, self.now()) != Some(true) {
                 return Ok(Some(self.ask_identity(pubky)));
             }
             self.sender_read(pubky, fresh);
@@ -801,7 +814,7 @@ impl App {
         for sender in turn {
             self.peer_requests.stored_noted = sender;
             let awaited = self.peer_requests.awaited.get(&sender);
-            let unlisted = awaited.is_some_and(|sender| sender.asked_since.is_some());
+            let unlisted = awaited.and_then(|sender| Some(sender.unlisted?.version));
             self.await_sender(&sender, unlisted).await?;
         }
         Ok(())
@@ -809,11 +822,11 @@ impl App {
 
     /// Note that an entry waits for `pubky`'s document (Dispatch spec 8.2): one with no fresh
     /// copy is asked for at once, and one whose fresh copy doesn't list the entry's certificate
-    /// (`unlisted`) at most once per [`SENDER_REREAD_MS`].
+    /// (`unlisted`, that copy's version) at most once per [`SENDER_REREAD_MS`].
     pub(super) async fn await_sender(
         &mut self,
         pubky: &[u8; 32],
-        unlisted: bool,
+        unlisted: Option<u64>,
     ) -> Result<(), AppError> {
         if self.has_equivocated(pubky).await? {
             self.peer_requests.awaited.remove(pubky);
@@ -825,17 +838,16 @@ impl App {
                 .and_then(|began| now.checked_sub(began))
                 .is_some_and(|age| age < SENDER_REREAD_MS)
         };
-        let due = if unlisted {
+        let due = if unlisted.is_some() {
             !self.peer_requests.ended.get(pubky).is_some_and(lately)
         } else {
             self.just_looked_up(pubky, now) != Some(true)
         };
-        let count = self.peer_requests.reads;
+        let asked = self.peer_requests.reads;
         let sender = self.peer_requests.awaited.entry(*pubky).or_default();
         sender.due |= due;
-        if unlisted {
-            sender.asked_since.get_or_insert(count);
-        }
+        let unlisted = unlisted.map(|version| Unlisted { version, asked });
+        sender.unlisted = sender.unlisted.or(unlisted);
         Ok(())
     }
 
@@ -865,7 +877,7 @@ impl App {
         for pubky in senders {
             if !self.has_equivocated(&pubky).await? {
                 let sender = AwaitedSender {
-                    asked_since: None,
+                    unlisted: None,
                     due: true,
                 };
                 self.peer_requests.awaited.insert(pubky, sender);
@@ -874,12 +886,13 @@ impl App {
         Ok(())
     }
 
-    /// `pubky`'s document was read, or is `fresh` all the same: if its waiting entries can be
-    /// judged by it, the next read does, and the waits for the feed end.
-    pub(super) fn sender_read(&mut self, pubky: &[u8; 32], fresh: bool) {
+    /// `pubky`'s document was read, or is fresh all the same, of the version `fresh`: if its
+    /// waiting entries can be tried by it, the next read does, and the waits for the feed end.
+    pub(super) fn sender_read(&mut self, pubky: &[u8; 32], fresh: Option<u64>) {
         let requests = &mut self.peer_requests;
+        let Some(version) = fresh else { return };
         let waiting = requests.awaited.get(pubky);
-        if !fresh || waiting.is_some_and(|sender| !requests.helps(pubky, sender)) {
+        if waiting.is_some_and(|sender| !requests.helps(pubky, sender, version)) {
             return;
         }
         let mut judges = requests.awaited.remove(pubky).is_some()

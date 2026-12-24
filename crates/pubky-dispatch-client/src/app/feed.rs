@@ -1905,7 +1905,8 @@ impl App {
                         "the pair is processed; the copy's sender standing is unchecked".into(),
                     ));
                 }
-                self.await_sender(&entry.sender, doc.is_some()).await?;
+                let unlisted = doc.as_ref().map(IdentityDoc::version);
+                self.await_sender(&entry.sender, unlisted).await?;
                 if let Some(id) = entry.stored {
                     self.peer_requests.stored_met(id);
                     self.peer_requests.set_turn(id, StoredTurn::Waits);
