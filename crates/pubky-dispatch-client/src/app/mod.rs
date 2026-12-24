@@ -5455,7 +5455,7 @@ impl App {
         tx.delete(key::KEYS)?;
         tx.delete(key::NAMING)?;
         tx.delete(key::NAMING_PART)?;
-        tx.delete_prefixes(&["rk/", "scope/", "parked/", "pending/", "p/"])?;
+        tx.delete_prefixes(&["rk/", "scope/", "parked/", "held/", "pending/", "p/"])?;
         order::clear_on_leave(&mut tx)?;
         deletion::clear_on_leave(&mut tx)?;
         tx.delete_prefix(put_back::RELEASED_PREFIX)?;
@@ -5473,6 +5473,7 @@ impl App {
         self.state.receive_keys.clear();
         self.state.scope_keys = ScopeKeys::default();
         self.state.parked.clear();
+        self.state.held.clear();
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
         self.events.push(AppEvent::KeysDestroyed);

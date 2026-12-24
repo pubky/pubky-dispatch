@@ -1,7 +1,7 @@
 //! A claim: an attempt, its outcome, and the read (Dispatch spec 6.3, 10.2, Dispatch wire 6.2
 //! `claim`, 6.5, 7.4.8).
 
-use pubky_dispatch_client::app::{ClaimOp, ObligationDeadline};
+use pubky_dispatch_client::app::{ClaimLookup, ClaimOp, ObligationDeadline};
 use pubky_dispatch_core::claims::{Basis, ClaimView};
 use serde_json::{Value, json};
 
@@ -14,16 +14,19 @@ use crate::{FlowResult, World};
 /// The claim's key: any 32 bytes, the same in every world.
 const CLAIM_KEY: [u8; 32] = [0x5a; 32];
 
+/// The key of a claim nobody writes.
+const UNWRITTEN: [u8; 32] = [0x5b; 32];
+
 /// The attempts' IDs.
 const FIRST_ATTEMPT: [u8; 16] = [1; 16];
 const SECOND_ATTEMPT: [u8; 16] = [2; 16];
 
 /// An app reads a claim nobody wrote, attempts it, reports the attempt failed, attempts it
 /// again and reports that one done. After each entry it reads the claim and follows its
-/// feed, which shows the entry.
+/// feed, which shows the entry. At the end it reads the list of claims.
 ///
 /// Calls, beyond the join's: `GET /v1/{id}/claims/{claim_key}` (none, attempting, free
-/// again, settled), `POST /v1/{id}/ops` (`claim` with `attempt`, `failed`, `attempt`,
+/// again, settled), `GET /v1/{id}/claims`, `POST /v1/{id}/ops` (`claim` with `attempt`, `failed`, `attempt`,
 /// `done`), `GET /v1/{id}/feed` with claim entries.
 ///
 /// # Errors
@@ -87,6 +90,19 @@ pub async fn claim(world: &World) -> FlowResult {
             &json!({ "events": events(&report.events) }),
         );
     }
+
+    let listed = wallet.read_claims(&[CLAIM_KEY, UNWRITTEN]).await?;
+    for (key, lookup) in &listed {
+        let found = match lookup {
+            ClaimLookup::Found { read, .. } => Some(view(&read.view)),
+            _ => None,
+        };
+        world.outcome(
+            &format!("listed {:02x}", key[0]),
+            &json!({ "view": found, "events": events(&wallet.take_events()) }),
+        );
+    }
+    world.advance_ms(STEP_MS);
 
     let doubt = wallet.claim_doubt(&CLAIM_KEY).await?;
     world.outcome(

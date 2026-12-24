@@ -136,7 +136,7 @@ impl Inner {
             // own apps; a batch is `not_admitted`; every other call of Dispatch wire 7.4 only an
             // own app or the signer makes (7.6; `crates/pubky-dispatch/src/service/rules.rs`,
             // `other_app_refusal`); and a route that isn't one is `404`, as at the service.
-            ("GET", "feed" | "allow" | "records") => own_reads_only(),
+            ("GET", "feed" | "allow" | "claims" | "records") => own_reads_only(),
             ("GET", r) if r.starts_with("claims/") || r.starts_with("records/") => own_reads_only(),
             ("POST", "ops") => not_admitted(),
             (method, route) if is_route(method, route) => bad(
@@ -598,7 +598,7 @@ fn is_route(method: &str, route: &str) -> bool {
             )
             | (
                 "GET",
-                ["apps"] | ["export"] | ["claims", _] | ["records", _]
+                ["apps"] | ["export"] | ["claims"] | ["claims", _] | ["records", _]
             )
             | ("GET", ["apps", _, "keys"] | ["export", "chunks", _])
             | (
@@ -702,6 +702,7 @@ mod tests {
             ("GET", "feed".to_owned(), "permission_missing"),
             ("GET", "feed?after=0".to_owned(), "permission_missing"),
             ("GET", format!("claims/{key}"), "permission_missing"),
+            ("GET", "claims".to_owned(), "permission_missing"),
             ("GET", "allow".to_owned(), "permission_missing"),
             (
                 "GET",
