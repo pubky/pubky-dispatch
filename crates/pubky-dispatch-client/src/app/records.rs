@@ -2119,6 +2119,18 @@ impl App {
         tx.delete(&seen_key(&key))
     }
 
+    /// The keys of the records of `collection` the app holds as deleted, without a copy.
+    pub(super) async fn deleted_keys(&self, collection: &str) -> Result<Vec<[u8; 32]>, AppError> {
+        let index = collection_prefix(&self.collection_id(collection));
+        self.reader()
+            .scan::<bool>(&index)
+            .await?
+            .into_iter()
+            .filter(|(_, live)| !live)
+            .map(|(key, _)| unb64_array(&key).map_err(|_| store_corrupt()))
+            .collect()
+    }
+
     /// Let the copy kept over a delete go ([`SharedRecord::deleted`]): from now on the app is as
     /// one that joined after the record moved (Dispatch spec 10.4).
     pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
@@ -5850,7 +5862,7 @@ impl App {
             &member.id(&self.identity(), &self.state.naming),
             &target.natural_key,
         );
-        self.record_entry(&key, member, Some(blind), value, conditions)
+        self.record_entry(&key, member, Some(blind), value, conditions, false)
             .await
     }
 
@@ -5867,15 +5879,31 @@ impl App {
         conditions: Vec<Condition>,
     ) -> Result<(Vec<Condition>, OpKind), AppError> {
         self.reload_if_needed().await?;
-        let held = self
-            .held_record(key)
-            .await?
-            .ok_or_else(|| Refusal::Usage("the app holds no record at this key".into()))?;
-        let member = Collection::new(&held.collection, held.policy);
-        self.record_entry(key, &member, None, value, conditions)
+        let member = self.collection_held(key).await?;
+        self.record_entry(key, &member, None, value, conditions, false)
             .await
     }
 
+    /// The delete of a held record whose value is in a history file, for a batch of
+    /// [`OpBatch::moving_records`].
+    pub(super) async fn moved_record_op(
+        &mut self,
+        key: &[u8; 32],
+        conditions: Vec<Condition>,
+    ) -> Result<(Vec<Condition>, OpKind), AppError> {
+        self.reload_if_needed().await?;
+        let member = self.collection_held(key).await?;
+        self.record_entry(key, &member, None, None, conditions, true)
+            .await
+    }
+
+    async fn collection_held(&self, key: &[u8; 32]) -> Result<Collection, AppError> {
+        let collection = self.held_collection(key).await?;
+        Ok(collection
+            .ok_or_else(|| Refusal::Usage("the app holds no record at this key".into()))?)
+    }
+
+    /// `moved` for the delete of a record whose value is in a history file.
     async fn record_entry(
         &mut self,
         key: &[u8; 32],
@@ -5883,10 +5911,11 @@ impl App {
         natural_blind: Option<[u8; 32]>,
         value: Option<&[u8]>,
         conditions: Vec<Condition>,
+        moved: bool,
     ) -> Result<(Vec<Condition>, OpKind), AppError> {
         self.refuse_when_stopped()?;
         self.may_write_own()?;
-        if value.is_none() {
+        if value.is_none() && !moved {
             self.protocols.check_delete(collection)?;
         }
         refuse_non_json(value)?;

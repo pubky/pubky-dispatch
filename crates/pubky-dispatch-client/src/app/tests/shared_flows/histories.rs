@@ -19,6 +19,10 @@ use crate::error::TransportError;
 use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
+mod earlier;
+mod lost;
+mod moving;
+
 const FOLDER: &str = "/priv/sample/history/";
 
 fn history() -> RecordTarget {
@@ -200,11 +204,16 @@ fn file_reads(s: &Setup, name: &[u8; 32]) -> u64 {
         .reads(&s.w.alice.public(), &StoredKind::File.path(FOLDER, name))
 }
 
+/// What a read of the Homeserver gives.
+type Answer = fn() -> Result<Option<Vec<u8>>, TransportError>;
+
 /// The Homeserver, but that its listings give other names.
 struct Lists<'a> {
     homeserver: &'a TestHomeserver,
     /// The names, by how many listings came before and what the Homeserver has.
     names: fn(u64, Vec<String>) -> Vec<String>,
+    /// What a read gives of a file that isn't there.
+    absent: Answer,
     listings: AtomicU64,
 }
 
@@ -213,6 +222,7 @@ impl<'a> Lists<'a> {
         Self {
             homeserver: &s.w.homeserver,
             names,
+            absent: || Ok(None),
             listings: AtomicU64::new(0),
         }
     }
@@ -232,7 +242,12 @@ impl HomeserverReader for Lists<'_> {
         identity: [u8; 32],
         path: String,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        self.homeserver.get(identity, path)
+        Box::pin(async move {
+            match self.homeserver.get(identity, path).await? {
+                Some(bytes) => Ok(Some(bytes)),
+                None => (self.absent)(),
+            }
+        })
     }
 }
 

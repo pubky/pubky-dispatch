@@ -24,6 +24,7 @@ use super::super::uploaded::record_reread_key;
 use super::super::{
     App, AppError, FeedPosition, ReceiveContext, RecordContent, SharedRecord, Unopened,
 };
+use super::moving::NOTE_PREFIX;
 use super::{Moved, Place, store_corrupt};
 
 /// `hist/<K>`: the root of the history whose record is `K`, and after which loss there was none.
@@ -33,7 +34,7 @@ const PAGE_PREFIX: &str = "histp/";
 
 /// Remove what the app keeps of every index (Dispatch spec 12.3).
 pub(in crate::app) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
-    tx.delete_prefixes(&[INDEX_PREFIX, PAGE_PREFIX])
+    tx.delete_prefixes(&[INDEX_PREFIX, PAGE_PREFIX, NOTE_PREFIX])
 }
 
 /// `hist/<K>`.
@@ -77,7 +78,9 @@ pub(super) enum Standing {
 /// A current index as the device has it.
 pub(super) struct KeptIndex {
     /// The name of its root.
-    name: [u8; 32],
+    pub(super) name: [u8; 32],
+    /// The root, with its pages.
+    pub(super) index: Index,
     /// Up to when a lost part of an index may have listed a record ([`IndexRow::lost_before`]).
     lost_before: Option<u64>,
     /// The names of the index's files, then of those of earlier roots that it doesn't name.
@@ -89,12 +92,7 @@ pub(super) struct KeptIndex {
 
 impl KeptIndex {
     /// `index`, the one of the root `name`, with the other files the device knows of.
-    fn open(
-        name: [u8; 32],
-        index: &Index,
-        others: &[ListedFile],
-        lost_before: Option<u64>,
-    ) -> Self {
+    fn open(name: [u8; 32], index: Index, others: &[ListedFile], lost_before: Option<u64>) -> Self {
         let mut names = BTreeSet::new();
         let mut files = Vec::new();
         let mut keys = Vec::new();
@@ -109,9 +107,16 @@ impl KeptIndex {
         Self {
             name,
             lost_before: lost_before.max(index.root().lost_before()),
+            index,
             files,
             keys,
         }
+    }
+
+    /// Whether the index the history record names lists the history file, so that every app finds
+    /// it.
+    pub(super) fn lists(&self, file: &[u8; 32]) -> bool {
+        self.index.files().any(|listed| listed.name == *file)
     }
 
     /// The names of the files that may hold the record at `key`, the index's own first.
@@ -171,7 +176,7 @@ pub(super) fn pointer(record: &SharedRecord) -> Option<HistoryPointer> {
 
 /// Whether what the app holds of the history record is the Dispatch's one current write of it,
 /// and nothing puts it in doubt.
-fn is_trusted(record: &SharedRecord) -> bool {
+pub(super) fn is_trusted(record: &SharedRecord) -> bool {
     !(record.doubtful
         || record.flagged
         || record.not_taken
@@ -294,7 +299,7 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
         .into_values()
         .flat_map(|page| page.files().to_vec())
         .collect();
-    let open = Arc::new(KeptIndex::open(name, &index, &others, row.lost_before));
+    let open = Arc::new(KeptIndex::open(name, index, &others, row.lost_before));
     let indexes = &cx.state().open_indexes;
     indexes.lock().insert(place.key, Arc::clone(&open));
     Ok(Standing::Whole(open))
@@ -435,6 +440,18 @@ impl App {
             &[],
         )
         .told(&self.told)
+    }
+
+    /// The newest root whose every page the device has, with its name.
+    pub(super) fn kept_root(
+        &self,
+        place: &Place,
+    ) -> Result<Option<([u8; 32], IndexRoot)>, AppError> {
+        let Some(root) = index_row(&self.history_view(), place)?.root else {
+            return Ok(None);
+        };
+        let read = IndexRoot::read(root.json.as_bytes()).map_err(|_| store_corrupt())?;
+        Ok(Some((root.name, read)))
     }
 
     /// The names of `place`'s pages the device keeps.

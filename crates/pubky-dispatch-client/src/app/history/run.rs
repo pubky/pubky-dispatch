@@ -1,5 +1,6 @@
 //! The background work of a history: reading its index, joining indexes after a provider loss,
-//! and letting copies go that a history file accounts for (Dispatch spec 10.4).
+//! letting copies go that a history file accounts for, and moving finished records (Dispatch
+//! spec 10.4).
 //!
 //! Each step is a [`HistoryTask`]: the app says what to do at the Homeserver, the host's handles
 //! do it without the app, and the app takes the answer. The state is on the device and at the
@@ -11,8 +12,8 @@ use std::sync::{Arc, Weak};
 use pubky_dispatch_core::Error;
 use pubky_dispatch_core::enc::unb64_array;
 use pubky_dispatch_core::history::{
-    HistoryPointer, Index, IndexPage, IndexRoot, ListedFile, Stored, StoredKind, stored_epoch,
-    stored_name,
+    HistoryPointer, Index, IndexPage, IndexRoot, ListedFile, MAX_STORED_LEN, Stored, StoredKind,
+    stored_epoch, stored_name,
 };
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ident::Policy;
@@ -22,9 +23,11 @@ use pubky_dispatch_core::sealed::RecordValue;
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::{Collection, PolicyFamily, RecordAnswer, refuse_unmarkable};
-use super::super::{App, AppError, SharedRecord, WriteBase};
+use super::super::{App, AppError, RecordContent, SharedRecord, WriteBase};
 use super::index::{KeptIndex, Standing, pointer, standing};
 use super::look_up::{FileRead, READS_AT_ONCE, read_all};
+use super::lost::{Lost, find_unlisted};
+use super::moving::{Finished, Moving};
 use super::{HistoryHomeserver, Place};
 use crate::error::TransportError;
 
@@ -44,29 +47,79 @@ pub struct HistoryRun {
     places: Option<VecDeque<Place>>,
     /// What the run knows of the first of them.
     at: At,
+    /// The records to move, `None` for a run that moves none.
+    finished: Option<Vec<Finished>>,
 }
 
 /// What a run knows of the history it is at.
 #[derive(Default)]
-struct At {
+pub(super) struct At {
     /// The roots opened, by name.
-    roots: BTreeMap<[u8; 32], IndexRoot>,
-    /// The names of the roots the Homeserver has, once listed.
-    listed: Option<BTreeSet<[u8; 32]>>,
+    pub(super) roots: BTreeMap<[u8; 32], IndexRoot>,
+    /// The names of the files the Homeserver has of a kind, once listed.
+    pub(super) listed: BTreeMap<StoredKind, BTreeSet<[u8; 32]>>,
     /// Whether it listed them again.
     listed_again: bool,
+    /// The roots and pages that were gone when they were read, and that the device lacks.
+    pub(super) gone: BTreeSet<[u8; 32]>,
+    /// Those that were so before the folder was listed again.
+    missed: BTreeSet<[u8; 32]>,
+    /// The pages the Homeserver gave in this run, or was given.
+    pub(super) seen: BTreeSet<[u8; 32]>,
+    /// What this run found of an index the Homeserver lost a part of.
+    pub(super) lost: Lost,
     /// The write of the history record the app doesn't take, once read, with the root it names.
     refused: Option<(ApplicationRef, Option<[u8; 32]>)>,
-    /// The history files whose records were compared with the copies.
-    compared: BTreeSet<[u8; 32]>,
+    /// The history files whose records were compared with what the app holds.
+    pub(super) compared: BTreeSet<[u8; 32]>,
+    pub(super) moving: Moving,
 }
 
 impl At {
-    /// Whether to list the roots again, since a root or page of the listing is gone: an app that
-    /// replaced a root after it has removed that root and its last page. Once in each history and
-    /// run, so that a Homeserver that names other files each time can't keep a run going.
-    fn list_again(&mut self) -> bool {
-        self.listed.take().is_some() && !std::mem::replace(&mut self.listed_again, true)
+    /// How the run goes on without the roots and pages of `gone`, once all others are read. An
+    /// app that replaced a root after the folder was listed has removed that root and its last
+    /// page, so the folder is listed again, once in each history and run: a Homeserver that names
+    /// other files each time can't keep a run going. What is gone again is lost, and a run that
+    /// moves records goes on without it: then this is `None`.
+    fn without(&mut self, gone: &BTreeSet<[u8; 32]>, moving: bool) -> Option<Step> {
+        if gone.is_empty() {
+            return None;
+        }
+        let listed = !self.listed.is_empty();
+        if listed && !std::mem::replace(&mut self.listed_again, true) {
+            self.listed.clear();
+            self.missed = std::mem::take(&mut self.gone);
+            return Some(Step::Again);
+        }
+        if !moving || (listed && !gone.is_subset(&self.missed)) {
+            return Some(Step::Done);
+        }
+        self.lost.parts.extend(gone);
+        None
+    }
+
+    /// Those of `roots`, and of the pages of the ones opened, that are gone.
+    fn gone_of(&self, roots: &BTreeSet<[u8; 32]>) -> BTreeSet<[u8; 32]> {
+        let opened = roots.iter().filter_map(|root| self.roots.get(root));
+        let pages = opened.flat_map(IndexRoot::pages);
+        let gone = roots
+            .iter()
+            .chain(pages)
+            .filter(|name| self.gone.contains(*name) && !self.lost.parts.contains(*name));
+        gone.copied().collect()
+    }
+
+    /// Those of `pages` that the Homeserver didn't give in this run.
+    fn unseen<'a>(&self, pages: &'a [[u8; 32]]) -> impl Iterator<Item = &'a [u8; 32]> {
+        pages.iter().filter(|page| !self.seen.contains(*page))
+    }
+
+    /// The history record names another index now.
+    pub(super) fn named(&mut self) {
+        self.listed.clear();
+        self.gone.clear();
+        self.missed.clear();
+        self.lost = Lost::default();
     }
 }
 
@@ -87,6 +140,20 @@ impl HistoryRun {
         Self::default()
     }
 
+    /// A run that does all of [`HistoryRun::reading`], and moves those of `finished` to history
+    /// files that have nothing open about them, once 30 days and 10 minutes have passed since each
+    /// was over and since its last write, by the service's clock (Dispatch spec 10.4 "Moving
+    /// records"). It moves whole files only, so records that don't fill one stay at the Dispatch.
+    /// Records of a collection without a history, or that this app may not delete, stay too.
+    ///
+    /// Make the list when the run begins, from the records as the app holds them then.
+    pub fn moving(finished: Vec<Finished>) -> Self {
+        Self {
+            finished: Some(finished),
+            ..Self::default()
+        }
+    }
+
     /// Leave the history the run is at, for the next one.
     fn leave(&mut self) {
         self.at = At::default();
@@ -103,9 +170,11 @@ pub struct HistoryTask {
     work: Work,
 }
 
-enum Work {
-    /// List the roots.
-    List,
+pub(super) enum Work {
+    /// List the files of a kind.
+    List(StoredKind),
+    /// Delete the files at these paths, in this order.
+    Remove(Vec<String>),
     /// Read these files of one kind.
     Read(StoredKind, Vec<[u8; 32]>),
     /// Write these files, in this order, and read them back.
@@ -114,14 +183,26 @@ enum Work {
 
 /// The history record as the app holds it, with the write that the next one goes over, `None`
 /// where it holds none.
-type HistoryBase = Option<(SharedRecord, ApplicationRef)>;
+pub(super) type HistoryBase = Option<(SharedRecord, ApplicationRef)>;
 
-/// An index this app writes, sealed: its new pages, then its root.
-struct NewIndex {
+/// An index this app writes, sealed: the history file it adds, if it isn't there yet, its new
+/// pages, then its root.
+pub(super) struct NewIndex {
     /// What the app held of the history record when it made the index.
-    base: HistoryBase,
-    pages: Vec<(Stored, IndexPage)>,
-    root: (Stored, IndexRoot),
+    pub(super) base: HistoryBase,
+    pub(super) file: Option<Stored>,
+    pub(super) pages: Vec<(Stored, IndexPage)>,
+    pub(super) root: (Stored, IndexRoot),
+}
+
+/// What it takes to have an index at the Homeserver ([`App::plan_index`]).
+pub(super) enum Plan {
+    /// Read these of its pages first: the Homeserver may have lost one.
+    Read(Work),
+    /// Write this.
+    Write(Box<NewIndex>),
+    /// It is there.
+    Same,
 }
 
 /// What came of a [`HistoryTask`], for [`App::finish_history_task`].
@@ -131,12 +212,14 @@ pub struct HistoryAnswer {
 }
 
 enum Outcome {
-    /// The names in the folder of roots of the identity's current Homeserver.
-    Listed(Vec<String>),
+    /// The names in the folder of a kind at the identity's current Homeserver.
+    Listed(StoredKind, Vec<String>),
     /// What each file read gave.
     Read(StoredKind, Vec<([u8; 32], FileRead)>),
     /// The identity's current Homeserver gives back what was written.
     Written(Box<NewIndex>),
+    /// The files to delete are gone.
+    Removed,
     /// The Homeserver failed, or isn't the identity's any more.
     Failed(TransportError),
 }
@@ -150,7 +233,7 @@ impl HistoryTask {
             work,
         } = self;
         let outcome = match work {
-            Work::List => list(homeserver, identity, &place).await,
+            Work::List(kind) => list(homeserver, identity, &place, kind).await,
             Work::Read(kind, names) => {
                 let paths = names
                     .iter()
@@ -162,6 +245,7 @@ impl HistoryTask {
                 current(homeserver, identity).await.map(|()| read)
             }
             Work::Write(new) => write(homeserver, identity, &place, new).await,
+            Work::Remove(paths) => remove(homeserver, identity, paths).await,
         };
         HistoryAnswer {
             place,
@@ -174,26 +258,40 @@ async fn list(
     homeserver: &dyn HistoryHomeserver,
     identity: [u8; 32],
     place: &Place,
+    kind: StoredKind,
 ) -> Result<Outcome, TransportError> {
     let names = homeserver
-        .list(identity, StoredKind::Root.folder(&place.folder))
+        .list(identity, kind.folder(&place.folder))
         .await?;
     current(homeserver, identity).await?;
-    Ok(Outcome::Listed(names))
+    Ok(Outcome::Listed(kind, names))
 }
 
-/// Write the pages, then the root that names them, and read everything back: only what the
-/// identity's current Homeserver gives back is written.
+async fn remove(
+    homeserver: &dyn HistoryHomeserver,
+    identity: [u8; 32],
+    paths: Vec<String>,
+) -> Result<Outcome, TransportError> {
+    current(homeserver, identity).await?;
+    for path in paths {
+        homeserver.delete(identity, path).await?;
+    }
+    Ok(Outcome::Removed)
+}
+
+/// Write the history file, the pages, then the root that names them, and read everything back:
+/// only what the identity's current Homeserver gives back is written.
 async fn write(
     homeserver: &dyn HistoryHomeserver,
     identity: [u8; 32],
     place: &Place,
     new: Box<NewIndex>,
 ) -> Result<Outcome, TransportError> {
-    let files: Vec<(String, &Stored)> = new
-        .pages
-        .iter()
-        .map(|(page, _)| (StoredKind::Page.path(&place.folder, &page.name), page))
+    let file = new.file.iter();
+    let pages = new.pages.iter();
+    let files: Vec<(String, &Stored)> = file
+        .map(|file| (StoredKind::File.path(&place.folder, &file.name), file))
+        .chain(pages.map(|(page, _)| (StoredKind::Page.path(&place.folder, &page.name), page)))
         .chain([(
             StoredKind::Root.path(&place.folder, &new.root.0.name),
             &new.root.0,
@@ -233,7 +331,7 @@ async fn current(
 }
 
 /// What a step of a run came to.
-enum Step {
+pub(super) enum Step {
     /// Do this at the Homeserver.
     Task(Work),
     /// Something changed on the device: look again.
@@ -279,7 +377,10 @@ impl App {
                 .and_then(|places| places.front())
                 .cloned()
             {
-                match self.history_step(&place, &mut run.at).await {
+                let step = self
+                    .history_step(&place, &mut run.at, run.finished.as_deref())
+                    .await;
+                match step {
                     Ok(Step::Task(work)) => {
                         run.out = true;
                         return Ok(Some(HistoryTask {
@@ -302,7 +403,7 @@ impl App {
         .await
     }
 
-    /// Take what came of a task, with at most one write at the Dispatch.
+    /// Take what came of a task. It makes at most one write at the Dispatch.
     ///
     /// # Errors
     ///
@@ -401,14 +502,48 @@ impl App {
         Place::of(&self.protocols, &self.state, collection, policy)
     }
 
-    async fn history_step(&mut self, place: &Place, at: &mut At) -> Result<Step, AppError> {
-        let (standing, _) = standing(&self.history_view(), place)?;
-        match standing {
-            Standing::None | Standing::Unreadable => Ok(Step::Done),
-            Standing::Behind(root) => self.read_index(place, root, at).await,
-            Standing::Unjoined => self.join_indexes(place, at).await,
-            Standing::Whole(index) => self.compare_copies(place, &index, at).await,
+    async fn history_step(
+        &mut self,
+        place: &Place,
+        at: &mut At,
+        finished: Option<&[Finished]>,
+    ) -> Result<Step, AppError> {
+        if at.moving.to_name() {
+            return self.name_written(place, at).await;
         }
+        let (standing, _) = standing(&self.history_view(), place)?;
+        let index = match standing {
+            Standing::Unreadable => return Ok(Step::Done),
+            // Nothing is left of the index, so that the next file begins another one.
+            Standing::Behind(_) | Standing::Unjoined if at.lost.everything.is_some() => None,
+            Standing::Behind(root) if at.lost.parts.is_empty() => {
+                return self.read_index(place, root, at, finished.is_some()).await;
+            }
+            Standing::Behind(_) | Standing::Unjoined => {
+                return self.join_indexes(place, at, finished.is_some()).await;
+            }
+            Standing::None => None,
+            Standing::Whole(index) => Some(index),
+        };
+        if let Some(finished) = finished {
+            self.find_due(place, &mut at.moving, finished).await?;
+        }
+        if let Some(index) = &index {
+            let step = self.compare_copies(place, index, at).await?;
+            if !matches!(step, Step::Done) {
+                return Ok(step);
+            }
+        }
+        if finished.is_some() {
+            let step = self.move_records(place, index.as_deref(), at).await?;
+            if !matches!(step, Step::Done) {
+                return Ok(step);
+            }
+        }
+        if let Some(index) = &index {
+            self.drop_deletes(place, index).await?;
+        }
+        Ok(Step::Done)
     }
 
     /// Read `root` and the pages the device lacks, then note that it has them all.
@@ -416,53 +551,37 @@ impl App {
         &mut self,
         place: &Place,
         root: [u8; 32],
-        at: &At,
+        at: &mut At,
+        moving: bool,
     ) -> Result<Step, AppError> {
-        if let Some(work) = self.unread(place, &BTreeSet::from([root]), at)? {
+        let kept = self.kept_pages(place)?;
+        let have = |page: &[u8; 32]| kept.contains_key(page);
+        let roots = BTreeSet::from([root]);
+        if let Some(work) = unread(&roots, at, have) {
             return Ok(Step::Task(work));
         }
-        let Some(opened) = at.roots.get(&root) else {
-            return Ok(Step::Done);
+        if let Some(step) = at.without(&at.gone_of(&roots), moving) {
+            return Ok(step);
+        }
+        let Some(opened) = at.roots.get(&root).filter(|_| at.lost.parts.is_empty()) else {
+            return Ok(Step::Again);
         };
         self.keep_root(place, root, opened).await?;
         Ok(Step::Again)
     }
 
-    /// What is still to read of these roots and their pages, [`READS_AT_ONCE`] files at most.
-    fn unread(
-        &self,
+    /// After a provider loss, before the first history record, or where the app can't go by the
+    /// one there is: name the files of every root the Homeserver has in one index. An app may have
+    /// written one that the history record, brought back by another app's upload, doesn't name.
+    /// The files of a lost part are looked for in the folder ([`App::find_unlisted`]).
+    pub(super) async fn join_indexes(
+        &mut self,
         place: &Place,
-        roots: &BTreeSet<[u8; 32]>,
-        at: &At,
-    ) -> Result<Option<Work>, AppError> {
-        let missing: Vec<_> = roots
-            .iter()
-            .filter(|root| !at.roots.contains_key(*root))
-            .take(READS_AT_ONCE)
-            .copied()
-            .collect();
-        if !missing.is_empty() {
-            return Ok(Some(Work::Read(StoredKind::Root, missing)));
-        }
-        let kept = self.kept_pages(place)?;
-        let pages: BTreeSet<_> = roots
-            .iter()
-            .filter_map(|root| at.roots.get(root))
-            .flat_map(|root| root.pages())
-            .filter(|page| !kept.contains_key(*page))
-            .copied()
-            .collect();
-        let missing: Vec<_> = pages.into_iter().take(READS_AT_ONCE).collect();
-        Ok((!missing.is_empty()).then_some(Work::Read(StoredKind::Page, missing)))
-    }
-
-    /// After a provider loss, name the files of every root the Homeserver has in one index: an
-    /// app may have written one that the history record, brought back by another app's upload,
-    /// doesn't name. Any of them that can't be read leaves the history as it is, or its files
-    /// would read as if they had never been written.
-    async fn join_indexes(&mut self, place: &Place, at: &mut At) -> Result<Step, AppError> {
-        let Some(listed) = &at.listed else {
-            return Ok(Step::Task(Work::List));
+        at: &mut At,
+        moving: bool,
+    ) -> Result<Step, AppError> {
+        let Some(listed) = at.listed.get(&StoredKind::Root) else {
+            return Ok(Step::Task(Work::List(StoredKind::Root)));
         };
         // This app writes over the history record, so the roots it names count however far the
         // app goes by it: no listing may show them.
@@ -484,7 +603,15 @@ impl App {
                 self.keep_no_root(place, lost).await?;
                 return Ok(Step::Again);
             }
-            return Ok(Step::Done);
+            // A history record that names no root an app reads was written for one all the same.
+            if over.is_some() && moving {
+                at.lost.everything = self.highest_service_time();
+            }
+            return Ok(if at.lost.everything.is_some() {
+                Step::Again
+            } else {
+                Step::Done
+            });
         }
         // An app that may not write the history record waits until another one joined them.
         let policy = &place.target.collection.policy;
@@ -494,36 +621,54 @@ impl App {
         if !policy.allows_write(version, false, &self.state.cert) {
             return Ok(Step::Done);
         }
-        if let Some(work) = self.unread(place, &roots, at)? {
+        // The device may have a page that the Homeserver lost, which the joined index would name.
+        if let Some(work) = unread(&roots, at, |page| at.seen.contains(page)) {
             return Ok(Step::Task(work));
         }
-        // The device keeps the pages of all of them, each once, so they name every file there is.
+        if let Some(step) = at.without(&at.gone_of(&roots), moving) {
+            return Ok(step);
+        }
         let kept = self.kept_pages(place)?;
-        let mut lost_before = self.kept_lost_before(place)?;
-        for name in &roots {
-            let Some(root) = at.roots.get(name) else {
-                return Ok(Step::Done);
-            };
-            if !root.pages().iter().all(|page| kept.contains_key(page)) {
+        let whole = roots.iter().all(|name| {
+            let root = at.roots.get(name);
+            root.is_some_and(|root| root.pages().iter().all(|page| kept.contains_key(page)))
+        });
+        let opened = roots.iter().filter_map(|name| at.roots.get(name));
+        let mut lost_before = opened.filter_map(IndexRoot::lost_before).max();
+        if !whole {
+            if let Some(work) = find_unlisted(&kept, at) {
+                return Ok(Step::Task(work));
+            }
+            let now = self.highest_service_time();
+            if now.is_none() {
                 return Ok(Step::Done);
             }
-            lost_before = lost_before.max(root.lost_before());
+            lost_before = lost_before.max(now);
         }
-        let Some((first, root)) = roots.first().and_then(|name| at.roots.get_key_value(name))
-        else {
-            return Ok(Step::Done);
-        };
-        let pages = root.pages().iter().filter_map(|page| kept.get(page));
-        let base = Index::new(root.clone(), pages.cloned().collect())?;
-        let files = kept.values().flat_map(IndexPage::files);
-        match self.new_index(place, over.clone(), Some(&base), files, lost_before)? {
-            Some(new) => Ok(Step::Task(Work::Write(Box::new(new)))),
-            None => self.name_index(place, over, *first, root).await,
+        let files = at.lost.files();
+        if kept.is_empty() && files.is_empty() {
+            at.lost.everything = lost_before;
+            return Ok(Step::Again);
+        }
+        let mut stored = roots.iter().filter(|name| !at.lost.parts.contains(*name));
+        let base = stored.find_map(|name| Some((*name, at.roots.get(name)?.clone())));
+        let root = base.as_ref().map(|(_, root)| root);
+        match self.plan_index(place, over.clone(), root, &files, lost_before, at)? {
+            Plan::Read(work) => Ok(Step::Task(work)),
+            Plan::Write(new) => Ok(Step::Task(Work::Write(new))),
+            Plan::Same => {
+                let Some((name, root)) = &base else {
+                    return Ok(Step::Done);
+                };
+                let step = self.name_index(place, over, *name, root).await?;
+                at.named();
+                Ok(step)
+            }
         }
     }
 
     /// The history record of `place` as the app holds it.
-    async fn history_base(&self, place: &Place) -> Result<HistoryBase, AppError> {
+    pub(super) async fn history_base(&self, place: &Place) -> Result<HistoryBase, AppError> {
         let current = self.held_record(&place.key).await?;
         let current = current.map(|held| held.base_application());
         Ok(self.shared_record(&place.key).await?.zip(current))
@@ -565,35 +710,59 @@ impl App {
         Ok(Some(root))
     }
 
-    /// The index of `index` and `files`, sealed, for a history record written over `base`. `None`
-    /// when `index` names them all and has `lost_before` ([`Index::with_files`]).
-    fn new_index<'a>(
+    /// The index that names, beside the files of `root`, every one the device knows of and
+    /// `more`, for a history record written over `base`. The pages of `root` stay as they are,
+    /// but for the last one and those the Homeserver lost.
+    pub(super) fn plan_index(
         &self,
         place: &Place,
         base: HistoryBase,
-        index: Option<&Index>,
-        files: impl IntoIterator<Item = &'a ListedFile>,
+        root: Option<&IndexRoot>,
+        more: &[ListedFile],
         lost_before: Option<u64>,
-    ) -> Result<Option<NewIndex>, AppError> {
-        let Some(update) = Index::with_files(index, files, lost_before)? else {
-            return Ok(None);
+        at: &At,
+    ) -> Result<Plan, AppError> {
+        let kept = self.kept_pages(place)?;
+        let index = match root {
+            Some(root) => at.lost.remaining(root, &kept)?,
+            None => None,
         };
-        let mut pages = Vec::with_capacity(update.pages.len());
-        for page in &update.pages {
-            let stored = self.seal_history(place, StoredKind::Page, &page.to_json()?)?;
-            pages.push((stored, page.clone()));
-        }
-        let names: Vec<_> = pages.iter().map(|(stored, _)| stored.name).collect();
-        let root = update.root(&names)?;
-        let stored = self.seal_history(place, StoredKind::Root, &root.to_json()?)?;
-        Ok(Some(NewIndex {
+        let lost_before = lost_before
+            .max(root.and_then(IndexRoot::lost_before))
+            .max(self.kept_lost_before(place)?);
+        let files = kept.values().flat_map(IndexPage::files).chain(more);
+        let mut pages = Vec::new();
+        let new = match (
+            Index::with_files(index.as_ref(), files, lost_before)?,
+            &index,
+        ) {
+            (Some(update), _) => {
+                if let Some(work) = read_missing(StoredKind::Page, at.unseen(&update.kept), at) {
+                    return Ok(Plan::Read(work));
+                }
+                for page in &update.pages {
+                    let stored = self.seal_history(place, StoredKind::Page, &page.to_json()?)?;
+                    pages.push((stored, page.clone()));
+                }
+                let names: Vec<_> = pages.iter().map(|(stored, _)| stored.name).collect();
+                update.root(&names)?
+            }
+            // Without the pages that are lost, whose files the others name.
+            (None, Some(index)) if root.is_some_and(|root| root != index.root()) => {
+                index.root().clone()
+            }
+            (None, _) => return Ok(Plan::Same),
+        };
+        let stored = self.seal_history(place, StoredKind::Root, &new.to_json()?)?;
+        Ok(Plan::Write(Box::new(NewIndex {
             base,
+            file: None,
             pages,
-            root: (stored, root),
-        }))
+            root: (stored, new),
+        })))
     }
 
-    fn seal_history(
+    pub(super) fn seal_history(
         &self,
         place: &Place,
         kind: StoredKind,
@@ -648,7 +817,7 @@ impl App {
     }
 
     /// Read the history record from the Dispatch: whether there is another one to go on from.
-    async fn read_again(&mut self, place: &Place) -> Result<Step, AppError> {
+    pub(super) async fn read_again(&mut self, place: &Place) -> Result<Step, AppError> {
         let before = self.history_base(place).await?;
         self.read_record(&place.target).await?;
         self.changed_since(place, &before).await
@@ -710,21 +879,32 @@ impl App {
     ) -> Result<(), AppError> {
         let HistoryAnswer { place, outcome } = answer;
         match outcome {
-            // A name that doesn't read may stand for a root, so the listing says nothing.
-            Outcome::Listed(names) => match names.iter().map(|name| unb64_array(name)).collect() {
-                Ok(names) => run.at.listed = Some(names),
-                Err(_) => run.leave(),
-            },
+            // A name that doesn't read may stand for a file, so the listing says nothing.
+            Outcome::Listed(kind, names) => {
+                match names.iter().map(|name| unb64_array(name)).collect() {
+                    Ok(names) => {
+                        run.at.listed.insert(kind, names);
+                    }
+                    Err(_) => run.leave(),
+                }
+            }
             Outcome::Read(kind, files) => {
                 let mut opened = Vec::with_capacity(files.len());
                 let mut failed = None;
                 for (name, bytes) in files {
                     match bytes {
                         Ok(bytes) => opened.push((name, bytes)),
+                        // No app writes one this large: it isn't the file of its name.
+                        Err(TransportError::TooLarge(most)) if most >= MAX_STORED_LEN as u64 => {
+                            opened.push((name, None));
+                        }
                         Err(error) => failed = Some(error),
                     }
                 }
-                let unread = if kind == StoredKind::File {
+                let unread = if kind == StoredKind::File && run.at.listed.contains_key(&kind) {
+                    self.take_unlisted(&place, opened, &mut run.at.lost);
+                    Unread::default()
+                } else if kind == StoredKind::File {
                     // A file that can't be read leaves its copies, and the others go on.
                     self.let_copies_go(&place, opened, &mut run.at).await?;
                     Unread::default()
@@ -737,8 +917,8 @@ impl App {
                 } else if unread.closed || !unread.gone.is_empty() {
                     // Another app's index may have taken the place of the one just read.
                     match self.read_again(&place).await? {
-                        Step::Done if !unread.closed && run.at.list_again() => {}
-                        Step::Done => run.leave(),
+                        Step::Done if unread.closed => run.leave(),
+                        Step::Done => self.miss(&place, unread.gone, &mut run.at)?,
                         _ => {
                             run.at = At {
                                 listed_again: run.at.listed_again,
@@ -749,14 +929,25 @@ impl App {
                 }
             }
             Outcome::Written(new) => {
-                let NewIndex { base, pages, root } = *new;
-                let pages = pages.into_iter().map(|(stored, page)| (stored.name, page));
-                self.keep_pages(&place, pages.collect()).await?;
-                let step = self.name_index(&place, base, root.0.name, &root.1).await?;
-                if matches!(step, Step::Done) {
-                    run.leave();
+                let pages = new.pages.iter();
+                let pages: Vec<_> = pages
+                    .map(|(stored, page)| (stored.name, page.clone()))
+                    .collect();
+                run.at.seen.extend(pages.iter().map(|(name, _)| *name));
+                self.keep_pages(&place, pages).await?;
+                if let Err(new) = run.at.moving.written(new) {
+                    let (root, content) = &new.root;
+                    let step = self
+                        .name_index(&place, new.base, root.name, content)
+                        .await?;
+                    if matches!(step, Step::Done) {
+                        run.leave();
+                    } else {
+                        run.at.named();
+                    }
                 }
             }
+            Outcome::Removed => self.drop_note(&place).await?,
             Outcome::Failed(error) => stop(run, &error),
         }
         Ok(())
@@ -798,6 +989,7 @@ impl App {
                 Err(_) => unread.gone.push(name),
             }
         }
+        at.seen.extend(pages.iter().map(|(name, _)| *name));
         self.keep_pages(place, pages).await?;
         Ok(unread)
     }
@@ -821,7 +1013,11 @@ impl App {
         let mut opened = Vec::with_capacity(files.len());
         for (name, bytes) in files {
             at.compared.insert(name);
-            opened.extend(bytes.and_then(|bytes| self.open_history_file(place, &name, &bytes)));
+            let file = bytes.and_then(|bytes| self.open_history_file(place, &name, &bytes));
+            if let Some(file) = file {
+                self.take_history_file(name, &file, &mut at.moving).await?;
+                opened.push(file);
+            }
         }
         for copy in self.kept_copies(place).await? {
             for file in &opened {
@@ -831,6 +1027,37 @@ impl App {
                 {
                     self.let_copy_go(&copy).await?;
                     break;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drop what the app keeps of the deletes of records the index names: from now on it is as an
+    /// app that joined after they moved, and looks them up like one.
+    async fn drop_deletes(&mut self, place: &Place, index: &KeptIndex) -> Result<(), AppError> {
+        let names: BTreeSet<_> = self
+            .protocols
+            .collections()
+            .into_iter()
+            .map(|c| c.name)
+            .collect();
+        for name in names {
+            for key in self.deleted_keys(&name).await? {
+                if index.files_of(&key).is_empty() {
+                    continue;
+                }
+                let Some(record) = self.shared_record(&key).await? else {
+                    continue;
+                };
+                let open = record.flagged || record.not_taken || record.divergent;
+                if record.content == RecordContent::Deleted
+                    && !open
+                    && self
+                        .place_of(&record.collection, &record.policy)?
+                        .is_some_and(|of| of.key == place.key)
+                {
+                    self.let_copy_go(&record).await?;
                 }
             }
         }
@@ -882,6 +1109,37 @@ impl App {
                 .record_regression(collection, Some(&seen), Some(value), base);
         Ok(regression.is_none())
     }
+}
+
+/// What is still to read of these roots and of their pages, those left out that the app has by
+/// `have` or that are lost, [`READS_AT_ONCE`] files at most.
+fn unread(roots: &BTreeSet<[u8; 32]>, at: &At, have: impl Fn(&[u8; 32]) -> bool) -> Option<Work> {
+    let missing = roots.iter().filter(|root| !at.roots.contains_key(*root));
+    if let Some(work) = read_missing(StoredKind::Root, missing, at) {
+        return Some(work);
+    }
+    let pages: BTreeSet<_> = roots
+        .iter()
+        .filter_map(|root| at.roots.get(root))
+        .flat_map(IndexRoot::pages)
+        .filter(|page| !have(page))
+        .collect();
+    read_missing(StoredKind::Page, pages, at)
+}
+
+/// Read the first [`READS_AT_ONCE`] of `names` that aren't gone or lost, `None` for none.
+pub(super) fn read_missing<'a>(
+    kind: StoredKind,
+    names: impl IntoIterator<Item = &'a [u8; 32]>,
+    at: &At,
+) -> Option<Work> {
+    let names = names.into_iter();
+    let names: Vec<_> = names
+        .filter(|name| !at.gone.contains(*name) && !at.lost.parts.contains(*name))
+        .take(READS_AT_ONCE)
+        .copied()
+        .collect();
+    (!names.is_empty()).then_some(Work::Read(kind, names))
 }
 
 /// End the run where the Homeserver may not answer at all, or leave the history where it

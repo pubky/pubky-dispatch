@@ -13,10 +13,13 @@
 
 mod index;
 mod look_up;
+mod lost;
+mod moving;
 mod run;
 
 pub(super) use index::{OpenIndexes, clear_on_leave, judge};
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
+pub use moving::Finished;
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
 
 use pubky_dispatch_core::history::Binding;
