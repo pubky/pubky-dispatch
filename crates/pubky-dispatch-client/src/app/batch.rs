@@ -1021,8 +1021,7 @@ impl App {
     /// The batch kept from an earlier call that goes first, and how many are kept; `None`
     /// with none kept.
     pub(crate) async fn kept_ahead(&self) -> Result<Option<KeptAhead>, AppError> {
-        let mut kept = self.kept_batches().await?;
-        kept.sort_by_key(kept_order);
+        let kept = self.kept_in_order().await?;
         let count = u64::try_from(kept.len()).unwrap_or(u64::MAX);
         Ok(kept.first().map(|(id, pending)| KeptAhead {
             batch_id: *id,
@@ -1044,8 +1043,7 @@ impl App {
         if self.refuse_before_upload().await.is_err() {
             return Ok(false);
         }
-        let mut kept = self.kept_batches().await?;
-        kept.sort_by_key(kept_order);
+        let kept = self.kept_in_order().await?;
         let mut left = kept.len() > limit;
         for (index, (id, pending)) in kept.into_iter().take(limit).enumerate() {
             // Past the call's time budget no further batch is sent: those left go at the
@@ -1839,6 +1837,13 @@ impl App {
                     .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))
             })
             .collect()
+    }
+
+    /// [`App::kept_batches`] in the order they go in ([`kept_order`]).
+    pub(crate) async fn kept_in_order(&self) -> Result<Vec<([u8; 16], PendingBatch)>, AppError> {
+        let mut kept = self.kept_batches().await?;
+        kept.sort_by_key(kept_order);
+        Ok(kept)
     }
 
     /// A kept batch signed for a generation before a provider change that the app's chain

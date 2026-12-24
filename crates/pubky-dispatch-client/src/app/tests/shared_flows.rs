@@ -1198,20 +1198,28 @@ async fn test_flush_outbox_writes_the_record_job_of_a_refused_resend() {
     assert!(flush_asks_bob(&s, &mut app).await);
 }
 
-/// One message alone is told as the list of all tells it, one the passes leave out too.
+/// One message alone is told as the list of all tells it, one the passes leave out too,
+/// without a read of the others.
 #[tokio::test]
 async fn test_queued_message_tells_of_one_message() {
     let s = Setup::new();
-    let mut app = s.join("wallet").await;
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    let request = s.approve(&app_keys("wallet"), &ALL_PERMISSIONS);
+    let env = s.env_on(store.clone());
+    let mut app = App::join(env, s.protocol.clone(), World::config(), request)
+        .await
+        .unwrap();
     let first = refused_for_a_while(&s, &mut app).await;
     let second = app.queue(s.note("two")).await.unwrap();
     app.hold_message("sample", &second).await.unwrap();
     let all = app.queued_messages("sample").await.unwrap();
     assert_eq!(all.len(), 2);
+    store.fail_scan(b"out/", 0);
     for (msg_id, told) in [first, second.clone()].iter().zip(all) {
         let one = app.queued_message("sample", msg_id).await.unwrap();
         assert_eq!(one, Some(told));
     }
+    assert!(app.queued_messages("sample").await.is_err());
     app.withdraw_message("sample", &second).await.unwrap();
     assert_eq!(app.queued_message("sample", &second).await.unwrap(), None);
     assert!(matches!(
