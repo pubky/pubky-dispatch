@@ -1354,18 +1354,6 @@ impl Refused {
     }
 }
 
-/// What [`App::update_record_on`] came to.
-pub(crate) enum Updated {
-    /// The record written, or `None` when `change` changed nothing.
-    Written(Option<SharedRecord>),
-    /// Stopped at `deleted`, a delete other than the call's base, before anything was
-    /// written over it; `last` is the conflict a try met before, if one did.
-    Stopped {
-        deleted: DeleteBase,
-        last: Option<AppError>,
-    },
-}
-
 /// What reading a write came to ([`App::read_write`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteRead {
@@ -5465,8 +5453,7 @@ impl App {
     ///
     /// A value the app holds unopened for want of its key (`KeyNotHeld`) isn't handed over
     /// as `None`, which would have `change` overwrite what it can't see: the write waits
-    /// for the key (Dispatch spec 3.5, 8.2). The outbox's record jobs go through here, so a
-    /// message's record job waits the same way.
+    /// for the key (Dispatch spec 3.5, 8.2).
     ///
     /// The call never writes over a delete `change` wasn't asked on: when a try finds the
     /// record built on another delete than the one the call started from, or a delete where
@@ -5490,43 +5477,14 @@ impl App {
         &mut self,
         target: &RecordTarget,
         conditions: Vec<Condition>,
-        change: impl FnMut(Option<&[u8]>) -> Option<Vec<u8>> + Send,
-    ) -> Result<Option<SharedRecord>, AppError> {
-        Box::pin(async move {
-            match self
-                .update_record_on(target, conditions, None, change)
-                .await?
-            {
-                Updated::Written(record) => Ok(record),
-                Updated::Stopped { last, .. } => Err(last.unwrap_or_else(|| {
-                    AppError::Dispatch(ClientError::Usage(
-                        "the record was deleted since the call began".into(),
-                    ))
-                })),
-            }
-        })
-        .await
-    }
-
-    /// [`App::update_record`] from `base`, the delete the record's next write built on when
-    /// its caller decided to write (`Some(None)` for none), or, for `None`, the one it
-    /// builds on when the call begins. Each try first compares the delete the next write
-    /// would build on with that base ([`HeldRecord::delete_base`]), by its version and its
-    /// operation: another one, also one at the base's version, or a delete where the base
-    /// was none, stops the call before anything is written over it (Dispatch spec 10.3, 12.6
-    /// step 3). A delete the service forgot since still counts as that delete.
-    pub(crate) async fn update_record_on(
-        &mut self,
-        target: &RecordTarget,
-        conditions: Vec<Condition>,
-        base: Option<Option<DeleteBase>>,
         mut change: impl FnMut(Option<&[u8]>) -> Option<Vec<u8>> + Send,
-    ) -> Result<Updated, AppError> {
+    ) -> Result<Option<SharedRecord>, AppError> {
         Box::pin(async move {
             let key = self.record_key(target)?;
             let budget = self.begin_budget();
             let mut last = None;
-            let mut base = base;
+            // The delete the record's next write built on at the first try, if any.
+            let mut base = None;
             for attempt in 0..UPDATE_TRIES {
                 // A further try only within the call's time budget: past it the call returns
                 // the conflict it last met.
@@ -5536,10 +5494,12 @@ impl App {
                 let held = self.held_for(&key, Some(&target.natural_key)).await?;
                 let now = held.as_ref().and_then(HeldRecord::delete_base);
                 let from = *base.get_or_insert(now);
-                if let Some(deleted) = now
-                    && from != now
-                {
-                    return Ok(Updated::Stopped { deleted, last });
+                if now.is_some() && from != now {
+                    return Err(last.unwrap_or_else(|| {
+                        AppError::Dispatch(ClientError::Usage(
+                            "the record was deleted since the call began".into(),
+                        ))
+                    }));
                 }
                 let current = held.as_ref().filter(|h| !h.gone);
                 if current.is_some_and(|r| r.content.waits_for_key()) {
@@ -5552,13 +5512,13 @@ impl App {
                 }
                 let value = held.as_ref().and_then(|r| r.content.value());
                 let Some(next) = change(value) else {
-                    return Ok(Updated::Written(None));
+                    return Ok(None);
                 };
                 match self
                     .write_record(target, Some(&next), conditions.clone(), attempt > 0)
                     .await
                 {
-                    Ok(record) => return Ok(Updated::Written(Some(record))),
+                    Ok(record) => return Ok(Some(record)),
                     Err(error) if error.code() == Some(ErrorCode::Conflict) => last = Some(error),
                     Err(error) => return Err(error),
                 }

@@ -53,7 +53,6 @@ use super::error::{AppError, Refusal};
 use super::own_record::RecordExpiry;
 use super::records::Collection;
 use super::recovery::{LossActions, ProviderLoss};
-use super::send::{RecordJob, SentMessage};
 use crate::error::StoreError;
 use crate::store::KeyValue;
 
@@ -1628,21 +1627,6 @@ pub trait Protocol: Send + Sync {
             .into_iter()
             .map(|(key, value)| LocalWrite::Put { key, value })
             .collect())
-    }
-
-    /// Build the shared record's next value for a sent message (Dispatch spec 8.2).
-    /// `current` is `None` for an absent, deleted or unreadable record. The client can call
-    /// this hook again for the same message after a write conflict or when the outcome of
-    /// an earlier write is unknown. Make the update idempotent by returning `None` when
-    /// the current value already reflects the message. The default returns `None`.
-    fn sent_record(
-        &self,
-        job: &RecordJob,
-        sent: &SentMessage,
-        current: Option<&[u8]>,
-    ) -> Option<Vec<u8>> {
-        let _ = (job, sent, current);
-        None
     }
 }
 

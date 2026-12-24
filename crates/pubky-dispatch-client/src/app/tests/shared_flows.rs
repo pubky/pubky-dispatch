@@ -22,8 +22,8 @@ use super::*;
 use crate::app::{
     Alarm, AppError, AppEvent, ClaimOp, Collection, Delivery, IdentityRefresh, KeptReason,
     MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, ObligationDeadline, OpBatch, OutgoingMessage,
-    RecordContent, RecordJob, RecordRead, RecordTarget, Refusal, SentMessage, UndeliverableReason,
-    Unopened, WriteBase, claim_conflict,
+    RecordContent, RecordRead, RecordTarget, Refusal, UndeliverableReason, Unopened, WriteBase,
+    claim_conflict,
 };
 use crate::error::TransportError;
 use crate::store::StoreHandle;
@@ -501,21 +501,6 @@ impl Protocol for ItemsProtocol {
             .iter()
             .any(|id| !held.contains(id))
             .then(|| format!("sample: an item seen was dropped{pad}"))
-    }
-
-    fn sent_record(
-        &self,
-        _: &RecordJob,
-        sent: &SentMessage,
-        current: Option<&[u8]>,
-    ) -> Option<Vec<u8>> {
-        let mut all = ids(current);
-        if all.contains(&sent.msg_id) {
-            return None;
-        }
-        all.push(sent.msg_id.clone());
-        let all: Vec<&str> = all.iter().map(String::as_str).collect();
-        Some(value(&all))
     }
 }
 
@@ -1244,7 +1229,7 @@ async fn test_send_sent_message_shows_every_acceptance_time() {
     };
     let all = app.sent_to(&s.w.bob.public(), 0, u64::MAX).await.unwrap();
     assert_eq!(all.len(), 1);
-    assert_eq!(all[0].accepted_at_ms, Some(first));
+    assert_eq!(all[0].accepted_at_ms, first);
     assert_eq!(all[0].resent_at_ms.len(), 2);
     let every = all[0].accepted_times_ms();
     assert_eq!(every.len(), 3);
@@ -1289,24 +1274,6 @@ async fn test_send_sent_messages_go_after_30_days() {
     app.flush_outbox().await.unwrap();
     assert!(app.delivery(&msg_id).await.unwrap().is_none());
     assert!(app.resend(&msg_id).await.is_err());
-}
-
-#[tokio::test]
-async fn test_send_record_job_writes_the_message_into_its_record() {
-    let s = Setup::new();
-    let mut app = s.join("wallet").await;
-    let target = s.target("bob");
-    let mut message = s.note("hello");
-    message.record = Some(RecordJob {
-        target: target.clone(),
-        tag: b"sent".to_vec(),
-    });
-    let (msg_id, delivery) = app.send(message).await.unwrap();
-    assert!(accepted(&delivery));
-    let key = app.record_key(&target).unwrap();
-    let record = app.shared_record(&key).await.unwrap().unwrap();
-    assert_eq!(ids(record.content.value()), vec![msg_id]);
-    assert!(record.authenticated);
 }
 
 /// One run of the sending scenario: join, then one message to bob. Returns at the first
@@ -9514,37 +9481,6 @@ async fn test_send_acceptance_committed_before_the_follow_ups() {
     assert!(accepted(&app.delivery(&msg_id).await.unwrap().unwrap()));
 }
 
-#[tokio::test]
-async fn test_send_record_job_owed_still_finds_the_sent_message() {
-    let s = Setup::new();
-    let mut app = s.join("wallet").await;
-    let (first, _) = app.send(s.note("first")).await.unwrap();
-    let target = s.target("bob");
-    let mut message = s.note("hello");
-    message.record = Some(RecordJob {
-        target,
-        tag: b"sent".to_vec(),
-    });
-    // The record write can't be made now: the record job stays owed.
-    s.w.dispatch.fail_next(Fault::Error {
-        path: "ops".into(),
-        code: ErrorCode::Unavailable,
-        current: json!(null),
-    });
-    let (msg_id, delivery) = app.send(message).await.unwrap();
-    assert!(accepted(&delivery), "{delivery:?}");
-    // The protocol's answer to a re-send request finds it, and a re-send goes.
-    let sent = app.sent_to(&s.w.bob.public(), 0, u64::MAX).await.unwrap();
-    let ids: Vec<&str> = sent.iter().map(|m| m.msg_id.as_str()).collect();
-    assert!(ids.contains(&msg_id.as_str()), "{ids:?}");
-    s.peer.rotate(0).unwrap();
-    let delivery = app.resend(&msg_id).await.unwrap();
-    assert!(accepted(&delivery), "{delivery:?}");
-    assert_eq!(s.peer.received(), vec![first, msg_id.clone(), msg_id]);
-    let report = app.flush_outbox().await.unwrap();
-    assert!(report.queued.is_empty(), "{report:?}");
-}
-
 /// A counterparty whose Pubky ID sorts before bob's, so it is met first.
 fn before_bob(s: &Setup) -> [u8; 32] {
     let bob = pubky_dispatch_core::enc::pubky_id(&s.w.bob.public());
@@ -11518,31 +11454,6 @@ async fn test_records_explicit_write_overwrites_a_value_waiting_for_its_key() {
     }
 }
 
-/// A message's record job waits the same way: the message is delivered, the record left
-/// as it is until the key arrives.
-#[tokio::test]
-async fn test_records_sent_record_job_waits_for_the_key_of_a_held_value() {
-    let s = Setup::new();
-    let mut wallet = s.join("wallet").await;
-    let mut phone = s.join("phone").await;
-    let target = record_waiting_for_an_older_key(&s, &mut wallet, &mut phone).await;
-    let key = wallet.record_key(&target).unwrap();
-    let held = s.w.dispatch.record(&key).unwrap().state.version;
-    let mut note = s.note("hello");
-    note.record = Some(RecordJob {
-        target: target.clone(),
-        tag: Vec::new(),
-    });
-    let (msg_id, delivery) = wallet.send(note).await.unwrap();
-    assert!(
-        matches!(delivery, Delivery::Accepted { .. }),
-        "{delivery:?}"
-    );
-    assert_eq!(s.w.dispatch.record(&key).unwrap().state.version, held);
-    let report = wallet.flush_outbox().await.unwrap();
-    assert_eq!(report.queued, vec![msg_id], "the record job is still owed");
-}
-
 /// A read the Dispatch refuses for good is told apart from one it can't answer for now.
 #[tokio::test]
 async fn test_records_read_fresh_tells_a_refusal_from_an_unreachable_dispatch() {
@@ -11590,111 +11501,6 @@ async fn test_records_read_fresh_tells_a_refusal_from_an_unreachable_dispatch() 
             reason: KeptReason::Unreachable(_),
             ..
         }
-    ));
-}
-
-/// A sent message's record job whose held value waits for a key that never comes is tried
-/// at every flush only until [`crate::app::SENT_RETENTION_MS`] after the message's first
-/// acceptance: then it is given up, with a duty event naming the message, and the outbox
-/// forgets the message, plaintext and all.
-#[tokio::test]
-async fn test_records_record_job_waiting_for_a_key_ends_at_the_retention() {
-    let s = Setup::new();
-    let mut wallet = s.join("wallet").await;
-    let mut phone = s.join("phone").await;
-    let key = record_at_a_new_epoch(&s, &mut wallet, &mut phone).await;
-    wallet.receive(None).await.unwrap();
-    assert_eq!(
-        wallet.shared_record(&key).await.unwrap().unwrap().content,
-        RecordContent::Unreadable(Unopened::KeyNotHeld { data_epoch: 2 }),
-    );
-    let signed = wallet
-        .sign_message(s.note("hello"))
-        .unwrap()
-        .with_record(crate::app::RecordJob {
-            target: s.target("n1"),
-            tag: b"sent".to_vec(),
-        });
-    let msg_id = wallet.queue_signed(signed).await.unwrap();
-    wallet.flush_outbox().await.unwrap();
-    let Some(Delivery::Accepted { accepted_at_ms }) = wallet.delivery(&msg_id).await.unwrap()
-    else {
-        panic!("accepted");
-    };
-    let out = format!("out/{msg_id}");
-    let told = |events: &[AppEvent]| {
-        events.iter().any(|e| {
-            matches!(e, AppEvent::RecordJobDropped { msg_id: m, .. } if *m == msg_id) && e.is_duty()
-        })
-    };
-    // Still owed, the value waiting for its key, just inside the retention.
-    s.w.clock
-        .set_ms(accepted_at_ms + crate::app::SENT_RETENTION_MS - 1);
-    wallet.flush_outbox().await.unwrap();
-    assert!(wallet.reader().exists(&out).await.unwrap());
-    assert!(!told(&wallet.unacknowledged_events().await.unwrap()));
-    // At it: given up and told, and the message forgotten.
-    s.w.clock
-        .set_ms(accepted_at_ms + crate::app::SENT_RETENTION_MS);
-    wallet.flush_outbox().await.unwrap();
-    assert!(!wallet.reader().exists(&out).await.unwrap());
-    assert!(told(&wallet.unacknowledged_events().await.unwrap()));
-    assert_eq!(wallet.delivery(&msg_id).await.unwrap(), None);
-}
-
-/// Giving up a record job leaves the message in the outbox while a re-send of it is owed:
-/// only the record job goes, told by its duty event, and the re-send is still tried.
-#[tokio::test]
-async fn test_records_record_job_given_up_keeps_an_owed_resend() {
-    let s = Setup::new();
-    let mut wallet = s.join("wallet").await;
-    let mut phone = s.join("phone").await;
-    record_at_a_new_epoch(&s, &mut wallet, &mut phone).await;
-    wallet.receive(None).await.unwrap();
-    let signed = wallet
-        .sign_message(s.note("hello"))
-        .unwrap()
-        .with_record(crate::app::RecordJob {
-            target: s.target("n1"),
-            tag: b"sent".to_vec(),
-        });
-    let msg_id = wallet.queue_signed(signed).await.unwrap();
-    wallet.flush_outbox().await.unwrap();
-    let Some(Delivery::Accepted { accepted_at_ms }) = wallet.delivery(&msg_id).await.unwrap()
-    else {
-        panic!("accepted");
-    };
-    // A re-send asked, and its delivery fails for now.
-    s.peer
-        .fail_next("inbox", ErrorCode::Unavailable, json!(null));
-    let delivery = wallet.resend(&msg_id).await.unwrap();
-    assert!(matches!(delivery, Delivery::Queued { .. }), "{delivery:?}");
-    s.w.clock
-        .set_ms(accepted_at_ms + crate::app::SENT_RETENTION_MS);
-    s.peer
-        .fail_next("inbox", ErrorCode::Unavailable, json!(null));
-    wallet.flush_outbox().await.unwrap();
-    assert!(
-        wallet
-            .unacknowledged_events()
-            .await
-            .unwrap()
-            .iter()
-            .any(|e| matches!(
-                e,
-                AppEvent::RecordJobDropped { msg_id: m, .. } if *m == msg_id
-            ))
-    );
-    assert!(
-        wallet
-            .reader()
-            .exists(&format!("out/{msg_id}"))
-            .await
-            .unwrap()
-    );
-    assert!(matches!(
-        wallet.delivery(&msg_id).await.unwrap(),
-        Some(Delivery::Queued { .. })
     ));
 }
 
@@ -13641,395 +13447,49 @@ async fn test_records_view_of_the_held_delete_after_a_404_is_named() {
 
 #[tokio::test]
 async fn test_records_update_returns_the_conflict_when_a_delete_lands() {
-    // A try built on a value never turns into a create over a delete: the call returns
-    // the conflict, and `change` isn't asked again with nothing (Dispatch spec 10.3).
-    let s = Setup::new();
-    let mut wallet = s.join("wallet").await;
-    let mut phone = s.join("phone").await;
-    let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
-    read_on(&mut phone).await;
-    phone.delete_record(&target, vec![]).await.unwrap();
-    let mut asked = Vec::new();
-    let updated = wallet
-        .update_record(&target, vec![], |current| {
-            asked.push(current.map(<[u8]>::to_vec));
-            Some(value(&["a", "b"]))
-        })
-        .await;
-    assert_eq!(
-        updated.as_ref().err().and_then(AppError::code),
-        Some(ErrorCode::Conflict),
-        "{updated:?}"
-    );
-    assert_eq!(asked, vec![Some(value(&["a"]))], "asked once, on the value");
-    let key = wallet.record_key(&target).unwrap();
-    let held = wallet.shared_record(&key).await.unwrap().unwrap();
-    assert_eq!(held.content, RecordContent::Deleted);
-}
-
-/// What the record job of the test below was queued against.
-#[derive(Clone, Copy, Debug)]
-enum JobBase {
-    /// A live value.
-    Value,
-    /// A delete the wallet holds.
-    Delete,
-    /// Nothing: the key was never written.
-    Nothing,
-}
-
-/// A record job queued against `base`, its first write refused for now; then the phone
-/// writes the record and deletes it, and the wallet flushes without reading. Its first try
-/// is refused and its read takes the phone's delete: the job doesn't write over it. It
-/// stops, and the protocol is told which record and which delete, once (Dispatch spec 10.3).
-async fn record_job_stops_at_a_later_delete(base: JobBase) {
-    let s = Setup::new();
-    let mut wallet = s.join("wallet").await;
-    let mut phone = s.join("phone").await;
-    let target = s.target("bob");
-    let key = wallet.record_key(&target).unwrap();
-    match base {
-        JobBase::Value => {
-            wallet
-                .put_record(&target, &value(&["a"]), vec![])
-                .await
-                .unwrap();
+    // A try built on nothing, on a value or on an earlier delete never turns into a create
+    // over a delete that came since: the call returns the conflict, and `change` isn't asked
+    // again (Dispatch spec 10.3).
+    let live = RecordContent::Value(value(&["a"]));
+    for start in [None, Some(live), Some(RecordContent::Deleted)] {
+        let s = Setup::new();
+        let mut wallet = s.join("wallet").await;
+        let mut phone = s.join("phone").await;
+        let target = s.target("n1");
+        let key = wallet.record_key(&target).unwrap();
+        if start.is_some() {
+            let written = wallet.put_record(&target, &value(&["a"]), vec![]).await;
+            written.unwrap();
         }
-        JobBase::Delete => {
-            created_and_deleted(&mut wallet, &target).await;
+        if start == Some(RecordContent::Deleted) {
+            wallet.delete_record(&target, vec![]).await.unwrap();
         }
-        JobBase::Nothing => {}
+        let held = wallet.shared_record(&key).await.unwrap();
+        assert_eq!(held.map(|held| held.content), start);
+        read_on(&mut phone).await;
+        let written = phone.put_record(&target, &value(&["a", "c"]), vec![]).await;
+        written.unwrap();
+        phone.delete_record(&target, vec![]).await.unwrap();
+        let mut asked = Vec::new();
+        let updated = wallet
+            .update_record(&target, vec![], |current| {
+                asked.push(current.map(<[u8]>::to_vec));
+                Some(value(&["a", "b"]))
+            })
+            .await;
+        assert_eq!(
+            updated.as_ref().err().and_then(AppError::code),
+            Some(ErrorCode::Conflict),
+            "{start:?}: {updated:?}"
+        );
+        let built_on = match &start {
+            Some(RecordContent::Value(value)) => Some(value.clone()),
+            _ => None,
+        };
+        assert_eq!(asked, vec![built_on], "asked once, on {start:?}");
+        let held = wallet.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(held.content, RecordContent::Deleted, "{start:?}");
     }
-    // A first message adds the reply grant, so the fault below meets the record job.
-    wallet.send(s.note("first")).await.unwrap();
-    let mut message = s.note("hello");
-    message.record = Some(RecordJob {
-        target: target.clone(),
-        tag: b"sent".to_vec(),
-    });
-    s.w.dispatch.fail_next(Fault::Error {
-        path: "ops".into(),
-        code: ErrorCode::Unavailable,
-        current: json!(null),
-    });
-    let (msg_id, delivery) = wallet.send(message).await.unwrap();
-    assert!(accepted(&delivery), "{base:?}: {delivery:?}");
-    read_on(&mut phone).await;
-    phone
-        .put_record(&target, &value(&["p"]), vec![])
-        .await
-        .unwrap();
-    let deleted = phone.delete_record(&target, vec![]).await.unwrap();
-    let report = wallet.flush_outbox().await.unwrap();
-    assert!(report.queued.is_empty(), "{base:?}: {report:?}");
-    let told = record_jobs_stopped(&mut wallet).await;
-    assert!(
-        matches!(
-            told.as_slice(),
-            [AppEvent::RecordJobStopped { msg_id: m, key: k, generation, version, .. }]
-                if *m == msg_id
-                    && *k == key
-                    && RecordVersion::new(*generation, *version) == deleted.version
-        ),
-        "{base:?}: {told:?}"
-    );
-    let at_dispatch =
-        s.w.dispatch
-            .lock()
-            .shared
-            .records
-            .get(&key)
-            .cloned()
-            .unwrap();
-    assert!(
-        at_dispatch.state.deleted,
-        "{base:?}: nothing written over it"
-    );
-    assert_eq!(at_dispatch.state.version, deleted.version, "{base:?}");
-    wallet.flush_outbox().await.unwrap();
-    assert_eq!(
-        record_jobs_stopped(&mut wallet).await.len(),
-        1,
-        "{base:?}: told once"
-    );
-}
-
-#[tokio::test]
-async fn test_send_record_job_queued_on_a_value_stops_at_a_later_delete() {
-    Box::pin(record_job_stops_at_a_later_delete(JobBase::Value)).await;
-}
-
-#[tokio::test]
-async fn test_send_record_job_queued_on_a_delete_stops_at_a_later_delete() {
-    Box::pin(record_job_stops_at_a_later_delete(JobBase::Delete)).await;
-}
-
-#[tokio::test]
-async fn test_send_record_job_queued_on_nothing_stops_at_a_later_delete() {
-    Box::pin(record_job_stops_at_a_later_delete(JobBase::Nothing)).await;
-}
-
-/// The record job's duty events not yet acknowledged that stopped it.
-async fn record_jobs_stopped(app: &mut App) -> Vec<AppEvent> {
-    app.unacknowledged_events()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(|e| matches!(e, AppEvent::RecordJobStopped { .. }) && e.is_duty())
-        .collect()
-}
-
-/// A record job queued on a value, its first try made with the Dispatch acting as `fault`
-/// says; returns the wallet, the phone, the record key, the message ID and the batch the
-/// try left kept.
-async fn record_job_left_kept(
-    s: &Setup,
-    target: &RecordTarget,
-    fault: Fault,
-) -> (App, App, [u8; 32], String, [u8; 16]) {
-    let mut wallet = s.join("wallet").await;
-    let phone = s.join("phone").await;
-    let key = wallet.record_key(target).unwrap();
-    wallet
-        .put_record(target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
-    // A first message adds the reply grant, so the fault below meets the record job.
-    wallet.send(s.note("first")).await.unwrap();
-    let mut message = s.note("hello");
-    message.record = Some(RecordJob {
-        target: target.clone(),
-        tag: b"sent".to_vec(),
-    });
-    s.w.dispatch.fail_next(fault);
-    let (msg_id, delivery) = wallet.send(message).await.unwrap();
-    assert!(accepted(&delivery), "{delivery:?}");
-    let kept = wallet.kept_batches().await.unwrap();
-    let [(batch_id, _)] = kept.as_slice() else {
-        panic!("{kept:?}")
-    };
-    let batch_id = *batch_id;
-    (wallet, phone, key, msg_id, batch_id)
-}
-
-/// The record job's first try applies, its answer lost; the phone reads it, then writes
-/// the record again: a delete, or a value without the message (`delete`). The wallet reads,
-/// which settles the kept batch as applied, and flushes. The job's write is made, so the
-/// job is done: it isn't stopped, and nothing is written again over the phone's write.
-async fn record_job_applied_before_a_later_write(delete: bool) {
-    let s = Setup::new();
-    let target = s.target("bob");
-    let (mut wallet, mut phone, key, msg_id, _) =
-        record_job_left_kept(&s, &target, Fault::LoseAnswer { path: "ops".into() }).await;
-    read_on(&mut phone).await;
-    let written = phone.shared_record(&key).await.unwrap().unwrap();
-    assert_eq!(
-        written.content.value(),
-        Some(value(&["a", msg_id.as_str()]).as_slice())
-    );
-    let later = if delete {
-        phone.delete_record(&target, vec![]).await.unwrap()
-    } else {
-        phone
-            .put_record(&target, &value(&["p"]), vec![])
-            .await
-            .unwrap()
-    };
-    wallet.receive_known(None).await.unwrap();
-    let report = wallet.flush_outbox().await.unwrap();
-    assert!(report.queued.is_empty(), "{report:?}");
-    let told = record_jobs_stopped(&mut wallet).await;
-    assert!(told.is_empty(), "delete {delete}: {told:?}");
-    let at_dispatch =
-        s.w.dispatch
-            .lock()
-            .shared
-            .records
-            .get(&key)
-            .cloned()
-            .unwrap();
-    assert_eq!(at_dispatch.state.version, later.version, "delete {delete}");
-    assert_eq!(at_dispatch.state.deleted, delete);
-}
-
-#[tokio::test]
-async fn test_send_record_job_applied_before_a_later_delete_is_done() {
-    Box::pin(record_job_applied_before_a_later_write(true)).await;
-}
-
-#[tokio::test]
-async fn test_send_record_job_applied_before_a_later_put_is_done() {
-    Box::pin(record_job_applied_before_a_later_write(false)).await;
-}
-
-#[tokio::test]
-async fn test_send_record_job_waits_while_its_try_is_still_kept() {
-    // The job's first try applies, its answer lost; the phone deletes the record, and the
-    // wallet takes the delete by reading that record alone, its kept batch still kept. A
-    // flush that can't send the batch again doesn't stop the job, whose write may yet show
-    // as applied; the next flush settles the batch as applied, and the job is done.
-    let s = Setup::new();
-    let target = s.target("bob");
-    let (mut wallet, mut phone, key, _, batch_id) =
-        record_job_left_kept(&s, &target, Fault::LoseAnswer { path: "ops".into() }).await;
-    read_on(&mut phone).await;
-    let deleted = phone.delete_record(&target, vec![]).await.unwrap();
-    wallet.read_record(&target).await.unwrap();
-    let unavailable = || Fault::Error {
-        path: "ops".into(),
-        code: ErrorCode::Unavailable,
-        current: json!(null),
-    };
-    for _ in 0..4 {
-        s.w.dispatch.fail_next(unavailable());
-    }
-    let report = wallet.flush_outbox().await.unwrap();
-    s.w.dispatch.lock().faults.clear();
-    assert_eq!(report.queued.len(), 1, "{report:?}");
-    assert!(record_jobs_stopped(&mut wallet).await.is_empty());
-    assert!(matches!(
-        wallet.kept_batch(batch_id).await.unwrap(),
-        Some(crate::app::KeptBatchStatus::Kept { .. })
-    ));
-    let report = wallet.flush_outbox().await.unwrap();
-    assert!(report.queued.is_empty(), "{report:?}");
-    let told = record_jobs_stopped(&mut wallet).await;
-    assert!(told.is_empty(), "{told:?}");
-    let at_dispatch =
-        s.w.dispatch
-            .lock()
-            .shared
-            .records
-            .get(&key)
-            .cloned()
-            .unwrap();
-    assert!(at_dispatch.state.deleted);
-    assert_eq!(at_dispatch.state.version, deleted.version);
-}
-
-/// The record job's first try is never answered and never applied; the phone deletes the
-/// record. With `past` the wallet reads only past the window in which a resend tells, so
-/// the batch is dropped with its fate unknown; without, the read sends it again and the
-/// Dispatch refuses it. The flush stops the job: the protocol is told the batch only while it
-/// may have applied.
-async fn record_job_unapplied_stops_at_a_delete(past: bool) {
-    let s = Setup::new();
-    let target = s.target("bob");
-    let (mut wallet, mut phone, key, msg_id, batch_id) = record_job_left_kept(
-        &s,
-        &target,
-        Fault::Unanswered {
-            path: "ops".into(),
-            after: 0,
-        },
-    )
-    .await;
-    if past {
-        s.w.clock
-            .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
-    }
-    read_on(&mut phone).await;
-    let deleted = phone.delete_record(&target, vec![]).await.unwrap();
-    wallet.receive_known(None).await.unwrap();
-    let status = wallet.kept_batch(batch_id).await.unwrap();
-    assert!(
-        matches!(
-            status,
-            Some(crate::app::KeptBatchStatus::Dropped { ref reason, .. })
-                if matches!(reason, crate::app::KeptBatchDrop::Uncertain) == past
-        ),
-        "past {past}: {status:?}"
-    );
-    let report = wallet.flush_outbox().await.unwrap();
-    assert!(report.queued.is_empty(), "{report:?}");
-    let told = record_jobs_stopped(&mut wallet).await;
-    let named = past.then_some(batch_id);
-    assert!(
-        matches!(
-            told.as_slice(),
-            [AppEvent::RecordJobStopped { msg_id: m, key: k, version, batch_id, .. }]
-                if *m == msg_id && *k == key && *version == deleted.version.version
-                    && *batch_id == named
-        ),
-        "past {past}: {told:?}"
-    );
-    let at_dispatch =
-        s.w.dispatch
-            .lock()
-            .shared
-            .records
-            .get(&key)
-            .cloned()
-            .unwrap();
-    assert!(at_dispatch.state.deleted);
-    assert_eq!(at_dispatch.state.version, deleted.version);
-}
-
-#[tokio::test]
-async fn test_send_record_job_refused_try_stops_naming_no_batch() {
-    Box::pin(record_job_unapplied_stops_at_a_delete(false)).await;
-}
-
-#[tokio::test]
-async fn test_send_record_job_unknown_try_stops_naming_its_batch() {
-    Box::pin(record_job_unapplied_stops_at_a_delete(true)).await;
-}
-
-#[tokio::test]
-async fn test_send_record_job_restored_before_its_write_stops_at_a_later_delete() {
-    let s = Setup::new();
-    let mut wallet = s.join("wallet").await;
-    let mut phone = s.join("phone").await;
-    let target = s.target("bob");
-    let key = created_and_deleted(&mut wallet, &target).await;
-    let mut message = s.note("hello");
-    message.record = Some(RecordJob {
-        target: target.clone(),
-        tag: vec![],
-    });
-    let msg_id = wallet.queue(message).await.unwrap();
-    let backup = wallet.backup().await.unwrap();
-
-    wallet.flush_outbox().await.unwrap();
-    let written = wallet.shared_record(&key).await.unwrap().unwrap();
-    assert_eq!(ids(written.content.value()), std::slice::from_ref(&msg_id));
-    read_on(&mut phone).await;
-    phone.delete_record(&target, vec![]).await.unwrap();
-    let deleted = s.w.dispatch.record(&key).unwrap().revision;
-
-    // Restored onto a new store, which can't know the job was done: one in place keeps the
-    // store's own record of it.
-    drop(wallet);
-    let mut restored = Box::pin(App::restore(
-        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    ))
-    .await
-    .unwrap();
-    restored.receive(None).await.unwrap();
-    restored.end_reconcile_all().await.unwrap();
-    // The protocol, after its read, still wants the message the restore holds.
-    for held in restored.restore_held_messages("sample").await.unwrap() {
-        restored
-            .release_restore_hold("sample", &held, crate::app::ReplyGrantOnRelease::IfOwed)
-            .await
-            .unwrap();
-    }
-    restored.flush_outbox().await.unwrap();
-    let events = record_jobs_stopped(&mut restored).await;
-    assert!(
-        matches!(events.as_slice(), [AppEvent::RecordJobStopped {
-        msg_id: stopped, item_hash, batch_id: None, ..
-    }] if stopped == &msg_id && *item_hash == deleted.item_hash),
-        "{events:?}"
-    );
-    assert_eq!(s.w.dispatch.record(&key).unwrap().revision, deleted);
 }
 
 async fn deletion_receipts(app: &App) -> Vec<serde_json::Value> {
@@ -15840,26 +15300,20 @@ enum UploadedDelete {
     Same,
     Other,
     OtherBeforeOriginalReceipt,
-    // A delete without its proof takes the next version after the one it was built on.
-    SameAtEarlierVersion,
 }
 
-/// Queue a job on a delete, then recover the account with that operation or a different
-/// delete at its version. A restore in place takes the queued job back from backup bytes.
-async fn record_job_after_delete_upload(uploaded: UploadedDelete, restore: bool) {
+/// Read a delete, then recover the account with that operation or a different delete at its
+/// version.
+async fn recovery_after_delete_upload(uploaded: UploadedDelete) {
     let s = Setup::new();
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
-    let mut reader = if restore {
-        None
-    } else {
-        Some(s.join("reader").await)
-    };
+    let mut reader = s.join("reader").await;
     let different = matches!(
         uploaded,
         UploadedDelete::Other | UploadedDelete::OtherBeforeOriginalReceipt
     );
-    let without_receipt = uploaded == UploadedDelete::Other && !restore;
+    let without_receipt = uploaded == UploadedDelete::Other;
     // When the wallet and reader have only a proofless read, the original writer
     // stays offline through recovery.
     let mut offline_writer = if without_receipt {
@@ -15873,12 +15327,6 @@ async fn record_job_after_delete_upload(uploaded: UploadedDelete, restore: bool)
         .put_record(&target, &value(&["a"]), vec![])
         .await
         .unwrap();
-    if uploaded == UploadedDelete::SameAtEarlierVersion {
-        writer
-            .put_record(&s.target("other"), &value(&["b"]), vec![])
-            .await
-            .unwrap();
-    }
     let key = writer.delete_record(&target, vec![]).await.unwrap().key;
     if without_receipt {
         s.w.dispatch.lock().shared.hide_proofs = true;
@@ -15886,58 +15334,28 @@ async fn record_job_after_delete_upload(uploaded: UploadedDelete, restore: bool)
     }
     let original_delete = s.w.dispatch.record(&key).unwrap();
     assert!(original_delete.state.deleted);
-    if let Some(reader) = &mut reader {
-        s.protocol
-            .observe_deletes
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        let held = reader.read_record(&target).await.unwrap().unwrap();
-        assert_eq!(held.content, RecordContent::Deleted);
-        assert_eq!(reader.state.deletion_receipts.len(), 1);
-        assert_eq!(
-            deletion_receipts(reader).await[0]["original"],
-            !without_receipt
-        );
-        assert_eq!(
-            deletion_receipts(reader).await[0]["hash"],
-            json!(original_delete.revision.item_hash)
-        );
-    }
-    wallet.send(s.note("first")).await.unwrap();
-    let mut message = s.note("hello");
-    message.record = Some(RecordJob {
-        target: target.clone(),
-        tag: b"sent".to_vec(),
-    });
-    s.w.dispatch.fail_next(Fault::Error {
-        path: "ops".into(),
-        code: ErrorCode::Unavailable,
-        current: json!(null),
-    });
-    let (msg_id, delivery) = wallet.send(message).await.unwrap();
-    assert!(accepted(&delivery), "{delivery:?}");
-    if restore {
-        let bytes = wallet.backup().await.unwrap().to_bytes().unwrap();
-        let backup = crate::app::AppBackup::from_bytes(&bytes).unwrap();
-        drop(wallet);
-        wallet = Box::pin(App::restore(
-            s.env(),
-            s.protocol.clone(),
-            World::config(),
-            &backup,
-        ))
-        .await
-        .unwrap();
-    }
-    if let Some(reader) = &reader {
-        for app in [&wallet, reader] {
-            let evidence = app.shared_evidence().await.unwrap();
-            let delete = evidence
-                .ops
-                .iter()
-                .find(|write| write.op == original_delete.op)
-                .expect("both apps hold the original signed delete");
-            assert_eq!(delete.proof.is_some(), !without_receipt);
-        }
+    s.protocol
+        .observe_deletes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let held = reader.read_record(&target).await.unwrap().unwrap();
+    assert_eq!(held.content, RecordContent::Deleted);
+    assert_eq!(reader.state.deletion_receipts.len(), 1);
+    assert_eq!(
+        deletion_receipts(&reader).await[0]["original"],
+        !without_receipt
+    );
+    assert_eq!(
+        deletion_receipts(&reader).await[0]["hash"],
+        json!(original_delete.revision.item_hash)
+    );
+    for app in [&wallet, &reader] {
+        let evidence = app.shared_evidence().await.unwrap();
+        let delete = evidence
+            .ops
+            .iter()
+            .find(|write| write.op == original_delete.op)
+            .expect("both apps hold the original signed delete");
+        assert_eq!(delete.proof.is_some(), !without_receipt);
     }
     s.w.dispatch.lock().shared.hide_proofs = false;
     let original = SignedOp::peek(&original_delete.op).unwrap();
@@ -15984,10 +15402,7 @@ async fn record_job_after_delete_upload(uploaded: UploadedDelete, restore: bool)
         String::from_utf8_lossy(&answer.body)
     );
     let taken = s.w.dispatch.record(&key).unwrap();
-    assert_eq!(
-        taken.state.version == original_delete.state.version,
-        uploaded != UploadedDelete::SameAtEarlierVersion
-    );
+    assert_eq!(taken.state.version, original_delete.state.version);
     assert_ne!(
         taken.revision.generation,
         original_delete.revision.generation
@@ -15996,7 +15411,7 @@ async fn record_job_after_delete_upload(uploaded: UploadedDelete, restore: bool)
         taken.revision.item_hash == original_delete.revision.item_hash,
         !different
     );
-    if !restore && uploaded == UploadedDelete::Same {
+    if uploaded == UploadedDelete::Same {
         phone.read_record(&target).await.unwrap();
         let receipts = deletion_receipts(&phone).await;
         assert_eq!(receipts.len(), 1);
@@ -16006,106 +15421,68 @@ async fn record_job_after_delete_upload(uploaded: UploadedDelete, restore: bool)
         );
         assert_eq!(receipts[0]["original"], false);
     }
-    if let Some(reader) = &mut reader {
-        reader.receive_known(None).await.unwrap();
-        let recovered = s.w.dispatch.record(&key).unwrap();
-        if uploaded == UploadedDelete::OtherBeforeOriginalReceipt {
-            assert_eq!(recovered.op, original_delete.op);
-            assert_eq!(recovered.state.version, original_delete.state.version);
-        } else {
-            assert_eq!(recovered.op, taken.op);
-        }
-        let held = reader.read_record(&target).await.unwrap().unwrap();
-        assert_eq!(held.divergent, different);
-        assert_eq!(
-            held.different_write_at_held_version,
-            uploaded == UploadedDelete::Other,
-            "only a different signed delete at the held version changes the write base"
-        );
-        assert_eq!(
-            reader.state.deletion_receipts.is_empty(),
-            uploaded == UploadedDelete::Other
-        );
-        let receipts = deletion_receipts(reader).await;
-        assert_eq!(receipts.len(), 1);
-        assert_eq!(
-            receipts[0]["hash"],
-            json!(original_delete.revision.item_hash)
-        );
-    }
-    wallet.receive_known(None).await.unwrap();
-    if wallet.reconcile_mode() {
-        wallet.end_reconcile_all().await.unwrap();
-    }
-    wallet.flush_outbox().await.unwrap();
-    let at_dispatch = s.w.dispatch.record(&key).unwrap();
-    let told = record_jobs_stopped(&mut wallet).await;
-    if matches!(
-        uploaded,
-        UploadedDelete::Same | UploadedDelete::OtherBeforeOriginalReceipt
-    ) {
-        assert!(!at_dispatch.state.deleted, "the queued write applied");
-        let held = wallet.shared_record(&key).await.unwrap().unwrap();
-        assert_eq!(ids(held.content.value()), [msg_id]);
-        assert!(told.is_empty(), "{told:?}");
+    reader.receive_known(None).await.unwrap();
+    let recovered = s.w.dispatch.record(&key).unwrap();
+    if uploaded == UploadedDelete::OtherBeforeOriginalReceipt {
+        assert_eq!(recovered.op, original_delete.op);
+        assert_eq!(recovered.state.version, original_delete.state.version);
     } else {
+        assert_eq!(recovered.op, taken.op);
+    }
+    let held = reader.read_record(&target).await.unwrap().unwrap();
+    assert_eq!(held.divergent, different);
+    assert_eq!(
+        held.different_write_at_held_version,
+        uploaded == UploadedDelete::Other,
+        "only a different signed delete at the held version changes the write base"
+    );
+    assert_eq!(
+        reader.state.deletion_receipts.is_empty(),
+        uploaded == UploadedDelete::Other
+    );
+    let receipts = deletion_receipts(&reader).await;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(
+        receipts[0]["hash"],
+        json!(original_delete.revision.item_hash)
+    );
+    if uploaded == UploadedDelete::Other {
         assert_eq!(
-            at_dispatch.revision, taken.revision,
+            s.w.dispatch.record(&key).unwrap().revision,
+            taken.revision,
             "the delete stays current"
         );
-        assert!(
-            matches!(told.as_slice(), [AppEvent::RecordJobStopped {
-                msg_id: stopped, key: record, generation, version, item_hash, ..
-            }] if stopped == &msg_id && *record == key
-                && RecordVersion::new(*generation, *version) == taken.state.version
-                && *item_hash == op.item_hash().unwrap()),
-            "{told:?}"
+        // The service reports that it has forgotten the delete. The next write creates
+        // the record, and no longer builds on either signed delete.
+        s.w.dispatch.lock().shared.records.remove(&key);
+        let held = reader.read_record(&target).await.unwrap().unwrap();
+        assert!(!held.different_write_at_held_version);
+        assert_eq!(
+            reader.record_condition(&key).await.unwrap(),
+            Condition::RecordVersion {
+                key,
+                version: RecordVersion::NONE
+            }
         );
-        if let Some(reader) = &mut reader {
-            // The service reports that it has forgotten the delete. The next write creates
-            // the record, and no longer builds on either signed delete.
-            s.w.dispatch.lock().shared.records.remove(&key);
-            let held = reader.read_record(&target).await.unwrap().unwrap();
-            assert!(!held.different_write_at_held_version);
-            assert_eq!(
-                reader.record_condition(&key).await.unwrap(),
-                Condition::RecordVersion {
-                    key,
-                    version: RecordVersion::NONE
-                }
-            );
-        }
     }
 }
 
 #[tokio::test]
-async fn test_send_record_job_stops_at_another_delete_at_its_version() {
-    Box::pin(record_job_after_delete_upload(UploadedDelete::Other, false)).await;
+async fn test_records_recovery_uploads_another_delete_at_the_held_version() {
+    Box::pin(recovery_after_delete_upload(UploadedDelete::Other)).await;
 }
 
 #[tokio::test]
-async fn test_send_record_job_uses_its_proved_delete_after_a_different_upload() {
-    Box::pin(record_job_after_delete_upload(
+async fn test_records_recovery_restores_a_proved_delete_after_a_different_upload() {
+    Box::pin(recovery_after_delete_upload(
         UploadedDelete::OtherBeforeOriginalReceipt,
-        false,
     ))
     .await;
 }
 
 #[tokio::test]
-async fn test_send_record_job_applies_over_the_same_uploaded_delete() {
-    Box::pin(record_job_after_delete_upload(UploadedDelete::Same, false)).await;
-}
-
-#[tokio::test]
-async fn test_send_record_job_restored_in_place_keeps_its_delete() {
-    for uploaded in [
-        UploadedDelete::Same,
-        UploadedDelete::Other,
-        UploadedDelete::SameAtEarlierVersion,
-    ] {
-        Box::pin(record_job_after_delete_upload(uploaded, true)).await;
-    }
+async fn test_records_recovery_uploads_the_same_delete() {
+    Box::pin(recovery_after_delete_upload(UploadedDelete::Same)).await;
 }
 
 #[tokio::test]
