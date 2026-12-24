@@ -2908,8 +2908,9 @@ impl App {
         }
         // One owed outside the feed that waits for a key while the read goes on for the
         // others takes its protocol's own position as its place, or that of a deny list gap
-        // owed before it, which waits for the listing: that protocol stays there, told
-        // nothing further, until the listing is made.
+        // owed before it in the same sequence, which waits for the listing: that protocol
+        // stays there, told nothing further, until the listing is made. The gap a provider
+        // loss leaves lies in the sequence it ended, and waits for no listing of this one.
         let gap = self
             .reader()
             .get::<super::feed::OwedGap>(super::feed::DENY_GAP)
@@ -2917,9 +2918,14 @@ impl App {
             .map(|gap| (gap.generation, gap.seq));
         for (name, at) in &waiting {
             if at.is_none() {
-                let place = std::iter::once(self.told(name))
-                    .chain(gap)
-                    .min_by_key(|at| self.feed_order(at.0, at.1));
+                let told = self.told(name);
+                let order = self.feed_order(told.0, told.1);
+                let place = gap
+                    .filter(|gap| {
+                        let gap = self.feed_order(gap.0, gap.1);
+                        gap.0 == order.0 && gap < order
+                    })
+                    .or(Some(told));
                 for owed in &mut left.to {
                     if owed.0 == *name {
                         owed.1 = place;
