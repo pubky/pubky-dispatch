@@ -126,11 +126,12 @@ pub(super) struct Lane {
     pub(super) appended: Option<Result<AppendAnswer, AppError>>,
     /// The request to make once more, if what it was for is still wanted.
     pub(super) corrected: Option<Box<Corrected>>,
-    /// Why its Dispatch gave no answer to the last request: the messages after the one that
-    /// asked it don't ask it again, which would take as long for each.
+    /// Why its Dispatch gave no answer to the last request, or none the app can go on with:
+    /// nothing after it in the lane asks that Dispatch again, which would take as long for each
+    /// message.
     pub(super) silent: Option<String>,
-    /// Its `identity.json` was read again after an answer that puts the copy held in doubt:
-    /// once a lane.
+    /// Its `identity.json` was read again after an answer that puts the copy held in doubt, or
+    /// its directory after one that isn't of that copy: once a lane.
     pub(super) reread: bool,
 }
 
@@ -606,7 +607,10 @@ impl App {
     /// The delivery of the own `identity.json` that `lane` still owes once its messages went.
     async fn hand_over_owed(&mut self, lane: &mut Lane) -> Result<Option<LaneRequest>, AppError> {
         let is_due = self.lanes.take_identity_due(&lane.to);
-        if !is_due || !self.owes_identity(&lane.to).await? || self.may_ask_others().await?.is_err()
+        if !is_due
+            || lane.silent.is_some()
+            || !self.owes_identity(&lane.to).await?
+            || self.may_ask_others().await?.is_err()
         {
             return Ok(None);
         }

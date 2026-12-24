@@ -493,6 +493,65 @@ async fn test_lanes_answer_too_large_for_the_store_leaves_the_message_queued() {
     assert_eq!(carol.dispatch.received(), ids);
 }
 
+/// A Dispatch whose directory names a newer document, of the next generation, at each of its
+/// next `left` reads.
+struct Restless {
+    dispatch: Arc<PeerDispatch>,
+    left: AtomicUsize,
+}
+
+impl Transport for Restless {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        let left = self.left.load(Ordering::SeqCst);
+        if request.path_and_query.ends_with("/directory") && left > 0 {
+            self.left.store(left - 1, Ordering::SeqCst);
+            let mut dispatch = self.dispatch.lock();
+            dispatch.body.version += 1;
+            dispatch.body.generation += 1;
+        }
+        let answer = self.dispatch.transport();
+        Box::pin(async move { answer.send(request).await })
+    }
+}
+
+/// A directory that names another Dispatch or generation than the one it was read at is read
+/// again there, once a flush. A contact that names a newer one each time gets no further
+/// request: its messages wait for the next flush, as those to one out of reach, and hold up
+/// nobody. Once it stays where it is they go.
+#[tokio::test]
+async fn test_lanes_contact_that_moves_at_each_read_ends_its_lane() {
+    for (moves, reads, arrives) in [(1, 2, true), (20, 2, false)] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let [carol, dave] = ["carol", "dave"].map(|name| Contact::new(&s, name));
+        let to = [carol.pubky, carol.pubky, dave.pubky];
+        let ids = queue_to(&s, &mut app, &to).await;
+        let restless = Restless {
+            dispatch: Arc::clone(&carol.dispatch),
+            left: AtomicUsize::new(moves),
+        };
+        let restless = Arc::new(restless);
+        let transport = Arc::clone(&restless) as Arc<dyn Transport>;
+        s.router.add("https://carol.example", transport);
+        app.flush_outbox().await.unwrap();
+        assert_eq!(carol.asked("GET directory"), reads, "{moves}");
+        assert_eq!(dave.dispatch.received(), ids[2..]);
+        if !arrives {
+            assert_eq!(carol.asked("POST inbox"), 0);
+            assert_eq!(tries(&app, &ids[..2]).await, [1, 1]);
+            for id in &ids[..2] {
+                let owed = app.outbox_delivery(id).await.unwrap().unwrap();
+                assert!(owed.unreached, "{owed:?}");
+            }
+            app.flush_outbox().await.unwrap();
+            assert_eq!(carol.asked("GET directory"), 2 * reads);
+            restless.left.store(0, Ordering::SeqCst);
+            app.flush_outbox().await.unwrap();
+        }
+        assert_eq!(carol.dispatch.received(), ids[..2], "{moves}");
+    }
+}
+
 /// Loaded again, the app looks at its own entry before it asks a contact anything. While its
 /// own Dispatch doesn't answer that look, the message stays queued, untried, and nothing at all
 /// is asked of the contact: there is no request to make without the app. The next flush begins

@@ -1043,8 +1043,9 @@ pub struct OutboxDelivery {
     pub tries: u64,
     /// The host or its protocol holds it back now, so a try would send nothing.
     pub waits: bool,
-    /// The recipient's servers gave no answer in the last try: they can't be reached, or the
-    /// app itself was offline.
+    /// The recipient's servers gave no answer the message could go by in the last try: they
+    /// can't be reached, the app itself was offline, or its directory named a newer
+    /// `identity.json` at each read.
     pub unreached: bool,
 }
 
@@ -1514,7 +1515,7 @@ pub(super) struct Trying {
     resealed: usize,
     /// What waits for the recipient's `identity.json` to be read again.
     reread: Option<Reread>,
-    /// The recipient's servers gave the last request no answer.
+    /// [`OutboxDelivery::unreached`].
     pub(super) unreached: bool,
 }
 
@@ -3673,6 +3674,23 @@ impl App {
             }
             Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
         }
+        // The directory just read isn't of the copy held now, which it may have brought itself:
+        // it is read again, once a lane. A recipient that names a newer document at each read
+        // would keep the app reading, so its messages wait for the next flush.
+        if trying
+            .directory
+            .as_ref()
+            .is_some_and(|read| !read.is_under(&doc))
+        {
+            trying.directory = None;
+            if std::mem::replace(&mut lane.reread, true) {
+                let why = "Dispatch spec 8.1: the recipient's directory names a newer identity.json \
+                           at each read";
+                lane.silent = Some(why.to_owned());
+                trying.unreached = true;
+                return Ok(Tried::Queued(why.to_owned()));
+            }
+        }
         // What an earlier address was given says nothing about this one, nor does the delivery of
         // an earlier own document: the certificate presented now may only be in the newer one.
         let at = (Address::of(&doc), self.state.own_doc.version());
@@ -3717,7 +3735,6 @@ impl App {
                 // A cached directory that leaves no app is read again once before the
                 // recipient counts as unreachable (Dispatch spec 8.1).
                 let read = trying.directory.take();
-                let read = read.filter(|directory| directory.is_under(&doc));
                 let just_read = read.is_some();
                 let directory = match read {
                     Some(directory) => Some(*directory),
