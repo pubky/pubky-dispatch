@@ -398,6 +398,9 @@ impl App {
         };
         if divergent && !held {
             tx.put(&mark, &())?;
+            if let Some(record) = self.held_in(key, tx).await? {
+                self.set_care(key, &record.collection, true, tx).await?;
+            }
             // For the protocol of the record's collection, as far as the app knows it, `tx`'s
             // writes included: the protocol its judging was admitted for.
             let to = match self.record_protocol_in(key, tx).await? {

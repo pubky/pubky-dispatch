@@ -154,9 +154,9 @@ pub use records::{
 pub use send::{
     AppendDecision, Delivery, DeliveryOrigin, DeliveryView, MAX_APPEND_RECORDS,
     MAX_CARRIED_OUTBOX_BYTES, OUTBOX_TRIES_PER_FLUSH, OutboxDelivery, OutboxReport,
-    OutgoingMessage, QueuedMessage, RecordJob, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage,
-    SignedMessage, UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_TRIES,
-    UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
+    OutgoingMessage, QueuedMessage, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage,
+    SignedMessage, UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_QUICK_MS,
+    UNDELIVERABLE_RETRY_MS, UNDELIVERABLE_TRIES, UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -250,8 +250,7 @@ pub struct AppConfig {
     /// work by the calls it makes. One message's delivery round ([`App::send`],
     /// [`App::resend`], [`App::flush_message`]) checks elapsed time before retrying a
     /// stale key, delivering a needed identity or rereading after an unverified answer. A signed
-    /// timestamp correction can add an HTTP send within a call. The message's record
-    /// job uses the separate budget of [`App::update_record`].
+    /// timestamp correction can add an HTTP send within a call.
     pub call_budget_ms: u64,
 }
 
@@ -990,6 +989,11 @@ pub struct App {
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
+    /// The messages whose last try was refused as not admitted or not current, each with its
+    /// recipient and the time, app clock, for as long as the passes over the outbox may leave
+    /// it out ([`UNDELIVERABLE_RETRY_MS`]). Kept in memory only: an app just loaded tries each
+    /// once.
+    refused: HashMap<String, ([u8; 32], u64)>,
     /// The recipients just looked up, with whether their `identity.json` couldn't be read from
     /// their Homeservers: a send doesn't read such a one again, and there is no other lookup,
     /// while the [`LookedUpRecipient`] is held, by the flush under way or by the host. So it
@@ -1402,6 +1406,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
@@ -1620,6 +1625,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
@@ -2073,8 +2079,8 @@ impl App {
         for item in live.refused() {
             if !carried.contains_key(item.msg_id()) {
                 let to = self.owners_of_kind(item.kind());
-                for duty in item.drop_duties() {
-                    self.keep_duty_for(tx, to.clone(), duty)?;
+                if let Some(duty) = item.drop_duty() {
+                    self.keep_duty_for(tx, to, duty)?;
                 }
             }
         }
@@ -2182,9 +2188,8 @@ impl App {
         }
     }
 
-    /// Put the outbox in `backup`, as `reader` holds it (Dispatch spec 11): every message the
-    /// app still owes a job, so a restore delivers what was queued before the backup with
-    /// the same `msg_id` and bytes.
+    /// Put the outbox in `backup`, as `reader` holds it (Dispatch spec 11), so a restore
+    /// delivers what was queued before the backup with the same `msg_id` and bytes.
     /// The expiries the protocols asked of the record go with it.
     async fn carry_outbox(
         &self,
@@ -2525,7 +2530,7 @@ impl App {
     /// delivery both that store and the backup still owed goes by the next flush as before;
     /// one only that store owed, such as a message queued or a re-send asked after the
     /// backup, stays and is held; one whose delivery that store ended isn't delivered, held
-    /// or told again, and keeps only an owed record job.
+    /// or told again.
     /// Past [`SENT_RETENTION_MS`] from the backup, a delivery still owed, held or not, is
     /// given up, with [`AppEvent::DeliveryUnknown`] ([`App::backup`]).
     ///
@@ -3630,6 +3635,7 @@ impl App {
                 next_wait: wait::NextWait::Cursor,
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
+                refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
                 reads_begun: 0,
@@ -4822,8 +4828,7 @@ impl App {
         // longer owed (`App::hold_message`, `App::restore_held_messages`).
         if let Some(msg_id) = duty.given_up() {
             send::end_all_message_holds(tx, msg_id)?;
-            // Retaining an accepted item's record job never queues its ended delivery
-            // again through the sent-message cache (Dispatch spec 11).
+            // The ended delivery is never queued again through the sent-message cache (Dispatch spec 11).
             send::note_given_up(tx, msg_id, self.now())?;
         }
         let kept = events::KeptDuty { to, duty };
