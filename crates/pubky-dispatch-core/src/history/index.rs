@@ -37,12 +37,20 @@ pub struct ListedFile {
 
 impl ListedFile {
     /// The entry of the file `name`, which holds the records at `keys`, in this order.
-    pub fn new<'a>(name: [u8; 32], keys: impl IntoIterator<Item = &'a [u8; 32]>) -> Self {
-        Self {
-            name,
-            keys: keys.into_iter().map(key_prefix).collect(),
-            other: Map::new(),
+    ///
+    /// # Errors
+    ///
+    /// [`crate::Error::Invalid`] without a key: no page with such an entry reads.
+    pub fn new<'a>(name: [u8; 32], keys: impl IntoIterator<Item = &'a [u8; 32]>) -> Result<Self> {
+        let keys: Vec<_> = keys.into_iter().map(key_prefix).collect();
+        if keys.is_empty() {
+            return invalid("Dispatch wire 3.14: a listed file holds a record");
         }
+        Ok(Self {
+            name,
+            keys,
+            other: Map::new(),
+        })
     }
 
     /// The first 12 bytes of the key of each record in the file, in its order.
@@ -298,14 +306,34 @@ impl IndexUpdate {
     ///
     /// # Errors
     ///
-    /// As [`IndexRoot::new`].
+    /// [`crate::Error::Invalid`] when there isn't one name for each page, and as
+    /// [`IndexRoot::new`].
     pub fn root(&self, names: &[[u8; 32]]) -> Result<IndexRoot> {
+        if names.len() != self.pages.len() {
+            return invalid("Dispatch wire 3.14: a root names every page of its index");
+        }
         let pages = [self.kept.as_slice(), names].concat();
         let root = match &self.before {
             Some(before) => before.with_pages(pages),
             None => IndexRoot::new(pages),
         };
         Ok(root?.with_lost_before(self.lost_before))
+    }
+
+    /// Refuse an update whose root has no room for its pages. Every name takes the same space, so
+    /// this is known before a page is stored.
+    fn check_room(&self) -> Result<()> {
+        let new = vec![[0; 32]; self.pages.len()];
+        let before = self.before.as_ref();
+        let (lost_before, other) = before
+            .map(|root| (root.lost_before, root.other.clone()))
+            .unwrap_or_default();
+        let root = IndexRoot {
+            pages: [self.kept.as_slice(), &new].concat(),
+            lost_before: lost_before.max(self.lost_before),
+            other,
+        };
+        root.to_json().map(drop)
     }
 }
 
@@ -314,10 +342,14 @@ impl Index {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Invalid`] when their number differs.
+    /// [`crate::Error::Invalid`] when their number differs, and for a page without a file or with
+    /// one twice.
     pub fn new(root: IndexRoot, pages: Vec<IndexPage>) -> Result<Self> {
         if root.pages.len() != pages.len() {
             return invalid("Dispatch wire 3.14: an index is its root and every page it names");
+        }
+        for page in &pages {
+            page.check()?;
         }
         Ok(Self { root, pages })
     }
@@ -351,7 +383,8 @@ impl Index {
     ///
     /// # Errors
     ///
-    /// [`crate::Error::Invalid`] for a file whose entry alone fits no page.
+    /// [`crate::Error::Invalid`] for a file whose entry alone fits no page, and for more pages than
+    /// the root has room for.
     pub fn with_files<'a>(
         index: Option<&Self>,
         files: impl IntoIterator<Item = &'a ListedFile>,
@@ -393,11 +426,13 @@ impl Index {
             None if !page.files.is_empty() => pages.push(page),
             _ => return Ok(None),
         }
-        Ok(Some(IndexUpdate {
+        let update = IndexUpdate {
             before: index.map(|index| index.root.clone()),
             lost_before,
             kept,
             pages,
-        }))
+        };
+        update.check_room()?;
+        Ok(Some(update))
     }
 }

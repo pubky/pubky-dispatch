@@ -26,7 +26,7 @@ fn key(n: u32) -> [u8; 32] {
 /// The entry of a file `name` with `records` records of its own.
 fn listed(name: u32, records: u32) -> ListedFile {
     let keys: Vec<_> = (0..records).map(|n| key(name * 100_000 + n)).collect();
-    ListedFile::new(key(name), &keys)
+    ListedFile::new(key(name), &keys).unwrap()
 }
 
 /// `index` with `files`, as a writer stores it: the pages, then the root.
@@ -109,6 +109,18 @@ fn test_history_stored_file_opens_as_its_own_kind_and_in_its_own_history_only() 
     }
     // A data epoch whose key the app doesn't hold yet.
     assert!(history.seal(kind, &keys, 3, b"{}").is_err());
+}
+
+#[test]
+fn test_history_stored_file_has_no_epoch_0() {
+    let (identity, keys) = keys();
+    let kind = StoredKind::Page;
+    let stored = binding(&identity).seal(kind, &keys, 1, b"{}").unwrap();
+    assert_eq!(stored_epoch(&stored.bytes).unwrap(), 1);
+    let mut sealed: Value = serde_json::from_slice(&stored.bytes).unwrap();
+    sealed["data_epoch"] = 0.into();
+    let bytes = serde_json::to_vec(&sealed).unwrap();
+    assert!(matches!(stored_epoch(&bytes), Err(Error::Invalid(_))));
 }
 
 #[test]
@@ -292,12 +304,20 @@ fn test_history_index_names_the_files_of_a_record() {
     let mut file = HistoryFile::default();
     file.add("tasks.open", key(1), b"{}").unwrap();
     file.add("tasks.open", key(2), b"{}").unwrap();
-    let entry = file.listed([1; 32]);
+    let entry = file.listed([1; 32]).unwrap();
     let mut prefixes = [key_prefix(&key(1)), key_prefix(&key(2))];
     prefixes.sort_unstable();
     assert_eq!(entry.keys(), prefixes);
     let index = with_files(None, &[entry, listed(3, 1)]);
     assert_eq!(names_of(&index), [[1; 32], key(3)]);
+}
+
+/// A page with such an entry wouldn't read, and the whole index with it.
+#[test]
+fn test_history_index_lists_no_file_without_a_record() {
+    assert!(ListedFile::new([1; 32], &[]).is_err());
+    assert!(HistoryFile::default().listed([1; 32]).is_err());
+    assert_eq!(listed(1, 1).keys().len(), 1);
 }
 
 #[test]
@@ -468,6 +488,57 @@ fn test_history_root_keeps_the_latest_time_of_a_loss() {
     assert_eq!(root("null").unwrap().lost_before(), None);
     assert!(root("2000").is_err());
     assert!(root("\"yesterday\"").is_err());
+}
+
+/// The new root names every page of the update: no fewer, or files would be lost from the index,
+/// and no more.
+#[test]
+fn test_history_new_root_needs_a_name_for_each_new_page() {
+    let index = with_files(None, &[listed(0, 5_000)]);
+    let files: Vec<_> = (1..7).map(|n| listed(n, 5_000)).collect();
+    let update = Index::with_files(Some(&index), &files, None)
+        .unwrap()
+        .unwrap();
+    let names: Vec<_> = (0..4).map(key).collect();
+    assert_eq!(update.pages.len(), 3);
+    assert_eq!(update.root(&names[..3]).unwrap().pages(), &names[..3]);
+    for wrong in [&names[..0], &names[..2], &names[..]] {
+        assert!(update.root(wrong).is_err(), "{} names", wrong.len());
+    }
+}
+
+#[test]
+fn test_history_index_refuses_a_broken_page() {
+    let index = with_files(None, &[listed(1, 1)]);
+    let root = index.root();
+    assert!(Index::new(root.clone(), index.pages().to_vec()).is_ok());
+    assert!(Index::new(root.clone(), vec![IndexPage::default()]).is_err());
+}
+
+/// An update whose root has no room for its pages is refused before any page is stored.
+#[test]
+fn test_history_index_refuses_a_file_its_root_has_no_room_for() {
+    let page = padded(
+        serde_json::json!({"v": 1, "files": [listed(1, 1)]}),
+        MAX_JSON_LEN,
+    );
+    let page = IndexPage::read(&page).unwrap();
+    // The file needs a second page, whose name takes 46 bytes more in the root.
+    let add = |root_len, lost_before| {
+        let root = padded(
+            serde_json::json!({"v": 1, "pages": [b64(&key(1))]}),
+            root_len,
+        );
+        let root = IndexRoot::read(&root).unwrap();
+        let index = Index::new(root, vec![page.clone()]).unwrap();
+        Index::with_files(Some(&index), &[listed(2, 1)], lost_before)
+    };
+    let update = add(MAX_JSON_LEN - 46, None).unwrap().unwrap();
+    let root = update.root(&[key(2)]).unwrap();
+    assert_eq!(root.to_json().unwrap().len(), MAX_JSON_LEN);
+    assert!(add(MAX_JSON_LEN - 45, None).is_err());
+    // The time of a loss takes room as well.
+    assert!(add(MAX_JSON_LEN - 46, Some(1)).is_err());
 }
 
 #[test]

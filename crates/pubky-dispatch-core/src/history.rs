@@ -234,14 +234,20 @@ impl Binding<'_> {
 /// The data epoch of the key that opens a stored file, read without a key: an app that doesn't
 /// hold it yet waits for its key bundle (Dispatch spec 3.5).
 ///
+/// Check first that [`stored_name`] of `bytes` is the name an index or the history record gives:
+/// this doesn't, and other bytes can claim any epoch.
+///
 /// # Errors
 ///
-/// [`Error::Invalid`] for bytes that aren't a sealed value.
+/// [`Error::Invalid`] for bytes that aren't a sealed value, and for the epoch 0, which none has.
 pub fn stored_epoch(bytes: &[u8]) -> Result<u64> {
     if bytes.len() > MAX_STORED_LEN {
         return invalid("Dispatch wire 3.14: a file longer than any a writer makes");
     }
-    Ok(parse_json::<SealedValue>(bytes)?.data_epoch)
+    match parse_json::<SealedValue>(bytes)?.data_epoch {
+        0 => invalid("Dispatch wire 6.2: a sealed value has no data epoch 0"),
+        epoch => Ok(epoch),
+    }
 }
 
 fn write_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -257,7 +263,8 @@ fn read_versioned<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T> {
     }
     match parse_json::<Version>(json)?.v {
         0 => invalid("Dispatch wire 3.14: a history has no version 0"),
-        1 => parse_json(json),
+        // The whole document was checked above, whatever its type.
+        1 => Ok(serde_json::from_slice(json)?),
         _ => Err(Error::LaterVersion(
             "Dispatch wire 3.14: a history of a later version".into(),
         )),
