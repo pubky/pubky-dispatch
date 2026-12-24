@@ -1423,7 +1423,6 @@ impl App {
         batch: &Batch,
         resent: bool,
     ) -> Result<Submitted, AppError> {
-        super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
         // Before the stamp, which says the batch may have been sent.
         self.check_own_key().await?;
         let stamped;
@@ -1502,7 +1501,6 @@ impl App {
         pending: &PendingBatch,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
         tx.local(&pending.local)?;
         // A message whose delivery the app gave up meanwhile, a copy `queue_stored` queued,
         // isn't queued again: the protocol was told it wasn't delivered.
@@ -1799,21 +1797,18 @@ impl App {
         index_kept(tx, id, pending, signed)
     }
 
-    /// The batches kept under `opq/`, by ID.
+    /// The batches kept under `opq/`, by ID, every retained copy of the messages they queue
+    /// checked.
     pub(crate) async fn kept_batches(&self) -> Result<Vec<([u8; 16], PendingBatch)>, AppError> {
-        super::send::validate_outbox(&self.reader(), &self.state.meta, &self.state.cert).await?;
-        self.reader()
-            .scan::<PendingBatch>(PENDING_PREFIX)
-            .await?
+        let batches = self.reader().scan::<PendingBatch>(PENDING_PREFIX).await?;
+        let queued: Vec<_> = batches
+            .iter()
+            .flat_map(|(_, pending)| pending.queued.iter().cloned())
+            .collect();
+        self.check_kept(&queued).await?;
+        batches
             .into_iter()
             .map(|(id, pending)| {
-                if pending
-                    .queued
-                    .iter()
-                    .any(|item| !item.is_own(&self.state.meta, &self.state.cert))
-                {
-                    return Err(AppError::Store(crate::error::StoreError::Corrupt));
-                }
                 pubky_dispatch_core::enc::unb64_array::<16>(&id)
                     .map(|id| (id, pending))
                     .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))
