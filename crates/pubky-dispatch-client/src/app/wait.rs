@@ -51,8 +51,9 @@ pub const MAX_PAUSE_MS: u64 = 60_000;
 #[non_exhaustive]
 pub enum Woken {
     /// The feed shows something past the position waited from, or a sender's `identity.json`
-    /// came that a waiting entry can be judged by ([`super::drive_peers`]): the host calls
-    /// [`App::receive`] with no wait.
+    /// came that a waiting entry can be judged by ([`super::drive_peers`]), or the last of the
+    /// senders a restored app waits for was asked in vain ([`App::awaits_first_answers`]): the
+    /// host calls [`App::receive`] with no wait.
     Ready,
     /// The wait passed with nothing to show: the host takes a fresh handle and waits again.
     Quiet,

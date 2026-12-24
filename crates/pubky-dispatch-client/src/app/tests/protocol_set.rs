@@ -1525,6 +1525,253 @@ async fn test_protocol_set_unverified_continuity_ends_with_the_last_protocols_en
     assert!(!app.chain_gap() && !app.reconcile_mode());
 }
 
+/// The one collection of protocol `name`.
+fn list_of(name: &str) -> crate::app::Collection {
+    crate::app::Collection::new(
+        &format!("{name}.list"),
+        pubky_dispatch_core::ident::Policy::new(name, &[name]),
+    )
+}
+
+/// `tasks` and `chat` with a collection each, on a Dispatch that signs a checkpoint and lets
+/// go of the chain behind it whenever it can.
+fn listed_pair() -> Pair {
+    let with_list = |name| Named {
+        collections: vec![list_of(name)],
+        ..named(name)
+    };
+    let p = Pair::with(with_list("tasks"), with_list("chat"));
+    p.w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    p
+}
+
+/// Two times the 30 days a cursor holds the chain, with a record write of `writer` after
+/// each: the Dispatch lets go of everything before.
+async fn write_after_a_long_time_away(p: &Pair, writer: &mut App) {
+    writer.receive(None).await.unwrap();
+    let before = p.w.dispatch.seq();
+    for key in [b"later one", b"later two"] {
+        p.w.clock
+            .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+        writer.receive(None).await.unwrap();
+        let target = crate::app::RecordTarget::new(list_of("chat"), key);
+        writer.put_record(&target, b"{}", vec![]).await.unwrap();
+    }
+    assert!(p.w.dispatch.retained().1 >= before, "nothing dropped");
+}
+
+/// `app` with another store and a router of its own, one item a page.
+async fn join_beside(p: &Pair, router: &super::moves::Router, store: Arc<MemoryStore>) -> App {
+    let mut config = World::config();
+    config.page_size = 1;
+    let mut app = App::join(
+        router.env(&p.w, store as Arc<dyn StateStore>),
+        p.set(),
+        config,
+        p.approve("phone", &[]),
+    )
+    .await
+    .unwrap();
+    while app.receive(None).await.unwrap().more {}
+    app
+}
+
+#[tokio::test]
+async fn test_protocol_set_gap_in_the_chain_waits_for_the_listing_of_one_protocol() {
+    // After the time away the listing of `tasks` waits for its scope key. The deny list gap
+    // waits with it, for both protocols, whether the app stands before the last chain item it
+    // verified, an entry of `tasks` held, or past it. An app that may not read the lists
+    // goes on for `chat`. Once the key is there, both go on (Dispatch spec 8.3).
+    for (reads_lists, holds) in [(true, false), (true, true), (false, true), (false, false)] {
+        let case = format!("reads the lists {reads_lists}, holds {holds}");
+        let p = listed_pair();
+        let mut manager = manager(&p).await;
+        let permissions: &[Permission] = if reads_lists {
+            &[Permission::ListsRead]
+        } else {
+            &[]
+        };
+        let mut app = p.join_with(permissions).await;
+        let me = app.app_id();
+        read(&mut app, 2).await;
+        *p.tasks.retrying.lock().unwrap() = u32::from(holds);
+        let first = p.send(me, "tasks.item");
+        manager.deny(&[7; 32]).await.unwrap();
+        let change = p.w.dispatch.seq();
+        let past = p.send(me, "chat.item");
+        read(&mut app, 1).await;
+        assert_eq!(app.cursor().seq < change, holds, "{case}");
+        for n in [8, 9] {
+            p.w.clock
+                .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+            manager.receive(None).await.unwrap();
+            manager.deny(&[n; 32]).await.unwrap();
+        }
+        let gaps = p.chat.gaps.lock().unwrap().len();
+        let keys = app.state.scope_keys.keys.clone();
+        app.state.scope_keys.keys.retain(|key| key.scope != "tasks");
+        let mut tx = app.tx().unwrap();
+        for key in keys.iter().filter(|key| key.scope == "tasks") {
+            tx.delete(&crate::app::state::key::scope(key.data_epoch, &key.scope))
+                .unwrap();
+        }
+        app.commit(tx).await.unwrap();
+        let chat = p.send(me, "chat.item");
+        read(&mut app, 4).await;
+        assert!(app.chain_gap() && app.listing_owed().await.unwrap());
+        for protocol in [&p.tasks, &p.chat] {
+            assert_eq!(protocol.gaps.lock().unwrap().len(), gaps, "{case}");
+        }
+        let taken = p.chat.taken.lock().unwrap().contains(&chat);
+        assert_eq!(taken, !reads_lists, "{case}");
+        let mut tx = app.tx().unwrap();
+        for key in &keys {
+            tx.put(
+                &crate::app::state::key::scope(key.data_epoch, &key.scope),
+                key,
+            )
+            .unwrap();
+        }
+        app.commit(tx).await.unwrap();
+        drop(app);
+        let mut app = p.load(me).await.unwrap();
+        let later = [p.send(me, "tasks.item"), p.send(me, "chat.item")];
+        read(&mut app, 3).await;
+        assert!(!app.receive(None).await.unwrap().stopped, "{case}");
+        assert!(!app.listing_owed().await.unwrap(), "{case}");
+        assert_eq!(*p.tasks.taken.lock().unwrap(), [first, later[0]], "{case}");
+        assert_eq!(
+            *p.chat.taken.lock().unwrap(),
+            [past, chat, later[1]],
+            "{case}"
+        );
+        let told = p.chat.gaps.lock().unwrap().len();
+        assert_eq!(told > gaps, reads_lists, "{case}");
+        assert_eq!(p.tasks.gaps.lock().unwrap().len(), told, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn test_protocol_set_listing_begun_before_a_checkpoint_is_made_again() {
+    // A listing stopped at the collection of `chat`, that of `tasks` listed, or before
+    // both. A record of `tasks` changes, another is deleted, and the Dispatch lets go of that
+    // part of the chain. The rest of the listing covers no change of `tasks`, and no listing
+    // shows the delete: both collections are listed again, and the deleted record is read.
+    for stopped_at in ["chat", "tasks"] {
+        let p = listed_pair();
+        let mut writer = p.join_with(&[]).await;
+        let router = super::moves::Router::of(&p.w);
+        let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+        let [changed, deleted] = [b"changed", b"deleted"]
+            .map(|key| crate::app::RecordTarget::new(list_of("tasks"), key));
+        for target in [&changed, &deleted] {
+            writer.put_record(target, b"{}", vec![]).await.unwrap();
+        }
+        while app.receive(None).await.unwrap().more {}
+        let keys = [&changed, &deleted].map(|target| app.record_key(target).unwrap());
+        for key in &keys {
+            assert!(app.shared_record(key).await.unwrap().is_some());
+        }
+        let now = p.w.clock.now_ms();
+        p.w.dispatch.push_missed(1, now, now);
+        let id = list_of(stopped_at).id(&app.state.meta.identity, &app.state.naming);
+        p.w.dispatch.fail_next(Fault::Unreachable {
+            path: format!("collection={}", pubky_dispatch_core::enc::b64(&id)),
+            after: 0,
+        });
+        assert!(app.receive(None).await.is_err());
+        assert!(app.listing_owed().await.unwrap());
+        let version = writer
+            .put_record(&changed, br#"{"changed":true}"#, vec![])
+            .await
+            .unwrap()
+            .version;
+        writer.delete_record(&deleted, vec![]).await.unwrap();
+        write_after_a_long_time_away(&p, &mut writer).await;
+        while app.receive(None).await.unwrap().more {}
+        assert!(app.chain_gap());
+        read(&mut app, 2).await;
+        let held = app.shared_record(&keys[0]).await.unwrap().unwrap();
+        assert_eq!(held.version, version, "stopped at {stopped_at}");
+        let held = app.shared_record(&keys[1]).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            crate::app::RecordContent::Deleted,
+            "stopped at {stopped_at}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_protocol_set_restore_past_a_checkpoint_lists_the_records_once() {
+    // A restore lists every collection before it reads the feed. That listing covers the
+    // part of the chain its first page shows gone: none is listed twice.
+    let p = listed_pair();
+    let mut writer = p.join_with(&[]).await;
+    let router = super::moves::Router::of(&p.w);
+    let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+    let backup = app.backup_layered().await.unwrap();
+    drop(app);
+    write_after_a_long_time_away(&p, &mut writer).await;
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut app = App::restore(router.env(&p.w, store), p.set(), World::config(), &backup)
+        .await
+        .unwrap();
+    let before = router.log().len();
+    read(&mut app, 3).await;
+    assert!(app.chain_gap());
+    for name in ["tasks", "chat"] {
+        let id = list_of(name).id(&app.state.meta.identity, &app.state.naming);
+        let id = pubky_dispatch_core::enc::b64(&id);
+        let log = router.log();
+        let listings = log[before..].iter().filter(|call| call.contains(&id));
+        assert_eq!(listings.count(), 1, "{name}: {:?}", &log[before..]);
+    }
+}
+
+#[tokio::test]
+async fn test_protocol_set_gap_in_a_frozen_services_chain_lists_the_records_after_the_move() {
+    // The gap is found while the app reads a frozen service's feed to its end, its first
+    // page not reaching the checkpoint: the records written in the part that is gone are
+    // listed once the app is at the next service (Dispatch spec 8.3, 12.5 step 3).
+    use super::moves::{NEXT, Router, freeze_for, next_key, publish_at};
+    let p = listed_pair();
+    let router = Router::of(&p.w);
+    let mut writer = p.join_with(&[]).await;
+    let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+    for _ in 0..3 {
+        p.send(app.app_id(), "chat.item");
+    }
+    let target = crate::app::RecordTarget::new(list_of("tasks"), b"key");
+    writer.put_record(&target, b"{}", vec![]).await.unwrap();
+    write_after_a_long_time_away(&p, &mut writer).await;
+    let n_key = next_key();
+    p.w.dispatch.freeze(&freeze_for(&p.w, &n_key, 2)).unwrap();
+    let next = p.w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    app.receive(None).await.unwrap();
+    assert!(app.chain_gap(), "the gap is found at the frozen service");
+    assert_eq!(app.cursor().generation, 1);
+    publish_at(
+        &p.w,
+        &next,
+        pubky_dispatch_core::records::Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    read(&mut app, 8).await;
+    assert_eq!(app.cursor().generation, 2);
+    let key = app.record_key(&target).unwrap();
+    assert!(
+        app.shared_record(&key).await.unwrap().is_some(),
+        "the record written in the part that is gone"
+    );
+    assert_eq!(p.chat.received.lock().unwrap().len(), 3);
+}
+
 /// A restore, read one item a page, of an app backed up before six messages it left unread
 /// and before `writer`'s chain items whose stubs dropped behind a checkpoint, more than 30
 /// days old (Dispatch wire 7.4.4): its first page's checkpoint lies pages ahead. The restored
