@@ -68,7 +68,8 @@ pub const HAND_OVER_KEY_BYTES: u64 = 64;
 ///
 /// Fails with [`SignerFfiError::HandOverKey`]: `Vault` for a vault that failed or holds
 /// something else, which stays, `Mismatch` for one that doesn't read back what was stored, and
-/// `Crypto` when the random generator failed.
+/// `Crypto` when the random generator failed. The earlier key is deleted before the new one is
+/// added, so a failure can leave the vault empty: call this again.
 #[uniffi::export]
 pub async fn new_hand_over_key(vault: Box<dyn HostVault>) -> Result<Vec<u8>, SignerFfiError> {
     runtime::run(move || async move {
@@ -99,6 +100,8 @@ impl HandoverKeyVault for HandOverVault {
             .transpose()
     }
 
+    /// Deletes the key the vault holds, then adds `key`: a [`HostVault`] has no replacement in
+    /// one step. A failure between the two leaves the vault empty.
     fn replace(&self, key: &HandoverKey) -> Result<(), VaultError> {
         if let Some(held) = self.load()? {
             self.delete(&held)?;

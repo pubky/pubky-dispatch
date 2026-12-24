@@ -37,7 +37,8 @@ pub trait HandoverKeyVault: Send + Sync {
     ///
     /// # Errors
     ///
-    /// [`VaultError`] when the vault can't be written.
+    /// [`VaultError`] when the vault can't be written. It may then hold the earlier key, `key`
+    /// or none: the caller starts again with another new key.
     fn replace(&self, key: &HandoverKey) -> Result<(), VaultError>;
 
     /// Delete every copy the host keeps of `expected` if the vault holds that key. An empty
