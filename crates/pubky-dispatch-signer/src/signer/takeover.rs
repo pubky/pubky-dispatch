@@ -192,7 +192,10 @@ impl Signer {
         let (limits, account_created) = {
             let records = stored.handover.open(&identity, &app_id, &handover_key)?;
             let handed = records.identity_doc();
-            if spent.is_some_and(|spent| !first_delivery_is_above(handed, &spent)) {
+            if spent
+                .as_ref()
+                .is_some_and(|spent| !first_delivery_is_above(handed, spent))
+            {
                 return Err(Refusal::StaleHandOver.into());
             }
             let inbox = handed.inbox();
@@ -206,6 +209,7 @@ impl Signer {
         let install = pubky_dispatch_core::enc::random_bytes::<16>()?;
         let mut state = SignerState::new(identity, install);
         state.taking_over = true;
+        state.signed_through = spent.map_or(0, |spent| spent.version());
         state.service = Some(Service {
             origin: app.origin.clone(),
             service_key: app.service_key,
@@ -537,7 +541,7 @@ impl Signer {
 
     /// Judge the `current` of a `409 stale_identity` answering the delivery `own`.
     fn read_409(&self, current: &Value, own: &SignedDoc) -> Result<Answer409> {
-        let own_version = state::stored_identity(own, &self.state.identity)?.version();
+        let delivery = state::stored_identity(own, &self.state.identity)?;
         let Some(copy) = current
             .get("identity")
             .and_then(|doc| serde_json::from_value::<SignedDoc>(doc.clone()).ok())
@@ -548,19 +552,22 @@ impl Signer {
         if copy.signed() == own {
             return Ok(Answer409::Won);
         }
-        let own_install = copy.body().signer == self.state.install;
-        // Another document of this install at the delivery's own version isn't the delivery.
-        if copy.version() < own_version || (own_install && copy.version() == own_version) {
+        // Older than the delivery, as neither goes back on an account (Dispatch wire 3.3).
+        if copy.version() < delivery.version() || copy.generation() < delivery.generation() {
             return Ok(Answer409::Unsure);
         }
-        // At or above the delivery's version, another install's got ahead. Above it, this
-        // install's own means its delivery won earlier and it signed on, as after a resend of
-        // stale bytes.
-        if own_install {
-            return Ok(Answer409::Won);
+        // Another install's, at the delivery's version or above, got ahead.
+        if copy.body().signer != self.state.install {
+            return Ok(Answer409::Lost {
+                install: copy.body().signer,
+            });
         }
-        Ok(Answer409::Lost {
-            install: copy.body().signer,
+        // Above it, this install's own means its delivery won earlier and it signed on, as
+        // after a resend of stale bytes. At its version, another document isn't the delivery.
+        Ok(if copy.version() > delivery.version() {
+            Answer409::Won
+        } else {
+            Answer409::Unsure
         })
     }
 
