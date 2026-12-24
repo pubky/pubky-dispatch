@@ -1094,6 +1094,42 @@ async fn test_identity_lookup_dispatch_alone_confirms_without_the_homeserver() {
     assert_eq!(found.may_act(now, Initiator::Automatic, GRACE), MayAct::Now);
 }
 
+/// A lookup for a send that couldn't read the Homeserver marks no message once the recipient's
+/// Dispatch gave the document: the try goes by that copy (Dispatch spec 11).
+#[tokio::test]
+async fn test_identity_lookup_dispatch_alone_marks_no_message_unreached() {
+    let p = Pair::new();
+    let protocol = ReadsProtocol::new(Mode::Settle);
+    let mut wallet = p
+        .join_on(
+            &p.alice,
+            "wallet",
+            protocol.clone(),
+            Arc::new(MemoryStore::new()),
+        )
+        .await;
+    let _shop = p
+        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
+        .await;
+    let bob = p.bob.identity().public();
+    wallet.identity_of(&bob, false).await.unwrap();
+    p.clock.advance_ms(11 * MINUTE);
+    p.alice.homeserver().set_down(true);
+    let lookup = wallet.recipient_lookup(&bob).await.unwrap().unwrap();
+    let copy = lookup.read().await;
+    let _held = wallet.take_recipient(copy).await.unwrap();
+    let found = wallet.identity_of(&bob, false).await.unwrap();
+    assert_eq!(found.dispatch_copy, DispatchCopy::Read);
+    p.bob.dispatch().fail_next(Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::NotAdmitted,
+        current: serde_json::Value::Null,
+    });
+    let (msg_id, _) = wallet.send(Pair::note(&p.bob, "one")).await.unwrap();
+    let owed = wallet.outbox_delivery(&msg_id).await.unwrap().unwrap();
+    assert!(!owed.unreached && owed.tries == 1, "{owed:?}");
+}
+
 /// A Homeserver that serves an older copy than the one held, later, with the Dispatch
 /// unavailable: the copy held was not read again, so it isn't fresh, and no action is taken
 /// on it before another lookup.

@@ -20,9 +20,10 @@ use serde_json::{Map, json};
 use super::own_store::{entries, put_back};
 use super::*;
 use crate::app::{
-    Alarm, AppError, AppEvent, ClaimOp, Collection, Delivery, IdentityRefresh, KeptReason,
-    MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, ObligationDeadline, OpBatch, OutgoingMessage,
-    RecordContent, RecordRead, RecordTarget, Refusal, UndeliverableReason, Unopened, WriteBase,
+    Alarm, AppError, AppEvent, ClaimOp, Collection, DOC_CACHE_MS, Delivery, IdentityRefresh,
+    KeptReason, MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, ObligationDeadline, OpBatch,
+    OutgoingMessage, QueuedMessage, RecordContent, RecordRead, RecordTarget, Refusal,
+    UNDELIVERABLE_QUICK_MS, UNDELIVERABLE_RETRY_MS, UndeliverableReason, Unopened, WriteBase,
     claim_conflict,
 };
 use crate::error::TransportError;
@@ -929,9 +930,253 @@ async fn test_send_not_admitted_stays_queued_and_goes_once_admitted() {
     assert!(s.peer.received().is_empty());
     // Bob adds alice as a kept peer: the same message goes.
     s.peer.lock().admitted = None;
+    s.w.clock.advance_ms(HOUR);
     let report = app.flush_outbox().await.unwrap();
     assert_eq!(report.done, vec![msg_id.clone()]);
     assert_eq!(s.peer.received(), vec![msg_id]);
+}
+
+/// How many requests bob's Dispatch had.
+fn asked_of_bob(s: &Setup) -> usize {
+    let log = s.log();
+    log.iter().filter(|line| line.contains(PEER_ORIGIN)).count()
+}
+
+/// Whether a flush asks bob's Dispatch for anything. It leaves nothing for another flush.
+async fn flush_asks_bob(s: &Setup, app: &mut App) -> bool {
+    let before = asked_of_bob(s);
+    let report = app.flush_outbox().await.unwrap();
+    assert!(!report.more, "{report:?}");
+    asked_of_bob(s) > before
+}
+
+/// A message bob's Dispatch refused for the first time a while ago, and again just now.
+async fn refused_for_a_while(s: &Setup, app: &mut App) -> String {
+    s.peer.lock().admitted = Some(Default::default());
+    let (msg_id, _) = app.send(s.note("one")).await.unwrap();
+    s.w.clock.advance_ms(UNDELIVERABLE_QUICK_MS - 1);
+    assert!(flush_asks_bob(s, app).await);
+    s.w.clock.advance_ms(1);
+    assert!(!flush_asks_bob(s, app).await);
+    msg_id
+}
+
+#[tokio::test]
+async fn test_flush_outbox_tries_a_refused_message_often_at_first_then_hourly() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    s.peer.lock().admitted = Some(Default::default());
+    let (msg_id, _) = app.send(s.note("one")).await.unwrap();
+    // Every pass of the first minutes tries it.
+    for _ in 1..5 {
+        s.w.clock.advance_ms(60_000);
+        assert!(flush_asks_bob(&s, &mut app).await);
+    }
+    // Then those an hour after its last try.
+    for _ in 0..3 {
+        s.w.clock.advance_ms(UNDELIVERABLE_RETRY_MS - 1);
+        assert!(!flush_asks_bob(&s, &mut app).await);
+        s.w.clock.advance_ms(1);
+        assert!(flush_asks_bob(&s, &mut app).await);
+    }
+    // It stays queued meanwhile, and goes once bob admits alice.
+    s.peer.lock().admitted = None;
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.queued, vec![msg_id.clone()], "{report:?}");
+    s.w.clock.advance_ms(UNDELIVERABLE_RETRY_MS);
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![msg_id], "{report:?}");
+}
+
+/// The first flush past a message's replay deadline ends it, also within the hour after its
+/// last try, and asks its recipient nothing. A message has one once it may have been delivered.
+#[tokio::test]
+async fn test_flush_outbox_ends_a_refused_message_at_its_replay_deadline() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    s.peer
+        .fail_next("inbox", ErrorCode::Unavailable, json!(null));
+    let (msg_id, _) = app.send(s.note("one")).await.unwrap();
+    s.peer.lock().admitted = Some(Default::default());
+    assert!(flush_asks_bob(&s, &mut app).await);
+    s.w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    let record = app.outbox_record(&msg_id).await.unwrap();
+    let deadline = record.replay_until_ms().unwrap();
+    s.w.clock.set_ms(deadline);
+    assert!(flush_asks_bob(&s, &mut app).await);
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    s.w.clock.set_ms(deadline + 1);
+    let before = asked_of_bob(&s);
+    let report = app.flush_outbox().await.unwrap();
+    assert!(report.queued.is_empty(), "{report:?}");
+    assert_eq!(asked_of_bob(&s), before);
+    assert_eq!(app.delivery(&msg_id).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn test_flush_outbox_tries_a_refused_message_once_after_each_load() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    refused_for_a_while(&s, &mut app).await;
+    let app_id = app.app_id();
+    drop(app);
+    for _ in 0..2 {
+        let mut app = App::load(s.env(), s.protocol.clone(), World::config(), app_id)
+            .await
+            .unwrap();
+        assert!(flush_asks_bob(&s, &mut app).await);
+        assert!(!flush_asks_bob(&s, &mut app).await);
+    }
+}
+
+#[tokio::test]
+async fn test_flush_outbox_tries_a_refused_message_once_its_recipient_writes() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    app.receive(None).await.unwrap();
+    refused_for_a_while(&s, &mut app).await;
+    let shop = s.peer.apps()[0].cert.app_id();
+    let body = json!({ "text": "hello" });
+    s.peer
+        .send_to(&s.w.dispatch, shop, "sample.note", body, &[app.app_id()])
+        .unwrap();
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    app.receive(None).await.unwrap();
+    assert!(flush_asks_bob(&s, &mut app).await);
+    assert!(!flush_asks_bob(&s, &mut app).await);
+}
+
+#[tokio::test]
+async fn test_flush_outbox_tries_a_refused_message_once_the_own_certificate_is_renewed() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    refused_for_a_while(&s, &mut app).await;
+    let earlier = app.cert().clone();
+    let renewed = renewed_cert(&s, "wallet", &["sample-a"]);
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cert().hash(), renewed.hash());
+    assert!(flush_asks_bob(&s, &mut app).await);
+    assert!(!flush_asks_bob(&s, &mut app).await);
+}
+
+/// A call that sends to the recipient makes its try whatever the time. Once one message is
+/// taken, the others go too.
+#[tokio::test]
+async fn test_flush_message_tries_a_refused_message_at_once() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let first = refused_for_a_while(&s, &mut app).await;
+    let before = asked_of_bob(&s);
+    app.flush_message(&first).await.unwrap();
+    assert!(asked_of_bob(&s) > before);
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    let (second, delivery) = app.send(s.note("two")).await.unwrap();
+    assert!(matches!(delivery, Delivery::Queued { .. }), "{delivery:?}");
+    s.w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    s.peer.lock().admitted = None;
+    let (third, delivery) = app.send(s.note("three")).await.unwrap();
+    assert!(accepted(&delivery), "{delivery:?}");
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![first.clone(), second.clone()]);
+    assert_eq!(s.peer.received(), vec![third, first, second]);
+}
+
+/// Refused messages that a pass leaves out cost it no request and no commit, don't count
+/// towards the four tries of a flush, and leave nothing for another flush.
+#[tokio::test]
+async fn test_flush_outbox_leaves_twenty_refused_messages_out_without_a_request() {
+    let s = Setup::new();
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    let request = s.approve(&app_keys("wallet"), &ALL_PERMISSIONS);
+    let env = s.env_on(store.clone());
+    let mut app = App::join(env, s.protocol.clone(), World::config(), request)
+        .await
+        .unwrap();
+    s.peer.lock().admitted = Some(Default::default());
+    let mut refused = Vec::new();
+    for n in 0..20 {
+        s.w.clock.advance_ms(1);
+        refused.push(app.send(s.note(&format!("n{n}"))).await.unwrap().0);
+    }
+    // A whole pass within them, so that none is under way.
+    while app.flush_outbox().await.unwrap().more {}
+    // The last one's first minutes are over too.
+    s.w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+    // A copy older than 10 minutes would have bob's `identity.json` read.
+    s.w.clock.advance_ms(DOC_CACHE_MS);
+    let before = s.log();
+    let reads = s.w.homeserver.identity_reads(&s.w.bob.public());
+    let commits = store.commits();
+    let queued = |queued: Vec<QueuedMessage>| -> Vec<_> {
+        let ids = queued.into_iter().map(|message| message.msg_id);
+        ids.collect()
+    };
+    assert_eq!(
+        queued(app.queued_messages("sample").await.unwrap()),
+        refused
+    );
+    assert!(app.queued_for_flush("sample").await.unwrap().is_empty());
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.queued, refused);
+    assert!(!report.more, "{report:?}");
+    assert_eq!(s.log(), before);
+    // Nor does a flush that leaves the lookups to the host name them.
+    let report = app.flush_outbox_apart(&Default::default()).await.unwrap();
+    assert!(report.apart.is_empty() && !report.more, "{report:?}");
+    assert_eq!(s.log(), before);
+    assert_eq!(s.w.homeserver.identity_reads(&s.w.bob.public()), reads);
+    assert_eq!(store.commits(), commits);
+    // One queued behind them goes in the first flush.
+    s.peer.lock().admitted = None;
+    let next = app.queue(s.note("next")).await.unwrap();
+    let looked_at = queued(app.queued_for_flush("sample").await.unwrap());
+    assert_eq!(looked_at, vec![next.clone()]);
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![next]);
+}
+
+#[tokio::test]
+async fn test_flush_outbox_tries_a_refused_resend_hourly_after_the_first_minutes() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let (msg_id, delivery) = app.send(s.note("one")).await.unwrap();
+    assert!(accepted(&delivery), "{delivery:?}");
+    s.peer.lock().admitted = Some(Default::default());
+    let delivery = app.resend(&msg_id).await.unwrap();
+    assert!(matches!(delivery, Delivery::Queued { .. }), "{delivery:?}");
+    s.w.clock.advance_ms(UNDELIVERABLE_QUICK_MS - 1);
+    assert!(flush_asks_bob(&s, &mut app).await);
+    s.w.clock.advance_ms(1);
+    assert!(!flush_asks_bob(&s, &mut app).await);
+    s.peer.lock().admitted = None;
+    s.w.clock.advance_ms(UNDELIVERABLE_RETRY_MS);
+    let report = app.flush_outbox().await.unwrap();
+    assert_eq!(report.done, vec![msg_id], "{report:?}");
+}
+
+/// One message alone is told as the list of all tells it, one the passes leave out too.
+#[tokio::test]
+async fn test_queued_message_tells_of_one_message() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let first = refused_for_a_while(&s, &mut app).await;
+    let second = app.queue(s.note("two")).await.unwrap();
+    app.hold_message("sample", &second).await.unwrap();
+    let all = app.queued_messages("sample").await.unwrap();
+    assert_eq!(all.len(), 2);
+    for (msg_id, told) in [first, second.clone()].iter().zip(all) {
+        let one = app.queued_message("sample", msg_id).await.unwrap();
+        assert_eq!(one, Some(told));
+    }
+    app.withdraw_message("sample", &second).await.unwrap();
+    assert_eq!(app.queued_message("sample", &second).await.unwrap(), None);
+    assert!(matches!(
+        app.queued_message("other", &second).await,
+        Err(AppError::Refused(Refusal::Usage(_)))
+    ));
 }
 
 #[tokio::test]
@@ -1030,6 +1275,21 @@ async fn test_send_unknown_code_is_queued_then_told_after_30_days() {
         )),
         "{events:?}"
     );
+}
+
+/// A code no rule names doesn't say that the recipient won't have the message, so every pass
+/// goes on trying it.
+#[tokio::test]
+async fn test_flush_outbox_goes_on_trying_after_an_unknown_code() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    s.peer.fail_next_unknown("inbox", 403, "teapot");
+    app.send(s.note("one")).await.unwrap();
+    s.w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+    for _ in 0..2 {
+        s.peer.fail_next_unknown("inbox", 403, "teapot");
+        assert!(flush_asks_bob(&s, &mut app).await);
+    }
 }
 
 /// An unknown code whose status asks to try again later queues the message with no time
