@@ -210,9 +210,7 @@ impl App {
     /// something off, never as word from that identity.
     ///
     /// **What `false` leaves open.** A message no read has reached yet isn't known here, and
-    /// one the app can't open is passed, not kept back ([`AppEvent::Unopenable`]). The feed
-    /// names the sender of every entry, also of one that can't be opened, but an entry kept
-    /// back by a version of the client that didn't keep its sender counts for no identity.
+    /// one the app can't open is passed, not kept back ([`AppEvent::Unopenable`]).
     ///
     /// # Errors
     ///
@@ -222,12 +220,15 @@ impl App {
             self.ready_local().await?;
             // `held/` keeps each entry the cursor stays before; `seen/` marks those of them
             // that are processed.
-            Ok(self.state.held.iter().any(|(seq, held)| {
-                held.sender.as_ref() == Some(sender) && !self.state.seen.contains(seq)
-            }) || self.state.parked.values().any(|stored| {
-                stored.sender == *sender
-                    && (stored.reason == ParkReason::Unverifiable || opened(stored).is_none())
-            }))
+            Ok(self
+                .state
+                .held
+                .iter()
+                .any(|(seq, held)| held.sender == *sender && !self.state.seen.contains(seq))
+                || self.state.parked.values().any(|stored| {
+                    stored.sender == *sender
+                        && (stored.reason == ParkReason::Unverifiable || opened(stored).is_none())
+                }))
         })
         .await
     }

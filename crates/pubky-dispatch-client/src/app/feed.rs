@@ -1603,7 +1603,7 @@ impl App {
             since_ms: self.now(),
             receipt,
             accepted_at_ms: entry.accepted_at,
-            sender: Some(entry.sender),
+            sender: entry.sender,
         };
         tx.put(&key::held(entry.seq), &held)?;
         self.state.held.insert(entry.seq, held);

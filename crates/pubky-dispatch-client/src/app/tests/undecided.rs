@@ -8,7 +8,7 @@ use super::moves::has;
 use super::sender_document::{note_under, publish_renewal};
 use super::unverified::peer;
 use super::*;
-use crate::app::state::{HeldEntry, key};
+use crate::app::state::key;
 use crate::app::{AppError, AppEvent, DropReason, MAX_UNVERIFIED_AGE_MS, ParkReason};
 use crate::error::StoreError;
 use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, Write, WriteBatch};
@@ -96,33 +96,6 @@ async fn test_undecided_entry_processed_ahead_of_the_cursor_doesnt_count() {
     let mut app = w.load(me).await;
     assert!(app.has_undecided_from(&carol).await.unwrap());
     assert!(!app.has_undecided_from(&bob).await.unwrap());
-}
-
-/// An entry kept without its sender reads as before, and counts for no identity.
-#[tokio::test]
-async fn test_undecided_entry_without_its_sender_counts_for_nobody() {
-    let w = World::new();
-    let bob = w.bob.public();
-    let (mut app, seq) = app_with_bobs_note_held(&w).await;
-    let kept = HeldEntry {
-        sender: None,
-        ..app.state.held[&seq]
-    };
-    let json = serde_json::to_value(kept).unwrap();
-    assert!(json.get("sender").is_none(), "{json}");
-    assert_eq!(serde_json::from_value::<HeldEntry>(json).unwrap(), kept);
-    let mut tx = app.tx().unwrap();
-    tx.put(&key::held(seq), &kept).unwrap();
-    app.commit(tx).await.unwrap();
-    let me = app.app_id();
-    drop(app);
-
-    let mut app = w.load(me).await;
-    assert_eq!(app.state.held[&seq], kept);
-    assert!(!app.has_undecided_from(&bob).await.unwrap());
-    w.homeserver.set_down(false);
-    app.receive(None).await.unwrap();
-    assert!(app.cursor().seq >= seq);
 }
 
 /// A stored entry whose sender couldn't be checked counts until the read that finds the
