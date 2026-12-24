@@ -862,8 +862,8 @@ impl Signer {
 
     /// Complete at the new service every revocation the recovery's version still lists the
     /// app of (the module's doc, step 4). One that fails stays pending with its alert, and is
-    /// completed as any pending revocation is: the recovery itself is done. Only a creation
-    /// conflict, or another install it shows, is the error ([`Signer::answered`]).
+    /// completed as any pending revocation is: the recovery itself is done. Only what ends the
+    /// call is the error ([`Signer::ends_the_call`]).
     pub(super) async fn complete_listed_revocations(&mut self) -> Result<()> {
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
         let pending: Vec<[u8; 16]> = self
@@ -876,14 +876,10 @@ impl Signer {
         if pending.is_empty() {
             return Ok(());
         }
+        self.conflict_judged = false;
         match self.complete_removals().await {
             Ok(_) => return Ok(()),
-            Err(error)
-                if error.is_creation_conflict()
-                    || matches!(error, SignerError::NotNamed { .. }) =>
-            {
-                return Err(error);
-            }
+            Err(error) if self.ends_the_call(&error) => return Err(error),
             Err(_) => {}
         }
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;

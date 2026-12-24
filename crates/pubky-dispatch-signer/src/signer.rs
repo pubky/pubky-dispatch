@@ -248,6 +248,9 @@ pub struct Signer {
     /// Set while a restore or a take-over goes on with these records: what it restores from
     /// judges the copies of an account they don't name ([`Signer::judged`]).
     restores_next: bool,
+    /// Set where what a copy shows became the error in place of a creation conflict
+    /// ([`Signer::judged`]), which that error no longer tells ([`Signer::ends_the_call`]).
+    conflict_judged: bool,
     /// What the [`Signer::run_due`] in progress left because a bound cut it short.
     left: RunDue,
     /// What the public call in progress may still do: one budget for the whole call, however
@@ -406,6 +409,7 @@ impl Signer {
             flow,
             unsure: false,
             restores_next: false,
+            conflict_judged: false,
             left: RunDue::default(),
             run: Arc::default(),
         };
@@ -2647,8 +2651,22 @@ impl Signer {
         }
         match Box::pin(self.judge_signed_copies()).await {
             Ok(()) | Err(SignerError::Homeserver(_)) => error.into(),
-            Err(stopped) => stopped,
+            Err(stopped) => {
+                self.conflict_judged = true;
+                stopped
+            }
         }
+    }
+
+    /// Whether `error`, of a step of the call in progress, ends the call where another step's
+    /// failure holds back no other: the step met a creation conflict, also where a copy then
+    /// gave the error ([`Signer::judged`]), or found another install named. Each is about the
+    /// account every step asks for, so none is asked for past it (Dispatch spec 4.3, 12.8). A
+    /// call that asks this clears `conflict_judged` as it begins.
+    pub(super) fn ends_the_call(&self, error: &SignerError) -> bool {
+        self.conflict_judged
+            || error.is_creation_conflict()
+            || matches!(error, SignerError::NotNamed { .. })
     }
 
     /// Judge the signer backup and a newer `identity.json` on the Homeserver, asking the

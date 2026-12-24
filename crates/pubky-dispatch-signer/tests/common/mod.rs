@@ -14,7 +14,9 @@ use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, StoreHandl
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, MockTransport};
 use pubky_dispatch_core::enc::{b64, unb64};
+use pubky_dispatch_core::envelope::{Recipient, seal_framed};
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+use pubky_dispatch_core::labels::sig;
 use pubky_dispatch_core::records::{
     AppCert, AppRecord, AppRecordBody, AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH,
     IdentityBody, IdentityDoc, IdentityPolicy, Inbox, Limits, SIGNER_BACKUP_PATH, SignerBackup,
@@ -859,6 +861,21 @@ pub fn backup_of(world: &World, doc: &IdentityDoc, created: u64, revoked: &[[u8;
     )
     .unwrap();
     serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap()
+}
+
+/// `json` sealed and signed as the signer backup, whatever it holds.
+pub fn sealed_backup(world: &World, json: &[u8], suite: Option<u8>) -> Vec<u8> {
+    let identity = world.key.public();
+    let recipient = Recipient::new(world.key.backup_public());
+    let mut envelope = seal_framed(&identity, &recipient, json).unwrap();
+    if let Some(suite) = suite {
+        envelope[5] = suite;
+    }
+    let count = 1u32.to_be_bytes();
+    let sig = world
+        .key
+        .sign(sig::SIGNER_BACKUP, &[&identity, &count, &envelope]);
+    serde_json::to_vec(&SignerBackup::from_parts(vec![envelope], sig)).unwrap()
 }
 
 /// The namespace that holds the records of the world's identity.
