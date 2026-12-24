@@ -327,7 +327,9 @@ pub enum Refusal {
         since_ms: u64,
     },
     /// This install is taking the identity over: it signs nothing but its first delivery
-    /// until that has won (Dispatch wire 3.12).
+    /// until that has won (Dispatch wire 3.12). A signer opened on a take-over the store holds
+    /// answers this to every step, [`crate::Signer::resume`] included: close it and go on with
+    /// [`crate::Signer::resume_take_over`].
     #[error("refused: the identity is being taken over")]
     TakingOver,
     /// The app request shown for a hand-over names no one-time key to seal it to (Dispatch wire
@@ -371,7 +373,8 @@ pub enum Refusal {
     /// wire 3.12).
     #[error("refused: nothing to take back")]
     NothingToTakeBack,
-    /// The store holds no take-over in progress for this identity.
+    /// The store's records name a take-over they don't hold, or a hand-over from this install
+    /// took effect: [`crate::Signer::resume_take_over`] has nothing to go on with.
     #[error("refused: no take-over is in progress")]
     NotTakingOver,
     /// The take-over was cancelled: the Dispatch holds a newer version that isn't this

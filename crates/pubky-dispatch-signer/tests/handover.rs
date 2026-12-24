@@ -4259,6 +4259,22 @@ async fn test_take_over_that_won_waits_for_its_one_time_keys_deletion() {
     };
     assert_eq!(resume().await.unwrap_err(), one_time_key_locked());
     *one_time.failing_deletes.lock().unwrap() = false;
+
+    // A start as any other, which the identity's vault now allows, ends nothing: it doesn't
+    // know the one-time key's vault.
+    let kept = snapshot(&world, &store);
+    let keyring = IdentityKeyring::open(vault.clone()).unwrap();
+    let mut opened = Signer::open(world.env(store.clone()), keyring)
+        .await
+        .unwrap();
+    assert_eq!(opened.status(), SignerStatus::TakingOver);
+    let refused = SignerError::Refused(Refusal::TakingOver);
+    assert_eq!(opened.resume().await.unwrap_err(), refused);
+    assert_eq!(opened.run_due().await.unwrap_err(), refused);
+    opened.close().await.unwrap();
+    assert_eq!(snapshot(&world, &store), kept);
+    assert!(!one_time.is_empty());
+
     let new = resume().await.unwrap();
     assert_eq!(new.status(), SignerStatus::Signing);
     assert!(one_time.is_empty());
@@ -4415,7 +4431,8 @@ async fn test_take_over_saved_is_replaced_only_once_its_one_time_key_is() {
 #[tokio::test]
 async fn test_take_over_that_won_goes_on_after_a_new_start_replaced_its_key() {
     // It won and stored the identity key, but couldn't delete its one-time key, which a new
-    // start then replaced. The Dispatch holds no hand-over any more, so nothing takes its place.
+    // start then replaced. No other hand-over takes its place: it only has to end. The new key
+    // isn't its own, and stays.
     let world = World::new();
     let mut s = setup(&world).await;
     s.hand_over().await.unwrap();
@@ -4428,25 +4445,16 @@ async fn test_take_over_that_won_goes_on_after_a_new_start_replaced_its_key() {
     *one_time.failing_deletes.lock().unwrap() = true;
     assert_eq!(start().await.unwrap_err(), one_time_key_locked());
     *one_time.failing_deletes.lock().unwrap() = false;
-    let ns = signer_namespace(&world.key.public());
-    let kept = || store.scan(&ns, b"", None, 1000).unwrap();
-    let (records, sends) = (kept(), puts(&world, "/identity"));
-    assert!(!records.is_empty());
+    let (records, sends) = (snapshot(&world, &store), puts(&world, "/identity"));
 
-    new_handover_key(one_time.as_ref()).unwrap();
-    assert_eq!(world.dispatch.stored_handover(), None);
-    let none = start().await.unwrap_err();
-    assert!(
-        matches!(
-            none,
-            SignerError::Dispatch(pubky_dispatch_client::ClientError::Dispatch {
-                code: ErrorCode::NotFound,
-                ..
-            })
-        ),
-        "{none:?}"
+    let waiting = new_handover_key(one_time.as_ref()).unwrap();
+    let requests = world.transport.requests().len();
+    assert_eq!(
+        start().await.unwrap_err(),
+        SignerError::Refused(Refusal::AlreadySetUp)
     );
-    assert_eq!(kept(), records);
+    assert_eq!(world.transport.requests().len(), requests, "nothing asked");
+    assert_eq!(snapshot(&world, &store), records);
     assert_eq!(*vault.0.lock().unwrap(), Some(SECRET));
 
     let env = world.env(store.clone());
@@ -4454,11 +4462,68 @@ async fn test_take_over_that_won_goes_on_after_a_new_start_replaced_its_key() {
         .await
         .unwrap();
     assert_eq!(new.status(), SignerStatus::Signing);
-    assert!(one_time.is_empty());
+    assert_eq!(one_time.public(), Some(waiting));
     let first = new.identity_doc().unwrap().unwrap();
     assert_eq!(first.version(), s.handed.version() + 1);
     assert_eq!(world.published().unwrap().signed(), first.signed());
     assert_eq!(puts(&world, "/identity"), sends, "nothing sent again");
+}
+
+#[tokio::test]
+async fn test_resume_take_over_leaves_the_key_of_a_request_that_waits() {
+    // The host calls it at a start with no take-over in progress, while an app request that
+    // names a new one-time key waits for the current signer.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.hand_over().await.unwrap();
+    let (store, vault) = (Arc::new(MemoryStore::new()), empty_vault());
+    let new = receive(world.env(store.clone()), &s.target, vault.clone())
+        .await
+        .unwrap();
+    drop(new);
+    let one_time = Arc::new(OneTimeVault::default());
+    let waiting = new_handover_key(one_time.as_ref()).unwrap();
+    *one_time.failing_deletes.lock().unwrap() = true;
+    let env = world.env(store);
+    let again = Signer::resume_take_over(env, world.key.public(), one_time.clone(), vault)
+        .await
+        .unwrap();
+    assert_eq!(again.status(), SignerStatus::Signing);
+    assert_eq!(one_time.public(), Some(waiting));
+}
+
+#[tokio::test]
+async fn test_take_over_that_won_without_storing_the_key_is_replaced() {
+    // The Dispatch took its delivery, but the identity's vault didn't take the key before the
+    // one-time key was lost. The old signer takes the identity back, and the next hand-over
+    // takes the place of the one that can't go on.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    s.hand_over().await.unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let vault = Arc::new(Flaky {
+        inner: Vault(Mutex::new(None)),
+        failing: Mutex::new(true),
+        failing_delete: Mutex::new(false),
+    });
+    let one_time = one_time_vault();
+    let start = || {
+        let env = world.env(store.clone());
+        Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+    };
+    assert!(matches!(start().await.unwrap_err(), SignerError::Key(_)));
+    *vault.failing.lock().unwrap() = false;
+    let again = asks_with(&s.target.keys, new_handover_key(one_time.as_ref()).unwrap());
+
+    s.old.resume().await.unwrap_err();
+    let back = s.old.take_back(confirmed()).await.unwrap();
+    s.old.hand_over_to(&again, confirmed()).await.unwrap();
+    let new = start().await.unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    let first = new.identity_doc().unwrap().unwrap();
+    assert_eq!(first.version(), back.version() + 1);
+    assert!(one_time.is_empty());
+    world.assert_no_version_sent_twice();
 }
 
 #[tokio::test]

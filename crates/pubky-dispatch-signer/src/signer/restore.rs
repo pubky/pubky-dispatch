@@ -216,12 +216,24 @@ pub(super) struct RestoreLocal {
     pub(super) first_account_origin: Option<String>,
     pub(super) signed_through: Option<u64>,
     pub(super) epoch_through: Option<u64>,
-    /// The version a damaged flow signed, when it verifies: a source of removals only. It
-    /// may never have reached a service, so it is no floor for a backup or a copy.
+    /// The version a damaged flow or a take-over signed, when it verifies: a source of removals
+    /// only. It may never have reached a service, so it is no floor for a backup or a copy.
     pub(super) flow_signed: Option<Box<IdentityDoc>>,
     /// Whether these are what is left of records that don't read or verify, whose replacement
     /// raises [`Alert::RecordsReplaced`].
     pub(super) unusable: bool,
+}
+
+/// Whether a take-over from a hand-over, in the records a restore replaces, holds it back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SavedTakeOver {
+    /// It does, as any operation with calls of its own.
+    Binds,
+    /// It doesn't, unless it has won and its records read: [`Signer::resume_take_over`] always
+    /// goes on with that one, while any other may have lost the one-time key it needs. For the
+    /// calls the user makes with the identity key in hand ([`Signer::restore_own`],
+    /// [`Signer::take_over_signing`]).
+    GivenUp,
 }
 
 impl RestoreLocal {
@@ -275,8 +287,12 @@ impl RestoreLocal {
         })
     }
 
-    pub(super) fn unusable(records: state::ReadRecords, identity: &[u8; 32]) -> Result<Self> {
-        let local = Self::unusable_for_backup(records, identity)?;
+    pub(super) fn unusable(
+        records: state::ReadRecords,
+        identity: &[u8; 32],
+        take_over: SavedTakeOver,
+    ) -> Result<Self> {
+        let local = Self::unusable_for_backup(records, identity, take_over)?;
         if local.pending_delivery.is_some() || local.repair_on_install.is_some() {
             return Err(Refusal::FlowInProgress.into());
         }
@@ -286,8 +302,10 @@ impl RestoreLocal {
     pub(super) fn unusable_for_backup(
         records: state::ReadRecords,
         identity: &[u8; 32],
+        take_over: SavedTakeOver,
     ) -> Result<Self> {
         records.check_version()?;
+        let given_up = take_over == SavedTakeOver::GivenUp;
         let mut damaged = false;
         let flow = match records.flow {
             Ok(flow) => flow,
@@ -348,7 +366,7 @@ impl RestoreLocal {
             local_damage(error)?;
             damaged = true;
         }
-        if !damaged {
+        if !damaged && !(given_up && flow.as_ref().is_some_and(Flow::is_undecided_take_over)) {
             return Err(if state.is_some() {
                 Refusal::AlreadySetUp
             } else {
@@ -357,13 +375,18 @@ impl RestoreLocal {
             .into());
         }
         let verified_flow = flow.as_ref().filter(|_| intact_flow);
-        let pending = verified_flow.is_some_and(Flow::blocks_restore);
+        let pending = verified_flow.is_some_and(|flow| {
+            flow.blocks_restore() && !(given_up && matches!(flow, Flow::TakingOver { .. }))
+        });
         let mut local = Self::from_state(state, identity);
-        local.unusable = true;
+        if given_up && let Some(state) = &mut local.state {
+            state.taking_over = false;
+        }
+        local.unusable = damaged;
         local.first_account_origin = verified_flow
             .and_then(Flow::first_account_origin)
             .map(str::to_owned);
-        // A valid signed version in an otherwise unusable flow still spent that version
+        // A valid signed version in a flow that is replaced still spent that version
         // and may have sent its epoch's keys. It is not proof that a service accepted it. Its
         // removals, which the identity key signed, count all the same: the state that held
         // them may be the part that no longer reads.
@@ -445,6 +468,8 @@ pub(super) fn restored_alerts(state: &SignerState) -> Vec<Alert> {
                     | Alert::RenewalsStopped { .. }
                     | Alert::LapsingWithOpenAttempts { .. }
                     | Alert::RenewalRefused { .. }
+                    | Alert::TakeOverRefused
+                    | Alert::KeyNotInstalled
             )
         })
         .cloned()
@@ -842,7 +867,7 @@ impl Signer {
         let records = state::read(&store, &identity).await?;
         let idle = matches!(records.flow, Ok(None));
         let mut local = match (
-            RestoreLocal::unusable_for_backup(records, &identity),
+            RestoreLocal::unusable_for_backup(records, &identity, SavedTakeOver::Binds),
             confirmed.0.clone(),
         ) {
             (Err(SignerError::Refused(Refusal::AlreadySetUp)), Some(key)) => {
@@ -862,7 +887,8 @@ impl Signer {
         match (restored, confirmed.0) {
             (Err(error), Some(key)) if backup_refused(&error) => {
                 let records = state::read(&signer.store, &identity).await?;
-                let local = Some(Box::new(RestoreLocal::unusable(records, &identity)?));
+                let local = RestoreLocal::unusable(records, &identity, SavedTakeOver::Binds)?;
+                let local = Some(Box::new(local));
                 Box::pin(signer.recover_with_key(Found::Fresh(local), key)).await?;
             }
             (result, _) => drop(result?),

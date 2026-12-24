@@ -6,17 +6,21 @@
 //! - [`Signer::take_over_signing`] takes the role from whichever install signs, when the user
 //!   starts it.
 //!
-//! Both work on an empty store, in place, and over records that don't read or verify. They
-//! finish what a stopped call left, restore from the signer backup, and, past a backup that is
-//! missing, unreadable or stale, recover with the identity key alone. A failure of the
-//! Homeserver, the Dispatch or the store, or a service that doesn't serve the account, is the
-//! error, and never a reason to go on with the key alone or to replace records. So are records
-//! of another version of the signer, which the updated app opens.
+//! Both work on an empty store, in place, over records that don't read or verify, and over a
+//! take-over from a hand-over that hasn't won. They finish what a stopped call left, restore
+//! from the signer backup, and, past a backup that is missing, unreadable or stale, recover with
+//! the identity key alone. A failure of the Homeserver, the Dispatch or the store, or a service
+//! that doesn't serve the account, is the error, and never a reason to go on with the key alone
+//! or to replace records. So are records of another version of the signer, which the updated app
+//! opens.
 
+use pubky_dispatch_client::store::OwnedStoreHandle;
 use pubky_dispatch_core::enc::random_bytes;
 
 use super::key_recovery::{AppFate, Found, KeyRecoveryConfirmed};
-use super::restore::{RestoreLocal, backup_refused, check_local_restore, local_damage};
+use super::restore::{
+    RestoreLocal, SavedTakeOver, backup_refused, check_local_restore, local_damage,
+};
 use super::{Signer, SignerEnv, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
@@ -57,6 +61,29 @@ pub struct RestoredSigner {
     pub records_replaced: bool,
 }
 
+/// What a store holds for the identity, as the calls that sign here take it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stored {
+    /// No records, or only those of a hand-over that took effect, waiting to be deleted.
+    Nothing,
+    /// Records these calls go on with.
+    Usable,
+    /// Records these calls replace: those that don't read or verify, and a take-over from a
+    /// hand-over that hasn't won, which only its one-time key could go on with.
+    Replaced,
+}
+
+impl Stored {
+    async fn read(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Result<Self> {
+        match state::load(store, identity).await {
+            Ok(Some((_, Some(flow)))) if flow.is_undecided_take_over() => Ok(Self::Replaced),
+            Ok(Some((state, _))) if state.handed_over_to.is_none() => Ok(Self::Usable),
+            Ok(_) => Ok(Self::Nothing),
+            Err(error) => local_damage(error).map(|()| Self::Replaced),
+        }
+    }
+}
+
 impl Signer {
     /// Go on as the signer with the records of this app's own install, whose signer ID the app
     /// kept as `signer_id` (Dispatch spec 12.8). The app calls this by itself, as part of
@@ -90,10 +117,15 @@ impl Signer {
     /// - an erasure, [`Refusal::FlowInProgress`]: [`Signer::abort_erasure`], or, once a
     ///   request of it went unanswered, [`Signer::resume`], which sends it again;
     /// - a hand-over to another app, [`Refusal::HandingOver`]: [`Signer::abort_hand_over`];
-    /// - a take-over received from another signer, [`Refusal::FlowInProgress`]:
+    /// - a take-over received from another signer that has won, [`Refusal::FlowInProgress`]:
     ///   [`Signer::resume_take_over`], with the signer closed;
     /// - a first setup not finished, [`Refusal::FlowInProgress`]: [`Signer::resume`], or
     ///   [`Signer::create`] where its records don't read or verify, which says how to go on.
+    ///
+    /// A take-over that hasn't won doesn't hold this call back, since it may have lost the
+    /// one-time key it needs ([`crate::HandoverKeyVault`]): it goes once this install signs, and
+    /// the version it signed stays spent. Until then, also at [`SignerError::NotNamed`], it is
+    /// left as it is. A one-time key still in the host's vault is then the host's to delete.
     ///
     /// Records put back from an older copy of the device can hold one that their own call no
     /// longer ends, since this install went on from it. The same call on a separate, empty
@@ -153,10 +185,7 @@ impl Signer {
             .store
             .acquire(&state::signer_namespace(&identity))
             .await?;
-        let usable = match state::set_up(&store, &identity).await {
-            Ok(set_up) => set_up,
-            Err(error) => local_damage(error).map(|()| false)?,
-        };
+        let usable = Stored::read(&store, &identity).await? == Stored::Usable;
         let (mut signer, first) = if usable {
             let mut signer = Self::open_owned(env, keyring, store).await?;
             signer.check_no_other_operation()?;
@@ -204,8 +233,10 @@ impl Signer {
             // An enrollment that may have been applied: only its answer or the user ends it
             // (Dispatch account binding 3, Dispatch spec 12.8).
             Some(Flow::Recover { .. } | Flow::KeyRecover { .. }) => true,
+            // A take-over that hasn't won: its own call may go on with it still.
+            Some(Flow::TakingOver { .. }) => true,
             // Refused before the restore ([`Signer::check_no_other_operation`]).
-            Some(Flow::TakingOver { .. } | Flow::Erase { .. }) => true,
+            Some(Flow::Erase { .. }) => true,
         };
         if state.managed_by == Some(install) || check_local_restore(&state, goes_on).is_err() {
             return left;
@@ -304,10 +335,8 @@ impl Signer {
     /// Returns the apps cut off.
     async fn restore_or_recover(&mut self, kept_id: Option<[u8; 16]>) -> Result<Vec<[u8; 16]>> {
         let identity = self.state.identity;
-        let (fresh, unusable) = match state::set_up(&self.store, &identity).await {
-            Ok(set_up) => (!set_up, false),
-            Err(error) => local_damage(error).map(|()| (true, true))?,
-        };
+        let stored = Stored::read(&self.store, &identity).await?;
+        let (fresh, replaced) = (stored != Stored::Usable, stored == Stored::Replaced);
         if fresh {
             // Also after a refused recovery deleted the records made for it.
             self.state = SignerState::new(identity, random_bytes()?);
@@ -316,10 +345,11 @@ impl Signer {
         }
         let mut own = kept_id.map(|kept_id| [kept_id, self.state.install]);
         let pending = matches!(self.flow, Some(Flow::KeyRecover { .. }));
-        let restored = if unusable {
+        let restored = if replaced {
             let records = state::read(&self.store, &identity).await?;
             let idle = matches!(records.flow, Ok(None));
-            let mut local = RestoreLocal::unusable_for_backup(records, &identity)?;
+            let take_over = SavedTakeOver::GivenUp;
+            let mut local = RestoreLocal::unusable_for_backup(records, &identity, take_over)?;
             if let (Some([_, here]), Some(kept)) = (&mut own, &local.state) {
                 *here = kept.install;
             }
@@ -351,9 +381,10 @@ impl Signer {
         // after its version: one that matches by now is restored from, with no enrollment sent
         // unless one is pending ([`Signer::recover_with_key`]). The recovery reads all of it
         // again before it signs, and is refused if it changed.
-        let (survey, found) = if unusable {
+        let (survey, found) = if replaced {
             let records = state::read(&self.store, &identity).await?;
-            let local = Box::new(RestoreLocal::unusable(records, &identity)?);
+            let take_over = SavedTakeOver::GivenUp;
+            let local = Box::new(RestoreLocal::unusable(records, &identity, take_over)?);
             (self.survey_over(&local).await?, Found::Fresh(Some(local)))
         } else if pending {
             (self.survey_pending().await?, Found::InPlace)

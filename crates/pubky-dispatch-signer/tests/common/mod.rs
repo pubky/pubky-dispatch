@@ -77,7 +77,12 @@ impl OneTimeVault {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.key.lock().unwrap().is_none()
+        self.public().is_none()
+    }
+
+    /// The public key of the one-time key it holds.
+    pub fn public(&self) -> Option<[u8; 32]> {
+        self.key.lock().unwrap().as_ref().map(HandoverKey::public)
     }
 }
 

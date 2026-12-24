@@ -1419,6 +1419,18 @@ impl Flow {
         self.first_account_origin().is_none()
     }
 
+    /// Whether this is a take-over from a hand-over that isn't known to have won. Only its
+    /// one-time key, which may be lost, goes on with it; the old signer holds the identity key
+    /// still.
+    pub(crate) fn is_undecided_take_over(&self) -> bool {
+        match self {
+            Self::TakingOver { delivery, .. } => {
+                delivery.as_ref().is_none_or(|delivery| !delivery.won)
+            }
+            _ => false,
+        }
+    }
+
     /// The signed version this flow delivers, once it holds one.
     pub(crate) fn signed(&self) -> Option<&SignedDoc> {
         match self {

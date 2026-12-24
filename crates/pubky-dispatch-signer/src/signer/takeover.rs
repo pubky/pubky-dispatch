@@ -25,7 +25,8 @@
 //!   key deleted and the flow, with the hand-over, dropped. A vault that fails keeps the flow
 //!   with [`crate::Alert::KeyNotInstalled`], and nothing is sent again. The backup is written next,
 //!   and the version is published only once it is: the old signer's deletion relies on that
-//!   order (Dispatch wire 3.12). Once it has won, nothing cancels the take-over.
+//!   order (Dispatch wire 3.12). Once it has won, nothing cancels the take-over, and once the
+//!   vault holds the secret no other hand-over replaces it.
 //! - **It lost**, a `409 stale_identity` whose copy verifies for the identity, is at or above
 //!   the delivery's version, and names another install: an abort, or another signer, got
 //!   ahead. The one-time key, the records and the flow are deleted, and the secret, never in
@@ -39,10 +40,17 @@
 //! install held before: an install that signs for the identity refuses another take-over
 //! (`AlreadySetUp`), and a vault already holding the key keeps it.
 //!
+//! Only [`Signer::resume_take_over`] goes on with a take-over in the store, since it alone takes
+//! the vault of the one-time key: a signer opened with the identity's vault refuses each step
+//! ([`Refusal::TakingOver`]), so no take-over ends while its one-time key is left behind.
+//!
 //! A take-over whose one-time key is lost, or was replaced by a new start's, can't go on: no
-//! other key opens its hand-over. The next hand-over, asked for with a new key, replaces it. It
-//! never signs a version twice: the old signer hands over again only after its abort or a
-//! take-back, both above every version the earlier take-over could have signed.
+//! other key opens its hand-over. Either of these replaces it, and none signs a version twice:
+//!
+//! - the next hand-over, asked for with a new key: the old signer hands over again only after
+//!   its abort or a take-back, both above every version the earlier take-over could have signed;
+//! - whoever holds the identity key, with [`Signer::restore_own`] or
+//!   [`Signer::take_over_signing`], which sign above the version the take-over signed.
 //!
 //! It takes the records as a restore does: the tombstones those of the hand-over, its
 //! `identity_doc`'s `removed` and the Dispatch's revoked or departed apps; the epoch floor; and
@@ -118,15 +126,16 @@ impl Signer {
     ///
     /// [`SignerError::HandoverKey`] when `handover_vault` holds no key, or fails;
     /// [`Refusal::AlreadySetUp`] when the store holds records for the identity, except those
-    /// of a take-over whose hand-over that key doesn't open, which this one replaces;
+    /// of a take-over whose hand-over that key doesn't open, which this one replaces unless it
+    /// has won and `vault` holds the identity key: [`Signer::resume_take_over`] ends that one;
     /// [`crate::KeyError::Occupied`] when `vault` holds another identity's secret;
     /// [`Refusal::WrittenByLaterVersion`] for a hand-over a later version of the signer sealed;
     /// [`SignerError::InvalidData`] for one that fails check 1 or 2, or names another
     /// Dispatch; [`Refusal::StaleHandOver`] when check 3 fails; [`Refusal::TakeOverCancelled`]
     /// when the delivery lost; otherwise the Dispatch's, the store's or the vault's error, the
-    /// take-over kept for [`Signer::resume_take_over`]. An error after the take-over has won,
-    /// from the backup or the publication, leaves it to [`Signer::resume_take_over`] too, or
-    /// to [`Signer::open`] with the vault's keyring.
+    /// take-over kept for [`Signer::resume_take_over`]. So does an error from the backup or the
+    /// publication, once the take-over has won and ended; [`Signer::open`] with the vault's
+    /// keyring goes on from there too.
     pub async fn receive_hand_over(
         env: SignerEnv,
         app: &ReceivingApp,
@@ -142,8 +151,13 @@ impl Signer {
             .await?;
         let app_id = app.cert.app_id();
         match state::load(&store, &identity).await? {
-            Some((_, Some(Flow::TakingOver { handover, .. })))
-                if !handover.is_sealed_to(&handover_key) => {}
+            Some((
+                _,
+                Some(Flow::TakingOver {
+                    handover, delivery, ..
+                }),
+            )) if !handover.is_sealed_to(&handover_key)
+                && won_and_stored(delivery.as_ref(), vault.as_ref(), &identity)?.is_none() => {}
             Some((state, _)) if state.handed_over_to.is_none() => {
                 return Err(Refusal::AlreadySetUp.into());
             }
@@ -199,25 +213,30 @@ impl Signer {
 
     /// The signer of a take-over the store holds in progress for `identity`, the identity
     /// secret opened again from the hand-over it holds with the one-time key in
-    /// `handover_vault`, and its next step taken (Dispatch wire 3.12). A store with no
-    /// take-over gives none. A take-over that has won, whose secret is in `vault`, is opened
-    /// with the vault's keyring and resumed, as [`Signer::open`] would, and a one-time key
-    /// still in `handover_vault` is deleted.
+    /// `handover_vault`, and its next step taken (Dispatch wire 3.12). A take-over that has won,
+    /// whose secret is in `vault`, needs that key no more: it is deleted if `handover_vault`
+    /// still holds it, and the take-over ends with the vault's keyring.
+    ///
+    /// Where the take-over has ended already, this opens and resumes the signer, as
+    /// [`Signer::open`] and [`Signer::resume`] would. A key in `handover_vault` that isn't the
+    /// one the hand-over in the store is sealed to, such as that of a request the old signer
+    /// hasn't answered yet, is never deleted.
     ///
     /// # Errors
     ///
-    /// [`Refusal::NotSetUp`] when the store holds no records for the identity,
-    /// [`Refusal::NotTakingOver`] when it holds no take-over; [`SignerError::HandoverKey`]
-    /// with [`KeyError::Missing`] or [`KeyError::Mismatch`] when the key its hand-over is
-    /// sealed to is gone, and it can't go on: the user starts again with a new request, and
-    /// [`Signer::receive_hand_over`] replaces it; otherwise as [`Signer::receive_hand_over`].
+    /// [`Refusal::NotSetUp`] when the store holds no records for the identity;
+    /// [`Refusal::NotTakingOver`] when its records name a take-over it doesn't hold, or a
+    /// hand-over of its own took effect; [`SignerError::HandoverKey`] with
+    /// [`KeyError::Missing`] or [`KeyError::Mismatch`] when the key its hand-over is sealed to
+    /// is gone, and it can't go on: the user starts again with a new request, and
+    /// [`Signer::receive_hand_over`] replaces it, or signs here with the identity key
+    /// ([`Signer::take_over_signing`]); otherwise as [`Signer::receive_hand_over`].
     pub async fn resume_take_over(
         env: SignerEnv,
         identity: [u8; 32],
         handover_vault: Arc<dyn HandoverKeyVault>,
         vault: Arc<dyn SecretVault>,
     ) -> Result<Self> {
-        let handover_key = load_handover_key(handover_vault.as_ref())?;
         let store = env
             .store
             .acquire(&state::signer_namespace(&identity))
@@ -225,29 +244,35 @@ impl Signer {
         let (state, flow) = state::load(&store, &identity)
             .await?
             .ok_or(Refusal::NotSetUp)?;
-        let pending = match flow {
-            Some(Flow::TakingOver {
-                delivery: Some(TakeOverDelivery { won: true, .. }),
-                ..
-            }) if IdentityKeyring::vault_holds(vault.as_ref(), &identity)? => None,
-            Some(flow @ Flow::TakingOver { .. }) => Some(flow),
+        let flow = match flow {
+            Some(flow @ Flow::TakingOver { .. }) => flow,
             _ if state.taking_over || state.handed_over_to.is_some() => {
                 return Err(Refusal::NotTakingOver.into());
             }
-            _ => None,
+            _ => {
+                let keyring = IdentityKeyring::open(vault)?;
+                let mut signer = Self::open_owned(env, keyring, store).await?;
+                signer.resume().await?;
+                return Ok(signer);
+            }
         };
-        let Some(flow) = pending else {
-            // Won already: the secret is in the vault, and the routine steps go on.
-            if let Some(leftover) = handover_key {
+        let handover_key = load_handover_key(handover_vault.as_ref())?;
+        if let Flow::TakingOver {
+            handover, delivery, ..
+        } = &flow
+            && let Some(delivery) = won_and_stored(delivery.as_ref(), vault.as_ref(), &identity)?
+        {
+            if let Some(leftover) = handover_key.filter(|key| handover.is_sealed_to(key)) {
                 handover_vault
                     .delete(&leftover)
                     .map_err(|error| SignerError::HandoverKey(error.into()))?;
             }
             let keyring = IdentityKeyring::open(vault)?;
             let mut signer = Self::open_owned(env, keyring, store).await?;
+            signer.end_take_over(delivery.clone(), None).await?;
             signer.resume().await?;
             return Ok(signer);
-        };
+        }
         let handover_key = handover_key.ok_or(SignerError::HandoverKey(KeyError::Missing))?;
         let (mut signer, records) =
             Self::taking_over(env, store, state, flow, vault, handover_key, handover_vault)?;
@@ -383,11 +408,11 @@ impl Signer {
     }
 
     /// The take-over flow's next step: its first delivery sent until it is decided, then,
-    /// once it won, the secret put in the vault and the flow dropped.
+    /// once it won, the secret put in the vault and the flow dropped. Only the received form
+    /// takes it, which deletes the one-time key before the flow goes.
     pub(super) async fn take_over(&mut self, delivery: Option<TakeOverDelivery>) -> Result<()> {
-        let Some(delivery) = delivery else {
-            // Only the received form signs the first delivery, from the flow's hand-over.
-            return Err(Refusal::NotTakingOver.into());
+        let Some(delivery) = delivery.filter(|_| self.keyring.is_received()) else {
+            return Err(Refusal::TakingOver.into());
         };
         let mut delivered_at = None;
         if !delivery.won {
@@ -451,6 +476,16 @@ impl Signer {
             }
             return Err(error);
         }
+        self.end_take_over(delivery, delivered_at).await
+    }
+
+    /// Drop the flow of the take-over whose `delivery` won, at `delivered_at` where the answer
+    /// said, once the vault holds the identity key and the one-time key is deleted.
+    async fn end_take_over(
+        &mut self,
+        delivery: TakeOverDelivery,
+        delivered_at: Option<u64>,
+    ) -> Result<()> {
         let mut state = self.state.clone();
         state.taking_over = false;
         state.alerts.retain(|a| *a != Alert::KeyNotInstalled);
@@ -515,6 +550,19 @@ impl Signer {
         self.state.taking_over = false;
         self.state.managed_by = Some(install);
         Err(Refusal::TakeOverCancelled.into())
+    }
+}
+
+/// `delivery`, if it has won and `vault` holds the secret of `identity`: nothing of the
+/// take-over is left but to end it.
+fn won_and_stored<'a>(
+    delivery: Option<&'a TakeOverDelivery>,
+    vault: &dyn SecretVault,
+    identity: &[u8; 32],
+) -> Result<Option<&'a TakeOverDelivery>> {
+    match delivery {
+        Some(won) if won.won && IdentityKeyring::vault_holds(vault, identity)? => Ok(Some(won)),
+        _ => Ok(None),
     }
 }
 

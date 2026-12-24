@@ -350,7 +350,9 @@ impl Signer {
     }
 
     /// The signer whose records the store holds for the identity `keyring` holds the key of.
-    /// Nothing is sent: [`Signer::resume`] finishes a flow a crash left.
+    /// Nothing is sent: [`Signer::resume`] finishes a flow a crash left. A take-over from
+    /// another signer, [`SignerStatus::TakingOver`], is the exception: close the signer again
+    /// and call [`Signer::resume_take_over`], which also deletes its one-time key.
     ///
     /// # Errors
     ///
@@ -428,7 +430,8 @@ impl Signer {
     /// The error of the step that failed: a Dispatch, Homeserver, store or key error;
     /// [`SignerError::NotNamed`] when another install took over; [`SignerError::Alarm`] for a
     /// rollback or an equivocation; [`Refusal::RecordsBehind`] when the Dispatch or the
-    /// Homeserver holds a newer version this install signed itself.
+    /// Homeserver holds a newer version this install signed itself; [`Refusal::TakingOver`]
+    /// for a take-over the store holds, which [`Signer::resume_take_over`] goes on with.
     pub async fn resume(&mut self) -> Result<()> {
         Box::pin(self.resume_steps()).await
     }

@@ -1,7 +1,8 @@
 //! The two calls with which an app that holds the identity key signs, against the scripted
 //! Dispatch (Dispatch spec 4.3, 12.8): going on by itself only while its own install is named,
-//! taking over when the user starts it, both past a refused backup with the key alone and over
-//! records that don't read or verify, never past a failure, and finished by calling again.
+//! taking over when the user starts it, both past a refused backup with the key alone, over
+//! records that don't read or verify and over a take-over that hasn't won, never past a failure,
+//! and finished by calling again.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -25,9 +26,9 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_core::time::rfc3339;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
-    Alert, CertChange, FirstEnrollmentRestore, KeyRecoveryConfirmed, KeyRecoveryStop, ReceivingApp,
-    Refusal, RestoredSigner, Signer, SignerEnv, SignerError, SignerStatus, UserAction,
-    UserConfirmed,
+    Alert, CertChange, FirstEnrollmentRestore, KeyError, KeyRecoveryConfirmed, KeyRecoveryStop,
+    ReceivingApp, Refusal, RestoredSigner, Signer, SignerEnv, SignerError, SignerStatus,
+    UserAction, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -1639,7 +1640,8 @@ async fn test_restore_own_never_builds_on_another_installs_copy() {
     }
 }
 
-/// An operation that only its own calls continue or end.
+/// An operation that only its own calls continue or end. The take-over has won, and couldn't
+/// delete its one-time key yet.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Operation {
     Erasure,
@@ -1720,10 +1722,10 @@ impl Pending {
             }
         }
         if taking {
-            unreachable("/identity");
+            let one_time = one_time_vault();
+            *one_time.failing_deletes.lock().unwrap() = true;
             let env = world.env(received.clone());
-            let taken =
-                Signer::receive_hand_over(env, &app, one_time_vault(), world.vault.clone()).await;
+            let taken = Signer::receive_hand_over(env, &app, one_time, world.vault.clone()).await;
             taken.map(|_| ()).unwrap_err();
         }
         let copy = copy_of(&world, if taking { &received } else { &store });
@@ -1790,7 +1792,7 @@ impl Pending {
 
 #[tokio::test]
 async fn test_role_leaves_an_operation_to_its_own_calls() {
-    // Only its own calls continue or end an erasure, a hand-over in either direction or a
+    // Only its own calls continue or end an erasure, a hand-over, a take-over that has won or a
     // first setup: both calls refuse the records as a restore in place does, and send, delete
     // and change nothing. Once the operation's own call ended it, the same call goes on, also
     // on records put back from a copy taken before this install ended the operation and signed
@@ -3532,4 +3534,197 @@ async fn test_run_due_ends_at_a_conflict_that_raises_the_alarm() {
     let met = met.lock().unwrap();
     assert_eq!(met.refused.len(), 1);
     assert_eq!(met.past, Vec::<String>::new());
+}
+
+/// How far a take-over from another signer got before it stopped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reached {
+    /// The hand-over is saved, and nothing is signed.
+    Saved,
+    /// The first delivery is signed, and never reached the service.
+    Signed,
+    /// The service took the first delivery, and its answer was lost.
+    Taken,
+}
+
+/// A take-over whose store doesn't show that it won, on a device where the user now holds the
+/// identity key.
+struct Stopped {
+    world: World,
+    /// The signer that handed the identity over, and the version it handed over.
+    old: Signer,
+    handed: IdentityDoc,
+    store: Arc<MemoryStore>,
+    /// The take-over's own signer ID.
+    install: [u8; 16],
+    app_id: [u8; 16],
+}
+
+impl Stopped {
+    async fn at(reached: Reached) -> Self {
+        let world = World::new();
+        let (mut old, _) = world.enrolled().await;
+        let (app, cert) = joined(&world, &mut old, 3).await;
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        old.hand_over_to(&asks(&app.keys), confirmed).await.unwrap();
+        let handed = old.identity_doc().unwrap().unwrap();
+        let unreachable = |path: &str| Fault::Unreachable {
+            path: path.into(),
+            after: 0,
+        };
+        world.dispatch.fail_next(match reached {
+            Reached::Saved => unreachable("/apps"),
+            Reached::Signed => unreachable("/identity"),
+            Reached::Taken => Fault::LoseAnswer {
+                path: "/identity".into(),
+            },
+        });
+        let app = ReceivingApp {
+            cert,
+            origin: DISPATCH_ORIGIN.into(),
+            service_key: world.dispatch.service_key(),
+            keys: app.keys,
+        };
+        let (store, vault) = (empty(), Arc::new(Vault(Mutex::new(None))));
+        let env = world.env(store.clone());
+        let stopped = Signer::receive_hand_over(env, &app, one_time_vault(), vault).await;
+        stopped.map(drop).unwrap_err();
+        let opened = Signer::open(world.env(store.clone()), world.keyring()).await;
+        Self {
+            install: opened.unwrap().install_id(),
+            app_id: app.cert.app_id(),
+            world,
+            old,
+            handed,
+            store,
+        }
+    }
+
+    /// The take-over's own call, with `one_time` and an identity vault that is still empty.
+    async fn resume(&self, one_time: Arc<OneTimeVault>) -> Result<Signer, SignerError> {
+        let env = self.world.env(self.store.clone());
+        let vault = Arc::new(Vault(Mutex::new(None)));
+        Signer::resume_take_over(env, self.world.key.public(), one_time, vault).await
+    }
+
+    /// `call` signs here above every version the take-over could have signed, and keeps the app.
+    async fn signs_with(&self, call: Call, label: &str) -> RestoredSigner {
+        let mut restored = call
+            .on(&self.world, &self.store)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+        assert_eq!(restored.cut_off, Vec::<[u8; 16]>::new(), "{label}");
+        let doc = restored.signer.identity_doc().unwrap().unwrap();
+        assert!(doc.listed_cert(&self.app_id).is_some(), "{label}");
+        signs_on(&self.world, &mut restored.signer).await;
+        self.world.assert_no_version_sent_twice();
+        restored
+    }
+}
+
+#[tokio::test]
+async fn test_role_signs_over_a_take_over_that_lost_its_one_time_key() {
+    // Nothing opens its hand-over any more, but whoever holds the identity key signs from the
+    // same store: when the user starts it, and by itself where its own install is named. The
+    // version the take-over signed stays spent, whether or not the service has it.
+    for reached in [Reached::Saved, Reached::Signed, Reached::Taken] {
+        for (own, backup) in [(false, true), (false, false), (true, true), (true, false)] {
+            let label = format!("{reached:?}, own {own}, backup {backup}");
+            let case = Stopped::at(reached).await;
+            if !backup {
+                remove(&case.world, SIGNER_BACKUP_PATH);
+            }
+            let gone = case.resume(Arc::new(OneTimeVault::default())).await;
+            let missing = SignerError::HandoverKey(KeyError::Missing);
+            assert_eq!(gone.unwrap_err(), missing, "{label}");
+
+            if own {
+                let call = Call::Own(case.install);
+                if reached == Reached::Taken {
+                    case.signs_with(call, &label).await;
+                    continue;
+                }
+                let records = snapshot(&case.world, &case.store);
+                let error = call.on(&case.world, &case.store).await.unwrap_err();
+                assert_eq!(error, not_named(case.old.install_id()), "{label}");
+                assert_eq!(snapshot(&case.world, &case.store), records, "{label}");
+            }
+            let restored = case.signs_with(Call::TakeOver, &label).await;
+            assert!(!restored.records_replaced, "{label}");
+            let missing = (!backup).then_some(Alert::BackupMissing);
+            assert_eq!(restored.signer.alerts(), missing.as_slice(), "{label}");
+            let signed = u64::from(reached != Reached::Saved);
+            let first = case.world.sent_docs().into_iter().rev().nth(1).unwrap();
+            assert_eq!(
+                first.version(),
+                case.handed.version() + signed + 1,
+                "{label}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_leaves_a_take_over_that_can_go_on_until_it_signs() {
+    // A call that doesn't get to sign changes nothing of the take-over, whose one-time key is
+    // still there: with another install named, a failure, or a recovery with the key alone
+    // that the service refuses.
+    for reached in [Reached::Saved, Reached::Signed, Reached::Taken] {
+        let case = Stopped::at(reached).await;
+        let (world, store) = (&case.world, &case.store);
+        let records = snapshot(world, store);
+        if reached != Reached::Taken {
+            let error = Call::Own(case.install).on(world, store).await.unwrap_err();
+            assert_eq!(error, not_named(case.old.install_id()), "{reached:?}");
+            assert_eq!(snapshot(world, store), records, "{reached:?}");
+        }
+        *world.homeserver.down.lock().unwrap() = true;
+        let failed = Call::TakeOver.on(world, store).await.unwrap_err();
+        assert!(matches!(failed, SignerError::Homeserver(_)), "{failed:?}");
+        *world.homeserver.down.lock().unwrap() = false;
+        assert_eq!(snapshot(world, store), records, "{reached:?}");
+
+        let backup = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+        remove(world, SIGNER_BACKUP_PATH);
+        world.dispatch.fail_next(Fault::Error {
+            path: "/enroll".into(),
+            code: ErrorCode::BadRequest,
+            current: Value::Null,
+        });
+        let refused = Call::TakeOver.on(world, store).await.unwrap_err();
+        let not_serving = Refusal::KeyRecovery(KeyRecoveryStop::NotServing);
+        assert_eq!(refused, SignerError::Refused(not_serving), "{reached:?}");
+        assert_eq!(snapshot(world, store), records, "{reached:?}");
+        world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+
+        let one_time = one_time_vault();
+        let mut signer = case.resume(one_time.clone()).await.unwrap();
+        assert!(one_time.is_empty(), "{reached:?}");
+        assert_eq!(signer.install_id(), case.install, "{reached:?}");
+        signs_on(world, &mut signer).await;
+        world.assert_no_version_sent_twice();
+    }
+}
+
+#[tokio::test]
+async fn test_role_signs_over_a_take_over_whose_records_do_not_read() {
+    // Its own call can't go on with them, whatever became of its one-time key. The version it
+    // signed still counts where its delivery reads.
+    for damaged in ["state", "delivery"] {
+        let case = Stopped::at(Reached::Signed).await;
+        let (world, store) = (&case.world, &case.store);
+        let records = snapshot(world, store);
+        let records = if damaged == "state" {
+            unreadable_state(&records)
+        } else {
+            change(&records, b"flow", |flow| {
+                break_signature(flow.pointer_mut("/TakingOver/delivery/doc").unwrap())
+            })
+        };
+        replace(world, store, &records);
+        case.resume(one_time_vault()).await.unwrap_err();
+        assert_eq!(snapshot(world, store), records, "{damaged}");
+        let restored = case.signs_with(Call::TakeOver, damaged).await;
+        assert!(restored.records_replaced, "{damaged}");
+    }
 }
