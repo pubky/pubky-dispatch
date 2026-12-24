@@ -5498,6 +5498,9 @@ impl App {
         Some(held.map_or(now, |held| held.max(now)))
     }
 
+    /// Whether an answer at `at` that leaves out the record `held` says anything of it: it isn't
+    /// older than what the app knows of the record, and the certificate has the record's read
+    /// scope. The service leaves out what the app may not read (Dispatch wire 7.4.9).
     fn covers_record_base(&self, held: &HeldRecord, at: FeedPosition) -> bool {
         let (_, selected, _) = held.base_write();
         at.generation == self.state.meta.generation
@@ -5563,14 +5566,11 @@ impl App {
             can_report_absence && held.as_ref().is_none_or(|h| self.covers_record_base(h, at));
         if let Some(mut held) = held.filter(|_| current) {
             self.check_absent(&held, at.generation).await?;
-            // One whose read scope the certificate no longer holds is left out of a listing
-            // too (Dispatch wire 7.4.9): that says nothing of it.
-            // Of a copy kept already it says nothing new either: a listing leaves a deleted
-            // record out whether the service still has the delete or not, and the app may know
-            // the version that its next write goes over.
+            // Of a copy kept already this says nothing new: a listing leaves a deleted record
+            // out whether the service still has the delete or not, and the app may know the
+            // version that its next write goes over.
             let moved = held.live()
                 && self.protocols.has_history(&held.collection, &held.policy)
-                && self.state.cert.holds_scope(&held.policy.read_scope)
                 && !held.kept_over_delete(&self.protocols);
             if (from == MissingFrom::Key || moved) && (!held.gone || held.observed != at) {
                 if moved {
