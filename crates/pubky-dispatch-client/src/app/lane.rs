@@ -171,7 +171,7 @@ pub(super) struct Lane {
     /// message.
     pub(super) silent: Option<String>,
     /// Its `identity.json` was read again after an answer that puts the copy held in doubt, or
-    /// its directory after one that isn't of that copy: once a lane.
+    /// its directory after one that isn't of that copy or wasn't kept: once a lane.
     pub(super) reread: bool,
     /// The app holds the reply grant a message of the lane adds, or needs none: its messages
     /// look for it once, and each again only right before its append.
@@ -547,8 +547,9 @@ impl App {
     /// acts by the same document and certificate. Once any of it changed, a refusal says nothing
     /// about the message as it would go now: nothing of it is taken, and the lane asks anew for
     /// what it still needs. Only what an answer from the Dispatch still named shows by itself
-    /// counts then too ([`Came::shows_by_itself`]). An append whose answer doesn't count may
-    /// have been accepted.
+    /// counts then too ([`Came::shows_by_itself`]), and the counterparty's own document in a
+    /// directory ([`App::see_identity_alone`]). An append whose answer doesn't count may have
+    /// been accepted.
     ///
     /// # Errors
     ///
@@ -559,12 +560,17 @@ impl App {
             authority,
             came,
         } = called;
-        let counts = self.is_at(&lane.to, &at).await?
-            && (came.shows_by_itself()
-                || authority == self.authority() && !self.has_equivocated(&lane.to).await?);
+        let counts = if came.shows_by_itself() {
+            self.is_at(&lane.to, &at).await?
+        } else {
+            self.still_stands(&lane.to, &at, &authority).await?
+        };
         if !counts {
             if let (Came::Appended(_), Some(trying)) = (&came, &mut lane.trying) {
                 trying.answer_lost();
+            }
+            if let Came::Directory(read) = &came {
+                self.see_identity_alone(&lane.to, read).await?;
             }
             return Ok(());
         }
@@ -579,7 +585,7 @@ impl App {
             Came::Directory(read) => {
                 let directory = self.take_directory_read(&lane.to, *read).await?;
                 if let Some(trying) = &mut lane.trying {
-                    trying.directory = Some(Box::new(directory));
+                    trying.directory_came(directory);
                 }
             }
             Came::Appended(result) => {
@@ -590,6 +596,20 @@ impl App {
             Came::Corrected(corrected) => lane.corrected = Some(corrected),
         }
         Ok(())
+    }
+
+    /// Whether what a request to `to`'s Dispatch was made under still stands: `to`'s document
+    /// names that Dispatch, `to` wasn't seen equivocating (Dispatch spec 4.3), and the app acts
+    /// by the same document and certificate.
+    pub(super) async fn still_stands(
+        &self,
+        to: &[u8; 32],
+        at: &Address,
+        authority: &[[u8; 32]; 2],
+    ) -> Result<bool, AppError> {
+        Ok(*authority == self.authority()
+            && self.is_at(to, at).await?
+            && !self.has_equivocated(to).await?)
     }
 
     /// The copy of `to`'s `identity.json` its lane goes by: the one held while it is fresh, or

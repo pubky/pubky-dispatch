@@ -188,8 +188,21 @@ impl PeerDispatch {
         accepts: &[&str],
         bump: bool,
     ) -> Result<[u8; 16], ScriptError> {
+        let keys = self.lock().identity.app_keys(name);
+        self.add_app_of(keys, name, app, accepts, bump)
+    }
+
+    /// The same for an app with the static keys `keys`, which may be those of another identity's
+    /// app.
+    pub(crate) fn add_app_of(
+        &self,
+        keys: AppKeys,
+        name: &str,
+        app: &AppSpec,
+        accepts: &[&str],
+        bump: bool,
+    ) -> Result<[u8; 16], ScriptError> {
         let mut inner = self.lock();
-        let keys = inner.identity.app_keys(name);
         let now = inner.clock.now_ms();
         let cert = issue_cert(inner.identity.key(), &keys, app, now.saturating_sub(1000))?;
         let record = AppRecord::sign(
@@ -244,6 +257,49 @@ impl PeerDispatch {
         app.receive_keys.push((key, record.signed().clone()));
         inner.directory_version += 1;
         Ok(())
+    }
+
+    /// Renew the certificate of the app at `index`, in the order added, for what `app` names: its
+    /// record and current receive key go on under the new one. The next `identity.json` lists it,
+    /// the renewal still open, and is published. Returns the new certificate.
+    #[cfg(test)]
+    pub(crate) fn renew(&self, index: usize, app: &AppSpec) -> Result<AppCert, ScriptError> {
+        let mut inner = self.lock();
+        let (now, identity) = (inner.clock.now_ms(), inner.identity.clone());
+        let held = inner
+            .apps
+            .get_mut(index)
+            .ok_or_else(|| ScriptError::Missing(format!("no peer app at {index}")))?;
+        let accepts = AppRecord::verify(&held.record, &identity.public())?
+            .body()
+            .accepts
+            .clone();
+        let cert = issue_cert(identity.key(), &held.keys, app, now)?;
+        let body = AppRecordBody::new(&cert, accepts, now);
+        held.record = AppRecord::sign(&held.keys, body)?.signed().clone();
+        if let Some((key, record)) = held.receive_keys.last_mut() {
+            let body = ReceiveKeyBody::new(&cert, key);
+            *record = ReceiveKeyRecord::sign(&held.keys, &cert, body)?
+                .signed()
+                .clone();
+        }
+        let earlier = std::mem::replace(&mut held.cert, cert.clone());
+        let app_id = cert.app_id();
+        for listed in inner.body.apps.iter_mut().filter(|a| a.app_id == app_id) {
+            listed.cert = cert.hash();
+        }
+        inner
+            .body
+            .renewed
+            .push(pubky_dispatch_core::records::RenewedCert {
+                app_id,
+                cert: earlier.hash(),
+                until: None,
+            });
+        inner.body.version += 1;
+        inner.directory_version += 1;
+        inner.publish()?;
+        Ok(cert)
     }
 
     /// The identity's apps, in the order added.
@@ -454,7 +510,7 @@ impl PeerInner {
         Ok(IdentityDoc::sign(self.identity.key(), self.body.clone())?)
     }
 
-    fn publish(&mut self) -> Result<(), ScriptError> {
+    pub(crate) fn publish(&mut self) -> Result<(), ScriptError> {
         let doc = self.doc()?;
         self.homeserver.publish(&doc)
     }
