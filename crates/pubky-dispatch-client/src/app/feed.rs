@@ -403,8 +403,9 @@ impl Read {
 
 /// The least time, device clock, between two reads of one identity's `identity.json` that
 /// a failed check makes: of a sender's, a failed check 7 against a fresh copy (Dispatch wire
-/// 5.1 check 7), and of a recipient's, an answer of its Dispatch that doesn't verify with the
-/// key the held copy names (Dispatch spec 4.3). Within it, an entry that came after the
+/// 5.1 check 7), of a recipient's, an answer of its Dispatch that doesn't verify with the
+/// key the held copy names (Dispatch spec 4.3), and of the own, a newer version of it that a
+/// counterparty's Dispatch names and the last read didn't find. Within it, an entry that came after the
 /// sender's document was asked for and fails the check is held, not dropped, and the first
 /// read of the feed after it has the document asked for again; a message to the recipient
 /// stays queued.

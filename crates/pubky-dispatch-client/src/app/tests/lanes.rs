@@ -19,8 +19,8 @@ use super::*;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
     Alarm, AppError, AppEvent, DOC_CACHE_MS, Delivery, LeaveMode, OutgoingMessage,
-    PEERS_ASKED_AT_ONCE, PeerWork, Refusal, ReplyGrantOnRelease, SENT_RETENTION_MS, StepAnswer,
-    StepAsk, drive_peers,
+    PEERS_ASKED_AT_ONCE, PeerWork, Refusal, ReplyGrantOnRelease, SENDER_REREAD_MS,
+    SENT_RETENTION_MS, StepAnswer, StepAsk, drive_peers,
 };
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -1089,6 +1089,31 @@ async fn test_lanes_owed_identity_goes_after_the_message_out() {
     assert_eq!(copy.version(), app.own_identity().version());
 }
 
+/// A Dispatch that gives a request no answer is silent, whatever changed at the app since the
+/// request went: it is asked nothing more until the next flush, and the message was tried once.
+#[tokio::test]
+async fn test_lanes_silence_counts_whatever_the_request_was_made_under() {
+    for (answered, part) in FIRST_MESSAGE.into_iter().enumerate().skip(1) {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        *carol.silent.fails.lock().unwrap() = Some(part);
+        let answer = ask.ask().await;
+        s.remove_an_app(&mut app).await;
+        let next = app.peer_step(&work, Some(answer)).await.unwrap();
+        assert!(next.is_none(), "{part}");
+        assert!(app.work_due().is_empty(), "{part}");
+        let left = app.outbox_delivery(&ids[0]).await.unwrap().unwrap();
+        assert_eq!((left.tries, left.unreached), (1, true), "{part}");
+        *carol.silent.fails.lock().unwrap() = None;
+        app.flush_outbox().await.unwrap();
+        assert_eq!(carol.dispatch.received(), ids, "{part}");
+    }
+}
+
 /// The delivery of an own `identity.json` owed to a contact is no message's. A host that drops
 /// it finds it due again, one refused for its time or under a certificate renewed meanwhile goes
 /// once more, and one refused for good says nothing of a message queued meanwhile, which goes in
@@ -1538,6 +1563,35 @@ async fn test_lanes_service_time_outlasts_the_step_to_another_contact() {
     assert_eq!(carol.dispatch.received(), ids[..1]);
 }
 
+/// A newer own `identity.json` that a contact's Dispatch names has the app read its Homeserver. A
+/// read that found none isn't made again for the next such answer, whoever gives it, until a
+/// minute later; one that found it was right, so the next is made.
+#[tokio::test]
+async fn test_lanes_own_version_nobody_can_show_is_read_for_once_a_minute() {
+    for shown in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let own = s.w.alice.public();
+        let before = s.reads_of(&own);
+        let mut reads = Vec::new();
+        for (name, wait) in [("carol", 0), ("dave", 0), ("erin", SENDER_REREAD_MS)] {
+            s.w.clock.advance_ms(wait);
+            let contact = Contact::new(&s, name);
+            let ids = queue_to(&s, &mut app, &[contact.pubky]).await;
+            let newer = json!({ "version": app.own_identity().version() + 1 });
+            let stale = ErrorCode::StaleIdentity;
+            contact.dispatch.fail_next("peers", stale, newer);
+            if shown {
+                s.w.next_doc(|_| {});
+            }
+            app.flush_message(&ids[0]).await.unwrap();
+            assert_eq!(contact.dispatch.received(), ids);
+            reads.push(s.reads_of(&own) - before);
+        }
+        assert_eq!(reads, if shown { [1, 2, 3] } else { [1, 1, 2] });
+    }
+}
+
 /// An app that has to look at its own entry again, as after a leave that got no answer, does so
 /// before the lane's next request, however lately the lane saw it checked.
 #[tokio::test]
@@ -1887,6 +1941,31 @@ async fn test_lanes_message_that_may_have_arrived_waits_for_a_service_time() {
     assert_eq!(tries(&app, &ids).await, [0]);
     app.flush_outbox().await.unwrap();
     assert_eq!(new.dispatch.received(), ids);
+}
+
+/// A message that goes by its replay deadline is refused for its timestamp, and meanwhile the
+/// service time it was judged by grew too old: it waits for the next flush, which reads a new one,
+/// and nothing was tried.
+#[tokio::test]
+async fn test_lanes_corrected_append_without_a_service_time_is_no_try() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    *carol.silent.fails.lock().unwrap() = Some("inbox");
+    app.flush_outbox().await.unwrap();
+    *carol.silent.fails.lock().unwrap() = None;
+    assert_eq!(tries(&app, &ids).await, [1]);
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+    carol.refuse_time(&s, "inbox");
+    let answer = ask.ask().await;
+    s.w.clock.advance_ms(FRESH_SERVICE_TIME_MS + 1);
+    assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+    assert_eq!(carol.asked("POST inbox"), 1);
+    assert_eq!(tries(&app, &ids).await, [1]);
+    app.flush_outbox().await.unwrap();
+    assert_eq!(carol.dispatch.received(), ids);
 }
 
 /// The own Dispatch answers a message to the own apps with `410 moved`: the app follows its own

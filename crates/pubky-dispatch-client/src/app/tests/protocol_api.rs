@@ -5687,6 +5687,65 @@ async fn test_outbox_first_send_commits_its_replay_deadline_before_transport() {
     assert_eq!(unknown(&wallet.take_events(), &msg_id), 1);
 }
 
+/// bob removes `app`, whose key his Dispatch takes no envelope for any more.
+fn remove_app(p: &Pair, app: &App) {
+    p.bob.dispatch().revoke(app.app_id()).unwrap();
+    let removed = RemovedApp {
+        app_id: app.app_id(),
+        distrust_from: p.clock.now_ms(),
+    };
+    p.bob
+        .next_doc(|body| {
+            body.apps.retain(|listed| listed.app_id != app.app_id());
+            body.removed.push(removed);
+        })
+        .unwrap();
+}
+
+/// The outbox holds an envelope that was never sent, as an earlier release kept that of a message
+/// a hold stopped. The row reads, and the message is sealed again when it goes, for the apps its
+/// recipient has then, so none it removed meanwhile gets one.
+#[tokio::test]
+async fn test_outbox_envelope_kept_unsent_is_sealed_again() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let phone = p.join(&p.bob, "phone", &protocol).await;
+    let alice = p.alice.identity().public();
+    shop.invite(&alice).await.unwrap();
+    p.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "inbox".into(),
+        after: 0,
+    });
+    let (msg_id, _) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
+    let key = format!("out/{msg_id}");
+    let mut unsent: Value = wallet.reader().get(&key).await.unwrap().unwrap();
+    assert!(unsent["sealed"].is_object());
+    let row = unsent.as_object_mut().unwrap();
+    row.insert("envelope_sent".into(), json!(false));
+    row.remove("replay_until_ms").unwrap();
+    let mut tx = wallet.tx().unwrap();
+    tx.put(&key, &unsent).unwrap();
+    wallet.commit(tx).await.unwrap();
+    remove_app(&p, &phone);
+    p.clock.advance_ms(DOC_CACHE_MS);
+
+    let from = p.router.log().len();
+    let delivery = wallet.flush_message(&msg_id).await.unwrap();
+    assert!(
+        matches!(delivery, Some(Delivery::Accepted { .. })),
+        "{delivery:?}"
+    );
+    // No append was refused for the key of the app removed.
+    let log = p.router.log().split_off(from);
+    let appends = log
+        .iter()
+        .filter(|line| line.starts_with(&format!("POST {BOB_ORIGIN} ")) && line.contains("/inbox"));
+    assert_eq!(appends.count(), 1, "{log:?}");
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
+}
+
 /// If a lost-answer first send is accepted as a fresh entry on a later retry, the sent copy
 /// retains the first attempt's replay deadline rather than extending re-sends from the
 /// retry's acceptance time.
