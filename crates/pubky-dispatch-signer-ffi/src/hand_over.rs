@@ -515,15 +515,18 @@ impl SignerEnvironment {
     /// sealed to an earlier request's key does,
     /// `RefusalKind::WrittenByLaterVersion` for one a later version of the signer sealed,
     /// `RefusalKind::StaleHandOver` when the Dispatch or the Homeserver moved past the
-    /// version handed over, or when that version isn't past what a take-over this one would
-    /// replace signed, which changes nothing, and `RefusalKind::TakeOverCancelled` when the
-    /// delivery lost.
+    /// version handed over, or when that version isn't past every one this install signed for
+    /// an earlier take-over, kept or ended, which changes nothing, and
+    /// `RefusalKind::TakeOverCancelled` when the delivery lost. After `StaleHandOver` the old
+    /// signer calls the hand-over off, if it still stands, and hands over again, as often as
+    /// it takes to be past that version.
     /// The take-over is kept in the store only once the hand-over was fetched and passed
     /// checks 1 and 2: a failure before then, such as a Dispatch that didn't answer the fetch,
     /// keeps nothing, and the host calls this again, while
     /// [`SignerEnvironment::resume_take_over`] answers `RefusalKind::NotSetUp`. Once it is
     /// kept, `StaleHandOver` and `TakeOverCancelled` end it: the one-time key, the take-over
-    /// and its records are deleted, and a resume answers `NotSetUp` too, or the same refusal
+    /// and its records are deleted, but for the number of the highest version it signed, and a
+    /// resume answers `NotSetUp` too, or the same refusal
     /// where a failure cut the deletion short, which that resume finishes. The attempt is over
     /// then, and if the user still wants the identity here, this install asks again, with a
     /// new key and a new request. Any other failure after the take-over is kept leaves it in the
