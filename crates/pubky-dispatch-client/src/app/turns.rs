@@ -25,7 +25,8 @@
 //!   no such place left, what remains of a first turn, and the append that uses up an invite code.
 //!   Work that can't go on without such a place waits for one.
 //! - **What the user waits for** goes at once, whoever has places, and keeps its own until it is
-//!   done ([`Turn::at_once`]). It counts as one of those that end only by themselves.
+//!   done ([`Turn::at_once`]). It counts as one of those that end only by themselves. What else is
+//!   due to the same counterparty waits for a turn like any other work.
 //!
 //! [`turns`] decides it, a pure function of the places taken and the work that waits.
 //! [`App::work_due`] asks it what may start, and tells the others by their [`Mark`] when to give
@@ -83,8 +84,9 @@ pub(super) struct Turn {
     pub(super) turn_ms: u64,
     /// What it asks next ends only by itself: only a place it can keep that long is of use.
     pub(super) is_long: bool,
-    /// It waits for no place, takes one more than there are if it has to, and keeps it until it is
-    /// done: the user waits for it, a call holds the app for it, or it asks the own Dispatch.
+    /// It waits for no place, takes one more than there are if it has to, and keeps it until what
+    /// goes at once is done: the user waits for it, a call holds the app for it, or it asks the own
+    /// Dispatch.
     pub(super) at_once: bool,
 }
 
@@ -223,14 +225,19 @@ impl Limits {
             {
                 continue;
             }
-            // If its kind has its share, one of the same kind gives way after its turn. If not,
+            // If its kind has its share, one of the same kind gives way after its turn, or one of
+            // the other if its own all end only by themselves and none of the other waits. If not,
             // the other kind has more than its own, and those taken last are lent: they go back
             // after a first turn. Those that end only by themselves are among its own, and nobody
             // waits for them.
-            let later = next.later != has_share;
-            let here = taken.iter();
-            let here = here.filter(|place| scope.holds(&place.turn) && place.is_later() == later);
-            let (long, here): (Vec<&Place>, Vec<_>) = here.partition(|place| place.is_long);
+            let of = |later: bool| {
+                let here = taken.iter();
+                here.filter(move |place| scope.holds(&place.turn) && place.is_later() == later)
+            };
+            let all_stay = of(next.later).all(|place| place.is_long);
+            let is_other = has_share || (all_stay && may_go_beyond);
+            let (long, here): (Vec<&Place>, Vec<_>) =
+                of(next.later != is_other).partition(|place| place.is_long);
             let kept = if has_share {
                 scope.share().saturating_sub(long.len())
             } else {
@@ -402,8 +409,8 @@ impl Taken {
 #[derive(Default)]
 pub(super) struct Places {
     taken: Vec<Taken>,
-    /// The only kind of work the driver under way does, which holds the app: nobody else gets a
-    /// place meanwhile ([`App::drive_held`]).
+    /// The only kind of work the driver under way does, which holds the app: nobody else starts
+    /// meanwhile ([`App::drive_held`]).
     pub(super) only: Option<WorkKind>,
 }
 
@@ -504,17 +511,26 @@ impl Places {
 }
 
 impl App {
-    /// Whom to start, first those that wait for no place, and who gives way when.
+    /// Whom to start, first those that wait for no place, and who gives way when: for all that
+    /// wait, as another driver may have asked for what gives way.
     fn turns_now(&self) -> Turns {
-        let (mut at_once, places, waiting) = self.line();
-        let mut turns = turns(LIMITS, &places, waiting, self.now());
-        at_once.append(&mut turns.start);
-        turns.start = at_once;
+        let turns_of = |only| {
+            let (mut at_once, places, waiting) = self.line(only);
+            let mut turns = turns(LIMITS, &places, waiting, self.now());
+            at_once.append(&mut turns.start);
+            turns.start = at_once;
+            turns
+        };
+        let mut turns = turns_of(None);
+        if self.places.only.is_some() {
+            turns.start = turns_of(self.places.only).start;
+        }
         turns
     }
 
-    /// Whom to start at once, the places taken then, and who waits for one.
-    fn line(&self) -> (Vec<Work>, Vec<Place>, Vec<Waiting>) {
+    /// Whom to start at once, the places taken then, and who waits for one, of all kinds of work or
+    /// of one.
+    fn line(&self, only: Option<WorkKind>) -> (Vec<Work>, Vec<Place>, Vec<Waiting>) {
         let now = self.now();
         let open = self.places.taken.iter().filter(|taken| taken.is_open(now));
         let mut places: Vec<Place> = open.map(|taken| taken.place.clone()).collect();
@@ -522,7 +538,6 @@ impl App {
         let is_open = |work| self.places.is_open(work, now);
         let mut waiting = Vec::new();
         let lanes = self.lanes.waiting(is_open, &self.state.meta.identity);
-        let only = self.places.only;
         let due = lanes.chain(self.peer_requests.waiting());
         for next in due.filter(|next| only.is_none_or(|only| next.turn.work.0 == only)) {
             if next.turn.at_once {
@@ -555,13 +570,12 @@ impl App {
     }
 
     /// Whether the turn of `mark` may ask for something now that ends only by itself: its place is
-    /// one for that, or can be, as nobody waits for one.
+    /// one for that, or can be.
     pub(super) fn may_stay(&mut self, mark: &Arc<Mark>) -> bool {
-        let (_, places, waiting) = self.line();
-        let is_wanted = waiting.iter().any(|next| next.turn.is_long);
+        let (_, places, _) = self.line(None);
         self.places.entry(mark).is_some_and(|own| {
             let place = &mut own.place;
-            place.is_long |= !is_wanted && LIMITS.takes_long(&places, &place.turn);
+            place.is_long |= LIMITS.takes_long(&places, &place.turn);
             place.is_long
         })
     }
@@ -580,18 +594,21 @@ impl App {
         })
     }
 
-    /// Whether the turn of `mark` is over and somebody waits for its place, right before its next
-    /// request.
+    /// Whether the turn of `mark` is over, right before its next request: somebody waits for its
+    /// place, or what went at once is done.
     pub(super) fn turn_is_over(&self, mark: &Arc<Mark>) -> bool {
         let now = self.now();
         let mut taken = self.places.taken.iter();
         let Some(own) = taken.find(|taken| taken.is_of(mark)) else {
             return true;
         };
+        let work = own.place.turn.work;
+        if own.place.turn.at_once && !(self.lanes).is_at_once(&work.1, &self.state.meta.identity) {
+            return true;
+        }
         if now < LIMITS.back_ms(&own.place) {
             return false;
         }
-        let work = own.place.turn.work;
         let turns = self.turns_now();
         let mut going = turns.give_way.iter();
         let at = going.find(|(gone, at)| *gone == work && *at <= now);
@@ -855,6 +872,31 @@ mod tests {
             assert_eq!(phone.until_asked(work(2_000 + half - 1)), TURN_MS);
             assert_eq!(phone.count(|turn| turn.is_long), most);
             assert_eq!(phone.count(|turn| !turn.later && !turn.is_long), half);
+        }
+    }
+
+    /// Requests that nobody can give up have all of later work's places. One that waits then has
+    /// the place of new work after a first turn, unless more new work waits.
+    #[test]
+    fn test_turns_later_work_waits_for_no_request_that_stays() {
+        let half = PEERS_ASKED_AT_ONCE / 2;
+        for more_waits in [false, true] {
+            let mut phone = Phone::new(PEERS_ASKED_AT_ONCE);
+            for n in 0..half {
+                let mut stays = turn(n, None, false);
+                stays.is_long = true;
+                phone.comes(stays);
+                phone.comes(turn(1_000 + n, None, false));
+            }
+            phone.comes(turn(9_999, None, true));
+            if more_waits {
+                phone.comes(turn(2_000, None, false));
+            }
+            assert_eq!(phone.starts(), Some(TURN_MS));
+            assert_eq!(phone.places.len(), 2 * half);
+            let first = if more_waits { 2_000 } else { 9_999 };
+            assert_eq!(phone.until_asked(work(first)), TURN_MS);
+            assert_eq!(phone.count(|turn| turn.later), usize::from(!more_waits));
         }
     }
 

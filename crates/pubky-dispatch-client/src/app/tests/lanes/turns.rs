@@ -435,6 +435,120 @@ async fn test_turns_message_at_once_has_a_whole_read() {
     assert_eq!(carol.silent.paths.lock().unwrap().len(), 3);
 }
 
+/// What the user sends goes at once, and nothing else goes by that. Older messages to the same
+/// people, as many as there are places, take turns once it is done: half of them at a time while
+/// they share a Dispatch, and all for a first turn while somebody else waits.
+#[tokio::test]
+async fn test_turns_message_at_once_leaves_no_precedence() {
+    const MANY: &str = "https://many.example";
+    let (s, mut app, latent, silent) = known_contacts(PEERS_ASKED_AT_ONCE).await;
+    queue_to(&s, &mut app, &to(&silent)).await;
+    app.flush_outbox_apart().await.unwrap();
+    for contact in &silent {
+        contact.silence(&latent, "inbox");
+        contact.silent.answers_one.store(true, Ordering::SeqCst);
+        let id = queue_to(&s, &mut app, &[contact.pubky]).await;
+        app.flush_message_at_once(&id[0]).await.unwrap();
+    }
+    let last = app.queue(note_to_bob(&s, "last")).await.unwrap();
+    app.flush_message_apart(&last).await.unwrap();
+    let took_ms = drive_until(&s, &mut app, || s.peer.received().contains(&last)).await;
+    assert!(took_ms <= 2 * (TURN_MS + TICK_MS), "{took_ms} ms");
+    assert!(
+        silent
+            .iter()
+            .all(|contact| contact.dispatch.received().len() == 2)
+    );
+
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let many: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE)
+        .map(|n| Contact::at(&s, &format!("many-{n}"), MANY))
+        .collect();
+    let server = many.last().unwrap();
+    for contact in &many {
+        app.know(&contact.pubky).await;
+    }
+    queue_to(&s, &mut app, &to(&many)).await;
+    app.flush_outbox_apart().await.unwrap();
+    *server.silent.fails.lock().unwrap() = Some("peers");
+    for contact in &many {
+        app.send(note_to(contact.pubky, "now")).await.unwrap();
+    }
+    *server.silent.fails.lock().unwrap() = None;
+    server.silence(&latent, "peers");
+    server.silent.paths.lock().unwrap().clear();
+    let last = app.queue(note_to_bob(&s, "last")).await.unwrap();
+    app.flush_message_apart(&last).await.unwrap();
+    let took_ms = drive_until(&s, &mut app, || s.peer.received().contains(&last)).await;
+    assert_eq!(took_ms, 0, "half of the places are free");
+    let asked = server.silent.paths.lock().unwrap().len();
+    assert_eq!(asked, PEERS_ASKED_AT_ONCE / 2);
+}
+
+/// A contact gives no answer to what the user sends. The older message to it isn't tried in the
+/// same lane, which would take as long again, and stays for the next flush.
+#[tokio::test]
+async fn test_turns_message_at_once_without_an_answer_is_the_only_one_tried() {
+    let (s, mut app, _, contacts) = known_contacts(1).await;
+    let contact = &contacts[0];
+    queue_to(&s, &mut app, &[contact.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let id = queue_to(&s, &mut app, &[contact.pubky]).await;
+    app.flush_message_at_once(&id[0]).await.unwrap();
+    *contact.silent.fails.lock().unwrap() = Some("inbox");
+    contact.silent.paths.lock().unwrap().clear();
+    drive_or_end(&s, &mut app, || false).await;
+    assert_eq!(app.queued_messages("sample").await.unwrap().len(), 2);
+    let paths = contact.silent.paths.lock().unwrap();
+    let appends = paths.iter().filter(|path| path.ends_with("/inbox"));
+    assert_eq!(appends.count(), 1);
+}
+
+/// All places are taken, and a contact who writes is to have one after a first turn. A call that
+/// sends with the app held, and has nothing to send, comes in between: the place is given up all
+/// the same.
+#[tokio::test]
+async fn test_turns_call_that_holds_the_app_keeps_nobody_from_giving_way() {
+    let (s, mut app, latent, silent) = known_contacts(PEERS_ASKED_AT_ONCE).await;
+    for contact in &silent {
+        contact.silence(&latent, "inbox");
+    }
+    queue_to(&s, &mut app, &to(&silent)).await;
+    app.flush_outbox_apart().await.unwrap();
+    let app = &tokio::sync::Mutex::new(&mut app);
+    let drive = || drive_peers(|turn| async move { turn.run(&mut **app.lock().await).await });
+    let bob = s.w.bob.public();
+    let reads = s.reads_of(&bob);
+    let writing = pin!(async {
+        let appends = |contact: &Contact| {
+            let paths = contact.silent.paths.lock().unwrap();
+            paths.iter().any(|path| path.ends_with("/inbox"))
+        };
+        while !silent.iter().all(appends) {
+            tokio::task::yield_now().await;
+        }
+        s.note(app.lock().await.app_id());
+        let report = app.lock().await.receive(None).await.unwrap();
+        assert_eq!(report.senders_awaited, 1);
+        drive().await.unwrap();
+        app.lock().await.flush_outbox().await.unwrap();
+        let began_ms = s.w.clock.now_ms();
+        while s.reads_of(&bob) == reads {
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            s.w.clock.advance_ms(TICK_MS);
+            assert!(s.w.clock.now_ms() - began_ms < LIMIT_MS, "it never comes");
+        }
+        s.w.clock.now_ms() - began_ms
+    });
+    let took_ms = match select(pin!(drive()), writing).await {
+        Either::Left((_, writing)) => writing.await,
+        Either::Right((took_ms, _)) => took_ms,
+    };
+    assert!(took_ms <= TURN_MS + 2 * TICK_MS, "{took_ms} ms");
+}
+
 /// Many contacts at one Dispatch that never answers have half of the places, so the others don't
 /// even wait. A contact whose lane found that out only by its document, and gave its place back,
 /// comes before one who came later and whose document was held.
@@ -693,9 +807,8 @@ async fn test_turns_document_held_stands_for_a_read_cut_short() {
 }
 
 /// A Homeserver that takes 9 seconds, before a crowd whose Homeservers never answer: its first
-/// read is cut short, and it has the next place for a whole one. No first read of the others
-/// takes that place, and none of theirs cut short later comes before it, whether the crowd is to
-/// be sent to or looked up.
+/// read is cut short, and it has the next place for a whole one. None of theirs cut short later
+/// comes before it, whether the crowd is to be sent to or looked up.
 #[tokio::test]
 async fn test_turns_read_cut_short_has_the_next_place_for_a_whole_one() {
     let (before, count) = (PEERS_ASKED_AT_ONCE / 2 + 8, 5 * PEERS_ASKED_AT_ONCE);

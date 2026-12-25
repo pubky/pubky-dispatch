@@ -230,9 +230,9 @@ pub(super) struct Lanes {
 struct Due {
     /// The message whose try gave way: the next turn begins with it.
     first: Option<String>,
-    /// The messages a call sends by themselves, in the order of the calls. They go before the
-    /// others.
-    now: Vec<String>,
+    /// The messages a call sends by themselves, in the order of the calls, and whether each goes
+    /// at once ([`Turn::at_once`]). They go before the others.
+    now: Vec<(String, bool)>,
     /// The messages of a flush.
     messages: BTreeSet<Place>,
     /// Its Dispatch is owed the own `identity.json`.
@@ -244,8 +244,6 @@ struct Due {
     read: Option<(SourceReads, bool)>,
     /// The last turn of its lane ended by itself, so the next goes by what it read.
     goes_on: bool,
-    /// [`Turn::at_once`].
-    at_once: bool,
     /// Its number in the line.
     came: u64,
     /// It is later work, as no answer ended a try in its last turn ([`super::turns`]).
@@ -268,7 +266,6 @@ impl Due {
             unreached: false,
             read: None,
             goes_on: false,
-            at_once: false,
             came,
             later: false,
             later_ms: TURN_MS,
@@ -285,7 +282,7 @@ impl Due {
             later: self.later || self.unreached,
             turn_ms: if self.later { self.later_ms } else { TURN_MS },
             is_long: self.is_long,
-            at_once: self.at_once || to == own,
+            at_once: self.now.iter().any(|(_, at_once)| *at_once) || to == own,
         }
     }
 
@@ -339,9 +336,9 @@ impl Lanes {
     pub(super) fn send_now(&mut self, to: [u8; 32], msg_id: &str, unreached: bool, at_once: bool) {
         let due = self.due_to(to);
         due.unreached |= unreached;
-        due.at_once |= at_once;
-        if !due.now.iter().any(|id| id == msg_id) {
-            due.now.push(msg_id.to_owned());
+        match due.now.iter_mut().find(|(id, _)| id == msg_id) {
+            Some((_, goes)) => *goes |= at_once,
+            None => due.now.push((msg_id.to_owned(), at_once)),
         }
     }
 
@@ -361,6 +358,12 @@ impl Lanes {
             came: due.came,
         });
         due.filter(move |waiting| !is_open(waiting.turn.work))
+    }
+
+    /// Whether what is due to `to` next goes at once.
+    pub(super) fn is_at_once(&self, to: &[u8; 32], own: &[u8; 32]) -> bool {
+        let due = self.due.get(to);
+        due.is_some_and(|due| due.turn(to, own).at_once)
     }
 
     /// Whether the servers of `to` gave no answer last.
@@ -383,7 +386,7 @@ impl Lanes {
     pub(super) fn messages(&self) -> impl Iterator<Item = &str> {
         self.due.values().flat_map(|due| {
             let flushed = due.messages.iter().map(|place| place.msg_id.as_str());
-            due.now.iter().map(String::as_str).chain(flushed)
+            due.now.iter().map(|(id, _)| id.as_str()).chain(flushed)
         })
     }
 
@@ -403,7 +406,8 @@ impl Lanes {
     fn next_message(&self, to: &[u8; 32]) -> Option<&str> {
         let due = self.due.get(to)?;
         let flushed = due.messages.first().map(|place| &place.msg_id);
-        let next = due.first.as_ref().or(due.now.first()).or(flushed);
+        let now = due.now.first().map(|(id, _)| id);
+        let next = due.first.as_ref().or(now).or(flushed);
         next.map(String::as_str)
     }
 
@@ -414,8 +418,8 @@ impl Lanes {
             return false;
         };
         due.first = None;
-        let by_itself = due.now.contains(&trying.msg_id);
-        due.now.retain(|id| *id != trying.msg_id);
+        let by_itself = due.now.iter().any(|(id, _)| *id == trying.msg_id);
+        due.now.retain(|(id, _)| *id != trying.msg_id);
         due.messages.retain(|place| place.msg_id != trying.msg_id);
         due.unreached = trying.unreached;
         by_itself && (due.identity || !due.now.is_empty() || !due.messages.is_empty())

@@ -3446,7 +3446,10 @@ impl App {
             (Some(error), ..) => self.try_failed(lane, trying, &mut item, error).await?,
             (_, Some(error), _) => self.append_failed(lane, trying, &mut item, error).await?,
             _ if held => Tried::Held,
-            _ if self.turn_is_over(&lane.mark) => return Ok(Step::GivesWay),
+            // Nothing more is asked of a silent Dispatch, so the lane needs no turn for the rest.
+            _ if lane.silent.is_none() && self.turn_is_over(&lane.mark) => {
+                return Ok(Step::GivesWay);
+            }
             (.., Some(corrected)) => self.ask_corrected(trying, &item, corrected).await?,
             _ => self.deliver(lane, trying, &mut item).await?,
         };
