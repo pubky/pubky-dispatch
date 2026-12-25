@@ -1123,6 +1123,67 @@ async fn test_moved_record_delete_waits_for_its_key() {
     }
 }
 
+/// An app can hold the key it writes with and still lack the one a delete is sealed under. It
+/// doesn't write its copy over what may be that delete.
+#[tokio::test]
+async fn test_moved_record_delete_of_an_unheld_epoch_is_not_written_over() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut creator = s.join("creator").await;
+    let target = s.target("shared");
+    let first = value(&["original"]);
+    creator.put_record(&target, &first, vec![]).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    let key = wallet.record_key(&target).unwrap();
+    s.w.next_doc(|body| body.data_epoch = 2);
+    store_parts_for(&s, &creator.cert().clone());
+    creator.receive(None).await.unwrap();
+    let (_, delete) = creator.record_op(&target, None, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    send_delete(&s, delete);
+    // The epoch rises again, and the wallet gets the newest key only.
+    s.w.next_doc(|body| body.data_epoch = 3);
+    store_epoch_for(&s, &wallet.cert().clone(), 3);
+    wallet.receive(None).await.unwrap();
+    wallet.read_record_fresh(&target).await.unwrap();
+    let record = held(&wallet, &key).await;
+    assert!(record.not_taken && !record.deleted);
+    let other = s.target("other");
+    wallet.put_record(&other, &first, vec![]).await.unwrap();
+
+    let mut asked = false;
+    let written = wallet
+        .update_record(&target, vec![], |_| {
+            asked = true;
+            Some(value(&["original", "next"]))
+        })
+        .await;
+    assert!(
+        matches!(&written, Err(AppError::Refused(Refusal::NotNow(reason))) if reason.contains("3.5")),
+        "{written:?}"
+    );
+    assert!(!asked);
+    assert_eq!(deleted_at_service(&s, &key), Some(true));
+    let record = held(&wallet, &key).await;
+    assert!(record.not_taken && !record.deleted);
+    assert_eq!(ids(record.content.value()), ["original"]);
+}
+
+/// Store the signer's bundle of the one data epoch `epoch` for `cert`.
+fn store_epoch_for(s: &Setup, cert: &AppCert, epoch: u64) {
+    let has_keys = |scope: &str| SampleProtocol::default().has_keys(scope);
+    for part in seal_bundle_parts(&s.w.alice, cert, epoch, epoch, &has_keys).unwrap() {
+        s.w.dispatch
+            .signer_op(OpKind::KeyBundlePut(KeyBundlePut {
+                target_app_id: cert.app_id(),
+                bundle: part.bundle,
+                first_epoch: part.first_epoch,
+                last_epoch: part.last_epoch,
+            }))
+            .unwrap();
+    }
+}
+
 /// An app without a copy, "late", that read a delete under a key it doesn't hold yet, by `how`.
 /// The creator's delete opens only where `opens`. The tablet holds the record from before it.
 async fn unopened_delete(how: Learned, opens: bool) -> (Setup, App, App, RecordTarget) {
