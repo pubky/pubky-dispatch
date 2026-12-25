@@ -5,6 +5,7 @@
 //! an earlier one named never takes that file away.
 
 use std::cmp::Ordering;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -280,6 +281,14 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
     Ok(Standing::Whole(open))
 }
 
+/// What the index on the device says of a record.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Judged {
+    pub(super) moved: Moved,
+    /// Whether a part of the index that was lost may have listed it.
+    pub(super) lost: bool,
+}
+
 /// [`App::moved`], from what `cx` shows.
 pub(in crate::app) fn judge(
     cx: &ReceiveContext<'_>,
@@ -288,35 +297,70 @@ pub(in crate::app) fn judge(
     key: &[u8; 32],
     dated_ms: u64,
 ) -> Result<Moved, AppError> {
-    let Some(place) = Place::of(cx.protocols(), cx.state(), collection, policy)? else {
-        return Ok(Moved::NoHistory);
-    };
-    let (standing, known) = standing(cx, &place)?;
-    // A record found gone later than the app knows the history record may have moved between.
-    let gone = cx.held(key, None)?.and_then(|held| held.gone_at());
-    let moved_since = gone.is_some_and(|gone| {
-        known.is_none_or(|known| {
-            !matches!(
-                cx.received_order(gone, known),
-                Some(Ordering::Less | Ordering::Equal)
-            )
-        })
-    });
-    Ok(match standing {
-        _ if moved_since => Moved::CantTell { later: true },
-        Standing::None => Moved::NoHistory,
-        Standing::Unreadable => Moved::CantTell { later: true },
-        Standing::Behind(root) => Moved::CantTell {
-            later: cx.state().withheld_indexes.0.get(&place.key) != Some(&root),
-        },
-        Standing::Whole(index) => match index.files_of(key) {
-            files if !files.is_empty() => Moved::Listed(files),
-            _ if index.lost_before.is_some_and(|before| before > dated_ms) => {
-                Moved::CantTell { later: false }
+    let place = Place::of(cx.protocols(), cx.state(), collection, policy)?;
+    Ok(Judge::new(cx).judge(place.as_ref(), key, dated_ms)?.moved)
+}
+
+/// Says of records what the index on the device does, going by each history's record once.
+pub(super) struct Judge<'a> {
+    cx: &'a ReceiveContext<'a>,
+    histories: BTreeMap<[u8; 32], (Standing, Option<FeedPosition>)>,
+}
+
+impl<'a> Judge<'a> {
+    pub(super) fn new(cx: &'a ReceiveContext<'a>) -> Self {
+        Self {
+            cx,
+            histories: BTreeMap::new(),
+        }
+    }
+
+    /// What the index of `place`, the record's history, says of the record at `key`.
+    pub(super) fn judge(
+        &mut self,
+        place: Option<&Place>,
+        key: &[u8; 32],
+        dated_ms: u64,
+    ) -> Result<Judged, AppError> {
+        let mut lost = false;
+        let Some(place) = place else {
+            let moved = Moved::NoHistory;
+            return Ok(Judged { moved, lost });
+        };
+        let cx = self.cx;
+        let (standing, known) = match self.histories.entry(place.key) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => new.insert(standing(cx, place)?),
+        };
+        // A record found gone later than the app knows the history record may have moved between.
+        let gone = cx.held(key, None)?.and_then(|held| held.gone_at());
+        let moved_since = gone.is_some_and(|gone| {
+            known.is_none_or(|known| {
+                !matches!(
+                    cx.received_order(gone, known),
+                    Some(Ordering::Less | Ordering::Equal)
+                )
+            })
+        });
+        let withheld = &cx.state().withheld_indexes.0;
+        let moved = match standing {
+            _ if moved_since => Moved::CantTell { later: true },
+            Standing::None => Moved::NoHistory,
+            Standing::Unreadable => Moved::CantTell { later: true },
+            Standing::Behind(root) => Moved::CantTell {
+                later: withheld.get(&place.key) != Some(&*root),
+            },
+            Standing::Whole(index) => {
+                lost = index.lost_before.is_some_and(|before| before > dated_ms);
+                match index.files_of(key) {
+                    files if !files.is_empty() => Moved::Listed(files),
+                    _ if lost => Moved::CantTell { later: false },
+                    _ => Moved::NotListed,
+                }
             }
-            _ => Moved::NotListed,
-        },
-    })
+        };
+        Ok(Judged { moved, lost })
+    }
 }
 
 impl App {
@@ -337,8 +381,7 @@ impl App {
     ///   version, or [`SharedRecord`] has a doubt about it;
     /// - the history record the app holds may be older than what it knows of the record: it owes a
     ///   listing of its collections or another read of the history record, or found the record
-    ///   gone by a read ahead of the feed: read the history record by its key then, with
-    ///   [`App::read_record_fresh`], or the feed on ([`App::receive`]);
+    ///   gone by a read ahead of the feed ([`App::look_up`]);
     /// - the app hasn't read the current index, as one whose certificate has no access to the
     ///   history folder never does;
     /// - the provider was lost and the history record not written since, so there may be more files

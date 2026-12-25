@@ -14,6 +14,13 @@ async fn test_history_without_a_record_asks_nobody() {
     phone.receive(None).await.unwrap();
     assert_eq!(moved(&s, &phone, "a").await, Moved::NoHistory);
     assert_eq!(background(&s, &mut phone).await, 0);
+    let look_up = phone.look_up(&[wanted(&s, &phone, "a")]).await.unwrap();
+    assert!(look_up.is_local());
+    let read = look_up.read(s.w.homeserver.as_ref()).await;
+    assert_eq!(
+        phone.finish_look_up(read).await.unwrap(),
+        [Found::NoHistory]
+    );
     // Nor for a collection that has none.
     s.protocol.has_history.store(false, SeqCst);
     assert_eq!(moved(&s, &phone, "a").await, Moved::NoHistory);
@@ -33,6 +40,7 @@ async fn test_history_index_answers_from_the_device_once_read() {
     assert_eq!(moved(&s, &tablet, "a").await, Moved::NoHistory);
     tablet.receive(None).await.unwrap();
     assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER);
+    assert_eq!(look_up(&s, &tablet, &["a"]).await, [FOUND_LATER]);
     // The root, then its page.
     assert_eq!(background(&s, &mut tablet).await, 2);
     s.w.homeserver.set_down(true);
@@ -128,6 +136,7 @@ async fn test_history_record_that_may_be_old_cant_tell() {
         for natural in ["a", "b"] {
             assert_eq!(moved(&s, &phone, natural).await, MOVED_LATER);
         }
+        assert_eq!(look_up(&s, &phone, &["b"]).await, [FOUND_LATER]);
         phone.receive(None).await.unwrap();
         assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
     }
@@ -254,6 +263,7 @@ async fn test_history_without_access_to_the_folder_has_nothing_to_wait_for() {
     s.w.homeserver.set_left(false);
     finish_at(&refuses, &mut phone, &mut HistoryRun::reading()).await;
     assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST);
+    assert_eq!(look_up(&s, &phone, &["a"]).await, [FOUND_LOST]);
     let me = phone.app_id();
     drop(phone);
     let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), me)
@@ -360,6 +370,9 @@ async fn test_history_after_a_lost_part_goes_by_the_records_date() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let file = put_file(&s, &phone, &[("a", &["1"])]);
+    // Its page lists "c", and the file turns out not to have it.
+    let keys = ["a", "c"].map(|natural| phone.record_key(&s.target(natural)).unwrap());
+    let file = ListedFile::new(file.name, &keys).unwrap();
     let files = std::slice::from_ref(&file);
     let root = put_index_after_a_loss(&s, &phone, files, Some(5_000));
     name_root(&mut phone, root).await;
@@ -368,8 +381,22 @@ async fn test_history_after_a_lost_part_goes_by_the_records_date() {
         moved_of(&s, &phone, "a", 4_999).await,
         Moved::Listed(vec![file.name])
     );
-    assert_eq!(moved_of(&s, &phone, "b", 4_999).await, MOVED_LOST);
-    assert_eq!(moved_of(&s, &phone, "b", 5_000).await, Moved::NotListed);
+    for (dated_ms, moved, found) in [
+        (4_999, MOVED_LOST, FOUND_LOST),
+        (5_000, Moved::NotListed, Found::NotListed),
+    ] {
+        assert_eq!(moved_of(&s, &phone, "b", dated_ms).await, moved);
+        let asked = ["a", "b", "c"].map(|natural| Wanted {
+            dated_ms,
+            ..wanted(&s, &phone, natural)
+        });
+        let look_up = phone.look_up(&asked).await.unwrap();
+        let read = look_up.read(s.w.homeserver.as_ref()).await;
+        assert_eq!(
+            phone.finish_look_up(read).await.unwrap(),
+            [Found::Values(vec![value(&["1"])]), found.clone(), found]
+        );
+    }
 }
 
 /// A root without the time of a loss that an earlier one had doesn't take it back.

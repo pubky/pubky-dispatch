@@ -314,14 +314,23 @@ A layered backup carries a completed observation with its owner's layer. During 
 
 A protocol whose finished records move to history files at the identity's Homeserver says so with `Protocol::history_of`. When another app has deleted such a record, or the service holds nothing at its key any more, the client keeps the last copy and sets `SharedRecord::deleted`. It names no app and raises `AppEvent::RecordChanged`. After a provider loss another own app can put the record back: `deleted` is then false again, with the same event. The copy says what the app last saw, so look in the history before acting on it. `put_record` and `update_record` on such a copy write the record again over the delete. Where the app only knows that the record is gone, as from a listing, and the service still has a delete, the first call returns `409 conflict` and reads that delete. It may be of a later write the app never saw, so look in the history again before the next call. A delete sealed under a key the app doesn't hold yet, or one it can't take for want of its date, sets `SharedRecord::not_taken` and `SharedRecord::may_be_deleted`, not `deleted`, until the app holds what was missing. With `not_taken` alone the record isn't deleted: the app didn't take some other write. When the delete arrives while `update_record` runs, the call returns `409 conflict` and changes nothing: read the record and decide again. The client refuses a local delete in such a collection (`Refusal::Usage`), and `records_needing_care` lists each copy kept so (Dispatch spec 8.2, 10.4).
 
-The client keeps the index of each such history on the device, so `App::moved` says without a request where a record is. Give it the time your protocol dates the record with, which counts once the Homeserver lost a part of the index. When a read by key, and not the feed, found the record gone, the history record on the device may be from before the move, so the answer is that it can't be told: read the history record by its key, or the feed on, and ask again.
+The client keeps the index of each such history on the device, so `App::moved` says without a request where a record is. Give it the time your protocol dates the record with, which counts once the Homeserver lost a part of the index. When a read by key, and not the feed, found the record gone, the history record on the device may be from before the move, so the answer is that it can't be told: read the history record by its key, or the feed on, and ask again (`App::look_up`).
 
 | Case | What the index says of the record and what to do |
 |---|---|
 | `Moved::NoHistory` | No record of this history ever moved. A record the Dispatch doesn't hold was never written, or was deleted. |
-| `Moved::Listed` | The index lists it in these history files. |
+| `Moved::Listed` | The index lists it in these history files. Look it up to read its values. |
 | `Moved::NotListed` | The app has the whole current index, and it doesn't list the record. Read it as `NoHistory`. |
 | `Moved::CantTell` | Never take it for a record that was never written. With `later: true` the app hasn't read the current index or can't go by it yet, or the Homeserver didn't answer: run the background work below and ask again. With `later: false` the Homeserver answered, and asking again doesn't help: the part of the index that may have listed the record is lost, or the app has no access to the history's folder. Decide without the history. |
+
+To read the values, call `App::look_up` with the records, `LookUp::read` with your `HistoryHomeserver`, and `App::finish_look_up`. One look-up reads each file once and up to eight at a time, so ask for many records together. `LookUp::read` doesn't borrow the app, so its other calls go on meanwhile.
+
+| Case | What the look-up found and what to do |
+|---|---|
+| `Found::Values` | The record's value in each file that has it, one at least. Nobody has checked them since the app that moved the record: check each as one of a live record. |
+| `Found::NotListed` | As `Moved::NotListed`. |
+| `Found::NoHistory` | As `Moved::NoHistory`. |
+| `Found::CantTell` | As for `Moved`. With `later: true` it can also be that the Homeserver didn't answer for a file that may have the record: keep the state unknown and look it up again. With `later: false` it can also be that such a file is lost or refused to the app. |
 
 Implement `HistoryHomeserver` on the session of the app's grant, whose capabilities must cover the protocol's history folder. Return `TransportError::Refused` only where the Homeserver says that the grant doesn't cover the folder, since the app then takes it that there is nothing to wait for. Return another error for a session that has to be opened again. `is_current` resolves the identity's Homeserver past every cache and compares it with the one the session is at. A session goes on answering at a Homeserver the user has left.
 
@@ -335,7 +344,7 @@ while let Some(task) = app.next_history_task(&mut run).await? {
 }
 ```
 
-It reads a changed index. With nothing to do it makes no request. No user call needs to wait for it: until it has run, `App::moved` can answer `CantTell { later: true }`. An app has one run at a time. A run that a Homeserver failure ends, or that is dropped, loses nothing, and the next one goes on.
+It reads a changed index, and lets go of each copy that a history file accounts for. With nothing to do it makes no request. No user call needs to wait for it: until it has run, `App::moved` can answer `CantTell { later: true }`. For a record the user waits for, run `HistoryRun::index_of` in the same loop: it reads the current index of that record's history where the device hasn't all of it, and nothing else, also beside the background work. Otherwise an app has one run at a time. A run that a Homeserver failure ends, or that is dropped, loses nothing, and the next one goes on.
 
 Use `record_op` to build a write in a batch, `put_record` or `delete_record` for a single change, and `update_record` for a bounded read/modify/write. A protocol's update function can be called again on conflict. Build an `OpBatch` with operations and conditions, optionally local writes and queued messages, then `submit_batch`. Use `for_protocol` to identify the owner of local state. Use `record_condition` and `claim_condition` for the version or step the change depends on. Add operations with `op`, `op_if` or `entry` and conditions with `when`. `server_time_in` constrains service time to a half-open interval. `obligation_deadline`, `local`, `locals` and `queue` attach the deadline, local changes and deliveries to settle with the batch. Inspect `ops`, `len` and `is_empty`, or take the operations with `into_ops`.
 

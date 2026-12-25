@@ -2138,6 +2138,21 @@ impl App {
         tx.delete(&seen_key(&key))
     }
 
+    /// Let the copy kept over a delete go ([`SharedRecord::deleted`]): from now on the app is as
+    /// one that joined after the record moved (Dispatch spec 10.4).
+    pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
+        let key = copy.key;
+        let collection = Collection::new(&copy.collection, copy.policy.clone());
+        let mut tx = self.tx()?;
+        self.end_record_lifetime(key, &collection, copy.version, &mut tx)?;
+        self.set_care(&key, &copy.collection, false, &mut tx)
+            .await?;
+        let index = collection_prefix(&self.collection_id(&copy.collection));
+        tx.delete(&format!("{index}{}", b64(&key)))?;
+        tx.delete(&record_key_of(&key))?;
+        self.commit(tx).await
+    }
+
     // ---------------------------------------------------------------------------------
     // Reads from the Dispatch
 

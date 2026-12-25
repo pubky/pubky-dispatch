@@ -98,7 +98,10 @@ pub use events::{
 pub use feed::{FEED_PAGES_PER_READ, ReceiveReport, SENDER_REREAD_MS};
 pub use health::{ProviderHealth, RecoveryNotice};
 pub use held_cursor::HeldCursor;
-pub use history::{History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, Moved};
+pub use history::{
+    Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, LookUp, LookUpRead,
+    Moved, Wanted,
+};
 pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS};
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};
 pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordExpiry};
@@ -831,6 +834,8 @@ pub(crate) struct AppState {
     open_indexes: history::OpenIndexes,
     /// The indexes the Homeserver answered for and didn't give. In memory only.
     withheld_indexes: history::WithheldIndexes,
+    /// The copies that a history file doesn't account for. In memory only.
+    compared_copies: history::ComparedCopies,
     put_backs: put_back::Holds,
     pub(crate) retries: BTreeMap<u64, RetryEntry>,
     /// The counts of the store's retries at entries stored locally, by local ID.
@@ -1363,6 +1368,7 @@ impl App {
                 deletion_receipts: BTreeMap::new(),
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
+                compared_copies: history::ComparedCopies::default(),
                 put_backs: BTreeMap::new(),
                 retries: BTreeMap::new(),
                 stored_retries: BTreeMap::new(),
@@ -1786,6 +1792,7 @@ impl App {
             deletion_receipts: deletion::load_receipts(reader).await?,
             open_indexes: history::OpenIndexes::default(),
             withheld_indexes: history::WithheldIndexes::default(),
+            compared_copies: history::ComparedCopies::default(),
             put_backs: put_back::load(reader).await?,
             retries: reader.scan_numbered("retry/").await?,
             stored_retries: reader.scan_numbered("sretry/").await?,
@@ -3476,6 +3483,7 @@ impl App {
                 deletion_receipts,
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
+                compared_copies: history::ComparedCopies::default(),
                 put_backs,
                 retries: backup.waiting.feed_retries.iter().copied().collect(),
                 stored_retries: backup.waiting.retries.iter().copied().collect(),

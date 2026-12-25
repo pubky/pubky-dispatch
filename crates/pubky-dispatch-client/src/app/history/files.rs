@@ -19,7 +19,8 @@ pub(super) type FileRead = Result<Option<Vec<u8>>, TransportError>;
 pub(super) enum Opened<T> {
     /// The file its name says.
     File(T),
-    /// The app can't have it yet: it is of a later version or sealed under a key the app lacks.
+    /// The app can't have it yet: it is of a later version or sealed under a key the app lacks,
+    /// or the Homeserver didn't answer for it.
     Closed,
     /// It isn't there, or is another file than its name says.
     Gone,

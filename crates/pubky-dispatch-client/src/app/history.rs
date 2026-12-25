@@ -2,19 +2,24 @@
 //! (Dispatch spec 10.4, Dispatch wire 3.14).
 //!
 //! A protocol names the history of a collection ([`super::Protocol::history_of`]). The client
-//! knows its files and its index; what a record means stays with the protocol. The app keeps the
-//! whole index on the device, so asking whether a record was moved needs no request
-//! ([`App::moved`]). What has to be read at the Homeserver for that is background work, which the
-//! host runs when idle ([`App::next_history_task`]).
+//! knows its files, its index and the order of the writes; what a record means stays with the
+//! protocol. The app keeps the whole index on the device, so asking whether a record was moved
+//! needs no request ([`App::moved`]), and a record is opened with one read ([`App::look_up`]).
+//! What has to be read at the Homeserver meanwhile is background work, which the host runs when
+//! idle ([`App::next_history_task`]).
 //!
-//! No call here waits for the Homeserver while it holds the app: each task runs on the host's own
-//! handles, and its answer comes back in a call of its own.
+//! No call here waits for the Homeserver while it holds the app: each task and each look-up runs
+//! on the host's own handles, and its answer comes back in a call of its own.
 
+mod copies;
 mod files;
 mod index;
+mod look_up;
 mod run;
 
+pub(super) use copies::ComparedCopies;
 pub(super) use index::{OpenIndexes, WithheldIndexes, clear_on_leave, judge};
+pub use look_up::{Found, LookUp, LookUpRead, Wanted};
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
 
 use pubky_dispatch_core::history::Binding;

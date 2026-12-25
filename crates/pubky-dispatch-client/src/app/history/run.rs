@@ -1,4 +1,4 @@
-//! The background work of a history: reading its index (Dispatch spec 10.4).
+//! The background work of a history: reading its index and letting copies go (Dispatch spec 10.4).
 //!
 //! Each step is a [`HistoryTask`]: the app says what to do at the Homeserver, the host's handles
 //! do it without the app, and the app takes the answer. The state is on the device and at the
@@ -14,38 +14,57 @@ use pubky_dispatch_core::shared::ApplicationRef;
 use super::super::{App, AppError, Collection, SharedRecord};
 use super::files::{FileRead, Opened, READS_AT_ONCE, current, read_all};
 use super::index::{Standing, standing};
-use super::{HistoryHomeserver, Place};
+use super::{HistoryHomeserver, Place, Wanted};
 use crate::error::TransportError;
 
 /// One run of the background work, for one time the host is idle ([`App::next_history_task`]).
 ///
 /// One run at a time: from its first task until it has none left or is dropped, another run of
-/// the same app finds nothing to do.
+/// the same app finds nothing to do. Only a run of [`HistoryRun::index_of`] goes beside one.
 #[derive(Default)]
 pub struct HistoryRun {
     /// Held by the run while it exists ([`App::begins`]).
     alive: Arc<()>,
+    /// The records whose current index is all it reads ([`HistoryRun::index_of`]).
+    index_of: Option<Vec<Wanted>>,
     /// Whether a task is out whose answer isn't in.
     out: bool,
     /// Whether the run is over: the Homeserver or the Dispatch failed, or nothing is left.
     ended: bool,
     /// The histories still to go through, found when the run began.
     places: Option<VecDeque<Place>>,
-    /// The root of the first of them whose index the last task is for.
+    /// What the run knows of the first of them.
+    at: At,
+}
+
+/// What a run knows of the history it is at.
+#[derive(Default)]
+pub(super) struct At {
+    /// The root whose index the last task is for.
     asked: Option<[u8; 32]>,
-    /// The roots of it that the run opened, by name.
+    /// The roots opened, by name.
     roots: BTreeMap<[u8; 32], IndexRoot>,
 }
 
 impl HistoryRun {
-    /// A run that keeps the index on the device current.
+    /// A run that keeps the index on the device current and lets copies go.
     pub fn reading() -> Self {
         Self::default()
     }
 
+    /// A run for records somebody waits for: it reads the current index of their histories where
+    /// the device hasn't all of it, and does nothing else. Any other reason why
+    /// [`App::moved`] can't tell ends it at once. It may run beside another run.
+    pub fn index_of(records: &[Wanted]) -> Self {
+        Self {
+            index_of: Some(records.to_vec()),
+            ..Self::default()
+        }
+    }
+
     /// Leave the history the run is at, for the next one.
     fn leave(&mut self) {
-        self.roots.clear();
+        self.at = At::default();
         if let Some(places) = &mut self.places {
             places.pop_front();
         }
@@ -108,7 +127,7 @@ struct Unread {
 }
 
 /// What a step of a run came to.
-enum Step {
+pub(super) enum Step {
     /// Read these files of one kind.
     Read(StoredKind, Vec<[u8; 32]>),
     /// Something changed on the device: look again.
@@ -146,7 +165,10 @@ impl App {
                 return Ok(None);
             }
             if run.places.is_none() {
-                run.places = Some(self.history_places().await?);
+                run.places = Some(match &run.index_of {
+                    Some(records) => self.places_of(records)?,
+                    None => self.history_places().await?,
+                });
             }
             while let Some(place) = run
                 .places
@@ -154,7 +176,8 @@ impl App {
                 .and_then(|places| places.front())
                 .cloned()
             {
-                match self.history_step(&place, run).await {
+                let index_only = run.index_of.is_some();
+                match self.history_step(&place, &mut run.at, index_only).await {
                     Ok(Step::Read(kind, names)) => {
                         run.out = true;
                         return Ok(Some(HistoryTask {
@@ -207,11 +230,18 @@ impl App {
     /// End `run`, so that the next one may begin.
     fn end(&mut self, run: &mut HistoryRun) {
         run.ended = true;
-        self.history_run = Weak::new();
+        if run.index_of.is_none() {
+            self.history_run = Weak::new();
+        }
     }
 
-    /// Whether `run` is this app's one run now: it began, or no other that did is under way.
+    /// Whether `run` may go on: it is this app's one run now, since it began or no other that did
+    /// is under way, or it only reads an index. Reading one twice does no harm: what the app
+    /// keeps of it is the same.
     fn begins(&mut self, run: &HistoryRun) -> bool {
+        if run.index_of.is_some() {
+            return true;
+        }
         match self.history_run.upgrade() {
             Some(current) => Arc::ptr_eq(&current, &run.alive),
             None => {
@@ -222,11 +252,17 @@ impl App {
     }
 
     /// The histories this app reads: those of its collections, with each sub-scope of a family
-    /// that a history record names.
+    /// that a history record or a copy kept over a delete names.
     async fn history_places(&self) -> Result<VecDeque<Place>, AppError> {
+        let histories = self.protocols.history_collections();
         let mut members = self.protocols.collections();
-        for name in self.protocols.history_collections() {
-            for record in self.records_of(&name).await? {
+        for name in self.collection_names() {
+            let records = if histories.contains(&name) {
+                self.records_of(&name).await?
+            } else {
+                self.records_needing_care(&name).await?
+            };
+            for record in records {
                 members.push(Collection::new(&name, record.policy));
             }
         }
@@ -241,27 +277,55 @@ impl App {
         Ok(places.into_values().collect())
     }
 
+    /// The histories of `records`.
+    fn places_of(&self, records: &[Wanted]) -> Result<VecDeque<Place>, AppError> {
+        let mut places = BTreeMap::new();
+        for record in records {
+            if let Some(place) = self.place_of(&record.collection, &record.policy)? {
+                places.entry(place.key).or_insert(place);
+            }
+        }
+        Ok(places.into_values().collect())
+    }
+
     /// The history the records of `collection` under `policy` belong to.
-    fn place_of(&self, collection: &str, policy: &Policy) -> Result<Option<Place>, AppError> {
+    pub(super) fn place_of(
+        &self,
+        collection: &str,
+        policy: &Policy,
+    ) -> Result<Option<Place>, AppError> {
         Place::of(&self.protocols, &self.state, collection, policy)
     }
 
-    /// The next step for `place`: read the root its history record names and the pages the device
-    /// lacks, [`READS_AT_ONCE`] files at most, then note that it has them all.
+    /// The next step for `place`, only towards its current index where `index_only`.
     async fn history_step(
         &mut self,
         place: &Place,
-        run: &mut HistoryRun,
+        at: &mut At,
+        index_only: bool,
     ) -> Result<Step, AppError> {
         let (standing, _) = standing(&self.history_view(), place)?;
         if matches!(standing, Standing::None | Standing::Whole(_)) {
             self.note_given(place);
         }
-        let Standing::Behind(name) = standing else {
-            return Ok(Step::Done);
-        };
-        run.asked = Some(name);
-        let Some(root) = run.roots.get(&name) else {
+        match standing {
+            Standing::None | Standing::Unreadable => Ok(Step::Done),
+            Standing::Behind(root) => self.read_index(place, root, at).await,
+            Standing::Whole(_) if index_only => Ok(Step::Done),
+            Standing::Whole(index) => self.compare_copies(place, &index).await,
+        }
+    }
+
+    /// Read the root `name` and the pages the device lacks, [`READS_AT_ONCE`] files at most, then
+    /// note that it has them all.
+    async fn read_index(
+        &mut self,
+        place: &Place,
+        name: [u8; 32],
+        at: &mut At,
+    ) -> Result<Step, AppError> {
+        at.asked = Some(name);
+        let Some(root) = at.roots.get(&name) else {
             return Ok(Step::Read(StoredKind::Root, vec![name]));
         };
         let kept = self.kept_pages(place)?;
@@ -297,7 +361,7 @@ impl App {
         let files = match read {
             Ok(files) => files,
             Err(error) => {
-                self.stop(run, &place, &error);
+                self.stop(run, &place, kind, &error);
                 return Ok(());
             }
         };
@@ -309,16 +373,23 @@ impl App {
                 Err(error) => failed = Some(error),
             }
         }
-        let unread = self.take_index_files(&place, kind, opened, run).await?;
+        let unread = if kind == StoredKind::File {
+            // A file that can't be read leaves its copies, and the others go on.
+            self.let_copies_go(&place, opened).await?;
+            Unread::default()
+        } else {
+            self.take_index_files(&place, kind, opened, &mut run.at)
+                .await?
+        };
         if let Some(error) = failed {
-            self.stop(run, &place, &error);
+            self.stop(run, &place, kind, &error);
         } else if unread.closed || unread.gone {
             // Another app's index may have taken the place of the one just read.
             if self.read_record_again(&place).await? {
-                run.roots.clear();
+                run.at = At::default();
             } else {
                 if !unread.closed {
-                    self.note_withheld(&place, run.asked);
+                    self.note_withheld(&place, run.at.asked);
                 }
                 run.leave();
             }
@@ -332,7 +403,7 @@ impl App {
         place: &Place,
         kind: StoredKind,
         files: Vec<([u8; 32], Option<Vec<u8>>)>,
-        run: &mut HistoryRun,
+        at: &mut At,
     ) -> Result<Unread, AppError> {
         let mut unread = Unread::default();
         let mut pages = Vec::new();
@@ -340,7 +411,7 @@ impl App {
             let bytes = bytes.as_deref();
             let taken = if kind == StoredKind::Root {
                 let root = self.open_stored(place, kind, &name, bytes, IndexRoot::read);
-                root.map(|root| _ = run.roots.insert(name, root))
+                root.map(|root| _ = at.roots.insert(name, root))
             } else {
                 let page = self.open_stored(place, kind, &name, bytes, IndexPage::read);
                 page.map(|page| pages.push((name, page)))
@@ -357,10 +428,18 @@ impl App {
 
     /// End the run where the Homeserver may not answer at all, or leave the history where it
     /// answers and gives nothing, as to an app without access to the folder.
-    fn stop(&mut self, run: &mut HistoryRun, place: &Place, error: &TransportError) {
+    fn stop(
+        &mut self,
+        run: &mut HistoryRun,
+        place: &Place,
+        kind: StoredKind,
+        error: &TransportError,
+    ) {
         match error {
             TransportError::Refused(_) | TransportError::TooLarge(_) => {
-                self.note_withheld(place, run.asked);
+                if kind != StoredKind::File {
+                    self.note_withheld(place, run.at.asked);
+                }
                 run.leave();
             }
             _ => run.ended = true,
