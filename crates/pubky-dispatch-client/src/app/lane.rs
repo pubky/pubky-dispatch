@@ -448,7 +448,8 @@ pub(super) enum Step {
     /// Its turn is over, and somebody waits for its place.
     GivesWay,
     /// It gives back a place that is of no use for what it asks next: the Dispatch has its part of
-    /// the places, or the request ends only by itself. It keeps its number in the line.
+    /// the places, or the request ends only by itself. It keeps its number in the line if nothing
+    /// was done in its turn.
     GivesBack,
     /// It ended, whatever became of the message.
     Over,
@@ -516,12 +517,12 @@ impl App {
                 self.places.asks(&lane.mark, out, can_go);
                 return Ok(Some(StepAsk::of_lane(lane, request)));
             }
-            Ok(Step::GivesWay) => {
-                let last = self.places.ended(&lane.mark, self.now());
+            Ok(step @ (Step::GivesWay | Step::GivesBack)) => {
+                let gives_back = matches!(step, Step::GivesBack);
+                let last = self.places.ended(&lane.mark, self.now(), gives_back);
                 let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
                 self.lanes.gave_way(&lane, last, limit_ms);
             }
-            Ok(Step::GivesBack) => self.lanes.gave_way(&lane, Ended::CutShort, None),
             Ok(Step::Again | Step::Over) => self.lanes.close(&lane.to),
             Err(error) => {
                 self.lanes.close(&lane.to);

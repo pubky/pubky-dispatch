@@ -28,7 +28,8 @@
 //!   done ([`Turn::at_once`]). It counts as one of those that end only by themselves. What else is
 //!   due to the same counterparty waits for a turn like any other work.
 //! - **While a call holds the app** ([`App::drive_held`]) nobody gives way: its own requests end
-//!   with an answer or by their time limits, and what other drivers' lanes were told stands.
+//!   with an answer or by their time limits, and what other drivers' lanes were told stands. A
+//!   read by the host that can't have [`READ_LIMIT_MS`] still ends with a first turn.
 //!
 //! [`turns`] decides it, a pure function of the places taken and the work that waits.
 //! [`App::work_due`] asks it what may start, and tells the others by their [`Mark`] when to give
@@ -382,7 +383,8 @@ pub(super) enum Ended {
     Served,
     /// It had its time, without such an answer.
     Unserved,
-    /// It had to give a place back that it was lent, before its time was over.
+    /// It had to give a place back that it was lent, before its time was over, or one that was of
+    /// no use to it.
     CutShort,
 }
 
@@ -495,15 +497,16 @@ impl Places {
         }
     }
 
-    /// How the turn of `mark` ended, which gives way at `now`.
-    pub(super) fn ended(&self, mark: &Arc<Mark>, now: u64) -> Ended {
+    /// How the turn of `mark` ended, which gives way at `now`, or gives back a place that is of no
+    /// use to it (`gives_back`).
+    pub(super) fn ended(&self, mark: &Arc<Mark>, now: u64, gives_back: bool) -> Ended {
         let Some(taken) = self.taken.iter().find(|taken| taken.is_of(mark)) else {
             return Ended::Unserved;
         };
         let ends_ms = taken.place.ends_ms();
         if taken.is_served {
             Ended::Served
-        } else if now < ends_ms && mark.at() < ends_ms {
+        } else if gives_back || now < ends_ms && mark.at() < ends_ms {
             Ended::CutShort
         } else {
             // Also when the timer of its end was early by the clock.
@@ -572,7 +575,8 @@ impl App {
     }
 
     /// Whether the turn of `mark` may ask for something now that ends only by itself: its place is
-    /// one for that, or can be, as nobody waits for one.
+    /// one for that, or can be, as nobody waits for one, not even somebody who couldn't have this
+    /// one.
     pub(super) fn may_stay(&mut self, mark: &Arc<Mark>) -> bool {
         let (_, places, waiting) = self.line();
         let is_wanted = waiting.iter().any(|next| next.turn.is_long);
@@ -903,7 +907,8 @@ mod tests {
         }
     }
 
-    /// Work that gives a place back that it was lent had no turn of its own.
+    /// Work that gives a place back that it was lent, or that is of no use to it, had no turn of
+    /// its own, unless something was done in it.
     #[test]
     fn test_turns_lent_place_given_back_is_no_turn() {
         let mut places = Places::default();
@@ -911,12 +916,15 @@ mod tests {
         later.turn_ms = 8 * TURN_MS;
         let mark = places.take(later, 0);
         mark.set(TURN_MS);
-        assert_eq!(places.ended(&mark, TURN_MS), Ended::CutShort);
+        let ended = |places: &Places, now| places.ended(&mark, now, false);
+        assert_eq!(ended(&places, TURN_MS), Ended::CutShort);
         // It was over by itself before the lane heard of it, or its timer was early.
-        assert_eq!(places.ended(&mark, 8 * TURN_MS), Ended::Unserved);
+        assert_eq!(ended(&places, 8 * TURN_MS), Ended::Unserved);
         mark.set(8 * TURN_MS);
-        assert_eq!(places.ended(&mark, 8 * TURN_MS - 1), Ended::Unserved);
+        assert_eq!(ended(&places, 8 * TURN_MS - 1), Ended::Unserved);
+        assert_eq!(places.ended(&mark, 8 * TURN_MS, true), Ended::CutShort);
         places.is_served(&mark);
-        assert_eq!(places.ended(&mark, TURN_MS), Ended::Served);
+        assert_eq!(ended(&places, TURN_MS), Ended::Served);
+        assert_eq!(places.ended(&mark, TURN_MS, true), Ended::Served);
     }
 }

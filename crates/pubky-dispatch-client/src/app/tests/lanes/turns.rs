@@ -631,61 +631,64 @@ async fn test_turns_call_that_holds_the_app_gives_up_none_of_its_requests() {
 }
 
 /// Several messages with invite codes to each of as many people as have places for requests that
-/// nobody can give up. One more, whose lane is older, hears only then where to send its own. It
-/// goes once the first of the others is answered, and not after all of theirs.
+/// nobody can give up. One more, who came before or after them, hears only then where to send its
+/// own. It goes once the first of the others is answered, and not after all of theirs.
 #[tokio::test]
 async fn test_turns_append_with_an_invite_code_goes_between_those_of_others() {
     const ANSWER_MS: u64 = 8_000;
-    let (s, mut app, latent, _) = known_contacts(0).await;
-    let carol = Contact::new(&s, "carol");
-    let invited: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE / 2)
-        .map(|n| Contact::new(&s, &format!("invited-{n}")))
-        .collect();
-    let invites = |contact: &Contact| {
-        let mut note = note_to(contact.pubky, "hello");
-        note.invite_code = Some(INVITE_CODE.into());
-        note
-    };
-    carol.silence(&latent, "directory");
-    let id = app.queue(invites(&carol)).await.unwrap();
-    let mut ids = Vec::new();
-    for contact in &invited {
-        contact.silence(&latent, "inbox");
-        for _ in 0..4 {
+    for comes_first in [true, false] {
+        let (s, mut app, latent, _) = known_contacts(0).await;
+        let carol = Contact::new(&s, "carol");
+        carol.silence(&latent, "directory");
+        let invited: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE / 2)
+            .map(|n| Contact::new(&s, &format!("invited-{n}")))
+            .collect();
+        for contact in &invited {
+            contact.silence(&latent, "inbox");
+        }
+        let mut order: Vec<&Contact> = invited.iter().flat_map(|contact| [contact; 4]).collect();
+        order.insert(if comes_first { 0 } else { order.len() }, &carol);
+        let mut ids = Vec::new();
+        for contact in order {
+            let mut note = note_to(contact.pubky, "hello");
+            note.invite_code = Some(INVITE_CODE.into());
             s.w.clock.advance_ms(1);
-            ids.push(app.queue(invites(contact)).await.unwrap());
+            ids.push(app.queue(note).await.unwrap());
         }
-    }
-    app.flush_outbox_apart().await.unwrap();
-    let is_out = |contact: &Contact| {
-        let paths = contact.silent.paths.lock().unwrap();
-        paths.iter().any(|path| path.ends_with("/inbox"))
-    };
-    let (all_out_ms, sent_ms) = (Cell::new(None), Cell::new(None));
-    drive_until(&s, &mut app, || {
-        let now = s.w.clock.now_ms();
-        if all_out_ms.get().is_none() && invited.iter().all(is_out) {
-            all_out_ms.set(Some(now));
-            carol.answer(&latent);
-            for contact in &invited {
-                contact.silent.slow_ms.store(ANSWER_MS, Ordering::SeqCst);
-                contact.answer(&latent);
+        let id = ids.remove(if comes_first { 0 } else { ids.len() - 1 });
+        app.flush_outbox_apart().await.unwrap();
+        let is_out = |contact: &Contact| {
+            let paths = contact.silent.paths.lock().unwrap();
+            paths.iter().any(|path| path.ends_with("/inbox"))
+        };
+        let (all_out_ms, sent_ms) = (Cell::new(None), Cell::new(None));
+        drive_until(&s, &mut app, || {
+            let now = s.w.clock.now_ms();
+            if all_out_ms.get().is_none() && invited.iter().all(is_out) {
+                all_out_ms.set(Some(now));
+                carol.answer(&latent);
+                for contact in &invited {
+                    contact.silent.slow_ms.store(ANSWER_MS, Ordering::SeqCst);
+                    contact.answer(&latent);
+                }
             }
-        }
-        if sent_ms.get().is_none() && carol.dispatch.received().contains(&id) {
-            sent_ms.set(Some(now));
-        }
-        invited
+            if sent_ms.get().is_none() && carol.dispatch.received().contains(&id) {
+                sent_ms.set(Some(now));
+            }
+            let mut taken = invited.iter().map(|contact| contact.asked("POST inbox"));
+            taken.all(|taken| taken == 4)
+        })
+        .await;
+        let received = invited
             .iter()
-            .all(|contact| contact.dispatch.received().len() == 4)
-    })
-    .await;
-    let received = invited
-        .iter()
-        .flat_map(|contact| contact.dispatch.received());
-    assert_eq!(received.collect::<Vec<_>>(), ids);
-    let waited_ms = sent_ms.get().unwrap() - all_out_ms.get().unwrap();
-    assert!(waited_ms <= ANSWER_MS + TICK_MS, "{waited_ms} ms");
+            .flat_map(|contact| contact.dispatch.received());
+        assert_eq!(received.collect::<Vec<_>>(), ids);
+        let waited_ms = sent_ms.get().unwrap() - all_out_ms.get().unwrap();
+        assert!(
+            waited_ms <= ANSWER_MS + TICK_MS,
+            "comes first: {comes_first}, {waited_ms} ms"
+        );
+    }
 }
 
 /// Many contacts at one Dispatch that never answers have half of the places, so the others don't
