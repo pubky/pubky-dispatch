@@ -17,7 +17,9 @@ mod index;
 mod text;
 
 pub use file::{FiledRecord, HistoryFile};
-pub use index::{Index, IndexPage, IndexRoot, IndexUpdate, KEY_PREFIX_LEN, ListedFile, key_prefix};
+pub use index::{
+    Index, IndexPage, IndexRoot, IndexUpdate, KEY_PREFIX_LEN, ListedFile, key_prefix, unite,
+};
 
 use crate::enc::{Obj, b64, derive, hash};
 use crate::error::{Error, Result, invalid};
@@ -156,6 +158,26 @@ impl std::fmt::Debug for Stored {
     }
 }
 
+/// What a stored file gave ([`Binding::open`]).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Unsealed {
+    /// Its JSON.
+    Json(Vec<u8>),
+    /// It is this history's, sealed under the key of this data epoch, which the app doesn't hold:
+    /// it waits for its key bundle (Dispatch spec 3.5).
+    KeyNotHeld(u64),
+}
+
+impl std::fmt::Debug for Unsealed {
+    // The JSON is record content, which stays out of logs.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Json(json) => write!(f, "Json({} bytes)", json.len()),
+            Self::KeyNotHeld(epoch) => write!(f, "KeyNotHeld({epoch})"),
+        }
+    }
+}
+
 impl Binding<'_> {
     /// What takes the place of the record key in the AAD of a file of `kind`.
     fn slot(&self, kind: StoredKind) -> [u8; 32] {
@@ -203,21 +225,22 @@ impl Binding<'_> {
         })
     }
 
-    /// Open what the Homeserver gave for the file `name` of `kind` (Dispatch wire 3.14): its JSON.
+    /// Open what the Homeserver gave for the file `name` of `kind` (Dispatch wire 3.14). Only a
+    /// file of that name and of the history's scope waits for a key: other bytes can claim any
+    /// data epoch.
     ///
     /// # Errors
     ///
     /// [`Error::Invalid`] for bytes too long or whose hash isn't `name`, so another file or a
     /// damaged one, and for a sealed value of another scope or without a data epoch;
-    /// [`Error::Crypto`] when `keys` hold no key for it or it doesn't open as this kind and for
-    /// this history.
+    /// [`Error::Crypto`] when it doesn't open as this kind and for this history.
     pub fn open(
         &self,
         kind: StoredKind,
         keys: &ScopeKeys,
         name: &[u8; 32],
         bytes: &[u8],
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Unsealed> {
         if bytes.len() > MAX_STORED_LEN {
             return invalid("Dispatch wire 3.14: a file longer than any a writer makes");
         }
@@ -228,29 +251,16 @@ impl Binding<'_> {
         if sealed.scope != self.read_scope {
             return invalid("Dispatch wire 3.14: a file sealed for another scope");
         }
+        if keys.get(sealed.data_epoch, &sealed.scope).is_none() {
+            return Ok(Unsealed::KeyNotHeld(sealed.data_epoch));
+        }
         match sealed.open_with(keys, self.identity, &self.slot(kind))? {
-            RecordValue::Json(json) => Ok(json),
+            RecordValue::Json(json) => Ok(Unsealed::Json(json)),
             RecordValue::Delete => {
                 invalid("Dispatch wire 3.14: a file at the Homeserver holds JSON")
             }
         }
     }
-}
-
-/// The data epoch of the key that opens a stored file, read without a key: an app that doesn't
-/// hold it yet waits for its key bundle (Dispatch spec 3.5).
-///
-/// Check first that [`stored_name`] of `bytes` is the name an index or the history record gives:
-/// this doesn't, and other bytes can claim any epoch.
-///
-/// # Errors
-///
-/// [`Error::Invalid`] for bytes that aren't a sealed value, and for the epoch 0, which none has.
-pub fn stored_epoch(bytes: &[u8]) -> Result<u64> {
-    if bytes.len() > MAX_STORED_LEN {
-        return invalid("Dispatch wire 3.14: a file longer than any a writer makes");
-    }
-    Ok(read_sealed(bytes)?.data_epoch)
 }
 
 /// The sealed value a stored file is. A type's derived reader takes an array of its members'

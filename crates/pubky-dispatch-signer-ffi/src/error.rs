@@ -519,8 +519,8 @@ failure_kinds! {
         /// 3.12). What to do: [signer host guide, 2.12 Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
         ClosingOwed,
         /// The Dispatch's copy of `identity.json` isn't the version handed over, or the
-        /// Homeserver's is newer or another at its version, or it isn't past what a take-over
-        /// kept here signed (Dispatch wire 3.12). What to do:
+        /// Homeserver's is newer or another at its version, or it isn't past a version
+        /// signed here already (Dispatch wire 3.12). What to do:
         /// [signer host guide, 2.12 Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
         StaleHandOver,
         /// The Dispatch holds a newer version naming `install`, but the proof that it holds the
