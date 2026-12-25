@@ -320,11 +320,13 @@ async fn test_history_moves_nothing_beside_an_unanswered_effect() {
         .peer
         .send_to(&s.w.dispatch, shop, "sample.note", body, &to);
     sent.unwrap();
+    // It waits for a new look at its sender, after 30 days.
+    phone.receive(None).await.unwrap();
     s.w.dispatch.fail_next(Fault::Unanswered {
         path: "/ops".into(),
         after: 0,
     });
-    assert!(phone.receive(None).await.is_err());
+    assert!(phone.receive_and_look_up(None).await.is_err());
     assert!(phone.state.pending_effect.is_some());
     assert!(movable(&s, &phone).await.is_empty());
     assert_eq!(move_all(&s, &mut phone).await, 0);

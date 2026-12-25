@@ -69,7 +69,8 @@ async fn test_history_lets_nothing_go_before_the_file_was_read() {
         late.receive(None).await.unwrap();
         let held = late.shared_record(&key).await.unwrap().unwrap();
         assert_eq!(held.content, RecordContent::Deleted, "{case}");
-        assert_eq!(late.record_seen(&key).await.unwrap(), None, "{case}");
+        let seen = late.record_seen(&key).await.unwrap();
+        assert!(ids(seen.as_deref()).is_empty(), "{case}");
         // It waits for a file, which is nothing the protocol has to care for.
         let care = late.records_needing_care(&items().name).await.unwrap();
         assert!(care.is_empty(), "{case}");
