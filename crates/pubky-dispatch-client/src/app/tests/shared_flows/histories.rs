@@ -1,0 +1,614 @@
+//! Histories at the identity's Homeserver (Dispatch spec 10.4): the index on the device, looking
+//! records up, joining indexes after a provider loss, and letting copies go.
+
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::SeqCst;
+
+use pubky_dispatch_core::enc::{b64, unb64_array};
+use pubky_dispatch_core::history::{
+    Binding, HistoryFile, HistoryPointer, Index, IndexRoot, ListedFile, StoredKind,
+};
+
+use super::*;
+use crate::app::{
+    Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader,
+    HomeserverWriter, LeaveMode, Moved, UserConfirmed, Wanted,
+};
+use crate::error::TransportError;
+use crate::testing::TestHomeserver;
+use crate::transport::BoxFuture;
+
+mod join;
+mod look_up;
+mod moved;
+
+const FOLDER: &str = "/priv/sample/history/";
+/// Can't tell, but asking again may.
+const MOVED_LATER: Moved = Moved::CantTell { later: true };
+const FOUND_LATER: Found = Found::CantTell { later: true };
+/// Can't tell, and asking again doesn't help.
+const MOVED_LOST: Moved = Moved::CantTell { later: false };
+const FOUND_LOST: Found = Found::CantTell { later: false };
+
+fn history() -> RecordTarget {
+    let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+    RecordTarget::new(Collection::new("sample.history", policy), b"")
+}
+
+/// A setup whose [`items`] have a history.
+fn with_history() -> Setup {
+    let s = Setup::new();
+    s.protocol.has_history.store(true, SeqCst);
+    *s.protocol.collections.lock().unwrap() = Some(vec![items(), history().collection]);
+    s
+}
+
+/// An app that has read the feed on to its head.
+async fn joined(s: &Setup, name: &str) -> App {
+    let mut app = s.join(name).await;
+    app.receive(None).await.unwrap();
+    app
+}
+
+/// Put a file of `kind` at the Homeserver as an app of the identity does: its name.
+fn put_stored(s: &Setup, app: &App, kind: StoredKind, json: &[u8]) -> [u8; 32] {
+    put_stored_of(s, app, &items().policy, kind, json)
+}
+
+/// As [`put_stored`], for the history of the records under `policy`.
+fn put_stored_of(s: &Setup, app: &App, policy: &Policy, kind: StoredKind, json: &[u8]) -> [u8; 32] {
+    let identity = s.w.alice.public();
+    let named = s.protocol.history_of("", policy).unwrap();
+    let stored = Binding {
+        identity: &identity,
+        record_key: &app.record_key(&named.record).unwrap(),
+        read_scope: &policy.read_scope,
+    }
+    .seal(
+        kind,
+        &app.state.scope_keys,
+        app.state.own_doc.data_epoch(),
+        json,
+    )
+    .unwrap();
+    s.w.homeserver
+        .put(identity, &kind.path(FOLDER, &stored.name), stored.bytes);
+    stored.name
+}
+
+/// A history file with these [`items`], by natural key.
+fn put_file(s: &Setup, app: &App, records: &[(&str, &[&str])]) -> ListedFile {
+    let mut file = HistoryFile::default();
+    for (natural, items) in records {
+        let target = s.target(natural);
+        let key = app.record_key(&target).unwrap();
+        assert!(
+            file.add(&target.collection.name, key, &value(items))
+                .unwrap()
+        );
+    }
+    let name = put_stored(s, app, StoredKind::File, &file.to_json().unwrap());
+    file.listed(name).unwrap()
+}
+
+/// An index of these files: the name of its root.
+fn put_index(s: &Setup, app: &App, files: &[ListedFile]) -> [u8; 32] {
+    put_index_after_a_loss(s, app, files, None)
+}
+
+/// An index of these files, whose root says when a part of it was lost.
+fn put_index_after_a_loss(
+    s: &Setup,
+    app: &App,
+    files: &[ListedFile],
+    lost_before: Option<u64>,
+) -> [u8; 32] {
+    let update = Index::with_files(None, files, lost_before)
+        .unwrap()
+        .unwrap();
+    let pages: Vec<_> = update
+        .pages
+        .iter()
+        .map(|page| put_stored(s, app, StoredKind::Page, &page.to_json().unwrap()))
+        .collect();
+    let root = update.root(&pages).unwrap();
+    put_stored(s, app, StoredKind::Root, &root.to_json().unwrap())
+}
+
+/// Move the record `natural` as an app does: its file, the index and the history record, then its
+/// delete. The file's name.
+async fn move_record(s: &Setup, app: &mut App, natural: &str, held: &[&str]) -> [u8; 32] {
+    let file = put_file(s, app, &[(natural, held)]);
+    let root = put_index(s, app, std::slice::from_ref(&file));
+    name_root(app, root).await;
+    s.protocol.has_history.store(false, SeqCst);
+    app.delete_record(&s.target(natural), vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    file.name
+}
+
+async fn name_root(app: &mut App, root: [u8; 32]) {
+    let value = HistoryPointer::new(root).to_json().unwrap();
+    app.put_record(&history(), &value, vec![]).await.unwrap();
+}
+
+async fn moved(s: &Setup, app: &App, natural: &str) -> Moved {
+    moved_of(s, app, natural, 0).await
+}
+
+/// As [`moved`], for a record of the time `dated_ms`.
+async fn moved_of(s: &Setup, app: &App, natural: &str, dated_ms: u64) -> Moved {
+    let Collection { name, policy, .. } = s.target(natural).collection;
+    let key = app.record_key(&s.target(natural)).unwrap();
+    app.moved(&name, &policy, &key, dated_ms).await.unwrap()
+}
+
+fn wanted(s: &Setup, app: &App, natural: &str) -> Wanted {
+    let target = s.target(natural);
+    Wanted {
+        key: app.record_key(&target).unwrap(),
+        collection: target.collection.name,
+        policy: target.collection.policy,
+        dated_ms: 0,
+    }
+}
+
+async fn look_up(s: &Setup, app: &App, natural: &[&str]) -> Vec<Found> {
+    let asked: Vec<_> = natural.iter().map(|n| wanted(s, app, n)).collect();
+    let look_up = app.look_up(&asked).await.unwrap();
+    let read = look_up.read(s.w.homeserver.as_ref()).await;
+    app.finish_look_up(read).await.unwrap()
+}
+
+/// Run `run` at `homeserver` until it has nothing left: how many tasks it had.
+async fn finish_at(
+    homeserver: &dyn HistoryHomeserver,
+    app: &mut App,
+    run: &mut HistoryRun,
+) -> usize {
+    let mut tasks = 0;
+    while let Some(task) = app.next_history_task(run).await.unwrap() {
+        tasks += 1;
+        assert!(tasks < 50, "the run doesn't end");
+        let answer = task.run(homeserver).await;
+        app.finish_history_task(run, answer).await.unwrap();
+    }
+    tasks
+}
+
+async fn background(s: &Setup, app: &mut App) -> usize {
+    finish_at(s.w.homeserver.as_ref(), app, &mut HistoryRun::reading()).await
+}
+
+/// The Homeserver, but that its listings give other names.
+struct Lists<'a> {
+    homeserver: &'a TestHomeserver,
+    /// The names, by how many listings came before and what the Homeserver has.
+    names: fn(u64, Vec<String>) -> Vec<String>,
+    listings: AtomicU64,
+}
+
+impl<'a> Lists<'a> {
+    fn new(s: &'a Setup, names: fn(u64, Vec<String>) -> Vec<String>) -> Self {
+        Self {
+            homeserver: &s.w.homeserver,
+            names,
+            listings: AtomicU64::new(0),
+        }
+    }
+}
+
+impl HomeserverReader for Lists<'_> {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        self.homeserver.get(identity, path)
+    }
+}
+
+impl HomeserverWriter for Lists<'_> {
+    fn put(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        HomeserverWriter::put(self.homeserver, identity, path, bytes)
+    }
+
+    fn delete(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.homeserver.delete(identity, path)
+    }
+}
+
+impl HistoryHomeserver for Lists<'_> {
+    fn list(
+        &self,
+        identity: [u8; 32],
+        folder: String,
+    ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
+        let before = self.listings.fetch_add(1, SeqCst);
+        Box::pin(async move {
+            let names = self.homeserver.list(identity, folder).await?;
+            Ok((self.names)(before, names))
+        })
+    }
+
+    fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
+        self.homeserver.is_current(identity)
+    }
+}
+
+/// The Homeserver, for a grant without the history folder: with `writes` only the writes there
+/// are refused.
+struct Refuses<'a> {
+    homeserver: &'a TestHomeserver,
+    writes: bool,
+}
+
+impl Refuses<'_> {
+    fn answer(&self, write: bool) -> Result<(), TransportError> {
+        if write == self.writes {
+            return Err(TransportError::Refused("no access".into()));
+        }
+        Ok(())
+    }
+}
+
+impl HomeserverReader for Refuses<'_> {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        Box::pin(async move {
+            self.answer(false)?;
+            self.homeserver.get(identity, path).await
+        })
+    }
+}
+
+impl HomeserverWriter for Refuses<'_> {
+    fn put(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move {
+            self.answer(true)?;
+            HomeserverWriter::put(self.homeserver, identity, path, bytes).await
+        })
+    }
+
+    fn delete(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.homeserver.delete(identity, path)
+    }
+}
+
+impl HistoryHomeserver for Refuses<'_> {
+    fn list(
+        &self,
+        identity: [u8; 32],
+        folder: String,
+    ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
+        Box::pin(async move {
+            self.answer(false)?;
+            self.homeserver.list(identity, folder).await
+        })
+    }
+
+    fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
+        self.homeserver.is_current(identity)
+    }
+}
+
+/// Replace the bytes of a stored file, or remove it.
+fn spoil(s: &Setup, kind: StoredKind, name: &[u8; 32], bytes: Option<&[u8]>) {
+    let (identity, path) = (s.w.alice.public(), kind.path(FOLDER, name));
+    match bytes {
+        Some(bytes) => s.w.homeserver.put(identity, &path, bytes.to_vec()),
+        None => s.w.homeserver.remove(identity, &path),
+    }
+}
+
+/// `app` follows the loss of the provider of generation `lost`.
+async fn follow_the_loss(app: &mut App) {
+    app.refresh_identity().await.unwrap();
+    app.receive(None).await.unwrap();
+}
+
+/// What the device keeps: the root whose pages it has all, and the names of its pages.
+async fn kept(app: &App) -> (Option<String>, Vec<String>) {
+    let mut roots = Vec::new();
+    for (_, row) in app.reader().scan_raw("hist/").await.unwrap() {
+        let row: Value = serde_json::from_slice(&row).unwrap();
+        roots.push(row["d"]["root"]["name"].as_str().unwrap().to_owned());
+    }
+    assert!(roots.len() <= 1);
+    let pages = app.reader().scan_raw("histp/").await.unwrap();
+    let name = |row: String| row.rsplit('/').next().unwrap().to_owned();
+    (
+        roots.pop(),
+        pages.into_iter().map(|(row, _)| name(row)).collect(),
+    )
+}
+
+/// The names of the pages the Homeserver has.
+fn pages_there(s: &Setup) -> Vec<String> {
+    let folder = StoredKind::Page.folder(FOLDER);
+    let paths = s.w.homeserver.paths(&s.w.alice.public(), &folder);
+    let names = paths.iter().map(|path| path.strip_prefix(&folder).unwrap());
+    names.map(ToOwned::to_owned).collect()
+}
+
+#[tokio::test]
+async fn test_history_index_is_read_once_and_kept() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    s.w.homeserver.set_down(true);
+    // Without a history record there is nothing to read, and nobody is asked.
+    assert_eq!(background(&s, &mut tablet).await, 0);
+    s.w.homeserver.set_down(false);
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, &[file]);
+    name_root(&mut phone, root).await;
+    tablet.receive(None).await.unwrap();
+    // The root, then its page.
+    assert_eq!(background(&s, &mut tablet).await, 2);
+    let index = (Some(b64(&root)), pages_there(&s));
+    assert_eq!(kept(&tablet).await, index);
+    s.w.homeserver.set_down(true);
+    assert_eq!(background(&s, &mut tablet).await, 0);
+    // A restart keeps it.
+    let me = tablet.app_id();
+    drop(tablet);
+    let mut tablet = App::load(s.env(), s.protocol.clone(), World::config(), me)
+        .await
+        .unwrap();
+    assert_eq!(background(&s, &mut tablet).await, 0);
+    assert_eq!(kept(&tablet).await, index);
+}
+
+/// A root can name any number of pages. One task reads eight of them at most.
+#[tokio::test]
+async fn test_history_index_pages_are_read_eight_at_a_time() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let names: Vec<_> = (0..9_u8)
+        .map(|n| {
+            let file = put_file(&s, &phone, &[(&n.to_string(), &["1"])]);
+            let update = Index::with_files(None, [&file], None).unwrap().unwrap();
+            let page = update.pages[0].to_json().unwrap();
+            put_stored(&s, &phone, StoredKind::Page, &page)
+        })
+        .collect();
+    let root = IndexRoot::new(names).unwrap().to_json().unwrap();
+    let root = put_stored(&s, &phone, StoredKind::Root, &root);
+    name_root(&mut phone, root).await;
+    assert_eq!(background(&s, &mut phone).await, 3);
+    assert_eq!(kept(&phone).await, (Some(b64(&root)), pages_there(&s)));
+}
+
+/// A page goes from the device once a later index names all of its files, and stays while it has
+/// one that no later index names.
+#[tokio::test]
+async fn test_history_index_keeps_the_files_a_later_one_leaves_out() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+    for file in &files {
+        let root = put_index(&s, &phone, std::slice::from_ref(file));
+        name_root(&mut phone, root).await;
+        background(&s, &mut phone).await;
+        assert_eq!(kept(&phone).await, (Some(b64(&root)), pages_there(&s)));
+    }
+    let earlier = pages_there(&s);
+    assert_eq!(earlier.len(), 2);
+    let root = put_index(&s, &phone, &files);
+    name_root(&mut phone, root).await;
+    background(&s, &mut phone).await;
+    let mut pages = pages_there(&s);
+    pages.retain(|page| !earlier.contains(page));
+    assert_eq!(pages.len(), 1);
+    assert_eq!(kept(&phone).await, (Some(b64(&root)), pages));
+}
+
+/// A root or page the Homeserver hasn't, or has other bytes for, is read again in the next run.
+#[tokio::test]
+async fn test_history_index_that_cant_be_read_is_read_again() {
+    for kind in [StoredKind::Root, StoredKind::Page] {
+        for changed in [None, Some(b"{}".as_slice())] {
+            let s = with_history();
+            let mut phone = joined(&s, "phone").await;
+            let file = put_file(&s, &phone, &[("a", &["1"])]);
+            let root = put_index(&s, &phone, &[file]);
+            name_root(&mut phone, root).await;
+            let name = match kind {
+                StoredKind::Root => root,
+                _ => unb64_array(&pages_there(&s)[0]).unwrap(),
+            };
+            let path = kind.path(FOLDER, &name);
+            let stored = s.w.homeserver.file(s.w.alice.public(), &path).unwrap();
+            spoil(&s, kind, &name, changed);
+            let tasks = if kind == StoredKind::Root { 1 } else { 2 };
+            for _ in 0..2 {
+                assert_eq!(background(&s, &mut phone).await, tasks, "{kind:?}");
+                assert_eq!(kept(&phone).await, (None, vec![]), "{kind:?}");
+            }
+            spoil(&s, kind, &name, Some(&stored));
+            assert_eq!(background(&s, &mut phone).await, 2, "{kind:?}");
+            assert_eq!(kept(&phone).await, (Some(b64(&root)), pages_there(&s)));
+        }
+    }
+}
+
+/// Another app replaced the index and removed the one before it, and this app hasn't heard of it:
+/// it reads the history record again and goes on with the index named there.
+#[tokio::test]
+async fn test_history_index_replaced_meanwhile_is_read_from_the_record_now() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let first = put_file(&s, &phone, &[("a", &["1"])]);
+    let earlier = put_index(&s, &phone, std::slice::from_ref(&first));
+    name_root(&mut phone, earlier).await;
+    tablet.receive(None).await.unwrap();
+    let second = put_file(&s, &phone, &[("b", &["2"])]);
+    let root = put_index(&s, &phone, &[first, second]);
+    name_root(&mut phone, root).await;
+    spoil(&s, StoredKind::Root, &earlier, None);
+    // The earlier root, then the one named now and its page.
+    assert_eq!(background(&s, &mut tablet).await, 3);
+    assert_eq!(kept(&tablet).await.0, Some(b64(&root)));
+}
+
+/// What was read at a Homeserver the user has left says nothing, and one that doesn't answer ends
+/// the run.
+#[tokio::test]
+async fn test_history_index_is_read_at_the_current_homeserver_only() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, &[file]);
+    name_root(&mut phone, root).await;
+    s.w.homeserver.set_left(true);
+    assert_eq!(background(&s, &mut phone).await, 1);
+    s.w.homeserver.set_left(false);
+    s.w.homeserver.set_down(true);
+    assert_eq!(background(&s, &mut phone).await, 1);
+    s.w.homeserver.set_down(false);
+    assert_eq!(kept(&phone).await, (None, vec![]));
+    assert_eq!(background(&s, &mut phone).await, 2);
+    assert_eq!(kept(&phone).await.0, Some(b64(&root)));
+}
+
+/// An app that holds a scope reads the histories of its sub-scopes, also where no app's
+/// certificate names the sub-scope. Without access to their folder it goes past each of them.
+#[tokio::test]
+async fn test_history_of_a_sub_scope_is_read_under_its_parent() {
+    let fixed = Policy::new("sample-a", &["sample-a"]);
+    let items = Collection::with_sub_scopes("sample.items", fixed.clone());
+    let histories = Collection::with_sub_scopes("sample.history", fixed.permanent(None));
+    let s = with_history();
+    *s.protocol.collections.lock().unwrap() = Some(vec![items.clone(), histories.clone()]);
+    let mut phone = joined(&s, "phone").await;
+    let mut names = Vec::new();
+    for sub in ["shop", "stall"] {
+        let policy = items.sub_scope(sub).unwrap().policy;
+        let file = put_file(&s, &phone, &[("a", &["1"])]);
+        let update = Index::with_files(None, [&file], None).unwrap().unwrap();
+        let put = |kind, json: Vec<u8>| put_stored_of(&s, &phone, &policy, kind, &json);
+        let page = put(StoredKind::Page, update.pages[0].to_json().unwrap());
+        let root = update.root(&[page]).unwrap();
+        let root = put(StoredKind::Root, root.to_json().unwrap());
+        let record = RecordTarget::new(histories.sub_scope(sub).unwrap(), b"");
+        let named = HistoryPointer::new(root).to_json().unwrap();
+        phone.put_record(&record, &named, vec![]).await.unwrap();
+        names.push(root);
+    }
+    let refuses = Refuses {
+        homeserver: &s.w.homeserver,
+        writes: false,
+    };
+    let mut run = HistoryRun::reading();
+    assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 2);
+    assert_eq!(background(&s, &mut phone).await, 4);
+    assert_eq!(background(&s, &mut phone).await, 0);
+    let rows = phone.reader().scan_raw("hist/").await.unwrap();
+    assert_eq!(rows.len(), names.len());
+}
+
+/// The history record has the scopes of the records that move, in a collection of their protocol:
+/// their files are sealed for its readers.
+#[tokio::test]
+async fn test_history_refuses_a_record_of_other_scopes_or_no_collection() {
+    let policy = |read: &str, write: &str| Policy::new(read, &[write]).permanent(None);
+    let named = |policy| vec![Collection::new("sample.history", policy)];
+    for collections in [
+        named(policy("sample-b", "sample-a")),
+        named(policy("sample-a", "sample-b")),
+        named(Policy::new("sample-a", &["sample-a"])),
+        vec![],
+    ] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let registered = [vec![items()], collections.clone()].concat();
+        *s.protocol.collections.lock().unwrap() = Some(registered);
+        let refused = phone.next_history_task(&mut HistoryRun::reading()).await;
+        assert!(
+            matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
+            "{collections:?}"
+        );
+        let (Collection { name, policy, .. }, key) = (items(), [1; 32]);
+        let refused = phone.moved(&name, &policy, &key, 0).await;
+        assert!(
+            matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
+            "{collections:?}: {refused:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_history_has_one_run_at_a_time() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&file));
+    name_root(&mut phone, root).await;
+    let mut first = HistoryRun::reading();
+    let task: HistoryTask = phone.next_history_task(&mut first).await.unwrap().unwrap();
+    // Neither the run itself, whose answer isn't in, nor another one goes on.
+    assert!(phone.next_history_task(&mut first).await.unwrap().is_none());
+    assert_eq!(background(&s, &mut phone).await, 0);
+    let answer = task.run(s.w.homeserver.as_ref()).await;
+    phone.finish_history_task(&mut first, answer).await.unwrap();
+    assert_eq!(
+        finish_at(s.w.homeserver.as_ref(), &mut phone, &mut first).await,
+        1
+    );
+    assert_eq!(kept(&phone).await.0, Some(b64(&root)));
+    // A run that ended leaves the way free, and so does one dropped with its task out.
+    let other = put_file(&s, &phone, &[("b", &["2"])]);
+    let root = put_index(&s, &phone, &[file, other]);
+    name_root(&mut phone, root).await;
+    let mut dropped = HistoryRun::reading();
+    let task = phone.next_history_task(&mut dropped).await.unwrap();
+    assert!(task.is_some());
+    drop((task, dropped));
+    assert_eq!(background(&s, &mut phone).await, 2);
+    assert_eq!(kept(&phone).await.0, Some(b64(&root)));
+}
+
+#[tokio::test]
+async fn test_history_rows_go_when_the_app_leaves() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, &[file]);
+    name_root(&mut phone, root).await;
+    background(&s, &mut phone).await;
+    assert!(kept(&phone).await.0.is_some());
+    assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
+    let began = phone.look_up(&[wanted(&s, &phone, "b")]).await.unwrap();
+    phone
+        .leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    assert_eq!(kept(&phone).await, (None, vec![]));
+    // An app without its keys knows of no history, which isn't that there is none.
+    assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER);
+    let read = began.read(s.w.homeserver.as_ref()).await;
+    assert_eq!(phone.finish_look_up(read).await.unwrap(), [FOUND_LATER]);
+}
