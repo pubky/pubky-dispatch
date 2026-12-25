@@ -254,8 +254,8 @@ pub(in crate::app) struct WithheldIndexes {
     /// The histories in whose folder it refused the app something. The app writes and removes
     /// nothing there while that lasts.
     refused: BTreeMap<[u8; 32], Unusable>,
-    /// The histories of which the app can't read the file it noted yet. It writes no other while
-    /// that lasts.
+    /// The files the app noted and can't read yet, by their names instead. It writes no other for
+    /// their history while that lasts.
     closed_notes: BTreeMap<[u8; 32], Unusable>,
 }
 
@@ -733,15 +733,15 @@ impl App {
         refused.is_some_and(|answer| answer.lasts(&self.state, place))
     }
 
-    /// Note that the app can't read the file it noted for `place` yet.
-    pub(super) fn note_closed(&mut self, place: &Place, answer: Unusable) {
+    /// Note that the app can't read `file`, which it noted, yet.
+    pub(super) fn note_closed(&mut self, file: [u8; 32], answer: Unusable) {
         let closed = &mut self.state.withheld_indexes.closed_notes;
-        closed.insert(place.key, answer);
+        closed.insert(file, answer);
     }
 
-    /// Whether the app still can't read the file it noted for `place`.
-    pub(super) fn is_note_closed(&self, place: &Place) -> bool {
-        let closed = self.state.withheld_indexes.closed_notes.get(&place.key);
+    /// Whether the app still can't read `file`, which it noted for `place`.
+    pub(super) fn is_note_closed(&self, place: &Place, file: &[u8; 32]) -> bool {
+        let closed = self.state.withheld_indexes.closed_notes.get(file);
         closed.is_some_and(|answer| answer.lasts(&self.state, place))
     }
 

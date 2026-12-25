@@ -525,7 +525,7 @@ impl App {
                     });
                 }
                 Opened::Closed(why) => {
-                    self.note_closed(place, Unusable::new(certificate, Some(why)));
+                    self.note_closed(name, Unusable::new(certificate, Some(why)));
                 }
                 Opened::Gone => self.drop_note(place).await?,
             }
@@ -847,7 +847,7 @@ impl App {
             self.drop_note(place).await?;
             return Ok(None);
         }
-        if self.is_note_closed(place) {
+        if self.is_note_closed(place, &note.file) {
             return Ok(Some(Step::Done));
         }
         let reads = Reads::Files(FilesFor::Noted);
