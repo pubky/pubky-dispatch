@@ -9,10 +9,11 @@
 //!
 //! A turn reads the store again, and what it finds missing there decides the next request.
 //! Nothing learned before the request counts any more, so a message withdrawn, held or
-//! replaced meanwhile isn't sent. It asks the counterparty's servers for everything first and
-//! the own Dispatch after that, so a turn that runs again repeats no request to the own
-//! Dispatch. What a try keeps from one turn to the next is in its [`Trying`], which goes along
-//! with the request.
+//! replaced meanwhile isn't sent. Nor does a refusal of a request made under what has changed
+//! since: what it was for is asked anew ([`Called`]). A turn asks the counterparty's servers
+//! for everything first and the own Dispatch after that, so one that runs again repeats no
+//! request to the own Dispatch. What a try keeps from one turn to the next is in its
+//! [`Trying`], which goes along with the request.
 //!
 //! A message a call sends by itself goes next in its counterparty's lane, before those of a
 //! flush, which may be hundreds after a restore. The lane stops for a moment after it, so the
@@ -35,7 +36,7 @@ use pubky_dispatch_core::records::IdentityDoc;
 use super::directory::{Address, DirectoryRead, HandedOver};
 use super::identity;
 use super::peer::{PEERS_ASKED_AT_ONCE, PeerAnswer, StepAsk};
-use super::send::{Appended, Place, Trying, diagnostic, is_local};
+use super::send::{Place, Trying, diagnostic, is_local};
 use super::state::SourceReads;
 use super::{App, AppError, Refusal, ServiceTimeSample};
 use crate::client::StartedCall;
@@ -91,27 +92,54 @@ impl LaneRequest {
 
 /// What a request of a lane came to.
 pub(super) enum LaneAnswer {
-    /// The counterparty's `identity.json`, by a read whoever else wants it shares.
+    /// The counterparty's `identity.json`, by a read whoever else wants it shares. The read
+    /// presents nothing of the app's.
     Identity(Box<PeerAnswer>),
-    /// The own `identity.json`, delivered to its Dispatch.
-    HandedOver(Box<HandedOver>),
-    /// Its directory.
-    Directory(Box<DirectoryRead>),
-    /// A message, appended to its inbox.
-    Appended(Box<Appended>),
-    /// Refused for its timestamp by a verified answer.
-    Corrected(Box<Corrected>),
+    /// A request to its Dispatch came to an end.
+    Called(Box<Called>),
     /// Nothing was asked: the app was only free for its other calls in between.
     Nothing,
 }
 
-/// A request to a counterparty's Dispatch signed once more, under the time its refusal named,
-/// and not made yet. It goes only while the app still acts by the same document and certificate
-/// and may ask that Dispatch; otherwise the lane asks for the same thing anew.
-pub(super) struct Corrected {
+/// What a request to a counterparty's Dispatch came to, with what it was made under. That may
+/// have changed while it was out: the counterparty moved, or was seen equivocating, or the app
+/// acts by another certificate or document. Whether the answer still counts is decided in one
+/// place, for every request ([`App::take_called`]).
+pub(super) struct Called {
     at: Address,
-    /// The app's authority it presents ([`App::authority`]).
+    /// The authority it presented ([`App::authority`]).
     authority: [[u8; 32]; 2],
+    came: Came,
+}
+
+/// What a request to a counterparty's Dispatch came to.
+pub(super) enum Came {
+    /// The own `identity.json`, delivered there.
+    HandedOver(Box<HandedOver>),
+    /// The directory.
+    Directory(Box<DirectoryRead>),
+    /// A message, appended to the inbox.
+    Appended(Result<AppendAnswer, AppError>),
+    /// Refused for its timestamp by a verified answer.
+    Corrected(Corrected),
+}
+
+impl Came {
+    /// Whether the answer shows what stays true at that Dispatch whatever changed since the
+    /// request went: that the inbox accepted the message, or which own `identity.json` the
+    /// Dispatch holds, which may be another one signed at the same version.
+    fn shows_by_itself(&self) -> bool {
+        match self {
+            Self::HandedOver(handed) => handed.shows_own(),
+            Self::Appended(result) => result.is_ok(),
+            Self::Directory(_) | Self::Corrected(_) => false,
+        }
+    }
+}
+
+/// A request to a counterparty's Dispatch signed once more, under the time its refusal named,
+/// and not made yet.
+pub(super) struct Corrected {
     /// Whether it appends a message, which is judged again before it goes.
     pub(super) appends: bool,
     pub(super) request: LaneRequest,
@@ -128,7 +156,7 @@ pub(super) struct Lane {
     /// What the append this try asked for came to.
     pub(super) appended: Option<Result<AppendAnswer, AppError>>,
     /// The request to make once more, if what it was for is still wanted.
-    pub(super) corrected: Option<Box<Corrected>>,
+    pub(super) corrected: Option<Corrected>,
     /// Why its Dispatch gave no answer to the last request, or none the app can go on with:
     /// nothing after it in the lane asks that Dispatch again, which would take as long for each
     /// message.
@@ -462,9 +490,7 @@ impl App {
         Ok(failed.map_or(Ok(()), Err))
     }
 
-    /// Take the answer to the last request of `lane`, unless the counterparty moved since: what
-    /// its earlier address answered says nothing about the one named now. Returns how the
-    /// request failed, if it did.
+    /// Take the answer to the last request of `lane`. Returns how the request failed, if it did.
     async fn take_lane_answer(
         &mut self,
         lane: &mut Lane,
@@ -483,58 +509,7 @@ impl App {
                 }
                 self.take_identity(answer).await
             }
-            // Also from an equivocating counterparty: nothing more is asked of it for this, and its
-            // Dispatch may show that the own document was signed twice at one version.
-            LaneAnswer::HandedOver(handed) => {
-                if !self.is_at(&lane.to, &handed.at).await? {
-                    return Ok(None);
-                }
-                self.lanes.identity_answered(&lane.to);
-                let taken = self.take_handed_over(&lane.to, *handed).await;
-                if let (Ok(()), Some(trying)) = (&taken, &mut lane.trying) {
-                    trying.handed_over();
-                }
-                taken
-            }
-            LaneAnswer::Directory(read) => {
-                // No copy of an equivocating counterparty's document counts, nor a directory
-                // that shows one (Dispatch spec 4.3).
-                if !self.still_at(&lane.to, &read.at()).await? {
-                    return Ok(None);
-                }
-                let taken = self.take_directory_read(&lane.to, *read).await;
-                taken.map(|directory| {
-                    if let Some(trying) = &mut lane.trying {
-                        trying.directory = Some(Box::new(directory));
-                    }
-                })
-            }
-            LaneAnswer::Corrected(corrected) => {
-                let Corrected { at, authority, .. } = &*corrected;
-                if *authority == self.authority() && self.still_at(&lane.to, at).await? {
-                    lane.corrected = Some(corrected);
-                }
-                return Ok(None);
-            }
-            // Accepted is accepted. Of a refusal nothing is taken from an equivocating
-            // counterparty (Dispatch spec 4.3).
-            LaneAnswer::Appended(appended) => {
-                let Appended { at, result } = *appended;
-                let counts = match &result {
-                    Ok(_) => self.is_at(&lane.to, &at).await?,
-                    Err(_) => self.still_at(&lane.to, &at).await?,
-                };
-                if counts {
-                    let failed = result.as_ref().err();
-                    lane.silent = failed.filter(|error| no_answer(error)).map(diagnostic);
-                    lane.appended = Some(result);
-                } else if let Some(trying) = &mut lane.trying {
-                    // Accepted where nobody of the counterparty may read it any more: the
-                    // message goes again, to the address named now.
-                    trying.answer_lost();
-                }
-                return Ok(None);
-            }
+            LaneAnswer::Called(called) => self.take_called(lane, *called).await,
         };
         match taken {
             Ok(()) => Ok(None),
@@ -552,10 +527,56 @@ impl App {
         }
     }
 
-    /// Whether `to` may still be asked at `at`: that is the Dispatch named now, and `to` wasn't
-    /// seen equivocating since.
-    async fn still_at(&self, to: &[u8; 32], at: &Address) -> Result<bool, AppError> {
-        Ok(self.is_at(to, at).await? && !self.has_equivocated(to).await?)
+    /// Take what a request to the Dispatch of `lane`'s counterparty came to, if it still counts.
+    ///
+    /// It does while all the request was made under stands: the counterparty's document names
+    /// that Dispatch, the counterparty wasn't seen equivocating (Dispatch spec 4.3), and the app
+    /// acts by the same document and certificate. Once any of it changed, a refusal says nothing
+    /// about the message as it would go now: nothing of it is taken, and the lane asks anew for
+    /// what it still needs. Only what an answer from the Dispatch still named shows by itself
+    /// counts then too ([`Came::shows_by_itself`]). An append whose answer doesn't count may
+    /// have been accepted.
+    ///
+    /// # Errors
+    ///
+    /// How the request failed; a store failure.
+    async fn take_called(&mut self, lane: &mut Lane, called: Called) -> Result<(), AppError> {
+        let Called {
+            at,
+            authority,
+            came,
+        } = called;
+        let counts = self.is_at(&lane.to, &at).await?
+            && (came.shows_by_itself()
+                || authority == self.authority() && !self.has_equivocated(&lane.to).await?);
+        if !counts {
+            if let (Came::Appended(_), Some(trying)) = (&came, &mut lane.trying) {
+                trying.answer_lost();
+            }
+            return Ok(());
+        }
+        match came {
+            Came::HandedOver(handed) => {
+                self.lanes.identity_answered(&lane.to);
+                self.take_handed_over(&lane.to, *handed).await?;
+                if let Some(trying) = &mut lane.trying {
+                    trying.handed_over();
+                }
+            }
+            Came::Directory(read) => {
+                let directory = self.take_directory_read(&lane.to, *read).await?;
+                if let Some(trying) = &mut lane.trying {
+                    trying.directory = Some(Box::new(directory));
+                }
+            }
+            Came::Appended(result) => {
+                let failed = result.as_ref().err();
+                lane.silent = failed.filter(|error| no_answer(error)).map(diagnostic);
+                lane.appended = Some(result);
+            }
+            Came::Corrected(corrected) => lane.corrected = Some(corrected),
+        }
+        Ok(())
     }
 
     /// The copy of `to`'s `identity.json` its lane goes by: the one held while it is fresh, or
@@ -590,7 +611,7 @@ impl App {
 
     /// A request of a lane to its counterparty's Dispatch `at`: `start` makes the call, and
     /// `finish` takes its answer. After a refusal for its timestamp `finish` makes the second
-    /// call, which is another request ([`LaneAnswer::Corrected`]).
+    /// call, which is another request ([`Came::Corrected`]).
     pub(super) fn lane_request<F>(
         &self,
         at: Address,
@@ -599,23 +620,29 @@ impl App {
         finish: impl FnOnce(Result<StartedCall, ClientError>) -> F + Send + 'static,
     ) -> LaneRequest
     where
-        F: Future<Output = LaneAnswer> + Send + 'static,
+        F: Future<Output = Came> + Send + 'static,
     {
         let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
         let authority = self.authority();
+        let called = move |came| {
+            LaneAnswer::Called(Box::new(Called {
+                at,
+                authority,
+                came,
+            }))
+        };
         let call = Box::pin(async move {
             let started = start.await;
             let corrected = started.as_ref().is_ok_and(StartedCall::needs_retry);
             let finish = finish(started);
             if !corrected {
-                return finish.await;
+                return called(finish.await);
             }
-            LaneAnswer::Corrected(Box::new(Corrected {
-                at,
-                authority,
+            let again = called.clone();
+            called(Came::Corrected(Corrected {
                 appends,
                 request: LaneRequest {
-                    call: Box::pin(finish),
+                    call: Box::pin(async move { again(finish.await) }),
                     limit_ms,
                 },
             }))
