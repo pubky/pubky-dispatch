@@ -5127,6 +5127,7 @@ impl App {
         due: Option<(&super::deletion::Id, &mut bool)>,
         tx: &mut Tx,
     ) -> Result<Taken, AppError> {
+        let guard = self.guard_step();
         let result = Box::pin(async {
             let key = accepted.key;
             self.date_deletion(&key, &accepted.write, Some(&accepted.cert), tx)?;
@@ -5529,10 +5530,7 @@ impl App {
             })
         })
         .await;
-        if result.is_err() {
-            self.reload = true;
-        }
-        result
+        guard.finish(self, result)
     }
 
     async fn record_source_current(
@@ -6186,6 +6184,7 @@ impl App {
         mut change: impl FnMut(Option<&[u8]>) -> Option<Vec<u8>> + Send,
     ) -> Result<Option<SharedRecord>, AppError> {
         Box::pin(async move {
+            self.reload_if_needed().await?;
             let key = self.record_key(target)?;
             let budget = self.begin_budget();
             let mut last = None;

@@ -403,8 +403,9 @@ impl Read {
 
 /// The least time, device clock, between two reads of one identity's `identity.json` that
 /// a failed check makes: of a sender's, a failed check 7 against a fresh copy (Dispatch wire
-/// 5.1 check 7), and of a recipient's, an answer of its Dispatch that doesn't verify with the
-/// key the held copy names (Dispatch spec 4.3). Within it, an entry that came after the
+/// 5.1 check 7), of a recipient's, an answer of its Dispatch that doesn't verify with the
+/// key the held copy names (Dispatch spec 4.3), and of the own, a newer version of it that a
+/// counterparty's Dispatch names and the last read didn't find. Within it, an entry that came after the
 /// sender's document was asked for and fails the check is held, not dropped, and the first
 /// read of the feed after it has the document asked for again; a message to the recipient
 /// stays queued.
@@ -431,6 +432,9 @@ impl App {
     /// one that still can't be sent stays kept and is reported in this read's report
     /// ([`AppEvent::KeptBatchesWaiting`]), and the read goes on. A read that stops on a
     /// budget says so ([`ReceiveReport::more`]).
+    ///
+    /// Dropping the future leaves earlier commits in place. The next
+    /// state-changing call reloads the store before using the cursor.
     ///
     /// **Worst case.** A read reads at most [`FEED_PAGES_PER_READ`] pages, and stops between
     /// two items, never inside a batch's items; the next read goes on from where it got
@@ -499,6 +503,7 @@ impl App {
         Box::pin(async move {
             let last_read = self.last_collection_read.take();
             self.ready_local().await?;
+            let guard = self.guard_step();
             self.peer_requests.read_begins(last_read);
             let paused = self.state.pause.is_some();
             // Local age selection runs even when an alarm forbids intake or callbacks.
@@ -521,9 +526,7 @@ impl App {
             };
             // A reopening outside a read is tried whenever it is asked for.
             self.reopen_failures = 0;
-            if result.is_err() {
-                self.reload = true;
-            }
+            let result = guard.finish(self, result);
             self.forget_unawaited();
             let mut report = match result {
                 // A write of this read found the app left behind: the read stopped there,
@@ -2296,7 +2299,7 @@ impl App {
                     read.tx.delete(key)?;
                 }
                 if !consume {
-                    self.received_event(entry, &received);
+                    read.tx.report(self.received_event(entry, &received));
                 }
                 return Ok(Step::Pass);
             }
@@ -2314,7 +2317,8 @@ impl App {
                         (entry.sender, received.message.msg_id.clone()),
                         received.hash(),
                     );
-                    self.received_event(entry, &received);
+                    let event = self.received_event(entry, &received);
+                    self.events.push(event);
                     return Ok(Step::Pass);
                 }
                 Sent::Conflict(current) => {
@@ -2463,36 +2467,47 @@ impl App {
         }))
     }
 
-    fn received_event(&mut self, entry: &Entry, received: &Received) {
+    fn received_event(&mut self, entry: &Entry, received: &Received) -> AppEvent {
         let message = &received.message;
-        let (kind, msg_id) = (message.kind.clone(), message.msg_id.clone());
-        self.tell_received(entry.receipt, entry.seq, entry.sender, kind, msg_id);
+        self.receipt_event(
+            entry.receipt,
+            entry.seq,
+            entry.sender,
+            message.kind.clone(),
+            message.msg_id.clone(),
+        )
     }
 
-    /// [`App::tell_received`] for a kept effect found applied.
+    /// A kept effect found applied.
     pub(super) fn effect_received(&mut self, effect: PendingEffect) {
-        let (receipt, seq) = (effect.entry.receipt, effect.seq);
-        self.tell_received(receipt, seq, effect.sender, effect.kind, effect.msg_id);
+        let event = self.receipt_event(
+            effect.entry.receipt,
+            effect.seq,
+            effect.sender,
+            effect.kind,
+            effect.msg_id,
+        );
+        self.events.push(event);
     }
 
-    /// Tell the host of a message received. Its sender may admit the app now, so the next
-    /// pass over the outbox tries what its Dispatch refused.
-    fn tell_received(
+    /// The sender may admit the app now, so the next pass over the outbox
+    /// tries what its Dispatch refused.
+    fn receipt_event(
         &mut self,
         receipt: EntryReceipt,
         seq: u64,
         sender: [u8; 32],
         kind: String,
         msg_id: String,
-    ) {
+    ) -> AppEvent {
         self.retry_refused_by(&sender);
-        self.events.push(AppEvent::MessageReceived {
+        AppEvent::MessageReceived {
             receipt,
             seq,
             kind,
             msg_id,
             sender,
-        });
+        }
     }
 
     /// Keep the processed pair, with the protocol's local writes, in the read's commit.
@@ -4871,12 +4886,12 @@ impl App {
         self.clear_erasing().await?;
         let version = self.state.own_doc.version();
         let mut read = Read::outside(self.tx()?);
-        let result = self.own_identity_copy(doc, at, &mut read).await;
-        if result.is_err() {
-            self.reload = true;
-        }
-        result?;
-        also(&mut read.tx)?;
+        let guard = self.guard_step();
+        let result = self
+            .own_identity_copy(doc, at, &mut read)
+            .await
+            .and_then(|_| also(&mut read.tx));
+        guard.finish(self, result)?;
         let epoch_rose = read.epoch_rose;
         self.commit(read.tx).await?;
         // Only a verified answer from a later generation precludes the ordinary key read.
