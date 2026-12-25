@@ -4,7 +4,7 @@ use super::*;
 use crate::app::state::key;
 use crate::app::{
     AdmissionCustody, AppBackup, AppEvent, DropReason, EntryReceipt, EventId, MAX_STEP_LOCAL_BYTES,
-    MAX_UNVERIFIED_AGE_MS, ParkReason, ReceiveContext, StoreFailure, WaitingReason,
+    MAX_UNVERIFIED_AGE_MS, ParkReason, ReceiveContext, StoreFailure, WaitingCalls, WaitingReason,
 };
 use crate::error::StoreError;
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -1306,6 +1306,32 @@ async fn test_admission_spent_budget_and_new_arrivals_do_not_starve_waiting_inpu
             "an exhausted budget still attempts one due input"
         );
     }
+}
+
+#[tokio::test]
+async fn test_receive_until_called_says_more_for_the_stored_inputs_it_left() {
+    // Three inputs wait for the protocol's admission, and nothing new is on the feed. A read a
+    // call ends early tries one and says that more is left, so the host reads on at once; one
+    // whose time is spent leaves them to the next read whenever it comes.
+    let w = World::new();
+    let p = Admission::new();
+    let mut app = wallet(&w, &p).await;
+    for _ in 0..3 {
+        w.note(app.app_id(), "wait");
+    }
+    app.receive_known(None).await.unwrap();
+    let calls = WaitingCalls::default();
+    let tried = || std::mem::take(&mut *p.calls.lock().unwrap()).len();
+    tried();
+    let waiting = calls.add();
+    let report = app.receive_until_called(&calls).await.unwrap();
+    assert_eq!((tried(), report.more), (1, true), "{:?}", report.events);
+    drop(waiting);
+    let report = app.receive_until_called(&calls).await.unwrap();
+    assert_eq!((tried(), report.more), (3, false), "{:?}", report.events);
+    app.config.call_budget_ms = 0;
+    let report = app.receive_until_called(&calls).await.unwrap();
+    assert_eq!((tried(), report.more), (1, false), "{:?}", report.events);
 }
 
 #[tokio::test]

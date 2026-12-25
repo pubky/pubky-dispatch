@@ -777,7 +777,7 @@ fn fixture_probe(_: &str, _: usize) -> Option<()> {
 /// clean-up run out of the measure.
 #[cfg(feature = "test-fixtures")]
 fn take_over_probe(name: &str, stack: usize) -> Option<()> {
-    use crate::hand_over::tests::{CONFIRMED, TestVault, app_keys, old_signer, world};
+    use crate::hand_over::tests::{CONFIRMED, TestVault, app_keys, asked, old_signer, world};
     use crate::hand_over::{Receiving, bind_receiving};
     use crate::{Signer, TakeOverError};
 
@@ -792,15 +792,16 @@ fn take_over_probe(name: &str, stack: usize) -> Option<()> {
         return None;
     }
     let (service, _, old_vault) = world();
-    let (old, identity, app) = on_thread("set-up", SET_UP_STACK, {
+    let (old, identity, app, one_time) = on_thread("set-up", SET_UP_STACK, {
         let service = service.clone();
         move || {
             block_on(async {
                 let (old, _) = old_signer(&service, &old_vault, 1).await;
-                let app_id = service.joined_app_ids()[0].clone();
-                old.hand_over_to(app_id, CONFIRMED).await.unwrap();
+                let (one_time, request) = asked(&service, 0).await;
+                old.hand_over_to(request, CONFIRMED).await.unwrap();
                 let identity = old.identity().unwrap();
-                (old, identity, service.joined_app_receiving(0).unwrap())
+                let app = service.joined_app_receiving(0).unwrap();
+                (old, identity, app, one_time)
             })
         }
     });
@@ -819,11 +820,11 @@ fn take_over_probe(name: &str, stack: usize) -> Option<()> {
     let shutting = store_dir.clone();
     // The export, from the call's form checks to its answer.
     let take_over = Arc::new(move |resume: bool| -> Result<Arc<Signer>, TakeOverError> {
-        let app_keys_vault = TestVault::holding(app_keys(0)).boxed();
         let call = if resume {
-            Receiving::resume(identity.clone(), app_keys_vault)?
+            Receiving::resume(identity.clone(), one_time.boxed())?
         } else {
-            Receiving::receive(app.clone(), app_keys_vault)?
+            let app_keys_vault = TestVault::holding(app_keys(0)).boxed();
+            Receiving::receive(app.clone(), app_keys_vault, one_time.boxed())?
         };
         #[cfg(feature = "sqlite-store")]
         if sqlite {

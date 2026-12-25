@@ -629,7 +629,9 @@ impl App {
             if waits_for_cursor || hold.observing || attempted.contains(&key) {
                 continue;
             }
-            if self.spent(budget) {
+            // The read's first is tried whatever the time, as in its other steps, so that no
+            // read after another leaves them all.
+            if !attempted.is_empty() && self.spent(budget) {
                 break;
             }
             attempted.insert(key);

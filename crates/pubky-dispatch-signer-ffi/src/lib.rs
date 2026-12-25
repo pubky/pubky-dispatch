@@ -12,7 +12,8 @@
 //!   secret or delete the expected one. It is never what an export returns, and no event,
 //!   error, description or log line carries it;
 //! - the keys of an app taking the identity over cross the same way, as what the host's
-//!   app-keys vault loads ([`SignerEnvironment::receive_hand_over`]);
+//!   app-keys vault loads ([`SignerEnvironment::receive_hand_over`]), and so does the one-time
+//!   key the hand-over is sealed to, which its vault holds ([`new_hand_over_key`]);
 //! - it never crosses in a record or an enum the bindings would describe field by field;
 //! - the bindings wipe what they hold of it as soon as it is used: the bytes of a
 //!   [`HostSecret`], which can't be used again, and the bytes a vault's `load` handed

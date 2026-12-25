@@ -1,9 +1,9 @@
 //! The signer hand-over the Dispatch holds for an account (Dispatch wire 7.4.17): one at most,
 //! kept as the signer's `PUT` body so `GET` answers it byte for byte.
 //!
-//! The hand-over is sealed to the target app's bundle key; the service never opens it. It
-//! holds the identity secret, so a copy must not outlive its purpose: it goes at the next
-//! `identity.json` version the account takes, and with the account.
+//! The hand-over is sealed to a one-time key the target app made for it; the service never
+//! opens it. It holds the identity secret, so a copy must not outlive its purpose: it goes at
+//! the next `identity.json` version the account takes, and with the account.
 
 use sqlx::Row;
 

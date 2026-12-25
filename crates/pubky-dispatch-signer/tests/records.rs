@@ -12,12 +12,12 @@ use pubky_dispatch_client::store::{
 };
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router, ScriptedDispatch};
 use pubky_dispatch_core::enc::{b64, unb64};
-use pubky_dispatch_core::keys::AppKeys;
+use pubky_dispatch_core::keys::{AppKeys, HandoverKey};
 use pubky_dispatch_core::records::{AppRequestStep, IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::state::SCHEMA_VERSION;
 use pubky_dispatch_signer::{
-    CertChange, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal, Signer, SignerError,
-    SignerRecord, SignerStatus, UserConfirmed,
+    CertChange, KeyError, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal, Signer,
+    SignerError, SignerRecord, SignerStatus, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -832,7 +832,7 @@ async fn test_records_recovery_base_and_enrollment_are_authenticated() {
 }
 
 #[tokio::test]
-async fn test_records_handover_authentication_does_not_classify_wrong_app_keys_as_corruption() {
+async fn test_records_another_one_time_key_is_not_classified_as_corruption() {
     let world = World::new();
     let (mut old, old_store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
@@ -840,7 +840,7 @@ async fn test_records_handover_authentication_does_not_classify_wrong_app_keys_a
     let approved = old.approve(review).await.unwrap();
     old.claim_delivered(&approved.request).await.unwrap();
     let cert = world.join(&app, &approved);
-    old.hand_over_to(cert.app_id(), UserConfirmed::shown_and_confirmed())
+    old.hand_over_to(&asks(&app.keys), UserConfirmed::shown_and_confirmed())
         .await
         .unwrap();
     drop(old);
@@ -865,21 +865,28 @@ async fn test_records_handover_authentication_does_not_classify_wrong_app_keys_a
         after: 0,
     });
     assert!(matches!(
-        Signer::receive_hand_over(world.env(store.clone()), &target, vault.clone()).await,
+        Signer::receive_hand_over(
+            world.env(store.clone()),
+            &target,
+            one_time_vault(),
+            vault.clone()
+        )
+        .await,
         Err(SignerError::Dispatch(_))
     ));
     let pending = snapshot(&world, &store);
-    let wrong = AppKeys::from_secrets([88; 32], [89; 32]);
+    let another = OneTimeVault::holding(HandoverKey::from_secret([89; 32]));
     assert!(matches!(
         Signer::resume_take_over(
             world.env(store.clone()),
             world.key.public(),
-            &wrong,
+            another.clone(),
             vault.clone()
         )
         .await,
-        Err(SignerError::InvalidData(_))
+        Err(SignerError::HandoverKey(KeyError::Mismatch))
     ));
+    assert!(!another.is_empty(), "a key it didn't use stays");
     assert_eq!(snapshot(&world, &store), pending);
     for path in ["/TakingOver/handover", "/TakingOver/delivery/doc"] {
         let damaged = change(&pending, b"flow", |flow| {
@@ -890,7 +897,7 @@ async fn test_records_handover_authentication_does_not_classify_wrong_app_keys_a
             Signer::resume_take_over(
                 world.env(store.clone()),
                 world.key.public(),
-                &target.keys,
+                one_time_vault(),
                 vault.clone()
             )
             .await,
@@ -899,10 +906,14 @@ async fn test_records_handover_authentication_does_not_classify_wrong_app_keys_a
         assert_eq!(snapshot(&world, &store), damaged);
     }
     replace(&world, &store, &pending);
-    let signer =
-        Signer::resume_take_over(world.env(store), world.key.public(), &target.keys, vault)
-            .await
-            .unwrap();
+    let signer = Signer::resume_take_over(
+        world.env(store),
+        world.key.public(),
+        one_time_vault(),
+        vault,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         signer.identity_doc().unwrap().unwrap().body().signer,
         signer.install_id()
@@ -1437,7 +1448,7 @@ async fn test_records_confirmed_restore_preserves_handover_authority() {
     let approved = old.approve(reviewed).await.unwrap();
     old.claim_delivered(&approved.request).await.unwrap();
     let cert = world.join(&app, &approved);
-    old.hand_over_to(cert.app_id(), UserConfirmed::shown_and_confirmed())
+    old.hand_over_to(&asks(&app.keys), UserConfirmed::shown_and_confirmed())
         .await
         .unwrap();
     drop(old);
@@ -1464,9 +1475,14 @@ async fn test_records_confirmed_restore_preserves_handover_authority() {
         path: "/identity".into(),
         after: 0,
     });
-    Signer::receive_hand_over(world.env(store.clone()), &target, vault.clone())
-        .await
-        .unwrap_err();
+    Signer::receive_hand_over(
+        world.env(store.clone()),
+        &target,
+        one_time_vault(),
+        vault.clone(),
+    )
+    .await
+    .unwrap_err();
     let pending = snapshot(&world, &store);
     let damaged = change(&pending, b"flow", |flow| {
         break_signature(flow.pointer_mut("/TakingOver/delivery/doc").unwrap())
@@ -1479,10 +1495,14 @@ async fn test_records_confirmed_restore_preserves_handover_authority() {
     )
     .await;
     replace(&world, &store, &pending);
-    let signer =
-        Signer::resume_take_over(world.env(store), world.key.public(), &target.keys, vault)
-            .await
-            .unwrap();
+    let signer = Signer::resume_take_over(
+        world.env(store),
+        world.key.public(),
+        one_time_vault(),
+        vault,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         signer.identity_doc().unwrap().unwrap().body().signer,
         signer.install_id()
@@ -2989,7 +3009,7 @@ async fn test_records_alarm_repair_keeps_an_earlier_time_for_an_app_already_remo
         .await
         .unwrap();
     let refused = signer
-        .hand_over_to(id, UserConfirmed::shown_and_confirmed())
+        .hand_over_to(&asks(&app.keys), UserConfirmed::shown_and_confirmed())
         .await
         .unwrap_err();
     assert!(

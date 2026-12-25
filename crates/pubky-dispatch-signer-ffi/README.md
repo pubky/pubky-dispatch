@@ -28,12 +28,16 @@ whose argument the bindings wipe, and back out to the host's `HostGrants.approve
 makes the grant with it. The signer's store holds the link from the user's yes until the grant is
 attempted. A host never logs it.
 
-The keys of an app taking the identity over (`SignerEnvironment.receiveHandOver` and
-`resumeTakeOver`) are a secret too. They cross only as what the host's `appKeysVault` loads: 64
-bytes, the app's 32-byte signing seed then its 32-byte bundle secret. The bindings only read that
-vault and wipe what it loaded once the keys are built. They read it as they read the identity's
-vault, once the call is registered for shutdown: a read that waits on the user is stopped by
-`shutdownSigners` or `shutdownSqliteSigners`.
+The keys of an app taking the identity over (`SignerEnvironment.receiveHandOver`) are a secret
+too. They cross only as what the host's `appKeysVault` loads: 64 bytes, the app's 32-byte signing
+seed then its 32-byte bundle secret. The bindings only read that vault and wipe what it loaded once
+the keys are built. They read it as they read the identity's vault, once the call is registered for
+shutdown: a read that waits on the user is stopped by `shutdownSigners` or `shutdownSqliteSigners`.
+
+So is the one-time key a hand-over is sealed to. `newHandOverKey` makes it, stores it in the host's
+`handOverKeyVault` and returns its public key alone. The vault holds 64 bytes, the secret then the
+public key, in storage of this device only that no backup includes. The bindings delete the key from
+it when the take-over ends, and leave alone a vault that holds anything else.
 
 A handle is used only through its own methods, which the bindings guard against a handle the
 host closed. `prepare-bindings.py` refuses generated Kotlin in which an exported object isn't on
@@ -108,9 +112,13 @@ signer's identity.
 
 ## Handing the identity over
 
-The old signer calls `Signer.handOverTo(toApp, confirmation)` to seal its records to an app the
-identity lists and store the hand-over at the Dispatch, then signs nothing but its abort or a
-take-back until the hand-over ends (Dispatch spec 12.8, Dispatch wire 3.12):
+The new install asks for it: it calls `newHandOverKey(handOverKeyVault)` and names the public key it
+returns as `handover_key` in its app request, which the user opens in the old signer as any app's
+link. There `AppReviewView.handOverRequest` holds the request when it asks for a hand-over. The old
+signer approves the app if it isn't listed yet. Once the app is current, it calls
+`Signer.handOverTo(request, confirmation)` to seal its records to that key and store the hand-over at
+the Dispatch, then signs nothing but its abort or a take-back until the hand-over ends (Dispatch
+spec 12.8, Dispatch wire 3.12):
 
 - `resume` sends a hand-over whose answer was lost again, and finds when it has taken effect: the
   key and the records are deleted, and that call and every later one that runs a step answer
@@ -124,13 +132,14 @@ take-back until the hand-over ends (Dispatch spec 12.8, Dispatch wire 3.12):
 - `Signer.takeBack(confirmation)` takes the identity back from a new signer that won but was
   lost before it proved it holds the key (`RefusalKind.SuccessorUnproven`).
 
-The new install calls `SignerEnvironment.receiveHandOver(vault, store, appKeysVault, app)` with an
-empty identity vault and the app's public facts (`ReceivingAppInfo`). The identity secret goes
-into the vault only once its first delivery has won. Both it and
-`SignerEnvironment.resumeTakeOver(vault, store, appKeysVault, identity)` answer `TakeOverError`:
+The new install then calls
+`SignerEnvironment.receiveHandOver(vault, store, appKeysVault, handOverKeyVault, app)` with an empty
+identity vault and the app's public facts (`ReceivingAppInfo`). The identity secret goes into the
+vault only once its first delivery has won, and the one-time key is deleted then. Both it and
+`SignerEnvironment.resumeTakeOver(vault, store, handOverKeyVault, identity)` answer `TakeOverError`:
 `AppKeys` for the app-keys vault, and `Failed` wrapping the `SignerFfiError` any other call would
-give, such as a refusal (`TakeOverException.Failed` and its `error` in Kotlin,
-`TakeOverError.Failed(let error)` in Swift).
+give, such as a refusal, or `HandOverKey` for the one-time key's vault (`TakeOverException.Failed`
+and its `error` in Kotlin, `TakeOverError.Failed(let error)` in Swift).
 
 What a failure leaves decides the next step:
 
@@ -140,15 +149,23 @@ What a failure leaves decides the next step:
   call uses them.
 - `RefusalKind.StaleHandOver` (the Dispatch or the Homeserver moved past the version handed over)
   and `RefusalKind.TakeOverCancelled` (another version won the delivery) end the attempt: the
-  take-over is deleted, and a resume answers `NotSetUp`. If the user still wants the identity on
-  this install, the current signer hands it over again and this install receives that.
+  take-over and the one-time key are deleted, and a resume answers `NotSetUp`. If the user still
+  wants the identity on this install, it asks again with a new key and a new request.
+  `StaleHandOver` also refuses a hand-over whose version isn't past what a take-over kept in the
+  store signed, as when the old signer's records went back. Nothing changes then: the user aborts
+  it on the old signer, and this install asks again.
+- `HandOverKey` with `Missing` or `Mismatch`: the one-time key is gone, as on a device restored from
+  a backup, or was replaced. Nothing opens that hand-over any more. The user aborts it on the old
+  signer, and this install asks again with a new key; `receiveHandOver` replaces a take-over kept in
+  the store. A user who holds the identity key itself can use `takeOverSigning` here instead.
 - Any other failure once the take-over is kept, such as a delivery whose answer was lost, leaves
-  it in the store: `resumeTakeOver` goes on with it.
+  it in the store: `resumeTakeOver` goes on with it. That includes a one-time key that couldn't be
+  deleted, once the identity's vault holds the key. `openSigner` works then, but answers a signer
+  whose `status()` is `TakingOver` and whose `resume` is refused with `RefusalKind.TakingOver`:
+  shut it down and call `resumeTakeOver`.
 
 `receiveHandOver` compares the keys with the certificate, its signing key and its bundle key, and
-answers `AppKeys` with `Mismatch` before anything is taken or sent; `resumeTakeOver` has no
-certificate to compare, so keys of another app answer `Failed` with `InvalidData` once they fail
-to open the hand-over the store holds.
+answers `AppKeys` with `Mismatch` before anything is taken or sent.
 
 ## Optional built-in SQLite store
 
@@ -163,8 +180,8 @@ twelve additional entry points so hosts do not have to implement `HostStore` the
 - `SignerEnvironment.restoreSignerOverUnusableSqlite(vault, storeDir, storeKeyVault, confirmation)`
 - `SignerEnvironment.surveyKeyRecoveryNewSqlite(vault, storeDir, storeKeyVault, origin)`
 - `SignerEnvironment.surveyProviderLossWithKeySqlite(vault, storeDir, storeKeyVault, origin)`
-- `SignerEnvironment.receiveHandOverSqlite(vault, storeDir, storeKeyVault, appKeysVault, app)`
-- `SignerEnvironment.resumeTakeOverSqlite(vault, storeDir, storeKeyVault, appKeysVault, identity)`
+- `SignerEnvironment.receiveHandOverSqlite(vault, storeDir, storeKeyVault, appKeysVault, handOverKeyVault, app)`
+- `SignerEnvironment.resumeTakeOverSqlite(vault, storeDir, storeKeyVault, handOverKeyVault, identity)`
 - `shutdownSqliteSigners(storeDir)`
 - `checkpointSqliteStore(storeDir, storeKeyVault)`
 
