@@ -896,8 +896,8 @@ async fn test_lanes_flush_reads_the_outbox_once() {
 }
 
 /// A lane sends nothing to an identity whose documents contradict each other, which it reads no
-/// more, and keeps no directory it had asked for. An app stopped meanwhile takes no answer and
-/// asks nobody.
+/// more, and keeps no directory it had asked for, nor what a refusal says of one. An app stopped
+/// meanwhile takes no answer and asks nobody.
 #[tokio::test]
 async fn test_lanes_leave_equivocating_and_stopped_alone() {
     let s = Setup::new(false);
@@ -917,6 +917,18 @@ async fn test_lanes_leave_equivocating_and_stopped_alone() {
         assert_eq!(directory, None, "{name}");
     }
     assert_eq!(tries(&app, &ids).await, [1, 0, 1]);
+    let frank = Contact::new(&s, "frank");
+    queue_to(&s, &mut app, &[frank.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &frank.pubky, APPEND).await;
+    frank.dispatch.rotate(0).unwrap();
+    let answer = ask.ask().await;
+    contradict(&s, &mut app, "frank").await;
+    let directory = app.cached_directory(&frank.pubky).await.unwrap();
+    let next = app.peer_step(&work, Some(answer)).await.unwrap();
+    assert!(next.is_none());
+    let kept = app.cached_directory(&frank.pubky).await.unwrap();
+    assert!(kept.is_some() && kept == directory);
     let reads = s.reads_of(&carol.pubky);
 
     app.flush_outbox_apart().await.unwrap();

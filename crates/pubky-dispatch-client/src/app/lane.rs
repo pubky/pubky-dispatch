@@ -515,11 +515,18 @@ impl App {
                 }
                 return Ok(None);
             }
+            // Accepted is accepted. Of a refusal nothing is taken from an equivocating
+            // counterparty (Dispatch spec 4.3).
             LaneAnswer::Appended(appended) => {
-                if self.is_at(&lane.to, &appended.at).await? {
-                    let failed = appended.result.as_ref().err();
+                let Appended { at, result } = *appended;
+                let counts = match &result {
+                    Ok(_) => self.is_at(&lane.to, &at).await?,
+                    Err(_) => self.still_at(&lane.to, &at).await?,
+                };
+                if counts {
+                    let failed = result.as_ref().err();
                     lane.silent = failed.filter(|error| no_answer(error)).map(diagnostic);
-                    lane.appended = Some(appended.result);
+                    lane.appended = Some(result);
                 } else if let Some(trying) = &mut lane.trying {
                     // Accepted where nobody of the counterparty may read it any more: the
                     // message goes again, to the address named now.
