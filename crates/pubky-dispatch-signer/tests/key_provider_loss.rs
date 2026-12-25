@@ -175,6 +175,46 @@ async fn test_key_provider_loss_new_device_at_a_dead_service() {
 }
 
 #[tokio::test]
+async fn test_key_provider_loss_keeps_the_client_ids_it_finds() {
+    // The backup carries the client ID an app was approved with, whatever its age, and so do
+    // the install's own records. With neither the app stays, by the certificate its record
+    // shows, and its client ID isn't known (Dispatch wire 3.12 `clients`).
+    for (found, own_records, backup) in [
+        ("the backup", false, true),
+        ("the records", true, false),
+        ("neither", false, false),
+    ] {
+        let world = World::new();
+        let (mut old, old_store) = world.enrolled().await;
+        let (app, _) = joined(&world, &mut old, 40).await;
+        drop(old);
+        if !backup {
+            remove_file(&world, SIGNER_BACKUP_PATH);
+        }
+        let store = if own_records {
+            old_store
+        } else {
+            Arc::new(MemoryStore::new())
+        };
+        let (_, router) = picked_service(&world);
+        let declared = lost_with_key(&world, &store, &router, &[]).await;
+        let signer = declared.unwrap_or_else(|error| panic!("{found}: {error:?}"));
+        let apps = signer.apps().unwrap();
+        assert_eq!(apps.len(), 1, "{found}");
+        assert_eq!(apps[0].app_id, app.keys.app_id_bytes(), "{found}");
+        assert!(apps[0].cert.is_some(), "{found}");
+        let expected = (own_records || backup).then_some("app.example");
+        assert_eq!(apps[0].client_id.as_deref(), expected, "{found}");
+        let backed_up = world.backup();
+        assert_eq!(
+            backed_up.clients().len(),
+            usize::from(expected.is_some()),
+            "{found}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_key_provider_loss_with_nothing_but_the_key() {
     // Service, Homeserver and devices all lost: the first document takes the provider loss's
     // shape, at a generation and a version from the time, never version 1.

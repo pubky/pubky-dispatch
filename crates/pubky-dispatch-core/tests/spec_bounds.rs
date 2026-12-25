@@ -11,8 +11,9 @@ use pubky_dispatch_core::export::MAX_CHUNK_OVERHEAD;
 use pubky_dispatch_core::json::MAX_INT;
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey, ReceiveKey};
 use pubky_dispatch_core::records::{
-    AppCert, AppCertBody, MAX_CAPS, MAX_CERT_BODY_BYTES, MAX_CERT_LIFETIME_MS, MAX_GRANT_PATH,
-    MAX_HANDOVER_ENVELOPES, MAX_RECEIVE_KEY_BODY_BYTES, ReceiveKeyBody, ReceiveKeyRecord, SuiteKey,
+    AppCert, AppCertBody, AppClient, MAX_CAPS, MAX_CERT_BODY_BYTES, MAX_CERT_LIFETIME_MS,
+    MAX_CLIENT_ID_LEN, MAX_GRANT_PATH, MAX_HANDOVER_ENVELOPES, MAX_RECEIVE_KEY_BODY_BYTES,
+    ReceiveKeyBody, ReceiveKeyRecord, SuiteKey,
 };
 use pubky_dispatch_core::scopes::{MAX_SCOPE_PART, MAX_SCOPES, Permission};
 use pubky_dispatch_core::sig::SignedDoc;
@@ -210,9 +211,20 @@ fn test_spec_bounds_handover_state() {
         "including the 45 bytes of `,\"account_created\":\"2026-02-10T00:00:00.000Z\"`, the JSON is at most ",
     );
     assert_eq!(json, identity_doc + certs + revoked + bundle_parts + 477);
+    // `clients`: an entry for each listed app, the commas between them, and the member's own
+    // syntax. A control character is the longest a client ID's byte gets in JSON.
+    let client = AppClient {
+        app_id: [0xff; 16],
+        client_id: "\u{1}".repeat(MAX_CLIENT_ID_LEN),
+    };
+    let client = serde_json::to_vec(&client).unwrap().len();
+    assert_eq!(client, stated("each of the 255 listed apps, of at most "));
+    let clients = 255 * client + 254 + ",\"clients\":[]".len();
+    assert_eq!(clients, stated("control characters each escaped as six: "));
     let largest = json
         + stated("a backup's `prev` (3.13) adds ")
-        + stated("for each of the 255 listed apps, ");
+        + stated("for each of the 255 listed apps, ")
+        + clients;
     assert_eq!(largest, stated("The state is therefore at most "));
     let part = stated("each part fitting one envelope: at most ");
     let parts = largest.div_ceil(part);

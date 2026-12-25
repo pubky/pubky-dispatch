@@ -515,6 +515,7 @@ The [Rust signer example](../crates/pubky-dispatch-signer/examples/approve_app.r
 - [ ] Calls `Signer::apps()` and lists each `AppSummary` with its current standing.
 - [ ] Shows the standing: `AppStanding::Listed`, `AppStanding::Revoking` (with "no longer served" when `at_dispatch` is true), `AppStanding::Removed`.
 - [ ] Detail: the certificate's scopes, Dispatch permissions, `issued_at` and `expires_at`; whether a renewal is open; the protocols that own its scopes and any scope none owns; `distrust_from`; the automatic renewals no record took up; the alerts that name it (`AppSummary::alerts`).
+- [ ] Finds the App IDs of one client, such as those an earlier installation of the same app left behind, by the same `AppSummary::client_id`; `None` on a listed app means that its client isn't known here, as after a recovery without the backup, so the host treats such an app as not known and never as another client's.
 - [ ] For a listed app whose `cert` is `None` (a version adopted from another install), shows its scopes as unknown here.
 - [ ] Offers renew, reduce and revoke on a listed app only; offers `Signer::purge_removed` on a removed one; handles `Refusal::NotRemoved`.
 - [ ] Read-only while the status isn't `SignerStatus::Signing`, but for revoke on a listed app, which stays offered at `SignerStatus::Alarm` (the app is revoked at the Dispatch, its version waits for the alarm) and at `SignerStatus::Recovering` (kept for the new service with `Alert::RevocationPending`).

@@ -36,6 +36,16 @@ pub const MAX_CAPS: usize = 32;
 /// step 3).
 pub const MAX_GRANT_PATH: usize = 255;
 
+/// The longest client ID of an auth request, in bytes of UTF-8: Pubky's own bound (Dispatch
+/// wire 3.9).
+pub const MAX_CLIENT_ID_LEN: usize = 253;
+
+/// Whether `client_id` has a client ID's length: not empty, and at most
+/// [`MAX_CLIENT_ID_LEN`] (Dispatch wire 3.9).
+pub(super) fn is_client_id(client_id: &str) -> bool {
+    (1..=MAX_CLIENT_ID_LEN).contains(&client_id.len())
+}
+
 /// The members of an app request, which refuses any other (Dispatch wire 1.1, 3.9).
 const APP_REQUEST_MEMBERS: [&str; 11] = [
     "v",
@@ -157,8 +167,8 @@ impl AppRequestBody {
     }
 
     /// Check what step 1 of Dispatch wire 3.9 checks of the members: `app_id` derived from
-    /// `signing_key`, a bundle key not of low order, a hand-over key, if any, that isn't of low
-    /// order nor the bundle key, and the scope rule.
+    /// `signing_key`, a bundle key not of low order, the length of `client_id`, a hand-over key,
+    /// if any, that isn't of low order nor the bundle key, and the scope rule.
     ///
     /// # Errors
     ///
@@ -169,6 +179,9 @@ impl AppRequestBody {
         }
         if x25519_low_order(&self.bundle_key) {
             return invalid("Dispatch wire 3.9: bundle_key is an X25519 key of low order");
+        }
+        if !is_client_id(&self.client_id) {
+            return invalid("Dispatch wire 3.9: client_id isn't 1 to 253 bytes long");
         }
         if let Some(handover_key) = &self.handover_key {
             if x25519_low_order(handover_key) {
@@ -684,6 +697,24 @@ mod tests {
             AppRequest::verify(&by_other),
             Err(crate::Error::Signature(_))
         ));
+    }
+
+    #[test]
+    fn test_app_request_client_id_is_1_to_253_bytes() {
+        // Bytes of UTF-8, not characters (Dispatch wire 3.9 step 1).
+        let named = |client_id: String| {
+            let mut auth = auth();
+            auth.client_id = client_id;
+            let request = resign(|v| v["client_id"] = auth.client_id.clone().into(), &app());
+            check(&request, &auth, &doc(false), &[], 32)
+        };
+        let two_bytes = "\u{e9}".repeat(MAX_CLIENT_ID_LEN / 2);
+        for taken in ["a".to_owned(), "a".repeat(253), format!("{two_bytes}a")] {
+            assert!(named(taken.clone()).is_ok(), "{taken}");
+        }
+        for refused in [String::new(), "a".repeat(254), format!("{two_bytes}\u{e9}")] {
+            assert_eq!(step(named(refused.clone())), "1", "{refused}");
+        }
     }
 
     #[test]
