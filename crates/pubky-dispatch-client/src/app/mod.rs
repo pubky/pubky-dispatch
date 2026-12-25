@@ -5669,6 +5669,7 @@ impl App {
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
             self.state = Self::read_state(&self.reader()).await?;
+            self.own_lists = None;
             self.validate_waiting_state()?;
             self.check_saved_records()?;
             self.client = self.own_read_client()?;
