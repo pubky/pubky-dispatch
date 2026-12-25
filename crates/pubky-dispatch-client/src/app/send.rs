@@ -1045,8 +1045,8 @@ pub struct OutboxDelivery {
     /// The host or its protocol holds it back now, so a try would send nothing.
     pub waits: bool,
     /// The recipient's servers gave no answer the message could go by in the last try: they
-    /// can't be reached, the app itself was offline, or its directory named a newer
-    /// `identity.json` at each read.
+    /// can't be reached, the app itself was offline, or each read of its directory was out of
+    /// date when it came, as one that names a newer `identity.json`.
     pub unreached: bool,
 }
 
@@ -1519,7 +1519,9 @@ pub(super) struct Trying {
     /// Whether that version went there.
     own_identity: OwnIdentity,
     /// The directory read for the next seal, until it is used.
-    pub(super) directory: Option<Box<CachedDirectory>>,
+    directory: Option<Box<CachedDirectory>>,
+    /// The directory was read, but it was out of date when it came, and no other is held.
+    unkept: bool,
     /// The times the message was sealed again after `409 stale_key`.
     resealed: usize,
     /// What waits for the recipient's `identity.json` to be read again.
@@ -1560,6 +1562,7 @@ impl Trying {
             at: None,
             own_identity: OwnIdentity::IfOlder,
             directory: None,
+            unkept: false,
             resealed: 0,
             reread: None,
             unreached: false,
@@ -1575,6 +1578,13 @@ impl Trying {
     /// or an append of this try may have been accepted (Dispatch spec 11).
     fn by_deadline(&self) -> bool {
         !self.sets_deadline || self.maybe_accepted
+    }
+
+    /// The recipient's directory was read. `directory` is the one to send by, `None` when it is to
+    /// be read again ([`App::take_directory_read`]).
+    pub(super) fn directory_came(&mut self, directory: Option<CachedDirectory>) {
+        self.unkept = directory.is_none();
+        self.directory = directory.map(Box::new);
     }
 
     /// The recipient's Dispatch answered to the own `identity.json`.
@@ -3737,18 +3747,16 @@ impl App {
             }
             Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
         }
-        // The directory just read isn't of the copy held now, which it may have brought itself:
-        // it is read again, once a lane. A recipient that names a newer document at each read
-        // would keep the app reading, so its messages wait for the next flush.
-        if trying
-            .directory
-            .as_ref()
-            .is_some_and(|read| !read.is_under(&doc))
-        {
+        // The directory just read isn't of the copy held now, which it may have brought itself, or
+        // it was out of date already when it came: it is read again, once a lane. A recipient that
+        // names a newer document at each read would keep the app reading, so its messages wait for
+        // the next flush.
+        let read = trying.directory.as_ref();
+        if std::mem::take(&mut trying.unkept) || read.is_some_and(|read| !read.is_under(&doc)) {
             trying.directory = None;
             if std::mem::replace(&mut lane.reread, true) {
-                let why = "Dispatch spec 8.1: the recipient's directory names a newer identity.json \
-                           at each read";
+                let why = "Dispatch spec 8.1: each read of the recipient's directory was out of \
+                           date when it came";
                 lane.silent = Some(why.to_owned());
                 trying.unreached = true;
                 return Ok(Tried::Queued(why.to_owned()));
@@ -4358,11 +4366,8 @@ impl App {
         to: &[u8; 32],
         answer: &AppendAnswer,
     ) -> Result<(), AppError> {
-        if let Some(cached) = self.cached_directory(to).await?
-            && answer.directory_version > cached.directory_version
-        {
-            self.mark_directory_stale(to).await?;
-        }
+        self.see_directory_version(to, answer.directory_version)
+            .await?;
         // Delivered again whenever the Dispatch shows an older version (Dispatch spec 6.1), once
         // the messages to it went; a failure leaves it to the next send.
         if self.owes_identity(to).await? {
