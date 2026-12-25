@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use super::*;
-use crate::app::records::{HeldRecord, collection_prefix, previous, record_key_of};
+use crate::app::records::{HeldRecord, LIST_DUE, collection_prefix, previous, record_key_of};
 use crate::app::state::SCAN_PAGE;
 use crate::app::uploaded::divergent_key;
 use crate::error::StoreError;
@@ -757,5 +757,69 @@ async fn test_records_needing_care_followed_write_until_one_is_taken() {
         assert_eq!(held.content == RecordContent::Deleted, deleted);
         assert!(!held.flagged);
         assert!(needing_care(&phone, &items()).await.is_empty());
+    }
+}
+
+/// A collection that an update of the app adds isn't taken for an empty one: the app hadn't listed
+/// it, and had passed its writes in the feed. The next read lists it, once.
+#[tokio::test]
+async fn test_collection_registered_later_is_listed() {
+    let s = Setup::new();
+    *s.protocol.collections.lock().unwrap() = Some(vec![many(1)]);
+    let mut creator = s.join("creator").await;
+    let keys = fill(&mut creator, &many(1), 2, 0).await;
+    let store = Arc::new(MemoryStore::new());
+    let mut wallet = wallet_on(&s, store.clone(), vec![many(0)]).await;
+    wallet.receive(None).await.unwrap();
+    let me = wallet.app_id();
+    drop(wallet);
+
+    *s.protocol.collections.lock().unwrap() = Some(vec![many(0), many(1)]);
+    let mut wallet = load_on(&s, store.clone(), me).await;
+    let report = wallet.receive(None).await.unwrap();
+    let current = wallet.current_collection(&many(1), &report).await.unwrap();
+    let current = current.unwrap();
+    assert_eq!(current.live.len(), 2);
+    assert!(current.uncertain_keys.is_empty());
+    assert_eq!(keys_of(&wallet, &many(1)).await, keys);
+
+    drop(wallet);
+    let wallet = load_on(&s, store, me).await;
+    assert!(!wallet.reader().exists(LIST_DUE).await.unwrap());
+}
+
+/// Policies that an update of the app adds to a collection it had aren't taken for ones without
+/// records: a policy beside the fixed one, or a wider family. The next read lists them.
+#[tokio::test]
+async fn test_policies_registered_later_are_listed() {
+    let family = Collection::with_sub_scopes(&items().name, items().policy);
+    let sub = family.sub_scope("b").unwrap();
+    for wider in [vec![items(), sub.clone()], vec![family]] {
+        let s = Setup::new();
+        *s.protocol.collections.lock().unwrap() = Some(wider.clone());
+        let mut creator = s.join("creator").await;
+        let mut keys = fill(&mut creator, &items(), 1, 0).await;
+        let added = fill(&mut creator, &sub, 1, 0).await[0];
+        let store = Arc::new(MemoryStore::new());
+        let mut wallet = wallet_on(&s, store.clone(), vec![items()]).await;
+        wallet.receive(None).await.unwrap();
+        assert_eq!(keys_of(&wallet, &items()).await, keys);
+        let me = wallet.app_id();
+        drop(wallet);
+
+        *s.protocol.collections.lock().unwrap() = Some(wider.clone());
+        let mut wallet = load_on(&s, store, me).await;
+        let report = wallet.receive(None).await.unwrap();
+        let asked = wider.last().unwrap();
+        let current = wallet.current_collection(asked, &report).await.unwrap();
+        let current = current.unwrap();
+        assert!(
+            current.live.iter().any(|record| record.key == added),
+            "{wider:?}: {current:?}"
+        );
+        assert!(current.uncertain_keys.is_empty());
+        keys.push(added);
+        keys.sort_by_key(|key| pubky_dispatch_core::enc::b64(key));
+        assert_eq!(keys_of(&wallet, &items()).await, keys);
     }
 }

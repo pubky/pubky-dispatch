@@ -2,7 +2,9 @@
 
 use super::*;
 use crate::app::admission::LISTS_AT;
+use crate::app::claims::STUB_SEEN;
 use crate::app::feed::DENY_GAP;
+use crate::store::{Fault as StoreFault, FaultStore};
 use crate::transport::{MockTransport, Transport};
 
 const X: [u8; 32] = [47; 32];
@@ -149,6 +151,34 @@ async fn test_own_list_read_app_loaded_again_reads_the_lists_again() {
     read(&mut c.app, 1).await;
     assert_eq!(c.lists_read(), before + 2);
     c.assert_told(&[X, Y]).await;
+}
+
+#[tokio::test]
+async fn test_own_list_read_app_reloaded_after_a_failed_save_reads_the_lists_again() {
+    for fails in [true, false] {
+        let mut c = Box::pin(OwnRead::new()).await;
+        let store = Arc::new(FaultStore::new(c.pair.store.clone(), StoreFault::None));
+        let env = c.pair.w.signer.env_with(
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            Arc::clone(&c.transport) as Arc<dyn Transport>,
+        );
+        c.app = App::load(env, c.pair.set(), World::config(), c.app.app_id())
+            .await
+            .unwrap();
+        read(&mut c.app, 1).await;
+        let before = c.lists_read();
+        c.app.allow_list().await.unwrap();
+        if fails {
+            store.fail_put_once(STUB_SEEN.as_bytes());
+        }
+        let mut tx = c.app.tx().unwrap();
+        tx.put(STUB_SEEN, &()).unwrap();
+        assert_eq!(c.app.commit(tx).await.is_err(), fails);
+        assert_eq!(c.app.reload, fails);
+        read(&mut c.app, 1).await;
+        assert_eq!(c.lists_read(), before + 1 + usize::from(fails));
+        c.assert_told(&[X]).await;
+    }
 }
 
 #[tokio::test]

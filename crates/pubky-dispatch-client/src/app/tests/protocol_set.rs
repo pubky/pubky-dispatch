@@ -23,6 +23,7 @@ use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
 use super::*;
+use crate::app::records::{LIST_DUE, ListDue};
 use crate::app::{
     AppBackup, AppError, AppEvent, CertificateRefusal, Delivery, MAX_STEP_LOCAL_BYTES, Need,
     OpBatch, OutgoingMessage, ProtocolLayer, ProtocolSet, Refusal, RestoreContext, StoreFailure,
@@ -1243,6 +1244,189 @@ async fn test_protocol_set_load_refuses_another_set_and_writes_nothing() {
     App::load(p.env(), reordered, World::config(), id)
         .await
         .unwrap();
+}
+
+/// A load owes a listing to each protocol with a collection that is new to the app, and to no other.
+/// A store that doesn't say which collections it had owes one to every protocol, once.
+#[tokio::test]
+async fn test_protocol_set_load_owes_a_listing_of_new_collections() {
+    let with = |name: &str, collections: &[&str]| {
+        let policy = pubky_dispatch_core::ident::Policy::new(name, &[name]);
+        let new = |collection: &&str| crate::app::Collection::new(collection, policy.clone());
+        Named {
+            collections: collections.iter().map(new).collect(),
+            ..named(name)
+        }
+    };
+    let p = Pair::with(with("tasks", &["tasks.a"]), with("chat", &["chat.a"]));
+    let mut app = p.join().await;
+    app.receive(None).await.unwrap();
+    let id = app.app_id();
+    let owed = async |app: &App| -> Vec<String> {
+        let due: Option<ListDue> = app.reader().get(LIST_DUE).await.unwrap();
+        let due = due.unwrap_or_default();
+        assert!(due.to.iter().all(|(_, at)| at.is_none()));
+        due.to.into_iter().map(|(name, _)| name).collect()
+    };
+    assert!(owed(&app).await.is_empty());
+    drop(app);
+    assert!(owed(&p.load(id).await.unwrap()).await.is_empty());
+
+    let updated = Pair {
+        chat: Arc::new(with("chat", &["chat.a", "chat.b"])),
+        ..p
+    };
+    let mut app = updated.load(id).await.unwrap();
+    assert_eq!(owed(&app).await, ["chat"]);
+    app.receive(None).await.unwrap();
+    assert!(owed(&app).await.is_empty());
+
+    let mut tx = app.tx().unwrap();
+    tx.delete(crate::app::state::key::COLLECTIONS).unwrap();
+    app.commit(tx).await.unwrap();
+    drop(app);
+    let mut app = updated.load(id).await.unwrap();
+    let mut both = owed(&app).await;
+    both.sort();
+    assert_eq!(both, ["chat", "tasks"]);
+    app.receive(None).await.unwrap();
+    drop(app);
+    assert!(owed(&updated.load(id).await.unwrap()).await.is_empty());
+}
+
+/// A collection named `name` whose records are read and written with `scope`.
+fn scoped(name: &str, scope: &str) -> crate::app::Collection {
+    crate::app::Collection::new(
+        name,
+        pubky_dispatch_core::ident::Policy::new(scope, &[scope]),
+    )
+}
+
+/// A listing that waits for a feed item is owed outside the feed once a load finds a new
+/// collection: the next read makes it before the calls kept from before that item.
+#[tokio::test]
+async fn test_protocol_set_load_raises_a_listing_that_waits_for_a_feed_item() {
+    let chat = |collections: &[&str]| Named {
+        failing_missed: Mutex::new(u32::MAX),
+        collections: collections.iter().map(|c| scoped(c, "chat")).collect(),
+        ..named("chat")
+    };
+    let p = Pair::with(named("tasks"), chat(&["chat.a"]));
+    let updated = Arc::new(chat(&["chat.a", "chat.b"]));
+    let set = ProtocolSet::new(vec![
+        Arc::clone(&p.tasks) as Arc<dyn Protocol>,
+        Arc::clone(&updated) as Arc<dyn Protocol>,
+    ])
+    .unwrap();
+    let phone_env =
+        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>);
+    let request = p.approve("phone", &[]);
+    let mut phone = App::join(phone_env, set, World::config(), request)
+        .await
+        .unwrap();
+    let mut app = p.join().await;
+    let id = app.app_id();
+    read(&mut app, 1).await;
+    let target = crate::app::RecordTarget::new(scoped("chat.b", "chat"), b"k");
+    phone.put_record(&target, b"{}", vec![]).await.unwrap();
+    // `chat` fails the first missed item, so the listing the second one owes it waits.
+    let now = p.w.clock.now_ms();
+    p.w.dispatch.push_missed(1, now, now);
+    read(&mut app, 1).await;
+    let second = p.w.dispatch.push_missed(1, now, now);
+    read(&mut app, 1).await;
+    let owed = async |app: &App| -> Option<Option<(u64, u64)>> {
+        let due: Option<ListDue> = app.reader().get(LIST_DUE).await.unwrap();
+        due.unwrap_or_default().at("chat")
+    };
+    let place = (app.cursor().generation, second);
+    assert_eq!(owed(&app).await, Some(Some(place)));
+    let calls = app.owed_protocol_calls().await.unwrap();
+    assert!(calls > 0);
+    drop(app);
+
+    let p = Pair { chat: updated, ..p };
+    let mut app = p.load(id).await.unwrap();
+    assert_eq!(owed(&app).await, Some(None));
+    read(&mut app, 1).await;
+    assert_eq!(owed(&app).await, None);
+    assert_eq!(app.records_of("chat.b").await.unwrap().len(), 1);
+    assert_eq!(app.owed_protocol_calls().await.unwrap(), calls);
+}
+
+/// A load owes a listing for a policy or a policy family that a collection gains under its name,
+/// and none for the same policies or for one it loses.
+#[tokio::test]
+async fn test_protocol_set_load_owes_a_listing_of_gained_policies() {
+    let fixed = scoped("chat.a", "chat");
+    let sub = scoped("chat.a", "chat:b");
+    let family = crate::app::Collection::with_sub_scopes("chat.a", fixed.policy.clone());
+    let with = |collections: &[&crate::app::Collection]| Named {
+        collections: collections.iter().map(|c| (*c).clone()).collect(),
+        ..named("chat")
+    };
+    let mut p = Pair::with(named("tasks"), with(&[&fixed]));
+    let mut app = p.join().await;
+    let id = app.app_id();
+    app.receive(None).await.unwrap();
+    drop(app);
+    for (case, collections, owes) in [
+        ("the same", vec![&fixed], false),
+        ("a gained policy", vec![&fixed, &sub], true),
+        ("the same in another order", vec![&sub, &fixed], false),
+        ("a lost policy", vec![&fixed], false),
+        ("a policy gained again", vec![&fixed, &sub], true),
+        ("a widened family", vec![&family], true),
+        ("the same family", vec![&family], false),
+    ] {
+        p.chat = Arc::new(with(&collections));
+        let mut app = p.load(id).await.unwrap();
+        let due: Option<ListDue> = app.reader().get(LIST_DUE).await.unwrap();
+        let expected = owes.then(|| vec![("chat".to_owned(), None)]);
+        assert_eq!(due.map(|due| due.to), expected, "{case}");
+        app.receive(None).await.unwrap();
+        assert!(!app.listing_owed().await.unwrap(), "{case}");
+    }
+}
+
+/// A row of the registered collections that doesn't read fails the load.
+#[tokio::test]
+async fn test_protocol_set_load_refuses_a_malformed_row_of_collections() {
+    let p = Pair::with(
+        named("tasks"),
+        Named {
+            collections: vec![scoped("chat.a", "chat")],
+            ..named("chat")
+        },
+    );
+    let app = p.join().await;
+    let id = app.app_id();
+    let row = crate::app::state::key::COLLECTIONS;
+    let kept: serde_json::Value = app.reader().get(row).await.unwrap().unwrap();
+    drop(app);
+    for (member, bad) in [
+        ("name", json!(1)),
+        ("family", json!("Every")),
+        ("policy", json!("AAAA")),
+    ] {
+        let mut changed = kept.clone();
+        changed[0][member] = bad;
+        let mut batch = crate::store::WriteBatch::new();
+        batch
+            .put(
+                &crate::store::client_namespace(&id),
+                row.as_bytes().to_vec(),
+                crate::app::state::encode(&changed).unwrap(),
+            )
+            .unwrap();
+        p.store.commit(batch).unwrap();
+        let loaded = p.load(id).await.map(|app| app.app_id());
+        assert_eq!(
+            loaded,
+            Err(AppError::Store(StoreError::Corrupt)),
+            "{member}"
+        );
+    }
 }
 
 #[tokio::test]

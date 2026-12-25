@@ -1482,7 +1482,7 @@ impl App {
             tx.put(key::DEVICE, &app.state.device)?;
             tx.put(key::CURSOR, &app.state.cursor)?;
             tx.put(key::JOIN, &app.state.join)?;
-            records::owe_listing(&mut tx, &app.protocols.names())?;
+            records::owe_first_listing(&mut tx, &app.protocols)?;
             tx.put(key::DUTY_EPOCH, &app.state.duty_epoch)?;
             tx.commit(&app.env.store).await?;
             app.finish_join().await?;
@@ -1681,6 +1681,7 @@ impl App {
             // What an earlier run kept unsigned is that run's: held aside, and told.
             app.hold_earlier_record_edits().await?;
             app.retell_base_unread().await?;
+            app.owe_new_collections().await?;
             app.await_waiting_senders().await?;
             Ok(app)
         })
@@ -3891,7 +3892,7 @@ impl App {
                         record.at_ms,
                     )?;
                 }
-                records::owe_listing(&mut tx, &protocols_names)?;
+                records::owe_first_listing(&mut tx, &app.protocols)?;
                 // The backup named in the commit that restores it, so the same one restored
                 // again finds it done (Dispatch spec 12.4).
                 tx.put(
@@ -5669,6 +5670,7 @@ impl App {
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
             self.state = Self::read_state(&self.reader()).await?;
+            self.own_lists = None;
             self.validate_waiting_state()?;
             self.check_saved_records()?;
             self.client = self.own_read_client()?;
