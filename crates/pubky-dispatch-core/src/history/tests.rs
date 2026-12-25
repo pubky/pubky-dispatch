@@ -267,6 +267,11 @@ fn test_history_file_refuses_a_broken_one() {
             .add("tasks.open", [1; 32], b"[]")
             .is_err()
     );
+    // A file would give the value back without the space.
+    for spaced in [" {}", "{}\n"] {
+        let added = HistoryFile::default().add("tasks.open", [1; 32], spaced.as_bytes());
+        assert!(added.is_err());
+    }
     assert!(matches!(file(2, &[one]), Err(Error::LaterVersion(_))));
 }
 

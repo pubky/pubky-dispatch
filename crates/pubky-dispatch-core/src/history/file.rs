@@ -96,13 +96,18 @@ impl HistoryFile {
     /// # Errors
     ///
     /// [`Error::Invalid`] for an empty collection name, a value that isn't an object in strict
-    /// JSON (Dispatch wire 1.1), or a record the file holds already.
+    /// JSON (Dispatch wire 1.1) or has space around it, which the file wouldn't give back, or a
+    /// record the file holds already.
     pub fn add(&mut self, collection: &str, key: [u8; 32], value: &[u8]) -> Result<bool> {
         check_json(value)?;
-        let value = std::str::from_utf8(value)
+        let held = value;
+        let value = std::str::from_utf8(held)
             .ok()
             .and_then(|text| RawValue::from_string(text.to_owned()).ok())
             .ok_or_else(|| Error::Invalid("Dispatch wire 1.1: a value that isn't JSON".into()))?;
+        if value.get().as_bytes() != held {
+            return invalid("Dispatch wire 3.14: a value with space around it");
+        }
         let Err(at) = self.records.binary_search_by_key(&key, |record| record.key) else {
             return invalid("Dispatch wire 3.14: a file holds a record once");
         };

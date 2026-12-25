@@ -43,6 +43,8 @@ pub struct HistoryRun {
     out: bool,
     /// Whether the run is over: the Homeserver or the Dispatch failed, or nothing is left.
     ended: bool,
+    /// The provider's generation when the run began.
+    generation: u64,
     /// The histories still to go through, found when the run began.
     places: Option<VecDeque<Place>>,
     /// What the run knows of the first of them.
@@ -218,8 +220,8 @@ enum Outcome {
     Read(StoredKind, Vec<([u8; 32], FileRead)>),
     /// The identity's current Homeserver gives back what was written.
     Written(Box<NewIndex>),
-    /// The files to delete are gone.
-    Removed,
+    /// The files at these paths are gone.
+    Removed(Vec<String>),
     /// The Homeserver failed, or isn't the identity's any more.
     Failed(TransportError),
 }
@@ -273,10 +275,10 @@ async fn remove(
     paths: Vec<String>,
 ) -> Result<Outcome, TransportError> {
     current(homeserver, identity).await?;
-    for path in paths {
-        homeserver.delete(identity, path).await?;
+    for path in &paths {
+        homeserver.delete(identity, path.clone()).await?;
     }
-    Ok(Outcome::Removed)
+    Ok(Outcome::Removed(paths))
 }
 
 /// Write the history file, the pages, then the root that names them, and read everything back:
@@ -365,10 +367,11 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            if run.out || run.ended || !self.begins(run) {
+            if run.out || run.ended || !self.begins(run) || self.outlived_provider(run) {
                 return Ok(None);
             }
             if run.places.is_none() {
+                run.generation = self.state.meta.generation;
                 run.places = Some(self.history_places().await?);
             }
             while let Some(place) = run
@@ -417,7 +420,7 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            if !std::mem::take(&mut run.out) || !self.begins(run) {
+            if !std::mem::take(&mut run.out) || !self.begins(run) || self.outlived_provider(run) {
                 return Ok(());
             }
             let taken = self.take_history_answer(run, answer).await;
@@ -433,6 +436,17 @@ impl App {
     fn end(&mut self, run: &mut HistoryRun) {
         run.ended = true;
         self.history_run = Weak::new();
+    }
+
+    /// End `run` where the provider changed since it began: whether it did. After a loss a root the
+    /// run listed, joined or wrote doesn't stand for those the lost service alone knew of (Dispatch
+    /// spec 10.4 "After a provider loss"), so the next run begins anew.
+    fn outlived_provider(&mut self, run: &mut HistoryRun) -> bool {
+        let outlived = run.places.is_some() && run.generation != self.state.meta.generation;
+        if outlived {
+            self.end(run);
+        }
+        outlived
     }
 
     /// Whether `run` is this app's one run now: it began, or no other that did is under way.
@@ -947,7 +961,7 @@ impl App {
                     }
                 }
             }
-            Outcome::Removed => self.drop_note(&place).await?,
+            Outcome::Removed(paths) => self.note_removed(&place, &paths).await?,
             Outcome::Failed(error) => stop(run, &error),
         }
         Ok(())

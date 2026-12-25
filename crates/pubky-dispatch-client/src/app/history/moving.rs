@@ -19,10 +19,10 @@ use super::super::{
     App, AppError, Batch, CLOCK_TOLERANCE_MS, DAY_MS, OpBatch, RecordContent, SharedRecord,
     server_time_in,
 };
-use super::Place;
 use super::index::{KeptIndex, is_trusted, pointer};
 use super::look_up::READS_AT_ONCE;
 use super::run::{At, NewIndex, Plan, Step, Work};
+use super::{Place, store_corrupt};
 use crate::error::ClientError;
 
 /// How long after its last write, and after it was over, a record moves at the earliest: the 30
@@ -123,12 +123,19 @@ struct Note {
     /// The history file.
     #[serde(with = "serde_b64")]
     file: [u8; 32],
-    /// The paths of the root and the pages that the index with this file takes the place of. They
-    /// go once an index names the file, as do those in `own` that it doesn't name itself.
+    /// The paths of the root and the pages that the index with this file takes the place of.
     replaced: Vec<String>,
     /// The paths of the roots and the pages this app wrote to name the file. More than one root is
     /// there after another app wrote the history record first.
     own: Vec<String>,
+}
+
+/// Whether `path` is that of a root or a page of `place`. Nothing else is ever removed.
+fn is_index_path(place: &Place, path: &str) -> bool {
+    [StoredKind::Root, StoredKind::Page].iter().any(|kind| {
+        path.strip_prefix(&kind.folder(&place.folder))
+            .is_some_and(|name| unb64_array::<32>(name).is_ok())
+    })
 }
 
 fn note_key(place: &Place) -> String {
@@ -488,7 +495,7 @@ impl App {
             let pages = pages.filter(|page| !new.root.1.pages().contains(page));
             index_paths(place, &index.name, pages)
         });
-        let noted = self.reader().get::<Note>(&note_key(place)).await?;
+        let noted = self.note(place).await?;
         let mut own = noted.map_or_else(Vec::new, |note| {
             if note.file == file.name {
                 note.own
@@ -560,50 +567,75 @@ impl App {
         }
     }
 
-    /// Go on from what an earlier write noted. Once an index names the file, the roots and pages
-    /// in the note go that it doesn't name. A file that none names, since the app stopped before
-    /// its history record was accepted, is read, to be listed next.
+    /// Go on from what an earlier write noted: first the roots and pages in the note go that the
+    /// current index doesn't name, so that runs that don't get through leave no more behind than
+    /// one does. A file that no index lists, since the app stopped before its history record was
+    /// accepted, is read then, to be listed next.
     async fn go_on_from_note(
         &mut self,
         place: &Place,
         index: Option<&KeptIndex>,
         at: &mut At,
     ) -> Result<Option<Step>, AppError> {
-        let Some(note) = self.reader().get::<Note>(&note_key(place)).await? else {
+        let Some(note) = self.note(place).await? else {
             return Ok(None);
         };
-        // The batch that names it may still be answered.
+        // The batch that names the file may still be answered.
         if self.keys_in_kept_batches().await?.contains(&place.key) {
             return Ok(Some(Step::Done));
         }
-        if let Some(index) = index.filter(|index| index.lists(&note.file)) {
-            let root = index.index.root();
-            let current = index_paths(place, &index.name, root.pages());
-            let paths = note.replaced.into_iter().chain(note.own);
-            let left: Vec<_> = paths.filter(|path| !current.contains(path)).collect();
-            if !left.is_empty() {
-                // One that another app has joined since names some of them again.
-                return Ok(Some(match self.read_again(place).await? {
-                    Step::Done => Step::Task(Work::Remove(left)),
-                    step => step,
-                }));
-            }
-        } else if at.moving.noted != Some(note.file) {
-            at.moving.noted = Some(note.file);
-            return Ok(Some(Step::Task(Work::Read(
-                StoredKind::File,
-                vec![note.file],
-            ))));
+        let current = index.map_or_else(Vec::new, |index| {
+            index_paths(place, &index.name, index.index.root().pages())
+        });
+        let paths = note.replaced.into_iter().chain(note.own);
+        let left: Vec<_> = paths.filter(|path| !current.contains(path)).collect();
+        if !left.is_empty() {
+            // Another app may have named or joined some of them since.
+            return Ok(Some(match self.read_again(place).await? {
+                Step::Done => Step::Task(Work::Remove(left)),
+                step => step,
+            }));
         }
-        // Nothing to remove, or the file isn't there: the app stopped before it was written.
-        self.drop_note(place).await?;
+        if !index.is_some_and(|index| index.lists(&note.file)) && at.moving.noted != Some(note.file)
+        {
+            at.moving.noted = Some(note.file);
+            let file = vec![note.file];
+            return Ok(Some(Step::Task(Work::Read(StoredKind::File, file))));
+        }
+        // The file is listed, or it isn't there: the app stopped before it was written.
+        let mut tx = self.tx()?;
+        tx.delete(&note_key(place))?;
+        self.commit(tx).await?;
         Ok(None)
     }
 
-    /// The files of the note are gone, and it goes too.
-    pub(super) async fn drop_note(&mut self, place: &Place) -> Result<(), AppError> {
+    /// What this app noted for `place`.
+    async fn note(&self, place: &Place) -> Result<Option<Note>, AppError> {
+        let note = self.reader().get::<Note>(&note_key(place)).await?;
+        if let Some(Note { replaced, own, .. }) = &note
+            && !replaced
+                .iter()
+                .chain(own)
+                .all(|path| is_index_path(place, path))
+        {
+            return Err(store_corrupt());
+        }
+        Ok(note)
+    }
+
+    /// The files at `paths`, which the note named, are gone.
+    pub(super) async fn note_removed(
+        &mut self,
+        place: &Place,
+        paths: &[String],
+    ) -> Result<(), AppError> {
+        let Some(mut note) = self.note(place).await? else {
+            return Ok(());
+        };
+        note.replaced.retain(|path| !paths.contains(path));
+        note.own.retain(|path| !paths.contains(path));
         let mut tx = self.tx()?;
-        tx.delete(&note_key(place))?;
+        tx.put(&note_key(place), &note)?;
         self.commit(tx).await
     }
 }

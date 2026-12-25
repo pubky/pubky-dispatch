@@ -330,7 +330,7 @@ while let Some(task) = app.next_history_task(&mut run).await? {
 }
 ```
 
-It reads a changed index, joins the indexes after a provider loss, and lets go of each copy that a history file accounts for. With nothing to do it makes no request. No user call needs to wait for it: until it has run, `App::moved` can answer `CantTell`. An app has one run at a time. A run that a Homeserver failure ends, or that is dropped, loses nothing, and the next one goes on.
+It reads a changed index, joins the indexes after a provider loss, and lets go of each copy that a history file accounts for. With nothing to do it makes no request. No user call needs to wait for it: until it has run, `App::moved` can answer `CantTell`. An app has one run at a time. A run that a Homeserver failure or a change of the provider ends, or that is dropped, loses nothing, and the next one goes on.
 
 `HistoryRun::moving` does the same and then moves the records the protocol is done with. Give it a `Finished` for each: the key and version as `shared_record` shows them, and since when the record is over. The client moves a record once 30 days and 10 minutes have passed since then and since its last write, by the service's clock. It writes one full file at a time, so records that don't fill one stay at the Dispatch. It leaves a record that was written since, has something open about it (`doubtful`, `flagged`, `not_taken`, `divergent`), or that a kept batch writes. Each record it deletes is in a file it has read back from the identity's current Homeserver. An app that may not write the history record or delete the records moves nothing. Where the Homeserver lost a part of the index, the run first lists again what is still there.
 

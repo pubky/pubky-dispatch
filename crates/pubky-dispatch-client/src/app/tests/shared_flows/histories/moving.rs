@@ -9,33 +9,46 @@ use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
 /// The 30 days a kept batch may be sent again in, and the clock tolerance twice.
-const MOVE_AFTER: u64 = 30 * DAY_MS + 2 * CLOCK_TOLERANCE_MS;
+pub(super) const MOVE_AFTER: u64 = 30 * DAY_MS + 2 * CLOCK_TOLERANCE_MS;
 
 /// More than fit two history files, by natural key.
-const RECORDS: [&str; 10] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"];
+pub(super) const RECORDS: [&str; 10] = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"];
 
 /// A value of which four fill a history file.
-fn big(id: &str) -> Vec<u8> {
+pub(super) fn big(id: &str) -> Vec<u8> {
     value(&[id, &"x".repeat(60_000)])
 }
 
 async fn put(s: &Setup, app: &mut App, natural: &str) {
-    app.put_record(&s.target(natural), &big(natural), vec![])
+    put_value(s, app, natural, &big(natural)).await;
+}
+
+pub(super) async fn put_value(s: &Setup, app: &mut App, natural: &str, value: &[u8]) {
+    app.put_record(&s.target(natural), value, vec![])
         .await
         .unwrap();
     // The next one is later by the service's clock.
     s.w.clock.advance_ms(1);
 }
 
-async fn held(s: &Setup, app: &App, natural: &str) -> Option<SharedRecord> {
+pub(super) async fn held(s: &Setup, app: &App, natural: &str) -> Option<SharedRecord> {
     let key = app.record_key(&s.target(natural)).unwrap();
     app.shared_record(&key).await.unwrap()
 }
 
-/// These records at the versions the app holds, over since `since_ms`.
+/// [`RECORDS`] at the versions the app holds, over since `since_ms`.
 pub(super) async fn finished_since(s: &Setup, app: &App, since_ms: u64) -> Vec<Finished> {
+    finished_of(s, app, &RECORDS, since_ms).await
+}
+
+pub(super) async fn finished_of(
+    s: &Setup,
+    app: &App,
+    records: &[&str],
+    since_ms: u64,
+) -> Vec<Finished> {
     let mut finished = Vec::new();
-    for natural in RECORDS {
+    for natural in records {
         if let Some(record) = held(s, app, natural).await {
             finished.push(Finished {
                 key: record.key,
@@ -68,21 +81,31 @@ pub(super) fn paths(s: &Setup, kind: StoredKind) -> Vec<String> {
 /// index lists: those it found in a file.
 pub(super) async fn found_in_files(s: &Setup, name: &str) -> BTreeSet<&'static str> {
     let mut app = joined(s, name).await;
+    found_by(s, &mut app, &RECORDS, big).await
+}
+
+/// As [`found_in_files`], for `app` and the records whose values `value` makes.
+pub(super) async fn found_by(
+    s: &Setup,
+    app: &mut App,
+    records: &[&'static str],
+    value: fn(&str) -> Vec<u8>,
+) -> BTreeSet<&'static str> {
     app.list_collection(&items()).await.unwrap();
     app.read_record(&history()).await.unwrap();
-    background(s, &mut app).await;
+    background(s, app).await;
     let mut filed = BTreeSet::new();
-    for natural in RECORDS {
-        if live_at_dispatch(s, &app, natural) {
-            let record = held(s, &app, natural).await.unwrap();
-            assert_eq!(record.content.value(), Some(big(natural).as_slice()));
+    for natural in records.iter().copied() {
+        if live_at_dispatch(s, app, natural) {
+            let record = held(s, app, natural).await.unwrap();
+            assert_eq!(record.content.value(), Some(value(natural).as_slice()));
         } else {
-            let found = look_up(s, &app, &[natural]).await;
+            let found = look_up(s, app, &[natural]).await;
             let [Found::Values(values)] = &found[..] else {
                 panic!("{natural}: {found:?}");
             };
             // Two apps that moved at once can each have written a file with it.
-            assert!(!values.is_empty() && values.iter().all(|v| *v == big(natural)));
+            assert!(!values.is_empty() && values.iter().all(|v| *v == value(natural)));
             filed.insert(natural);
         }
     }
@@ -90,7 +113,7 @@ pub(super) async fn found_in_files(s: &Setup, name: &str) -> BTreeSet<&'static s
 }
 
 /// Nothing is left at the Homeserver but one index and the files it lists.
-fn assert_no_left_overs(s: &Setup, files: usize) {
+pub(super) fn assert_no_left_overs(s: &Setup, files: usize) {
     assert_eq!(paths(s, StoredKind::Root).len(), 1);
     assert_eq!(paths(s, StoredKind::Page).len(), 1);
     assert_eq!(paths(s, StoredKind::File).len(), files);
@@ -109,7 +132,7 @@ pub(super) async fn with_finished_records() -> (Setup, App) {
 }
 
 /// The app again, as after its process ended.
-async fn load(s: &Setup, app: App) -> App {
+pub(super) async fn load(s: &Setup, app: App) -> App {
     let id = app.app_id();
     drop(app);
     App::load(s.env(), s.protocol.clone(), World::config(), id)
@@ -317,20 +340,22 @@ async fn test_history_moves_only_what_the_app_may_delete_and_list() {
     }
 }
 
-/// The user's Homeserver, which stops answering after so many writes and deletes, or gives back
-/// other bytes than were written.
-struct Failing<'a> {
+/// The user's Homeserver, which stops answering after so many writes and deletes, refuses to take
+/// files of a kind, or gives back other bytes than were written.
+pub(super) struct Failing<'a> {
     inner: &'a TestHomeserver,
-    left: std::sync::atomic::AtomicUsize,
+    pub(super) left: std::sync::atomic::AtomicUsize,
     changes: Option<StoredKind>,
+    pub(super) refuses: Option<(StoredKind, TransportError)>,
 }
 
 impl<'a> Failing<'a> {
-    fn after(inner: &'a TestHomeserver, writes: usize) -> Self {
+    pub(super) fn after(inner: &'a TestHomeserver, writes: usize) -> Self {
         Self {
             inner,
             left: std::sync::atomic::AtomicUsize::new(writes),
             changes: None,
+            refuses: None,
         }
     }
 
@@ -378,6 +403,12 @@ impl HomeserverWriter for Failing<'_> {
         path: String,
         bytes: Vec<u8>,
     ) -> BoxFuture<'_, Result<(), TransportError>> {
+        if let Some((kind, error)) = &self.refuses
+            && path.starts_with(&kind.folder(FOLDER))
+        {
+            let error = error.clone();
+            return Box::pin(async { Err(error) });
+        }
         if self.goes_on() {
             HomeserverWriter::put(self.inner, identity, path, bytes)
         } else {

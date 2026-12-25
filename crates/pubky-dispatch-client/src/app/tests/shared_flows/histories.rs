@@ -20,6 +20,7 @@ use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
 mod earlier;
+mod interrupted;
 mod lost;
 mod moving;
 
