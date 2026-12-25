@@ -22,6 +22,7 @@
 //! app qualifies every write where it enters, so one protocol's writes, a
 //! `DeletePrefix` of everything included, never reach another's state.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use pubky_dispatch_core::ident::Policy;
@@ -34,7 +35,7 @@ use pubky_dispatch_core::scopes::{is_protocol_name, owns_root};
 use super::error::{AppError, Refusal};
 use super::events::CertificateRefusal;
 use super::protocol::{LocalWrite, OpaqueRule, Protocol, ReceivedMessage, WriteBase};
-use super::records::Collection;
+use super::records::{Collection, CollectionPolicies};
 
 /// The protocols an app runs, in the order the host registers them, each under its
 /// [`Protocol::name`]. [`super::App::join`], [`super::App::load`] and
@@ -365,6 +366,14 @@ impl ProtocolSet {
     pub(crate) fn has_history(&self, collection: &str, policy: &Policy) -> bool {
         self.of_collection(collection)
             .is_some_and(|r| r.protocol.history_of(collection, policy).is_some())
+    }
+
+    /// The policies registered under each collection name.
+    pub(crate) fn collection_policies(&self) -> Result<BTreeSet<CollectionPolicies>, AppError> {
+        self.collections()
+            .iter()
+            .map(Collection::policies)
+            .collect()
     }
 
     /// Refuse a local delete in a collection whose protocol forbids it, or whose records leave

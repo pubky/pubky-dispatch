@@ -125,6 +125,7 @@ fn stage_covered(mut files: Files) -> (Files, Places) {
     let ids = super::identifiers::identifier_cases(&keys);
     super::encoding::test_vectors_encoding();
     super::sealed::test_vectors_sealed();
+    super::history::test_vectors_history();
     let docs = super::documents::issue_documents();
     let (handover, bundle) = super::envelopes::envelope_cases();
     let chain = super::chain::chain_cases(&keys, &docs);
@@ -493,11 +494,18 @@ fn fixtures() -> &'static [Fixture] {
                 "/json/11/json",
                 "/json/12/json",
                 "/json/13/json_hex",
-                "/json/*/valid" => 14,
+                "/json/14/json",
+                "/json/15/json",
+                "/json/16/json",
+                "/json/17/json",
+                "/json/18/json",
+                "/json/*/valid" => 19,
                 "/json/13/why",
                 "/json/10/read_as",
                 "/json/11/read_as",
                 "/json/12/read_as",
+                "/json/17/read_as",
+                "/json/18/read_as",
                 "/rfc3339/parse/*/text" => 9,
                 "/rfc3339/parse/*/unix_ms" => 9,
                 "/rfc3339/format/*/unix_ms" => 3,
@@ -535,6 +543,30 @@ fn fixtures() -> &'static [Fixture] {
                 "/cases/1/message/created_at",
                 "/cases/1/message/kind",
                 "/cases/1/message/refs",
+            ],
+        ),
+        (
+            "history.json",
+            super::history::test_vectors_history,
+            patterns![
+                "/scope",
+                "/data_epoch",
+                "/folder",
+                "/history_record/collection",
+                "/history_record/natural_key",
+                "/records/*/collection" => 2,
+                "/records/*/natural_key" => 2,
+                "/records/*/value" => 2,
+                "/stored/*/kind" => 3,
+                "/stored/*/nonce_seed_label" => 3,
+                "/accepted/*/reads" => 5,
+                "/accepted/*/json" => 5,
+                "/look_up/page",
+                "/look_up/root",
+                "/look_up/cases/*/key" => 6,
+                "/look_up/cases/*/dated" => 6,
+                "/rejections/*/reads" => 15,
+                "/rejections/*/json" => 15,
             ],
         ),
         (
@@ -1362,6 +1394,13 @@ fn annotations(file: &str) -> &'static [Pattern] {
             "/app_record_protocols/refused/5/name",
             "/app_record_protocols/refused/6/name",
         ],
+        "history.json" => patterns![
+            "/description",
+            "/accepted/*/name" => 5,
+            "/look_up/cases/*/name" => 6,
+            "/rejections/*/name" => 15,
+            "/rejections/*/rule" => 15,
+        ],
         "envelopes.json" => patterns![
             "/key_bundle/note",
             "/reduction_key_bundle/note",
@@ -1492,6 +1531,7 @@ fn test_vectors_coverage_rejects_stray_case_members() {
         ("operations.json", "/record_scopes/cases/*/signed/sig"),
         ("encoding.json", "/base64url/valid/*/seed_label"),
         ("sealed.json", "/cases/*/nonce_seed_label"),
+        ("history.json", "/stored/*/nonce_seed_label"),
         ("signatures.json", "/signatures/*/signer"),
         ("documents.json", "/documents/name=wallet certificate/name"),
         ("envelopes.json", "/cases/name=1 recipient(s), 1 KiB/name"),

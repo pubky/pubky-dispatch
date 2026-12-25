@@ -96,6 +96,8 @@ pub mod derive {
     pub const POLICY: &str = "pubky-dispatch/v1/policy";
     /// A sealed value's AAD, the first part of its `lp()` (Dispatch wire 6.2).
     pub const SEALED: &str = "pubky-dispatch/v1/sealed";
+    /// What a history's files are sealed for in place of a record key (Dispatch wire 3.14).
+    pub const HISTORY_FILE: &str = "pubky-dispatch/v1/history-file";
     /// The Dispatch root, from the identity secret.
     pub const SCOPE_ROOT: &str = "pubky-dispatch/v1/scope-root";
     /// Scope keys, from the Dispatch root.

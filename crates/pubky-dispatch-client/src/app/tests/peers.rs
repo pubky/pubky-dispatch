@@ -1624,6 +1624,29 @@ async fn test_peers_page_is_judged_again_once_without_a_request() {
     assert!(report.coverage.is_some_and(|now| !Arc::ptr_eq(&now, &read)));
 }
 
+/// One call that gets the page and judges it again got what the feed holds, and a service time
+/// with it: its report says so, as one that got the page a read before kept doesn't.
+#[tokio::test]
+async fn test_peers_receive_and_look_up_says_that_it_got_the_page() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Sender::new(&s.w, "carol");
+    let seq = carol.note(&s.w, app.app_id());
+    let asked = feed_requests(&s);
+    let report = app.receive_and_look_up(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(feed_requests(&s), asked + 1);
+    assert!(!report.page_kept);
+
+    let s = Setup::new(false);
+    let (mut app, _, _, seq) = answered(&s, Arc::new(MemoryStore::new())).await;
+    let asked = feed_requests(&s);
+    let report = app.receive_and_look_up(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(feed_requests(&s), asked);
+    assert!(report.page_kept && report.more);
+}
+
 /// A page counts for one read: a second sender's document has the next one ask the feed.
 #[tokio::test]
 async fn test_peers_page_counts_for_one_read() {
