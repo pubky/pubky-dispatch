@@ -43,7 +43,7 @@ use super::identity;
 use super::peer::{IdentityRead, PeerAnswer, StepAsk, WorkKind};
 use super::send::{Place, Trying, diagnostic, is_local};
 use super::state::SourceReads;
-use super::turns::{Ended, Goes, Mark, OutSince, TURN_MS, Turn, Waiting, Work};
+use super::turns::{Ended, Mark, OutSince, TURN_MS, Turn, Waiting, Work};
 use super::{App, AppError, Refusal, ServiceTimeSample};
 use crate::client::StartedCall;
 use crate::client::answers::AppendAnswer;
@@ -130,6 +130,13 @@ pub(super) enum LaneAnswer {
     Nothing,
     /// The request was given up for others that wait. The Dispatch may have got it.
     GaveWay,
+}
+
+impl LaneAnswer {
+    /// Whether the request is to be made once more ([`Corrected`]).
+    fn is_repeated(&self) -> bool {
+        matches!(self, Self::Called(called) if matches!(called.came, Came::Corrected(_)))
+    }
 }
 
 /// What a request to a counterparty's Dispatch came to, with what it was made under. That may
@@ -237,8 +244,8 @@ struct Due {
     read: Option<(SourceReads, bool)>,
     /// The last turn of its lane ended by itself, so the next goes by what it read.
     goes_on: bool,
-    /// How its lane gets its next place.
-    goes: Goes,
+    /// [`Turn::at_once`].
+    at_once: bool,
     /// Its number in the line.
     came: u64,
     /// It is later work, as no answer ended a try in its last turn ([`super::turns`]).
@@ -261,7 +268,7 @@ impl Due {
             unreached: false,
             read: None,
             goes_on: false,
-            goes: Goes::InTurn,
+            at_once: false,
             came,
             later: false,
             later_ms: TURN_MS,
@@ -270,25 +277,28 @@ impl Due {
         }
     }
 
-    fn turn(&self, to: &[u8; 32]) -> Turn {
+    /// What its lane to `to` goes by, for an app of `own`.
+    fn turn(&self, to: &[u8; 32], own: &[u8; 32]) -> Turn {
         Turn {
             work: (WorkKind::Lane, *to),
             server: self.server.clone(),
             later: self.later || self.unreached,
             turn_ms: if self.later { self.later_ms } else { TURN_MS },
             is_long: self.is_long,
+            at_once: self.at_once || to == own,
         }
     }
 
     /// It waits for its next turn, with the number `came` unless the last one was cut short.
-    /// `limit_ms` is the longest a request takes: with turns longer than that a server that never
-    /// answers is known as silent in the end.
+    /// `limit_ms` is the longest a request takes. Turns get longer than two of them: a server that
+    /// never answers is known as silent in the end, and one that only takes long has time for a
+    /// request and its repeat under the time it named, which starts anew in the next turn.
     fn waits_again(&mut self, last: Ended, came: u64, limit_ms: Option<u64>) {
         if last == Ended::CutShort {
             return;
         }
         (self.came, self.later) = (came, last == Ended::Unserved);
-        if self.later && limit_ms.is_none_or(|limit_ms| self.later_ms <= limit_ms) {
+        if self.later && limit_ms.is_none_or(|limit_ms| self.later_ms / 2 <= limit_ms) {
             self.later_ms = self.later_ms.saturating_mul(2);
         }
     }
@@ -326,10 +336,10 @@ impl Lanes {
 
     /// A call sends `msg_id` to `to` by itself: right after the message being tried, if there is
     /// one, and those of earlier such calls.
-    pub(super) fn send_now(&mut self, to: [u8; 32], msg_id: &str, unreached: bool, goes: Goes) {
+    pub(super) fn send_now(&mut self, to: [u8; 32], msg_id: &str, unreached: bool, at_once: bool) {
         let due = self.due_to(to);
         due.unreached |= unreached;
-        due.goes = due.goes.max(goes);
+        due.at_once |= at_once;
         if !due.now.iter().any(|id| id == msg_id) {
             due.now.push(msg_id.to_owned());
         }
@@ -340,25 +350,17 @@ impl Lanes {
         self.due_to(to).identity = true;
     }
 
-    /// The lanes that wait for a place, those due that aren't open, each with how it gets one.
+    /// The lanes that wait for a place, those due that aren't open.
     pub(super) fn waiting(
         &self,
         is_open: impl Fn(Work) -> bool,
         own: &[u8; 32],
-    ) -> impl Iterator<Item = (Waiting, Goes)> {
-        let due = self.due.iter().map(move |(to, due)| {
-            let goes = if to == own { Goes::AndStays } else { due.goes };
-            let (turn, came) = (due.turn(to), due.came);
-            (Waiting { turn, came }, goes)
+    ) -> impl Iterator<Item = Waiting> {
+        let due = self.due.iter().map(move |(to, due)| Waiting {
+            turn: due.turn(to, own),
+            came: due.came,
         });
-        due.filter(move |(waiting, _)| !is_open(waiting.turn.work))
-    }
-
-    /// The next place of the lane to `to` stays its own until it is done.
-    pub(super) fn stays(&mut self, to: &[u8; 32]) {
-        if let Some(due) = self.due.get_mut(to) {
-            due.goes = Goes::AndStays;
-        }
+        due.filter(move |waiting| !is_open(waiting.turn.work))
     }
 
     /// Whether the servers of `to` gave no answer last.
@@ -441,8 +443,8 @@ pub(super) enum Step {
     Again,
     /// Its turn is over, and somebody waits for its place.
     GivesWay,
-    /// It gives its place back before it used it: the Dispatch it is about to ask has its part of
-    /// the places. It keeps its number in the line.
+    /// It gives back a place that is of no use for what it asks next: the Dispatch has its part of
+    /// the places, or the request ends only by itself. It keeps its number in the line.
     GivesBack,
     /// It ended, whatever became of the message.
     Over,
@@ -463,12 +465,9 @@ impl App {
         if !std::mem::take(&mut due.goes_on) {
             due.read = None;
         }
-        let own = *to == self.state.meta.identity;
-        let goes = std::mem::take(&mut due.goes);
-        let goes = if own { Goes::AndStays } else { goes };
-        let turn = due.turn(to);
+        let turn = due.turn(to, &self.state.meta.identity);
         due.is_long = false;
-        let mark = self.places.take(turn, goes, self.now());
+        let mark = self.places.take(turn, self.now());
         let lane = Lane {
             to: *to,
             mark,
@@ -531,7 +530,10 @@ impl App {
     async fn lane_step(&mut self, lane: &mut Lane, answer: LaneAnswer) -> Result<Step, AppError> {
         if !matches!(answer, LaneAnswer::Nothing) {
             lane.silent = None;
-            self.places.answered(&lane.mark);
+            // The repeat of a request is to the others the same request.
+            if !answer.is_repeated() {
+                self.places.answered(&lane.mark);
+            }
         }
         if let LaneAnswer::Identity(answer) = &answer
             && let read = answer.identity()?
@@ -842,6 +844,16 @@ impl App {
         }
         self.places.fits_at(&lane.mark, &origin, self.now())
     }
+
+    /// `lane` is about to ask for something that ends only by itself. Returns whether its place is
+    /// one for that ([`App::may_stay`]). If not it waits for such a place.
+    pub(super) fn lane_may_stay(&mut self, lane: &Lane) -> bool {
+        let may_stay = self.may_stay(&lane.mark);
+        if let Some(due) = self.lanes.due.get_mut(&lane.to) {
+            due.is_long = !may_stay;
+        }
+        may_stay
+    }
 }
 
 /// Whether `error` says a server gave no answer at all.
@@ -854,27 +866,24 @@ mod tests {
     use super::*;
 
     /// Each turn that ended no try makes the next one twice as long and puts the counterparty
-    /// behind the others, until a turn is longer than a request takes. One cut short does
+    /// behind the others, until a turn is longer than two requests take. One cut short does
     /// neither, and an answer that ended a try makes it new work again.
     #[test]
     fn test_lanes_next_turn_goes_by_the_last_one() {
         let limit_ms = Some(20 * TURN_MS);
         let next = |due: &Due| {
-            (
-                due.came,
-                due.turn(&[1; 32]).later,
-                due.turn(&[1; 32]).turn_ms,
-            )
+            let turn = due.turn(&[1; 32], &[2; 32]);
+            (due.came, turn.later, turn.turn_ms)
         };
         let mut due = Due::new(1);
         assert_eq!(next(&due), (1, false, TURN_MS));
-        for (came, times) in [(2, 2), (3, 4), (4, 8), (5, 16), (6, 32), (7, 32)] {
+        for (came, times) in [(2, 2), (3, 4), (4, 8), (5, 16), (6, 32), (7, 64), (8, 64)] {
             due.waits_again(Ended::Unserved, came, limit_ms);
             assert_eq!(next(&due), (came, true, times * TURN_MS));
             due.waits_again(Ended::CutShort, 100, limit_ms);
             assert_eq!(next(&due), (came, true, times * TURN_MS));
         }
-        due.waits_again(Ended::Served, 8, limit_ms);
-        assert_eq!(next(&due), (8, false, TURN_MS));
+        due.waits_again(Ended::Served, 9, limit_ms);
+        assert_eq!(next(&due), (9, false, TURN_MS));
     }
 }

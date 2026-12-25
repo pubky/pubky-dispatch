@@ -56,6 +56,8 @@ struct Silent {
     clock: Arc<crate::clock::TestClock>,
     route: Mutex<Option<&'static str>>,
     fails: Mutex<Option<&'static str>>,
+    /// It answers the next request to the route it leaves unanswered.
+    answers_one: AtomicBool,
     /// It takes the requests it leaves unanswered.
     takes: AtomicBool,
     /// How long after a request its answer comes, by the clock.
@@ -76,6 +78,7 @@ impl Silent {
             clock: Arc::clone(clock),
             route: Mutex::default(),
             fails: Mutex::default(),
+            answers_one: AtomicBool::default(),
             takes: AtomicBool::default(),
             slow_ms: AtomicU64::default(),
             limit_ms: AtomicU64::new(u64::MAX),
@@ -105,9 +108,9 @@ impl Transport for Silent {
             if self.takes.load(Ordering::SeqCst) {
                 answer = Some(self.inner.send(request.take().unwrap()).await);
             }
-            while *self.route.lock().unwrap() == Some(route.as_str())
-                || took_ms() < self.slow_ms.load(Ordering::SeqCst)
-            {
+            let is_silent = || *self.route.lock().unwrap() == Some(route.as_str());
+            let answers = is_silent() && self.answers_one.swap(false, Ordering::SeqCst);
+            while is_silent() && !answers || took_ms() < self.slow_ms.load(Ordering::SeqCst) {
                 if took_ms() >= self.limit_ms.load(Ordering::SeqCst) {
                     self.timed_out.fetch_add(1, Ordering::SeqCst);
                     return Err(TransportError::Timeout);

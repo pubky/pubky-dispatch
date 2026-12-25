@@ -88,9 +88,8 @@ use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
 use super::identity;
 use super::lane::{Came, Corrected, Lane, LaneRequest, Step, no_answer};
-use super::peer::Part;
+use super::peer::WorkKind;
 use super::state::key;
-use super::turns::Goes;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use crate::client::answers::AppendAnswer;
 use crate::error::{ClientError, StoreError};
@@ -2837,33 +2836,33 @@ impl App {
     ///
     /// [`Refusal::Stopped`] or [`Refusal::Left`]; a store failure.
     pub async fn flush_message_apart(&mut self, msg_id: &str) -> Result<(), AppError> {
-        self.flush_message_as(msg_id, Goes::InTurn).await
+        self.flush_message_as(msg_id, false).await
     }
 
     /// [`App::flush_message_apart`] for what the user does with one person: the recipient is
-    /// listed at once, however many others are being asked. Each such recipient is one more
-    /// request at the same time, so a host never uses it for what the app does by itself, which
-    /// may be hundreds of messages.
+    /// listed at once, however many others are being asked, and gives way to nobody. Each such
+    /// recipient is one more request at the same time, so a host never uses it for what the app
+    /// does by itself, which may be hundreds of messages.
     ///
     /// # Errors
     ///
     /// As [`App::flush_message_apart`].
     pub async fn flush_message_at_once(&mut self, msg_id: &str) -> Result<(), AppError> {
-        self.flush_message_as(msg_id, Goes::AtOnce).await
+        self.flush_message_as(msg_id, true).await
     }
 
-    async fn flush_message_as(&mut self, msg_id: &str, goes: Goes) -> Result<(), AppError> {
+    async fn flush_message_as(&mut self, msg_id: &str, at_once: bool) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            self.note_message(msg_id, goes).await.map(drop)
+            self.note_message(msg_id, at_once).await.map(drop)
         })
         .await
     }
 
     /// Send the queued message `msg_id` while the app waits.
     async fn send_queued(&mut self, msg_id: &str) -> Result<(), AppError> {
-        match self.note_message(msg_id, Goes::AtOnce).await? {
+        match self.note_message(msg_id, true).await? {
             // Boxed where it is made, as `App::try_item` says.
             Some(to) => Box::pin(self.drive_message(to, msg_id)).await,
             None => Ok(()),
@@ -2875,7 +2874,7 @@ impl App {
     async fn note_message(
         &mut self,
         msg_id: &str,
-        goes: Goes,
+        at_once: bool,
     ) -> Result<Option<[u8; 32]>, AppError> {
         let item = self.read_row(msg_id, &[]).await?;
         let Some(item) = item.filter(OutboxItem::delivery_pending) else {
@@ -2891,7 +2890,8 @@ impl App {
             return Ok(None);
         }
         self.lanes.asked_to_send();
-        self.lanes.send_now(item.to, msg_id, item.unreached, goes);
+        self.lanes
+            .send_now(item.to, msg_id, item.unreached, at_once);
         Ok(Some(item.to))
     }
 
@@ -3187,7 +3187,7 @@ impl App {
         Box::pin(async move {
             let told = self.events.len();
             let msg_ids = self.note_outbox().await?;
-            self.drive_held(Part::Lanes).await?;
+            self.drive_held(WorkKind::Lane).await?;
             self.outbox_report(msg_ids, told).await
         })
         .await
@@ -3871,6 +3871,10 @@ impl App {
         }
         if let Some(stopped) = self.judge_deadline(item, trying.by_deadline()).await? {
             return Ok(stopped);
+        }
+        // The append that uses up the code is never given up for others.
+        if !own && item.invite_code.is_some() && !self.lane_may_stay(lane) {
+            return Ok(Tried::GivesBack);
         }
         let sealed = match routed {
             Some((routes, apps_version)) => match seal(item, &doc, &routes, apps_version) {

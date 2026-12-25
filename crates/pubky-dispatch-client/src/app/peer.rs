@@ -49,7 +49,7 @@ use super::directory::{AskedDirectory, DispatchAnswer, HomeserverCopy};
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
 use super::lane::{Lane, LaneAnswer, LaneRequest};
-use super::turns::{Goes, Mark, READ_LIMIT_MS, TURN_MS, Turn, Waiting, Work};
+use super::turns::{Mark, READ_LIMIT_MS, TURN_MS, Turn, Waiting, Work};
 use super::{
     App, AppError, AppEvent, PARKED_RETRIES_PER_READ, ReceiveReport, Refusal, ServiceTimeSample,
     identity,
@@ -758,6 +758,7 @@ impl PeerRequests {
             later: sender.is_stranger || sender.is_long || self.failed_last(pubky),
             turn_ms: TURN_MS,
             is_long: sender.is_long,
+            at_once: false,
         }
     }
 
@@ -799,29 +800,7 @@ impl PeerRequests {
 #[must_use = "the answers it carries are lost unless it is run"]
 #[derive(Default)]
 pub struct PeerTurn {
-    part: Part,
     answers: Vec<(PeerWork, StepAnswer)>,
-}
-
-/// Which of the work due a driver takes up.
-#[derive(Clone, Copy, Default)]
-pub(super) enum Part {
-    #[default]
-    All,
-    /// The checks of senders.
-    Senders,
-    /// Every lane.
-    Lanes,
-}
-
-impl Part {
-    fn takes(self, work: &PeerWork) -> bool {
-        match self {
-            Self::All => true,
-            Self::Senders => work.kind == WorkKind::Sender,
-            Self::Lanes => work.kind == WorkKind::Lane,
-        }
-    }
 }
 
 impl std::fmt::Debug for PeerTurn {
@@ -846,8 +825,7 @@ impl PeerTurn {
         }
         // Some need no request any more and leave their places to others.
         loop {
-            let mut due = app.work_due();
-            due.retain(|work| self.part.takes(work));
+            let due = app.work_due();
             if due.is_empty() {
                 return Ok(asks);
             }
@@ -878,28 +856,16 @@ impl PeerTurn {
 /// # Errors
 ///
 /// Those of `run`. What was being asked is dropped, and due again.
-pub async fn drive_peers<F, Fut>(run: F) -> Result<(), AppError>
+pub async fn drive_peers<F, Fut>(mut run: F) -> Result<(), AppError>
 where
     F: FnMut(PeerTurn) -> Fut,
     Fut: Future<Output = Result<Vec<(PeerWork, StepAsk)>, AppError>>,
 {
-    drive(Part::All, run).await
-}
-
-async fn drive<F, Fut>(part: Part, mut run: F) -> Result<(), AppError>
-where
-    F: FnMut(PeerTurn) -> Fut,
-    Fut: Future<Output = Result<Vec<(PeerWork, StepAsk)>, AppError>>,
-{
-    let new_turn = || PeerTurn {
-        part,
-        answers: Vec::new(),
-    };
     let mut asked = FuturesUnordered::new();
-    let mut turn = new_turn();
+    let mut turn = PeerTurn::default();
     loop {
         let mut running = pin!(run(turn));
-        turn = new_turn();
+        turn = PeerTurn::default();
         // The requests go on while the turn waits for the app.
         let asks = loop {
             match select(running.as_mut(), asked.next()).await {
@@ -1217,7 +1183,7 @@ impl App {
                 return Ok(report);
             }
             self.events = std::mem::take(&mut report.events);
-            self.drive_held(Part::Senders).await?;
+            self.drive_held(WorkKind::Sender).await?;
             // A read that stopped stops there again, whatever the senders answered. The next
             // one judges their entries, each in its place on the feed.
             if self.peer_requests.to_judge() && !report.stopped {
@@ -1254,7 +1220,6 @@ impl App {
         if self.places.is_open((WorkKind::Lane, to), self.now()) {
             return Ok(());
         }
-        self.lanes.stays(&to);
         let mut next = self.peer_step(&work, None).await?;
         while let Some(ask) = next
             && self.lanes.messages().any(|id| id == msg_id)
@@ -1342,13 +1307,20 @@ impl App {
         }
     }
 
-    /// [`drive_peers`] for `part` of the work with this app held, so no other call goes on
+    /// [`drive_peers`] for one kind of work with this app held, so no other call goes on
     /// meanwhile. Boxed where it is made, as `receive_inner` says.
-    pub(super) fn drive_held(&mut self, part: Part) -> BoxFuture<'_, Result<(), AppError>> {
+    pub(super) fn drive_held(&mut self, only: WorkKind) -> BoxFuture<'_, Result<(), AppError>> {
+        /// The app of a call, which the host may drop.
+        struct Held<'a>(&'a mut App);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.places.only = None;
+            }
+        }
         Box::pin(async move {
-            let app = &TurnLock::new(self);
-            let run = |turn: PeerTurn| async move { turn.run(&mut **app.lock().await).await };
-            drive(part, run).await
+            self.places.only = Some(only);
+            let app = &TurnLock::new(Held(self));
+            drive_peers(|turn| async move { turn.run(&mut *app.lock().await.0).await }).await
         })
     }
 
@@ -1372,7 +1344,7 @@ impl App {
                 if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
                     sender.is_long = false;
                 }
-                let mark = self.places.take(turn, Goes::InTurn, self.now());
+                let mark = self.places.take(turn, self.now());
                 let limit_ms = self.read_limit_ms(&mark);
                 let kind = StepKind::Sender(self.ask_identity(pubky, Some(limit_ms)), mark);
                 return Ok(Some(StepAsk { kind }));

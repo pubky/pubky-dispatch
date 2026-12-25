@@ -2,6 +2,8 @@
 //! now, the others get their turn by the clock, long before a request to a silent server ends, and
 //! nothing is sent twice or out of order for it.
 
+use std::cell::Cell;
+
 use super::*;
 use crate::app::tests::peers::Sender;
 use crate::app::turns::{READ_LIMIT_MS, TURN_MS};
@@ -322,6 +324,115 @@ async fn test_turns_invite_code_is_asked_for_once() {
         let paths = contact.silent.paths.lock().unwrap();
         paths.iter().filter(|path| path.ends_with("/inbox")).count() > 2
     }));
+}
+
+/// Messages with an invite code to more people than there are places, whose servers never answer
+/// the append, or only to refuse its timestamp: half of the places are for requests that nobody
+/// can give up, so a message to somebody else, who comes last, goes within a first turn. The other
+/// half of the invited have their turn once the first ones' requests ended, and none is asked more
+/// often than it takes.
+#[tokio::test]
+async fn test_turns_appends_with_invite_codes_have_half_of_the_places() {
+    for refuses_time in [false, true] {
+        let (s, mut app, latent, _) = known_contacts(0).await;
+        let invited: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE)
+            .map(|n| Contact::new(&s, &format!("invited-{n}")))
+            .collect();
+        for contact in &invited {
+            if refuses_time {
+                contact.refuse_time(&s, "inbox");
+                contact.silent.answers_one.store(true, Ordering::SeqCst);
+            }
+            contact.silence(&latent, "inbox");
+            contact.silent.limit_ms.store(LIMIT_MS, Ordering::SeqCst);
+            let mut note = note_to(contact.pubky, "hello");
+            note.invite_code = Some(INVITE_CODE.into());
+            app.queue(note).await.unwrap();
+        }
+        let last = app.queue(note_to_bob(&s, "last")).await.unwrap();
+        app.flush_outbox_apart().await.unwrap();
+        let appends = |contact: &Contact| {
+            let paths = contact.silent.paths.lock().unwrap();
+            paths.iter().filter(|path| path.ends_with("/inbox")).count()
+        };
+        let asked = || invited.iter().map(appends).collect::<Vec<_>>();
+        let began_ms = s.w.clock.now_ms();
+        let (sent_ms, most) = (Cell::new(None), Cell::new(0));
+        let times = 1 + usize::from(refuses_time);
+        let took_ms = drive_until(&s, &mut app, || {
+            let now = s.w.clock.now_ms() - began_ms;
+            if sent_ms.get().is_none() && s.peer.received().contains(&last) {
+                sent_ms.set(Some(now));
+            }
+            if now < LIMIT_MS {
+                most.set(asked().iter().sum());
+            }
+            asked().iter().all(|asked| *asked >= times)
+        })
+        .await;
+        let sent_ms = sent_ms.get();
+        assert!(
+            sent_ms.is_some_and(|ms| ms <= TURN_MS + TICK_MS),
+            "{sent_ms:?}"
+        );
+        assert_eq!(most.get(), times * PEERS_ASKED_AT_ONCE / 2);
+        assert!(took_ms <= LIMIT_MS + 2 * TICK_MS, "{took_ms} ms");
+        assert_eq!(asked(), [times; PEERS_ASKED_AT_ONCE]);
+    }
+}
+
+/// More people than there are places write or are to be sent to, and their servers never answer.
+/// The call that sends the messages while it holds the app looks up nobody, so none of the
+/// writers stands before a message, nor a recipient before the look-up in the call that does
+/// that. Nothing of it is left once the host dropped such a call.
+#[tokio::test]
+async fn test_turns_call_that_holds_the_app_gives_places_to_its_own_work() {
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let bob = s.w.bob.public();
+    let senders = silent_senders(&s, &latent, PEERS_ASKED_AT_ONCE);
+    for sender in &senders {
+        app.keep_peer(&sender.pubky()).await.unwrap();
+    }
+    write_all(&s, &mut app, &senders).await;
+    let id = app.queue(note_to_bob(&s, "one")).await.unwrap();
+    let report = app.flush_outbox().now_or_never().expect("nobody waits");
+    assert_eq!(report.unwrap().done, [id]);
+
+    let (s, mut app, latent, silent) = known_contacts(PEERS_ASKED_AT_ONCE).await;
+    for contact in &silent {
+        contact.silence(&latent, "identity.json");
+    }
+    queue_to(&s, &mut app, &to(&silent)).await;
+    let seq = s.note(app.app_id());
+    app.receive(None).await.unwrap();
+    assert!(app.flush_outbox().now_or_never().is_none());
+    assert!(app.work_due().iter().any(PeerWork::looks_up));
+    app.flush_outbox_apart().await.unwrap();
+    let report = app.receive_and_look_up(None).now_or_never();
+    let report = report.expect("nobody waits").unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert!(app.knows(&bob).await.unwrap());
+}
+
+/// What the user sends while others have all places, and half of them for whole reads, goes at
+/// once, and has the time it needs for each request, though others wait.
+#[tokio::test]
+async fn test_turns_message_at_once_has_a_whole_read() {
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let strangers = silent_senders(&s, &latent, 2 * PEERS_ASKED_AT_ONCE);
+    write_all(&s, &mut app, &strangers).await;
+    let began_ms = s.w.clock.now_ms();
+    let had_turn = || s.w.clock.now_ms() > began_ms + TURN_MS;
+    drive_until(&s, &mut app, had_turn).await;
+    let carol = Contact::new(&s, "carol");
+    latent.slow_ms.lock().unwrap().insert(carol.pubky, 3_000);
+    carol.silent.slow_ms.store(3_000, Ordering::SeqCst);
+    let id = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_message_at_once(&id[0]).await.unwrap();
+    let took_ms = drive_until(&s, &mut app, || carol.dispatch.received() == id).await;
+    assert!(took_ms <= 4 * (3_000 + TICK_MS), "{took_ms} ms");
+    assert_eq!(s.reads_of(&carol.pubky), 1);
+    assert_eq!(carol.silent.paths.lock().unwrap().len(), 3);
 }
 
 /// Many contacts at one Dispatch that never answers have half of the places, so the others don't
@@ -679,7 +790,7 @@ async fn test_turns_look_up_of_the_host_shares_no_short_read() {
     let reads = s.reads_of(&bob);
     let mut short = pin!(app.ask_identity(&bob, Some(TURN_MS)).ask());
     assert!(short.as_mut().now_or_never().is_none());
-    let lookup = app.begin_identity_lookup(&bob, true).await.unwrap();
+    let lookup = app.begin_identity_lookup(&bob, false).await.unwrap();
     let mut whole = pin!(lookup.ask.expect("a read").ask());
     assert!(whole.as_mut().now_or_never().is_none());
     s.w.clock.advance_ms(TURN_MS);

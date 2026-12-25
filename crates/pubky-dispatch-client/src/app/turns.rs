@@ -15,14 +15,17 @@
 //!   itself, of all and of each server's, and uses what the other leaves free, but new work gets
 //!   back what it lent after [`TURN_MS`]. Within a kind, first come first served.
 //! - **A turn** covers all requests of a lane and lasts [`TURN_MS`], for later work twice as long
-//!   each time, until it is longer than a request takes. Then the lane gives way to work that
+//!   each time, until it is longer than two requests take. Then the lane gives way to work that
 //!   waits and can take its place, and goes on later. If none waits, nothing is cut. Later work
 //!   that has to go sooner, from a place it was lent, keeps its number in the line and the length
 //!   of its turn, so it comes to a turn it can use.
-//! - **A read by the host** may end only by itself ([`App::read_limit_ms`]). As many as later work
-//!   has places for itself may take [`READ_LIMIT_MS`], and count among these meanwhile. The
-//!   others end with a first turn, so all places but these change hands when they are to. Work
-//!   whose read was cut short, and that has nothing else to go by, waits for such a place.
+//! - **What ends only by itself** has at most as many places as later work has for itself, and
+//!   counts among these meanwhile, so all the others change hands when they are to
+//!   ([`App::may_stay`]). It is a read by the host, for which others get [`READ_LIMIT_MS`] or, with
+//!   no such place left, what remains of a first turn, and the append that uses up an invite code.
+//!   Work that can't go on without such a place waits for one.
+//! - **What the user waits for** goes at once, whoever has places, and keeps its own until it is
+//!   done ([`Turn::at_once`]). It counts as one of those that end only by themselves.
 //!
 //! [`turns`] decides it, a pure function of the places taken and the work that waits.
 //! [`App::work_due`] asks it what may start, and tells the others by their [`Mark`] when to give
@@ -78,9 +81,11 @@ pub(super) struct Turn {
     pub(super) server: Option<Arc<str>>,
     pub(super) later: bool,
     pub(super) turn_ms: u64,
-    /// Its last read was cut short and it needs another: only a place it can keep for a whole one
-    /// is of use.
+    /// What it asks next ends only by itself: only a place it can keep that long is of use.
     pub(super) is_long: bool,
+    /// It waits for no place, takes one more than there are if it has to, and keeps it until it is
+    /// done: the user waits for it, a call holds the app for it, or it asks the own Dispatch.
+    pub(super) at_once: bool,
 }
 
 /// A place taken.
@@ -88,9 +93,9 @@ pub(super) struct Turn {
 struct Place {
     turn: Turn,
     since_ms: u64,
-    /// Whether its request ends once it is dropped. One that ends only by itself keeps the place.
+    /// Whether its request may be given up for others.
     can_go: bool,
-    /// It may be taken for a whole read, which ends only by itself.
+    /// It may be taken for a request that ends only by itself.
     is_long: bool,
 }
 
@@ -98,14 +103,14 @@ impl Place {
     /// The place `turn` takes at `now`. Its first request isn't out yet.
     fn of(turn: Turn, now: u64) -> Self {
         Self {
-            is_long: turn.is_long,
+            is_long: turn.is_long || turn.at_once,
             turn,
             since_ms: now,
             can_go: false,
         }
     }
 
-    /// Whether it is one of later work's places, as each is while a whole read is out.
+    /// Whether it is one of later work's places, as each is that others can't get back.
     fn is_later(&self) -> bool {
         self.turn.later || self.is_long
     }
@@ -183,8 +188,9 @@ impl Limits {
         place.since_ms.saturating_add(self.turn_ms)
     }
 
-    /// Whether one more place that `turn` could have may be taken for a whole read. No more are
-    /// than later work has for itself, so the others change hands after a first turn.
+    /// Whether one more place that `turn` could have may be taken for a request that ends only by
+    /// itself. No more are than later work has for itself, so the others change hands after a first
+    /// turn.
     fn takes_long(self, taken: &[Place], turn: &Turn) -> bool {
         self.scopes(turn).all(|scope| {
             let long = taken.iter().filter(|place| place.is_long);
@@ -219,8 +225,8 @@ impl Limits {
             }
             // If its kind has its share, one of the same kind gives way after its turn. If not,
             // the other kind has more than its own, and those taken last are lent: they go back
-            // after a first turn. Those of whole reads are among its own, and nobody waits for
-            // them.
+            // after a first turn. Those that end only by themselves are among its own, and nobody
+            // waits for them.
             let later = next.later != has_share;
             let here = taken.iter();
             let here = here.filter(|place| scope.holds(&place.turn) && place.is_later() == later);
@@ -360,19 +366,6 @@ impl OutSince {
     }
 }
 
-/// How a lane gets its place.
-#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Goes {
-    /// When its turn comes.
-    #[default]
-    InTurn,
-    /// At once, whoever has places. It counts as one, and gives way like the others.
-    AtOnce,
-    /// At once, and it never gives way: a call holds the app until it is done, or it asks the
-    /// own Dispatch.
-    AndStays,
-}
-
 /// How a turn came to its end for others.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Ended {
@@ -390,7 +383,6 @@ struct Taken {
     place: Place,
     /// Its request, if the longest it takes is known.
     out: Option<OutSince>,
-    goes: Goes,
     /// [`Ended::Served`].
     is_served: bool,
 }
@@ -410,6 +402,9 @@ impl Taken {
 #[derive(Default)]
 pub(super) struct Places {
     taken: Vec<Taken>,
+    /// The only kind of work the driver under way does, which holds the app: nobody else gets a
+    /// place meanwhile ([`App::drive_held`]).
+    pub(super) only: Option<WorkKind>,
 }
 
 impl Places {
@@ -420,7 +415,7 @@ impl Places {
     }
 
     /// Take a place for `turn`.
-    pub(super) fn take(&mut self, turn: Turn, goes: Goes, now: u64) -> Arc<Mark> {
+    pub(super) fn take(&mut self, turn: Turn, now: u64) -> Arc<Mark> {
         self.taken
             .retain(|taken| taken.mark.strong_count() > 0 && taken.place.turn.work != turn.work);
         let mark = Mark::new();
@@ -428,7 +423,6 @@ impl Places {
             mark: Arc::downgrade(&mark),
             place: Place::of(turn, now),
             out: None,
-            goes,
             is_served: false,
         });
         mark
@@ -451,7 +445,7 @@ impl Places {
         let turn = &mut taken.place.turn;
         turn.server.as_ref() == Some(server) || {
             turn.server = Some(Arc::clone(server));
-            taken.goes != Goes::InTurn || others < LIMITS.at_server()
+            turn.at_once || others < LIMITS.at_server()
         }
     }
 
@@ -464,12 +458,12 @@ impl Places {
         self.taken.iter().any(|taken| taken.is_of(mark))
     }
 
-    /// The next request of a turn goes out, which ends once it is dropped or not (`can_go`).
+    /// The next request of a turn goes out, which may be given up for others or not (`can_go`).
     pub(super) fn asks(&mut self, mark: &Arc<Mark>, out: Option<OutSince>, can_go: bool) {
         if let Some(taken) = self.entry(mark) {
-            taken.place.can_go = can_go && taken.goes != Goes::AndStays;
             taken.out = out;
-            if can_go {
+            taken.place.can_go = can_go && !taken.place.turn.at_once;
+            if taken.place.can_go {
                 taken.place.is_long = false;
                 // Until [`App::next_turns`] finds who wants the place.
                 mark.set(u64::MAX);
@@ -480,8 +474,8 @@ impl Places {
     /// The last request of `mark` ended. Until the next one goes out nothing keeps its place.
     pub(super) fn answered(&mut self, mark: &Arc<Mark>) {
         if let Some(taken) = self.entry(mark) {
-            taken.place.can_go = taken.goes != Goes::AndStays;
-            taken.place.is_long = false;
+            taken.place.can_go = !taken.place.turn.at_once;
+            taken.place.is_long = taken.place.turn.at_once;
         }
     }
 
@@ -510,7 +504,7 @@ impl Places {
 }
 
 impl App {
-    /// Whom to start, first those the host sends to at once, and who gives way when.
+    /// Whom to start, first those that wait for no place, and who gives way when.
     fn turns_now(&self) -> Turns {
         let (mut at_once, places, waiting) = self.line();
         let mut turns = turns(LIMITS, &places, waiting, self.now());
@@ -527,15 +521,17 @@ impl App {
         let mut at_once = Vec::new();
         let is_open = |work| self.places.is_open(work, now);
         let mut waiting = Vec::new();
-        for (next, goes) in self.lanes.waiting(is_open, &self.state.meta.identity) {
-            if goes != Goes::InTurn {
+        let lanes = self.lanes.waiting(is_open, &self.state.meta.identity);
+        let only = self.places.only;
+        let due = lanes.chain(self.peer_requests.waiting());
+        for next in due.filter(|next| only.is_none_or(|only| next.turn.work.0 == only)) {
+            if next.turn.at_once {
                 at_once.push(next.turn.work);
                 places.push(Place::of(next.turn, now));
             } else {
                 waiting.push(next);
             }
         }
-        waiting.extend(self.peer_requests.waiting());
         (at_once, places, waiting)
     }
 
@@ -558,27 +554,30 @@ impl App {
         self.turns_now().start.contains(&work)
     }
 
-    /// How long the read may take that the host is about to make in the turn of `mark`, as nothing
-    /// else ends it: [`READ_LIMIT_MS`] if the place is one for that, or can be as nobody waits for
-    /// one, else until a first turn is over.
-    pub(super) fn read_limit_ms(&mut self, mark: &Arc<Mark>) -> u64 {
+    /// Whether the turn of `mark` may ask for something now that ends only by itself: its place is
+    /// one for that, or can be, as nobody waits for one.
+    pub(super) fn may_stay(&mut self, mark: &Arc<Mark>) -> bool {
         let (_, places, waiting) = self.line();
-        let now = self.now();
-        let Some(own) = self.places.entry(mark) else {
-            return 0;
-        };
-        if own.goes == Goes::AndStays {
-            return READ_LIMIT_MS;
-        }
-        let place = &mut own.place;
         let is_wanted = waiting.iter().any(|next| next.turn.is_long);
-        if place.is_long || !is_wanted && LIMITS.takes_long(&places, &place.turn) {
-            place.is_long = true;
+        self.places.entry(mark).is_some_and(|own| {
+            let place = &mut own.place;
+            place.is_long |= !is_wanted && LIMITS.takes_long(&places, &place.turn);
+            place.is_long
+        })
+    }
+
+    /// How long the read may take that the host is about to make in the turn of `mark`, as nothing
+    /// else ends it: [`READ_LIMIT_MS`] if [`App::may_stay`], else until a first turn is over.
+    pub(super) fn read_limit_ms(&mut self, mark: &Arc<Mark>) -> u64 {
+        if self.may_stay(mark) {
             return READ_LIMIT_MS;
         }
-        let ends_ms = LIMITS.back_ms(place);
-        mark.set(ends_ms);
-        ends_ms.saturating_sub(now)
+        let now = self.now();
+        self.places.entry(mark).map_or(0, |own| {
+            let ends_ms = LIMITS.back_ms(&own.place);
+            mark.set(ends_ms);
+            ends_ms.saturating_sub(now)
+        })
     }
 
     /// Whether the turn of `mark` is over and somebody waits for its place, right before its next
@@ -620,6 +619,7 @@ mod tests {
             later,
             turn_ms: TURN_MS,
             is_long: false,
+            at_once: false,
         }
     }
 
@@ -864,7 +864,7 @@ mod tests {
         let mut places = Places::default();
         let mut later = turn(1, None, true);
         later.turn_ms = 8 * TURN_MS;
-        let mark = places.take(later, Goes::InTurn, 0);
+        let mark = places.take(later, 0);
         mark.set(TURN_MS);
         assert_eq!(places.ended(&mark, TURN_MS), Ended::CutShort);
         // It was over by itself before the lane heard of it, or its timer was early.
