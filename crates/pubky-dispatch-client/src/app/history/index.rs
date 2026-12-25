@@ -511,7 +511,10 @@ pub(super) fn covers(
     key: &[u8; 32],
 ) -> Result<bool, AppError> {
     let away = match cx.held(key, None)? {
-        Some(held) if held.gone_at().is_none() => [Some(held.written_over()), None],
+        Some(held) if held.gone_at().is_none() => {
+            let lost = cx.state().own_doc.body().recovery_from;
+            [Some(held.written_over(lost)), None]
+        }
         held => [
             held.map(|held| held.observed()),
             cx.found_absent(collection, key),
