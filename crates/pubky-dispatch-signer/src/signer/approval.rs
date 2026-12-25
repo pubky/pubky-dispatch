@@ -532,11 +532,11 @@ impl Signer {
         // The certificate is stamped with the device clock: it must agree with the Dispatch's
         // time, from the read that checked its copy, against the device clock when that
         // answer came, not after the backup and Homeserver reads since (Dispatch spec 10.1).
-        let (device_ms, dispatch_time) = match read {
-            Some(read) => (read.device_ms, read.answer.server_time),
-            None => (now, self.dispatch_apps_at().await?.1),
+        let read = match read {
+            Some(read) => read,
+            None => self.dispatch_at_mark().await?,
         };
-        clock_agrees(device_ms, dispatch_time)?;
+        clock_agrees(read.device_ms, read.answer.server_time)?;
         let expires = now.saturating_add(self.state.cert_lifetime_ms);
         let protocols = self.env.protocols.clone();
         let has_keys = |scope: &str| protocols.has_keys(scope);

@@ -279,6 +279,12 @@ mod tests {
             matches!(result, Ok(Some(_))),
             "changed signed creation: {result:?}"
         );
+        let result = Box::pin(crate::run_here(
+            backend,
+            existing_account_behind_a_lost_answer,
+        ))
+        .await;
+        assert!(matches!(result, Ok(Some(_))), "lost answer: {result:?}");
     }
 
     fn damage_first_state(store: &MemoryStore, identity: &TestIdentity) -> FlowResult {
@@ -365,6 +371,36 @@ mod tests {
         Ok(previous)
     }
 
+    /// The service's answer about the account is lost, while the Homeserver shows the identity
+    /// set up: the first setup stops there in the same run, and the user's restore goes on
+    /// (Dispatch account binding 3).
+    async fn existing_account_behind_a_lost_answer(world: &World) -> FlowResult {
+        use pubky_dispatch_signer::{Refusal, SignerStatus, UserConfirmed};
+
+        let alice = world.identity("alice")?;
+        let previous = Box::pin(prepare_existing_account(
+            world,
+            &alice,
+            FirstAccount::WithBackup,
+        ))
+        .await?;
+        let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
+        let mut signer = Signer::create(env, world.keyring(&alice)?, ORIGIN).await?;
+        let enrollments = world.enrollments_sent();
+        world.lose_answer("GET", "/account");
+        assert_eq!(
+            signer.resume().await,
+            Err(Refusal::FirstEnrollmentHeld.into())
+        );
+        assert_eq!(signer.status(), SignerStatus::FirstEnrollmentHeld);
+        assert_eq!(world.enrollments_sent(), enrollments);
+        let restored = Box::pin(signer.restore(UserConfirmed::shown_and_confirmed())).await?;
+        assert_eq!(signer.status(), SignerStatus::Signing);
+        assert_eq!(restored.version(), previous.version() + 1);
+        assert_eq!(restored.body().signer, signer.install_id());
+        Ok(())
+    }
+
     async fn existing_first_account(world: &World, account: FirstAccount) -> FlowResult {
         use pubky_dispatch_client::ClientError;
         use pubky_dispatch_signer::{
@@ -379,14 +415,18 @@ mod tests {
         let mut signer = Signer::create(env.clone(), world.keyring(&alice)?, ORIGIN).await?;
         let install = signer.install_id();
         let original_enrollments = world.enrollments_sent();
-        world.lose_answer("GET", "/account");
-        assert!(matches!(
-            signer.resume().await,
-            Err(SignerError::Dispatch(ClientError::Transport(_)))
-        ));
-        assert_eq!(signer.status(), SignerStatus::Enrolling);
-        drop(signer);
-        let mut signer = Signer::open(env.clone(), world.keyring(&alice)?).await?;
+        // Where the Homeserver still shows the identity, a lost answer holds the setup instead
+        // ([`existing_account_behind_a_lost_answer`]).
+        if world.files().identity_doc(&alice.public()).is_none() {
+            world.lose_answer("GET", "/account");
+            assert!(matches!(
+                signer.resume().await,
+                Err(SignerError::Dispatch(ClientError::Transport(_)))
+            ));
+            assert_eq!(signer.status(), SignerStatus::Enrolling);
+            drop(signer);
+            signer = Signer::open(env.clone(), world.keyring(&alice)?).await?;
+        }
         assert_eq!(
             signer.resume().await,
             Err(Refusal::FirstAccountPresent.into())
