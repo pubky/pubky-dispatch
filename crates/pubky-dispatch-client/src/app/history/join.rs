@@ -230,11 +230,11 @@ impl App {
             return Ok(Step::Task(work));
         }
         if let Some(step) = at.without(&at.gone_of(&roots), moving) {
-            // One that moves records goes on without a lost part. Here another app replaced one
-            // meanwhile, which writes the history record too.
-            if matches!(step, Step::Done) {
-                let rests = if moving { Rests::All } else { Rests::Reading };
-                self.note_withheld(place, at.asked.as_ref(), self.unusable(None), rests);
+            // One that moves records goes on without a lost part. Where another app replaced one
+            // meanwhile, the next run lists the folder again.
+            if matches!(step, Step::Done) && !moving {
+                let answer = self.unusable(None);
+                self.note_withheld(place, at.asked.as_ref(), answer, Rests::Reading);
             }
             return Ok(step);
         }
