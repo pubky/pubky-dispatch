@@ -6157,6 +6157,102 @@ async fn test_receive_feed_outage_allows_read_only_calls() {
     }
 }
 
+/// Stop at the key read a bundle on the page calls for, before the page is saved
+/// (spec 3.5, 8.2). The request still goes to the service that got it.
+fn read_to_keys<'a>(
+    s: &Setup,
+    app: &'a mut App,
+) -> crate::transport::BoxFuture<'a, Result<crate::app::ReceiveReport, AppError>> {
+    use crate::transport::{BoxFuture, Request, Response};
+    use futures_util::FutureExt;
+
+    struct PauseAtKeys(Arc<ScriptedDispatch>);
+
+    impl Transport for PauseAtKeys {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+            Box::pin(async move {
+                if request.path_and_query.ends_with("/keys") {
+                    tokio::task::yield_now().await;
+                }
+                self.0.handle(&request)
+            })
+        }
+    }
+
+    store_parts_for(s, app.cert());
+    s.router
+        .add(ORIGIN, Arc::new(PauseAtKeys(s.w.dispatch.clone())));
+    let mut read = Box::pin(app.receive(None));
+    assert!(read.as_mut().now_or_never().is_none());
+    assert!(s.log().last().unwrap().ends_with("/keys"));
+    s.router.add_dispatch(ORIGIN, &s.w.dispatch);
+    read
+}
+
+async fn receive_across_change(superseded: bool) {
+    use super::feed_wait::received;
+    use crate::app::state::{Cursor, key};
+    use pubky_dispatch_core::http::{NoticeReason, RecoveryNotice};
+
+    let s = Setup::new();
+    let phone = s.join("phone").await;
+    let mut app = s.join("tablet").await;
+    app.receive(None).await.unwrap();
+    let saved = app.cursor();
+    let (seq, message) = super::flows::notice(&s.w, &phone, app.app_id(), "first");
+    let key = format!("notes/{}", message.msg_id);
+    let reader = app.reader();
+    let read = read_to_keys(&s, &mut app);
+    assert_eq!(s.protocol.sample.received.lock().unwrap()[0].0, seq);
+    let cursor: Cursor = reader.get(key::CURSOR).await.unwrap().unwrap();
+    assert_eq!(cursor.seq, saved.seq);
+    let report = if superseded {
+        // A later head sends the app to the published document (wire 7.1).
+        change_the_key_in_place(&s);
+        s.w.dispatch.lock().tip.generation = 2;
+        let report = read.await.unwrap();
+        assert_eq!(report.cursor.generation, 2);
+        report
+    } else {
+        let notice = RecoveryNotice {
+            generation: 1,
+            reason: NoticeReason::Behind,
+            permanent: false,
+        };
+        s.w.dispatch.fail_next(Fault::Error {
+            path: "/keys".into(),
+            code: ErrorCode::RecoveryRequired,
+            current: notice.to_current(),
+        });
+        let stopped = read.await.unwrap();
+        assert!(stopped.stopped);
+        assert_eq!(stopped.cursor, saved);
+        assert!(app.recovery_required().is_some());
+        assert!(received(&stopped.events).is_empty());
+        assert_eq!(
+            app.protocol_get("sample", key.as_bytes()).await.unwrap(),
+            None
+        );
+        app.receive(None).await.unwrap()
+    };
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(
+        app.protocol_get("sample", key.as_bytes()).await.unwrap(),
+        Some(b"first".to_vec())
+    );
+    assert!(received(&app.receive(None).await.unwrap().events).is_empty());
+}
+
+#[tokio::test]
+async fn test_receive_recovery_notice_keeps_the_unsaved_entry() {
+    receive_across_change(false).await;
+}
+
+#[tokio::test]
+async fn test_receive_superseded_generation_keeps_the_unsaved_entry() {
+    receive_across_change(true).await;
+}
+
 #[tokio::test]
 async fn test_receive_transport_failure_allows_pending_display_preview() {
     use super::moves::{freeze_for, next_key};

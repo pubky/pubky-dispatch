@@ -1096,9 +1096,10 @@ impl App {
             });
             self.note_chain_gap((verified_seq, checkpoint_seq), true, tx)
                 .await?;
-            if let Some(chain) = self.state.chain.as_mut() {
-                chain.write(tx)?;
-            }
+        }
+        // The page moved the chain, also without a gap: saved with the date it gives.
+        if let Some(chain) = self.state.chain.as_mut() {
+            chain.write(tx)?;
         }
         let Some(first @ FeedItem::Chain(item)) = page.items.first() else {
             return fallback();
@@ -1744,6 +1745,29 @@ mod tests {
             matches!(error, AppError::Dispatch(ClientError::InvalidResponse(_))),
             "{error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_loss_dated_without_a_gap_saves_the_chain_with_the_date() {
+        // The page that dates the loss moves the chain. Both are in the registration's own
+        // save, so an app opened again before the step's end holds the chain that dated it
+        // (Dispatch spec 12.6 step 1).
+        use crate::app::tests::moves::{load_loss, loss_registration_unanswered};
+        let (lost, store, _) = loss_registration_unanswered(60_000).await;
+        let mut app = load_loss(&lost, store.clone()).await.unwrap();
+        let mut loss = app.loss_record().await.unwrap().unwrap();
+        let read = |app: &App| {
+            let chain = app.state.chain.as_ref().unwrap();
+            (chain.verified_seq(), chain.newest, chain.read_through)
+        };
+        let before = read(&app);
+        app.loss_register(&mut loss).await.unwrap();
+        assert!(!app.chain_gap());
+        let held = read(&app);
+        assert_ne!(held, before, "the page moved the chain");
+        drop(app);
+        let app = load_loss(&lost, store).await.unwrap();
+        assert_eq!(read(&app), held);
     }
 
     #[test]
