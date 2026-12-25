@@ -25,6 +25,8 @@
 //! bytes, so the service answers it as a retry (Dispatch spec 6.4; Dispatch wire 2.1, 6.4 step
 //! 5).
 
+use std::collections::BTreeSet;
+
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::claims::{ClaimEntry, ClaimType, ClaimView, EntryKind};
 use pubky_dispatch_core::enc::{b64, serde_b64_vec};
@@ -176,6 +178,60 @@ pub struct OpBatch {
     queued: Vec<SignedMessage>,
     protocol: Option<String>,
     kept_id_key: Option<KeptIdKey>,
+    /// See [`OpBatch::may_wait`].
+    may_wait: bool,
+}
+
+/// The batches still kept after an [`App::send_kept_batches`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeptBatchesLeft {
+    /// None: each was answered, or dropped as its event says.
+    Nothing,
+    /// Some that the call didn't get to. Calling again sends more.
+    More,
+    /// One that couldn't be sent now, and those behind it. A later read or write tries it again.
+    Unsent,
+}
+
+/// A record or a claim, by its key: what a write builds on by the version or the step that
+/// the service gave it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Built {
+    Record([u8; 32]),
+    Claim([u8; 32]),
+}
+
+impl Built {
+    /// The record or claim `kind` writes; `None` for an operation on a list, a code or an
+    /// app's own keys, which no write names a version of.
+    fn written(kind: &OpKind) -> Option<Self> {
+        match kind {
+            OpKind::RecordPut(put) => Some(Self::Record(put.key)),
+            // A key of another length names no claim, and the service refuses the entry.
+            OpKind::Claim(claim) => claim.claim_key.as_slice().try_into().ok().map(Self::Claim),
+            OpKind::AllowPut { .. }
+            | OpKind::AllowDelete { .. }
+            | OpKind::DenyPut { .. }
+            | OpKind::DenyDelete { .. }
+            | OpKind::InviteCodePut(_)
+            | OpKind::InviteCodeDelete { .. }
+            | OpKind::AppPut { .. }
+            | OpKind::ReceiveKeyPut { .. }
+            | OpKind::KeyBundlePut(_)
+            | OpKind::CertPut { .. } => None,
+        }
+    }
+
+    /// The record or claim `condition` is on; `None` for one on the service's time.
+    fn of_condition(condition: &Condition) -> Option<Self> {
+        match condition {
+            Condition::RecordCurrent { key, .. } | Condition::RecordVersion { key, .. } => {
+                Some(Self::Record(*key))
+            }
+            Condition::ClaimStep { claim_key, .. } => Some(Self::Claim(*claim_key)),
+            Condition::ServerTimeIn { .. } => None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -288,6 +344,50 @@ impl OpBatch {
         self
     }
 
+    /// The batch may wait behind batches kept from earlier calls. While one is kept,
+    /// [`App::submit_batch`] keeps this one behind it at once, sends nothing and returns
+    /// [`AppError::Kept`] around [`Refusal::KeptBatchesAhead`]. So a write the user made is
+    /// saved also while the Dispatch doesn't answer. It goes in its turn, with a read or
+    /// [`App::send_kept_batches`]. With nothing kept this changes nothing.
+    ///
+    /// Use it for a write that is still wanted whenever it goes, not for one the app makes
+    /// again by itself: each try would keep one more batch. It has no effect in two cases,
+    /// where the call sends the oldest kept batch first, as without it:
+    ///
+    /// - **The batch holds an own `attempt`.** The caller waits for the attempt's proof to
+    ///   act on, so the call tries to make way for it.
+    /// - **A kept batch writes a record or a claim that this one writes or has a condition
+    ///   on.** Only the service gives the next version of a record (Dispatch spec 10.3), so
+    ///   this batch can't build on that write yet: sent after it, it would be refused with
+    ///   `409 conflict`. While such a batch is still kept, the call fails with
+    ///   [`AppError::Ahead`] and keeps nothing of this one.
+    pub fn may_wait(mut self) -> Self {
+        self.may_wait = true;
+        self
+    }
+
+    /// Whether [`OpBatch::may_wait`] counts: never for a batch with an own `attempt`.
+    fn waits(&self) -> bool {
+        self.may_wait
+            && !self
+                .ops
+                .iter()
+                .any(|(_, kind)| matches!(kind, OpKind::Claim(c) if c.kind == ClaimType::Attempt))
+    }
+
+    /// What the batch builds on: the records and claims it writes or has a condition on.
+    fn built_on(&self) -> BTreeSet<Built> {
+        self.ops
+            .iter()
+            .flat_map(|(conditions, kind)| {
+                conditions
+                    .iter()
+                    .filter_map(Built::of_condition)
+                    .chain(Built::written(kind))
+            })
+            .collect()
+    }
+
     /// A message signed by [`App::sign_message`], put in the outbox once the Dispatch applies
     /// the batch, with what its answer settles (Dispatch spec 8.2, 11). The batch is kept with
     /// it before it is first sent, so a crash never loses the message once the batch may
@@ -396,7 +496,8 @@ impl App {
     ///   A replacement could apply the work twice.
     /// - [`AppError::Ahead`] means an earlier batch blocked this call before the new batch
     ///   was signed, saved or sent. Call [`App::receive`] to settle the earlier batch,
-    ///   then decide whether the new write is still needed.
+    ///   then decide whether the new write is still needed. A write the user made can wait
+    ///   behind the earlier batch instead ([`OpBatch::may_wait`]).
     /// - A bare store error can leave the outcome of a commit unknown. Reopen or inspect
     ///   the store before issuing the work again.
     ///
@@ -432,10 +533,17 @@ impl App {
     /// [`Refusal::KeptBatchesAhead`], with the oldest batch's ID and any first-send stamp.
     /// If the earlier resend returns `410 moved`, it likewise
     /// queues this one and wraps that refusal. Other network or Dispatch failures that leave
-    /// the earlier batch pending return [`AppError::Ahead`]. Reads retry saved bytes in
-    /// order before the feed. A sent batch past its answer window (30 days less an hour
-    /// from its first-send stamp, [`super::KEPT_BATCH_ANSWER_MS`]) cannot be
-    /// retried. The client drops and reports it unless shared evidence settles it.
+    /// the earlier batch pending return [`AppError::Ahead`].
+    ///
+    /// A batch that may wait ([`OpBatch::may_wait`]) is saved behind the earlier ones at
+    /// once, without a retry of any, and the call returns [`AppError::Kept`] around
+    /// [`Refusal::KeptBatchesAhead`]. If it builds on a record or claim that an earlier
+    /// batch writes, it is never saved behind that one: the call retries the oldest as any
+    /// write does, and returns [`AppError::Ahead`] while such a batch is left.
+    ///
+    /// Reads retry saved bytes in order before the feed. A sent batch past its answer window
+    /// (30 days less an hour from its first-send stamp, [`super::KEPT_BATCH_ANSWER_MS`])
+    /// cannot be retried. The client drops and reports it unless shared evidence settles it.
     /// Claim, record and admission writes follow this order.
     /// The step-conditional `failed` write for a refused attempt can go first.
     ///
@@ -489,9 +597,13 @@ impl App {
         refuse_lifecycle_ops(batch.ops.iter().map(|(_, kind)| kind))?;
         self.outbox_items(&batch.queued).await?;
         self.refuse_before_upload().await?;
+        // One that may wait is kept behind the batches from earlier calls at once, but not
+        // behind one it would have to build on ([`OpBatch::may_wait`]).
+        let may_wait = batch.waits();
+        let waits = may_wait && !self.builds_on_kept(&batch).await?;
         // At most one batch kept from an earlier call goes first; with more kept, this
         // one is kept behind them, so the call sends at most two batches.
-        let resent = if again {
+        let resent = if again || waits {
             Ok(self.kept_ahead().await?.is_some())
         } else {
             self.resume_kept(KEPT_RESENDS_PER_WRITE, None).await
@@ -526,6 +638,17 @@ impl App {
             }
             Err(error) => return Err(error),
         };
+        if may_wait
+            && !waits
+            && let Some(error) = &behind
+            && self.builds_on_kept(&batch).await?
+            && let Some(ahead) = self.kept_ahead().await?
+        {
+            return Err(AppError::Ahead {
+                ahead,
+                error: Box::new(error.clone()),
+            });
+        }
         let attempts: Vec<(usize, ClaimEntry)> = batch
             .ops
             .iter()
@@ -1014,17 +1137,21 @@ impl App {
     /// and none starts past the call's time budget. A batch that can't be sent now stays
     /// kept, with those behind it, and doesn't fail the call, as in a flush.
     ///
+    /// Returns what is left ([`KeptBatchesLeft`]).
+    ///
     /// # Errors
     ///
     /// A store failure, or an alarm.
-    pub async fn send_kept_batches(&mut self) -> Result<(), AppError> {
+    pub async fn send_kept_batches(&mut self) -> Result<KeptBatchesLeft, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             let budget = self.begin_budget();
             match self.resume_kept(KEPT_RESENDS_PER_READ, Some(&budget)).await {
                 Err(error) if super::send::is_local(&error) => Err(error),
-                _ => Ok(()),
+                Ok(true) => Ok(KeptBatchesLeft::More),
+                Ok(false) if self.kept_ahead().await?.is_none() => Ok(KeptBatchesLeft::Nothing),
+                Ok(false) | Err(_) => Ok(KeptBatchesLeft::Unsent),
             }
         })
         .await
@@ -1057,6 +1184,23 @@ impl App {
                 .map(|at| at.saturating_add(super::KEPT_BATCH_ANSWER_MS)),
             kept: count,
         }))
+    }
+
+    /// Whether a kept batch writes a record or a claim `batch` builds on
+    /// ([`OpBatch::may_wait`]).
+    async fn builds_on_kept(&self, batch: &OpBatch) -> Result<bool, AppError> {
+        let built_on = batch.built_on();
+        for (_, pending) in self.kept_batches().await? {
+            let kept = Batch::from_body(pending.body)?;
+            let mut written = kept
+                .ops()
+                .iter()
+                .filter_map(|op| Built::written(&op.body().kind));
+            if written.any(|one| built_on.contains(&one)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// [`App::resume_batches`], for at most `limit` kept batches: returns whether more are
