@@ -30,14 +30,14 @@ use crate::testing::{DISPATCH_ORIGIN, Fault, Retention};
 use crate::transport::Transport;
 
 /// Another person with one app, who writes to alice.
-struct Sender {
+pub(super) struct Sender {
     key: IdentityKey,
     keys: AppKeys,
     cert: AppCert,
 }
 
 impl Sender {
-    fn new(w: &World, name: &str) -> Self {
+    pub(super) fn new(w: &World, name: &str) -> Self {
         let named = identity(name);
         let keys = named.app_keys("shop");
         let cert = cert_for(named.key(), &keys, START - 1000, &["sample-a"]);
@@ -82,7 +82,7 @@ impl Sender {
             .0
     }
 
-    fn note(&self, w: &World, to: [u8; 16]) -> u64 {
+    pub(super) fn note(&self, w: &World, to: [u8; 16]) -> u64 {
         self.note_under(w, &self.cert, to)
     }
 }
@@ -132,7 +132,7 @@ fn poll_pending<F: Future>(call: &mut std::pin::Pin<Box<F>>) {
     assert!(call.as_mut().poll(cx).is_pending());
 }
 
-async fn drive(app: &mut App) {
+pub(super) async fn drive(app: &mut App) {
     let app = &tokio::sync::Mutex::new(app);
     drive_peers(|turn| async move { turn.run(&mut **app.lock().await).await })
         .await
@@ -459,8 +459,9 @@ async fn test_peers_answer_that_is_not_committed_drops_nothing() {
         s.w.clock.advance_ms(1_000);
         store.fail_put_once(b"ident/");
         let failed = if lookup {
-            let found = app.begin_identity_lookup(&carol.pubky(), true).await;
-            found.is_err()
+            let begun = app.begin_identity_lookup(&carol.pubky(), true).await;
+            let answer = begun.unwrap().ask.unwrap().ask().await;
+            app.continue_identity_lookup(answer).await.is_err()
         } else {
             let (work, ask) = ask_of(&mut app, &carol).await;
             app.peer_step(&work, Some(ask.ask().await)).await.is_err()
@@ -1616,6 +1617,41 @@ async fn test_peers_page_is_dropped_once_something_changed() {
     }
 }
 
+/// A restored app is exempt from the rule on missing chain items until it moved its cursor and
+/// then read the feed to its end (Dispatch wire 7.4.4). The page it kept from before the move
+/// is no such read: the next one asks the feed.
+#[tokio::test]
+async fn test_peers_page_from_before_a_restored_apps_cursor_move_ends_nothing() {
+    use crate::app::state::RestorePending;
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.receive(None).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    let me = app.app_id();
+    drop(app);
+    let other = w.other_app("other", &[Permission::ListsManage]);
+    let deny = OpKind::DenyPut { pubky: [1; 32] };
+    w.dispatch.app_op(&other, deny).unwrap();
+    let carol = Sender::new(&w, "carol");
+    let seq = carol.note(&w, me);
+    let mut app = App::restore(w.env(), w.protocol.clone(), World::config(), &backup)
+        .await
+        .unwrap();
+    while app.receive(None).await.unwrap().more {}
+    app.end_reconcile_all().await.unwrap();
+    assert!(!app.reconcile_mode());
+    let restore = |app: &App| app.state.chain.as_ref().unwrap().restore;
+    assert_eq!(restore(&app), Some(RestorePending::Cursor));
+    app.flush_cursor().await.unwrap();
+    assert_eq!(restore(&app), Some(RestorePending::Read));
+    assert!(app.peer_requests.page.is_some(), "no page kept");
+    drive(&mut app).await;
+    let report = app.receive(None).await.unwrap();
+    assert!(!report.page_kept);
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(restore(&app), None);
+}
+
 /// An alarm ends the page, also one that the user resolved since.
 #[tokio::test]
 async fn test_peers_page_is_dropped_by_an_alarm() {
@@ -1695,6 +1731,8 @@ async fn test_peers_page_after_a_gap_in_the_chain() {
                 }
             }
             assert!(app.chain_gap());
+            let told = |event: &&AppEvent| matches!(event, AppEvent::ContinuityUnverified { .. });
+            assert_eq!(events.iter().filter(told).count(), 1, "{events:?}");
             // A listing made before the page has the feed asked anew.
             assert!(page_kept == keeps || !reads_lists);
             assert_eq!(received(&events), [seq]);

@@ -14,23 +14,22 @@
 
 mod file;
 mod index;
+mod text;
 
 pub use file::{FiledRecord, HistoryFile};
 pub use index::{Index, IndexPage, IndexRoot, IndexUpdate, KEY_PREFIX_LEN, ListedFile, key_prefix};
 
-use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
-
-use crate::enc::{b64, derive, hash, serde_b64};
+use crate::enc::{Obj, b64, derive, hash};
 use crate::error::{Error, Result, invalid};
 use crate::json::parse_json;
 use crate::keys::ScopeKeys;
 use crate::labels;
-use crate::sealed::{MAX_CT_LEN, RecordValue, SealedValue};
+use crate::sealed::{MAX_CT_LEN, MAX_JSON_LEN, RecordValue, SealedValue};
+use text::{Members, Others, bytes32, with_others};
 
 /// The most bytes a stored file takes: a sealed value's JSON with the longest `ct` in base64url
-/// and 1 KiB for its other members, whose longest is a scope of 255 characters (Dispatch wire
-/// 6.2, 3.14): 350,571. A longer one is never read.
+/// and 1 KiB for its other members, whose longest is a scope of 65 characters (Dispatch wire
+/// 3.1, 6.2, 3.14): 350,571. A longer one is never read.
 pub const MAX_STORED_LEN: usize = (MAX_CT_LEN * 4).div_ceil(3) + 1024;
 
 /// What a stored file holds. Its folder says so, since a name is only a hash and an app that
@@ -74,23 +73,19 @@ pub fn stored_name(bytes: &[u8]) -> [u8; 32] {
 }
 
 /// The value of a history record (Dispatch wire 3.14): `{"v":1,"index":"<root>"}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HistoryPointer {
-    v: u64,
     /// The name of the index's root.
-    #[serde(with = "serde_b64")]
     pub index: [u8; 32],
-    #[serde(flatten)]
-    other: Map<String, Value>,
+    other: Others,
 }
 
 impl HistoryPointer {
     /// The value that names the root `index`.
     pub fn new(index: [u8; 32]) -> Self {
         Self {
-            v: 1,
             index,
-            other: Map::new(),
+            other: Others::new(),
         }
     }
 
@@ -107,9 +102,15 @@ impl HistoryPointer {
     ///
     /// # Errors
     ///
-    /// [`Error::Invalid`] if it can't be written.
+    /// [`Error::Invalid`] for JSON over the 262,140 bytes a sealed value has.
     pub fn to_json(&self) -> Result<Vec<u8>> {
-        write_json(self)
+        let mut known = document();
+        known.str("index", &b64(&self.index));
+        let json = with_others(known, &self.other);
+        if json.len() > MAX_JSON_LEN {
+            return invalid("Dispatch wire 3.14: a history record longer than a sealed value");
+        }
+        Ok(json)
     }
 
     /// Read a history record's value. One that doesn't read never counts as no history
@@ -120,7 +121,11 @@ impl HistoryPointer {
     /// [`Error::LaterVersion`] for a later `v`, which this app must not write over;
     /// [`Error::Invalid`] for JSON that isn't a history record's.
     pub fn read(json: &[u8]) -> Result<Self> {
-        read_versioned(json)
+        let mut members = Members::of_document(json)?;
+        Ok(Self {
+            index: bytes32(members.take("index")?)?,
+            other: members.others(),
+        })
     }
 }
 
@@ -191,7 +196,7 @@ impl Binding<'_> {
             &self.slot(kind),
             json,
         )?;
-        let bytes = write_json(&sealed)?;
+        let bytes = serde_json::to_vec(&sealed)?;
         Ok(Stored {
             name: stored_name(&bytes),
             bytes,
@@ -203,8 +208,9 @@ impl Binding<'_> {
     /// # Errors
     ///
     /// [`Error::Invalid`] for bytes too long or whose hash isn't `name`, so another file or a
-    /// damaged one, and for a sealed value of another scope; [`Error::Crypto`] when `keys` hold
-    /// no key for it or it doesn't open as this kind and for this history.
+    /// damaged one, and for a sealed value of another scope or without a data epoch;
+    /// [`Error::Crypto`] when `keys` hold no key for it or it doesn't open as this kind and for
+    /// this history.
     pub fn open(
         &self,
         kind: StoredKind,
@@ -218,7 +224,7 @@ impl Binding<'_> {
         if stored_name(bytes) != *name {
             return invalid("Dispatch wire 3.14: a file's name isn't the hash of its bytes");
         }
-        let sealed: SealedValue = parse_json(bytes)?;
+        let sealed = read_sealed(bytes)?;
         if sealed.scope != self.read_scope {
             return invalid("Dispatch wire 3.14: a file sealed for another scope");
         }
@@ -244,31 +250,27 @@ pub fn stored_epoch(bytes: &[u8]) -> Result<u64> {
     if bytes.len() > MAX_STORED_LEN {
         return invalid("Dispatch wire 3.14: a file longer than any a writer makes");
     }
-    match parse_json::<SealedValue>(bytes)?.data_epoch {
-        0 => invalid("Dispatch wire 6.2: a sealed value has no data epoch 0"),
-        epoch => Ok(epoch),
-    }
+    Ok(read_sealed(bytes)?.data_epoch)
 }
 
-fn write_json<T: Serialize>(value: &T) -> Result<Vec<u8>> {
-    serde_json::to_vec(value)
-        .map_err(|_| Error::Invalid("Dispatch wire 3.14: a value that can't be written".into()))
+/// The sealed value a stored file is. A type's derived reader takes an array of its members'
+/// values for the object, so that is refused first.
+fn read_sealed(bytes: &[u8]) -> Result<SealedValue> {
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        return invalid("Dispatch wire 6.2: a sealed value that isn't an object");
+    }
+    let sealed: SealedValue = parse_json(bytes)?;
+    if sealed.data_epoch == 0 {
+        return invalid("Dispatch wire 6.2: a sealed value has no data epoch 0");
+    }
+    Ok(sealed)
 }
 
-/// Read a document with a `v` member, telling a later version apart from a broken one.
-fn read_versioned<T: serde::de::DeserializeOwned>(json: &[u8]) -> Result<T> {
-    #[derive(Deserialize)]
-    struct Version {
-        v: u64,
-    }
-    match parse_json::<Version>(json)?.v {
-        0 => invalid("Dispatch wire 3.14: a history has no version 0"),
-        // The whole document was checked above, whatever its type.
-        1 => Ok(serde_json::from_slice(json)?),
-        _ => Err(Error::LaterVersion(
-            "Dispatch wire 3.14: a history of a later version".into(),
-        )),
-    }
+/// The start of a document of this version (Dispatch wire 3.14).
+fn document() -> Obj {
+    let mut known = Obj::new();
+    known.int("v", 1);
+    known
 }
 
 #[cfg(test)]

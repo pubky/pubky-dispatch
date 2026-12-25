@@ -3773,9 +3773,11 @@ async fn test_records_followed_proof_upgrades_and_survives_a_proofless_read() {
 
 #[tokio::test]
 async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
+    // More records than one read lists, one a page.
+    let records = crate::app::LISTING_PAGES_PER_READ as usize + 2;
     let s = Setup::new();
     let mut writer = s.join("wallet").await;
-    for n in 0..6 {
+    for n in 0..records {
         let name = format!("item-{n}");
         writer
             .put_record(&s.target(&name), &value(&[&name]), vec![])
@@ -3802,7 +3804,7 @@ async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
         .unwrap()
         .unwrap();
     assert_eq!(current.identity, reader.identity());
-    assert_eq!(current.live.len(), 6);
+    assert_eq!(current.live.len(), records);
     assert!(current.uncertain_keys.is_empty());
     assert!(
         writer
@@ -3822,7 +3824,7 @@ async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.live.len(), 7);
+    assert_eq!(current.live.len(), records + 1);
     assert!(current.uncertain_keys.is_empty());
     reader.delete_record(&local, vec![]).await.unwrap();
     assert_eq!(
@@ -3833,7 +3835,7 @@ async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
             .unwrap()
             .live
             .len(),
-        6
+        records
     );
     assert_eq!(s.w.dispatch.lock().shared.listings, listed);
 
@@ -3854,7 +3856,7 @@ async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.live.len(), 5);
+    assert_eq!(current.live.len(), records - 1);
     assert!(current.uncertain_keys.is_empty());
 }
 
@@ -10443,11 +10445,13 @@ async fn test_records_write_of_another_record_names_no_app() {
 
 #[tokio::test]
 async fn test_records_listing_reads_at_most_its_page_budget_and_goes_on() {
-    // Six records, one a page: a call lists four and says more; the next goes on from
-    // there to the end. The call after that starts at the beginning again.
+    // Two records more than a call's page budget, one a page: a call lists its budget and
+    // says more; the next goes on from there to the end. The call after that starts at the
+    // beginning again.
+    let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    for n in 0..6 {
+    for n in 0..budget + 2 {
         let name = format!("n{n}");
         app.put_record(&s.target(&name), &value(&[name.as_str()]), vec![])
             .await
@@ -10458,17 +10462,14 @@ async fn test_records_listing_reads_at_most_its_page_budget_and_goes_on() {
     let before = listings();
     let first = app.list_collection(&items()).await.unwrap();
     assert!(first.more, "{first:?}");
-    assert_eq!(first.records, 4);
-    assert_eq!(
-        listings() - before,
-        u64::from(crate::app::LISTING_PAGES_PER_READ)
-    );
+    assert_eq!(first.records, budget);
+    assert_eq!(listings() - before, budget);
     let second = app.list_collection(&items()).await.unwrap();
     assert!(!second.more, "{second:?}");
     assert_eq!(second.records, 2);
     let third = app.list_collection(&items()).await.unwrap();
     assert!(third.more, "{third:?}");
-    assert_eq!(third.records, 4);
+    assert_eq!(third.records, budget);
 }
 
 #[tokio::test]
@@ -10570,13 +10571,14 @@ async fn test_records_retained_child_key_reads_the_same_collection_after_a_paren
 
 #[tokio::test]
 async fn test_records_listing_named_permanent_generations_restarts_a_narrow_scan() {
+    let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
     let s = Setup::new();
     let family = Collection::with_permanent_generations("sample.items", "sample-a", &["sample-a"]);
     *s.protocol.collections.lock().unwrap() = Some(vec![family.clone()]);
     let mut reader = s.join("wallet").await;
     let mut writer = s.join("phone").await;
     let named = |g| Collection::new(&family.name, family.policy.clone().permanent(Some(g)));
-    for n in 0..6 {
+    for n in 0..budget + 2 {
         let key = format!("recipient-{n}");
         writer
             .put_record(
@@ -10590,17 +10592,17 @@ async fn test_records_listing_named_permanent_generations_restarts_a_narrow_scan
     s.w.dispatch.lock().max_page_bytes = 1;
     let first = reader.list_collection(&named(2)).await.unwrap();
     assert!(first.more);
-    assert_eq!(first.records, 4);
+    assert_eq!(first.records, budget);
     assert!(reader.records_of(&family.name).await.unwrap().is_empty());
 
     let first = reader.list_collection(&family).await.unwrap();
     assert!(first.more);
-    assert_eq!(first.records, 4);
+    assert_eq!(first.records, budget);
     let second = reader.list_collection(&family).await.unwrap();
     assert!(!second.more);
     assert_eq!(second.records, 2);
     let found = reader.records_of(&family.name).await.unwrap();
-    assert_eq!(found.len(), 6);
+    assert_eq!(found.len() as u64, budget + 2);
     assert!(
         found
             .iter()
@@ -10618,9 +10620,10 @@ async fn test_records_listing_named_permanent_generations_restarts_a_narrow_scan
 
 #[tokio::test]
 async fn test_records_list_collections_reads_at_most_its_page_budget_and_goes_on() {
+    let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    for n in 0..6 {
+    for n in 0..budget + 2 {
         let name = format!("n{n}");
         app.put_record(&s.target(&name), &value(&[name.as_str()]), vec![])
             .await
@@ -10630,13 +10633,43 @@ async fn test_records_list_collections_reads_at_most_its_page_budget_and_goes_on
     let listings = || s.w.dispatch.lock().shared.listings;
     let before = listings();
     assert!(app.list_collections().await.unwrap(), "more");
-    assert_eq!(
-        listings() - before,
-        u64::from(crate::app::LISTING_PAGES_PER_READ)
-    );
+    assert_eq!(listings() - before, budget);
     assert!(!app.list_collections().await.unwrap(), "to the end");
-    assert_eq!(listings() - before, 6);
+    assert_eq!(listings() - before, budget + 2);
     assert!(!app.listing_owed().await.unwrap());
+}
+
+#[tokio::test]
+async fn test_receive_lists_five_small_collections_at_one_read() {
+    // Each collection takes a page, an empty one too. A joining app lists all five at its
+    // first read, the two with a record and the three without.
+    let s = Setup::new();
+    let collections: Vec<Collection> = (0..5)
+        .map(|n| {
+            Collection::new(
+                &format!("sample.items{n}"),
+                Policy::new("sample-a", &["sample-a"]),
+            )
+        })
+        .collect();
+    *s.protocol.collections.lock().unwrap() = Some(collections.clone());
+    let mut writer = s.join("phone").await;
+    let mut keys = Vec::new();
+    for collection in &collections[..2] {
+        let target = RecordTarget::new(collection.clone(), b"first");
+        let written = writer.put_record(&target, &value(&["a"]), vec![]).await;
+        keys.push(written.unwrap().key);
+    }
+    let mut reader = s.join("wallet").await;
+    assert!(reader.listing_owed().await.unwrap());
+    let before = s.w.dispatch.lock().shared.listings;
+    let report = reader.receive(None).await.unwrap();
+    assert!(!report.more, "{report:?}");
+    assert_eq!(s.w.dispatch.lock().shared.listings - before, 5);
+    assert!(!reader.listing_owed().await.unwrap());
+    for key in keys {
+        assert!(reader.shared_record(&key).await.unwrap().is_some());
+    }
 }
 
 #[test]
@@ -15974,7 +16007,7 @@ async fn renewal_widening_a_listing(split: bool) {
         .await
         .unwrap();
     let key = phone.record_key(&till).unwrap();
-    for n in 0..6 {
+    for n in 0..crate::app::LISTING_PAGES_PER_READ + 2 {
         let target = RecordTarget::new(big.sub_scope("kiosk").unwrap(), format!("b{n}").as_bytes());
         phone
             .put_record(&target, &value(&["b"]), vec![])
@@ -15993,7 +16026,7 @@ async fn renewal_widening_a_listing(split: bool) {
     wallet.receive_known(None).await.unwrap();
     assert_eq!(wallet.cert().hash(), earlier.hash());
     // A missed item owes a listing; with one record a page, the family's one page, then
-    // three of the six of `sample.big`.
+    // the records of `sample.big`, more than the rest of the read's page budget.
     if split {
         s.w.dispatch.lock().max_page_bytes = 1;
     }
@@ -16278,8 +16311,9 @@ async fn test_records_listing_that_goes_on_still_publishes_what_is_owed_once_a_r
         .unwrap();
     let me = app.app_id();
     let path = pubky_dispatch_core::records::app_record_path(&me);
-    // Fourteen records, one a listing page: a listing takes four reads.
-    for n in 0..14 {
+    // Three reads' page budgets and two records more, one a listing page: a listing takes
+    // four reads.
+    for n in 0..3 * crate::app::LISTING_PAGES_PER_READ + 2 {
         let target = RecordTarget::new(items(), format!("n{n}").as_bytes());
         app.put_record(&target, &value(&["a"]), vec![])
             .await
@@ -23055,6 +23089,27 @@ async fn test_record_put_back_release_keeps_the_move_an_unanswered_replacement_c
         );
     })
     .await;
+}
+
+#[tokio::test]
+async fn test_record_put_back_goes_while_a_call_waits_at_every_read() {
+    // Each read ends as early as it may, and still tries one record to put back.
+    use std::sync::atomic::Ordering::SeqCst;
+    let s = Setup::new();
+    let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
+    let key = reader.record_key(&target).unwrap();
+    read_on(&mut reader).await;
+    assert!(replacement_at(&reader, &key).is_some());
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.publish_records.store(true, SeqCst);
+    let sent = s.w.dispatch.record_writes_sent();
+    let calls = crate::app::WaitingCalls::default();
+    let _waiting = calls.add();
+    for _ in 0..3 {
+        reader.receive_until_called(&calls).await.unwrap();
+    }
+    assert_eq!(s.w.dispatch.record_writes_sent(), sent + 1);
+    assert!(replacement_at(&reader, &key).is_none());
 }
 
 #[tokio::test]
