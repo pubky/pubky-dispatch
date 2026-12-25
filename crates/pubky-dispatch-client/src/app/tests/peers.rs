@@ -459,8 +459,9 @@ async fn test_peers_answer_that_is_not_committed_drops_nothing() {
         s.w.clock.advance_ms(1_000);
         store.fail_put_once(b"ident/");
         let failed = if lookup {
-            let found = app.begin_identity_lookup(&carol.pubky(), true).await;
-            found.is_err()
+            let begun = app.begin_identity_lookup(&carol.pubky(), true).await;
+            let answer = begun.unwrap().ask.unwrap().ask().await;
+            app.continue_identity_lookup(answer).await.is_err()
         } else {
             let (work, ask) = ask_of(&mut app, &carol).await;
             app.peer_step(&work, Some(ask.ask().await)).await.is_err()

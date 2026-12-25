@@ -190,7 +190,7 @@ Call `unregister_push` to stop pushes to this device: it sets the remaining devi
 
 ## Looking up a recipient and sending
 
-Use `identity_of` for the newest checked peer document available. For an action on a peer's public app data, use `begin_identity_lookup` to allow a short wait for the service. Keep polling its Dispatch future while the user decides and pass the answer to `finish_identity_lookup`. Re-evaluate `PeerIdentity::may_act` before acting. `forget_directory` clears cached directory information. `recipients_for` selects eligible recipient apps for the message.
+Use `identity_of` for the newest checked peer document available. For an action on a peer's public app data, use `begin_identity_lookup` to keep the app free for other calls meanwhile and to allow a short wait for the service. It names what to ask next in `ask`: run that apart from the app and pass its answer to `continue_identity_lookup`, until `ask` is `None`. The peer's homeserver comes first, then its Dispatch. Keep the Dispatch's ask running while the user decides. `ask_file` reads another file on the peer's homeserver, such as an app record, the same way. Re-evaluate `PeerIdentity::may_act` before acting. `forget_directory` clears cached directory information. `recipients_for` selects eligible recipient apps for the message.
 
 | Case | What happened and what to do |
 |---|---|
