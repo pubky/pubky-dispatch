@@ -12,7 +12,9 @@
 //! - **A directory** (`dir/<pubky>`) is cached while the counterparty's `identity.json`
 //!   names the same Dispatch and generation, and only for the `identity.json` version it was
 //!   read under: a newer version, a newer `directory_version` in an append answer, or an
-//!   answer naming apps no longer current, has it read again before the next send.
+//!   answer naming apps no longer current, has it read again before the next send. A protocol
+//!   that is to know the counterparty's apps without sending to them asks for it by itself
+//!   ([`App::ask_peer_directory`]), and the next send goes by what that brought.
 //! - **Recipients** are the current apps whose certificate allows receiving the kind and
 //!   whose record lists it in `accepts`, narrowed by the protocol, each with a receive key
 //!   record that passes the six checks of Dispatch spec 8.1 against the highest `n` seen for
@@ -31,7 +33,9 @@ use pubky_dispatch_core::enc::{b64, pubky_id, serde_b64, zbase32_encode};
 use pubky_dispatch_core::envelope::Recipient;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::message::Message;
-use pubky_dispatch_core::records::{AppRecord, IdentityDoc, ReceiveKeyRecord, VersionOrder};
+use pubky_dispatch_core::records::{
+    AppCert, AppRecord, IdentityDoc, ReceiveKeyRecord, VersionOrder,
+};
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -174,7 +178,9 @@ pub(super) struct HandedOver {
     result: Result<PeersAnswer, ClientError>,
 }
 
-/// What a read of a counterparty's directory gave ([`App::ask_directory`]).
+/// What a read of a counterparty's directory gave ([`App::ask_directory`],
+/// [`App::ask_peer_directory`]).
+#[derive(Clone)]
 pub(super) struct DirectoryRead {
     /// The document it was read under.
     doc: IdentityDoc,
@@ -1201,6 +1207,95 @@ impl App {
         }
         self.keep_read_directory(pubky, &read.doc, read.began_ms, directory)
             .await
+    }
+
+    /// The read of `pubky`'s directory at the Dispatch the copy held of its `identity.json`
+    /// names (Dispatch wire 7.4.10), as a request that runs without the app, for a protocol
+    /// that is to know the counterparty's apps before it sends them anything: a send reads the
+    /// directory by itself. One already asked for under the same copy is shared.
+    /// [`App::take_peer_directory`] takes the answer, and [`App::peer_certificates`] then has
+    /// the certificates. The app asks in its own name, and a Dispatch that doesn't admit it
+    /// (Dispatch spec 7) refuses.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Usage`] for the own identity; [`Refusal::NotNow`] for one seen equivocating,
+    /// or one the app holds no copy of ([`App::begin_identity_lookup`]); a refusal of an app
+    /// that is stopped; a store failure.
+    pub async fn ask_peer_directory(&mut self, pubky: &[u8; 32]) -> Result<PeerAsk, AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            self.refuse_own(pubky)?;
+            self.refuse_equivocated(pubky).await?;
+            let held = identity::held_copy(&self.reader(), pubky).await?;
+            let (doc, _) = held.ok_or_else(no_copy)?;
+            let inbox = doc.inbox();
+            let asked = Asked::Directory(inbox.url.clone(), inbox.service_key, doc.version());
+            let client = self.peer_client(pubky, &doc)?;
+            let clock = Arc::clone(&self.env.clock);
+            let load = Arc::downgrade(&self.peer_requests.load);
+            let request = async move {
+                let began_ms = clock.now_ms();
+                let result = client.directory(None).await;
+                let read = DirectoryRead {
+                    doc,
+                    began_ms,
+                    result,
+                };
+                PeerRead::Directory(Box::new(read), load)
+            };
+            Ok(self.share_ask(pubky, asked, Box::pin(request)))
+        })
+        .await
+    }
+
+    /// Take the answer to [`App::ask_peer_directory`], as a send takes its own read of the
+    /// directory: the copy of `identity.json` in it goes through the version floor and the
+    /// equivocation check (Dispatch spec 4.3), and it replaces no directory read later. The
+    /// answer changes nothing where it brought none, where the counterparty moved to another
+    /// Dispatch or was seen equivocating since, and where another app value asked, such as this
+    /// app before it was closed.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Usage`] for the answer to another ask; a store failure.
+    pub async fn take_peer_directory(&mut self, answer: PeerAnswer) -> Result<(), AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            let (read, load) = answer.directory()?;
+            let pubky = read.doc.identity();
+            if !self.asked_here(load)
+                || self.has_equivocated(&pubky).await?
+                || !self.is_at(&pubky, &read.at()).await?
+            {
+                return Ok(());
+            }
+            match self.take_directory_read(&pubky, read.clone()).await {
+                // As good as not read.
+                Err(AppError::Store(StoreError::TooLarge { .. })) => self.reload_now().await,
+                Err(error) if super::send::is_local(&error) => Err(error),
+                Ok(_) | Err(_) => Ok(()),
+            }
+        })
+        .await
+    }
+
+    /// The certificates in the directory the app holds of `pubky`, each verified with that
+    /// identity's key: empty when it holds none, as one too large to keep. No request is made.
+    /// What the directory shows may have changed since: a certificate counts only while the
+    /// newest `identity.json` lists its hash ([`IdentityDoc::listed_cert`]).
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn peer_certificates(&self, pubky: &[u8; 32]) -> Result<Vec<AppCert>, AppError> {
+        let held = self.cached_directory(pubky).await?;
+        let apps = held.map(|held| held.apps).unwrap_or_default();
+        let records = apps
+            .iter()
+            .filter_map(|app| AppRecord::verify(&app.record, pubky).ok());
+        Ok(records.map(|record| record.cert().clone()).collect())
     }
 
     /// The directory of `pubky` read again, while the app waits.

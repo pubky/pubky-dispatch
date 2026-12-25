@@ -6,7 +6,7 @@
 //! [`PeerAnswer`]. Two kinds of values make them:
 //!
 //! - **A read** ([`PeerAsk`]) is of a counterparty's `identity.json`, from its Homeserver or
-//!   its Dispatch (Dispatch spec 4.3), or of another file on its Homeserver.
+//!   its Dispatch (Dispatch spec 4.3), of its directory, or of another file on its Homeserver.
 //! - **A step** ([`StepAsk`]) goes on with work of the app: a sender's check, which reads the
 //!   sender's `identity.json`, or a counterparty's lane, which sends the messages queued for it
 //!   (`lane.rs`).
@@ -17,7 +17,8 @@
 //! counterparty from being asked again. Nothing of a request is stored.
 //!
 //! **Who is asked, and when.** An action on a counterparty's public app records asks for that
-//! counterparty ([`App::begin_identity_lookup`], [`App::ask_file`]). For the app's own work,
+//! counterparty ([`App::begin_identity_lookup`], [`App::ask_file`]), and so does a protocol
+//! that is to know its apps ([`App::ask_peer_directory`]). For the app's own work,
 //! [`App::work_due`] lists the counterparties with something to do, [`App::peer_step`] gives
 //! the ask for one and takes its answer, [`drive_peers`] does both for all of them. A lane is
 //! due once a call of the host asked to send. A sender is due once a read of the feed can't
@@ -43,7 +44,7 @@ use futures_util::{FutureExt, StreamExt};
 use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::IdentityDoc;
 
-use super::directory::{DispatchAnswer, HomeserverCopy};
+use super::directory::{DirectoryRead, DispatchAnswer, HomeserverCopy};
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
 use super::lane::{Lane, LaneAnswer, LaneRequest};
@@ -62,11 +63,12 @@ type SharedRead = Shared<BoxFuture<'static, PeerRead>>;
 /// the others'.
 pub const PEERS_ASKED_AT_ONCE: usize = 32;
 
-/// A read from a counterparty's server ([`App::begin_identity_lookup`], [`App::ask_file`]):
-/// owned, `Send` and `'static`, so the app stays free for other calls while [`PeerAsk::ask`]
-/// waits for a server that doesn't answer. It holds the host's reader and whom to ask, and no
-/// secret. Dropping it changes nothing: the app asks again when the answer is still wanted. A
-/// clone is the same request.
+/// A read from a counterparty's server ([`App::begin_identity_lookup`],
+/// [`App::ask_peer_directory`], [`App::ask_file`]): owned, `Send` and `'static`, so the app
+/// stays free for other calls while [`PeerAsk::ask`] waits for a server that doesn't answer. It
+/// holds the host's reader and whom to ask. One of a directory, which the app signs, also holds
+/// its signing key, as the app does, and never shows it. Dropping it changes nothing: the app
+/// asks again when the answer is still wanted. A clone is the same request.
 #[derive(Clone)]
 pub struct PeerAsk {
     read: SharedRead,
@@ -119,9 +121,10 @@ impl PartialEq for PeerAsk {
 
 impl Eq for PeerAsk {}
 
-/// What a [`PeerAsk`] came to, for the app to take ([`App::continue_identity_lookup`]): a
-/// document verified with its identity's key, which still goes through the version floor and
-/// the equivocation check there, a file as it was served, or that it couldn't be read.
+/// What a [`PeerAsk`] came to, for the app to take ([`App::continue_identity_lookup`],
+/// [`App::take_peer_directory`]): a document or a directory verified with its identity's key,
+/// which still goes through the version floor and the equivocation check there, a file as it
+/// was served, or that it couldn't be read.
 pub struct PeerAnswer {
     pub(super) read: PeerRead,
     /// As in the [`PeerAsk`].
@@ -157,7 +160,19 @@ impl PeerAnswer {
     pub(super) fn identity(&self) -> Result<&IdentityRead, AppError> {
         match &self.read {
             PeerRead::Identity(read) => Ok(read),
-            _ => Err(Refusal::Usage("the answer is to another ask".into()).into()),
+            _ => Err(another_ask()),
+        }
+    }
+
+    /// The directory, for an ask of it, with what marks the app value that asked.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Usage`] for the answer to another ask.
+    pub(super) fn directory(&self) -> Result<(&DirectoryRead, &Weak<()>), AppError> {
+        match &self.read {
+            PeerRead::Directory(read, load) => Ok((read, load)),
+            _ => Err(another_ask()),
         }
     }
 }
@@ -168,11 +183,17 @@ impl std::fmt::Debug for PeerAnswer {
     }
 }
 
+fn another_ask() -> AppError {
+    Refusal::Usage("the answer is to another ask".into()).into()
+}
+
 /// The answer to one request.
 #[derive(Clone)]
 pub(super) enum PeerRead {
     Identity(Box<IdentityRead>),
     Dispatch(DispatchAnswer),
+    /// With what marks the app value that asked ([`PeerRequests::load`]).
+    Directory(Box<DirectoryRead>, Weak<()>),
     File(FileRead),
 }
 
@@ -184,6 +205,8 @@ pub(super) enum Asked {
     /// The copy of it at the Dispatch with this address and service key, for this version of
     /// the document.
     Dispatch(String, [u8; 32], u64),
+    /// The directory there, under the same.
+    Directory(String, [u8; 32], u64),
     /// Another file on its Homeserver.
     File(String),
 }
