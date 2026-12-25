@@ -129,7 +129,7 @@ impl App {
         });
         let may_write = policy.allows_write(version, false, &self.state.cert);
         if over.is_some() && !may_write {
-            self.note_withheld(place, at.asked.as_ref(), None);
+            self.note_withheld(place, at.asked.as_ref(), self.unusable(None));
             return Ok(Step::Done);
         }
         // Nothing is asked for or uploaded for a history record that can't be written now.
@@ -158,7 +158,7 @@ impl App {
                         current = refused;
                     }
                     Opened::Closed(why) => {
-                        self.note_withheld(place, at.asked.as_ref(), Some(why));
+                        self.note_withheld(place, at.asked.as_ref(), self.unusable(Some(why)));
                         return Ok(Step::Done);
                     }
                     Opened::Gone => return Ok(Step::Done),
@@ -181,7 +181,7 @@ impl App {
         // The app has no root to write another from, though it can't go by the history record or
         // has read an index before, or it may not write one.
         if roots.is_empty() || !may_write {
-            self.note_withheld(place, at.asked.as_ref(), None);
+            self.note_withheld(place, at.asked.as_ref(), self.unusable(None));
             return Ok(Step::Done);
         }
         if let Some(work) = self.unread(place, &roots, at)? {
@@ -230,7 +230,7 @@ impl App {
         }
         let joined = || Index::joined(None, all(), kept.values(), lost_before);
         let Some(update) = update.or_else(|| joined().ok().flatten()) else {
-            self.note_withheld(place, at.asked.as_ref(), None);
+            self.note_withheld(place, at.asked.as_ref(), self.unusable(None));
             return Ok(Step::Done);
         };
         let new = self.seal_index(place, over, &update)?;

@@ -865,6 +865,47 @@ async fn test_history_answer_to_another_run_changes_nothing() {
     assert_eq!(background(&s, &mut phone).await, 2);
 }
 
+/// Several runs for somebody who waits may read one history at a time. Each takes its own answers
+/// alone, and goes on with the app that began it.
+#[tokio::test]
+async fn test_history_answer_to_another_run_for_the_same_history_changes_nothing() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&file));
+    name_root(&mut phone, root).await;
+    tablet.receive(None).await.unwrap();
+    let asked = [wanted(&s, &phone, "a")];
+    let [mut run, mut other, mut third] = [(); 3].map(|()| HistoryRun::index_of(&asked));
+    let own = phone.next_history_task(&mut run).await.unwrap().unwrap();
+    let foreign = phone.next_history_task(&mut other).await.unwrap().unwrap();
+    // The other run is refused, which says nothing of this one.
+    let refuses = Refuses {
+        homeserver: &s.w.homeserver,
+        writes: false,
+    };
+    let answer = foreign.run(&refuses).await;
+    phone.finish_history_task(&mut run, answer).await.unwrap();
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
+    assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
+    let homeserver = s.w.homeserver.as_ref();
+    let answer = own.run(homeserver).await;
+    phone.finish_history_task(&mut run, answer).await.unwrap();
+    assert_eq!(finish_at(homeserver, &mut phone, &mut run).await, 1);
+    let listed = Moved::Listed(vec![file.name]);
+    assert_eq!(moved(&s, &phone, "a").await, listed);
+
+    let task = tablet.next_history_task(&mut third).await.unwrap().unwrap();
+    let answer = task.run(homeserver).await;
+    phone.finish_history_task(&mut third, answer).await.unwrap();
+    // It still waits for its answer, and has no next task.
+    let next = tablet.next_history_task(&mut third).await.unwrap();
+    assert!(next.is_none());
+    assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER);
+    assert_eq!(background(&s, &mut tablet).await, 2);
+}
+
 /// An answer about another history changes nothing either: the run still waits for its own.
 #[tokio::test]
 async fn test_history_answer_about_another_history_changes_nothing() {

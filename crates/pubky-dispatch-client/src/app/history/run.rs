@@ -17,7 +17,7 @@ use pubky_dispatch_core::shared::ApplicationRef;
 use super::super::records::{Collection, PolicyFamily};
 use super::super::send::is_local;
 use super::super::{App, AppError, SharedRecord};
-use super::files::{Closed, FileRead, Opened, READS_AT_ONCE, current, read_all};
+use super::files::{Closed, FileRead, Opened, READS_AT_ONCE, Unusable, current, read_all};
 use super::index::{Judge, Standing, Wants, standing};
 use super::join::{NewIndex, list, write};
 use super::{HistoryHomeserver, Place, Wanted};
@@ -31,6 +31,8 @@ use crate::error::TransportError;
 pub struct HistoryRun {
     /// Held by the run while it exists ([`App::begins`]).
     alive: Arc<()>,
+    /// The identity and app it began for.
+    app: Option<([u8; 32], [u8; 16])>,
     /// The records whose current index is all it reads ([`HistoryRun::index_of`]).
     index_of: Option<Vec<Wanted>>,
     /// Whether a task is out whose answer isn't in.
@@ -159,9 +161,18 @@ impl SubScopes {
 
 /// One thing to do at the identity's Homeserver ([`HistoryTask::run`]).
 pub struct HistoryTask {
+    asked: AskedBy,
     identity: [u8; 32],
     place: Place,
     work: Work,
+}
+
+/// Who asked for a task.
+struct AskedBy {
+    /// [`HistoryRun::alive`] of the run, which this doesn't keep alive.
+    run: Weak<()>,
+    /// The app's certificate then: another one says nothing of the answer.
+    certificate: [u8; 32],
 }
 
 pub(super) enum Work {
@@ -179,6 +190,7 @@ pub(super) type HistoryBase = Option<(SharedRecord, ApplicationRef)>;
 
 /// What came of a [`HistoryTask`], for [`App::finish_history_task`].
 pub struct HistoryAnswer {
+    asked: AskedBy,
     place: Place,
     outcome: Outcome,
 }
@@ -198,6 +210,7 @@ impl HistoryTask {
     /// Do it at `homeserver`. It needs no app, so the app's other calls go on meanwhile.
     pub async fn run(self, homeserver: &dyn HistoryHomeserver) -> HistoryAnswer {
         let Self {
+            asked,
             identity,
             place,
             work,
@@ -217,6 +230,7 @@ impl HistoryTask {
             Work::Write(new) => write(homeserver, identity, &place, new).await,
         };
         HistoryAnswer {
+            asked,
             place,
             outcome: outcome.unwrap_or_else(Outcome::Failed),
         }
@@ -293,6 +307,7 @@ impl App {
     async fn next_task(&mut self, run: &mut HistoryRun) -> Result<Option<HistoryTask>, AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
+        run.app.get_or_insert(self.identity_and_app());
         if self.not_current_here().is_some() || !self.begins(run) {
             return Ok(None);
         }
@@ -308,6 +323,10 @@ impl App {
             match self.history_step(&place, &mut run.at, index_only).await {
                 Ok(Step::Task(work)) => {
                     return Ok(Some(HistoryTask {
+                        asked: AskedBy {
+                            run: Arc::downgrade(&run.alive),
+                            certificate: self.state.cert.hash(),
+                        },
                         identity: self.state.meta.identity,
                         place,
                         work,
@@ -351,8 +370,7 @@ impl App {
         answer: HistoryAnswer,
     ) -> Result<(), AppError> {
         Box::pin(async move {
-            let place = run.places.as_ref().and_then(VecDeque::front);
-            let is_asked = place.is_some_and(|place| place.key == answer.place.key);
+            let is_asked = Weak::ptr_eq(&answer.asked.run, &Arc::downgrade(&run.alive));
             if !run.out || !is_asked || !self.is_under_way(run) {
                 return Ok(());
             }
@@ -382,15 +400,27 @@ impl App {
         Weak::ptr_eq(&self.history_run, &Arc::downgrade(&run.alive))
     }
 
+    fn identity_and_app(&self) -> ([u8; 32], [u8; 16]) {
+        (self.state.meta.identity, self.app_id())
+    }
+
+    fn is_of_this_app(&self, run: &HistoryRun) -> bool {
+        run.app == Some(self.identity_and_app())
+    }
+
     /// Whether `run` began here ([`App::begins`]) and hasn't ended.
     fn is_under_way(&self, run: &HistoryRun) -> bool {
-        !run.ended && (run.index_of.is_some() || self.is_the_one_run(run))
+        let began = run.index_of.is_some() || self.is_the_one_run(run);
+        !run.ended && began && self.is_of_this_app(run)
     }
 
     /// Whether `run` may go on: it is this app's one run now, since it began or no other that did
     /// is under way, or it only reads an index. Reading one twice does no harm: what the app
     /// keeps of it is the same.
     fn begins(&mut self, run: &HistoryRun) -> bool {
+        if !self.is_of_this_app(run) {
+            return false;
+        }
         if run.index_of.is_some() {
             return true;
         }
@@ -625,13 +655,15 @@ impl App {
     /// isn't asked for again in every run, unless what kept the app from taking it may pass: the
     /// directory of the identity's apps couldn't be read.
     async fn read_unknown(&mut self, place: &Place) -> Result<Step, AppError> {
+        // The read may bring another certificate of this app.
+        let answer = self.unusable(None);
         self.read_record(&place.target).await?;
         let (standing, _) = standing(&self.history_view(), place)?;
         if !matches!(standing, Standing::Unknown(_)) {
             return Ok(Step::Again);
         }
         if self.directory_failed_ms.is_none() {
-            self.note_withheld(place, standing.wants().as_ref(), None);
+            self.note_withheld(place, standing.wants().as_ref(), answer);
         }
         Ok(Step::Done)
     }
@@ -648,13 +680,18 @@ impl App {
             run.ended = true;
             return Ok(());
         }
-        let HistoryAnswer { place, outcome } = answer;
+        let HistoryAnswer {
+            asked,
+            place,
+            outcome,
+        } = answer;
+        let unusable = |closed| Unusable::new(asked.certificate, closed);
         match outcome {
             // A name that doesn't read may stand for a root, so the listing says nothing.
             Outcome::Listed(names) => match names.iter().map(|name| unb64_array(name)).collect() {
                 Ok(names) => run.at.listed = Some(names),
                 Err(_) => {
-                    self.note_withheld(&place, run.at.asked.as_ref(), None);
+                    self.note_withheld(&place, run.at.asked.as_ref(), unusable(None));
                     run.leave();
                 }
             },
@@ -677,21 +714,23 @@ impl App {
                     }
                 }
                 let unread = if kind == StoredKind::File {
-                    self.let_copies_go(&place, opened).await?;
+                    self.let_copies_go(&place, asked.certificate, opened)
+                        .await?;
                     Unread::default()
                 } else {
                     self.take_index_files(&place, kind, opened, &mut run.at)
                         .await?
                 };
                 if let Some(error) = failed {
-                    self.stop(run, &place, &error);
+                    self.stop(run, &place, &error, unusable(None));
                 } else if unread.closed.is_some() || unread.gone {
                     // Another app's index may have taken the place of the one just read.
                     let asked = run.at.asked.clone();
                     match self.read_record_again(&place, asked.as_ref()).await? {
                         Step::Done if unread.closed.is_none() && run.at.list_again() => {}
                         Step::Done => {
-                            self.note_withheld(&place, run.at.asked.as_ref(), unread.closed);
+                            let answer = unusable(unread.closed);
+                            self.note_withheld(&place, run.at.asked.as_ref(), answer);
                             run.leave();
                         }
                         _ => {
@@ -715,7 +754,7 @@ impl App {
                 // Another app may have written the history record, and its root since the listing.
                 run.at.list_anew();
             }
-            Outcome::Failed(error) => self.stop(run, &place, &error),
+            Outcome::Failed(error) => self.stop(run, &place, &error, unusable(None)),
         }
         Ok(())
     }
@@ -756,9 +795,16 @@ impl App {
 
     /// End the run where the Homeserver may not answer at all, or leave the history where it
     /// answers and doesn't give the index, as to an app without access to the folder.
-    fn stop(&mut self, run: &mut HistoryRun, place: &Place, error: &TransportError) {
+    /// `refused` is what a refusal comes to.
+    fn stop(
+        &mut self,
+        run: &mut HistoryRun,
+        place: &Place,
+        error: &TransportError,
+        refused: Unusable,
+    ) {
         if is_refusal(error) {
-            self.note_withheld(place, run.at.asked.as_ref(), None);
+            self.note_withheld(place, run.at.asked.as_ref(), refused);
             run.leave();
         } else {
             run.ended = true;

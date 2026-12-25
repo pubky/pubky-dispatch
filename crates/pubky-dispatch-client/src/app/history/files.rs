@@ -58,10 +58,10 @@ pub(super) struct Unusable {
 }
 
 impl Unusable {
-    /// What this app got now.
-    pub(super) fn new(state: &AppState, closed: Option<Closed>) -> Self {
+    /// What this app got under `certificate`.
+    pub(super) fn new(certificate: [u8; 32], closed: Option<Closed>) -> Self {
         Self {
-            certificate: state.cert.hash(),
+            certificate,
             closed,
         }
     }
@@ -112,6 +112,11 @@ pub(super) async fn current(
 }
 
 impl App {
+    /// What this app got now.
+    pub(super) fn unusable(&self, closed: Option<Closed>) -> Unusable {
+        Unusable::new(self.state.cert.hash(), closed)
+    }
+
     /// What the Homeserver gave for the file `name` of `place`, read with `read`.
     pub(super) fn open_stored<T>(
         &self,
