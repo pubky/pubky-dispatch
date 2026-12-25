@@ -117,7 +117,8 @@ async fn stays_known_from_before_a_later_stub(restarts: bool) {
     background(&s, &mut tablet).await;
     let file = move_record_after(&s, &mut phone, "d", &["1"], vec![earlier]).await;
     tablet.receive(None).await.unwrap();
-    background(&s, &mut tablet).await;
+    // It reads the index alone: the app keeps its copy of "d", which says where it saw the delete.
+    assert_ne!(index_of(&s, &mut tablet, &["d"]).await, 0);
     let listed = Moved::Listed(vec![file.name]);
     assert_eq!(moved(&s, &tablet, "d").await, listed);
     if restarts {
