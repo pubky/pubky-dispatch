@@ -174,6 +174,38 @@ async fn test_history_record_from_before_the_read_that_found_a_record_gone_cant_
     }
 }
 
+/// The same where the app holds no copy, only the delete, under a key it has yet to get.
+#[tokio::test]
+async fn test_history_goes_by_where_a_delete_that_waits_for_its_key_was_read() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let target = s.target("a");
+    let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+    live.unwrap();
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&file));
+    name_root(&mut phone, root).await;
+    s.w.next_doc(|body| body.data_epoch = 2);
+    store_parts_for(&s, &phone.cert().clone());
+    phone.receive(None).await.unwrap();
+    s.protocol.has_history.store(false, SeqCst);
+    phone.delete_record(&target, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    tablet.read_record_fresh(&target).await.unwrap();
+    let key = tablet.record_key(&target).unwrap();
+    let held = tablet.shared_record(&key).await.unwrap().unwrap();
+    let waits = Unopened::KeyNotHeld { data_epoch: 2 };
+    assert_eq!(held.content, RecordContent::Unreadable(waits));
+    assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER);
+    tablet.receive(None).await.unwrap();
+    background(&s, &mut tablet).await;
+    assert_eq!(
+        moved(&s, &tablet, "a").await,
+        Moved::Listed(vec![file.name])
+    );
+}
+
 /// A message is judged after every write that comes before it in the feed, the delete of a record
 /// and the history record included.
 #[tokio::test]
