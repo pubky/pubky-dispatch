@@ -18,14 +18,16 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use super::chain::ChainView;
 use super::state::{
-    BundleState, Cursor, HeldKey, JoinStep, Meta, Reader, RestorePending, RestoreState, Tx, key,
+    BundleState, Cursor, HeldKey, JoinStep, Meta, ParkedEntry, Processed, Reader, RestorePending,
+    RestoreState, Tx, key,
 };
 use super::{
     App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, AppParts, AppState, BeyondCursor,
-    FIRST_DUTY, FIRST_STORED_ID, ListsLeftOut, LocalView, MadeBy, ProtocolLayer, ProtocolSet,
-    Refusal, RestoreContext, context, corrupt, deletion, display, events, feed, health,
-    held_cursor, history, identity, next_stored_id, own_record, parked, protocols, provider,
-    put_back, record_members, records, recovery, seen_marks, send, state, unverified, writer_certs,
+    FIRST_DUTY, FIRST_STORED_ID, ListsLeftOut, LocalView, LocalWrite, MadeBy, ProtocolLayer,
+    ProtocolSet, Refusal, RestoreContext, context, corrupt, deletion, display, events, feed,
+    health, held_cursor, history, identity, next_stored_id, own_record, parked, protocols,
+    provider, put_back, record_members, records, recovery, seen_marks, send, state, unverified,
+    writer_certs,
 };
 use crate::clock::Clock;
 use crate::error::StoreError;
@@ -759,7 +761,7 @@ impl App {
                 .installs()
                 .then(|| (on_empty_store(&env), protocols.clone(), config.clone()));
             let meta = backup.meta.clone();
-            let own = own_parts(backup)?;
+            let mut own = own_parts(backup)?;
             let ns = client_namespace(&meta.app_id);
             // A restore in place keeps the store's event epoch and counter, and what the store
             // holds of what the app still owes its protocol: the duty events not
@@ -784,142 +786,16 @@ impl App {
                     own_doc: Box::new(own.own_doc),
                 });
             };
-            let same_installation = live.is_some();
+            let in_place = live.is_some();
             check_recovery(backup, &own, &protocols)?;
             let position = position(backup, &own.cert, env.clock.as_ref())?;
             let (layers, edits) = layers_and_edits(backup, &own.cert, &protocols)?;
-            let OwnParts {
-                cert,
-                historical: backup_historical,
-                record,
-                own_doc,
-                ..
-            } = own;
-            let Edits {
-                held: mut held_edits,
-                mut expiries,
-                left_behind: mut edits_left_behind,
-            } = edits;
-            let mut finished_list_upload = backup.finished_list_upload;
-            // The store's mark of a refused renewal, read as it is: one that doesn't read
-            // names nothing, the backup's stands, and it is counted with what is left
-            // behind; a read that meets the renewal again refuses it again and tells it.
-            let live_refused = match old.get_raw(key::CERT_REFUSED.as_bytes()).await? {
-                Some(bytes) => {
-                    let mark = state::decode::<String>(&bytes).ok();
-                    if mark.is_none() && same_installation {
-                        edits_left_behind = edits_left_behind.saturating_add(1);
-                    }
-                    mark
-                }
-                None => None,
-            };
-            let cert_refused = match live_refused {
-                Some(live) if same_installation => Some(live),
-                _ => backup.cert_refused.clone(),
-            };
-            let live_historical = if same_installation {
-                old.get::<SignedDoc>(writer_certs::REPLACED_CERT)
-                    .await?
-                    .and_then(|signed| AppCert::verify(&signed, &meta.identity).ok())
-                    .filter(|historical| {
-                        historical.app_id() == meta.app_id
-                            && historical.signing_key() == backup.keys.signing_public()
-                            && historical.bundle_key() == backup.keys.bundle_public()
-                            && historical.has_permission(Permission::ClaimsWrite)
-                    })
-            } else {
-                None
-            };
-            let historical = match (live_historical, backup_historical) {
-                (Some(live), Some(backup)) if live.issued_at() > backup.issued_at() => Some(live),
-                (Some(live), None) => Some(live),
-                (_, backup) => backup,
-            };
-            let mut newer_held = None;
-            if same_installation {
-                if let Some(live) = old.get(recovery::keys::LOSS).await? {
-                    recovery::answers::SavedAnswers::check_destination(&live, backup, &own_doc)?;
-                }
-                finished_list_upload = recovery::lists::SavedLists::check_destination(
-                    &old,
-                    backup.loss_lists.as_ref(),
-                    meta.generation,
-                    backup.finished_list_upload,
-                )
-                .await?;
-                // The store's own unsigned edits, those it held aside already and those
-                // its last run kept, are later than the backup's: held aside over them. One
-                // that doesn't read is left behind and counted, never the restore's error.
-                let live = match old.get_raw(key::RECORD_MEMBERS.as_bytes()).await? {
-                    None => record_members::RecordEdits::default(),
-                    Some(bytes) => state::decode(&bytes).unwrap_or_else(|_| {
-                        edits_left_behind = edits_left_behind.saturating_add(1);
-                        record_members::RecordEdits::default()
-                    }),
-                };
-                // The store's expiry policies: the asks of its unsigned edits, and the
-                // policies its own record was signed with. Policies that don't read leave
-                // both unknown, so neither is kept: its edits are left behind, and its
-                // record isn't taken over the backup's.
-                let live_expiries = match old.get_raw(key::RECORD_EXPIRIES.as_bytes()).await? {
-                    None => Some(own_record::RecordExpiries::default()),
-                    Some(bytes) => state::decode::<own_record::RecordExpiries>(&bytes).ok(),
-                };
-                let (held_before, unread) =
-                    record_members::HeldEdits::read(&old, &protocols).await?;
-                edits_left_behind = edits_left_behind.saturating_add(unread);
-                held_edits.members.extend(held_before.members);
-                held_edits.accepts = held_before.accepts.or(held_edits.accepts.take());
-                match &live_expiries {
-                    Some(live_expiries) => live.hold(live_expiries, &mut held_edits),
-                    None => {
-                        let edits =
-                            live.members.len() + usize::from(live.changes.accepts.is_some());
-                        let edits = u64::try_from(edits).unwrap_or(u64::MAX);
-                        edits_left_behind =
-                            edits_left_behind.saturating_add(edits).saturating_add(1);
-                    }
-                }
-                // The base a later record builds on: the store's own held record when it is
-                // newer than the backup's under the same certificate (the later `updated_at`
-                // wins, Dispatch spec 4.2), with the expiry policies it was signed with; the
-                // published one is read before any record is signed. One that doesn't read
-                // is left behind and counted: the first read takes what the Dispatch holds.
-                let live_record = match old.get_raw(key::RECORD.as_bytes()).await? {
-                    None => None,
-                    Some(bytes) => {
-                        let held = state::decode::<SignedDoc>(&bytes).ok().and_then(|signed| {
-                            AppRecord::verify(&signed, &meta.identity)
-                                .ok()
-                                .map(|held| (signed, held))
-                        });
-                        if held.is_none() {
-                            edits_left_behind = edits_left_behind.saturating_add(1);
-                        }
-                        held
-                    }
-                };
-                if let Some((signed, held)) = live_record
-                    && held.cert().hash() == cert.hash()
-                    && held.updated_at() > record.updated_at()
-                {
-                    match live_expiries {
-                        Some(live_expiries) => {
-                            expiries = live.without(live_expiries);
-                            newer_held = Some(signed);
-                        }
-                        // A newer record without the policies it was signed with isn't kept.
-                        None => edits_left_behind = edits_left_behind.saturating_add(1),
-                    }
-                }
-            }
-            // Only what a registered protocol can read and decide is kept; the rest is
-            // left behind, and counted.
-            let (held_edits, unfit) = held_edits.fit(&protocols);
-            let edits_left_behind = edits_left_behind.saturating_add(unfit);
-            expiries.retain(|name, policy| protocols.contains(name) && policy.valid());
-            let previous = same_installation.then_some(&old);
+            let historical = own.historical.take();
+            let newer = Box::pin(from_the_store(
+                &old, in_place, backup, &own, historical, edits, &protocols,
+            ))
+            .await?;
+            let previous = in_place.then_some(&old);
             let local_identity = if let Some(reader) = previous {
                 identity::held_copy(reader, &meta.identity).await?
             } else {
@@ -928,153 +804,32 @@ impl App {
             let authority = local_identity
                 .as_ref()
                 .map(|(doc, _)| doc)
-                .filter(|doc| doc.version() > own_doc.version())
-                .unwrap_or(&own_doc);
-            let (local_deletions, local_holds) = if let Some(reader) = previous {
-                (deletion::load(reader).await?, put_back::load(reader).await?)
-            } else {
-                Default::default()
-            };
-            let grants = deletion::RestoreGrants::new(
-                authority,
-                &backup.naming,
-                local_deletions
-                    .values()
-                    .chain(local_holds.values().map(|h| &h.observation)),
-                backup
-                    .deletions
-                    .iter()
-                    .chain(backup.put_backs.iter().map(|h| &h.observation)),
-            )?
-            .for_app(meta.app_id);
-            let (mut deletions, mut skipped) =
-                deletion::restore(local_deletions, &backup.deletions, &protocols, &grants)?;
-            let deletion_receipts = deletion::layer_receipts(&backup.layers, &mut deletions)?;
-            let previous_health = if live.is_some_and(|live| {
-                live.generation == meta.generation
-                    && live.service_key == meta.service_key
-                    && live.origin == meta.origin
-            }) {
-                health::ServiceHealth::read(&old, meta.generation).await?
-            } else {
-                health::ServiceHealth::default()
-            };
-            let (put_backs, skipped_holds) = put_back::restore(
-                previous.map(|reader| (reader, local_holds)),
-                &backup.put_backs,
-                &protocols,
-                &backup.meta,
-                &cert,
-                &grants,
-                &layers,
-            )
+                .filter(|doc| doc.version() > own.own_doc.version())
+                .unwrap_or(&own.own_doc);
+            let deletions = deletions(previous, backup, authority, &protocols).await?;
+            let health = previous_health(&old, live.as_ref(), &meta).await?;
+            let withdrawn = Box::pin(put_backs(
+                previous, backup, &own.cert, &protocols, &layers, deletions,
+            ))
             .await?;
-            for (id, local) in &skipped_holds.receipts {
-                if let Some(carried) = deletion_receipts.get(id)
-                    && state::encode(carried)? != state::encode(local)?
-                {
-                    return Err(corrupt());
-                }
-            }
-            deletions.retain(|id, _| {
-                !skipped_holds.receipts.contains_key(id) && !skipped_holds.released.contains_key(id)
-            });
-            // A layer's receipt settles the observation. Its prepared replacement
-            // may still be owed even when that preparation wrote a receipt.
-            skipped.retain(|id| {
-                !deletion_receipts.contains_key(id)
-                    && !skipped_holds.receipts.contains_key(id)
-                    && !skipped_holds.released.contains_key(id)
-            });
-            skipped.extend(&skipped_holds.ids);
-            skipped.retain(|id| {
-                !deletions.contains_key(id)
-                    && !put_backs.contains_key(id)
-                    && !skipped_holds.receipts.contains_key(id)
-                    && !skipped_holds.released.contains_key(id)
-            });
             let carried = Self::kept_for_protocol(&old, &protocols)
                 .await?
                 .unwrap_or_default();
-            // Each protocol checks its layer against the identity's naming key, the one the
-            // restored app goes on with, before anything is written; its writes land under
-            // its own prefix.
-            let mut layer_writes = Vec::new();
-            for registered in protocols.iter() {
-                let mut restoring =
-                    RestoreContext::new(meta.identity, meta.app_id, &backup.naming, &cert);
-                if same_installation && layer_check.installs() {
-                    restoring.previous = Some(context::PreviousInstallation {
-                        local: LocalView::new(
-                            meta.identity,
-                            meta.app_id,
-                            env.store.store().as_ref(),
-                            &ns,
-                            &registered.name,
-                        ),
-                        protocols: &protocols,
-                    });
-                }
-                let layer = layers.iter().find(|l| l.protocol == registered.name);
-                match registered.protocol.restore_layer(layer, &restoring) {
-                    Ok(writes) => layer_writes.extend(protocols::qualify(&registered.name, writes)),
-                    Err(_) if layer_check == LayerCheck::SizesOnly => {}
-                    Err(why) => {
-                        return Err(AppError::InvalidData(format!(
-                            "the backup layer of `{}`: {why}",
-                            registered.name
-                        )));
-                    }
-                }
-            }
-            let (mut seen, mut parked, processed) = match &backup.beyond_cursor {
-                Some(layer) => (
-                    layer.seen.iter().copied().collect::<BTreeSet<u64>>(),
-                    layer.parked.iter().cloned().collect::<BTreeMap<_, _>>(),
-                    layer
-                        .processed
-                        .iter()
-                        .map(|(rest, record)| {
-                            let (sender, msg_id) = rest
-                                .split_once('/')
-                                .filter(|(_, msg_id)| !msg_id.is_empty())
-                                .ok_or_else(|| invalid("processed pairs"))?;
-                            let sender = pubky_dispatch_core::enc::pubky_key(sender)
-                                .map_err(|_| invalid("processed pairs"))?;
-                            pubky_dispatch_core::message::check_kind(&record.kind)
-                                .map_err(|_| invalid("processed message kind"))?;
-                            Ok((sender, msg_id.to_owned(), record.clone()))
-                        })
-                        .collect::<Result<Vec<_>, AppError>>()?,
-                ),
-                None => (BTreeSet::new(), BTreeMap::new(), Vec::new()),
-            };
-            for (id, entry) in &backup.waiting.entries {
-                parked.insert(*id, entry.clone());
-                if entry.generation == backup.cursor.generation {
-                    seen.insert(entry.seq);
-                }
-            }
-            for notice in &backup.waiting.notices {
-                if let events::Duty::StoredEntryDropped {
-                    seq, generation, ..
-                } = &notice.duty
-                    && *generation == backup.cursor.generation
-                {
-                    seen.insert(*seq);
-                }
-            }
-            // An entry the cursor passed needs no mark.
-            let seen: BTreeSet<u64> = seen
-                .into_iter()
-                .filter(|seq| *seq > backup.cursor.seq)
-                .collect();
+            let layer_writes = layer_writes(
+                backup,
+                &own.cert,
+                &protocols,
+                &layers,
+                previous.filter(|_| layer_check.installs()),
+                layer_check,
+            )?;
+            let entries = entries(backup)?;
             let mut state = Box::new(AppState {
                 meta: meta.clone(),
                 keys: backup.keys.clone(),
-                cert: cert.clone(),
+                cert: own.cert.clone(),
                 renewal: None,
-                record: newer_held.unwrap_or_else(|| backup.record.clone()),
+                record: newer.record.unwrap_or_else(|| backup.record.clone()),
                 naming: backup.naming.clone(),
                 naming_part,
                 scope_keys: ScopeKeys {
@@ -1090,7 +845,7 @@ impl App {
                     full_requested_ms: None,
                     ..backup.bundle.clone()
                 },
-                own_doc: own_doc.clone(),
+                own_doc: own.own_doc.clone(),
                 receive_keys: position.receive_keys,
                 known_kids: position.known_kids,
                 registrations: BTreeMap::new(),
@@ -1099,24 +854,24 @@ impl App {
                 cursor: position.cursor,
                 chain: Some(position.chain),
                 held: backup.waiting.held.iter().copied().collect(),
-                deletions,
-                deletion_receipts,
+                deletions: withdrawn.deletions,
+                deletion_receipts: withdrawn.receipts,
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
                 compared_copies: history::ComparedCopies::default(),
                 stubs: position.stubs,
-                put_backs,
+                put_backs: withdrawn.put_backs,
                 retries: backup.waiting.feed_retries.iter().copied().collect(),
                 stored_retries: backup.waiting.retries.iter().copied().collect(),
-                next_stored_id: next_stored_id(None, &parked),
+                next_stored_id: next_stored_id(None, &entries.parked),
                 parked_round: backup.waiting.round,
-                seen,
+                seen: entries.seen,
                 asked: backup
                     .beyond_cursor
                     .iter()
                     .flat_map(|layer| layer.missed.iter().copied())
                     .collect(),
-                parked,
+                parked: entries.parked,
                 departed: position.departed,
                 join: JoinStep::Done,
                 pending_effect: None,
@@ -1138,7 +893,7 @@ impl App {
                     key_current: false,
                 }),
                 base_unread: None,
-                cert_refused: cert_refused.clone(),
+                cert_refused: newer.cert_refused.clone(),
                 unread_entry: None,
                 // Checked at the first page after the restore, against the backup's
                 // committed position (Dispatch spec 12.4 "The held cursor").
@@ -1151,9 +906,9 @@ impl App {
                 restore_page_owed: true,
                 leave: None,
                 service_time: None,
-                health: previous_health,
-                display_read: if previous_health.display_id.is_some() {
-                    display::load(&old, &meta, previous_health.display_id).await?
+                health,
+                display_read: if health.display_id.is_some() {
+                    display::load(&old, &meta, health.display_id).await?
                 } else {
                     None
                 },
@@ -1174,20 +929,20 @@ impl App {
             // What the store restored in place holds of its messages, which stays as it is:
             // the restore decides on each message from it (Dispatch spec 12.4). A fresh
             // restore holds nothing of any, and holds every delivery it puts back.
-            let live_outbox = if same_installation {
-                send::LiveOutbox::read(&old, &meta, &cert).await?
+            let live_outbox = if in_place {
+                send::LiveOutbox::read(&old, &meta, &own.cert).await?
             } else {
                 send::LiveOutbox::default()
             };
             // The wipe leaves what the device keeps of the histories, but none that doesn't read.
-            let unread_history = if same_installation {
+            let unread_history = if in_place {
                 history::unreadable_rows(&old).await?
             } else {
                 Vec::new()
             };
             // The store's message holds, kept apart by kind for the deliveries the restored
             // outbox owes.
-            let store_held: BTreeSet<String> = if same_installation {
+            let store_held: BTreeSet<String> = if in_place {
                 send::held_messages_of(&old, env.clock.now_ms())
                     .await?
                     .into_iter()
@@ -1196,7 +951,7 @@ impl App {
             } else {
                 BTreeSet::new()
             };
-            let store_restore_held: BTreeSet<String> = if same_installation {
+            let store_restore_held: BTreeSet<String> = if in_place {
                 send::restore_held_messages_of(&old, env.clock.now_ms())
                     .await?
                     .into_iter()
@@ -1225,7 +980,7 @@ impl App {
             state.duty_epoch = owed.carried.epoch.unwrap_or(state.duty_epoch);
             state.next_duty = owed.carried.next_duty.max(FIRST_DUTY);
             state.next_stored_id = next_stored_id;
-            let mut client = Self::client_for(&env, &meta, &backup.keys, &cert)?;
+            let mut client = Self::client_for(&env, &meta, &backup.keys, &own.cert)?;
             client.follow_own_reads(meta.generation, state.health.notice, None);
             display::restore(&client, &state)?;
             let mut app = App::from_parts(
@@ -1249,7 +1004,7 @@ impl App {
             // spec 7, 12.4). Only the installation itself takes them: a backup's own checks
             // build its restore onto an empty store.
             let mut held_denies = Vec::new();
-            if same_installation && layer_check.installs() {
+            if in_place && layer_check.installs() {
                 for (id, _) in app.reader().scan_raw("lc/deny/").await? {
                     pubky_dispatch_core::enc::pubky_key(&id).map_err(|_| corrupt())?;
                     held_denies.push(id);
@@ -1269,7 +1024,7 @@ impl App {
                     .chain(history::KEPT_IN_PLACE)
                     .collect();
                 tx.delete_all_but(&kept)?;
-                if !same_installation {
+                if !in_place {
                     tx.delete_prefixes(&kept)?;
                 }
                 for key in &unread_history {
@@ -1278,13 +1033,13 @@ impl App {
                 // The certificate refused goes with its carried duty event, so a read that
                 // finds it again refuses it with no second event; the store's own, newer in
                 // place, wins.
-                if let Some(hash) = cert_refused.as_ref() {
+                if let Some(hash) = newer.cert_refused.as_ref() {
                     tx.put(key::CERT_REFUSED, hash)?;
                 }
-                if let Some(historical) = historical {
+                if let Some(historical) = &newer.historical {
                     tx.put(writer_certs::REPLACED_CERT, historical.signed())?;
                 }
-                if let Some(generation) = finished_list_upload {
+                if let Some(generation) = newer.finished_list_upload {
                     tx.put(recovery::lists::FINISHED, &generation)?;
                 }
                 if let Some(saved) = &backup.loss_lists {
@@ -1300,7 +1055,7 @@ impl App {
                 change.stage(&mut app, &mut tx)?;
                 app.restore_record_settlements(&backup.record_settlements, previous, &mut tx)
                     .await?;
-                app.end_skipped_publications(skipped_holds, previous, &mut tx)
+                app.end_skipped_publications(withdrawn.skipped_holds, previous, &mut tx)
                     .await?;
                 app.write_all(&mut tx).await?;
                 backup.peers.install(&mut tx, backup.meta.generation)?;
@@ -1356,7 +1111,7 @@ impl App {
                 for notice in &owed.waiting_notices {
                     app.keep_duty_for(&mut tx, notice.to.clone(), notice.duty.clone())?;
                 }
-                for (sender, msg_id, record) in &processed {
+                for (sender, msg_id, record) in &entries.processed {
                     feed::processed_writes(
                         &mut tx,
                         sender,
@@ -1404,13 +1159,13 @@ impl App {
                 }
                 tx.local(&layer_writes)?;
                 tx.put(key::PROTOCOLS, &owed.names)?;
-                if !expiries.is_empty() {
-                    tx.put(key::RECORD_EXPIRIES, &expiries)?;
+                if !newer.edits.expiries.is_empty() {
+                    tx.put(key::RECORD_EXPIRIES, &newer.edits.expiries)?;
                 }
                 // The store is written anew: every held edit goes back, once, and all are
                 // told in one event, in place of what the store told of them before.
-                held_edits.put(&mut tx)?;
-                app.tell_held_record_edits(&mut tx, &held_edits)?;
+                newer.edits.held.put(&mut tx)?;
+                app.tell_held_record_edits(&mut tx, &newer.edits.held)?;
                 // Each protocol's layer is its state as committed when the backup was taken,
                 // which may lack a deny list change or gap it was owed then: a backup
                 // carries no deny list call and no gap, and the feed doesn't hand again what
@@ -1437,23 +1192,23 @@ impl App {
                     .carried
                     .lost_owed
                     .saturating_add(owed.calls_left_behind)
-                    .saturating_add(skipped.len() as u64);
+                    .saturating_add(withdrawn.skipped.len() as u64);
                 // In place the store counts what didn't read in it, which the backup counted
                 // too when it came from that store: the larger count, never both.
-                let lost_duties = if same_installation {
+                let lost_duties = if in_place {
                     owed.carried.lost_duties.max(owed.duties_left_behind)
                 } else {
                     owed.carried
                         .lost_duties
                         .saturating_add(owed.duties_left_behind)
                 };
-                if lost_duties > 0 || lost_owed > 0 || edits_left_behind > 0 {
+                if lost_duties > 0 || lost_owed > 0 || newer.edits.left_behind > 0 {
                     app.keep_duty(
                         &mut tx,
                         events::Duty::RestoreLeftBehind {
                             duty_events: lost_duties,
                             owed_calls: lost_owed,
-                            record_edits: edits_left_behind,
+                            record_edits: newer.edits.left_behind,
                         },
                     )?;
                 }
@@ -2344,4 +2099,407 @@ fn layers_and_edits(
         left_behind: 0,
     };
     Ok((layers, edits))
+}
+
+/// What the restore takes from the store in place, or else from the backup
+/// ([`from_the_store`]).
+struct Newer {
+    /// The renewed certificate refused, by its hash.
+    cert_refused: Option<String>,
+    /// The certificate with `claims.write` that the app's replaced.
+    historical: Option<AppCert>,
+    /// The generation whose list upload is finished.
+    finished_list_upload: Option<u64>,
+    /// The store's own app record, when it is the later one.
+    record: Option<SignedDoc>,
+    edits: Edits,
+}
+
+/// Decide between what the store restored in place holds and the backup, where the later one
+/// counts: the certificate refused and the one replaced, a provider loss, the app's record and
+/// the unsigned edits of it (Dispatch spec 4.2, 12.4 "The app's record", 12.6). What the store
+/// holds and doesn't read is left behind and counted.
+async fn from_the_store(
+    old: &Reader,
+    in_place: bool,
+    backup: &AppBackup,
+    own: &OwnParts,
+    backup_historical: Option<AppCert>,
+    mut edits: Edits,
+    protocols: &ProtocolSet,
+) -> Result<Newer, AppError> {
+    let meta = &backup.meta;
+    let mut finished_list_upload = backup.finished_list_upload;
+    // The store's mark of a refused renewal, read as it is: one that doesn't read
+    // names nothing, the backup's stands, and it is counted with what is left
+    // behind; a read that meets the renewal again refuses it again and tells it.
+    let live_refused = match old.get_raw(key::CERT_REFUSED.as_bytes()).await? {
+        Some(bytes) => {
+            let mark = state::decode::<String>(&bytes).ok();
+            if mark.is_none() && in_place {
+                edits.left_behind = edits.left_behind.saturating_add(1);
+            }
+            mark
+        }
+        None => None,
+    };
+    let cert_refused = match live_refused {
+        Some(live) if in_place => Some(live),
+        _ => backup.cert_refused.clone(),
+    };
+    let live_historical = if in_place {
+        old.get::<SignedDoc>(writer_certs::REPLACED_CERT)
+            .await?
+            .and_then(|signed| AppCert::verify(&signed, &meta.identity).ok())
+            .filter(|historical| {
+                historical.app_id() == meta.app_id
+                    && historical.signing_key() == backup.keys.signing_public()
+                    && historical.bundle_key() == backup.keys.bundle_public()
+                    && historical.has_permission(Permission::ClaimsWrite)
+            })
+    } else {
+        None
+    };
+    let historical = match (live_historical, backup_historical) {
+        (Some(live), Some(backup)) if live.issued_at() > backup.issued_at() => Some(live),
+        (Some(live), None) => Some(live),
+        (_, backup) => backup,
+    };
+    let mut newer_record = None;
+    if in_place {
+        if let Some(live) = old.get(recovery::keys::LOSS).await? {
+            recovery::answers::SavedAnswers::check_destination(&live, backup, &own.own_doc)?;
+        }
+        finished_list_upload = recovery::lists::SavedLists::check_destination(
+            old,
+            backup.loss_lists.as_ref(),
+            meta.generation,
+            backup.finished_list_upload,
+        )
+        .await?;
+        // The store's own unsigned edits, those it held aside already and those
+        // its last run kept, are later than the backup's: held aside over them. One
+        // that doesn't read is left behind and counted, never the restore's error.
+        let live = match old.get_raw(key::RECORD_MEMBERS.as_bytes()).await? {
+            None => record_members::RecordEdits::default(),
+            Some(bytes) => state::decode(&bytes).unwrap_or_else(|_| {
+                edits.left_behind = edits.left_behind.saturating_add(1);
+                record_members::RecordEdits::default()
+            }),
+        };
+        // The store's expiry policies: the asks of its unsigned edits, and the
+        // policies its own record was signed with. Policies that don't read leave
+        // both unknown, so neither is kept: its edits are left behind, and its
+        // record isn't taken over the backup's.
+        let live_expiries = match old.get_raw(key::RECORD_EXPIRIES.as_bytes()).await? {
+            None => Some(own_record::RecordExpiries::default()),
+            Some(bytes) => state::decode::<own_record::RecordExpiries>(&bytes).ok(),
+        };
+        let (held_before, unread) = record_members::HeldEdits::read(old, protocols).await?;
+        edits.left_behind = edits.left_behind.saturating_add(unread);
+        edits.held.members.extend(held_before.members);
+        edits.held.accepts = held_before.accepts.or(edits.held.accepts.take());
+        match &live_expiries {
+            Some(live_expiries) => live.hold(live_expiries, &mut edits.held),
+            None => {
+                let unread = live.members.len() + usize::from(live.changes.accepts.is_some());
+                let unread = u64::try_from(unread).unwrap_or(u64::MAX);
+                edits.left_behind = edits.left_behind.saturating_add(unread).saturating_add(1);
+            }
+        }
+        // The base a later record builds on: the store's own held record when it is
+        // newer than the backup's under the same certificate (the later `updated_at`
+        // wins, Dispatch spec 4.2), with the expiry policies it was signed with; the
+        // published one is read before any record is signed. One that doesn't read
+        // is left behind and counted: the first read takes what the Dispatch holds.
+        let live_record = match old.get_raw(key::RECORD.as_bytes()).await? {
+            None => None,
+            Some(bytes) => {
+                let held = state::decode::<SignedDoc>(&bytes).ok().and_then(|signed| {
+                    AppRecord::verify(&signed, &meta.identity)
+                        .ok()
+                        .map(|held| (signed, held))
+                });
+                if held.is_none() {
+                    edits.left_behind = edits.left_behind.saturating_add(1);
+                }
+                held
+            }
+        };
+        if let Some((signed, held)) = live_record
+            && held.cert().hash() == own.cert.hash()
+            && held.updated_at() > own.record.updated_at()
+        {
+            match live_expiries {
+                Some(live_expiries) => {
+                    edits.expiries = live.without(live_expiries);
+                    newer_record = Some(signed);
+                }
+                // A newer record without the policies it was signed with isn't kept.
+                None => edits.left_behind = edits.left_behind.saturating_add(1),
+            }
+        }
+    }
+    // Only what a registered protocol can read and decide is kept; the rest is
+    // left behind, and counted.
+    let (held, unfit) = edits.held.fit(protocols);
+    edits.held = held;
+    edits.left_behind = edits.left_behind.saturating_add(unfit);
+    edits
+        .expiries
+        .retain(|name, policy| protocols.contains(name) && policy.valid());
+    Ok(Newer {
+        cert_refused,
+        historical,
+        finished_list_upload,
+        record: newer_record,
+        edits,
+    })
+}
+
+/// The deletes the app waits to see settled, from the backup and the store in place
+/// ([`deletions`]).
+struct Deletions<'a> {
+    /// The put-back holds of the store.
+    local_holds: put_back::Holds,
+    grants: deletion::RestoreGrants<'a>,
+    kept: deletion::Observations,
+    /// What the backup's layers have settled.
+    receipts: deletion::Receipts,
+    /// The ones left behind.
+    skipped: BTreeSet<deletion::Id>,
+}
+
+/// Decide which deletes the app goes on observing, by the certificates `authority` lists, the
+/// newer own `identity.json` of the backup's and the store's (Dispatch spec 12.4).
+async fn deletions<'a>(
+    previous: Option<&Reader>,
+    backup: &'a AppBackup,
+    authority: &'a IdentityDoc,
+    protocols: &ProtocolSet,
+) -> Result<Deletions<'a>, AppError> {
+    let (local_deletions, local_holds) = if let Some(reader) = previous {
+        (deletion::load(reader).await?, put_back::load(reader).await?)
+    } else {
+        Default::default()
+    };
+    let grants = deletion::RestoreGrants::new(
+        authority,
+        &backup.naming,
+        local_deletions
+            .values()
+            .chain(local_holds.values().map(|h| &h.observation)),
+        backup
+            .deletions
+            .iter()
+            .chain(backup.put_backs.iter().map(|h| &h.observation)),
+    )?
+    .for_app(backup.meta.app_id);
+    let (mut kept, skipped) =
+        deletion::restore(local_deletions, &backup.deletions, protocols, &grants)?;
+    let receipts = deletion::layer_receipts(&backup.layers, &mut kept)?;
+    Ok(Deletions {
+        local_holds,
+        grants,
+        kept,
+        receipts,
+        skipped,
+    })
+}
+
+/// What the store holds of the service's health, which counts only for the service the backup
+/// names (Dispatch spec 12.6).
+async fn previous_health(
+    old: &Reader,
+    live: Option<&Meta>,
+    meta: &Meta,
+) -> Result<health::ServiceHealth, AppError> {
+    if live.is_some_and(|live| {
+        live.generation == meta.generation
+            && live.service_key == meta.service_key
+            && live.origin == meta.origin
+    }) {
+        health::ServiceHealth::read(old, meta.generation).await
+    } else {
+        Ok(health::ServiceHealth::default())
+    }
+}
+
+/// The deletes and put-back holds the restored app goes on with ([`put_backs`]).
+struct Withdrawn {
+    deletions: deletion::Observations,
+    receipts: deletion::Receipts,
+    put_backs: put_back::Holds,
+    /// The ones left behind, which the protocols are told the number of.
+    skipped: BTreeSet<deletion::Id>,
+    /// The holds that ended, and what ended them.
+    skipped_holds: put_back::SkippedHolds,
+}
+
+/// Decide which put-back holds go on, and settle the deletes and holds that a receipt or a
+/// release already ended (Dispatch spec 12.4). A receipt the store and a layer both have must
+/// say the same.
+async fn put_backs(
+    previous: Option<&Reader>,
+    backup: &AppBackup,
+    cert: &AppCert,
+    protocols: &ProtocolSet,
+    layers: &[ProtocolLayer],
+    deletions: Deletions<'_>,
+) -> Result<Withdrawn, AppError> {
+    let Deletions {
+        local_holds,
+        grants,
+        mut kept,
+        receipts,
+        mut skipped,
+    } = deletions;
+    let (put_backs, skipped_holds) = put_back::restore(
+        previous.map(|reader| (reader, local_holds)),
+        &backup.put_backs,
+        protocols,
+        &backup.meta,
+        cert,
+        &grants,
+        layers,
+    )
+    .await?;
+    for (id, local) in &skipped_holds.receipts {
+        if let Some(carried) = receipts.get(id)
+            && state::encode(carried)? != state::encode(local)?
+        {
+            return Err(corrupt());
+        }
+    }
+    kept.retain(|id, _| {
+        !skipped_holds.receipts.contains_key(id) && !skipped_holds.released.contains_key(id)
+    });
+    // A layer's receipt settles the observation. Its prepared replacement
+    // may still be owed even when that preparation wrote a receipt.
+    skipped.retain(|id| {
+        !receipts.contains_key(id)
+            && !skipped_holds.receipts.contains_key(id)
+            && !skipped_holds.released.contains_key(id)
+    });
+    skipped.extend(&skipped_holds.ids);
+    skipped.retain(|id| {
+        !kept.contains_key(id)
+            && !put_backs.contains_key(id)
+            && !skipped_holds.receipts.contains_key(id)
+            && !skipped_holds.released.contains_key(id)
+    });
+    Ok(Withdrawn {
+        deletions: kept,
+        receipts,
+        put_backs,
+        skipped,
+        skipped_holds,
+    })
+}
+
+/// Have each registered protocol check its layer of the backup, or that it has none, and give
+/// the writes that install it (Dispatch spec 12.4). `previous` is the store the restore
+/// replaces, for a restore that installs in place. A refused layer fails the restore; a check
+/// of the sizes alone ([`LayerCheck::SizesOnly`]) goes on without its writes.
+fn layer_writes(
+    backup: &AppBackup,
+    cert: &AppCert,
+    protocols: &ProtocolSet,
+    layers: &[ProtocolLayer],
+    previous: Option<&Reader>,
+    check: LayerCheck,
+) -> Result<Vec<LocalWrite>, AppError> {
+    let meta = &backup.meta;
+    // Each protocol checks its layer against the identity's naming key, the one the
+    // restored app goes on with, before anything is written; its writes land under
+    // its own prefix.
+    let mut layer_writes = Vec::new();
+    for registered in protocols.iter() {
+        let mut restoring = RestoreContext::new(meta.identity, meta.app_id, &backup.naming, cert);
+        if let Some(old) = previous {
+            restoring.previous = Some(context::PreviousInstallation {
+                local: LocalView::new(
+                    meta.identity,
+                    meta.app_id,
+                    old.store.store().as_ref(),
+                    &old.ns,
+                    &registered.name,
+                ),
+                protocols,
+            });
+        }
+        let layer = layers.iter().find(|l| l.protocol == registered.name);
+        match registered.protocol.restore_layer(layer, &restoring) {
+            Ok(writes) => layer_writes.extend(protocols::qualify(&registered.name, writes)),
+            Err(_) if check == LayerCheck::SizesOnly => {}
+            Err(why) => {
+                return Err(AppError::InvalidData(format!(
+                    "the backup layer of `{}`: {why}",
+                    registered.name
+                )));
+            }
+        }
+    }
+    Ok(layer_writes)
+}
+
+/// The entries past the backup's cursor that the app handled or keeps ([`entries`]).
+struct Entries {
+    seen: BTreeSet<u64>,
+    /// The entries stored locally, by local ID.
+    parked: BTreeMap<u64, ParkedEntry>,
+    /// The messages processed, each with its sender and `msg_id`.
+    processed: Vec<([u8; 32], String, Processed)>,
+}
+
+/// Read what the backup carries of the entries past its cursor and of those stored unverified
+/// (Dispatch spec 8.2, 12.4 "Stored entries").
+fn entries(backup: &AppBackup) -> Result<Entries, AppError> {
+    let (mut seen, mut parked, processed) = match &backup.beyond_cursor {
+        Some(layer) => (
+            layer.seen.iter().copied().collect::<BTreeSet<u64>>(),
+            layer.parked.iter().cloned().collect::<BTreeMap<_, _>>(),
+            layer
+                .processed
+                .iter()
+                .map(|(rest, record)| {
+                    let (sender, msg_id) = rest
+                        .split_once('/')
+                        .filter(|(_, msg_id)| !msg_id.is_empty())
+                        .ok_or_else(|| invalid("processed pairs"))?;
+                    let sender = pubky_dispatch_core::enc::pubky_key(sender)
+                        .map_err(|_| invalid("processed pairs"))?;
+                    pubky_dispatch_core::message::check_kind(&record.kind)
+                        .map_err(|_| invalid("processed message kind"))?;
+                    Ok((sender, msg_id.to_owned(), record.clone()))
+                })
+                .collect::<Result<Vec<_>, AppError>>()?,
+        ),
+        None => (BTreeSet::new(), BTreeMap::new(), Vec::new()),
+    };
+    for (id, entry) in &backup.waiting.entries {
+        parked.insert(*id, entry.clone());
+        if entry.generation == backup.cursor.generation {
+            seen.insert(entry.seq);
+        }
+    }
+    for notice in &backup.waiting.notices {
+        if let events::Duty::StoredEntryDropped {
+            seq, generation, ..
+        } = &notice.duty
+            && *generation == backup.cursor.generation
+        {
+            seen.insert(*seq);
+        }
+    }
+    // An entry the cursor passed needs no mark.
+    let seen: BTreeSet<u64> = seen
+        .into_iter()
+        .filter(|seq| *seq > backup.cursor.seq)
+        .collect();
+    Ok(Entries {
+        seen,
+        parked,
+        processed,
+    })
 }
