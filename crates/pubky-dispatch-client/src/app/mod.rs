@@ -148,7 +148,8 @@ pub use wait::{
 
 pub use admission::{INVITE_CODE_BYTES, InviteCode, LISTS_TOO_LARGE_RETRY_MS, SenderDisposition};
 pub use batch::{
-    KEPT_RESENDS_PER_READ, KEPT_RESENDS_PER_WRITE, MAX_KEPT_BATCHES_BYTES, OpBatch, server_time_in,
+    KEPT_RESENDS_PER_READ, KEPT_RESENDS_PER_WRITE, KeptBatchesLeft, MAX_KEPT_BATCHES_BYTES,
+    OpBatch, server_time_in,
 };
 pub use claims::{
     CLAIM_REREADS_PER_READ, ClaimDoubt, ClaimEntryRead, ClaimEvidence, ClaimLookup, ClaimOp,

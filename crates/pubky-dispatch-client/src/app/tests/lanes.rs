@@ -35,15 +35,15 @@ use crate::transport::{BoxFuture, Request, Response, Transport};
 
 /// The requests of a first message to a contact, in the order its lane makes them: its
 /// `identity.json`, the delivery of the own one, its directory, and the message.
-const FIRST_MESSAGE: [&str; 4] = ["identity.json", "peers", "directory", "inbox"];
+pub(super) const FIRST_MESSAGE: [&str; 4] = ["identity.json", "peers", "directory", "inbox"];
 
 /// How many of them are answered before the message itself leaves.
 const APPEND: usize = 3;
 
 /// Another person with a Dispatch of their own.
-struct Contact {
-    pubky: [u8; 32],
-    dispatch: Arc<PeerDispatch>,
+pub(super) struct Contact {
+    pub(super) pubky: [u8; 32],
+    pub(super) dispatch: Arc<PeerDispatch>,
     silent: Arc<Silent>,
 }
 
@@ -100,12 +100,12 @@ impl Contact {
         }
     }
 
-    fn new(s: &Setup, name: &str) -> Self {
+    pub(super) fn new(s: &Setup, name: &str) -> Self {
         Self::at(s, name, &format!("https://{name}.example"))
     }
 
     /// Leave the requests for `part` of [`FIRST_MESSAGE`] unanswered from now on.
-    fn silence(&self, latent: &Latent, part: &'static str) {
+    pub(super) fn silence(&self, latent: &Latent, part: &'static str) {
         if part == FIRST_MESSAGE[0] {
             latent.silent.lock().unwrap().insert(self.pubky);
         }
@@ -113,7 +113,7 @@ impl Contact {
     }
 
     /// Answer everything again.
-    fn answer(&self, latent: &Latent) {
+    pub(super) fn answer(&self, latent: &Latent) {
         latent.silent.lock().unwrap().remove(&self.pubky);
         *self.silent.route.lock().unwrap() = None;
     }
@@ -159,7 +159,7 @@ async fn renew(s: &Setup, app: &mut App) {
     assert_eq!(app.cert().hash(), renewed.hash());
 }
 
-async fn latent_app(s: &Setup) -> (App, Arc<Latent>) {
+pub(super) async fn latent_app(s: &Setup) -> (App, Arc<Latent>) {
     s.join_latent(Arc::new(MemoryStore::new())).await
 }
 
