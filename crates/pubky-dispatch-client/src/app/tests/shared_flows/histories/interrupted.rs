@@ -230,6 +230,69 @@ async fn test_history_two_apps_move_many_records_at_once() {
     }
 }
 
+/// An app that hears of another one's index before it names its own builds on that one, with an
+/// index there before both and without.
+#[tokio::test]
+async fn test_history_names_no_index_over_one_it_heard_of() {
+    for begun in [false, true] {
+        let (s, mut phone) = Box::pin(with_finished_records()).await;
+        if begun {
+            let file = put_file(&s, &phone, &[("z", &["1"])]);
+            let root = put_index(&s, &phone, &[file]);
+            name_root(&mut phone, root).await;
+        }
+        Box::pin(put_small(&s, &mut phone)).await;
+        background(&s, &mut phone).await;
+        let mut tablet = joined(&s, "tablet").await;
+        tablet.list_collection(&items()).await.unwrap();
+        tablet.read_record(&history()).await.unwrap();
+        background(&s, &mut tablet).await;
+        let mut run = small_run(&s, &phone).await;
+        // Without an index the app lists the roots first. Then it writes the file and its index.
+        let stop = Stop::Answers(usize::from(!begun));
+        let (_, written) = run_until(&s, &mut phone, &mut run, stop).await;
+        move_all(&s, &mut tablet).await;
+        phone.receive(None).await.unwrap();
+        phone
+            .finish_history_task(&mut run, written.unwrap())
+            .await
+            .unwrap();
+        finish(&s, &mut phone, &mut run).await;
+        let mut other = joined(&s, "after").await;
+        assert_eq!(found_by(&s, &mut other, &RECORDS, big).await.len(), 8);
+        assert_eq!(found_by(&s, &mut other, &SMALL, small).await.len(), 16);
+        let listed = matches!(moved(&s, &other, "z").await, Moved::Listed(_));
+        assert_eq!(listed, begun);
+        move_small(&s, &mut phone).await;
+        assert_no_left_overs(&s, 3 + usize::from(begun));
+        assert_settled(&phone, &format!("{begun}")).await;
+    }
+}
+
+/// Another app's first move finds the index a stopped app left, and names it. When the stopped app
+/// comes back it hasn't heard of that, and removes nothing of it.
+#[tokio::test]
+async fn test_history_removes_no_index_another_app_named_meanwhile() {
+    let (s, mut phone) = with_finished_records().await;
+    let mut tablet = joined(&s, "tablet").await;
+    tablet.list_collection(&items()).await.unwrap();
+    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+    let (stopped, _) = run_until(&s, &mut phone, &mut run, Stop::Answers(1)).await;
+    assert!(stopped);
+    drop(run);
+    let mut run = HistoryRun::moving(finished_since(&s, &tablet, 0).await);
+    let (stopped, _) = run_until(&s, &mut tablet, &mut run, Stop::Unsent(1)).await;
+    assert!(stopped);
+    let key = phone.record_key(&history()).unwrap();
+    assert!(s.w.dispatch.record(&key).is_some());
+    let mut phone = load(&s, phone).await;
+    move_all(&s, &mut phone).await;
+    let mut other = joined(&s, "after").await;
+    assert_eq!(found_by(&s, &mut other, &RECORDS, big).await.len(), 8);
+    // No part of the index was lost, so a record it doesn't list never moved.
+    assert_eq!(moved(&s, &other, "z").await, Moved::NotListed);
+}
+
 /// The provider is lost at any point of a move, with a history record this app never read: another
 /// app moved records of its own meanwhile. The host goes on with the same run, a batch the app
 /// kept may go out again, and the files of both apps are listed before any record is taken for one

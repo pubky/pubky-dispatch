@@ -251,21 +251,14 @@ async fn test_history_waits_30_days_after_the_last_write_and_the_end() {
 async fn test_history_leaves_a_record_with_something_open_about_it() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Case {
-        WrittenSince,
         Divergent,
         InAKeptBatch,
     }
-    for case in [Case::WrittenSince, Case::Divergent, Case::InAKeptBatch] {
+    for case in [Case::Divergent, Case::InAKeptBatch] {
         let (s, mut phone) = Box::pin(with_finished_records()).await;
         let finished = finished_since(&s, &phone, 0).await;
         let key = phone.record_key(&s.target("r0")).unwrap();
         match case {
-            Case::WrittenSince => {
-                put(&s, &mut phone, "r0").await;
-                // Written again long ago, but not what the protocol found finished.
-                s.w.clock.advance_ms(MOVE_AFTER);
-                phone.receive(None).await.unwrap();
-            }
             Case::Divergent => {
                 s.w.dispatch
                     .make_divergent(app_keys("tablet").app_id_bytes(), key, [1; 32])
@@ -290,23 +283,27 @@ async fn test_history_leaves_a_record_with_something_open_about_it() {
             phone.finish_history_task(&mut run, answer).await.unwrap();
         }
         assert!(live_at_dispatch(&s, &phone, "r0"), "{case:?}");
+        assert_eq!(moved(&s, &phone, "r0").await, Moved::NotListed, "{case:?}");
         assert!(!live_at_dispatch(&s, &phone, "r1"), "{case:?}");
     }
 }
 
-/// An app whose certificate may not delete the records, or may not write the history record,
-/// moves nothing, and nobody moves records of a permanent policy.
+/// An app whose certificate may not write or delete the records, or may not create the history
+/// record, moves nothing, and nobody moves records of a permanent policy.
 #[tokio::test]
 async fn test_history_moves_only_what_the_app_may_delete_and_list() {
-    for (writes, deletes, permanent) in [
-        ("sample-a", "sample-update", false),
-        ("sample-update", "sample-a", false),
-        ("sample-a", "sample-a", true),
-        ("sample-a", "sample-a", false),
+    for (writes, deletes, creates, permanent) in [
+        ("sample-a", "sample-update", "sample-a", false),
+        ("sample-update", "sample-a", "sample-a", false),
+        ("sample-a", "sample-a", "sample-update", false),
+        ("sample-a", "sample-a", "sample-a", true),
+        ("sample-a", "sample-a", "sample-a", false),
     ] {
         let s = with_history();
         let policy = Policy::new("sample-a", &[writes]);
-        let history = Collection::new("sample.history", policy.clone().permanent(None));
+        let history = Policy::new("sample-a", &[writes]).with_create_scope(creates);
+        let history = history.permanent(None);
+        let history = Collection::new("sample.history", history);
         let policy = if permanent {
             policy.permanent(None)
         } else {
@@ -334,8 +331,9 @@ async fn test_history_moves_only_what_the_app_may_delete_and_list() {
         assert_eq!(finished.len(), RECORDS.len());
         let mut run = HistoryRun::moving(finished);
         let tasks = finish(&s, &mut phone, &mut run).await;
-        let may = writes == "sample-a" && deletes == "sample-a" && !permanent;
-        assert_eq!(tasks > 0, may, "{writes} {deletes} {permanent}");
+        let scoped = [writes, deletes, creates] == ["sample-a"; 3];
+        let may = scoped && !permanent;
+        assert_eq!(tasks > 0, may, "{writes} {deletes} {creates} {permanent}");
         assert_eq!(!paths(&s, StoredKind::File).is_empty(), may);
     }
 }
@@ -605,47 +603,52 @@ async fn test_history_deletes_nothing_the_homeserver_doesnt_give_back() {
 /// moves again later, and both files then have it.
 #[tokio::test]
 async fn test_history_record_written_meanwhile_stays_and_moves_again() {
-    let (s, mut phone) = with_finished_records().await;
-    let mut tablet = joined(&s, "tablet").await;
-    tablet.list_collection(&items()).await.unwrap();
-    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
-    // The list; then the first file and its index are written.
-    let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
-    let answer = task.run(s.w.homeserver.as_ref()).await;
-    phone.finish_history_task(&mut run, answer).await.unwrap();
-    let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
-    let written = task.run(s.w.homeserver.as_ref()).await;
-    let later = value(&["r1", &"x".repeat(60_000), "later"]);
-    tablet
-        .put_record(&s.target("r1"), &later, vec![])
-        .await
-        .unwrap();
-    phone.finish_history_task(&mut run, written).await.unwrap();
-    finish(&s, &mut phone, &mut run).await;
-    assert!(live_at_dispatch(&s, &phone, "r1"));
-    for natural in ["r0", "r2", "r3"] {
-        assert!(!live_at_dispatch(&s, &phone, natural), "{natural}");
+    for heard in [false, true] {
+        let (s, mut phone) = with_finished_records().await;
+        let mut tablet = joined(&s, "tablet").await;
+        tablet.list_collection(&items()).await.unwrap();
+        let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+        // The list; then the first file and its index are written.
+        let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+        let answer = task.run(s.w.homeserver.as_ref()).await;
+        phone.finish_history_task(&mut run, answer).await.unwrap();
+        let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+        let written = task.run(s.w.homeserver.as_ref()).await;
+        let later = value(&["r1", &"x".repeat(60_000), "later"]);
+        tablet
+            .put_record(&s.target("r1"), &later, vec![])
+            .await
+            .unwrap();
+        if heard {
+            phone.receive(None).await.unwrap();
+        }
+        phone.finish_history_task(&mut run, written).await.unwrap();
+        finish(&s, &mut phone, &mut run).await;
+        assert!(live_at_dispatch(&s, &phone, "r1"));
+        for natural in ["r0", "r2", "r3"] {
+            assert!(!live_at_dispatch(&s, &phone, natural), "{natural}");
+        }
+        phone.receive(None).await.unwrap();
+        let record = held(&s, &phone, "r1").await.unwrap();
+        assert_eq!(record.content.value(), Some(later.as_slice()));
+        s.w.clock.advance_ms(MOVE_AFTER);
+        // With what fills a file again: values that no file has yet.
+        for natural in ["r0", "r2", "r3", "r4", "r5"] {
+            let target = s.target(natural);
+            phone.read_record(&target).await.unwrap();
+            let again = value(&[natural, &"x".repeat(60_000), "again"]);
+            phone.put_record(&target, &again, vec![]).await.unwrap();
+        }
+        s.w.clock.advance_ms(MOVE_AFTER);
+        phone.receive(None).await.unwrap();
+        move_all(&s, &mut phone).await;
+        assert!(!live_at_dispatch(&s, &phone, "r1"));
+        let [Found::Values(values)] = &look_up(&s, &phone, &["r1"]).await[..] else {
+            panic!("not found");
+        };
+        assert_eq!(values.len(), 2);
+        assert!(values.contains(&later) && values.contains(&big("r1")));
     }
-    phone.receive(None).await.unwrap();
-    let record = held(&s, &phone, "r1").await.unwrap();
-    assert_eq!(record.content.value(), Some(later.as_slice()));
-    s.w.clock.advance_ms(MOVE_AFTER);
-    // With what fills a file again: values that no file has yet.
-    for natural in ["r0", "r2", "r3", "r4", "r5"] {
-        let target = s.target(natural);
-        phone.read_record(&target).await.unwrap();
-        let again = value(&[natural, &"x".repeat(60_000), "again"]);
-        phone.put_record(&target, &again, vec![]).await.unwrap();
-    }
-    s.w.clock.advance_ms(MOVE_AFTER);
-    phone.receive(None).await.unwrap();
-    move_all(&s, &mut phone).await;
-    assert!(!live_at_dispatch(&s, &phone, "r1"));
-    let [Found::Values(values)] = &look_up(&s, &phone, &["r1"]).await[..] else {
-        panic!("not found");
-    };
-    assert_eq!(values.len(), 2);
-    assert!(values.contains(&later) && values.contains(&big("r1")));
 }
 
 /// A device restored from a backup made between the writes at the Homeserver and the history
@@ -744,6 +747,56 @@ async fn test_history_deletes_a_record_a_listed_file_has() {
         look_up(&s, &phone, &["r0"]).await,
         [Found::Values(vec![big("r0")])]
     );
+}
+
+/// A record written after the protocol found it finished stays, however long ago that write is.
+#[tokio::test]
+async fn test_history_moves_only_the_version_that_was_found_finished() {
+    let (s, mut phone) = with_finished_records().await;
+    let mut finished = finished_since(&s, &phone, 0).await;
+    put(&s, &mut phone, "r1").await;
+    // Enough later ones for a file that would have it too.
+    let later = ["s0", "s1", "s2", "s3"];
+    for natural in later {
+        put(&s, &mut phone, natural).await;
+    }
+    finished.extend(finished_of(&s, &phone, &later, 0).await);
+    s.w.clock.advance_ms(MOVE_AFTER);
+    phone.receive(None).await.unwrap();
+    finish(&s, &mut phone, &mut HistoryRun::moving(finished)).await;
+    for natural in RECORDS.iter().chain(&later) {
+        let stays = ["r1", "s3"].contains(natural);
+        assert_eq!(live_at_dispatch(&s, &phone, natural), stays, "{natural}");
+    }
+}
+
+/// A file counts for a delete only while the current index lists it, also when another index takes
+/// that one's place while the app reads the file.
+#[tokio::test]
+async fn test_history_deletes_nothing_for_a_file_another_index_leaves_out() {
+    let (s, mut phone) = with_finished_records().await;
+    let mut tablet = joined(&s, "tablet").await;
+    let target = s.target("r0");
+    let key = phone.record_key(&target).unwrap();
+    let mut content = HistoryFile::default();
+    let added = content.add(&target.collection.name, key, &big("r0"));
+    assert!(added.unwrap());
+    let name = put_stored(&s, &phone, StoredKind::File, &content.to_json().unwrap());
+    let root = put_index(&s, &phone, &[content.listed(name).unwrap()]);
+    name_root(&mut phone, root).await;
+    background(&s, &mut phone).await;
+    let mut run = HistoryRun::moving(finished_of(&s, &phone, &["r0"], 0).await);
+    let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+    let read = task.run(s.w.homeserver.as_ref()).await;
+    let other = put_file(&s, &phone, &[("z", &["1"])]);
+    let root = put_index(&s, &phone, &[other]);
+    tablet.read_record(&history()).await.unwrap();
+    name_root(&mut tablet, root).await;
+    phone.receive(None).await.unwrap();
+    phone.finish_history_task(&mut run, read).await.unwrap();
+    finish(&s, &mut phone, &mut run).await;
+    assert_eq!(moved(&s, &phone, "r0").await, Moved::Listed(vec![name]));
+    assert!(live_at_dispatch(&s, &phone, "r0"));
 }
 
 /// A file of an earlier index that the current one leaves out is found by this device alone, so
