@@ -3,8 +3,7 @@
 
 use super::moving::{
     Failing, MOVE_AFTER, RECORDS, assert_no_left_overs, big, finished_of, finished_since, found_by,
-    found_in_files, held, live_at_dispatch, load, move_all, paths, put_value,
-    with_finished_records,
+    found_in_files, held, live_at_dispatch, move_all, paths, put_value, with_finished_records,
 };
 use super::*;
 
@@ -128,7 +127,7 @@ async fn test_history_moves_on_after_a_stop_between_batches() {
             drop(run);
             let mut other = joined(&s, "during").await;
             found_by(&s, &mut other, &SMALL, small).await;
-            let mut phone = load(&s, phone).await;
+            let mut phone = restarted(&s, phone).await;
             phone.receive(None).await.unwrap();
             Box::pin(move_small(&s, &mut phone)).await;
             let mut other = joined(&s, "after").await;
@@ -167,7 +166,7 @@ async fn test_history_moves_on_after_a_stop_for_months() {
             Box::pin(move_small(&s, &mut tablet)).await;
             found_by(&s, &mut tablet, &SMALL, small).await;
 
-            let mut phone = load(&s, phone).await;
+            let mut phone = restarted(&s, phone).await;
             phone.receive(None).await.unwrap();
             Box::pin(move_small(&s, &mut phone)).await;
             let mut other = joined(&s, "after").await;
@@ -269,8 +268,8 @@ async fn test_history_names_no_index_over_one_it_heard_of() {
     }
 }
 
-/// Another app's first move finds the index a stopped app left, and names it. When the stopped app
-/// comes back it hasn't heard of that, and removes nothing of it.
+/// Another app's first move finds the index a stopped app left, and joins it. When the stopped app
+/// comes back it hasn't heard of that, and removes nothing the other one named.
 #[tokio::test]
 async fn test_history_removes_no_index_another_app_named_meanwhile() {
     let (s, mut phone) = with_finished_records().await;
@@ -285,12 +284,64 @@ async fn test_history_removes_no_index_another_app_named_meanwhile() {
     assert!(stopped);
     let key = phone.record_key(&history()).unwrap();
     assert!(s.w.dispatch.record(&key).is_some());
-    let mut phone = load(&s, phone).await;
+    let mut phone = restarted(&s, phone).await;
     move_all(&s, &mut phone).await;
     let mut other = joined(&s, "after").await;
     assert_eq!(found_by(&s, &mut other, &RECORDS, big).await.len(), 8);
     // No part of the index was lost, so a record it doesn't list never moved.
     assert_eq!(moved(&s, &other, "z").await, Moved::NotListed);
+}
+
+/// An app that the Homeserver refuses the folder writes and removes nothing there, and goes on to
+/// delete what another app's listed file has. Where it is refused that file too, it asks once more
+/// and rests.
+#[tokio::test]
+async fn test_history_refused_app_deletes_what_a_listed_file_has() {
+    for writes in [true, false] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        Box::pin(put_small(&s, &mut phone)).await;
+        tablet.receive(None).await.unwrap();
+        let refuses = Refuses {
+            homeserver: &s.w.homeserver,
+            writes,
+        };
+        if writes {
+            // The listing, and the write that is refused.
+            let mut run = small_run(&s, &phone).await;
+            assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 2);
+        }
+        let mut run = small_run(&s, &tablet).await;
+        let (stopped, _) = run_until(&s, &mut tablet, &mut run, Stop::Unsent(1)).await;
+        assert!(stopped);
+        phone.receive(None).await.unwrap();
+        if !writes {
+            background(&s, &mut phone).await;
+        }
+        let left = |s: &Setup, app: &App| {
+            let live = SMALL.iter().filter(|r| live_at_dispatch(s, app, r));
+            live.count()
+        };
+        let before = left(&s, &phone);
+        assert!(before > 1);
+        let there = paths_of_all(&s);
+        let mut run = small_run(&s, &phone).await;
+        let tasks = finish_at(&refuses, &mut phone, &mut run).await;
+        // The root, its page and the file, or the file alone.
+        assert_eq!(tasks, if writes { 3 } else { 1 });
+        let mut run = small_run(&s, &phone).await;
+        let tasks = finish_at(&refuses, &mut phone, &mut run).await;
+        assert_eq!(tasks, usize::from(!writes));
+        let asked = s.router.log().len();
+        let mut run = small_run(&s, &phone).await;
+        assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 0);
+        assert_eq!(s.router.log().len(), asked);
+        assert_eq!(left(&s, &phone), if writes { 1 } else { before });
+        assert_eq!(paths_of_all(&s), there);
+        let mut other = joined(&s, "after").await;
+        found_by(&s, &mut other, &SMALL, small).await;
+    }
 }
 
 /// The provider is lost at any point of a move, with a history record this app never read: another
@@ -323,7 +374,7 @@ async fn test_history_moves_on_over_a_provider_loss_at_any_step() {
                     "{stop:?}"
                 );
             }
-            let mut phone = load(&s, phone).await;
+            let mut phone = restarted(&s, phone).await;
             phone.receive(None).await.unwrap();
             for _ in 0..2 {
                 move_all(&s, &mut phone).await;
@@ -359,6 +410,8 @@ async fn test_history_moves_an_undated_record_by_the_end_of_the_loss() {
     let record = held(&s, &tablet, "r0").await.unwrap();
     assert_eq!(record.written_at_ms, None);
     let loss = tablet.recovery_info().await.unwrap().unwrap().loss;
+    let written = tablet.last_write_ms(&record).await.unwrap();
+    assert_eq!(written, Some(loss.uncertain_until_ms));
     let start = loss.uncertain_until_ms + MOVE_AFTER;
     for (now, files) in [(start - 1, 0), (start, 2)] {
         s.w.clock.set_ms(now);
@@ -416,7 +469,7 @@ async fn test_history_moves_on_when_the_homeserver_changes_at_any_step() {
                 phone.finish_history_task(&mut run, answer).await.unwrap();
             }
             finish(&s, &mut phone, &mut run).await;
-            let mut phone = load(&s, phone).await;
+            let mut phone = restarted(&s, phone).await;
             phone.receive(None).await.unwrap();
             Box::pin(move_small(&s, &mut phone)).await;
             let mut other = joined(&s, "early").await;
@@ -521,7 +574,7 @@ async fn test_history_leaves_no_pile_while_nothing_gets_through() {
                 drop(run);
                 s.w.homeserver.set_down(false);
                 s.w.dispatch.lock().faults.clear();
-                phone = load(&s, phone).await;
+                phone = restarted(&s, phone).await;
             }
             assert_eq!(s.w.dispatch.applied().len(), written, "{what}");
             for kind in [StoredKind::Root, StoredKind::Page] {
@@ -560,7 +613,7 @@ async fn test_history_names_no_index_without_deletes_after_a_stop() {
     let (stopped, _) = run_until(&s, &mut phone, &mut run, Stop::Answers(1)).await;
     assert!(stopped);
     drop(run);
-    let mut phone = load(&s, phone).await;
+    let mut phone = restarted(&s, phone).await;
     let written = s.w.dispatch.applied().len();
     move_all(&s, &mut phone).await;
     let key = phone.record_key(&history()).unwrap();

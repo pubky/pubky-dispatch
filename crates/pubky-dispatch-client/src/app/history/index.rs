@@ -5,8 +5,8 @@
 //! an earlier one named never takes that file away, and this app names it again at its next write.
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use pubky_dispatch_core::Error;
@@ -235,10 +235,16 @@ impl OpenIndexes {
     }
 }
 
-/// The histories, by their record's key, whose index the Homeserver answered for and didn't give
-/// this app. In memory only, so a restart asks again.
+/// What the Homeserver answered for and didn't give this app, by the history record's key. In
+/// memory only, so a restart asks again, as a renewed certificate does ([`App::ask_again`]).
 #[derive(Clone, Debug, Default)]
-pub(in crate::app) struct WithheldIndexes(BTreeMap<[u8; 32], Withheld>);
+pub(in crate::app) struct WithheldIndexes {
+    /// The histories whose index it didn't give.
+    indexes: BTreeMap<[u8; 32], Withheld>,
+    /// The histories in whose folder it refused the app something. The app writes and removes
+    /// nothing there.
+    refused: BTreeSet<[u8; 32]>,
+}
 
 /// An answer without the index. Background work doesn't ask the same again: nothing else would
 /// come of it.
@@ -246,8 +252,6 @@ pub(in crate::app) struct WithheldIndexes(BTreeMap<[u8; 32], Withheld>);
 struct Withheld {
     /// What was asked for.
     wants: Wants,
-    /// Under which certificate, which says what the app may read and write.
-    certificate: [u8; 32],
     /// Why a file that is there couldn't be read. `None` where the Homeserver refused, a root or a
     /// page is lost there, or this app can't join the roots.
     closed: Option<Closed>,
@@ -256,10 +260,9 @@ struct Withheld {
 impl WithheldIndexes {
     /// The answer to what `place` wants now, while it is one.
     fn get(&self, state: &AppState, place: &Place, wants: &Wants) -> Option<&Withheld> {
-        self.0.get(&place.key).filter(|held| {
+        self.indexes.get(&place.key).filter(|held| {
             let closed = held.closed;
             held.wants == *wants
-                && held.certificate == state.cert.hash()
                 && closed.is_none_or(|why| why.lasts(&state.scope_keys, place.read_scope()))
         })
     }
@@ -609,13 +612,9 @@ impl App {
         let Some(wants) = asked.cloned() else {
             return;
         };
-        let certificate = self.state.cert.hash();
-        let withheld = Withheld {
-            wants,
-            certificate,
-            closed,
-        };
-        self.state.withheld_indexes.0.insert(place.key, withheld);
+        let withheld = Withheld { wants, closed };
+        let indexes = &mut self.state.withheld_indexes.indexes;
+        indexes.insert(place.key, withheld);
         self.wanted_histories.answered(place);
     }
 
@@ -629,9 +628,26 @@ impl App {
             .is_some_and(|held| !moving || held.closed.is_some())
     }
 
+    /// Note that the Homeserver refused the app something in the folder of `place`.
+    pub(super) fn note_refused_folder(&mut self, place: &Place) {
+        self.state.withheld_indexes.refused.insert(place.key);
+    }
+
+    /// Whether the Homeserver would refuse the app again what moving records of `place` needs.
+    pub(super) fn is_refused_folder(&self, place: &Place) -> bool {
+        self.state.withheld_indexes.refused.contains(&place.key)
+    }
+
+    /// Ask the Homeserver again for all it didn't give: with a renewed certificate the app may have
+    /// the access to a folder that it lacked.
+    pub(in crate::app) fn ask_again(&mut self) {
+        self.state.withheld_indexes = WithheldIndexes::default();
+        self.state.compared_copies = super::ComparedCopies::default();
+    }
+
     /// Note that the app has what says where the records of `place` are.
     pub(super) fn note_given(&mut self, place: &Place) {
-        self.state.withheld_indexes.0.remove(&place.key);
+        self.state.withheld_indexes.indexes.remove(&place.key);
         self.wanted_histories.remove(place);
     }
 

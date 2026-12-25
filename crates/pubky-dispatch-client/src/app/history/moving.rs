@@ -17,8 +17,8 @@ use serde::{Deserialize, Serialize};
 
 use super::super::records::store_corrupt;
 use super::super::{
-    App, AppError, Batch, CLOCK_TOLERANCE_MS, DAY_MS, OpBatch, RecordContent, SharedRecord,
-    server_time_in,
+    App, AppError, Batch, CLOCK_TOLERANCE_MS, DAY_MS, OpBatch, ProviderLoss, RecordContent,
+    SharedRecord, server_time_in,
 };
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE};
@@ -49,6 +49,38 @@ pub struct Finished {
     /// Since when it is, in Unix milliseconds: the latest of all times the protocol waits for. The
     /// app adds the time of the last write and the 30 days and 10 minutes itself.
     pub since_ms: u64,
+}
+
+/// A record that could move by now, if the protocol is done with it ([`App::movable`]).
+#[derive(Clone, Debug)]
+pub struct Movable {
+    /// The record as the app holds it.
+    pub record: SharedRecord,
+    /// When it was last written ([`App::last_write_ms`]).
+    pub written_ms: u64,
+}
+
+/// A history file being filled, as a run fills one. A protocol that has to ask somebody whether it
+/// is done with a record asks only until the file of a history is full.
+#[derive(Clone, Debug, Default)]
+pub struct FileFill(HistoryFile);
+
+impl FileFill {
+    /// Add `record`, one of [`App::movable`]. `true` when it doesn't fit beside the others any
+    /// more, so that the file is full.
+    pub fn add(&mut self, record: &SharedRecord) -> bool {
+        let value = record.content.value().unwrap_or_default();
+        let added = self.0.add(&record.collection, record.key, value);
+        matches!(added, Ok(false))
+    }
+}
+
+/// What tells whether records could move, read once for all of them.
+struct MoveRules {
+    /// The last provider loss.
+    loss: Option<ProviderLoss>,
+    /// The keys of the records an unanswered batch writes.
+    kept: BTreeSet<[u8; 32]>,
 }
 
 /// What a run knows of the records it moves.
@@ -149,6 +181,23 @@ fn settled(record: &SharedRecord) -> bool {
     matches!(record.content, RecordContent::Value(_)) && is_trusted(record)
 }
 
+/// Whether an empty history file has room for `record` and gives its value back.
+fn fits_a_file(record: &SharedRecord) -> bool {
+    let value = record.content.value().unwrap_or_default();
+    let added = HistoryFile::default().add(&record.collection, record.key, value);
+    matches!(added, Ok(true))
+}
+
+/// [`App::last_write_ms`] with the last provider loss.
+fn last_write(record: &SharedRecord, loss: Option<&ProviderLoss>) -> Option<u64> {
+    record.written_at_ms.or_else(|| {
+        let loss = loss.filter(|loss| {
+            record.version.generation <= loss.lost_generation && loss.uncertain_until_ms > 0
+        });
+        loss.map(|loss| loss.uncertain_until_ms)
+    })
+}
+
 /// The key of the record a `409 conflict` is about (Dispatch wire 7.6), `None` where it is about
 /// another condition or the service doesn't say.
 fn conflict_key(error: &AppError) -> Option<[u8; 32]> {
@@ -172,6 +221,14 @@ impl App {
     ) -> Result<Step, AppError> {
         if !self.can_seal(place) {
             return Ok(Step::Done);
+        }
+        // Where the Homeserver refuses the app the folder, only what a listed file has can go.
+        if at.only_reads == Some(true) {
+            let step = match index {
+                Some(index) => self.delete_filed(place, index, at).await?,
+                None => None,
+            };
+            return Ok(step.unwrap_or(Step::Done));
         }
         if at.moving.written.is_none()
             && let Some(step) = self.go_on_from_note(place, index, at).await?
@@ -203,7 +260,16 @@ impl App {
         let roots = at.listed.get(&StoredKind::Root);
         if index.is_none() && at.lost.everything.is_none() && !roots.is_some_and(BTreeSet::is_empty)
         {
-            return self.join_indexes(place, at, true).await;
+            let step = self.join_indexes(place, at, true).await?;
+            // Nobody removes an index that was joined and not named. So the app first asks whether
+            // another one began the history by now.
+            if matches!(step, Step::Task(Work::Write(_)))
+                && !std::mem::replace(&mut at.asked_first, true)
+                && let Step::Again = self.read_record_again(place).await?
+            {
+                return Ok(Step::Again);
+            }
+            return Ok(step);
         }
         self.write_index(place, index, at).await
     }
@@ -221,55 +287,21 @@ impl App {
         Ok(())
     }
 
-    /// Those of `finished` that belong to `place`, have nothing open about them and whose time has
-    /// come by the service's clock, the oldest first.
+    /// Those of `finished` that belong to `place` and may move by now, the oldest first.
     async fn due(&self, place: &Place, finished: &[Finished]) -> Result<Vec<Due>, AppError> {
-        let policy = &place.target.collection.policy;
-        let held = self.shared_record(&place.key).await?;
-        let base = held.map_or(RecordVersion::NONE, |record| record.version);
-        let Some(now) = self.highest_service_time() else {
-            return Ok(Vec::new());
-        };
-        if !policy.allows_write(base, false, &self.state.cert) {
+        if !self.may_name_index(place).await? {
             return Ok(Vec::new());
         }
-        let generation = self.state.meta.generation;
-        let loss = self.recovery_info().await?.map(|info| info.loss);
-        let kept = self.keys_in_kept_batches().await?;
+        let rules = self.move_rules().await?;
         let mut due = Vec::new();
         for record in finished {
-            let Some(held) = self.shared_record(&record.key).await? else {
+            let held = self.shared_record(&record.key).await?;
+            let Some(held) = held.filter(|held| held.version == record.version) else {
                 continue;
             };
-            if held.key == place.key
-                || held.version != record.version
-                || !settled(&held)
-                || kept.contains(&held.key)
-                || !held
-                    .policy
-                    .allows_write(held.version, true, &self.state.cert)
-                || !self.value_is_all(&held).await?
-                || check_record_version(&held.policy, held.version, true, generation).is_err()
-                || self
-                    .place_of(&held.collection, &held.policy)?
-                    .is_none_or(|of| of.key != place.key)
-            {
-                continue;
-            }
-            // A write brought back after a provider loss has no date of its own. It was made
-            // before the loss, so by the end of the time in which the lost service could still
-            // take one.
-            let written = held.written_at_ms.or_else(|| {
-                loss.as_ref()
-                    .filter(|loss| {
-                        held.version.generation <= loss.lost_generation
-                            && loss.uncertain_until_ms > 0
-                    })
-                    .map(|loss| loss.uncertain_until_ms)
-            });
-            if let Some(written) = written
-                && let Some(start_ms) = record.since_ms.max(written).checked_add(MOVE_AFTER_MS)
-                && start_ms <= now
+            if let Some((of, written_ms)) = self.could_move(&rules, &held).await?
+                && of.key == place.key
+                && let Some(start_ms) = self.may_move_from(record.since_ms.max(written_ms))
             {
                 due.push(Due {
                     key: held.key,
@@ -281,6 +313,134 @@ impl App {
         due.sort_by_key(|record| (record.start_ms, record.key));
         due.dedup_by_key(|record| record.key);
         Ok(due)
+    }
+
+    /// The records of `collections` that [`HistoryRun::moving`](super::HistoryRun::moving) could
+    /// move or delete by now, if the protocol is done with them: the ones to judge, the oldest
+    /// write first. Without those in `stays` at the version named there, which the protocol lets
+    /// go only after another write.
+    ///
+    /// A history whose records don't fill a file gives only those that a file its index names may
+    /// have already, as after a move that was cut off. So does one whose folder the Homeserver
+    /// refused this app. Nothing is asked of anybody.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a history that [`super::super::Protocol::history_of`] can't have.
+    pub async fn movable(
+        &self,
+        collections: &[&str],
+        stays: &BTreeMap<[u8; 32], RecordVersion>,
+    ) -> Result<Vec<Movable>, AppError> {
+        self.require_loaded()?;
+        let rules = self.move_rules().await?;
+        let mut histories = BTreeMap::new();
+        for collection in collections {
+            for record in self.records_of(collection).await? {
+                if stays.get(&record.key) == Some(&record.version) {
+                    continue;
+                }
+                if let Some((place, written_ms)) = self.could_move(&rules, &record).await? {
+                    let history = histories.entry(place.key);
+                    let (_, records) = history.or_insert_with(|| (place, Vec::new()));
+                    records.push(Movable { record, written_ms });
+                }
+            }
+        }
+        let mut movable = Vec::new();
+        for (place, mut records) in histories.into_values() {
+            if !self.may_name_index(&place).await? {
+                continue;
+            }
+            let mut file = FileFill::default();
+            let fills = records.iter().any(|movable| file.add(&movable.record));
+            if !fills || self.is_refused_folder(&place) {
+                let (Standing::Whole(index), _) = standing(&self.history_view(), &place)? else {
+                    continue;
+                };
+                let filed = |of: &Movable| !self.files_with(&place, &index, &of.record).is_empty();
+                records.retain(filed);
+            }
+            movable.extend(records);
+        }
+        movable.sort_by_key(|movable| (movable.written_ms, movable.record.key));
+        Ok(movable)
+    }
+
+    /// When `record` was last written, in Unix milliseconds. A write brought back after a provider
+    /// loss has no date of its own. It was made before the loss, so by the end of the time in which
+    /// the lost service could still take one. `None` where nothing dates it.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn last_write_ms(&self, record: &SharedRecord) -> Result<Option<u64>, AppError> {
+        Ok(last_write(record, self.loss().await?.as_ref()))
+    }
+
+    /// Whether a record that was over, and written for the last time, at `since_ms` could move by
+    /// now: 30 days and 10 minutes later by the service's clock.
+    pub fn may_move_since(&self, since_ms: u64) -> bool {
+        self.may_move_from(since_ms).is_some()
+    }
+
+    /// From when a record that was over and last written at `since_ms` may move, where it may by
+    /// now.
+    fn may_move_from(&self, since_ms: u64) -> Option<u64> {
+        let now = self.highest_service_time()?;
+        let start_ms = since_ms.checked_add(MOVE_AFTER_MS)?;
+        (start_ms <= now).then_some(start_ms)
+    }
+
+    async fn loss(&self) -> Result<Option<ProviderLoss>, AppError> {
+        Ok(self.recovery_info().await?.map(|info| info.loss))
+    }
+
+    /// What [`App::could_move`] goes by.
+    async fn move_rules(&self) -> Result<MoveRules, AppError> {
+        Ok(MoveRules {
+            loss: self.loss().await?,
+            kept: self.keys_in_kept_batches().await?,
+        })
+    }
+
+    /// Whether this app may write the history record of `place`.
+    async fn may_name_index(&self, place: &Place) -> Result<bool, AppError> {
+        let held = self.shared_record(&place.key).await?;
+        let base = held.map_or(RecordVersion::NONE, |record| record.version);
+        let policy = &place.target.collection.policy;
+        Ok(policy.allows_write(base, false, &self.state.cert))
+    }
+
+    /// The history of `record` and when the record was last written, where nothing the client knows
+    /// keeps the record at the Dispatch: its last write is old enough, nothing is open about it, a
+    /// file has room for it, and the app may delete it.
+    async fn could_move(
+        &self,
+        rules: &MoveRules,
+        record: &SharedRecord,
+    ) -> Result<Option<(Place, u64)>, AppError> {
+        let policy = &record.policy;
+        let generation = self.state.meta.generation;
+        let too_large = &self.state.compared_copies.too_large;
+        let written = last_write(record, rules.loss.as_ref());
+        let Some(written_ms) = written.filter(|at| self.may_move_since(*at)) else {
+            return Ok(None);
+        };
+        if !settled(record)
+            || rules.kept.contains(&record.key)
+            || too_large.contains(&(record.key, record.version))
+            || !policy.allows_write(record.version, true, &self.state.cert)
+            || check_record_version(policy, record.version, true, generation).is_err()
+            || !fits_a_file(record)
+        {
+            return Ok(None);
+        }
+        let Some(place) = self.place_of(&record.collection, policy)? else {
+            return Ok(None);
+        };
+        let may = record.key != place.key && self.value_is_all(record).await?;
+        Ok(may.then_some((place, written_ms)))
     }
 
     /// Whether the value of `record` accounts for all the app has seen of it: a file with that
@@ -384,6 +544,16 @@ impl App {
         Ok(())
     }
 
+    /// The files the history record's `index` lists `held` in, but for those that lack its value.
+    fn files_with(&self, place: &Place, index: &KeptIndex, held: &SharedRecord) -> Vec<[u8; 32]> {
+        let compared = &self.state.compared_copies.finished;
+        let mut listed = index.files_of(&held.key);
+        listed.retain(|file| {
+            index.lists(file, &held.key) && !compared.has(&self.state, place, file, held)
+        });
+        listed
+    }
+
     /// Delete the due records a file of `index` has already, reading those files first; `None`
     /// when there is none left.
     async fn delete_filed(
@@ -392,17 +562,13 @@ impl App {
         index: &KeptIndex,
         at: &mut At,
     ) -> Result<Option<Step>, AppError> {
-        let compared = &self.state.compared_copies.finished;
         let mut files = BTreeSet::new();
         for due in at.moving.due.iter().flatten() {
-            let mut listed = index.files_of(&due.key);
-            listed.retain(|file| {
-                index.lists(file, &due.key) && !at.moving.filed.contains(&(due.key, *file))
-            });
-            if !listed.is_empty()
+            if !index.files_of(&due.key).is_empty()
                 && let Some(held) = self.still_due(due).await?
             {
-                listed.retain(|file| !compared.has(&self.state, place, file, &held));
+                let mut listed = self.files_with(place, index, &held);
+                listed.retain(|file| !at.moving.filed.contains(&(due.key, *file)));
                 files.extend(listed);
             }
         }
@@ -507,7 +673,7 @@ impl App {
             return Err(error);
         }
         match conflict_key(&error) {
-            Some(key) if key == place.key => self.read_again(place).await,
+            Some(key) if key == place.key => self.read_record_again(place).await,
             Some(key) if moving.due.iter().flatten().any(|due| due.key == key) => {
                 moving.drop_due(|record| record.key == key);
                 Ok(Step::Again)
@@ -516,21 +682,27 @@ impl App {
         }
     }
 
+    /// The Homeserver takes no file as large as the one this run made, so its records stay at the
+    /// Dispatch, and the next run makes one of others.
+    pub(super) fn leave_too_large(&mut self, moving: &Moving) {
+        let Some(written) = &moving.written else {
+            return;
+        };
+        let due = moving.due.iter().flatten();
+        let due = due.filter(|due| written.filed.contains(&due.key));
+        let too_large = &mut self.state.compared_copies.too_large;
+        too_large.extend(due.map(|due| (due.key, due.version)));
+    }
+
     /// A file of due records, the oldest first, once the next one doesn't fit; `None` when they
-    /// don't fill one. A record that fits no file stays where it is.
+    /// don't fill one.
     async fn full_file(&self, at: &At) -> Result<Option<HistoryFile>, AppError> {
-        let mut file = HistoryFile::default();
+        let mut file = FileFill::default();
         for due in at.moving.due.iter().flatten() {
-            let Some(held) = self.still_due(due).await? else {
-                continue;
-            };
-            let value = held.content.value().unwrap_or_default();
-            // The next one doesn't fit. One that no file has room for says nothing of this one.
-            if let Ok(false) = file.add(&held.collection, held.key, value) {
-                let alone = HistoryFile::default().add(&held.collection, held.key, value);
-                if matches!(alone, Ok(true)) {
-                    return Ok(Some(file));
-                }
+            if let Some(held) = self.still_due(due).await?
+                && file.add(&held)
+            {
+                return Ok(Some(file.0));
             }
         }
         Ok(None)
@@ -662,7 +834,7 @@ impl App {
         let left: Vec<_> = paths.filter(|path| !current.contains(path)).collect();
         if !left.is_empty() {
             // Another app may have named or joined some of them since.
-            return Ok(Some(match self.read_again(place).await? {
+            return Ok(Some(match self.read_record_again(place).await? {
                 Step::Done => Step::Task(Work::Remove(left)),
                 step => step,
             }));

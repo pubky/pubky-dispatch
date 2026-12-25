@@ -52,6 +52,12 @@ pub struct HistoryRun {
 /// What a run knows of the history it is at.
 #[derive(Default)]
 pub(super) struct At {
+    /// Whether a run that moves records only reads at the Homeserver, since that refused the app
+    /// something in this folder before.
+    pub(super) only_reads: Option<bool>,
+    /// Whether a run that moves records read the history record again before it joined the first
+    /// index.
+    pub(super) asked_first: bool,
     /// What the last task is for.
     pub(super) asked: Option<Wants>,
     /// The roots opened, by name.
@@ -139,6 +145,10 @@ impl HistoryRun {
     /// was over and since its last write, by the service's clock (Dispatch spec 10.4 "Moving
     /// records"). It moves whole files only, so records that don't fill one stay at the Dispatch.
     /// Records of a collection without a history, or that this app may not delete, stay too.
+    ///
+    /// Where the Homeserver refuses the app access to the folder, it writes and removes nothing
+    /// there until the app takes a renewed certificate or is loaded again. It then only deletes
+    /// records that it reads in a listed file.
     ///
     /// Make the list when the run begins, from the records as the app holds them then.
     pub fn moving(finished: Vec<Finished>) -> Self {
@@ -232,6 +242,8 @@ pub(super) enum Outcome {
     Read(StoredKind, Vec<([u8; 32], FileRead)>),
     /// The identity's current Homeserver gives back what was written.
     Written(Box<NewIndex>),
+    /// The Homeserver takes no history file as large as the one to write.
+    TooLarge,
     /// The files at these paths are gone.
     Removed(Vec<String>),
     /// It failed at the Homeserver, or that isn't the identity's any more.
@@ -334,7 +346,10 @@ impl App {
             run.generation = self.state.meta.generation;
             run.places = Some(match &run.index_of {
                 Some(records) => self.places_of(records).await?,
-                None => self.history_places().await?,
+                None => {
+                    let finished = run.finished.as_deref().unwrap_or_default();
+                    self.history_places(finished).await?
+                }
             });
         }
         while let Some(place) = run.places.as_ref().and_then(VecDeque::front).cloned() {
@@ -426,10 +441,10 @@ impl App {
     }
 
     /// The histories this app reads: those of its collections, with each sub-scope of a family
-    /// that a certificate of an own app or a history record it holds names, or that somebody waits
-    /// for. After a provider loss a history of a sub-scope may have no record any more, so there
-    /// the records that belong to it count too.
-    async fn history_places(&self) -> Result<VecDeque<Place>, AppError> {
+    /// that a certificate of an own app, a history record it holds or one of the `finished` records
+    /// names, or that somebody waits for. After a provider loss a history of a sub-scope may have
+    /// no record any more, so there the records that belong to it count too.
+    async fn history_places(&self, finished: &[Finished]) -> Result<VecDeque<Place>, AppError> {
         let mut scopes: BTreeSet<String> = self
             .own_certs()
             .await?
@@ -437,6 +452,11 @@ impl App {
             .chain([&self.state.cert])
             .flat_map(|cert| cert.scopes().iter().cloned())
             .collect();
+        // Records of a sub-scope may move before its history has a record.
+        for record in finished {
+            let held = self.shared_record(&record.key).await?;
+            scopes.extend(held.map(|held| held.policy.read_scope));
+        }
         let histories = self.protocols.history_collections();
         let lost = self.state.own_doc.body().recovery_from.is_some();
         let collections = self.protocols.collections();
@@ -518,8 +538,10 @@ impl App {
         run: &mut HistoryRun,
     ) -> Result<Step, AppError> {
         let index_only = run.index_of.is_some();
+        let refused = || self.is_refused_folder(place);
+        let only_reads = *run.at.only_reads.get_or_insert_with(refused);
         let (at, finished) = (&mut run.at, run.finished.as_deref());
-        let moving = finished.is_some();
+        let moving = finished.is_some() && !only_reads;
         if at.moving.to_name() {
             return self.name_written(place, at).await;
         }
@@ -563,7 +585,7 @@ impl App {
                 return Ok(step);
             }
         }
-        if moving {
+        if finished.is_some() {
             return self.move_records(place, index.as_deref(), at).await;
         }
         Ok(Step::Done)
@@ -614,7 +636,7 @@ impl App {
     }
 
     /// Read the history record from the Dispatch: whether there is another one to go on from.
-    pub(super) async fn read_again(&mut self, place: &Place) -> Result<Step, AppError> {
+    pub(super) async fn read_record_again(&mut self, place: &Place) -> Result<Step, AppError> {
         let before = self.history_base(place).await?;
         self.read_record(&place.target).await?;
         self.changed_since(place, &before).await
@@ -643,7 +665,7 @@ impl App {
                 }
             },
             Outcome::Read(kind, files) => {
-                let reading = run.finished.is_none();
+                let reading = run.finished.is_none() || run.at.only_reads == Some(true);
                 let mut opened = Vec::with_capacity(files.len());
                 let mut failed = None;
                 for (name, bytes) in files {
@@ -688,7 +710,7 @@ impl App {
                     self.stop(run, &place, &error);
                 } else if unread.closed.is_some() || !unread.gone.is_empty() {
                     // Another app's index may have taken the place of the one just read.
-                    match self.read_again(&place).await? {
+                    match self.read_record_again(&place).await? {
                         Step::Done if unread.closed.is_some() => {
                             self.note_withheld(&place, run.at.asked.as_ref(), unread.closed);
                             run.leave();
@@ -721,6 +743,10 @@ impl App {
                         run.at.named();
                     }
                 }
+            }
+            Outcome::TooLarge => {
+                self.leave_too_large(&run.at.moving);
+                run.leave();
             }
             Outcome::Removed(paths) => self.note_removed(&place, &paths).await?,
             Outcome::Failed(error) => self.stop(run, &place, &error),
@@ -763,6 +789,7 @@ impl App {
     fn stop(&mut self, run: &mut HistoryRun, place: &Place, error: &TransportError) {
         if is_refusal(error) {
             self.note_withheld(place, run.at.asked.as_ref(), None);
+            self.note_refused_folder(place);
             run.leave();
         } else {
             run.ended = true;

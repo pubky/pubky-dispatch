@@ -1,6 +1,10 @@
 //! Background work that has nothing new to ask for: an app that is idle again and again makes no
 //! request at the Homeserver or the Dispatch.
 
+use super::movable::movable;
+use super::moving::{
+    Failing, RECORDS, finished_since, live_at_dispatch, move_all, paths, with_finished_records,
+};
 use super::*;
 
 /// The second and the third run at `homeserver` have no task, and ask the Dispatch nothing.
@@ -8,6 +12,32 @@ async fn assert_rests(s: &Setup, app: &mut App, homeserver: &dyn HistoryHomeserv
     let asked = s.router.log().len();
     for run in 2..=3 {
         let tasks = finish_at(homeserver, app, &mut HistoryRun::reading()).await;
+        assert_eq!(tasks, 0, "{case}: run {run}");
+    }
+    assert_eq!(s.router.log().len(), asked, "{case}");
+}
+
+/// The app takes a renewed certificate, which may have access that the earlier one lacked.
+async fn renew(s: &Setup, app: &mut App, name: &str) {
+    s.w.clock.advance_ms(HOUR);
+    let renewed = renewed_cert(s, name, &["sample-a", "sample-b", "sample-c"]);
+    let earlier = app.cert().clone();
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cert().hash(), renewed.hash());
+}
+
+/// The next three runs that move all of [`RECORDS`] have no task, and ask the Dispatch nothing.
+async fn assert_moving_rests(
+    s: &Setup,
+    app: &mut App,
+    homeserver: &dyn HistoryHomeserver,
+    case: &str,
+) {
+    let asked = s.router.log().len();
+    for run in 2..=4 {
+        let mut moving = HistoryRun::moving(finished_since(s, app, 0).await);
+        let tasks = finish_at(homeserver, app, &mut moving).await;
         assert_eq!(tasks, 0, "{case}: run {run}");
     }
     assert_eq!(s.router.log().len(), asked, "{case}");
@@ -37,14 +67,7 @@ async fn test_history_rests_after_an_index_the_homeserver_doesnt_give() {
         };
         assert_eq!(run_at(&mut phone, homeserver).await, 1);
         assert_rests(&s, &mut phone, homeserver, &format!("refused: {refused}")).await;
-        // A renewed certificate may have the access that this one lacks.
-        s.w.clock.advance_ms(HOUR);
-        let scopes = ["sample-a", "sample-b", "sample-c"];
-        let renewed = renewed_cert(&s, "phone", &scopes);
-        let earlier = phone.cert().clone();
-        s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
-        phone.receive(None).await.unwrap();
-        assert_eq!(phone.cert().hash(), renewed.hash());
+        renew(&s, &mut phone, "phone").await;
         assert_eq!(run_at(&mut phone, homeserver).await, 1);
         assert_rests(&s, &mut phone, homeserver, "renewed").await;
     }
@@ -209,5 +232,145 @@ async fn test_history_rests_with_copies_that_stay() {
         let copy = tablet.shared_record(&key).await.unwrap();
         assert!(copy.unwrap().deleted, "{case}");
         assert_rests(&s, &mut tablet, homeserver, case).await;
+    }
+}
+
+/// An app that moves records and may not read or write the folder is refused once: for the root
+/// that another app named, for the listing before the first file, or for the write of that file.
+/// It deletes nothing meanwhile. With a renewed certificate or after a restart it asks again, and
+/// moves.
+#[tokio::test]
+async fn test_history_moving_app_is_refused_once() {
+    for case in ["root", "listing", "write"] {
+        for restarts in [false, true] {
+            let what = format!("{case}, restarts: {restarts}");
+            let (s, mut phone) = Box::pin(with_finished_records()).await;
+            if case == "root" {
+                let file = put_file(&s, &phone, &[("z", &["1"])]);
+                let root = put_index(&s, &phone, &[file]);
+                name_root(&mut phone, root).await;
+            }
+            let files = paths(&s, StoredKind::File).len();
+            let refuses = Refuses {
+                homeserver: &s.w.homeserver,
+                writes: case == "write",
+            };
+            let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+            let tasks = finish_at(&refuses, &mut phone, &mut run).await;
+            // Before the first write, the folder is listed.
+            assert_eq!(tasks, if case == "write" { 2 } else { 1 }, "{what}");
+            assert_moving_rests(&s, &mut phone, &refuses, &what).await;
+            // Nothing tells the app that the user granted the folder.
+            assert_moving_rests(&s, &mut phone, s.w.homeserver.as_ref(), &what).await;
+            assert!(RECORDS.iter().all(|r| live_at_dispatch(&s, &phone, r)));
+            assert_eq!(paths(&s, StoredKind::File).len(), files, "{what}");
+            if case == "root" {
+                assert_eq!(moved(&s, &phone, "z").await, MOVED_LOST, "{what}");
+            }
+            if restarts {
+                phone = restarted(&s, phone).await;
+            } else {
+                renew(&s, &mut phone, "phone").await;
+            }
+            move_all(&s, &mut phone).await;
+            assert_eq!(paths(&s, StoredKind::File).len(), files + 2, "{what}");
+            assert!(!live_at_dispatch(&s, &phone, "r0"), "{what}");
+        }
+    }
+}
+
+/// An app whose access ended after it read the index keeps each copy whose file it is refused, and
+/// comes to rest too.
+#[tokio::test]
+async fn test_history_moving_app_keeps_a_copy_whose_file_is_refused() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let target = s.target("a");
+    let live = value(&["1"]);
+    phone.put_record(&target, &live, vec![]).await.unwrap();
+    tablet.receive(None).await.unwrap();
+    move_record(&s, &mut phone, "a", &["1"]).await;
+    let key = tablet.record_key(&target).unwrap();
+    tablet.receive(None).await.unwrap();
+    // The root and its page, with access, then the file without.
+    let mut run = HistoryRun::moving(Vec::new());
+    for _ in 0..2 {
+        let task = tablet.next_history_task(&mut run).await.unwrap().unwrap();
+        let answer = task.run(s.w.homeserver.as_ref()).await;
+        tablet.finish_history_task(&mut run, answer).await.unwrap();
+    }
+    let refuses = Refuses {
+        homeserver: &s.w.homeserver,
+        writes: false,
+    };
+    assert_eq!(finish_at(&refuses, &mut tablet, &mut run).await, 1);
+    // A run that only reads takes the refusal as one that says nothing of the copy.
+    let mut run = HistoryRun::moving(Vec::new());
+    assert_eq!(finish_at(&refuses, &mut tablet, &mut run).await, 1);
+    assert_moving_rests(&s, &mut tablet, &refuses, "file").await;
+    let copy = tablet.shared_record(&key).await.unwrap().unwrap();
+    assert!(copy.deleted);
+    assert_eq!(copy.content.value(), Some(live.as_slice()));
+    renew(&s, &mut tablet, "tablet").await;
+    let mut run = HistoryRun::moving(Vec::new());
+    assert_eq!(finish(&s, &mut tablet, &mut run).await, 1);
+    assert_eq!(tablet.shared_record(&key).await.unwrap(), None);
+}
+
+/// The records of a history file that is too large for the Homeserver stay at the Dispatch, and
+/// the app moves others. After a restart it tries that file again.
+#[tokio::test]
+async fn test_history_file_too_large_for_the_homeserver_holds_nothing_else_up() {
+    let (s, mut phone) = with_finished_records().await;
+    let mut homeserver = Failing::after(&s.w.homeserver, usize::MAX);
+    homeserver.refuses = Some((StoredKind::File, TransportError::TooLarge(1)));
+    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+    // The folder's listing, and the file.
+    assert_eq!(finish_at(&homeserver, &mut phone, &mut run).await, 2);
+    move_all(&s, &mut phone).await;
+    for (at, natural) in RECORDS.iter().enumerate() {
+        let moved_away = (4..8).contains(&at);
+        assert_eq!(
+            live_at_dispatch(&s, &phone, natural),
+            !moved_away,
+            "{natural}"
+        );
+    }
+    assert_moving_rests(&s, &mut phone, s.w.homeserver.as_ref(), "one file").await;
+    // The two left of the others don't fill a file.
+    assert!(movable(&s, &phone).await.is_empty());
+    let mut phone = restarted(&s, phone).await;
+    move_all(&s, &mut phone).await;
+    assert_eq!(paths(&s, StoredKind::File).len(), 2);
+    assert!(!live_at_dispatch(&s, &phone, "r0"));
+}
+
+/// Each file is tried once where the Homeserver takes none of that size. Where a page or a root is
+/// too large, no file can be listed, so the app writes no other.
+#[tokio::test]
+async fn test_history_rests_where_everything_is_too_large_for_the_homeserver() {
+    for (kind, runs) in [
+        (StoredKind::File, 3),
+        (StoredKind::Page, 1),
+        (StoredKind::Root, 1),
+    ] {
+        let (s, mut phone) = Box::pin(with_finished_records()).await;
+        let mut homeserver = Failing::after(&s.w.homeserver, usize::MAX);
+        homeserver.refuses = Some((kind, TransportError::TooLarge(1)));
+        for _ in 0..runs {
+            let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+            assert!(finish_at(&homeserver, &mut phone, &mut run).await > 0);
+        }
+        assert_moving_rests(&s, &mut phone, &homeserver, &format!("{kind:?}")).await;
+        assert!(RECORDS.iter().all(|r| live_at_dispatch(&s, &phone, r)));
+        let files = usize::from(kind != StoredKind::File);
+        assert_eq!(paths(&s, StoredKind::File).len(), files, "{kind:?}");
+        let mut phone = restarted(&s, phone).await;
+        for _ in 0..2 {
+            move_all(&s, &mut phone).await;
+        }
+        assert_eq!(paths(&s, StoredKind::File).len(), 2, "{kind:?}");
+        assert!(!live_at_dispatch(&s, &phone, "r0"), "{kind:?}");
     }
 }

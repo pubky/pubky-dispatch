@@ -73,22 +73,23 @@ pub(super) async fn write(
 ) -> Result<Outcome, TransportError> {
     let file = new.file.iter();
     let pages = new.pages.iter();
-    let files: Vec<(String, &Stored)> = file
-        .map(|file| (StoredKind::File.path(&place.folder, &file.name), file))
-        .chain(pages.map(|(page, _)| (StoredKind::Page.path(&place.folder, &page.name), page)))
-        .chain([(
-            StoredKind::Root.path(&place.folder, &new.root.0.name),
-            &new.root.0,
-        )])
+    let files: Vec<(StoredKind, &Stored)> = file
+        .map(|file| (StoredKind::File, file))
+        .chain(pages.map(|(page, _)| (StoredKind::Page, page)))
+        .chain([(StoredKind::Root, &new.root.0)])
         .collect();
+    let path = |(kind, file): &(StoredKind, &Stored)| kind.path(&place.folder, &file.name);
+    let mut writing = None;
     let written = async {
-        for (path, file) in &files {
+        for file in &files {
+            writing = Some(file.0);
             homeserver
-                .put(identity, path.clone(), file.bytes.clone())
+                .put(identity, path(file), file.1.bytes.clone())
                 .await?;
         }
+        writing = None;
         for part in files.chunks(READS_AT_ONCE) {
-            let paths = part.iter().map(|(path, _)| path.clone()).collect();
+            let paths = part.iter().map(path).collect();
             let back = read_all(homeserver, identity, paths).await;
             for ((_, file), back) in part.iter().zip(back) {
                 if back?.as_ref() != Some(&file.bytes) {
@@ -103,8 +104,14 @@ pub(super) async fn write(
     .await;
     // As for a listing.
     current(homeserver, identity).await?;
-    written?;
-    Ok(Outcome::Written(new))
+    match written {
+        // Another file may be smaller. A page or a root that is too large fails the move, since no
+        // file is listed without them.
+        Err(TransportError::TooLarge(_)) if writing == Some(StoredKind::File) => {
+            Ok(Outcome::TooLarge)
+        }
+        written => written.map(|()| Outcome::Written(new)),
+    }
 }
 
 impl App {

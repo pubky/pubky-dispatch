@@ -3,9 +3,12 @@
 
 use std::collections::BTreeSet;
 
+use super::movable::movable;
 use super::*;
 use crate::app::records::{SeenMark, seen_key};
-use crate::app::{Finished, HistoryHomeserver, HomeserverReader, HomeserverWriter, SharedRecord};
+use crate::app::{
+    Finished, HistoryHomeserver, HomeserverReader, HomeserverWriter, Movable, SharedRecord,
+};
 use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
@@ -132,15 +135,6 @@ pub(super) async fn with_finished_records() -> (Setup, App) {
     (s, phone)
 }
 
-/// The app again, as after its process ended.
-pub(super) async fn load(s: &Setup, app: App) -> App {
-    let id = app.app_id();
-    drop(app);
-    App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap()
-}
-
 /// Whole files only, the oldest records first, each record deleted once its file is listed.
 #[tokio::test]
 async fn test_history_moves_the_finished_records_that_fill_files() {
@@ -253,11 +247,12 @@ async fn test_history_leaves_a_record_with_something_open_about_it() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Case {
         Divergent,
+        Flagged,
         InAKeptBatch,
     }
-    for case in [Case::Divergent, Case::InAKeptBatch] {
+    for case in [Case::Divergent, Case::Flagged, Case::InAKeptBatch] {
         let (s, mut phone) = Box::pin(with_finished_records()).await;
-        let finished = finished_since(&s, &phone, 0).await;
+        let mut finished = finished_since(&s, &phone, 0).await;
         let key = phone.record_key(&s.target("r0")).unwrap();
         match case {
             Case::Divergent => {
@@ -265,6 +260,17 @@ async fn test_history_leaves_a_record_with_something_open_about_it() {
                     .make_divergent(app_keys("tablet").app_id_bytes(), key, [1; 32])
                     .unwrap();
                 phone.receive(None).await.unwrap();
+            }
+            Case::Flagged => {
+                // Another app's write drops what this one has seen of the record.
+                let mut tablet = joined(&s, "tablet").await;
+                let dropped = value(&["other"]);
+                let target = s.target("r0");
+                tablet.put_record(&target, &dropped, vec![]).await.unwrap();
+                s.w.clock.advance_ms(MOVE_AFTER);
+                phone.receive(None).await.unwrap();
+                assert!(held(&s, &phone, "r0").await.unwrap().flagged);
+                finished = finished_since(&s, &phone, 0).await;
             }
             Case::InAKeptBatch => {
                 s.w.dispatch.fail_next(Fault::Unanswered {
@@ -278,6 +284,9 @@ async fn test_history_leaves_a_record_with_something_open_about_it() {
                     .unwrap_err();
             }
         }
+        let mut others = RECORDS.to_vec();
+        others.remove(0);
+        assert_eq!(movable(&s, &phone).await, others, "{case:?}");
         let mut run = HistoryRun::moving(finished);
         while let Some(task) = phone.next_history_task(&mut run).await.unwrap() {
             let answer = task.run(s.w.homeserver.as_ref()).await;
@@ -286,6 +295,45 @@ async fn test_history_leaves_a_record_with_something_open_about_it() {
         assert!(live_at_dispatch(&s, &phone, "r0"), "{case:?}");
         assert_eq!(moved(&s, &phone, "r0").await, Moved::NotListed, "{case:?}");
         assert!(!live_at_dispatch(&s, &phone, "r1"), "{case:?}");
+    }
+}
+
+/// An app with the whole scope moves the records of a sub-scope before their history has a record,
+/// also where no certificate names the sub-scope.
+#[tokio::test]
+async fn test_history_of_a_sub_scope_begins_with_its_records() {
+    let fixed = Policy::new("sample-a", &["sample-a"]);
+    let items = Collection::with_sub_scopes("sample.items", fixed.clone());
+    let histories = Collection::with_sub_scopes("sample.history", fixed.permanent(None));
+    let s = with_history();
+    *s.protocol.collections.lock().unwrap() = Some(vec![items.clone(), histories]);
+    let mut phone = joined(&s, "phone").await;
+    let member = items.sub_scope("shop").unwrap();
+    for natural in RECORDS {
+        let target = RecordTarget::new(member.clone(), natural.as_bytes());
+        let value = big(natural);
+        phone.put_record(&target, &value, vec![]).await.unwrap();
+    }
+    s.w.clock.advance_ms(MOVE_AFTER);
+    phone.receive(None).await.unwrap();
+    let movable = phone.movable(&[&items.name], &Default::default()).await;
+    let finished: Vec<_> = movable.unwrap().iter().map(finished_now).collect();
+    assert_eq!(finished.len(), RECORDS.len());
+    let mut run = HistoryRun::moving(finished.clone());
+    finish(&s, &mut phone, &mut run).await;
+    assert_eq!(paths(&s, StoredKind::File).len(), 2);
+    for (at, record) in finished.iter().enumerate() {
+        let of = phone.moved(&member.name, &member.policy, &record.key, 0);
+        let listed = matches!(of.await.unwrap(), Moved::Listed(_));
+        assert_eq!(listed, at < 8);
+    }
+}
+
+fn finished_now(movable: &Movable) -> Finished {
+    Finished {
+        key: movable.record.key,
+        version: movable.record.version,
+        since_ms: 0,
     }
 }
 
@@ -330,10 +378,12 @@ async fn test_history_moves_only_what_the_app_may_delete_and_list() {
             });
         }
         assert_eq!(finished.len(), RECORDS.len());
+        let movable = phone.movable(&[&items.name], &Default::default()).await;
         let mut run = HistoryRun::moving(finished);
         let tasks = finish(&s, &mut phone, &mut run).await;
         let scoped = [writes, deletes, creates] == ["sample-a"; 3];
         let may = scoped && !permanent;
+        assert_eq!(movable.unwrap().len(), if may { RECORDS.len() } else { 0 });
         assert_eq!(tasks > 0, may, "{writes} {deletes} {creates} {permanent}");
         assert_eq!(!paths(&s, StoredKind::File).is_empty(), may);
     }
@@ -458,7 +508,7 @@ async fn test_history_moves_on_after_a_stop_at_any_step() {
         let whole = homeserver.left.load(SeqCst) > 0;
         drop(run);
         found_in_files(&s, "during").await;
-        let mut phone = load(&s, phone).await;
+        let mut phone = restarted(&s, phone).await;
         phone.receive(None).await.unwrap();
         // The first run ends what was left, the second finds what it could still move.
         move_all(&s, &mut phone).await;
@@ -503,7 +553,7 @@ async fn test_history_moves_on_after_an_answer_was_lost() {
         }
         drop(run);
         found_in_files(&s, "during").await;
-        let mut phone = load(&s, phone).await;
+        let mut phone = restarted(&s, phone).await;
         phone.receive(None).await.unwrap();
         for _ in 0..3 {
             move_all(&s, &mut phone).await;

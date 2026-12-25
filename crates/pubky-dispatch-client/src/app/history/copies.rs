@@ -21,6 +21,9 @@ pub(in crate::app) struct ComparedCopies {
     kept: Compared,
     /// The finished records whose value the file doesn't have.
     pub(super) finished: Compared,
+    /// The finished records, by key and version, of the files that were too large for the
+    /// Homeserver.
+    pub(super) too_large: BTreeSet<([u8; 32], RecordVersion)>,
 }
 
 /// Files by the record's key and the version of the copy each was compared with, with why the app
