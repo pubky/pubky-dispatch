@@ -459,16 +459,15 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_to_follow()?;
+            let guard = self.guard_step();
             let result = self.provider_step().await;
             if let Err(error) = &result
                 && let Some(status) = self.recovery_refusal_status(error)
             {
+                guard.done();
                 return Ok(status);
             }
-            if result.is_err() {
-                self.reload = true;
-            }
-            result
+            guard.finish(self, result)
         })
         .await
     }
@@ -620,7 +619,8 @@ impl App {
         }
     }
 
-    /// After a read: follow what stopped it, once.
+    /// After a read: follow what stopped it, once. Before following an error, reload the
+    /// last saved page. The read may have passed an entry it never saved (spec 8.2).
     pub(crate) async fn take_over(&mut self, result: Result<ReceiveReport, AppError>) -> TakeOver {
         match self.take_over_inner(result).await {
             Ok(over) => over,
@@ -641,8 +641,8 @@ impl App {
             }
             Err(error) => error,
         };
-        if matches!(error.unkept(), AppError::Dispatch(failure) if failure.code() == Some(ErrorCode::RecoveryRequired))
-        {
+        if error.code() == Some(ErrorCode::RecoveryRequired) {
+            self.reload_now().await?;
             self.read_provider_document(None).await?;
             if self.provider_superseded() {
                 return Ok(TakeOver::ReadAgain);
@@ -653,6 +653,7 @@ impl App {
         }
         match &error {
             AppError::Refused(super::Refusal::NotNow(_)) if self.provider_superseded() => {
+                self.reload_now().await?;
                 Ok(TakeOver::ReadAgain)
             }
             AppError::Dispatch(ClientError::Dispatch {
@@ -1000,7 +1001,7 @@ impl App {
                 error.unkept(),
                 AppError::Dispatch(_) | AppError::Transport(_)
             ))
-            || self.reload
+            || self.needs_reload()
         {
             return;
         }
@@ -1583,10 +1584,7 @@ impl App {
         if let Some(to) = pending.cursor_to {
             self.state.cursor.at_service = self.state.cursor.at_service.max(to);
         }
-        self.commit_effect(&pending, &batch, &[], Some(lists))
-            .await?;
-        self.effect_received(pending);
-        Ok(())
+        self.commit_effect(&pending, &batch, &[], Some(lists)).await
     }
 
     /// At a provider change, what the app signed for the generation it leaves and kept
@@ -1603,7 +1601,8 @@ impl App {
     ///   batch ID, and stay kept under the ID the batch was first kept under (`kept.rs`),
     ///   sent with the next write. After a loss, one holding an `attempt` goes instead: no
     ///   automatic attempt is made on an obligation from before the loss (Dispatch spec 12.6
-    ///   step 5).
+    ///   step 5). So does one that writes a history record: the files of every root at the
+    ///   Homeserver are joined first (Dispatch spec 10.4).
     /// - **With [`Carry::ResendFirst`],** a kept batch or effect the chain doesn't show
     ///   applied stays as it is, to be sent again unchanged, and its answer decides (Dispatch
     ///   spec 12.5 "Kept batches"). One kept longer than the service holds batch IDs, 30
@@ -1664,7 +1663,13 @@ impl App {
             let attempts = ops.iter().any(|(_, kind)| {
                 matches!(kind, OpKind::Claim(claim) if claim.kind == ClaimType::Attempt)
             });
-            if carry == Carry::AfterLoss && attempts {
+            // The root a history record would name knows nothing of those the lost service alone
+            // knew of (Dispatch spec 10.4 "After a provider loss").
+            let names_history = ops.iter().any(|(_, kind)| {
+                matches!(kind, OpKind::RecordPut(put)
+                    if self.is_history_record(&put.key, &put.policy))
+            });
+            if carry == Carry::AfterLoss && (attempts || names_history) {
                 self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
                 continue;
             }

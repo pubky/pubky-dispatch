@@ -996,8 +996,8 @@ pub struct DenyListGap {
 /// calls. A callback may read the host's store synchronously, through what it is given:
 ///
 /// - a [`ReceiveContext`]: [`Protocol::receive`], [`Protocol::observe_record`],
-///   [`Protocol::record_lifetime_ended`], [`Protocol::record_put_back`] and
-///   [`Protocol::record_put_back_successor`];
+///   [`Protocol::record_lifetime_ended`], [`Protocol::record_let_go`],
+///   [`Protocol::record_put_back`] and [`Protocol::record_put_back_successor`];
 /// - a [`super::DeliveryView`]: [`Protocol::may_send`], [`Protocol::append_records`] and
 ///   [`Protocol::judge_append`];
 /// - a [`LocalView`]: [`Protocol::sends_to`] and [`Protocol::provider_lost`];
@@ -1481,7 +1481,15 @@ pub trait Protocol: Send + Sync {
 
     /// The history the records of `collection` under `policy` belong to (Dispatch spec 10.4),
     /// asked with a history record's own collection and policy too. `None`, the default, for
-    /// records without one. Always the same answer for the same input. With a history:
+    /// records without one. Always the same answer for the same input.
+    ///
+    /// A collection name with a policy that is permanent in every generation, as that of history
+    /// records is, has no history itself, under any of its policies: a listing reads such
+    /// collections last, so that their history records aren't older than the records they tell of.
+    /// [`super::ProtocolSet::new`] refuses a protocol that says otherwise. Where it does so for a
+    /// certain sub-scope alone, that history is refused, as [`super::Refusal::Usage`] too.
+    ///
+    /// With a history:
     /// - a record's delete, or its absence at the Dispatch, leaves the app its last copy, which
     ///   reads as [`super::SharedRecord::deleted`] and names nobody, whichever app deleted it;
     /// - a local delete is refused as [`super::Refusal::Usage`];
@@ -1522,6 +1530,27 @@ pub trait Protocol: Send + Sync {
         context: &ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, StoreFailure> {
         let _ = (record, version, context);
+        Ok(Vec::new())
+    }
+
+    /// Let go of what the protocol keeps beside a record that moved to a history file (Dispatch
+    /// spec 10.4). The client calls it for a record of any collection with a history, whichever app
+    /// deleted it, once a file that the index lists accounts for all this app has seen of it. The
+    /// writes returned commit together with the end of the client's own copy and seen mark, and
+    /// `context` reads this protocol's state as of that commit. From then on the app finds the
+    /// record in the file alone.
+    ///
+    /// Nothing else calls it: where a file is missing or lacks something, the copy stays, and an
+    /// erasure or a restore tells nothing of a file. It can be called for the same record again, as
+    /// after a restore of an earlier backup or another move of a record that came back. After a
+    /// failure, or writes that exceed [`MAX_STEP_LOCAL_BYTES`], everything stays as it was, and a
+    /// later run of the background work tries again.
+    fn record_let_go(
+        &self,
+        record: &RecordMarkContext<'_>,
+        context: &ReceiveContext<'_>,
+    ) -> Result<Vec<LocalWrite>, StoreFailure> {
+        let _ = (record, context);
         Ok(Vec::new())
     }
 

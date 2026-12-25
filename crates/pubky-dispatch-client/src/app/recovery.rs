@@ -14,7 +14,7 @@
 //! 2. **Upload** (step 3): the lost generation's `identity.json`, the record and claim
 //!    operations it keeps with their writers' certificates and the old service's proofs,
 //!    the old newest head (only while its continuity is verified) and the proofs it keeps,
-//!    before its first record write.
+//!    before its first record write, in as many pages as it takes ([`evidence`]).
 //! 3. **Lists** (step 2): with `lists.manage`, the kept peers and deny list from its copy of
 //!    the lists; with `lists.read`, the deny list.
 //! 4. **Re-sends** (step 4): the protocol queues its re-send requests for what the
@@ -28,6 +28,7 @@
 //! the protocol's to judge with the declaration time and the residual window.
 
 pub(super) mod answers;
+mod evidence;
 pub(super) mod inventory;
 pub(super) mod lists;
 mod roster;
@@ -38,7 +39,7 @@ use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::chain::{
     ItemType, ServiceTransition, SignedHead, TransitionProof, Verifier,
 };
-use pubky_dispatch_core::enc::{b64, pubky_id, pubky_key, serde_b64_vec};
+use pubky_dispatch_core::enc::{b64, hash, pubky_id, pubky_key, serde_b64_vec};
 use pubky_dispatch_core::http::{ErrorCode, Retry};
 use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpKind, Position, SignedOp};
@@ -60,7 +61,9 @@ use super::state::{Cursor, HeldKey, KnownKid, RestoreState, key};
 use super::writer_certs::WriterCertCache;
 use super::{App, KeptOp, SharedEvidence};
 use crate::client::Batch;
-use crate::client::answers::{EntryPart, FeedItem, FeedQuery, RecoveryUpload, UploadedOp};
+use crate::client::answers::{
+    EntryPart, FeedItem, FeedPage, FeedQuery, RecoveryUpload, UploadedOp,
+};
 use crate::error::{ClientError, StoreError};
 
 /// How long after a declared loss an attempt at the old service may be dated, by that
@@ -153,8 +156,8 @@ pub struct ProviderLoss {
     /// declaration plus [`LOSS_WINDOW_MS`], and 0 while `declared_at_ms` is. Which
     /// obligations that makes uncertain is the protocol's (Dispatch spec 12.6 step 5).
     pub uncertain_until_ms: u64,
-    /// Items counted as unverified in the signed evidence upload result (Dispatch wire 7.4.14).
-    /// The service gives a total across the upload.
+    /// Items counted as unverified in the signed results of the evidence upload, all its
+    /// requests together (Dispatch wire 7.4.14).
     pub unverified: u64,
 }
 
@@ -230,8 +233,13 @@ pub(crate) struct LossRecord {
     pub(crate) reply_peers_left_out: u64,
     /// How many kept claim entries the upload left out, without a certificate.
     pub(crate) claim_entries_left_out: u64,
-    /// How many items the signed evidence upload result counted as unverified.
+    /// How many items the signed results of the evidence pages answered so far counted as
+    /// unverified.
     pub(crate) unverified: u64,
+    /// The place the evidence upload has reached, while pages are left
+    /// ([`evidence::Page::place`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) evidence_sent: Option<[u8; 32]>,
     /// The recipients when the resend step began, in their original order.
     /// A protocol added by a later restore has no callback for this loss.
     pub(crate) callback_owners: Vec<String>,
@@ -278,6 +286,11 @@ impl LossRecord {
 
 fn corrupt() -> AppError {
     AppError::Store(StoreError::Corrupt)
+}
+
+/// The most a recovery upload may take (Dispatch wire 7.1).
+fn upload_cap() -> Result<usize, AppError> {
+    pubky_dispatch_core::http::body_cap("POST", "/v1/account/recovery/upload").ok_or_else(corrupt)
 }
 
 fn claim_cert_qualifies(op: &SignedDoc, cert: &AppCert, identity: &[u8; 32]) -> bool {
@@ -676,6 +689,7 @@ impl App {
             reply_peers_left_out: 0,
             claim_entries_left_out: 0,
             unverified: 0,
+            evidence_sent: None,
             callback_owners: Vec::new(),
             answered: 0,
         };
@@ -715,6 +729,8 @@ impl App {
     /// another loss is replaced by it; one superseded by a move or a key change goes on at
     /// the generation followed once the app switched there.
     pub(crate) async fn run_loss(&mut self, mut loss: LossRecord) -> Result<bool, AppError> {
+        // The evidence is read once for all its pages.
+        let mut evidence = None;
         while !loss.done() {
             // A read runs the list step after its feed (`App::list_step_after_read`).
             if self.defer_list_step && loss.step == RecoveryStep::Lists {
@@ -731,7 +747,7 @@ impl App {
             if self.not_current_here().is_some() {
                 return Ok(false);
             }
-            if let Err(error) = self.loss_step(&mut loss).await {
+            if let Err(error) = self.loss_step(&mut loss, &mut evidence).await {
                 self.look_for_newer_doc(&error).await;
                 if !self.provider_superseded() {
                     return Err(error);
@@ -742,8 +758,13 @@ impl App {
         Ok(true)
     }
 
-    /// One step of a loss, committed as done.
-    async fn loss_step(&mut self, loss: &mut LossRecord) -> Result<(), AppError> {
+    /// One step of a loss, or one page of an upload step, committed as done. `evidence` is
+    /// what this run has left to upload, once read.
+    async fn loss_step(
+        &mut self,
+        loss: &mut LossRecord,
+        evidence: &mut Option<evidence::Pages>,
+    ) -> Result<(), AppError> {
         let mut list_step = lists::ListStep::Nothing;
         match loss.step {
             RecoveryStep::Register => {
@@ -761,16 +782,28 @@ impl App {
                 loss.step = RecoveryStep::Upload;
             }
             RecoveryStep::Upload => {
-                // A restore whose key another copy's took the place of registers its own
-                // above it first, so that copy pauses before this one uploads or sends again.
-                // A service that takes no key yet waits for the record of a renewal, which
-                // goes only after the upload: the read after the recovery registers the key.
-                match self.try_restore_key().await {
-                    Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
-                    answered => answered?,
+                let pages = match evidence {
+                    Some(pages) => pages,
+                    None => {
+                        // A restore whose key another copy's took the place of registers its
+                        // own above it first, so that copy pauses before this one uploads or
+                        // sends again. A service that takes no key yet waits for the record of
+                        // a renewal, which goes only after the upload: the read after the
+                        // recovery registers the key. Asked once, not before each page: a
+                        // refused registration counts against the app's control rate too
+                        // (Dispatch wire 9.4).
+                        match self.try_restore_key().await {
+                            Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
+                            answered => answered?,
+                        }
+                        evidence.insert(self.loss_evidence(loss).await?)
+                    }
+                };
+                self.loss_upload(loss, pages).await?;
+                if pages.pages.is_empty() {
+                    loss.evidence_sent = None;
+                    loss.step = RecoveryStep::Lists;
                 }
-                (loss.claim_entries_left_out, loss.unverified) = self.loss_upload(loss).await?;
-                loss.step = RecoveryStep::Lists;
             }
             RecoveryStep::Lists => {
                 list_step = self.loss_lists(loss).await?;
@@ -964,11 +997,8 @@ impl App {
             self.commit(tx).await?;
         };
         let mut tx = self.tx()?;
-        // First what can fail on the network: the notes below change memory, and so does a
-        // gap the look at the sequence's start met.
-        let reload = self.reload;
         loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
-        self.reload = true;
+        let guard = self.guard_step();
         if let Some(record) = &accepted {
             self.note_accepted(record, &mut tx)?;
         }
@@ -980,7 +1010,7 @@ impl App {
             // The one any rotation was due for.
             self.rotation_done(&mut tx)?;
         }
-        self.reload = reload;
+        guard.done();
         loss.batch.clear();
         self.commit(tx).await?;
         if let Some(record) = accepted {
@@ -1002,14 +1032,6 @@ impl App {
         tx: &mut super::state::Tx,
     ) -> Result<u64, AppError> {
         let registered = self.client.last_server_time().filter(|at| *at > 0);
-        let fallback = || {
-            registered.ok_or_else(|| {
-                AppError::from(ClientError::InvalidResponse(
-                    "Dispatch wire 7.1: no service time to date the loss by".into(),
-                ))
-            })
-        };
-        let dated = |at: u64| if at > 0 { Ok(at) } else { fallback() };
         let generation = self.state.meta.generation;
         let query = FeedQuery {
             after: Some(Position { generation, seq: 0 }),
@@ -1018,6 +1040,29 @@ impl App {
         };
         let result = self.client.feed(query).await;
         let page = self.take(result).await?;
+        // A failed request can still be followed to a newer provider. Once
+        // we take the page, a gap may change the chain before the save.
+        let guard = self.guard_step();
+        let result = self.date_recovery(loss, tx, &page, registered).await;
+        guard.finish(self, result)
+    }
+
+    async fn date_recovery(
+        &mut self,
+        loss: &LossRecord,
+        tx: &mut super::state::Tx,
+        page: &FeedPage,
+        registered: Option<u64>,
+    ) -> Result<u64, AppError> {
+        let generation = self.state.meta.generation;
+        let fallback = || {
+            registered.ok_or_else(|| {
+                AppError::from(ClientError::InvalidResponse(
+                    "Dispatch wire 7.1: no service time to date the loss by".into(),
+                ))
+            })
+        };
+        let dated = |at: u64| if at > 0 { Ok(at) } else { fallback() };
         let multi = self.state.device.multi_device;
         // The recovery record opens the sequence at the generation after the lost one, which
         // a key change in place may have left since, even before the app followed the loss.
@@ -1037,7 +1082,7 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return fallback();
         };
-        let checked = match chain.feed_page(&page, 0, multi) {
+        let checked = match chain.feed_page(page, 0, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),
@@ -1045,17 +1090,16 @@ impl App {
         // The service let go of the start of its sequence: the records written there never
         // come in the feed, and no later page shows the gap again (Dispatch spec 8.3).
         if let Some((verified_seq, checkpoint_seq)) = checked.gap {
-            // Until the caller's commit, only memory holds it: a failure reads the store again.
-            self.reload = true;
             tx.report(AppEvent::ContinuityUnverified {
                 verified_seq,
                 checkpoint_seq,
             });
             self.note_chain_gap((verified_seq, checkpoint_seq), true, tx)
                 .await?;
-            if let Some(chain) = self.state.chain.as_mut() {
-                chain.write(tx)?;
-            }
+        }
+        // The page moved the chain, also without a gap: saved with the date it gives.
+        if let Some(chain) = self.state.chain.as_mut() {
+            chain.write(tx)?;
         }
         let Some(first @ FeedItem::Chain(item)) = page.items.first() else {
             return fallback();
@@ -1112,10 +1156,9 @@ impl App {
         dated(at)
     }
 
-    /// Step 3: upload what the app holds, before its first record write at the new service
-    /// (Dispatch wire 7.4.14). A refusal is reported and the recovery goes on. Returns how
-    /// many claim entries lacked a certificate and how many items the signed answer counted as unverified.
-    async fn loss_upload(&mut self, loss: &LossRecord) -> Result<(u64, u64), AppError> {
+    /// Read what the app holds for step 3, in the pages still to send. Counts the claim
+    /// entries that lack a certificate.
+    async fn loss_evidence(&mut self, loss: &mut LossRecord) -> Result<evidence::Pages, AppError> {
         let retain = self.reader().get::<bool>("retain-loss-uploads").await? == Some(true);
         let mut checkpoints = if retain {
             self.loss_checkpoints().await?
@@ -1150,11 +1193,15 @@ impl App {
             }
         }
         let mut included = BTreeSet::new();
-        let mut records = Vec::new();
-        let mut claims = Vec::new();
+        let mut held = evidence::Evidence::default();
         for kept in ops {
             let hash = kept.op.doc_hash().ok();
             let op = SignedOp::peek(&kept.op).map_err(|_| corrupt())?;
+            let object = op
+                .body()
+                .kind
+                .proof_object(op.body().app_id.as_ref())
+                .ok_or_else(corrupt)?;
             if matches!(op.body().kind, OpKind::Claim(_)) {
                 // A provider-loss destination accepts claim entries only with claims.write.
                 if let Some(cert) = self
@@ -1168,11 +1215,8 @@ impl App {
                         Some(entry.proof.clone())
                     });
                     included.extend(hash);
-                    claims.push(UploadedOp {
-                        op: kept.op,
-                        cert,
-                        proof,
-                    });
+                    let op = kept.op;
+                    held.op(object, true, UploadedOp { op, cert, proof });
                 } else {
                     let omitted_entry = kept
                         .proof
@@ -1185,58 +1229,88 @@ impl App {
                     }
                 }
             } else {
-                records.push(UploadedOp {
-                    op: kept.op,
-                    cert: kept.cert,
-                    proof: kept.proof,
-                });
+                let KeptOp { op, cert, proof } = kept;
+                held.op(object, false, UploadedOp { op, cert, proof });
             }
         }
+        proofs.into_iter().for_each(|proof| held.proof(proof));
         for hash in included {
             omitted.remove(&hash);
         }
-        let left_out =
+        loss.claim_entries_left_out =
             u64::try_from(omitted.len().saturating_add(unhashed.len())).unwrap_or(u64::MAX);
         details.omitted = omitted.into_values().chain(unhashed).flatten().collect();
+        let details = retain
+            .then(|| inventory::Details::of(&details))
+            .transpose()?;
         let heads: Vec<SignedHead> = match &loss.newest_head {
             Some(value) => vec![SignedHead::from_value(value).map_err(|_| corrupt())?],
             None => Vec::new(),
         };
-        let send =
-            !(records.is_empty() && claims.is_empty() && proofs.is_empty() && heads.is_empty());
-        let upload = RecoveryUpload {
+        let send = !(held.is_empty() && heads.is_empty());
+        let first = RecoveryUpload {
             lost_identity: if send {
                 self.generation_doc(loss.lost_generation).await?
             } else {
                 None
             },
-            records,
-            claims,
             heads,
-            proofs,
-            lists: None,
+            ..RecoveryUpload::default()
         };
-        let body = upload.to_json();
-        let entry = if retain {
-            Some(Box::pin(self.keep_loss_inputs(loss, &body, &details, send)).await?)
-        } else {
-            None
-        };
-        let mut unverified = 0;
-        if send {
-            let sent = self.recovery_generation(loss)?;
-            let answer = Box::pin(self.upload_here(body)).await?;
-            if let inventory::UploadReply::Answered(reply) = &answer
-                && inventory::checked_upload(reply, self.app_id(), sent).is_some()
-                && let Some(result) = &reply.result
-            {
-                unverified = result.unverified;
-            }
-            if let Some(entry) = entry {
-                Box::pin(self.keep_loss_answer(entry, answer)).await?;
-            }
+        let frame = first.to_json();
+        if !send && let Some(details) = &details {
+            Box::pin(self.keep_loss_inputs(loss, &frame, details, false)).await?;
         }
-        Ok((left_out, unverified))
+        // All requests of one reading share the kept details, which a new reading may change.
+        let start = [
+            hash(&frame),
+            details.as_ref().map_or([0; 32], inventory::Details::hash),
+        ];
+        let mut pages = held.pages(
+            first,
+            hash(&start.concat()),
+            loss.evidence_sent,
+            upload_cap()?,
+        );
+        pages.details = details;
+        if !pages.resumed {
+            loss.unverified = 0;
+        }
+        Ok(pages)
+    }
+
+    /// Step 3: upload the next page of what the app holds, before its first record write at
+    /// the new service (Dispatch wire 7.4.14). A page refused for good is reported, and the
+    /// others go; a failure leaves the page to send again.
+    async fn loss_upload(
+        &mut self,
+        loss: &mut LossRecord,
+        evidence: &mut evidence::Pages,
+    ) -> Result<(), AppError> {
+        let Some(page) = evidence.pages.front() else {
+            return Ok(());
+        };
+        let (body, place) = (page.upload.to_json(), page.place);
+        let entry = match &evidence.details {
+            Some(details) => {
+                Some(Box::pin(self.keep_loss_inputs(loss, &body, details, true)).await?)
+            }
+            None => None,
+        };
+        let sent = self.recovery_generation(loss)?;
+        let answer = Box::pin(self.upload_here(body)).await?;
+        if let inventory::UploadReply::Answered(reply) = &answer
+            && inventory::checked_upload(reply, self.app_id(), sent).is_some()
+            && let Some(result) = &reply.result
+        {
+            loss.unverified = loss.unverified.saturating_add(result.unverified);
+        }
+        if let Some(entry) = entry {
+            Box::pin(self.keep_loss_answer(entry, answer)).await?;
+        }
+        evidence.pages.pop_front();
+        loss.evidence_sent = Some(place);
+        Ok(())
     }
 
     /// Step 2: the app's copy of the lists, as its permissions allow (Dispatch spec 12.6
@@ -1299,8 +1373,7 @@ impl App {
             self.list_upload_waits().await?;
             return Err(Refusal::DenyListFull { over }.into());
         }
-        let cap = pubky_dispatch_core::http::body_cap("POST", "/v1/account/recovery/upload")
-            .ok_or_else(corrupt)?;
+        let cap = upload_cap()?;
         let (body, step) = cursor.page(&input, cap, &left)?;
         let sent = self.recovery_generation(loss)?;
         match self.upload_here(body).await? {
@@ -1590,6 +1663,7 @@ mod tests {
             reply_peers_left_out: 0,
             claim_entries_left_out: 0,
             unverified: 0,
+            evidence_sent: None,
             callback_owners: Vec::new(),
             answered: 0,
         }
@@ -1671,6 +1745,29 @@ mod tests {
             matches!(error, AppError::Dispatch(ClientError::InvalidResponse(_))),
             "{error:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn test_loss_dated_without_a_gap_saves_the_chain_with_the_date() {
+        // The page that dates the loss moves the chain. Both are in the registration's own
+        // save, so an app opened again before the step's end holds the chain that dated it
+        // (Dispatch spec 12.6 step 1).
+        use crate::app::tests::moves::{load_loss, loss_registration_unanswered};
+        let (lost, store, _) = loss_registration_unanswered(60_000).await;
+        let mut app = load_loss(&lost, store.clone()).await.unwrap();
+        let mut loss = app.loss_record().await.unwrap().unwrap();
+        let read = |app: &App| {
+            let chain = app.state.chain.as_ref().unwrap();
+            (chain.verified_seq(), chain.newest, chain.read_through)
+        };
+        let before = read(&app);
+        app.loss_register(&mut loss).await.unwrap();
+        assert!(!app.chain_gap());
+        let held = read(&app);
+        assert_ne!(held, before, "the page moved the chain");
+        drop(app);
+        let app = load_loss(&lost, store).await.unwrap();
+        assert_eq!(read(&app), held);
     }
 
     #[test]

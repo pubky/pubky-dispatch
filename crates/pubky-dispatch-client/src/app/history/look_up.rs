@@ -1,7 +1,7 @@
 //! Looking records up in the history files: which files on the device, reading them without the
 //! app, and what they say.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use pubky_dispatch_core::history::{HistoryFile, StoredKind, stored_name};
 use pubky_dispatch_core::ident::Policy;
@@ -9,8 +9,8 @@ use pubky_dispatch_core::ident::Policy;
 use super::super::{App, AppError};
 use super::files::{FileRead, Opened, current, read_all};
 use super::index::{Judge, Judged};
+use super::run::is_refusal;
 use super::{HistoryHomeserver, Moved, Place};
-use crate::error::TransportError;
 
 /// A record to look up in its history ([`App::look_up`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,12 +37,17 @@ pub enum Found {
     NotListed,
     /// As [`Moved::NoHistory`].
     NoHistory,
-    /// As [`Moved::CantTell`], or a file that may have the record can't be read, even where
-    /// another gave a value.
+    /// As [`Moved::CantTell`], or a file that may have the record can't be read. Another file may
+    /// have given a value all the same.
     CantTell {
         /// As for [`Moved::CantTell`]: `true` where the Homeserver didn't answer for such a file,
         /// or the app can't read it yet, `false` where it is lost there or refused to this app.
         later: bool,
+        /// The record's value in each file that has it and could be read, as for
+        /// [`Found::Values`], often none. They aren't all there is: one can show that something
+        /// happened to the record, and never that something didn't, which the file that is
+        /// missing may say.
+        values: Vec<Vec<u8>>,
     },
 }
 
@@ -53,7 +58,9 @@ impl std::fmt::Debug for Found {
             Self::Values(values) => write!(f, "Values({})", values.len()),
             Self::NotListed => f.write_str("NotListed"),
             Self::NoHistory => f.write_str("NoHistory"),
-            Self::CantTell { later } => write!(f, "CantTell(later: {later})"),
+            Self::CantTell { later, values } => {
+                write!(f, "CantTell(later: {later}, values: {})", values.len())
+            }
         }
     }
 }
@@ -62,9 +69,19 @@ impl std::fmt::Debug for Found {
 #[derive(Clone)]
 pub struct LookUp {
     identity: [u8; 32],
-    wanted: Vec<(Wanted, Judged)>,
+    asked: Vec<Asked>,
     /// The files, each once, with the history each belongs to.
     files: Vec<(Place, [u8; 32])>,
+}
+
+/// A record to look up, and what the index on the device says of it.
+#[derive(Clone)]
+struct Asked {
+    wanted: Wanted,
+    place: Option<Place>,
+    judged: Judged,
+    /// The files that may have it, by their places in [`LookUp::files`].
+    files: Vec<usize>,
 }
 
 /// What came of a [`LookUp`], for [`App::finish_look_up`].
@@ -108,10 +125,12 @@ impl App {
     /// each record, from the device alone. Then read them ([`LookUp::read`]), and give what came
     /// of it to [`App::finish_look_up`].
     ///
-    /// **After a read by key** that found the record gone ahead of the feed, the history record the
-    /// app holds may be from before the move, so the record can't be told. This call reads
-    /// nothing: read the history record by its key first, with [`App::read_record_fresh`], or the
-    /// feed on ([`App::receive`]).
+    /// This call reads nothing. **After a read ahead of the feed** showed that the record isn't at
+    /// the Dispatch, the history record the app holds may be from before the move, so the record
+    /// can't be told. Go through a [`HistoryRun::index_of`] the wanted records first, which reads
+    /// the history record then, and the index where the device hasn't all of it.
+    ///
+    /// [`HistoryRun::index_of`]: super::HistoryRun::index_of
     ///
     /// # Errors
     ///
@@ -120,31 +139,39 @@ impl App {
         self.require_loaded()?;
         let view = self.history_view();
         let mut index = Judge::new(&view);
-        let mut seen = BTreeSet::new();
+        let mut places = BTreeMap::new();
         let mut files = Vec::new();
         let mut asked = Vec::with_capacity(wanted.len());
-        for record in wanted {
-            let place = self.place_of(&record.collection, &record.policy)?;
-            let judged = index.judge(place.as_ref(), &record.key, record.dated_ms)?;
-            if let (Moved::Listed(names), Some(place)) = (&judged.moved, place) {
+        for wanted in wanted {
+            let (collection, key) = (&wanted.collection, &wanted.key);
+            let place = self.place_of(collection, &wanted.policy)?;
+            let judged = index.judge(place.as_ref(), collection, key, wanted.dated_ms)?;
+            let mut own = Vec::new();
+            if let (Moved::Listed(names), Some(place)) = (&judged.moved, &place) {
                 for name in names {
-                    if seen.insert((place.key, *name)) {
+                    own.push(*places.entry((place.key, *name)).or_insert_with(|| {
                         files.push((place.clone(), *name));
-                    }
+                        files.len().saturating_sub(1)
+                    }));
                 }
             }
-            asked.push((record.clone(), judged));
+            asked.push(Asked {
+                wanted: wanted.clone(),
+                place,
+                judged,
+                files: own,
+            });
         }
         Ok(LookUp {
             identity: self.state.meta.identity,
-            wanted: asked,
+            asked,
             files,
         })
     }
 
-    /// What the files say of each wanted record, in the order they were asked for. An index that
-    /// changed since [`App::look_up`] turns a record that isn't in them into [`Found::CantTell`]:
-    /// look it up again.
+    /// What the files say of each wanted record, in the order they were asked for. Where the index
+    /// on the device doesn't say of a record what it said at [`App::look_up`], or that was another
+    /// identity's app, it is [`Found::CantTell`] without a value: look it up again.
     ///
     /// # Errors
     ///
@@ -156,54 +183,65 @@ impl App {
             files,
             current,
         } = read;
+        let is_own = look_up.identity == self.state.meta.identity;
         let view = self.history_view();
         let mut index = Judge::new(&view);
-        let mut opened = BTreeMap::new();
-        for ((place, name), bytes) in look_up.files.iter().zip(files) {
-            let file = match bytes {
-                Ok(bytes) => self.open_history_file(place, name, bytes.as_deref()),
-                Err(TransportError::Refused(_) | TransportError::TooLarge(_)) => Opened::Gone,
-                Err(_) => Opened::Closed,
-            };
-            opened.insert((place.key, *name), file);
-        }
-        let mut found = Vec::with_capacity(look_up.wanted.len());
-        for (wanted, judged) in look_up.wanted {
-            let place = self.place_of(&wanted.collection, &wanted.policy)?;
-            let said = match (&judged.moved, &place) {
-                (Moved::Listed(names), Some(place)) => {
-                    let mut files = Vec::with_capacity(names.len());
-                    let mut later = false;
-                    for name in names {
-                        match opened.get(&(place.key, *name)) {
-                            Some(Opened::File(file)) => files.push(file),
-                            Some(Opened::Gone) if current => {}
-                            _ => later = true,
+        // What the Homeserver didn't answer for is `None`.
+        let opened: Vec<_> = look_up
+            .files
+            .iter()
+            .zip(files)
+            .map(|((place, name), read)| match read {
+                Ok(bytes) => Some(self.open_history_file(place, name, bytes.as_deref())),
+                Err(error) => is_refusal(&error).then_some(Opened::Gone),
+            })
+            .collect();
+        let mut found = Vec::with_capacity(look_up.asked.len());
+        for asked in look_up.asked {
+            let Asked {
+                wanted,
+                place,
+                judged,
+                files,
+            } = asked;
+            let (collection, key) = (&wanted.collection, &wanted.key);
+            // It may have moved while the files were read, or moved again.
+            let now = index.judge(place.as_ref(), collection, key, wanted.dated_ms)?;
+            if now != judged || !is_own {
+                let later = !matches!(now.moved, Moved::CantTell { later: false });
+                let values = Vec::new();
+                found.push(Found::CantTell { later, values });
+                continue;
+            }
+            found.push(match judged.moved {
+                Moved::NoHistory => Found::NoHistory,
+                Moved::NotListed => Found::NotListed,
+                Moved::CantTell { later } => Found::CantTell {
+                    later,
+                    values: Vec::new(),
+                },
+                Moved::Listed(_) => {
+                    let mut came = Vec::with_capacity(files.len());
+                    // Without one of its files the record can't be told, whatever the others say.
+                    let mut lost = false;
+                    for at in &files {
+                        match opened.get(*at) {
+                            Some(Some(Opened::File(file))) => came.push(file),
+                            Some(Some(Opened::Gone)) if current => lost = true,
+                            _ => {}
                         }
                     }
-                    match values(&files, &wanted) {
-                        _ if files.len() < names.len() => Found::CantTell { later },
-                        Found::NotListed if judged.lost => Found::CantTell { later: false },
-                        found => found,
+                    let is_missing = came.len() < files.len();
+                    let (values, is_sound) = values(&came, &wanted);
+                    if is_missing || !is_sound || values.is_empty() && judged.lost {
+                        let later = is_missing && !lost;
+                        Found::CantTell { later, values }
+                    } else if values.is_empty() {
+                        Found::NotListed
+                    } else {
+                        Found::Values(values)
                     }
                 }
-                (Moved::NoHistory, _) => Found::NoHistory,
-                (Moved::NotListed, _) => Found::NotListed,
-                (Moved::CantTell { later }, _) => Found::CantTell { later: *later },
-                (Moved::Listed(_), None) => Found::CantTell { later: true },
-            };
-            // That it is in no file has to hold now too: it may have moved while the files were
-            // read.
-            let stands = match said {
-                Found::Values(_) | Found::CantTell { .. } => true,
-                Found::NoHistory | Found::NotListed => {
-                    index.judge(place.as_ref(), &wanted.key, wanted.dated_ms)? == judged
-                }
-            };
-            found.push(if stands {
-                said
-            } else {
-                Found::CantTell { later: true }
             });
         }
         Ok(found)
@@ -220,19 +258,18 @@ impl App {
     }
 }
 
-/// What `files`, all that may have it, say of `wanted`. An index entry has only the first bytes
-/// of each key, so a file can turn out not to have the record.
-fn values(files: &[&HistoryFile], wanted: &Wanted) -> Found {
-    let records: Vec<_> = files
-        .iter()
-        .filter_map(|file| file.record(&wanted.key))
-        .collect();
-    if records.is_empty() {
-        Found::NotListed
-    } else if records.iter().any(|r| r.collection != wanted.collection) {
-        // A key belongs to one collection, so the file isn't what an app of the protocol writes.
-        Found::CantTell { later: false }
-    } else {
-        Found::Values(records.iter().map(|r| r.value().to_vec()).collect())
+/// The values that `files` have of `wanted`, and whether none has a record of another collection at
+/// its key. A key belongs to one collection, so an app of the protocol writes no such file. An index
+/// entry has only the first bytes of each key, so a file can turn out not to have the record.
+fn values(files: &[&HistoryFile], wanted: &Wanted) -> (Vec<Vec<u8>>, bool) {
+    let mut values = Vec::new();
+    let mut is_sound = true;
+    for record in files.iter().filter_map(|file| file.record(&wanted.key)) {
+        if record.collection == wanted.collection {
+            values.push(record.value().to_vec());
+        } else {
+            is_sound = false;
+        }
     }
+    (values, is_sound)
 }

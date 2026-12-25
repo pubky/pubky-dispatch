@@ -1,13 +1,14 @@
 //! Current collection membership across a bounded listing and subsequent writes
 //! (Dispatch spec 8.2, 8.3, 10.3; Dispatch wire 7.4.9).
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use pubky_dispatch_core::ops::Position;
 
 use super::*;
-use crate::app::ReceiveReport;
+use crate::app::{ReceiveContext, ReceiveReport};
 use crate::client::answers::RecordPage;
 
 const PAGES_PREFIX: &str = "clpage/";
@@ -97,6 +98,20 @@ struct Observation {
     member: Member,
 }
 
+/// Where a write of the record at `key` of `collection` was that the app didn't take, `None` where
+/// it took the last one it saw.
+pub(in crate::app) fn uncertain_write(
+    cx: &ReceiveContext<'_>,
+    collection: &str,
+    key: &[u8; 32],
+) -> Result<Option<FeedPosition>, AppError> {
+    let id = cx.collection_id(collection);
+    let last =
+        cx.record_data::<Observation>(&format!("{WRITES_PREFIX}{}/{}", b64(&id), b64(key)))?;
+    let uncertain = last.filter(|last| last.member == Member::Uncertain);
+    Ok(uncertain.map(|last| last.at))
+}
+
 impl App {
     pub(super) fn keep_inventory_page(
         &self,
@@ -176,6 +191,10 @@ impl App {
             .await
     }
 
+    /// Note what the app saw of the record at `key` at `at`, unless it saw something of it later in
+    /// the feed. After a move or a service key change the feed goes on with items of the earlier
+    /// generation, so `at` needn't be of the one the app follows: who reads the note says which
+    /// positions count.
     pub(super) async fn observe_member(
         &self,
         id: &[u8; 32],
@@ -184,13 +203,10 @@ impl App {
         member: Member,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        if at.generation != self.state.meta.generation {
-            return Ok(());
-        }
         let path = format!("{WRITES_PREFIX}{}/{}", b64(id), b64(key));
         if let Some(old) = self.read_in::<Observation>(&path, tx).await?
-            && old.at.generation == at.generation
-            && (old.at.seq > at.seq || (old.at == at && old.member == member))
+            && (self.received_order(old.at, at) == Some(Ordering::Greater)
+                || (old.at == at && old.member == member))
         {
             return Ok(());
         }
@@ -288,7 +304,8 @@ impl App {
             use std::ops::Bound::{Excluded, Included, Unbounded};
             let end = page.next.as_ref().map_or(Unbounded, Included);
             for (key, change) in changes.range::<String, _>((Excluded(&after), end)) {
-                // At the listing's own position only what settles the record says more.
+                // The listing is of the generation followed, so it has every write of an earlier one.
+                // At its own position only what settles the record says more.
                 let later = change.at.seq > page.at.seq
                     || (change.at.seq == page.at.seq && change.member != Member::Uncertain);
                 if change.at.generation == generation && later {

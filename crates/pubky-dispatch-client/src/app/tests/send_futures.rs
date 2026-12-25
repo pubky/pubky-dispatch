@@ -7,8 +7,8 @@ use serde_json::Map;
 
 use super::*;
 use crate::app::{
-    AppBackup, LeaveMode, OutgoingMessage, PeerWork, ReplyGrantOnRelease, StepAnswer, StepAsk,
-    WaitingCalls,
+    AppBackup, LeaveMode, OutgoingMessage, PeerAnswer, PeerWork, ReplyGrantOnRelease, StepAnswer,
+    StepAsk, WaitingCalls,
 };
 
 fn assert_send<T: Send>(_: &T) {}
@@ -70,11 +70,20 @@ fn futures_are_send(
     assert_send(&App::restore(env, protocol, AppConfig::default(), backup));
 }
 
-fn peer_futures_are_send(app: &mut App, work: &PeerWork, ask: StepAsk, answer: StepAnswer) {
+fn peer_futures_are_send(
+    app: &mut App,
+    work: &PeerWork,
+    ask: StepAsk,
+    answer: StepAnswer,
+    directory: PeerAnswer,
+) {
     assert_send(&app.flush_outbox_apart());
     assert_send(&app.flush_message_apart(""));
     assert_send(&app.peer_step(work, Some(answer)));
     assert_send(&ask.ask());
+    assert_send(&app.ask_peer_directory(&[0; 32]));
+    assert_send(&app.take_peer_directory(directory));
+    assert_send(&app.peer_certificates(&[0; 32]));
 }
 
 fn assert_sync<T: Sync>(_: &T) {}
@@ -89,6 +98,7 @@ fn futures_are_sync(
 ) {
     assert_sync(&app.withdraw_queued(&[0; 32]));
     assert_sync(&app.withdraw_message("sample", ""));
+    assert_sync(&app.withdraw_unsent_message("sample", ""));
     assert_sync(&app.forget_processed("sample", [0; 32], "", &[]));
     assert_sync(&app.listing_owed());
     assert_sync(&app.queue_stored(plaintext));
@@ -112,5 +122,5 @@ fn test_send_futures_of_the_app_that_are_sync_stay_sync() {
 fn test_send_futures_of_the_app_are_send() {
     let _ = futures_are_send
         as fn(&mut App, AppEnv, Arc<dyn Protocol>, &AppBackup, JoinRequest, &MessagePlaintext);
-    let _ = peer_futures_are_send as fn(&mut App, &PeerWork, StepAsk, StepAnswer);
+    let _ = peer_futures_are_send as fn(&mut App, &PeerWork, StepAsk, StepAnswer, PeerAnswer);
 }

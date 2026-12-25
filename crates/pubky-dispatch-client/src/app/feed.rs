@@ -433,6 +433,9 @@ impl App {
     /// ([`AppEvent::KeptBatchesWaiting`]), and the read goes on. A read that stops on a
     /// budget says so ([`ReceiveReport::more`]).
     ///
+    /// Dropping the future leaves earlier commits in place. The next
+    /// state-changing call reloads the store before using the cursor.
+    ///
     /// **Worst case.** A read reads at most [`FEED_PAGES_PER_READ`] pages, and stops between
     /// two items, never inside a batch's items; the next read goes on from where it got
     /// (`feed_at`). The time budget ([`super::AppConfig::call_budget_ms`], 20 s by default)
@@ -500,6 +503,7 @@ impl App {
         Box::pin(async move {
             let last_read = self.last_collection_read.take();
             self.ready_local().await?;
+            let guard = self.guard_step();
             self.peer_requests.read_begins(last_read);
             let paused = self.state.pause.is_some();
             // Local age selection runs even when an alarm forbids intake or callbacks.
@@ -522,9 +526,7 @@ impl App {
             };
             // A reopening outside a read is tried whenever it is asked for.
             self.reopen_failures = 0;
-            if result.is_err() {
-                self.reload = true;
-            }
+            let result = guard.finish(self, result);
             self.forget_unawaited();
             let mut report = match result {
                 // A write of this read found the app left behind: the read stopped there,
@@ -546,6 +548,7 @@ impl App {
                 self.next_wait = super::wait::NextWait::Later;
             }
             self.read_done_ms = Some(self.now());
+            self.forget_told_absences();
             report.senders_awaited = self.senders_awaited();
             report.events = self.take_events();
             Ok(report)
@@ -774,7 +777,7 @@ impl App {
                 .await?;
         }
         let mut report = ReceiveReport {
-            more: kept_left || unfinished,
+            more: unfinished,
             ..ReceiveReport::default()
         };
         // Where a wait for the feed starts once this read is done ([`App::feed_wait`]).
@@ -1011,6 +1014,9 @@ impl App {
         // The walk is over: what isn't in feed order reaches only a protocol told through
         // everything the reads covered (`order` module).
         self.walk = None;
+        // Until here `more` is set only for a feed left before its end.
+        let feed_left = report.more;
+        report.more |= kept_left;
         // A registration of the feed paused the app: the read ends there (Dispatch spec 3.6).
         if self.state.pause.is_some() {
             return Ok(self.paused_report());
@@ -1065,7 +1071,7 @@ impl App {
             }
             self.delete_retired_keys().await?;
             self.forget_chain_behind_cursor().await?;
-            self.maybe_rotate().await?;
+            self.maybe_rotate(feed_left).await?;
             self.flush_cursor_if_due().await?;
         }
         // Held entries and failed callbacks need another read even when another protocol
@@ -1439,6 +1445,19 @@ impl App {
                     }
                     let mut step = Step::Pass;
                     if let Some(envelope) = checked.envelopes.get(&seq) {
+                        if envelope.item_type == ItemType::Op {
+                            let FeedPage { head, .. } = page;
+                            self.note_stub(
+                                FeedPosition {
+                                    generation: envelope.generation,
+                                    seq,
+                                },
+                                FeedPosition {
+                                    generation: head.generation,
+                                    seq: head.seq,
+                                },
+                            );
+                        }
                         if let Some(key) = viewed_deletes.get(&seq)
                             && let Some(hold) = self.state.put_backs.get(key)
                             && hold.observation.generation == envelope.generation
@@ -1660,6 +1679,7 @@ impl App {
         }
         self.put_told(&mut read.tx)?;
         self.commit(read.tx).await?;
+        self.end_stubs();
         if read.restore_paged {
             self.state.restore_page_owed = false;
         }
@@ -2283,7 +2303,7 @@ impl App {
                     read.tx.delete(key)?;
                 }
                 if !consume {
-                    self.received_event(entry, &received);
+                    read.tx.report(self.received_event(entry, &received));
                 }
                 return Ok(Step::Pass);
             }
@@ -2301,7 +2321,6 @@ impl App {
                         (entry.sender, received.message.msg_id.clone()),
                         received.hash(),
                     );
-                    self.received_event(entry, &received);
                     return Ok(Step::Pass);
                 }
                 Sent::Conflict(current) => {
@@ -2391,7 +2410,8 @@ impl App {
                         .or(answer.unknown_refusal())
                     {
                         Some(code) => ClaimFetch::Refused(code.to_owned()),
-                        // `429`, `503`, an answer that doesn't verify: read again later.
+                        // `429 rate_limited`, `503`, an answer that doesn't verify: read again
+                        // later.
                         None => return Ok(Needs::Wait),
                     },
                     AppError::Transport(_) | AppError::InvalidData(_) => return Ok(Needs::Wait),
@@ -2450,36 +2470,35 @@ impl App {
         }))
     }
 
-    fn received_event(&mut self, entry: &Entry, received: &Received) {
+    fn received_event(&mut self, entry: &Entry, received: &Received) -> AppEvent {
         let message = &received.message;
-        let (kind, msg_id) = (message.kind.clone(), message.msg_id.clone());
-        self.tell_received(entry.receipt, entry.seq, entry.sender, kind, msg_id);
+        self.receipt_event(
+            entry.receipt,
+            entry.seq,
+            entry.sender,
+            message.kind.clone(),
+            message.msg_id.clone(),
+        )
     }
 
-    /// [`App::tell_received`] for a kept effect found applied.
-    pub(super) fn effect_received(&mut self, effect: PendingEffect) {
-        let (receipt, seq) = (effect.entry.receipt, effect.seq);
-        self.tell_received(receipt, seq, effect.sender, effect.kind, effect.msg_id);
-    }
-
-    /// Tell the host of a message received. Its sender may admit the app now, so the next
-    /// pass over the outbox tries what its Dispatch refused.
-    fn tell_received(
+    /// The sender may admit the app now, so the next pass over the outbox
+    /// tries what its Dispatch refused.
+    fn receipt_event(
         &mut self,
         receipt: EntryReceipt,
         seq: u64,
         sender: [u8; 32],
         kind: String,
         msg_id: String,
-    ) {
+    ) -> AppEvent {
         self.retry_refused_by(&sender);
-        self.events.push(AppEvent::MessageReceived {
+        AppEvent::MessageReceived {
             receipt,
             seq,
             kind,
             msg_id,
             sender,
-        });
+        }
     }
 
     /// Keep the processed pair, with the protocol's local writes, in the read's commit.
@@ -2654,16 +2673,11 @@ impl App {
                 self.effect_uncertain(&pending).await?;
                 return Ok(Sent::Uncertain);
             }
-            // A quota is stored and passed, and applied once there is room (Dispatch spec 8.2).
-            Err(error) if error.code() == Some(ErrorCode::QuotaExceeded) => {
-                self.drop_pending_effect().await?;
-                return Ok(Sent::Quota);
-            }
             Err(error) => {
                 let Some(code) = refused_for_good(&error) else {
-                    // It may pass unchanged later (`429`, `503`, the network, an answer that
-                    // doesn't verify): kept, and sent again, the same bytes, by the next
-                    // read (Dispatch wire 2.1).
+                    // It may pass unchanged later (`429 rate_limited`, `503`, the network, an
+                    // answer that doesn't verify): kept, and sent again, the same bytes, by the
+                    // next read (Dispatch wire 2.1).
                     return Err(error);
                 };
                 let sent = match (code, error) {
@@ -2672,7 +2686,8 @@ impl App {
                         AppError::Dispatch(ClientError::Dispatch { current, .. }),
                     ) => Sent::Conflict(current),
                     (ErrorCode::StaleEpoch, _) => Sent::StaleEpoch,
-                    (ErrorCode::TooLarge, _) => Sent::Quota,
+                    // Stored and passed, and applied once there is room (Dispatch spec 8.2).
+                    (ErrorCode::QuotaExceeded | ErrorCode::TooLarge, _) => Sent::Quota,
                     // The app isn't current, its certificate expired, or the batch names
                     // another generation: nothing it writes passes until that changes. The
                     // kept batch goes, and the entry is read again then.
@@ -2698,7 +2713,7 @@ impl App {
 
     /// The outcome of an applied effect, with the proofs its answer carried, if any: what
     /// its operations settle, the processed pair, the protocol's local writes and the
-    /// cursor, in one commit.
+    /// cursor, in one commit, which also reports the message received.
     pub(super) async fn commit_effect(
         &mut self,
         pending: &PendingEffect,
@@ -2759,6 +2774,13 @@ impl App {
             chain.write(&mut tx)?;
         }
         self.state.pending_effect = None;
+        tx.report(self.receipt_event(
+            pending.entry.receipt,
+            pending.seq,
+            pending.sender,
+            pending.kind.clone(),
+            pending.msg_id.clone(),
+        ));
         self.commit(tx).await
     }
 
@@ -2809,9 +2831,7 @@ impl App {
             }
             Err(error) => return Err(error),
         };
-        self.commit_effect(&pending, batch, &proofs, None).await?;
-        self.effect_received(pending);
-        Ok(())
+        self.commit_effect(&pending, batch, &proofs, None).await
     }
 
     /// A kept effect answered `409 stale_generation` past the window in which that answer
@@ -2935,7 +2955,7 @@ impl App {
             return self.resend_earlier_effect(pending, &batch).await;
         }
         match self.run_effect(pending.clone(), &batch, true).await? {
-            Sent::Applied => self.effect_received(pending),
+            Sent::Applied => {}
             // The entry is read again from the cursor, which didn't pass it, or from the
             // local store, and its effect built again.
             Sent::Conflict(_)
@@ -4858,12 +4878,12 @@ impl App {
         self.clear_erasing().await?;
         let version = self.state.own_doc.version();
         let mut read = Read::outside(self.tx()?);
-        let result = self.own_identity_copy(doc, at, &mut read).await;
-        if result.is_err() {
-            self.reload = true;
-        }
-        result?;
-        also(&mut read.tx)?;
+        let guard = self.guard_step();
+        let result = self
+            .own_identity_copy(doc, at, &mut read)
+            .await
+            .and_then(|_| also(&mut read.tx));
+        guard.finish(self, result)?;
         let epoch_rose = read.epoch_rose;
         self.commit(read.tx).await?;
         // Only a verified answer from a later generation precludes the ordinary key read.

@@ -22,7 +22,8 @@
 //! 5. when none of the apps it lists holds `lists.manage`, ends the staged admission the
 //!    recovery started (`POST /recovery/admission`), since no upload could, and reads
 //!    `GET /apps` back to see it ended. An app whose certificate this install doesn't hold
-//!    may hold it, so then the wait stays, for the user to end
+//!    may hold it, so then the wait stays, until one of them uploads its lists, another app
+//!    is approved or renewed with it, the last one is removed, or the user ends it
 //!    ([`Signer::end_staged_admission`]).
 //!
 //! Each step is resumed after a failure or a crash, the enrollment and the version sent again
@@ -898,6 +899,23 @@ impl Signer {
         }))
     }
 
+    /// Whether `doc`, the version after the newest, gives an app `lists.manage`: one it newly
+    /// lists, or one whose certificate it replaces, which didn't hold it before.
+    pub(super) fn gives_lists_manage(&self, doc: &IdentityDoc) -> Result<bool> {
+        let Some(before) = self.state.newest_doc()? else {
+            return Ok(false);
+        };
+        let certs = self.held_certs()?;
+        let manages = |hash: [u8; 32]| {
+            let cert = certs.iter().find(|cert| cert.hash() == hash);
+            cert.map(|cert| cert.has_permission(Permission::ListsManage))
+        };
+        Ok(doc.body().apps.iter().any(|listed| {
+            let had = before.listed_cert(&listed.app_id).map(manages);
+            manages(listed.cert) == Some(true) && matches!(had, None | Some(Some(false)))
+        }))
+    }
+
     /// A restore finds `doc`, its backup's version, in force: a recovery's version naming this
     /// install, whether the service took the restore's replay or held it already. That settles
     /// what the restore owes (Dispatch wire 3.13): nothing more is signed, but the backup is
@@ -929,6 +947,8 @@ impl Signer {
             state.owes_own_version = true;
         }
         state.dispatch_unconfirmed = false;
+        // What was owed at the lost service says nothing of the wait this one starts.
+        state.admission_settled();
         state.alerts.retain(|alert| match alert {
             Alert::Rollback {
                 source: Source::Dispatch,
@@ -949,7 +969,8 @@ impl Signer {
 
     /// End staged admission, owed after a recovery or asked for by the user, and read it back
     /// (the module's doc, step 5). `GET /apps` is read first, so a wait that ended or a
-    /// service with no recovery sends nothing and owes nothing more.
+    /// service with no recovery sends nothing and owes nothing more, and an install that no
+    /// longer signs stops there.
     pub(super) async fn end_owed_admission(&mut self) -> Result<()> {
         let staged = |read: &super::DispatchRead| {
             read.answer
@@ -957,7 +978,7 @@ impl Signer {
                 .as_ref()
                 .is_some_and(|r| r.admission_staged)
         };
-        if !staged(&self.read_apps().await?) {
+        if !staged(&self.dispatch_at_mark().await?) {
             return Ok(());
         }
         let ended = self.service_client()?.recovery_admission().await;
