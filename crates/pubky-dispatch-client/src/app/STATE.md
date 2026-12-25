@@ -2,7 +2,7 @@
 
 The app layer keeps all of one app's durable state in the host's `StateStore`, namespace
 `client/<app_id>` (the App ID in z-base-32). One record per key; no blob is rewritten whole.
-Every value is `{"v":5,"d":<record>}` (`SCHEMA_VERSION`): any other `v` is corrupt. Two
+Every value is `{"v":6,"d":<record>}` (`SCHEMA_VERSION`): any other `v` is corrupt. Two
 kinds of list membership rows are the exceptions: `lc/kept/` and `lc/deny/` hold an empty
 value, the key alone being the fact, but for a restored kept row's one-byte mark, and `lc/r/` holds the binary observation its row gives. A
 backup carries the same `v`, with or without protocol layers. The operation and opened value
