@@ -5941,7 +5941,12 @@ fn renewed_cert(s: &Setup, name: &str, scopes: &[&str]) -> AppCert {
 
 /// The `identity.json` change that lists `renewed` in place of `earlier`, with `earlier` in
 /// `renewed` and `until` as given (Dispatch wire 3.3, 3.8 step 2 and "Reductions").
-fn list_renewal(body: &mut IdentityBody, earlier: &AppCert, renewed: &AppCert, until: Option<u64>) {
+pub(super) fn list_renewal(
+    body: &mut IdentityBody,
+    earlier: &AppCert,
+    renewed: &AppCert,
+    until: Option<u64>,
+) {
     let app_id = renewed.app_id();
     body.apps.retain(|app| app.app_id != app_id);
     body.apps.push(ListedApp {

@@ -776,7 +776,7 @@ impl App {
                 .await?;
         }
         let mut report = ReceiveReport {
-            more: kept_left || unfinished,
+            more: unfinished,
             ..ReceiveReport::default()
         };
         // Where a wait for the feed starts once this read is done ([`App::feed_wait`]).
@@ -1013,6 +1013,9 @@ impl App {
         // The walk is over: what isn't in feed order reaches only a protocol told through
         // everything the reads covered (`order` module).
         self.walk = None;
+        // Until here `more` is set only for a feed left before its end.
+        let feed_left = report.more;
+        report.more |= kept_left;
         // A registration of the feed paused the app: the read ends there (Dispatch spec 3.6).
         if self.state.pause.is_some() {
             return Ok(self.paused_report());
@@ -1067,7 +1070,7 @@ impl App {
             }
             self.delete_retired_keys().await?;
             self.forget_chain_behind_cursor().await?;
-            self.maybe_rotate().await?;
+            self.maybe_rotate(feed_left).await?;
             self.flush_cursor_if_due().await?;
         }
         // Held entries and failed callbacks need another read even when another protocol
