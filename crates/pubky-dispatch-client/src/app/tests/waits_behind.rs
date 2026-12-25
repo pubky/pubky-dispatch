@@ -18,8 +18,8 @@ use super::lanes::{Contact, FIRST_MESSAGE, latent_app};
 use super::shared_flows::{ids, items, value};
 use super::*;
 use crate::app::{
-    AppError, ClaimOp, Delivery, KeptBatchesLeft, LocalWrite, ObligationDeadline, OpBatch,
-    RecordTarget, Refusal, drive_peers,
+    AppError, ClaimOp, Delivery, KeptBatchStatus, KeptBatchesLeft, LocalWrite, ObligationDeadline,
+    OpBatch, RecordTarget, Refusal, drive_peers,
 };
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -345,6 +345,67 @@ async fn test_write_that_may_wait_is_not_kept_behind_a_claim_entry_it_builds_on(
         assert_eq!(
             app.kept_batches().await.unwrap().len(),
             1 + usize::from(kept)
+        );
+    }
+}
+
+/// The user's next write: over the record n1, or to another one with a condition on n1 or on
+/// the claim, as the app holds them now.
+async fn write_building_on(s: &Setup, app: &mut App, what: &str) -> OpBatch {
+    let condition = match what {
+        "the record" => return user_write(s, app, "n1", &["n1", "ended"]).await.1,
+        "its version" => {
+            let key = app.record_key(&target("n1")).unwrap();
+            app.record_condition(&key).await.unwrap()
+        }
+        _ => app.claim_condition(&CLAIM).await.unwrap(),
+    };
+    user_write(s, app, "n3", &["n3"]).await.1.when(condition)
+}
+
+/// Two batches are kept, and a write builds on the older one, which its call sends and the
+/// Dispatch applies. The write names the version or step before that, so nothing of it is kept
+/// behind the other batch. Built again it waits there, and is applied.
+#[tokio::test]
+async fn test_write_that_may_wait_is_not_kept_once_what_it_builds_on_was_applied() {
+    for what in ["the record", "its version", "the claim's step"] {
+        let s = Setup::new(false);
+        let mut app = s.join("wallet").await;
+        let deadline = ObligationDeadline::NoDeadline;
+        let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3_600, None);
+        app.write_claim(attempt, vec![], deadline).await.unwrap();
+        let stall = Stall::of(&s);
+        stall.set(true);
+        let first = if what == "the claim's step" {
+            let done = ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap();
+            app.write_claim(done, vec![], deadline).await.map(drop)
+        } else {
+            let (_, batch) = user_write(&s, &mut app, "n1", &["n1"]).await;
+            app.submit_batch(batch).await.map(drop)
+        };
+        assert!(first.unwrap_err().kept_batch().is_some(), "{what}");
+        let (_, batch) = user_write(&s, &mut app, "n2", &["n2"]).await;
+        let other = app.submit_batch(batch).await.unwrap_err().kept_batch();
+        let over = write_building_on(&s, &mut app, what).await;
+        stall.set(false);
+        let error = app.submit_batch(over).await.unwrap_err();
+        assert!(
+            matches!(&error, AppError::Ahead { ahead, .. } if Some(ahead.batch_id) == other),
+            "{what}: {error:?}"
+        );
+        assert_eq!(app.kept_batches().await.unwrap().len(), 1, "{what}");
+
+        let again = write_building_on(&s, &mut app, what).await;
+        let error = app.submit_batch(again).await.unwrap_err();
+        assert!(behind(&error), "{what}: {error:?}");
+        assert_eq!(
+            app.send_kept_batches().await.unwrap(),
+            KeptBatchesLeft::Nothing
+        );
+        let status = app.kept_batch(error.kept_batch().unwrap()).await.unwrap();
+        assert!(
+            matches!(status, Some(KeptBatchStatus::Applied { .. })),
+            "{what}: {status:?}"
         );
     }
 }

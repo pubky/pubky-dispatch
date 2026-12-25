@@ -391,9 +391,9 @@ pub enum AppError {
     /// A write's resend of the oldest batch kept from an earlier call failed with `error`,
     /// on the network or the Dispatch, other than `410 moved`: nothing of the write was kept
     /// or sent, since no write overtakes a kept batch. `ahead` names that batch and how long
-    /// it has been kept ([`KeptAhead`]). A batch that may wait fails with this too while it
-    /// builds on what a kept one writes, also when the resend passed and another is left, or
-    /// ended in `410 moved` ([`super::OpBatch::may_wait`]).
+    /// it has been kept ([`KeptAhead`]). A batch that may wait fails with this too when it was
+    /// built before what a kept one writes and any is left after the resend, also when that
+    /// passed, or ended in `410 moved` ([`super::OpBatch::may_wait`]).
     /// [`AppError::code`] and [`AppError::unkept`] see through this variant.
     #[error("a batch kept from an earlier call is ahead and couldn't be sent: {error}")]
     Ahead {

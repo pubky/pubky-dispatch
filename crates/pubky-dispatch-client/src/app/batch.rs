@@ -368,8 +368,13 @@ impl OpBatch {
     /// - **A kept batch writes a record or a claim that this one writes or has a condition
     ///   on.** Only the service gives the next version of a record (Dispatch spec 10.3), so
     ///   this batch can't build on that write yet: sent after it, it would be refused with
-    ///   `409 conflict`. While such a batch is still kept, the call fails with
-    ///   [`AppError::Ahead`] and keeps nothing of this one.
+    ///   `409 conflict`. If any batch is still kept once the oldest was sent, the call fails
+    ///   with [`AppError::Ahead`] and keeps nothing of this one, whichever batch that is.
+    ///   Build it again then: on that write, if it was applied.
+    ///
+    /// So build the batch right before the call. One built before another call applied a kept
+    /// batch it builds on is kept like any other, and refused in its turn
+    /// ([`super::AppEvent::BatchRefused`]).
     pub fn may_wait(mut self) -> Self {
         self.may_wait = true;
         self
@@ -609,7 +614,8 @@ impl App {
         // One that may wait is kept behind the batches from earlier calls at once, but not
         // behind one it would have to build on ([`OpBatch::may_wait`]).
         let may_wait = batch.waits();
-        let waits = may_wait && !self.builds_on_kept(&batch).await?;
+        let outdated = may_wait && self.builds_on_kept(&batch).await?;
+        let waits = may_wait && !outdated;
         // At most one batch kept from an earlier call goes first; with more kept, this
         // one is kept behind them, so the call sends at most two batches.
         let resent = if again || waits {
@@ -647,10 +653,10 @@ impl App {
             }
             Err(error) => return Err(error),
         };
-        if may_wait
-            && !waits
+        // It was built before the write it would have to build on, also when that one has just
+        // been applied: kept behind the others, it would be refused in its turn.
+        if outdated
             && let Some(error) = &behind
-            && self.builds_on_kept(&batch).await?
             && let Some(ahead) = self.kept_ahead().await?
         {
             return Err(AppError::Ahead {
