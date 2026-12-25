@@ -398,12 +398,13 @@ impl Service {
     /// delivery's rules checked at a serving account. Nothing is exported and nothing
     /// starts afresh: the account keeps its creation, state, sequence and chain, its cursors
     /// and the App IDs it keeps for good, which those the enrollments since the generation
-    /// began named join, also one `doc` lists (Dispatch wire 3.7). The sequence continues
-    /// under the new generation, whose items, proofs and heads are the new key's: the
-    /// delivery's own, and the checkpoint every page carries, signed again with the new key at
-    /// the generation of its own stub, so an app continuing from it verifies the kept stubs
-    /// after it (Dispatch wire 7.4.4, 10.5). The proofs kept from before stay, signed with the
-    /// outgoing key, which the version names for their generations.
+    /// began named join, also one `doc` still lists; one that `doc` lists and `held` doesn't
+    /// refuses it (Dispatch wire 3.3, 3.7). The sequence continues under the new generation,
+    /// whose items, proofs and heads are the new key's: the delivery's own, and the checkpoint
+    /// every page carries, signed again with the new key at the generation of its own stub, so
+    /// an app continuing from it verifies the kept stubs after it (Dispatch wire 7.4.4, 10.5).
+    /// The proofs kept from before stay, signed with the outgoing key, which the version names
+    /// for their generations.
     async fn change_key(
         &self,
         txn: &mut AccountTxn,
@@ -420,6 +421,14 @@ impl Service {
             return Err(temporary());
         }
         let held_revoked = txn.held_revoked_apps().await.map_err(|e| store_error(&e))?;
+        if crate::store::newly_listed(held, doc)
+            .iter()
+            .any(|app| held_revoked.contains(app))
+        {
+            return Err(ApiError::bad_request(
+                "3.3: apps lists an App ID the service revoked or saw depart",
+            ));
+        }
         txn.continue_sequence(doc.generation())
             .await
             .map_err(|e| store_error(&e))?;

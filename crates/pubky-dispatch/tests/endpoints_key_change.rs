@@ -1127,6 +1127,41 @@ async fn test_key_change_keeps_a_listed_app_the_enrollment_revoked_out() {
 }
 
 #[tokio::test]
+async fn test_key_change_lists_no_app_the_enrollment_revoked_anew() {
+    // The enrollment names an app the version held doesn't list. A key change that lists it is
+    // refused and changes nothing: only the start of a provider loss may (Dispatch wire 3.3).
+    // Without it the change is taken, and the App ID is kept for good.
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let revoked = [0x5a; 16];
+    assert!(before.listed_cert(&revoked).is_none());
+    let incoming = replay.change_service_key(Limits::default());
+    assert_eq!(
+        enroll_alice_again_revoking(&replay, 5, Some(vec![revoked]), at).await,
+        incoming
+    );
+    let listing = next_version(&before, |body| {
+        change_to_key(body, incoming, Some(outgoing));
+        body.apps.push(pubky_dispatch_core::records::ListedApp {
+            app_id: revoked,
+            cert: [9; 32],
+        });
+    });
+    let (refused, _) = deliver(&replay, listing, before.hash(), at).await;
+    assert_eq!(refused.status, 400);
+    assert_eq!(held(&replay).await.hash(), before.hash());
+    assert_eq!(count_for(&replay, KEPT_REASON, &revoked).await, 0);
+    let change = key_change(&before, incoming, Some(outgoing));
+    let (answer, _) = deliver(&replay, change, before.hash(), at).await;
+    ok(&answer);
+    assert_eq!(count_for(&replay, KEPT_REASON, &revoked).await, 1);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_key_change_removed_key_still_in_use_fails_safely() {
     // An earlier key removed while an account still names it: the store opens, the account
     // signs nothing and changes nothing, its signer's enrollment included, and once the
