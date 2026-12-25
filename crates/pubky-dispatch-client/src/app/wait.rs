@@ -301,7 +301,7 @@ impl App {
         if self.state.pause.is_some() {
             return Err(Woken::ReadLater);
         }
-        if self.reload
+        if self.needs_reload()
             || self
                 .client
                 .own_reads

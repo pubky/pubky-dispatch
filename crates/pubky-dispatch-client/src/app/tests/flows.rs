@@ -4635,7 +4635,7 @@ async fn test_app_backup_refuses_another_schema_or_bytes() {
 // Reading past held entries, duplicates on one page, effects refused for good
 
 /// A notice from alice's phone to `to`.
-fn notice(
+pub(super) fn notice(
     w: &World,
     phone: &App,
     to: [u8; 16],
