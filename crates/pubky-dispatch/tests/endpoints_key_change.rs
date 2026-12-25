@@ -1098,6 +1098,35 @@ async fn test_key_change_an_app_the_enrollment_revoked_keeps_its_reason_when_lis
 }
 
 #[tokio::test]
+async fn test_key_change_keeps_a_listed_app_the_enrollment_revoked_out() {
+    // The enrollment names the wallet, and the change still lists it: the change is taken, and
+    // from it the wallet, current until then, counts for nothing (Dispatch wire 3.3, 3.7).
+    let Some(mut replay) = replay().await else {
+        return;
+    };
+    let (outgoing, at) = serving(&replay).await;
+    let before = held(&replay).await;
+    let wallet = app_id_of("wallet");
+    assert!(before.listed_cert(&wallet).is_some());
+    let incoming = replay.change_service_key(Limits::default());
+    assert_eq!(
+        enroll_alice_again_revoking(&replay, 5, Some(vec![wallet]), at).await,
+        incoming
+    );
+    let (answer, _) = deliver(
+        &replay,
+        key_change(&before, incoming, Some(outgoing)),
+        before.hash(),
+        at,
+    )
+    .await;
+    ok(&answer);
+    assert_eq!(count_for(&replay, KEPT_REASON, &wallet).await, 1);
+    wallet_is_kept_out(&replay, 2, at).await;
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_key_change_removed_key_still_in_use_fails_safely() {
     // An earlier key removed while an account still names it: the store opens, the account
     // signs nothing and changes nothing, its signer's enrollment included, and once the

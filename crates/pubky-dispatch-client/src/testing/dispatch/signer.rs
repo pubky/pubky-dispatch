@@ -833,6 +833,13 @@ impl Inner {
                 kept.push(*id);
             }
         }
+        // The start of a provider loss isn't refused for an App ID that only an enrollment
+        // named (Dispatch wire 3.3).
+        if doc.generation() > self.doc.as_ref().map_or(0, IdentityDoc::generation)
+            && doc.body().recovery_from.and_then(|g| g.checked_add(1)) == Some(doc.generation())
+        {
+            kept.retain(|id| self.apps.get(id).is_some_and(|app| app.departed));
+        }
         if let Some(held) = &self.doc {
             for removed in &held.body().removed {
                 if !kept.contains(&removed.app_id) {
@@ -861,15 +868,17 @@ impl Inner {
                     "Dispatch wire 3.3: not a higher version than the one held",
                 )));
             }
-            let mut refused = kept.clone();
-            refused.extend(self.held_app_ids.iter().copied());
+            // It may list one that the version held still lists (Dispatch wire 3.3).
+            if let Some(held) = &self.doc {
+                kept.retain(|id| held.listed_cert(id).is_none());
+            }
             let fresh = AccountView {
                 held: None,
                 app_limit,
                 staged: false,
                 origin: &self.origin,
                 enrollment_key: None,
-                kept_app_ids: &refused,
+                kept_app_ids: &kept,
                 kept_proofs: KeptProofs::default(),
             };
             if let Err(refusal) = check_delivery(&fresh, &doc, None) {
@@ -888,7 +897,6 @@ impl Inner {
             if let Err(answer) = self.start_afresh(doc.generation()) {
                 return Ok(answer);
             }
-            kept = self.kept_app_ids.clone();
             started_afresh = true;
         }
         let (records, claim_entries) = self.kept_proof_keys();
@@ -923,20 +931,8 @@ impl Inner {
                     }
                     // A provider loss in place starts the account afresh, keeping only its
                     // service time and the App IDs to refuse (Dispatch spec 12.6 step 1, wire
-                    // 3.3); the App IDs held for this generation are refused from the start.
+                    // 3.3); those held for this generation are kept from the start.
                     Some(GenerationChange::ProviderLoss) => {
-                        if doc
-                            .body()
-                            .apps
-                            .iter()
-                            .any(|app| self.held_app_ids.contains(&app.app_id))
-                        {
-                            return Ok(bad(
-                                ErrorCode::BadRequest,
-                                "the document lists an App ID its enrollment revoked",
-                                json!(null),
-                            ));
-                        }
                         if let Err(answer) = self.start_afresh(doc.generation()) {
                             return Ok(answer);
                         }
@@ -1749,9 +1745,8 @@ mod tests {
     #[test]
     fn test_scripted_recovery_in_place_keeps_the_one_key_and_the_held_app_ids() {
         // As at the service: an enrollment at a serving account names the one key and holds
-        // the App IDs it names for the next generation, whose start refuses a document
-        // listing one and then keeps them; every enrollment's kept answer stays (Dispatch
-        // wire 3.3, 3.7).
+        // the App IDs it names for the next generation, whose start keeps them, also one its
+        // document lists; every enrollment's kept answer stays (Dispatch wire 3.3, 3.7).
         let identity = pubky_dispatch_core::keys::IdentityKey::from_secret([1; 32]);
         let dispatch = ScriptedDispatch::unenrolled_at(
             &identity,
@@ -1792,18 +1787,10 @@ mod tests {
         body.version = 2;
         body.generation = 2;
         body.recovery_from = Some(1);
-        // One listing an App ID held for the next generation is refused, as at the service.
-        let mut listing = body.clone();
-        listing.apps.push(pubky_dispatch_core::records::ListedApp {
+        body.apps.push(pubky_dispatch_core::records::ListedApp {
             app_id: [7; 16],
             cert: [8; 32],
         });
-        let listing = IdentityDoc::sign(&identity, listing).unwrap();
-        let delivery = json!({ "identity": listing.signed(), "prev": null }).to_string();
-        assert_eq!(
-            dispatch.lock().put_identity(delivery.as_bytes()).unwrap().0,
-            400
-        );
         {
             let mut inner = dispatch.lock();
             inner.uploads_per_app_per_hour = 7;
@@ -1826,6 +1813,10 @@ mod tests {
             dispatch.kept_app_ids().contains(&[7; 16]),
             "the App ID held for the generation is kept"
         );
+        let shown = dispatch.lock().apps_answer().1["apps"][0].clone();
+        assert_eq!(shown["app_id"], zbase32_encode(&[7; 16]));
+        assert_eq!(shown["current"], false);
+        assert!(shown["revoked_at"].is_string(), "{shown}");
         assert_eq!(
             dispatch.mark().map(|(g, _, _)| g),
             Some(2),

@@ -23,7 +23,8 @@ pub struct AccountView<'a> {
     /// where none starts in place (Dispatch wire 3.3, 3.7).
     pub enrollment_key: Option<[u8; 32]>,
     /// The App IDs the service revoked or saw depart, and those enrollments named, kept for
-    /// good.
+    /// good; at the start of a provider loss without those only enrollments named (Dispatch
+    /// wire 3.3).
     pub kept_app_ids: &'a [[u8; 16]],
     /// The kept proofs: each generation that some current record's or live claim's entry's
     /// kept proof names, with the key that verifies those proofs.

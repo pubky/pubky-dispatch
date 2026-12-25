@@ -20,7 +20,7 @@ use crate::{
         error::{ApiError, ErrorCode},
     },
     keys::ServiceSigner,
-    store::{AccountTxn, HeldIdentity, NewChainItem},
+    store::{AccountTxn, HeldIdentity, KeptReason, NewChainItem},
 };
 
 /// The copy a `409 stale_identity` to the signer carries: `{ "version", "generation",
@@ -96,6 +96,28 @@ impl AppliedIdentity {
     }
 }
 
+/// The App IDs that `doc` may list only where `held`, the version held, does (Dispatch wire
+/// 3.3): those the account keeps for good. The start of a provider loss may list one that only
+/// an enrollment named: a signer that lost its records builds it on a copy from before the
+/// removal, and `GET /apps` shows it the revocation only from that start on. The App ID stays
+/// kept, so the app is never current.
+async fn refused_app_ids(
+    txn: &mut AccountTxn,
+    held: Option<&IdentityDoc>,
+    doc: &IdentityDoc,
+) -> Result<Vec<[u8; 16]>, ApiError> {
+    let starts_loss = doc.generation() > held.map_or(0, IdentityDoc::generation)
+        && doc.body().recovery_from.and_then(|g| g.checked_add(1)) == Some(doc.generation());
+    Ok(txn
+        .kept_entries()
+        .await
+        .map_err(|e| store_error(&e))?
+        .into_iter()
+        .filter(|kept| !(starts_loss && kept.reason == KeptReason::Enrolled))
+        .map(|kept| kept.app_id)
+        .collect())
+}
+
 impl Service {
     /// `PUT /v1/{id}/identity`, from the signer (Dispatch wire 7.4.2), under the verdict
     /// `judged`; `afresh` where it is the start a failing or bounded account takes (Dispatch
@@ -128,7 +150,7 @@ impl Service {
         // The next generation in place names the key the service's enrollments answer, its
         // current key (Dispatch wire 3.3, 3.7).
         let next_key = self.current_key();
-        let kept_app_ids = txn.kept_app_ids().await.map_err(|e| store_error(&e))?;
+        let kept_app_ids = refused_app_ids(txn, held, &doc).await?;
         let app_limit = txn
             .announced_limits()
             .await
@@ -354,18 +376,12 @@ impl Service {
         if u64::try_from(doc.body().apps.len()).unwrap_or(u64::MAX) > app_limit {
             return Err(ApiError::bad_request("3.3: more apps than the app limit"));
         }
-        // It lists no App ID the enrollments since the generation began named, nor one the
-        // account keeps for good unless the version held still lists it: the new generation
-        // keeps them from its start (Dispatch wire 3.3, 3.7). The same goes for the version an
-        // account keeps of the lifetime it replaced (Dispatch account binding 3.1): the signer
-        // couldn't tell which app was refused, since `GET /apps` answers a notice until this
-        // start.
-        let kept = txn.kept_app_ids().await.map_err(|e| store_error(&e))?;
-        let held_revoked = txn.held_revoked_apps().await.map_err(|e| store_error(&e))?;
+        // The version held may be one the account keeps of the lifetime it replaced (Dispatch
+        // account binding 3.1).
+        let kept = refused_app_ids(txn, held, doc).await?;
         let listed = |app: &[u8; 16]| held.is_some_and(|held| held.listed_cert(app).is_some());
         if doc.body().apps.iter().any(|app| {
-            held_revoked.contains(&app.app_id)
-                || (kept.contains(&app.app_id) && !listed(&app.app_id))
+            (kept.contains(&app.app_id) && !listed(&app.app_id))
                 || held.is_some_and(|held| held.lists_removed(&app.app_id))
         }) {
             return Err(ApiError::bad_request(
@@ -382,12 +398,12 @@ impl Service {
     /// delivery's rules checked at a serving account. Nothing is exported and nothing
     /// starts afresh: the account keeps its creation, state, sequence and chain, its cursors
     /// and the App IDs it keeps for good, which those the enrollments since the generation
-    /// began named join (Dispatch wire 3.7). The sequence continues under the new
-    /// generation, whose items, proofs and heads are the new key's: the delivery's own, and
-    /// the checkpoint every page carries, signed again with the new key at the generation of
-    /// its own stub, so an app continuing from it verifies the kept stubs after it (Dispatch
-    /// wire 7.4.4, 10.5). The proofs kept from before stay, signed with the outgoing key, which the
-    /// version names for their generations.
+    /// began named join, also one `doc` lists (Dispatch wire 3.7). The sequence continues
+    /// under the new generation, whose items, proofs and heads are the new key's: the
+    /// delivery's own, and the checkpoint every page carries, signed again with the new key at
+    /// the generation of its own stub, so an app continuing from it verifies the kept stubs
+    /// after it (Dispatch wire 7.4.4, 10.5). The proofs kept from before stay, signed with the
+    /// outgoing key, which the version names for their generations.
     async fn change_key(
         &self,
         txn: &mut AccountTxn,
@@ -404,16 +420,6 @@ impl Service {
             return Err(temporary());
         }
         let held_revoked = txn.held_revoked_apps().await.map_err(|e| store_error(&e))?;
-        if doc
-            .body()
-            .apps
-            .iter()
-            .any(|app| held_revoked.contains(&app.app_id))
-        {
-            return Err(ApiError::bad_request(
-                "3.3: apps lists an App ID the service revoked or saw depart",
-            ));
-        }
         txn.continue_sequence(doc.generation())
             .await
             .map_err(|e| store_error(&e))?;
@@ -457,19 +463,6 @@ impl Service {
             || generation.checked_add(1) != Some(doc.generation())
         {
             return Err(temporary());
-        }
-        // It lists no App ID the enrollments since the generation began named: the new
-        // generation keeps them from its start, as a new account does (wire 3.7).
-        let held_revoked = txn.held_revoked_apps().await.map_err(|e| store_error(&e))?;
-        if doc
-            .body()
-            .apps
-            .iter()
-            .any(|app| held_revoked.contains(&app.app_id))
-        {
-            return Err(ApiError::bad_request(
-                "3.3: apps lists an App ID the service revoked or saw depart",
-            ));
         }
         let new_signer = self
             .keys

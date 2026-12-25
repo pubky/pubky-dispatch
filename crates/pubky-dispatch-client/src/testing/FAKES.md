@@ -351,9 +351,10 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   IDs, every enrollment's answer names the one key, and every later one changes nothing.
   As at the service, the same enrollment again gets its kept answer first, with no other
   effect. At a serving account, as at the service, the App IDs a new enrollment names are
-  held for the next generation, whose start refuses a document listing one and then keeps
-  them. Unlike the service, an enrollment's `identity_doc` isn't held, so the account starts
-  with no document and at the Dispatch's own generation, whatever the enrollment names. Its
+  held for the next generation, whose start keeps them, also one its document lists. Unlike
+  the service, an enrollment's `identity_doc` isn't held, so the account starts with no
+  document and at the Dispatch's own generation, whatever the enrollment names. Unlike at the
+  service, an App ID that one start kept so is refused in the document of a later start. Its
   errors, injected ones included, are signed with the one key, as at the service.
 - **`PUT /identity`** (Dispatch wire 3.3, 7.4.2), in `dispatch/signer.rs`: judged by the core's
   `check_delivery`, like the service, with the kept proofs taken from what it holds: each held
@@ -363,11 +364,10 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   at the service: the account takes its generation, and its chain starts with the `recovery`
   transition, unless the Dispatch was made `recovering`, which chained it already. The next
   generation naming this Dispatch's key with `recovery_from` is a provider loss in place,
-  refused with `400` when it lists an App ID held for that generation, and so is the start
-  above both the held document's and the mark's generation that a failing or bounded
-  account takes, exempt from the compare-and-swap but at a higher version than the one held
-  (`409 stale_identity` with that copy otherwise): the account starts afresh, keeping its
-  creation time, its mark store, its service time, its enrollments and the App IDs
+  and so is the start above both the held document's and the mark's generation that a failing
+  or bounded account takes, exempt from the compare-and-swap but at a higher version than the
+  one held (`409 stale_identity` with that copy otherwise): the account starts afresh, keeping
+  its creation time, its mark store, its service time, its enrollments and the App IDs
   to refuse, those held for the generation among them, and, as the service does, its upload
   limits, its hourly upload counts, the directory's `apps_version` and
   `directory_version`, which go on counting, and what a test set of its configuration (the

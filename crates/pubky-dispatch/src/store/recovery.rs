@@ -96,27 +96,6 @@ impl super::Store {
     }
 }
 
-/// Hold `apps`, an enrollment's `revoked_apps`, at account `id` until a delivery starts the next
-/// generation (Dispatch wire 3.7).
-pub(super) async fn hold(
-    conn: &mut sqlx::PgConnection,
-    id: &str,
-    apps: &[[u8; 16]],
-) -> Result<(), StoreError> {
-    for app in apps {
-        sqlx::query(
-            "INSERT INTO held_revoked_apps (account_id, app_id) VALUES ($1, $2) \
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(id)
-        .bind(app.as_slice())
-        .execute(&mut *conn)
-        .await
-        .map_err(StoreError::from_db)?;
-    }
-    Ok(())
-}
-
 impl AccountTxn {
     /// The recovery the sequence the account serves began with, if it began with one: it
     /// lasts through the generations a key change in place continues the sequence into, and a
@@ -239,7 +218,18 @@ impl AccountTxn {
     /// delivery starts the next generation (Dispatch wire 3.7).
     pub async fn hold_revoked_apps(&mut self, apps: &[[u8; 16]]) -> Result<(), StoreError> {
         let id = self.head().id.clone();
-        hold(self.conn(), &id, apps).await
+        for app in apps {
+            sqlx::query(
+                "INSERT INTO held_revoked_apps (account_id, app_id) VALUES ($1, $2) \
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&id)
+            .bind(app.as_slice())
+            .execute(self.conn())
+            .await
+            .map_err(StoreError::from_db)?;
+        }
+        Ok(())
     }
 
     /// Join the App IDs held for the next generation to the account's tombstones, dated
