@@ -1,10 +1,13 @@
 //! Handing the identity over to another signer, aborting it, and taking it back: the old
 //! signer's side (Dispatch spec 12.8; Dispatch wire 3.12, 7.4.17).
 //!
-//! On the user's confirmation, the old signer seals its records, the identity secret in them,
-//! to the certified bundle key of an app its newest `identity.json` lists and the Dispatch shows
-//! current with a certificate that hasn't expired, and stores the hand-over at the Dispatch
-//! (`PUT /handover`), again only while the Dispatch still holds the version handed over. It
+//! The new signer's app request asks for the hand-over: it names the one-time key the hand-over
+//! is sealed to (Dispatch wire 3.9). On the user's confirmation, the old signer seals its
+//! records, the identity secret in them, to that key, never to a key of the app, and stores the
+//! hand-over at the Dispatch (`PUT /handover`), again only while the Dispatch still holds the
+//! version handed over. The app must be one its newest `identity.json` lists, with exactly the
+//! keys the request names, and the Dispatch shows current with a certificate that hasn't
+//! expired: an app that isn't listed is approved first, as any app. The old signer
 //! hands over only the newest version the Dispatch accepted from it, with no closing delivery
 //! owed. From then on it signs nothing for the identity but an abort or a take-back: the
 //! signing gate refuses every routine step ([`crate::Refusal::HandingOver`]), the routine run
@@ -51,8 +54,9 @@
 use pubky_dispatch_client::ClientError;
 use pubky_dispatch_client::client::answers::StoredHandover;
 use pubky_dispatch_core::records::{
-    AppCert, IdentityDoc, SIGNER_BACKUP_PATH, abort_body, succeeded,
+    AppCert, AppRequest, AppRequestStep, IdentityDoc, SIGNER_BACKUP_PATH, abort_body, succeeded,
 };
+use pubky_dispatch_core::sig::SignedDoc;
 
 use super::revocation::UserConfirmed;
 use super::{Signer, gate};
@@ -78,24 +82,43 @@ pub enum AbortOutcome {
 }
 
 impl Signer {
-    /// Hand the identity over to the app `to_app` (Dispatch spec 12.8, Dispatch wire 3.12): seal
-    /// the records with the identity secret to its certified bundle key, commit the hand-over,
-    /// and store it at the Dispatch. From then on this install signs nothing for the identity
-    /// but the abort ([`Signer::abort_hand_over`]). [`Signer::resume`] sends it again until the
-    /// Dispatch answers, and finds when the hand-over has taken effect.
+    /// Hand the identity over to the app whose app request is `request` (Dispatch spec 12.8,
+    /// Dispatch wire 3.12): seal the records with the identity secret to the one-time key the
+    /// request names, commit the hand-over, and store it at the Dispatch. From then on this
+    /// install signs nothing for the identity but the abort ([`Signer::abort_hand_over`]).
+    /// [`Signer::resume`] sends it again until the Dispatch answers, and finds when the
+    /// hand-over has taken effect.
+    ///
+    /// The request is the one the user was shown ([`super::AppReview::hand_over_request`]). An
+    /// app that isn't listed yet is approved with it first, and joins.
     ///
     /// The user's prompts, before the hand-over and after it, are the host's.
     ///
     /// # Errors
     ///
-    /// As [`Signer::set_record_max_age`] before anything is sealed; [`Refusal::ClosingOwed`]
+    /// [`Refusal::AppRequest`] for a request that doesn't verify, at
+    /// [`AppRequestStep::Request`], or that names other keys than the app is listed with, at
+    /// [`AppRequestStep::ListedKeys`]; [`Refusal::NoHandOverAsked`] for one that names no
+    /// one-time key; as [`Signer::set_record_max_age`] before anything is sealed;
+    /// [`Refusal::ClosingOwed`]
     /// while a reduction's closing delivery is owed; [`Refusal::RevocationOwed`] while a
     /// revocation's version isn't delivered, or an earlier time the user picked to distrust a
     /// removed app from isn't in a version yet; [`Refusal::NotListed`] when the newest
     /// version doesn't list the app; [`Refusal::TargetNotCurrent`] when the Dispatch doesn't
     /// show it current, or it is being revoked; then the Dispatch's error, the hand-over kept
     /// and sent again by [`Signer::resume`].
-    pub async fn hand_over_to(&mut self, to_app: [u8; 16], confirmed: UserConfirmed) -> Result<()> {
+    pub async fn hand_over_to(
+        &mut self,
+        request: &SignedDoc,
+        confirmed: UserConfirmed,
+    ) -> Result<()> {
+        let refused = |step, reason| Refusal::AppRequest { step, reason };
+        let request = AppRequest::verify(request)
+            .map_err(|error| refused(AppRequestStep::Request, error.to_string()))?;
+        if request.body().handover_key.is_none() {
+            return Err(Refusal::NoHandOverAsked.into());
+        }
+        let to_app = request.body().app_id;
         // The apps are judged on the answer whose copy confirmed the Dispatch: no copy is read
         // that isn't judged (Dispatch spec 4.3).
         let answer = self.ready_at_dispatch().await?.answer;
@@ -164,6 +187,13 @@ impl Signer {
                 .ok_or(SignerError::Records(RecordsFault::Invariant(
                     "the target's certificate isn't held",
                 )))?;
+        if !request.has_keys_of(cert) {
+            return Err(refused(
+                AppRequestStep::ListedKeys,
+                "Dispatch wire 3.12: the app is listed with other keys than the request's".into(),
+            )
+            .into());
+        }
         let account = self.newest_account()?;
         account.check_document(&doc)?;
         // The new signer signs the version handed over plus 1, and an abort plus 2 (Dispatch
@@ -178,7 +208,7 @@ impl Signer {
             if self.state.newest_doc()?.map(|n| n.hash()) != Some(again.hash()) {
                 return Err(Refusal::FlowInProgress.into());
             }
-            return Box::pin(self.hand_over_to(to_app, confirmed)).await;
+            return Box::pin(self.hand_over_to(request.signed(), confirmed)).await;
         }
         let limits = account.limits;
         // Every App ID revoked, those a recovery held apart included (Dispatch wire 3.12).
@@ -192,7 +222,7 @@ impl Signer {
                 &issued,
                 limits,
                 &self.state.bundle_parts,
-                cert,
+                &request,
                 &confirmed,
             )?
         };

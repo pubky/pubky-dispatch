@@ -7,7 +7,7 @@ use serde_json::Map;
 
 use super::*;
 use crate::app::{
-    AppBackup, LeaveMode, OutgoingMessage, PeerAnswer, PeerAsk, PeerWork, ReplyGrantOnRelease,
+    AppBackup, LeaveMode, OutgoingMessage, PeerWork, ReplyGrantOnRelease, StepAnswer, StepAsk,
     WaitingCalls,
 };
 
@@ -68,7 +68,7 @@ fn futures_are_send(
     assert_send(&App::restore(env, protocol, AppConfig::default(), backup));
 }
 
-fn peer_futures_are_send(app: &mut App, work: &PeerWork, ask: PeerAsk, answer: PeerAnswer) {
+fn peer_futures_are_send(app: &mut App, work: &PeerWork, ask: StepAsk, answer: StepAnswer) {
     assert_send(&app.flush_outbox_apart());
     assert_send(&app.flush_message_apart(""));
     assert_send(&app.peer_step(work, Some(answer)));
@@ -110,5 +110,5 @@ fn test_send_futures_of_the_app_that_are_sync_stay_sync() {
 fn test_send_futures_of_the_app_are_send() {
     let _ = futures_are_send
         as fn(&mut App, AppEnv, Arc<dyn Protocol>, &AppBackup, JoinRequest, &MessagePlaintext);
-    let _ = peer_futures_are_send as fn(&mut App, &PeerWork, PeerAsk, PeerAnswer);
+    let _ = peer_futures_are_send as fn(&mut App, &PeerWork, StepAsk, StepAnswer);
 }

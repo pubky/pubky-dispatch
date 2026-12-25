@@ -11,8 +11,10 @@ use std::time::Duration;
 use pubky_dispatch_client::app::App;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::TestIdentity;
+use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
-    AbortOutcome, ReceivingApp, Refusal, Signer, SignerError, SignerStatus, UserConfirmed,
+    AbortOutcome, HandoverKeyVault, ReceivingApp, Refusal, Signer, SignerError, SignerStatus,
+    UserConfirmed, new_handover_key,
 };
 use serde_json::{Value, json};
 
@@ -20,6 +22,7 @@ use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
 use super::messaging::joined;
 use super::{ORIGIN, STEP_MS};
+use crate::parties::Asking;
 use crate::{FlowResult, World};
 
 /// How a signer's call ended, for the trace: nothing of an error but its kinds.
@@ -54,15 +57,29 @@ fn receiving(
     })
 }
 
+/// The one-time key the install of the app `name` asks for the hand-over with, in its vault,
+/// and the app request that names it.
+fn asked(
+    world: &World,
+    identity: &TestIdentity,
+    name: &str,
+) -> Result<(Arc<dyn HandoverKeyVault>, SignedDoc), Box<dyn std::error::Error>> {
+    let vault = world.empty_handover_vault();
+    let key = new_handover_key(vault.as_ref())?;
+    let asking = Asking::for_hand_over(world.app_keys(identity, name)?, key)?;
+    Ok((vault, asking.request.signed().clone()))
+}
+
 /// The signer hands the identity over to the install of one of its apps. The first try's
-/// answer is lost, so the hand-over is stored twice. The new install fetches it as that
-/// app, takes the identity over with its first `identity.json` version, and the Dispatch
-/// drops the stored hand-over. The old install then finds itself succeeded; the new one
-/// runs what is due, and the app follows its feed.
+/// answer is lost, so the hand-over is stored twice. That app rotates its receive key while
+/// it waits. The new install fetches the hand-over as that app, takes the identity over with
+/// its first `identity.json` version, and the Dispatch drops the stored hand-over. The old
+/// install then finds itself succeeded; the new one runs what is due, and the app follows its
+/// feed.
 ///
-/// Calls: `PUT /v1/{id}/handover` (twice, the same hand-over), `GET /v1/{id}/handover` by
-/// the target app, `PUT /v1/{id}/identity` by the new install, and the old install's reads
-/// after it.
+/// Calls: `PUT /v1/{id}/handover` (twice, the same hand-over), the target app's `POST
+/// /v1/{id}/ops` (`receive_key.put`), its `GET /v1/{id}/handover`, `PUT /v1/{id}/identity` by
+/// the new install, and the old install's reads after it.
 ///
 /// # Errors
 ///
@@ -74,9 +91,10 @@ pub async fn hand_over(world: &World) -> FlowResult {
     let (mut wallet, _) = joined(world, &alice, &mut old, "wallet").await?;
     let (mut phone, _) = joined(world, &alice, &mut old, "phone").await?;
 
+    let (one_time, request) = asked(world, &alice, "wallet")?;
     world.lose_answer("PUT", "/handover");
     let lost = old
-        .hand_over_to(wallet.app_id(), UserConfirmed::shown_and_confirmed())
+        .hand_over_to(&request, UserConfirmed::shown_and_confirmed())
         .await;
     world.outcome(
         "the hand-over was stored, and the answer lost",
@@ -90,11 +108,16 @@ pub async fn hand_over(world: &World) -> FlowResult {
     );
     world.advance_ms(STEP_MS);
 
+    // The wallet registers another receive key meanwhile: the hand-over is sealed to none.
+    let rotated = wallet.rotate().await?;
+    world.outcome("the wallet rotated its receive key", &json!(rotated));
+    world.advance_ms(STEP_MS);
+
     // The new install, with the wallet's keys and an empty vault, takes the identity over.
     let app = receiving(world, &alice, "wallet", &wallet)?;
     let vault = world.empty_vault();
     let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
-    let mut new = Signer::receive_hand_over(env, &app, vault).await?;
+    let mut new = Signer::receive_hand_over(env, &app, one_time, vault).await?;
     world.outcome("the new install took the identity over", &status(&new)?);
     world.advance_ms(STEP_MS);
 
@@ -136,7 +159,8 @@ pub async fn hand_over_aborted(world: &World) -> FlowResult {
     let mut old = enroll(world, &alice, ORIGIN).await?;
     let (mut wallet, _) = joined(world, &alice, &mut old, "wallet").await?;
 
-    old.hand_over_to(wallet.app_id(), UserConfirmed::shown_and_confirmed())
+    let (one_time, request) = asked(world, &alice, "wallet")?;
+    old.hand_over_to(&request, UserConfirmed::shown_and_confirmed())
         .await?;
     world.outcome("the hand-over was stored", &status(&old)?);
     world.advance_ms(STEP_MS);
@@ -160,7 +184,7 @@ pub async fn hand_over_aborted(world: &World) -> FlowResult {
     // An install that tries to take over now finds no hand-over stored.
     let app = receiving(world, &alice, "wallet", &wallet)?;
     let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
-    let late = Signer::receive_hand_over(env, &app, world.empty_vault()).await;
+    let late = Signer::receive_hand_over(env, &app, one_time, world.empty_vault()).await;
     world.outcome("a take-over after the abort", &ended(&late.map(|_| ())));
     world.advance_ms(STEP_MS);
 
@@ -214,7 +238,8 @@ pub async fn hand_over_abort_late(world: &World) -> FlowResult {
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut old = enroll(world, &alice, ORIGIN).await?;
     let (wallet, _) = joined(world, &alice, &mut old, "wallet").await?;
-    old.hand_over_to(wallet.app_id(), UserConfirmed::shown_and_confirmed())
+    let (one_time, request) = asked(world, &alice, "wallet")?;
+    old.hand_over_to(&request, UserConfirmed::shown_and_confirmed())
         .await?;
     world.outcome("the hand-over was stored", &status(&old)?);
     world.advance_ms(STEP_MS);
@@ -228,7 +253,7 @@ pub async fn hand_over_abort_late(world: &World) -> FlowResult {
         while world.held_back_now() == 0 {
             tokio::task::yield_now().await;
         }
-        let new = Signer::receive_hand_over(env, &app, world.empty_vault()).await;
+        let new = Signer::receive_hand_over(env, &app, one_time, world.empty_vault()).await;
         world.let_go();
         new
     };
@@ -286,7 +311,8 @@ pub async fn hand_over_take_over_late(world: &World) -> FlowResult {
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut old = enroll(world, &alice, ORIGIN).await?;
     let (wallet, _) = joined(world, &alice, &mut old, "wallet").await?;
-    old.hand_over_to(wallet.app_id(), UserConfirmed::shown_and_confirmed())
+    let (one_time, request) = asked(world, &alice, "wallet")?;
+    old.hand_over_to(&request, UserConfirmed::shown_and_confirmed())
         .await?;
     world.outcome("the hand-over was stored", &status(&old)?);
     world.advance_ms(STEP_MS);
@@ -294,7 +320,7 @@ pub async fn hand_over_take_over_late(world: &World) -> FlowResult {
     let app = receiving(world, &alice, "wallet", &wallet)?;
     let env = world.signer_env(&alice, Arc::new(MemoryStore::new()))?;
     world.hold_back_next("PUT", "/identity");
-    let take_over = Signer::receive_hand_over(env, &app, world.empty_vault());
+    let take_over = Signer::receive_hand_over(env, &app, one_time, world.empty_vault());
     let abort = async {
         // Once the take-over's delivery is on its way and held.
         while world.held_back_now() == 0 {

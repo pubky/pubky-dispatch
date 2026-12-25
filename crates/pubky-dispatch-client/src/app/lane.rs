@@ -34,7 +34,7 @@ use pubky_dispatch_core::records::IdentityDoc;
 
 use super::directory::{Address, DirectoryRead, HandedOver};
 use super::identity;
-use super::peer::{IdentityAnswer, PEERS_ASKED_AT_ONCE, PeerAsk, read_of};
+use super::peer::{PEERS_ASKED_AT_ONCE, PeerAnswer, StepAsk};
 use super::send::{Appended, Place, Trying, diagnostic, is_local};
 use super::state::SourceReads;
 use super::{App, AppError, Refusal, ServiceTimeSample};
@@ -92,7 +92,7 @@ impl LaneRequest {
 /// What a request of a lane came to.
 pub(super) enum LaneAnswer {
     /// The counterparty's `identity.json`, by a read whoever else wants it shares.
-    Identity(Box<IdentityAnswer>),
+    Identity(Box<PeerAnswer>),
     /// The own `identity.json`, delivered to its Dispatch.
     HandedOver(Box<HandedOver>),
     /// Its directory.
@@ -368,7 +368,7 @@ pub(super) enum Step {
 impl App {
     /// The first request of a new lane to `to`; `None` when nothing is left to ask, or its lane
     /// is open already.
-    pub(super) async fn open_lane(&mut self, to: &[u8; 32]) -> Result<Option<PeerAsk>, AppError> {
+    pub(super) async fn open_lane(&mut self, to: &[u8; 32]) -> Result<Option<StepAsk>, AppError> {
         let now = self.now();
         match self.lanes.open(to, now) {
             Some(lane) => self.lane_turn(Box::new(lane), LaneAnswer::Nothing).await,
@@ -383,7 +383,7 @@ impl App {
         &mut self,
         mut lane: Box<Lane>,
         answer: LaneAnswer,
-    ) -> Result<Option<PeerAsk>, AppError> {
+    ) -> Result<Option<StepAsk>, AppError> {
         if self.lanes.entry(&lane).is_none() {
             return Ok(None);
         }
@@ -398,7 +398,7 @@ impl App {
             if let Some(open) = self.lanes.entry(&lane) {
                 open.out = out;
             }
-            return Ok(Some(PeerAsk::of_lane(lane, request)));
+            return Ok(Some(StepAsk::of_lane(lane, request)));
         }
         self.lanes.close(&lane.to);
         step.map(|_| None)
@@ -473,14 +473,15 @@ impl App {
         let taken = match answer {
             LaneAnswer::Nothing => return Ok(None),
             LaneAnswer::Identity(answer) => {
+                let answer = answer.identity()?;
                 let read = SourceReads {
-                    homeserver_ms: Some(answer.read.began.at_ms),
+                    homeserver_ms: Some(answer.began.at_ms),
                     dispatch_ms: None,
                 };
                 if let Some(open) = self.lanes.entry(lane) {
-                    open.read = Some((read, answer.read.copy.is_none()));
+                    open.read = Some((read, answer.copy.is_none()));
                 }
-                self.take_identity(&answer.read).await
+                self.take_identity(answer).await
             }
             // Also from an equivocating counterparty: nothing more is asked of it for this, and its
             // Dispatch may show that the own document was signed twice at one version.
@@ -584,7 +585,7 @@ impl App {
     /// The read of `to`'s `identity.json`, for its lane.
     pub(super) fn ask_lane_doc(&mut self, to: &[u8; 32]) -> LaneRequest {
         let read = self.ask_identity(to);
-        LaneRequest::apart(async move { LaneAnswer::Identity(read_of(read).await) })
+        LaneRequest::apart(async move { LaneAnswer::Identity(Box::new(read.ask().await)) })
     }
 
     /// A request of a lane to its counterparty's Dispatch `at`: `start` makes the call, and

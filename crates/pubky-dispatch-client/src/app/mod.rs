@@ -105,7 +105,10 @@ pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordEx
 pub use parked::{ParkedMessage, ParkedSummary};
 pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
-pub use peer::{PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, drive_peers};
+pub use peer::{
+    FileRead, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, StepAnswer, StepAsk,
+    drive_peers,
+};
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
     FeedPosition, LOCAL_WRITE_OVERHEAD_BYTES, LocalWrite, MAX_CLAIM_READS, MAX_LOSS_REPLY_PEERS,
@@ -150,8 +153,8 @@ pub use claims::{
 };
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{
-    DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, IdentityLookup, Initiator,
-    MayAct, PEER_DELIVERY_MS, PeerIdentity,
+    DispatchAnswer, DispatchCopy, HomeserverCopy, IdentityLookup, Initiator, MayAct,
+    PEER_DELIVERY_MS, PeerIdentity,
 };
 pub use records::{
     Collection, CollectionListed, CurrentCollection, FlaggedWrite, KeptOp, KeptReason,
@@ -446,8 +449,9 @@ impl std::fmt::Debug for DeviceKeys {
 }
 
 /// An app's backup (Dispatch spec 12.4), as the app's own backup scheme stores it, encrypted
-/// under a key the app or its user holds. It holds the signing key: apps should keep it out
-/// of routine backups or encrypt it apart (Dispatch spec 12.4). Its `Debug` shows no key.
+/// under a key the app or its user holds. It holds the signing key, so whoever opens it can act
+/// as the app until the app is revoked: the app keeps the key that opens it apart from it
+/// (Dispatch spec 12.4). Its `Debug` shows no key.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AppBackup {
     #[serde(deserialize_with = "AppBackup::read_version")]
@@ -1021,6 +1025,10 @@ pub struct App {
     /// taken into its report. In memory only.
     held_cursor_read: Option<HeldCursor>,
     last_collection_read: Option<Arc<feed::ReadCoverage>>,
+    /// The answer of the app's own list read ([`App::allow_list`]) whose gap no read has told
+    /// yet ([`App::take_own_lists`]). In memory only: an app loaded again reads the lists
+    /// for the gap.
+    own_lists: Option<admission::OwnLists>,
     /// Which local certificate a checked own directory establishes at one signed service head.
     record_page_reader: Option<records::PageReader>,
     /// The sequence and highest held cursor reported ahead with
@@ -1428,6 +1436,7 @@ impl App {
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
+                own_lists: None,
                 record_page_reader: None,
                 held_ahead_told: None,
                 listed_before_items: false,
@@ -1648,6 +1657,7 @@ impl App {
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
+                own_lists: None,
                 record_page_reader: None,
                 held_ahead_told: None,
                 listed_before_items: false,
@@ -3661,6 +3671,7 @@ impl App {
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
+                own_lists: None,
                 record_page_reader: None,
                 held_ahead_told: None,
                 listed_before_items: false,

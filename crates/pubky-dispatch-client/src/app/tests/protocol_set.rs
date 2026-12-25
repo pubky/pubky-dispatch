@@ -5,6 +5,7 @@
 mod callback_batches;
 mod current_inputs;
 mod gap_completion;
+mod own_lists;
 mod ownership;
 mod record_members;
 mod renewal_member;

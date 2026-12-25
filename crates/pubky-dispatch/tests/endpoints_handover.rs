@@ -16,10 +16,15 @@ mod support;
 use pubky_dispatch::http::{DispatchResponse, Handler};
 use pubky_dispatch_core::{
     enc::b64,
+    envelope::{self, Recipient},
     http::{IdentityDelivery, header},
-    keys::{AppKeys, IdentityKey},
+    keys::{AppKeys, HandoverKey, IdentityKey},
+    labels,
     ops::{OpKind, OpsRequest, sign_batch},
-    records::{AppCert, IdentityDoc, Limits, SignerHandover, SignerRecords},
+    records::{
+        AppCert, AppRequest, AppRequestBody, AuthRequest, IdentityDoc, Limits, SignerHandover,
+        SignerRecords, app_record_path,
+    },
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
@@ -114,15 +119,22 @@ fn identity_key() -> IdentityKey {
     IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]))
 }
 
+/// The keys of alice's app `name`.
+fn app_keys(name: &str) -> AppKeys {
+    let keys = vectors("keys.json");
+    let me = app(&keys, name);
+    AppKeys::from_secrets(
+        hex32(&me["signing_secret_hex"]),
+        hex32(&me["bundle_secret_hex"]),
+    )
+}
+
 /// A batch of `ops` from alice's app `name`, signed with its keys, at `at`.
 async fn app_ops(replay: &Replay, name: &str, ops: Vec<OpKind>, batch: u8, at: &str) {
     let keys = vectors("keys.json");
     let me = app(&keys, name);
     let signed = sign_batch(
-        &AppKeys::from_secrets(
-            hex32(&me["signing_secret_hex"]),
-            hex32(&me["bundle_secret_hex"]),
-        ),
+        &app_keys(name),
         &hex32(&alice(&keys)["public_hex"]),
         Some(
             pubky_dispatch_core::enc::app_id_decode(me["app_id"].as_str().expect("id"))
@@ -238,6 +250,20 @@ fn phone_body() -> Vec<u8> {
         .expect("b64")
 }
 
+/// The executor's app request for a hand-over, naming a fresh one-time key.
+fn executor_request() -> AppRequest {
+    let keys = app_keys("executor");
+    let auth = AuthRequest {
+        client_id: "executor.example".into(),
+        client_key: [1; 32],
+        caps: format!("{}:rw", app_record_path(&keys.app_id_bytes())),
+        secret: [2; 32],
+    };
+    let mut body = AppRequestBody::new(&keys, vec!["tasks".into()], &auth);
+    body.handover_key = Some(HandoverKey::generate().expect("key").public());
+    AppRequest::sign(&keys, body).expect("request")
+}
+
 /// A hand-over of alice's records, version 3, to the executor.
 async fn executor_body(replay: &Replay) -> Vec<u8> {
     let created = replay
@@ -259,7 +285,6 @@ async fn executor_body(replay: &Replay) -> Vec<u8> {
     .iter()
     .map(|name| AppCert::verify(&document(name), &alice).expect("certificate"))
     .collect();
-    let executor = certs[2].clone();
     let records = SignerRecords::new(
         IdentityKey::from_secret(key.secret_bytes()),
         doc,
@@ -271,40 +296,42 @@ async fn executor_body(replay: &Replay) -> Vec<u8> {
         None,
     )
     .expect("records");
-    let handover = SignerHandover::seal(&key, &executor, &records).expect("sealed");
+    let request = executor_request();
+    let handover = SignerHandover::seal(&key, &request, &records).expect("sealed");
     json!({
-        "app_id": pubky_dispatch_core::enc::zbase32_encode(&executor.app_id()),
+        "app_id": pubky_dispatch_core::enc::zbase32_encode(&request.body().app_id),
         "handover": handover,
     })
     .to_string()
     .into_bytes()
 }
 
-/// A hand-over signed for the phone, sealed to the executor's certified bundle key.
-fn sealed_to_the_executor() -> Vec<u8> {
-    let alice = identity_key().public();
-    let executor = AppCert::verify(&document("executor certificate"), &alice).expect("certificate");
+/// A hand-over signed for the phone, one envelope for each of `sealed_to`, sealed to the
+/// keys it names.
+fn phone_body_sealed_to(sealed_to: &[&[[u8; 32]]]) -> Vec<u8> {
+    let key = identity_key();
+    let alice = key.public();
     let phone = pubky_dispatch_core::enc::app_id_decode(
         app(&vectors("keys.json"), "phone")["app_id"]
             .as_str()
             .expect("id"),
     )
     .expect("id");
-    let handover = SignerHandover::seal_parts_with(
-        &identity_key(),
-        &phone,
-        &executor.bundle_key(),
-        &[b"a part"],
-        &[pubky_dispatch_core::envelope::FixedRandomness {
-            content_key: [1; 32],
-            nonce: [2; 24],
-            ikm_e: [3; 32],
-        }],
-    )
-    .expect("sealed");
+    let part = envelope::frame(b"a part").expect("frame");
+    let envelopes: Vec<Vec<u8>> = sealed_to
+        .iter()
+        .map(|keys| {
+            let recipients: Vec<Recipient> = keys.iter().copied().map(Recipient::new).collect();
+            envelope::seal(&alice, &recipients, &part, false).expect("sealed")
+        })
+        .collect();
+    let count = u32::try_from(envelopes.len()).expect("count").to_be_bytes();
+    let mut fields: Vec<&[u8]> = vec![&alice, &phone, &count];
+    fields.extend(envelopes.iter().map(Vec::as_slice));
+    let sig = key.sign(labels::sig::SIGNER_HANDOVER, &fields);
     json!({
         "app_id": pubky_dispatch_core::enc::zbase32_encode(&phone),
-        "handover": handover,
+        "handover": SignerHandover::from_parts(envelopes, sig),
     })
     .to_string()
     .into_bytes()
@@ -544,8 +571,9 @@ async fn test_handover_expired_target_is_stored_but_not_served_to_it() {
 #[tokio::test]
 async fn test_handover_checks_the_form_and_the_signature() {
     // Without opening anything: unknown members, the count, each envelope's one recipient,
-    // the target's certified bundle key, and the identity key's signature over the target,
-    // the count and the bytes (Dispatch wire 7.4.17, 3.12). Nothing is kept for any of them.
+    // the same in all and never the target's certified bundle key, and the identity key's
+    // signature over the target, the count and the bytes (Dispatch wire 7.4.17, 3.12). Nothing
+    // is kept for any of them.
     let Some(replay) = replay().await else { return };
     alice_with_three_apps(&replay).await;
     let good: Value = serde_json::from_slice(&phone_body()).expect("json");
@@ -554,6 +582,9 @@ async fn test_handover_checks_the_form_and_the_signature() {
         change(&mut value);
         value.to_string().into_bytes()
     };
+    let bundle_key = app_keys("phone").bundle_public();
+    let one_time = || HandoverKey::generate().expect("key").public();
+    let (first, second) = (one_time(), one_time());
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("an unknown member", with(&|v| v["x"] = json!(1))),
         (
@@ -592,11 +623,22 @@ async fn test_handover_checks_the_form_and_the_signature() {
                 v["handover"]["envelopes"] = json!(vec![first; 129]);
             }),
         ),
-        // Signed for the phone, but sealed to the executor's bundle key: only the kid
-        // check refuses it.
+        // Signed for the phone: only the check of the recipients refuses these.
         (
-            "sealed to another app's bundle key",
-            sealed_to_the_executor(),
+            "sealed to the phone's certified bundle key",
+            phone_body_sealed_to(&[&[bundle_key]]),
+        ),
+        (
+            "one part sealed to the phone's certified bundle key",
+            phone_body_sealed_to(&[&[first], &[bundle_key]]),
+        ),
+        (
+            "an envelope for two recipients",
+            phone_body_sealed_to(&[&[first, second]]),
+        ),
+        (
+            "envelopes for different recipients",
+            phone_body_sealed_to(&[&[first], &[second]]),
         ),
     ];
     for (case, body) in cases {
@@ -607,6 +649,14 @@ async fn test_handover_checks_the_form_and_the_signature() {
     assert_eq!(
         code_of(&get(&replay, "signer").await),
         (404, json!("not_found"))
+    );
+    // The same recipient in every envelope is taken.
+    let taken = put(&replay, phone_body_sealed_to(&[&[first], &[first]])).await;
+    assert_eq!(
+        taken.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&taken.body)
     );
     replay.db.drop_database().await.expect("drop");
 }

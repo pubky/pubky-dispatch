@@ -22,8 +22,8 @@ use crate::app::peer::StoredTurn;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
     Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, MAX_UNVERIFIED_AGE_MS,
-    PARKED_RETRIES_PER_READ, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerWork, ReceiveReport,
-    SENDER_REREAD_MS, Woken, drive_peers,
+    PARKED_RETRIES_PER_READ, PEERS_ASKED_AT_ONCE, PeerWork, ReceiveReport, SENDER_REREAD_MS,
+    StepAnswer, StepAsk, Woken, drive_peers,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::{DISPATCH_ORIGIN, Fault, Retention};
@@ -114,7 +114,7 @@ async fn latent_app(s: &Setup) -> (App, Arc<Latent>) {
 }
 
 /// The work for `sender`, and its ask.
-async fn ask_of(app: &mut App, sender: &Sender) -> (PeerWork, PeerAsk) {
+async fn ask_of(app: &mut App, sender: &Sender) -> (PeerWork, StepAsk) {
     let due = app.work_due();
     let work = due.iter().find(|work| work.contact() == sender.pubky());
     let work = work.expect("the sender is awaited").clone();
@@ -124,7 +124,7 @@ async fn ask_of(app: &mut App, sender: &Sender) -> (PeerWork, PeerAsk) {
 }
 
 /// The lane of a message to `contact`, and its first ask.
-async fn lane_of(s: &Setup, app: &mut App, contact: &Sender) -> (PeerWork, PeerAsk) {
+async fn lane_of(s: &Setup, app: &mut App, contact: &Sender) -> (PeerWork, StepAsk) {
     let ids = queue_to(s, app, &[contact.pubky()]).await;
     app.flush_message_apart(&ids[0]).await.unwrap();
     let due = app.work_due();
@@ -134,7 +134,7 @@ async fn lane_of(s: &Setup, app: &mut App, contact: &Sender) -> (PeerWork, PeerA
     (lane, ask)
 }
 
-async fn take(app: &mut App, work: &PeerWork, answer: PeerAnswer) {
+async fn take(app: &mut App, work: &PeerWork, answer: StepAnswer) {
     assert!(app.peer_step(work, Some(answer)).await.unwrap().is_none());
 }
 
@@ -415,7 +415,7 @@ async fn test_peers_answer_older_than_the_message_drops_nothing() {
     let carol = Sender::new(&s.w, "carol");
     app.know(&carol.pubky()).await;
     s.w.clock.advance_ms(DOC_CACHE_MS);
-    let read = app.ask_identity(&carol.pubky()).await;
+    let read = app.identity_read(&carol.pubky()).await;
     s.w.clock.advance_ms(1_000);
     let renewed = carol.renewed(&s.w);
     let seq = carol.note_under(&s.w, &renewed, app.app_id());
@@ -480,8 +480,9 @@ async fn test_peers_answer_that_is_not_committed_drops_nothing() {
         s.w.clock.advance_ms(1_000);
         store.fail_put_once(b"ident/");
         let failed = if lookup {
-            let found = app.begin_identity_lookup(&carol.pubky(), true).await;
-            found.is_err()
+            let begun = app.begin_identity_lookup(&carol.pubky(), true).await;
+            let answer = begun.unwrap().ask.unwrap().ask().await;
+            app.continue_identity_lookup(answer).await.is_err()
         } else {
             let (work, ask) = ask_of(&mut app, &carol).await;
             let failed = app.peer_step(&work, Some(ask.ask().await)).await.is_err();

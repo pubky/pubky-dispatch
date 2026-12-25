@@ -18,8 +18,8 @@ use super::feed_wait::{
 use super::*;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
-    Alarm, AppError, AppEvent, DOC_CACHE_MS, Delivery, LeaveMode, PEERS_ASKED_AT_ONCE, PeerAnswer,
-    PeerAsk, PeerWork, Refusal, ReplyGrantOnRelease, SENT_RETENTION_MS, drive_peers,
+    Alarm, AppError, AppEvent, DOC_CACHE_MS, Delivery, LeaveMode, PEERS_ASKED_AT_ONCE, PeerWork,
+    Refusal, ReplyGrantOnRelease, SENT_RETENTION_MS, StepAnswer, StepAsk, drive_peers,
 };
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -141,7 +141,7 @@ async fn latent_app(s: &Setup) -> (App, Arc<Latent>) {
 }
 
 /// Take up the lane to `to`, and answer its first `answered` requests. Returns the next.
-async fn lane_after(app: &mut App, to: &[u8; 32], answered: usize) -> (PeerWork, PeerAsk) {
+async fn lane_after(app: &mut App, to: &[u8; 32], answered: usize) -> (PeerWork, StepAsk) {
     let due = app.work_due();
     let work = due.iter().find(|work| work.contact() == *to);
     let work = work.expect("its lane is due").clone();
@@ -160,17 +160,17 @@ async fn out(
     contact: &Contact,
     latent: &Latent,
     part: &'static str,
-    ask: PeerAsk,
-) -> BoxFuture<'static, PeerAnswer> {
+    ask: StepAsk,
+) -> BoxFuture<'static, StepAnswer> {
     contact.silence(latent, part);
-    let mut out: BoxFuture<'static, PeerAnswer> = Box::pin(ask.ask());
+    let mut out: BoxFuture<'static, StepAnswer> = Box::pin(ask.ask());
     assert!(out.as_mut().now_or_never().is_none());
     contact.answer(latent);
     out
 }
 
 /// Make `ask` and every request that follows from it.
-async fn finish(app: &mut App, work: &PeerWork, ask: PeerAsk) {
+async fn finish(app: &mut App, work: &PeerWork, ask: StepAsk) {
     let mut next = Some(ask);
     while let Some(ask) = next {
         let answer = ask.ask().await;
@@ -747,8 +747,8 @@ async fn test_lanes_document_taken_late_keeps_the_newer_copy() {
     let publish = |doc| s.w.homeserver.publish(&doc).unwrap();
     publish(document("carol", 1, "https://one.example"));
     publish(document("dave", 1, "https://one.example"));
-    let first = app.ask_identity(&carol).await;
-    let late = [app.ask_identity(&dave).await, first.clone()];
+    let first = app.identity_read(&carol).await;
+    let late = [app.identity_read(&dave).await, first.clone()];
     let began = s.w.clock.now_ms();
     s.w.clock.advance_ms(1_000);
     publish(document("carol", 2, "https://two.example"));

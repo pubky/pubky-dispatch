@@ -120,8 +120,9 @@ pub fn hpke_info(recipient_identity: &[u8; 32], kid: &[u8; 8]) -> Vec<u8> {
     lp(&[labels::derive::HPKE.as_bytes(), recipient_identity, kid])
 }
 
-/// One recipient key an envelope is wrapped to: an app's current receive key, or its bundle
-/// key for a key bundle or a hand-over, or the identity's backup key (Dispatch wire 4.2).
+/// One recipient key an envelope is wrapped to: an app's current receive key, its bundle
+/// key for a key bundle, the one-time key of a hand-over, or the identity's backup key
+/// (Dispatch wire 4.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Recipient {
     kid: [u8; 8],
@@ -497,7 +498,9 @@ fn seal_parts(
         .checked_sub(out.len())
         .and_then(|rest| rest.checked_sub(NONCE_LEN + TAG_LEN))
         .ok_or_else(|| Error::Crypto("Dispatch wire 4.1: the bucket doesn't fit".into()))?;
-    let mut padded = Zeroizing::new(plaintext.to_vec());
+    // Room for all of it at once: a buffer that grew would leave a copy behind, not zeroized.
+    let mut padded = Zeroizing::new(Vec::with_capacity(padded_len.max(plaintext.len())));
+    padded.extend_from_slice(plaintext);
     padded.resize(padded_len, 0);
     let ciphertext = XChaCha20Poly1305::new(content_key.into())
         .encrypt(
@@ -619,10 +622,10 @@ impl hpke::rand_core::TryCryptoRng for IkmSource {}
 /// (Dispatch wire 4.3). Returns the padded plaintext, which [`unframe`] or the message
 /// plaintext reader parse (step 6).
 ///
-/// `recipient_identity` is the opener's own identity. The secret is a receive key's, a bundle
-/// key's or the backup key's; its kid follows from its public key. A recipient doesn't check
-/// that the length is a bucket: the inbox refused anything else, and the key commitment and
-/// the tag bind every byte.
+/// `recipient_identity` is the opener's own identity. The secret is that of a receive key, a
+/// bundle key, the backup key or a hand-over's one-time key; its kid follows from its public
+/// key. A recipient doesn't check that the length is a bucket: the inbox refused anything
+/// else, and the key commitment and the tag bind every byte.
 ///
 /// # Errors
 ///
@@ -747,15 +750,17 @@ fn check_content_key(header: &Header, content_key: &[u8; CONTENT_KEY_LEN]) -> Re
 }
 
 /// Frame a JSON document for an envelope: `u32_be(len(JSON)) || JSON`, which sealing pads with
-/// zeros (Dispatch wire 4.5). Key bundles, hand-over parts and backups use it.
+/// zeros (Dispatch wire 4.5). Key bundles, hand-over parts and backups use it, which hold
+/// keys, so it is zeroized when dropped.
 ///
 /// # Errors
 ///
 /// [`Error::Invalid`] for a document whose length doesn't fit 32 bits.
-pub fn frame(json: &[u8]) -> Result<Vec<u8>> {
+pub fn frame(json: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let len = u32::try_from(json.len())
         .map_err(|_| Error::Invalid("Dispatch wire 4.5: a document over 4 GiB".into()))?;
-    let mut out = Vec::with_capacity(json.len().saturating_add(FRAME_PREFIX_LEN));
+    let framed_len = json.len().saturating_add(FRAME_PREFIX_LEN);
+    let mut out = Zeroizing::new(Vec::with_capacity(framed_len));
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(json);
     Ok(out)
@@ -791,8 +796,8 @@ pub(crate) fn check_padding(padding: &[u8]) -> Result<()> {
 }
 
 /// Seal a framed JSON document to one key, `notify` 0: a key bundle to an app's bundle key
-/// (Dispatch wire 3.5), a hand-over part to the new signer's bundle key (3.12), a backup part
-/// to the identity's backup key (3.13). The recipient identity is the identity itself.
+/// (Dispatch wire 3.5), a hand-over part to the new signer's one-time key (3.12), a backup
+/// part to the identity's backup key (3.13). The recipient identity is the identity itself.
 ///
 /// # Errors
 ///
@@ -1232,7 +1237,7 @@ mod tests {
     #[test]
     fn test_framed_round_trips_and_refuses_bad_padding() {
         let mut framed = frame(b"{}").unwrap();
-        assert_eq!(framed, [0, 0, 0, 2, b'{', b'}']);
+        assert_eq!(*framed, [0, 0, 0, 2, b'{', b'}']);
         framed.extend_from_slice(&[0, 0]);
         assert_eq!(unframe(&framed).unwrap(), b"{}");
         framed.push(1);

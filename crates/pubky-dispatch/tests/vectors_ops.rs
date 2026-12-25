@@ -203,8 +203,9 @@ async fn test_vectors_ops_operations() {
     let at = item_time(chain_item(&chain, 6));
     set_time(&replay.clock, &at);
     // Operations whose shape fails, creates whose scopes aren't scopes and key bundle parts
-    // whose range is out of the rule: 400 at their shape, before anything is stored, so the
-    // create's batch ID stays free for the create that follows.
+    // whose range is out of the rule: 400 at their shape, or 403 before it for a read scope no
+    // certificate holds, and nothing stored, so the create's batch ID stays free for the
+    // create that follows.
     for case in operations["shape_rejections"]["cases"]
         .as_array()
         .expect("cases")

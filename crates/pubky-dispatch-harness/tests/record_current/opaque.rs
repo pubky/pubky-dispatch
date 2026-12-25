@@ -5,7 +5,7 @@ use pubky_dispatch_client::app::OpBatch;
 use pubky_dispatch_client::client::answers::{FeedItem, FeedQuery};
 use pubky_dispatch_core::enc::unb64;
 use pubky_dispatch_core::export::{Chunk, ChunkAnswer, Part, RecordEntry, chunk_id};
-use pubky_dispatch_harness::parties::NOTES_JOURNAL;
+use pubky_dispatch_harness::parties::{NOTES_JOURNAL, notes_protocol_with_both_collections};
 
 /// Check raw bytes and the contents of signed documents and encoded export chunks.
 fn contains_name(bytes: &[u8]) -> bool {
@@ -100,7 +100,7 @@ fn check_export(view: pubky_dispatch_client::client::answers::SharedRecordView) 
 }
 
 pub(super) async fn wire_names(world: &World) {
-    let mut w = Box::pin(writer_with(world, notes_protocol_with_records())).await;
+    let mut w = Box::pin(writer_with(world, &[NOTES], notes_protocol_with_records())).await;
     watch(world);
     let start = world.trace().lines.len();
     let one = RecordTarget::new(notes_collection(), b"one");
@@ -195,7 +195,7 @@ pub(super) async fn held_policy(world: &World) {
     );
     let base = Some((&held, current(&before)));
     let accepts = |put: &RecordPut| {
-        pubky_dispatch_core::shared::check_record_put(put, &[], base, w.epoch, true, None)
+        pubky_dispatch_core::shared::check_record_put(put, &[], base, w.epoch, None)
     };
     assert!(accepts(&update).is_ok());
     let mut other_collection = update.clone();
@@ -217,7 +217,18 @@ pub(super) async fn held_policy(world: &World) {
 }
 
 pub(super) async fn read_scope(world: &World) {
-    let w = Box::pin(writer(world)).await;
+    let both = [NOTES, NOTES_JOURNAL];
+    let protocol = notes_protocol_with_both_collections(&both);
+    let mut w = Box::pin(writer_with(world, &both, protocol)).await;
+    let (_, _, reader) = Box::pin(joined(
+        world,
+        &w.who,
+        &mut w.signer,
+        "phone",
+        &[NOTES],
+        notes_protocol(),
+    ))
+    .await;
     let visible = w.put(b"item", RecordVersion::NONE, b"{}");
     // Same identity, name, natural key and writer. Only the read policy varies.
     let mut hidden = visible.clone();
@@ -244,12 +255,12 @@ pub(super) async fn read_scope(world: &World) {
         ],
     );
     assert_eq!(w.proofs(&ops, &w.post(&ops).await.unwrap()).len(), 2);
+    assert!(w.client.record(&hidden.key).await.is_ok());
     assert_eq!(
-        w.client.record(&hidden.key).await.unwrap_err().code(),
+        reader.record(&hidden.key).await.unwrap_err().code(),
         Some(ErrorCode::PermissionMissing)
     );
-    let page = w
-        .client
+    let page = reader
         .records(&visible.collection, None, None)
         .await
         .unwrap();

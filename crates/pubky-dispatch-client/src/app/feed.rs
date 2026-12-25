@@ -3969,9 +3969,15 @@ impl App {
     }
 
     /// A deny list gap owed, told now, after the owed calls and before anything later
-    /// (Dispatch spec 8.3): the lists are read (`GET /allow`) for it, however long the copy
-    /// of the lists waits after one too large for a commit, and the gap is told with the
-    /// deny list they give, in a commit of its own. The copy of the lists is then replaced
+    /// (Dispatch spec 8.3).
+    ///
+    /// The gap of the app's own list read is told from that read's answer while it stands
+    /// (`App::take_own_lists`): no request is made, and the copy, taken from the same answer,
+    /// stays complete.
+    ///
+    /// For every other gap the lists are read (`GET /allow`), however long the copy of the
+    /// lists waits after one too large for a commit, and the gap is told with the deny list
+    /// they give, in a commit of its own. The copy of the lists is then replaced
     /// from the same answer, best effort. Completing the gap deletes `lc/lists_at` in the
     /// same commit: only the replacement can mark the new baseline complete. A failed
     /// replacement leaves it unknown, so the next read owes a gap again unless a whole
@@ -4009,31 +4015,40 @@ impl App {
             return Ok(true);
         }
         let (generation, seq) = (owed.generation, owed.seq);
-        let result = self.client.observed_allow().await;
-        let list = match self.take(result).await {
-            Ok(list) => Some(list),
-            // An answer that verifies but doesn't read: the gap is told without the list.
-            Err(
-                AppError::Dispatch(crate::error::ClientError::InvalidResponse(_))
-                | AppError::InvalidData(_),
-            ) => None,
-            // So is one refused with a code this client doesn't know, which may last as long
-            // as this version runs: the read goes on (Dispatch wire 7.6).
-            Err(AppError::Dispatch(answer)) if answer.unknown_refusal().is_some() => None,
-            // What may pass later unchanged, a transport failure, `503`, `429` or a limit
-            // that frees: the gap stays owed, and the read holds.
-            Err(error) if may_pass_unchanged(&error) => {
-                self.read_short = true;
-                return Ok(true);
+        let own = self.take_own_lists().await?;
+        let from_own = own.is_some();
+        let list = if from_own {
+            None
+        } else {
+            let result = self.client.observed_allow().await;
+            match self.take(result).await {
+                Ok(list) => Some(list),
+                // An answer that verifies but doesn't read: the gap is told without the list.
+                Err(
+                    AppError::Dispatch(crate::error::ClientError::InvalidResponse(_))
+                    | AppError::InvalidData(_),
+                ) => None,
+                // So is one refused with a code this client doesn't know, which may last as long
+                // as this version runs: the read goes on (Dispatch wire 7.6).
+                Err(AppError::Dispatch(answer)) if answer.unknown_refusal().is_some() => None,
+                // What may pass later unchanged, a transport failure, `503`, `429` or a limit
+                // that frees: the gap stays owed, and the read holds.
+                Err(error) if may_pass_unchanged(&error) => {
+                    self.read_short = true;
+                    return Ok(true);
+                }
+                // Anything else is the read's error, as for the feed's own call, so the read's
+                // handling of it runs: a revocation, a key change, an erasure or a move is
+                // followed, never held as a call the protocol owes (`App::take_over`).
+                Err(error) => return Err(error),
             }
-            // Anything else is the read's error, as for the feed's own call, so the read's
-            // handling of it runs: a revocation, a key change, an erasure or a move is
-            // followed, never held as a call the protocol owes (`App::take_over`).
-            Err(error) => return Err(error),
         };
-        let mut denied = list
-            .as_ref()
-            .map(|observation| observation.list.deny.clone())
+        let list_read = from_own || list.is_some();
+        let mut denied = own
+            .or_else(|| {
+                list.as_ref()
+                    .map(|observation| observation.list.deny.clone())
+            })
             .unwrap_or_default();
         // While a provider loss's list upload is still owed, the new service's list doesn't
         // yet hold this app's own deny entries, which the read sends after its feed: the gap
@@ -4052,7 +4067,7 @@ impl App {
             generation,
             seq,
             denied,
-            list_read: list.is_some(),
+            list_read,
         };
         // Each protocol owed the gap commits its own response. One that fails keeps the
         // gap owed to every one of them, and the read holds.
@@ -4103,6 +4118,11 @@ impl App {
             return Ok(true);
         }
         tx.delete(DENY_GAP)?;
+        if from_own {
+            // The copy was taken from this answer already, and stays complete.
+            self.commit(tx).await?;
+            return Ok(false);
+        }
         // The gap's baseline replaces any previous complete copy, including one refreshed
         // by `allow_list` while this gap was owed. Retire that baseline with the gap: a
         // failed replacement must leave it unknown after reload (Dispatch spec 8.3).
