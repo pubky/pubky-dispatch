@@ -12,7 +12,9 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{App, FlakyStore, NotesGiving, TAGS_PATH, Vault, World, occurrence};
+use common::{
+    App, FlakyStore, NotesGiving, TAGS_PATH, Vault, World, asks, occurrence, one_time_vault,
+};
 use pubky_dispatch_client::approval::ApprovalLink;
 use pubky_dispatch_client::store::{MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault};
@@ -868,7 +870,7 @@ async fn test_link_approval_returns_the_hand_over() {
         rig.approve(&mut signer).await.unwrap().unwrap();
         let review = signer.review_link(&rig.link).unwrap();
         signer
-            .hand_over_to(cert.app_id(), UserConfirmed::shown_and_confirmed())
+            .hand_over_to(&asks(&target.keys), UserConfirmed::shown_and_confirmed())
             .await
             .unwrap();
         let app = ReceivingApp {
@@ -879,7 +881,9 @@ async fn test_link_approval_returns_the_hand_over() {
         };
         let env = rig.world.env(Arc::new(MemoryStore::new()));
         let vault = Arc::new(Vault(std::sync::Mutex::new(None)));
-        let new = Signer::receive_hand_over(env, &app, vault).await.unwrap();
+        let new = Signer::receive_hand_over(env, &app, one_time_vault(), vault)
+            .await
+            .unwrap();
 
         let error = if approves {
             signer.approve_link(review, &rig.host).await.unwrap_err()

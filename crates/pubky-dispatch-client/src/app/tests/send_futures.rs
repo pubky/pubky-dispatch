@@ -6,7 +6,9 @@ use pubky_dispatch_core::message::MessagePlaintext;
 use serde_json::Map;
 
 use super::*;
-use crate::app::{AppBackup, LeaveMode, OutgoingMessage, PeerAnswer, PeerAsk, ReplyGrantOnRelease};
+use crate::app::{
+    AppBackup, LeaveMode, OutgoingMessage, PeerAnswer, PeerAsk, ReplyGrantOnRelease, WaitingCalls,
+};
 
 fn assert_send<T: Send>(_: &T) {}
 
@@ -20,6 +22,7 @@ fn futures_are_send(
     plaintext: &MessagePlaintext,
 ) {
     assert_send(&app.receive(None));
+    assert_send(&app.receive_until_called(&WaitingCalls::default()));
     assert_send(&app.check_for_move());
     assert_send(&app.follow_provider());
     assert_send(&app.fetch_key_bundle());

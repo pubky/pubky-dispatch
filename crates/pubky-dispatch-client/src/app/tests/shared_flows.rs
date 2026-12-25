@@ -23072,6 +23072,27 @@ async fn test_record_put_back_release_keeps_the_move_an_unanswered_replacement_c
 }
 
 #[tokio::test]
+async fn test_record_put_back_goes_while_a_call_waits_at_every_read() {
+    // Each read ends as early as it may, and still tries one record to put back.
+    use std::sync::atomic::Ordering::SeqCst;
+    let s = Setup::new();
+    let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
+    let key = reader.record_key(&target).unwrap();
+    read_on(&mut reader).await;
+    assert!(replacement_at(&reader, &key).is_some());
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.publish_records.store(true, SeqCst);
+    let sent = s.w.dispatch.record_writes_sent();
+    let calls = crate::app::WaitingCalls::default();
+    let _waiting = calls.add();
+    for _ in 0..3 {
+        reader.receive_until_called(&calls).await.unwrap();
+    }
+    assert_eq!(s.w.dispatch.record_writes_sent(), sent + 1);
+    assert!(replacement_at(&reader, &key).is_none());
+}
+
+#[tokio::test]
 async fn test_record_put_back_hold_of_an_earlier_generation_waiting_for_a_cursor_is_tried() {
     // A restored hold still waiting for its first verified cursor, of a generation the app
     // has left: the retries try it, so it ends instead of staying.
