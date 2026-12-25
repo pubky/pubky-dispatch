@@ -1426,8 +1426,8 @@ impl App {
     pub(super) async fn knows(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         let reader = self.reader();
         Ok(
-            verified_row(&reader, true, pubky).await?
-                || verified_row(&reader, false, pubky).await?,
+            verified_row(&reader, false, pubky).await?
+                || verified_row(&reader, true, pubky).await?,
         )
     }
 
