@@ -4,7 +4,10 @@
 use super::idle::assert_moving_rests;
 use super::moving::{RECORDS, live_at_dispatch, move_all, paths, with_finished_records};
 use super::*;
-use crate::app::SENDER_REREAD_MS;
+use crate::app::feed::{Owed, OwedCall};
+use crate::app::state::key;
+use crate::app::{MissedEntries, SENDER_REREAD_MS};
+use crate::testing::{Item, Readers};
 
 /// "b" of the phone moves to a file, a message to `reader` comes, and the history record is
 /// written again, so its first write is superseded. The file of "b".
@@ -176,6 +179,22 @@ async fn shown_with_another_cert(
     key
 }
 
+/// The feed shows the renewed certificate, and the records written since that carry it, only as
+/// stubs, as it does once an app has the next one.
+fn renewal_only_as_stubs(s: &Setup) {
+    let mut renewed = false;
+    for item in &mut s.w.dispatch.lock().items {
+        let Item::Chain { readers, .. } = item else {
+            continue;
+        };
+        renewed |= matches!(readers, Readers::RenewedCert(..));
+        if renewed && matches!(readers, Readers::RenewedCert(..) | Readers::AppRecord(..)) {
+            *readers = Readers::Bundle([0; 16]);
+        }
+    }
+    assert!(renewed);
+}
+
 async fn held_version(app: &App, key: &[u8; 32]) -> Option<RecordVersion> {
     let held = app.shared_record(key).await.unwrap();
     held.map(|held| held.version)
@@ -290,6 +309,113 @@ async fn test_history_record_that_cant_be_taken_is_asked_for_once() {
         }
         let listed = Moved::Listed(vec![file.name]);
         assert_eq!(moved(&s, &phone, "b").await, listed, "{case}");
+    }
+}
+
+/// The app reads the write that it can't take, and the delete of a record that moved with it, only
+/// from the next service: after a service key change or a move the feed goes on with the items of
+/// the earlier generation. It doesn't go by an earlier history record or by none, and is told once
+/// it can take the current one.
+#[tokio::test]
+async fn test_history_record_not_taken_counts_after_a_provider_change() {
+    for (earlier, moves) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("earlier {earlier}, moves {moves}");
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        tablet
+            .put_record(&s.target("b"), &value(&["1"]), vec![])
+            .await
+            .unwrap();
+        let mut files = Vec::new();
+        let mut before = Moved::NoHistory;
+        if earlier {
+            files.push(put_file(&s, &phone, &[("a", &["1"])]));
+            let root = put_index(&s, &phone, &files);
+            name_root(&mut tablet, root).await;
+            before = Moved::NotListed;
+        }
+        phone.receive(None).await.unwrap();
+        background(&s, &mut phone).await;
+        assert_eq!(moved(&s, &phone, "b").await, before, "{case}");
+        let file = put_file(&s, &phone, &[("b", &["1"])]);
+        files.push(file.clone());
+        let history = Box::pin(shown_with_another_cert(&s, &mut phone, &files, true)).await;
+        renewal_only_as_stubs(&s);
+        delete_as_moved(&s, &mut tablet, "b").await;
+        let next = if moves {
+            move_frozen(&s)
+        } else {
+            change_the_key_in_place(&s)
+        };
+        phone.refresh_identity().await.unwrap();
+        phone.follow_provider().await.unwrap();
+        assert_eq!(phone.own_identity().body().generation, 2, "{case}");
+        let held = held_version(&phone, &history).await;
+        for _ in 0..8 {
+            let path = "/directory".into();
+            next.fail_next(Fault::Unreachable { path, after: 0 });
+        }
+        phone.receive(None).await.unwrap();
+        assert_eq!(held_version(&phone, &history).await, held, "{case}");
+        let key = phone.record_key(&s.target("b")).unwrap();
+        assert!(phone.shared_record(&key).await.unwrap().unwrap().deleted);
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{case}");
+        next.lock().faults.clear();
+        // The directory isn't asked again at once.
+        s.w.clock.advance_ms(SENDER_REREAD_MS);
+        background(&s, &mut phone).await;
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, "b").await, listed, "{case}");
+    }
+}
+
+/// The app read ahead of the feed that the Dispatch has no such record, and the provider was lost
+/// while the protocol still lacked a call from before. A restart makes the app no surer that the
+/// record never moved. Another read of the history record does, and so does the feed once the
+/// protocol took the call.
+#[tokio::test]
+async fn test_history_is_unknown_after_a_restart_where_a_loss_left_a_call_owed() {
+    for by_feed in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let (generation, seq) = phone.told("sample");
+        let call = OwedCall::from(MissedEntries {
+            read_at_ms: s.w.clock.now_ms(),
+            seq,
+            entries: 1,
+            accepted_from_ms: 0,
+            accepted_until_ms: 1,
+        });
+        let to = vec!["sample".into()];
+        let mut tx = phone.tx().unwrap();
+        tx.put(&key::owed(generation, seq), &Owed { to, call })
+            .unwrap();
+        phone.commit(tx).await.unwrap();
+        s.protocol.sample.failing_missed.lock().unwrap().push(seq);
+        let target = s.target("b");
+        let live = tablet.put_record(&target, &value(&["1"]), vec![]).await;
+        live.unwrap();
+        let key = phone.record_key(&target).unwrap();
+        s.w.dispatch.drop_record(&key).unwrap();
+        phone.read_record_fresh(&target).await.unwrap();
+        lose_service(&s, 1);
+        follow_the_loss(&mut phone).await;
+        background(&s, &mut phone).await;
+        assert_eq!(phone.told("sample"), (1, seq - 1));
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER);
+        let mut phone = restarted(&s, phone).await;
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER);
+        if by_feed {
+            s.protocol.sample.failing_missed.lock().unwrap().clear();
+            phone.receive(None).await.unwrap();
+            assert_eq!(phone.told("sample").0, 2);
+        } else {
+            index_of(&s, &mut phone, &["b"]).await;
+            assert_eq!(phone.told("sample").0, 1);
+        }
+        assert_eq!(moved(&s, &phone, "b").await, Moved::NoHistory, "{by_feed}");
     }
 }
 

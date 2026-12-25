@@ -433,7 +433,7 @@ impl App {
     ///
     /// `error`, where it isn't of one history alone: the store failed, or the app has stopped.
     fn set_aside(&self, failed: &mut Option<AppError>, error: AppError) -> Result<(), AppError> {
-        if self.reload || is_local(&error) || self.refuse_when_stopped().is_err() {
+        if self.needs_reload() || is_local(&error) || self.refuse_when_stopped().is_err() {
             return Err(error);
         }
         failed.get_or_insert(error);
