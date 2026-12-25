@@ -2236,7 +2236,7 @@ impl App {
         &mut self,
         target: &RecordTarget,
     ) -> Result<RecordRead, AppError> {
-        Ok(self.read_record_fresh_with_head(target).await?.0)
+        Ok(self.read_record_failing(target).await?.0)
     }
 
     /// [`Self::read_record_fresh`], with the position of the signed head the answer was
@@ -2255,11 +2255,21 @@ impl App {
         &mut self,
         target: &RecordTarget,
     ) -> Result<(RecordRead, Option<FeedPosition>), AppError> {
+        let (read, head, _) = self.read_record_failing(target).await?;
+        Ok((read, head))
+    }
+
+    /// [`Self::read_record_fresh_with_head`], with the error behind a
+    /// [`KeptReason::Unreachable`], if the request itself failed.
+    pub(super) async fn read_record_failing(
+        &mut self,
+        target: &RecordTarget,
+    ) -> Result<(RecordRead, Option<FeedPosition>, Option<AppError>), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             let key = self.record_key(target)?;
-            let mut absent_at = None;
+            let (mut absent_at, mut failed) = (None, None);
             let reason = match Box::pin(self.fetch_record_application(
                 &key,
                 &target.collection,
@@ -2272,7 +2282,7 @@ impl App {
                         .shared_record_for(&key, Some(&target.natural_key))
                         .await?
                     {
-                        return Ok((RecordRead::Fresh(record), Some(head)));
+                        return Ok((RecordRead::Fresh(record), Some(head), None));
                     }
                     KeptReason::Refused
                 }
@@ -2314,14 +2324,16 @@ impl App {
                     KeptReason::DispatchRefused { code }
                 }
                 Err(error @ (AppError::Dispatch(_) | AppError::Transport(_))) => {
-                    KeptReason::Unreachable(error.to_string())
+                    let why = error.to_string();
+                    failed = Some(error);
+                    KeptReason::Unreachable(why)
                 }
                 Err(error) => return Err(error),
             };
             let record = self
                 .shared_record_for(&key, Some(&target.natural_key))
                 .await?;
-            Ok((RecordRead::Kept { record, reason }, absent_at))
+            Ok((RecordRead::Kept { record, reason }, absent_at, failed))
         })
         .await
     }

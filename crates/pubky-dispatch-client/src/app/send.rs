@@ -4,13 +4,13 @@
 //! anything is sent, with whether its delivery first writes the reply grant a first message
 //! to a counterparty that isn't a kept peer needs when the protocol admits it. The delivery
 //! is retried until it completes or a bound ends it, at the flushes of the outbox
-//! ([`App::flush_outbox`], which goes round it at most [`OUTBOX_TRIES_PER_FLUSH`] messages a
-//! call); every step commits before the next one acts on the network:
+//! ([`App::flush_outbox`]), in the counterparty's lane (`lane.rs`). Every step commits before
+//! the next one acts on the network:
 //!
-//! 1. **The reply grant** (`allow.put`, kept under `opq/` until answered, Dispatch spec
+//! 1. **The own `identity.json`** goes to the counterparty's Dispatch before the first append
+//!    there (Dispatch spec 6.1), and its directory is read (Dispatch spec 8.1).
+//! 2. **The reply grant** (`allow.put`, kept under `opq/` until answered, Dispatch spec
 //!    7) is written before the message is sent.
-//! 2. **The own `identity.json`** goes to the counterparty's Dispatch before the first append
-//!    there (Dispatch spec 6.1).
 //! 3. **Sealing**: the signed plaintext is sealed to every recipient app the directory gives
 //!    (Dispatch spec 8.1), and the envelope is committed with the `apps_version` it was sealed
 //!    for before it is sent. Immediately before the first transport append, `envelope_sent`
@@ -23,8 +23,11 @@
 //!    and past it give the delivery up as [`AppEvent::DeliveryUnknown`] (or
 //!    [`AppEvent::MessageUndelivered`] with `resend: true` for a re-send), because the
 //!    recipient may no longer keep the processed pair (Dispatch spec 11).
-//! 4. **The append** names the `apps_version`. `409 stale_key` has the records checked and
-//!    the same signed plaintext sealed again; `409 identity_needed` has the own
+//! 4. **The append** names the `apps_version`. It is made without the app, except at the own
+//!    Dispatch, and its answer is taken by what the app holds then: the acceptance of a
+//!    message given up meanwhile changes nothing, and one from an address the counterparty's
+//!    `identity.json` names no more counts as no answer. `409 stale_key` has the records
+//!    checked and the same signed plaintext sealed again; `409 identity_needed` has the own
 //!    `identity.json` delivered and the append retried; `410 moved` has the counterparty's
 //!    `identity.json` read again; `429` and `503` wait for the next flush.
 //!
@@ -49,8 +52,8 @@
 //! of it can have reached the recipient's Dispatch, else [`AppEvent::DeliveryUnknown`]. Whatever the
 //! tries, it is deleted so at [`UNDELIVERABLE_MAX_MS`] from that first answer, at the next
 //! flush, without another try: plaintext at rest has a firm bound, and a forward jump of
-//! the clock shorter than that still deletes nothing. The passes of the flushes try it often
-//! in its first minutes and seldom after them ([`UNDELIVERABLE_QUICK_MS`]). A failed message
+//! the clock shorter than that still deletes nothing. The flushes try it often in its first
+//! minutes and seldom after them ([`UNDELIVERABLE_QUICK_MS`]). A failed message
 //! is forgotten, plaintext and all, after the retention of sent messages.
 //!
 //! A try that presented the message's invite code on a request answered `403 not_admitted`
@@ -61,6 +64,7 @@
 //! other answer keep it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
@@ -68,15 +72,18 @@ use pubky_dispatch_core::http::{ErrorCode, Retry};
 use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc};
+use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc, Inbox};
 use pubky_dispatch_core::scopes::Permission;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::batch::OpBatch;
-use super::directory::Route;
+use super::directory::{Address, CachedDirectory, Route, names_unlisted_app, no_reachable_app};
 use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
+use super::identity;
+use super::lane::{Came, Corrected, Lane, LaneRequest, Step, no_answer};
+use super::peer::Part;
 use super::state::key;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use crate::client::answers::AppendAnswer;
@@ -105,14 +112,14 @@ pub const UNDELIVERABLE_TRY_SPACING_MS: u64 = UNDELIVERABLE_MS / 4;
 pub const UNDELIVERABLE_MAX_MS: u64 = 45 * DAY_MS;
 
 /// How long, app clock, from its first `403 not_admitted` or `403 not_current` answer every
-/// pass over the outbox tries a message again: people who add each other do it within
+/// flush of the outbox tries a message again: people who add each other do it within
 /// minutes. Then it is tried once after each load, and otherwise once
 /// [`UNDELIVERABLE_RETRY_MS`] passed since such an answer, or when something suggests another
 /// one: a message from the recipient, one that its Dispatch accepted, or a renewal of the
 /// own certificate. [`App::flush_message`] always tries it.
 pub const UNDELIVERABLE_QUICK_MS: u64 = 5 * 60_000;
 
-/// The least time, app clock, between two tries that the passes over the outbox make of a
+/// The least time, app clock, between two tries that the flushes of the outbox make of a
 /// message whose [`UNDELIVERABLE_QUICK_MS`] are over.
 pub const UNDELIVERABLE_RETRY_MS: u64 = 60 * 60_000;
 
@@ -821,12 +828,11 @@ struct DeliveryHolds {
     message: bool,
     restore: bool,
     counterparty: bool,
-    may_send: bool,
 }
 
 impl DeliveryHolds {
     fn any(&self) -> bool {
-        self.message || self.restore || self.counterparty || !self.may_send
+        self.message || self.restore || self.counterparty
     }
 }
 
@@ -1022,64 +1028,6 @@ pub enum UndeliverableReason {
     UnknownCode,
 }
 
-/// The most messages one flush of the outbox tries ([`App::flush_outbox`]): the next
-/// flush goes on with the rest, from where this one stopped ([`OutboxReport::more`]).
-pub const OUTBOX_TRIES_PER_FLUSH: usize = 4;
-
-/// Where flushing the outbox stands (`outnext`, `STATE.md`).
-const OUT_NEXT: &str = "outnext";
-
-/// `outnext`: where flushing the outbox stands. Flushes go in passes, each trying every
-/// message once in the order of [`OutboxItem::rank`], so none waits for ever behind others
-/// that keep failing. The flush that ends a pass says no more, and the next flush starts a
-/// new one, together with a pass of the owed deliveries of the own `identity.json`
-/// ([`App::deliver_to_recent_peers`]).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-struct OutNext {
-    /// A pass is under way: it may have left messages untried.
-    open: bool,
-    /// The number of that pass, which each of its tries leaves on its message
-    /// ([`OutboxItem::pass`]). A record without it, as an earlier version wrote it, has its
-    /// pass begin again.
-    #[serde(default)]
-    pass: u64,
-}
-
-/// When a flush of the outbox tries a message.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Turn {
-    /// In this flush.
-    Now,
-    /// In a later flush of the pass.
-    Later,
-    /// Not in this pass: it was tried in it, its delivery was refused for good, or it rests
-    /// ([`App::rests`]).
-    Over,
-    /// Left to the host ([`OutboxReport::apart`]).
-    Apart,
-}
-
-/// What a pass over the outbox has left to do ([`App::outbox_turns`]).
-struct OutboxTurns {
-    /// The number of the pass.
-    pass: u64,
-    /// The whole outbox in the order of the pass, each message with its ID and its turn.
-    messages: Vec<(String, OutboxItem, Turn)>,
-    /// Whom the next flush of the pass sends to.
-    recipients: BTreeSet<[u8; 32]>,
-}
-
-/// Which messages a pass over the outbox tries first ([`OutboxItem::rank`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Rank {
-    /// Never tried.
-    New,
-    /// Tried before.
-    Tried,
-    /// Tried before, and its recipient couldn't be reached.
-    Unreached,
-}
-
 /// A delivery the outbox owes ([`App::outbox_delivery`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1093,8 +1041,9 @@ pub struct OutboxDelivery {
     pub tries: u64,
     /// The host or its protocol holds it back now, so a try would send nothing.
     pub waits: bool,
-    /// The recipient's `identity.json` couldn't be read in the last try: it can't be reached,
-    /// or the app itself was offline.
+    /// The recipient's servers gave no answer the message could go by in the last try: they
+    /// can't be reached, the app itself was offline, or its directory named a newer
+    /// `identity.json` at each read.
     pub unreached: bool,
 }
 
@@ -1118,19 +1067,6 @@ pub struct OutboxReport {
     /// been delivered, each told with [`AppEvent::DeliveryUnknown`]: a host must not take
     /// them as undelivered.
     pub unknown: Vec<String>,
-    /// The flush stopped on its budget, [`OUTBOX_TRIES_PER_FLUSH`] messages or the call's
-    /// time ([`super::AppConfig::call_budget_ms`]), or before the messages to recipients that
-    /// can't be read, with messages of its pass, or owed deliveries of the own
-    /// `identity.json`, it didn't try: the host flushes again at once, and the next flush
-    /// tries only those and the messages never tried. It is `false` once the pass is over, every
-    /// message queued and every owed delivery tried in it, but for the messages that rest
-    /// ([`UNDELIVERABLE_QUICK_MS`]). So a host that flushes while it is `true` stops after one
-    /// pass, even with messages still queued; it flushes again on its own triggers
-    /// ([`App::flush_outbox`]).
-    pub more: bool,
-    /// The deliveries [`App::flush_outbox_apart`] left to the host, in the order of the pass.
-    /// They stay queued, and `more` doesn't count them.
-    pub apart: Vec<OutboxDelivery>,
 }
 
 /// The envelope sealed for one try, and where.
@@ -1162,9 +1098,9 @@ pub(crate) struct OutboxItem {
     /// the retention of sent messages.
     failed: Option<(String, u64)>,
     last_error: Option<String>,
-    /// Tries begun while unheld, but for those that changed nothing else in this record
-    /// ([`App::differs_in_tries_alone`]). A hold discovered after earlier work does not undo
-    /// that work or its try. A re-send counts its own from 0.
+    /// The tries that ended, weren't held from the start and lacked no service time, but for
+    /// those that changed nothing else in this record ([`App::differs_in_tries_alone`]). A
+    /// re-send counts its own from 0.
     tries: u64,
     queued_ms: u64,
     /// The first `403 not_admitted` or `403 not_current` answer to a delivery, or refusal of
@@ -1188,24 +1124,17 @@ pub(crate) struct OutboxItem {
     /// spec 11). Kept through retries, reloads and later backups without moving later,
     /// cleared only when an item with no earlier deadline is accepted in the try that first
     /// sent it with every earlier append a verified refusal (`401 stale_timestamp`, `409
-    /// stale_key`, `409 identity_needed`) (or rolled back if a pre-transport hold stops the
-    /// first send before any transport call), and otherwise carried into `sent/` so future
+    /// stale_key`, `409 identity_needed`), and otherwise carried into `sent/` so future
     /// re-sends stay bounded by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replay_until_ms: Option<u64>,
     /// An envelope of it was committed to be sent, so a request carrying it may have
     /// reached the recipient's Dispatch, its answer lost. Committed together with a replay
-    /// deadline right before the first transport call (and rolled back if a pre-transport
-    /// hold stops that call). Once a transport call is attempted, this stays set for a
-    /// give-up ([`OutboxItem::give_up_duty`]). Always written: a record without it is
+    /// deadline right before the first transport call, and set from then on, for a give-up
+    /// ([`OutboxItem::give_up_duty`]). Always written: a record without it is
     /// refused, never read as never sent.
     envelope_sent: bool,
-    /// The last pass over the outbox that tried it ([`OutNext::pass`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pass: Option<u64>,
-    /// The recipient couldn't be reached in the last try: its `identity.json` couldn't be
-    /// read, whether or not a held copy still routed the message
-    /// ([`App::recipient_unreached`]).
+    /// The recipient's servers gave no answer in the last try.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unreached: bool,
 }
@@ -1246,21 +1175,11 @@ impl OutboxItem {
             .filter(|message| message.kind == self.kind && message.msg_id == self.msg_id)
     }
 
-    /// Whether no try was made for the delivery. A try that ended before it was counted, for
-    /// want of the service time, left its failure ([`Self::last_error`]).
-    fn never_tried(&self) -> bool {
-        self.tries == 0 && self.last_error.is_none()
-    }
-
-    /// Which messages go before it in a pass: a new one waits for none that keeps failing,
-    /// and none that can go waits for the lookup of a recipient that can't be reached.
-    fn rank(&self) -> Rank {
-        if self.never_tried() {
-            Rank::New
-        } else if self.unreached {
-            Rank::Unreached
-        } else {
-            Rank::Tried
+    fn place(&self) -> Place {
+        Place {
+            resend: self.resend_queued,
+            queued_ms: self.queued_ms,
+            msg_id: self.msg_id.clone(),
         }
     }
 
@@ -1543,15 +1462,117 @@ pub(crate) fn put_outbox_item(
 
 /// What one delivery try came to.
 enum Tried {
+    /// Nothing yet: it goes on with the answer to this request.
+    Ask(LaneRequest),
+    /// Nothing yet: it goes on at once.
+    Again,
     /// The current hold decision stopped the remaining delivery work, without an answer.
     Held,
     Withdraw,
     Accepted(AppendAnswer),
     Queued(String),
+    /// Queued without a verified service time to judge its replay deadline by, which is no try.
+    Untimed(String),
     /// Queued after `403 not_admitted`, `403 not_current` or a refusal with an unknown code,
     /// for a bounded time.
     Undeliverable(String, UndeliverableReason),
     Failed(String),
+}
+
+/// Where a flush has a message to one recipient go: the first deliveries before the re-sends,
+/// which the recipient may have already, and of each the oldest first. Between messages the
+/// Dispatch promises no order (Dispatch spec 5).
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Place {
+    resend: bool,
+    queued_ms: u64,
+    pub(super) msg_id: String,
+}
+
+/// What one try of a message keeps from one turn of its lane to the next (`lane.rs`). A try
+/// cut short keeps nothing: the next begins again, with what the outbox holds.
+pub(super) struct Trying {
+    pub(super) msg_id: String,
+    /// What the app acted by when the step under way began ([`App::authority`]).
+    authority: [[u8; 32]; 2],
+    /// Nothing held the message when the try began: from then on it counts as one.
+    begun: bool,
+    /// The message carried no replay deadline when the try began, so the try commits one before
+    /// its first append and isn't judged by it.
+    sets_deadline: bool,
+    /// An append of this try may have been accepted, so that deadline stays.
+    maybe_accepted: bool,
+    /// Where the message goes, as far as the try got, and the version of the own
+    /// `identity.json` then.
+    at: Option<(Address, u64)>,
+    /// Whether that version went there.
+    own_identity: OwnIdentity,
+    /// The directory read for the next seal, until it is used.
+    pub(super) directory: Option<Box<CachedDirectory>>,
+    /// The times the message was sealed again after `409 stale_key`.
+    resealed: usize,
+    /// What waits for the recipient's `identity.json` to be read again.
+    reread: Option<Reread>,
+    /// [`OutboxDelivery::unreached`].
+    pub(super) unreached: bool,
+}
+
+/// Whether a try delivers the own `identity.json` to the recipient's Dispatch: once if the last
+/// answer known shows an older version there, and once whatever it showed, if the Dispatch says
+/// it needs it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnIdentity {
+    IfOlder,
+    Delivered,
+    /// `409 identity_needed`.
+    Needed,
+    DeliveredAgain,
+}
+
+/// Why a try has the recipient's `identity.json` read again, whatever the age of the copy held.
+enum Reread {
+    /// What the service at this address answered puts it in doubt. If the newest copy names
+    /// another the message goes there, otherwise this is what the try came to.
+    Address(Inbox, Box<Tried>),
+    /// `409 stale_key` names an app the copy held doesn't list: its `current`.
+    NewApp(Value),
+}
+
+impl Trying {
+    pub(super) fn of(msg_id: &str) -> Self {
+        Self {
+            msg_id: msg_id.to_owned(),
+            authority: [[0; 32]; 2],
+            begun: false,
+            sets_deadline: false,
+            maybe_accepted: false,
+            at: None,
+            own_identity: OwnIdentity::IfOlder,
+            directory: None,
+            resealed: 0,
+            reread: None,
+            unreached: false,
+        }
+    }
+
+    /// The answer to an append doesn't count, so the message may have been accepted.
+    pub(super) fn answer_lost(&mut self) {
+        self.maybe_accepted = true;
+    }
+
+    /// Whether the message goes only by its replay deadline: it carried one when the try began,
+    /// or an append of this try may have been accepted (Dispatch spec 11).
+    fn by_deadline(&self) -> bool {
+        !self.sets_deadline || self.maybe_accepted
+    }
+
+    /// The recipient's Dispatch answered to the own `identity.json`.
+    pub(super) fn handed_over(&mut self) {
+        self.own_identity = match self.own_identity {
+            OwnIdentity::Needed | OwnIdentity::DeliveredAgain => OwnIdentity::DeliveredAgain,
+            OwnIdentity::IfOlder | OwnIdentity::Delivered => OwnIdentity::Delivered,
+        };
+    }
 }
 
 /// Read this app's authenticated common message fields without requiring the original
@@ -1765,8 +1786,32 @@ pub(crate) async fn kept_message_owed(
 
 impl App {
     async fn read_outbox(&self, msg_id: &str) -> Result<Option<OutboxItem>, AppError> {
-        self.check_message(msg_id).await?;
-        self.reader().get(&out_key(msg_id)).await
+        let kept = super::batch::kept_queued(&self.reader()).await?;
+        self.read_row(msg_id, &kept).await
+    }
+
+    /// The outbox record of `msg_id`, checked against its sent copy and those among `kept`,
+    /// what the kept batches queue. A turn of a lane goes without them: they were checked when
+    /// the message was queued, and are again before a kept batch is used
+    /// ([`App::kept_batches`]).
+    async fn read_row(
+        &self,
+        msg_id: &str,
+        kept: &[OutboxItem],
+    ) -> Result<Option<OutboxItem>, AppError> {
+        let (reader, meta, cert) = (self.reader(), &self.state.meta, &self.state.cert);
+        let item = reader.get::<OutboxItem>(&out_key(msg_id)).await?;
+        let mut copies = BTreeMap::new();
+        if let Some(item) = &item {
+            check_queued_copy(msg_id.to_owned(), item, meta, cert, &mut copies)?;
+        }
+        if let Some(sent) = reader.get::<SentStored>(&sent_key(msg_id)).await? {
+            check_sent_copy(msg_id.to_owned(), sent, meta, cert, &mut copies)?;
+        }
+        for kept in kept.iter().filter(|kept| kept.msg_id == msg_id) {
+            check_queued_copy(msg_id.to_owned(), kept, meta, cert, &mut copies)?;
+        }
+        Ok(item)
     }
 
     async fn read_sent(&self, msg_id: &str) -> Result<Option<SentStored>, AppError> {
@@ -1831,10 +1876,8 @@ impl App {
     /// Sign `message` once, record it in the outbox, then try its delivery once
     /// (module docs). Returns the `msg_id` and where the message is.
     ///
-    /// The try is one unit, as in [`App::flush_outbox`]: the reply grant and one round of
-    /// the delivery, each a bounded call of its own, so the call's worst case is theirs. The
-    /// write of the reply grant sends one batch kept from an earlier call first, as every
-    /// write does.
+    /// The try is that of [`App::flush_message`]: the call holds the app until it ended.
+    /// [`App::queue`] with [`App::flush_message_apart`] doesn't.
     ///
     /// # Errors
     ///
@@ -1843,9 +1886,8 @@ impl App {
     /// errors: the message stays queued, or is marked failed for good.
     pub async fn send(&mut self, message: OutgoingMessage) -> Result<(String, Delivery), AppError> {
         Box::pin(async move {
-            let _reads = self.begin_reads();
             let msg_id = self.queue(message).await?;
-            self.flush_item(&msg_id, None).await?;
+            self.send_queued(&msg_id).await?;
             let delivery = self
                 .delivery(&msg_id)
                 .await?
@@ -2200,58 +2242,6 @@ impl App {
     /// [`Refusal::Usage`] for an unregistered protocol; [`Refusal::NotNow`] while a failed
     /// commit requires reload; a store failure or inconsistent retained copies.
     pub async fn queued_messages(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
-        self.queued_where(protocol, |_| true).await
-    }
-
-    /// The messages of [`App::queued_messages`] that the next pass over the outbox looks at:
-    /// without those it leaves out for now ([`UNDELIVERABLE_QUICK_MS`]), whose protocol isn't
-    /// asked about them.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`App::queued_messages`].
-    pub async fn queued_for_flush(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
-        let looks_at = |item: &OutboxItem| !self.rests(item);
-        self.queued_where(protocol, looks_at).await
-    }
-
-    /// The message `msg_id` of [`App::queued_messages`]; `None` when its delivery isn't owed.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`App::queued_messages`].
-    pub async fn queued_message(
-        &self,
-        protocol: &str,
-        msg_id: &str,
-    ) -> Result<Option<QueuedMessage>, AppError> {
-        self.check_registered(protocol)?;
-        self.require_loaded()?;
-        self.check_message(msg_id).await?;
-        let reader = self.reader();
-        let owed = match reader.get::<OutboxItem>(&out_key(msg_id)).await? {
-            Some(item) => item.delivery_pending().then_some((item, None)),
-            None if kept_message_owed(&reader, msg_id, self.now()).await? => {
-                let kept = self.kept_in_order().await?;
-                kept.into_iter().find_map(|(id, pending)| {
-                    let item = pending.queued.into_iter().find(|i| i.msg_id == msg_id)?;
-                    Some((item, Some(id)))
-                })
-            }
-            None => None,
-        };
-        match owed.filter(|(item, _)| self.owns_kind(protocol, &item.kind)) {
-            Some((item, kept_batch)) => Ok(Some(self.queued_view(item, kept_batch).await?)),
-            None => Ok(None),
-        }
-    }
-
-    /// The owed deliveries of `protocol` for which `counts` holds.
-    async fn queued_where(
-        &self,
-        protocol: &str,
-        counts: impl Fn(&OutboxItem) -> bool,
-    ) -> Result<Vec<QueuedMessage>, AppError> {
         self.check_registered(protocol)?;
         self.require_loaded()?;
         self.check_queued().await?;
@@ -2275,34 +2265,27 @@ impl App {
         }
         let mut result = Vec::new();
         for (item, kept_batch) in owed {
-            if self.owns_kind(protocol, &item.kind) && counts(&item) {
-                result.push(self.queued_view(item, kept_batch).await?);
+            if !self.owns_kind(protocol, &item.kind) {
+                continue;
             }
+            let holds = self.delivery_holds(&item).await?;
+            let may_send = self.may_send(&item);
+            let hash = item.plaintext()?.hash();
+            result.push(QueuedMessage {
+                msg_id: item.msg_id,
+                to: item.to,
+                kind: item.kind,
+                hash,
+                origin: item.origin,
+                resend: item.resend_queued,
+                kept_batch,
+                held: holds.message,
+                restore_held: holds.restore,
+                counterparty_held: holds.counterparty,
+                may_send,
+            });
         }
         Ok(result)
-    }
-
-    /// An owed delivery as a protocol sees it, with what holds it back now.
-    async fn queued_view(
-        &self,
-        item: OutboxItem,
-        kept_batch: Option<[u8; 16]>,
-    ) -> Result<QueuedMessage, AppError> {
-        let holds = self.delivery_holds(&item).await?;
-        let hash = item.plaintext()?.hash();
-        Ok(QueuedMessage {
-            msg_id: item.msg_id,
-            to: item.to,
-            kind: item.kind,
-            hash,
-            origin: item.origin,
-            resend: item.resend_queued,
-            kept_batch,
-            held: holds.message,
-            restore_held: holds.restore,
-            counterparty_held: holds.counterparty,
-            may_send: holds.may_send,
-        })
     }
 
     /// The kind of the message `msg_id` when the app owes its delivery, checked to be a
@@ -2698,7 +2681,6 @@ impl App {
             resend_queued: false,
             replay_until_ms: Some(deadline),
             envelope_sent: false,
-            pass: None,
             unreached: false,
         })
     }
@@ -2738,32 +2720,85 @@ impl App {
             resend_queued: false,
             replay_until_ms: None,
             envelope_sent: false,
-            pass: None,
             unreached: false,
         })
     }
 
     /// Try the delivery of the queued message `msg_id` once, as [`App::flush_outbox`] does for
-    /// every message, and return where it is; `None` for one the app doesn't keep. The try
-    /// is one unit, as [`App::send`]'s. A try whose reply grant is owed sends one kept
-    /// batch first, and the entry is written only once no batch is kept; otherwise the call
-    /// sends no kept batch beyond the one each write of the try sends first. A read, a write
-    /// or the flushes' passes send the rest. While a pass of the flushes is under way, the try
-    /// is the message's one in it.
+    /// every message, and return where it is; `None` for one the app doesn't keep. The call ends
+    /// with this message: whatever else is due to the same recipient, such as the messages it
+    /// refused before it accepted this one, goes once the host sends apart from the app
+    /// ([`super::drive_peers`]) or with the next flush. The call holds the app until the recipient's
+    /// servers answered, or gave no answer in the time the host allows them, so a host that
+    /// uses the app for anything else meanwhile calls [`App::flush_message_apart`]. A message
+    /// to a recipient the host is already sending to apart from the app goes with that, and is
+    /// still queued when the call returns.
+    ///
+    /// A try whose reply grant is owed sends one kept batch first, and the entry is written
+    /// only once no batch is kept; otherwise the call sends no kept batch beyond the one each
+    /// write of the try sends first. A read, a write or [`App::flush_outbox`] sends the rest.
     ///
     /// # Errors
     ///
     /// As [`App::flush_outbox`].
     pub async fn flush_message(&mut self, msg_id: &str) -> Result<Option<Delivery>, AppError> {
         Box::pin(async move {
-            let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            let pass = self.open_pass().await?;
-            self.flush_item(msg_id, pass).await?;
+            self.send_queued(msg_id).await?;
             self.delivery(msg_id).await
         })
         .await
+    }
+
+    /// [`App::flush_message`] that asks nobody anything: it notes that `msg_id` is to be sent,
+    /// and [`super::drive_peers`] sends it, at once whatever is being sent to others. If a
+    /// message to the same recipient is being sent it goes right after that one, before all
+    /// others due there. A message the host holds isn't noted. One its protocol holds back is:
+    /// the protocol is asked again right before the message would go. One past its replay
+    /// deadline is given up right away. Nothing happens for a message whose delivery the outbox
+    /// doesn't owe.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Stopped`] or [`Refusal::Left`]; a store failure.
+    pub async fn flush_message_apart(&mut self, msg_id: &str) -> Result<(), AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            self.note_message(msg_id).await.map(drop)
+        })
+        .await
+    }
+
+    /// Send the queued message `msg_id` while the app waits.
+    async fn send_queued(&mut self, msg_id: &str) -> Result<(), AppError> {
+        match self.note_message(msg_id).await? {
+            // Boxed where it is made, as `App::try_item` says.
+            Some(to) => Box::pin(self.drive_message(to, msg_id)).await,
+            None => Ok(()),
+        }
+    }
+
+    /// Note that `msg_id` is to be sent now. Returns its recipient, `None` when it isn't tried:
+    /// the outbox owes no delivery of it, it is held, or it is too old, which ends it here.
+    async fn note_message(&mut self, msg_id: &str) -> Result<Option<[u8; 32]>, AppError> {
+        let item = self.read_row(msg_id, &[]).await?;
+        let Some(item) = item.filter(OutboxItem::delivery_pending) else {
+            return Ok(None);
+        };
+        if self.is_too_old(&item) {
+            self.give_up_outbox(item).await?;
+            return Ok(None);
+        }
+        // What holds it here is the host's. Its protocol is asked in the turn that would send it
+        // ([`App::delivery_waits`]), as it may wait only for what that turn brings.
+        if self.delivery_holds(&item).await?.any() {
+            return Ok(None);
+        }
+        self.lanes.asked_to_send();
+        self.lanes.send_now(item.to, msg_id, item.unreached);
+        Ok(Some(item.to))
     }
 
     /// Send again a message sent in the last 30 days: the same signed plaintext, and so the
@@ -2771,7 +2806,8 @@ impl App {
     /// reply grant. A re-send goes only within 30 days of the message's first acceptance, and
     /// by its replay deadline when it has one; past it the re-send is given up
     /// ([`AppEvent::MessageUndelivered`] with `resend: true`), and the call still returns the
-    /// earlier acceptance ([`Delivery::Accepted`]). The try is one unit, as [`App::send`]'s.
+    /// earlier acceptance ([`Delivery::Accepted`]). The try is that of
+    /// [`App::flush_message`].
     ///
     /// # Errors
     ///
@@ -2779,7 +2815,6 @@ impl App {
     /// up; [`Refusal::Usage`] for a message the app doesn't keep; as [`App::send`].
     pub async fn resend(&mut self, msg_id: &str) -> Result<Delivery, AppError> {
         Box::pin(async move {
-            let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.check_message(msg_id).await?;
@@ -2788,7 +2823,7 @@ impl App {
                     WontDeliver::GivenUp,
                 )));
             }
-            self.flush_item(msg_id, None).await?;
+            self.send_queued(msg_id).await?;
             self.delivery(msg_id)
                 .await?
                 .ok_or_else(|| AppError::InvalidData("the message left the outbox".into()))
@@ -2866,7 +2901,6 @@ impl App {
             .flatten()
             .min(),
             envelope_sent: false,
-            pass: None,
             unreached: false,
         };
         let mut tx = self.tx()?;
@@ -2909,6 +2943,12 @@ impl App {
         for msg_id in &again {
             if self.prepare_resend(msg_id).await? {
                 queued = queued.saturating_add(1);
+                let place = Place {
+                    resend: true,
+                    queued_ms: self.now(),
+                    msg_id: msg_id.clone(),
+                };
+                self.lanes.message_due(*pubky, place, false);
             }
         }
         if queued > 0 {
@@ -2998,310 +3038,159 @@ impl App {
     // Flushing
 
     /// Try the deliveries of the queued messages once each (Dispatch spec 11: on start, on
-    /// returning to the foreground, when the network comes back), after the deliveries of the
+    /// returning to the foreground, when the network comes back), with the deliveries of the
     /// own `identity.json` owed, and forget sent messages past their retention, and the ends
     /// of kept batches past theirs ([`super::App::kept_batch`]).
     ///
-    /// The call is bounded:
-    /// - Its work goes in units: a delivery of the own `identity.json` to one Dispatch, or
-    ///   one message's try (its reply grant and one delivery round,
-    ///   each a bounded call of its own), or, at the start of a pass, one kept batch sent
-    ///   again. A unit once begun goes whole. The call starts no unit once its time budget
-    ///   ([`super::AppConfig::call_budget_ms`]) is spent, but its first. So its worst case is
-    ///   the budget and one unit begun within it.
-    /// - Before the first try, it reads the recipients' `identity.json` of the messages it is
-    ///   about to try from their Homeservers, all at the same time, unless the copy held is
-    ///   at most 10 minutes old. That takes as long as the slowest of these reads, which
-    ///   doesn't count towards the budget. No try repeats one that failed.
-    /// - Delivering the own `identity.json` uses a bulk call. A message's try can also
-    ///   read the service time for its replay deadline, write its reply grant,
-    ///   fetch the recipient's directory and append its envelope. A Dispatch call can repeat
-    ///   once after a verified timestamp correction. Each HTTP send has its own deadline
-    ///   ([`crate::transport::HttpConfig`]). Before retrying an append with a corrected
-    ///   timestamp, the app checks whether the delivery is held. The round's time budget
-    ///   governs a reseal after `stale_key`, identity delivery after `identity_needed`
-    ///   and a reread of the peer identity after an unverified answer.
-    /// - It tries at most [`OUTBOX_TRIES_PER_FLUSH`] messages. What is left stays owed, and
-    ///   [`OutboxReport::more`] says so: the host flushes again at once.
-    /// - It sends one batch kept from an earlier call again, oldest first, as the first unit
-    ///   of each pass, and none otherwise. A message whose reply grant is owed goes
-    ///   once no batch is kept: with k kept batches, in the k-th pass, sooner when a read or
-    ///   another write sends them. A batch past its answer window gets its end in the pass that sends it
-    ///   ([`super::App::kept_batch`]). Reads send kept batches
-    ///   too ([`super::App::receive`]), and so does each write a message's try makes, one
-    ///   first, as every write does. One that keeps failing holds the others behind it until
-    ///   its answer window ends, by design: no write overtakes another. A reply grant
-    ///   entry is written only once no batch is kept ahead of it, and the holds are read
-    ///   after the kept batch its write sends: a settlement that holds the message holds
-    ///   its entry too.
-    /// - Flushes go in passes, each trying every queued message and every owed delivery
-    ///   once, so a message that keeps failing holds up none behind it. While a pass is under
-    ///   way, a flush tries only what it hasn't reached; the deliveries and the messages start
-    ///   a pass together, and a flush that goes on with one starts no new pass of the other.
-    ///   The flush that ends both says `more` false.
-    /// - A pass tries the messages never tried first, also those queued since it began. Last
-    ///   come those whose recipient's `identity.json` couldn't be read in their last try, and
-    ///   no flush tries one of these with others: a message that can go waits for no lookup
-    ///   of a recipient that can't be reached. What an app tried while it was offline itself is
-    ///   of that kind too, until its next try. Within each kind the oldest go first.
-    ///   An owed delivery that failed goes behind those not tried yet. A held message
-    ///   ([`App::hold_queued`]) makes no request for its delivery and doesn't count towards
-    ///   the four. Nor does one the recipient's Dispatch refused as not admitted or not
-    ///   current more than a few minutes ago, which most passes leave out
-    ///   ([`UNDELIVERABLE_QUICK_MS`]).
-    /// - Each try leaves the number of its pass on its message, so a flush cut short goes on
-    ///   with the messages the pass hasn't tried. A try that a failure or a crash cut short
-    ///   is made again in the same pass.
+    /// Every recipient is sent to at the same time, up to [`super::PEERS_ASKED_AT_ONCE`] of
+    /// those that answered last and as many of those that didn't, and the messages to one go in
+    /// the order they were queued. The call holds the app until the last of them ended, so for
+    /// as long as the slowest of their servers takes. A host that uses the app for anything
+    /// else meanwhile calls [`App::flush_outbox_apart`]. What it is already sending apart from
+    /// the app goes with that, and is still queued when the call returns.
     ///
-    /// After a pass, messages still queued wait for the host's next flush, on the triggers of
+    /// - A try reads the recipient's `identity.json` from its Homeserver, unless the copy held
+    ///   is at most 10 minutes old, delivers the own one if the recipient's Dispatch lacks it,
+    ///   and reads the directory. Then it reads the service time for the message's replay
+    ///   deadline, writes the reply grant it owes, and appends the envelope. Each request has
+    ///   its own deadline ([`crate::transport::HttpConfig`]), and is made again at most once
+    ///   after a verified timestamp correction. Before that the app checks whether the delivery
+    ///   is held.
+    /// - A server that gives no answer to a request every message to its account needs isn't
+    ///   asked for it again in the call.
+    /// - A held message ([`App::hold_queued`]) makes no request for its delivery, nor does one
+    ///   the recipient's Dispatch refused as not admitted or not current more than a few
+    ///   minutes ago, which most flushes leave out ([`UNDELIVERABLE_QUICK_MS`]).
+    /// - The first batch kept from an earlier call is sent again before the messages. A message
+    ///   whose reply grant is owed goes once no batch is kept, in a later flush, sooner when a
+    ///   read or another write sends them. A batch past its answer window gets its end
+    ///   ([`super::App::kept_batch`]). One that keeps failing holds the others behind it until
+    ///   its answer window ends, by design: no write overtakes another. A reply grant entry is
+    ///   written only once no batch is kept ahead of it, and the holds are read after the kept
+    ///   batch its write sends: a settlement that holds the message holds its entry too.
+    ///
+    /// A message whose try failed stays queued for the host's next flush, on the triggers of
     /// Dispatch spec 11: on start, on returning to the foreground, when the network comes back,
-    /// or on a timer of the host's own. A send, a resend or a read doesn't flush the others.
+    /// or on a timer of the host's own. A send or a read doesn't flush what is queued for
+    /// others.
     ///
     /// # Errors
     ///
     /// A store failure, or an alarm. A message that can't be delivered now stays queued.
     pub async fn flush_outbox(&mut self) -> Result<OutboxReport, AppError> {
-        self.flush_pass(None).await
-    }
-
-    /// [`App::flush_outbox`] that asks no recipient's Homeserver: a message whose recipient
-    /// would have to be looked up first ([`App::recipient_lookup`]), or is in `busy`, isn't
-    /// tried. [`OutboxReport::apart`] names them, for the host to look up each recipient
-    /// without the app and then send with [`App::flush_message`], as it does already for those
-    /// in `busy`. So no recipient that can't be reached holds up the others or the app's other
-    /// calls. A pass ends without waiting for them.
-    ///
-    /// Two reads of a Homeserver are left in it. A delivery of the own `identity.json` owed to
-    /// a Dispatch the app wrote to reads its identity's document, unless the copy held is at
-    /// most 10 minutes old. And a try reads its recipient's again when the recipient's
-    /// Dispatch answers that the copy is out of date (`409 moved`, a `409 stale_key` with an
-    /// app that copy doesn't name) or its answer doesn't verify with the key named there.
-    ///
-    /// # Errors
-    ///
-    /// Those of [`App::flush_outbox`].
-    pub async fn flush_outbox_apart(
-        &mut self,
-        busy: &BTreeSet<[u8; 32]>,
-    ) -> Result<OutboxReport, AppError> {
-        self.flush_pass(Some(busy)).await
-    }
-
-    async fn flush_pass(
-        &mut self,
-        busy: Option<&BTreeSet<[u8; 32]>>,
-    ) -> Result<OutboxReport, AppError> {
         Box::pin(async move {
-            let _reads = self.begin_reads();
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            self.check_queued().await?;
-            let budget = self.begin_budget();
-            // The units this flush started: a delivery of the own `identity.json` or a
-            // message's try. Past the budget none starts but the flush's first.
-            let mut units = 0usize;
-            let open_pass = self.open_pass().await?;
-            let messages_open = open_pass.is_some();
-            // The two passes go together: a flush that continues one starts no new pass of
-            // the other, so a loop "flush while more" tries each delivery and message once.
-            let peers_open = self.peers_pass_open().await?;
-            let start = !messages_open && !peers_open;
-            // A pass begins with one kept batch sent again, oldest first, as before any write:
-            // a message whose reply grant is in it, or that it would queue, goes with
-            // the pass that follows, and one past its answer window gets its end.
-            if start && !self.kept_batches().await?.is_empty() {
-                units += 1;
-                match self
-                    .resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None)
-                    .await
-                {
-                    Err(error) if is_local(&error) => return Err(error),
-                    _ => {}
-                }
-            }
-            let peers_left = if peers_open || start {
-                self.deliver_to_recent_peers(&budget, &mut units).await?
-            } else {
-                false
-            };
-            let run_messages = messages_open || start;
-            let mut report = OutboxReport::default();
-            let cutoff = self.now().saturating_sub(SENT_RETENTION_MS);
-            let mut messages_left = false;
-            // The recipients of the messages the loop below tries, read together: it tries
-            // none of them if the units before spent the budget.
-            let OutboxTurns {
-                pass,
-                messages,
-                mut recipients,
-            } = self.outbox_turns(open_pass, busy).await?;
-            if !run_messages || (units > 0 && self.spent(&budget)) {
-                recipients.clear();
-            }
-            // Kept before its first try, so a flush cut short leaves the pass to go on.
-            let mut kept = messages_open;
-            if run_messages && !kept && messages.iter().any(|(.., turn)| *turn == Turn::Now) {
-                self.keep_pass(OutNext { open: true, pass }).await?;
-                kept = true;
-            }
-            let mut budget = budget;
-            // Held to the flush's end: its tries don't read these again.
-            let _unread = Box::pin(self.read_recipients(recipients, &mut budget)).await?;
-            for (msg_id, item, turn) in messages {
-                if let Some((_, failed_ms)) = &item.failed {
-                    // Forgotten, plaintext and all, after the retention of sent messages.
-                    if *failed_ms <= cutoff {
-                        let mut tx = self.tx()?;
-                        tx.delete(&out_key(&msg_id))?;
-                        self.commit(tx).await?;
-                    } else {
-                        report.failed.push(msg_id);
-                    }
-                    continue;
-                }
-                // Tried already in this pass, or no pass of the messages in this flush.
-                if !run_messages || turn == Turn::Over {
-                    report.queued.push(msg_id);
-                    continue;
-                }
-                // Asked again: a try before it may have lifted its hold, or taken so long that
-                // the copy held of its recipient is due to be read.
-                if turn == Turn::Apart
-                    || (turn == Turn::Now && self.left_to_host(&item, busy).await?)
-                {
-                    report.apart.push(item.owed_delivery(false));
-                    report.queued.push(msg_id);
-                    continue;
-                }
-                // No unit starts past the flush's time but its first: the next flush goes on
-                // from here.
-                if turn == Turn::Later || (units > 0 && self.spent(&budget)) {
-                    messages_left = true;
-                    report.queued.push(msg_id);
-                    continue;
-                }
-                units += 1;
-                let gave_up = self.flush_item(&msg_id, Some(pass)).await?;
-                match gave_up {
-                    Some(Duty::DeliveryUnknown { .. }) => {
-                        report.unknown.push(msg_id);
-                        continue;
-                    }
-                    Some(_) => {
-                        report.undelivered.push(msg_id);
-                        continue;
-                    }
-                    None => {}
-                }
-                match self.delivery(&msg_id).await? {
-                    Some(Delivery::Failed { .. }) => report.failed.push(msg_id),
-                    Some(Delivery::Queued { .. }) => report.queued.push(msg_id),
-                    _ => report.done.push(msg_id),
-                }
-            }
-            // Messages of the pass left untried keep it open; otherwise it is over.
-            if run_messages && kept && !messages_left {
-                self.keep_pass(OutNext { open: false, pass }).await?;
-            }
-            report.more = peers_left || messages_left;
-            self.prune_sent().await?;
-            self.prune_kept_ends().await?;
-            Ok(report)
+            let told = self.events.len();
+            let msg_ids = self.note_outbox().await?;
+            self.drive_held(Part::Lanes).await?;
+            self.outbox_report(msg_ids, told).await
         })
         .await
     }
 
-    /// The number of the pass over the outbox under way, if one is.
-    async fn open_pass(&self) -> Result<Option<u64>, AppError> {
-        let next: Option<OutNext> = self.reader().get(OUT_NEXT).await?;
-        Ok(next.filter(|next| next.open).map(|next| next.pass))
+    /// [`App::flush_outbox`] that asks no counterparty anything: it notes what is to be sent,
+    /// and [`super::drive_peers`] sends it while the app is free for its other calls. So
+    /// nobody whose server is slow, silent or gone holds up a message to anyone else, or any
+    /// other call. What became of a message is an event, and [`App::delivery`] tells where it
+    /// is.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::flush_outbox`].
+    pub async fn flush_outbox_apart(&mut self) -> Result<(), AppError> {
+        Box::pin(async move { self.note_outbox().await.map(drop) }).await
     }
 
-    /// Keep where flushing the outbox stands.
-    async fn keep_pass(&mut self, next: OutNext) -> Result<(), AppError> {
-        let mut tx = self.tx()?;
-        tx.put(OUT_NEXT, &next)?;
-        self.commit(tx).await
-    }
-
-    /// What is left of the pass under way, `open`, or of a new one: the outbox in the order it
-    /// tries it ([`OutboxItem::rank`], the oldest first). A flush tries at most
-    /// [`OUTBOX_TRIES_PER_FLUSH`], and none whose recipient couldn't be read together with
-    /// others. A held one makes no request for its delivery: it doesn't count towards the
-    /// four, and each flush looks at it again. With `busy`, nor do those left to the host
-    /// ([`App::flush_outbox_apart`]).
-    async fn outbox_turns(
-        &self,
-        open: Option<u64>,
-        busy: Option<&BTreeSet<[u8; 32]>>,
-    ) -> Result<OutboxTurns, AppError> {
-        let mut items = self.reader().scan::<OutboxItem>(OUT_PREFIX).await?;
-        items.sort_by(|(a_id, a), (b_id, b)| {
-            (a.rank(), a.queued_ms, a_id).cmp(&(b.rank(), b.queued_ms, b_id))
-        });
-        // No message carries the number of a new pass, one a restore put back included.
-        let last = items.iter().filter_map(|(_, item)| item.pass).max();
-        let pass = open.unwrap_or(last.map_or(0, |last| last.saturating_add(1)));
-        let (mut messages, mut recipients) = (Vec::with_capacity(items.len()), BTreeSet::new());
-        let (mut to_try, mut unread, mut later) = (0usize, None, false);
-        for (msg_id, item) in items {
-            if item.failed.is_some() || item.pass == Some(pass) || self.rests(&item) {
-                messages.push((msg_id, item, Turn::Over));
-                continue;
+    /// Note that everything the outbox owes is to be sent, and what else a flush does. Returns
+    /// the messages the outbox holds.
+    async fn note_outbox(&mut self) -> Result<Vec<String>, AppError> {
+        self.ready_local().await?;
+        self.refuse_when_stopped()?;
+        self.lanes.asked_to_send();
+        // One kept batch goes first, as before any write: a message whose reply grant is in
+        // it, or that it would queue, goes with this flush, and one past its answer window gets
+        // its end.
+        if !self.kept_batches().await?.is_empty() {
+            let resumed = self.resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None);
+            match resumed.await {
+                Err(error) if is_local(&error) => return Err(error),
+                Err(error) => self.note_own_silent(&error),
+                Ok(_) => {}
             }
-            if self.left_to_host(&item, busy).await? {
-                messages.push((msg_id, item, Turn::Apart));
-                continue;
-            }
-            if !self.delivery_waits(&item).await? {
-                let last = item.rank() == Rank::Unreached;
-                later |= to_try >= OUTBOX_TRIES_PER_FLUSH || *unread.get_or_insert(last) != last;
-                if !later {
-                    to_try += 1;
-                    recipients.insert(item.to);
-                }
-            }
-            let turn = if later { Turn::Later } else { Turn::Now };
-            messages.push((msg_id, item, turn));
         }
-        Ok(OutboxTurns {
-            pass,
-            messages,
-            recipients,
-        })
+        // The one read of the outbox: each lane reads the record of a message again, with its
+        // other copies, once it is its turn.
+        let mut items = Vec::new();
+        for (msg_id, item) in self.reader().scan::<OutboxItem>(OUT_PREFIX).await? {
+            let (meta, cert) = (&self.state.meta, &self.state.cert);
+            check_queued_copy(msg_id, &item, meta, cert, &mut BTreeMap::new())?;
+            items.push(item);
+        }
+        items.sort_by_cached_key(OutboxItem::place);
+        self.note_owed_identities().await?;
+        let cutoff = self.now().saturating_sub(SENT_RETENTION_MS);
+        let mut msg_ids = Vec::new();
+        for item in items {
+            match &item.failed {
+                // Forgotten, plaintext and all, after the retention of sent messages.
+                Some((_, failed_ms)) if *failed_ms <= cutoff => {
+                    let mut tx = self.tx()?;
+                    tx.delete(&out_key(&item.msg_id))?;
+                    self.commit(tx).await?;
+                    continue;
+                }
+                Some(_) => {}
+                None if self.rests(&item) => {}
+                None => self
+                    .lanes
+                    .message_due(item.to, item.place(), item.unreached),
+            }
+            msg_ids.push(item.msg_id);
+        }
+        self.prune_sent().await?;
+        self.prune_kept_ends().await?;
+        Ok(msg_ids)
     }
 
-    /// Whether a flush leaves the delivery of `item` to the host, which is sending to `busy`
-    /// ([`App::flush_outbox_apart`]): nothing holds it, and its try would look its recipient
-    /// up first.
-    async fn left_to_host(
+    /// What became of `msg_ids`, which the outbox held when the app had told its first `told`
+    /// events.
+    async fn outbox_report(
         &self,
-        item: &OutboxItem,
-        busy: Option<&BTreeSet<[u8; 32]>>,
-    ) -> Result<bool, AppError> {
-        let Some(busy) = busy else {
-            return Ok(false);
-        };
-        Ok(
-            (busy.contains(&item.to) || self.read_is_due(&item.to).await?)
-                && !self.delivery_waits(item).await?,
-        )
+        msg_ids: Vec<String>,
+        told: usize,
+    ) -> Result<OutboxReport, AppError> {
+        let mut report = OutboxReport::default();
+        for id in msg_ids {
+            let ended = self.events.iter().skip(told).find_map(|event| match event {
+                AppEvent::MessageUndelivered { msg_id, .. } if *msg_id == id => Some(false),
+                AppEvent::DeliveryUnknown { msg_id, .. } if *msg_id == id => Some(true),
+                _ => None,
+            });
+            let list = match ended {
+                Some(false) => &mut report.undelivered,
+                Some(true) => &mut report.unknown,
+                None => match self.delivery(&id).await? {
+                    Some(Delivery::Failed { .. }) => &mut report.failed,
+                    Some(Delivery::Queued { .. }) => &mut report.queued,
+                    _ => &mut report.done,
+                },
+            };
+            list.push(id);
+        }
+        Ok(report)
     }
 
-    /// Whether the passes leave a message out for now: it was refused as not admitted or not
+    /// Whether the flushes leave a message out for now: it was refused as not admitted or not
     /// current for longer than [`UNDELIVERABLE_QUICK_MS`], the last time less than
     /// [`UNDELIVERABLE_RETRY_MS`] ago, and nothing suggests another answer since. One past its
     /// replay deadline or its firm bound goes to its end.
     fn rests(&self, item: &OutboxItem) -> bool {
         let now = self.now();
         let last = self.refused.get(&item.msg_id).map(|(_, at)| *at);
-        let deadline = item.replay_until_ms;
-        deadline.is_none_or(|deadline| self.kept_window_now() <= deadline)
+        !self.is_too_old(item)
             && last.is_some_and(|last| is_within(now, last, UNDELIVERABLE_RETRY_MS))
-            && item.undeliverable_ms.is_some_and(|since| {
-                !is_within(now, since, UNDELIVERABLE_QUICK_MS)
-                    && is_within(now, since, UNDELIVERABLE_MAX_MS)
-            })
+            && item
+                .undeliverable_ms
+                .is_some_and(|since| !is_within(now, since, UNDELIVERABLE_QUICK_MS))
     }
 
     /// Note that a message was refused as not admitted or not current at `now`.
@@ -3312,9 +3201,25 @@ impl App {
     }
 
     /// `peer` wrote to the app or took a message from it, so it may admit the app now: the
-    /// next pass tries what it refused.
+    /// next flush tries what it refused.
     pub(super) fn retry_refused_by(&mut self, peer: &[u8; 32]) {
         self.refused.retain(|_, (to, _)| to != peer);
+    }
+
+    /// `peer` took a message: those it refused, which the flushes leave out meanwhile, go
+    /// right after it.
+    async fn send_refused_by(&mut self, peer: &[u8; 32]) -> Result<(), AppError> {
+        let refused = self.refused.iter().filter(|(_, (to, _))| to == peer);
+        let msg_ids: Vec<String> = refused.map(|(msg_id, _)| msg_id.clone()).collect();
+        for msg_id in msg_ids {
+            let item = self.read_row(&msg_id, &[]).await?;
+            if let Some(item) = item.filter(|item| item.delivery_pending() && self.rests(item)) {
+                self.lanes
+                    .message_due(item.to, item.place(), item.unreached);
+            }
+        }
+        self.retry_refused_by(peer);
+        Ok(())
     }
 
     /// The delivery of the message `msg_id` that the outbox owes; `None` once it was accepted
@@ -3334,195 +3239,189 @@ impl App {
         Ok(Some(item.owed_delivery(waits)))
     }
 
-    /// One try of the delivery of one message. Returns the duty event that tells its protocol,
-    /// if the delivery was given up.
+    /// Go on with `trying`, the try of the first message due in `lane`, until it asks for
+    /// something or ended.
     ///
     /// A try whose own writes are over the store's sizes ([`StoreError::TooLarge`]), the
     /// message's outbox record or its sent copy, would be refused the same way at every
-    /// flush: the delivery is given up for good ([`App::give_up_outbox`]), and the flush goes
+    /// flush: the delivery is given up for good ([`App::give_up_outbox`]), and the lane goes
     /// on. Only the message's own bytes decide that: a failure's text is cut where it is
     /// taken ([`diagnostic`]) and left out of a record that doesn't fit with it
     /// ([`App::save_item`]). A counterparty's directory too large to cache isn't one of its
     /// writes: it is read again at each send instead (`directory.rs`).
-    async fn flush_item(
+    pub(super) async fn flush_item(
         &mut self,
-        msg_id: &str,
-        pass: Option<u64>,
-    ) -> Result<Option<Duty>, AppError> {
-        match self.try_item(msg_id, pass).await {
-            Err(AppError::Store(StoreError::TooLarge { .. })) => {
-                // The refused commit may have left memory ahead of the store: read it again
-                // before going on.
-                self.reload_now().await?;
-                match self.read_outbox(msg_id).await? {
-                    Some(item) => self.give_up_outbox(item).await.map(Some),
-                    None => Ok(None),
+        lane: &mut Lane,
+        trying: &mut Trying,
+    ) -> Result<Step, AppError> {
+        loop {
+            match self.try_item(lane, trying).await {
+                Ok(Step::Again) => {}
+                Err(AppError::Store(StoreError::TooLarge { .. })) => {
+                    // The refused commit may have left memory ahead of the store: read it again
+                    // before going on.
+                    self.reload_now().await?;
+                    if let Some(item) = self.read_outbox(&trying.msg_id).await? {
+                        self.give_up_outbox(item).await?;
+                    }
+                    return Ok(Step::Over);
                 }
+                step => return step,
             }
-            tried => tried,
         }
     }
 
-    /// One try of the delivery of one message, as one unit: the reply grant it owes and one
-    /// round of the delivery. Each is a bounded call of its own. A new hold stops what remains
-    /// of the try, and a reply grant already written stays.
+    /// One step of a message's try, by what the outbox holds of it now. A new hold stops what
+    /// remains of the try, and a reply grant already written stays.
     fn try_item<'a>(
         &'a mut self,
-        msg_id: &'a str,
-        pass: Option<u64>,
-    ) -> std::pin::Pin<
-        Box<impl std::future::Future<Output = Result<Option<Duty>, AppError>> + Send + 'a>,
-    > {
+        lane: &'a mut Lane,
+        trying: &'a mut Trying,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<Step, AppError>> + Send + 'a>>
+    {
         // Boxed where it is made. A debug build reserves stack, in every caller, for the whole
         // future at each await of it; boxed here, the caller holds a pointer. A send on a
         // small stack needs it (`test_send_runs_on_a_small_stack`).
-        Box::pin(self.try_item_inner(msg_id, pass))
+        Box::pin(self.try_item_inner(lane, trying))
     }
 
     async fn try_item_inner(
         &mut self,
-        msg_id: &str,
-        pass: Option<u64>,
-    ) -> Result<Option<Duty>, AppError> {
-        let Some(mut item) = self.read_outbox(msg_id).await? else {
-            return Ok(None);
+        lane: &mut Lane,
+        trying: &mut Trying,
+    ) -> Result<Step, AppError> {
+        let failed = lane.failed.take();
+        let appended = lane.appended.take();
+        let corrected = lane.corrected.take();
+        trying.authority = self.authority();
+        let item = self.read_row(&trying.msg_id, &[]).await?;
+        let Some(mut item) = item.filter(OutboxItem::delivery_pending) else {
+            return Ok(Step::Over);
         };
-        // Taken by the item where the try ends, not by its writes before: a try that a failure
-        // or a crash cuts short is made again in the same pass. One held back from the start
-        // writes nothing, and goes in the pass it is released in.
-        let pass = pass.or(item.pass);
-        if item.failed.is_some() {
-            return Ok(None);
-        }
+        let refused = match appended {
+            // Accepted is accepted, whatever came to hold the message or end its time meanwhile.
+            Some(Ok(answer)) => return self.accepted(trying, item, &answer).await,
+            Some(Err(error)) => Some(error),
+            None => None,
+        };
         // A delivery to a counterparty the host holds, of a message it holds, or one its
         // protocol holds back, isn't tried, a first one or a re-send ([`App::hold_queued`],
-        // [`App::hold_message`], [`super::Protocol::may_send`]);
-        // its replay deadline still runs.
-        let mut held = self.delivery_waits(&item).await?;
-        // A delivery with a replay deadline, one whose envelope may already have been sent,
-        // one a restore put back, one `queue_stored` queued, or a re-send, goes only by it,
-        // judged at the later of the device clock and a service time verified in this call
-        // (Dispatch spec 11). Without fresh verified service time, delivery waits rather than
-        // trusting the device clock alone (Dispatch spec 10.1), while the firm undeliverable
-        // bound still runs.
-        let mut time_error = None;
-        if let Some(deadline) = item.replay_until_ms {
-            if !held && self.kept_window_now() <= deadline {
-                match self.fresh_service_time().await {
-                    Ok(()) => {}
-                    Err(error) if is_local(&error) => return Err(error),
-                    Err(error) => time_error = Some(error),
-                }
-            }
-            if self.kept_window_now() > deadline {
-                return self.give_up_outbox(item).await.map(Some);
-            }
+        // [`App::hold_message`], [`super::Protocol::may_send`]). Its replay deadline and the
+        // firm bound of an undeliverable one still run. Nothing else goes on with the app until
+        // the turn ends, so the try asks again only after a request it made itself to the own
+        // Dispatch whose answer can change that: a batch, the records the protocol judges by, an
+        // append, or any that brought another own document ([`App::before_append`]).
+        let held = self.delivery_waits(&item).await?;
+        if self.is_too_old(&item) {
+            self.give_up_outbox(item).await?;
+            return Ok(Step::Over);
         }
-        // Past the firm bound, the message goes before it is tried again.
-        if item
-            .undeliverable_ms
-            .is_some_and(|since| self.now().saturating_sub(since) >= UNDELIVERABLE_MAX_MS)
+        if held && !trying.begun {
+            return Ok(Step::Over);
+        }
+        // Without an answer to its look at its own entry the app asks nobody: the message
+        // stays queued, untried. What the recipient answered before counts all the same.
+        let answered = failed.is_some() || refused.is_some();
+        if !held
+            && !answered
+            && let Err(why) = self.may_ask_others().await?
         {
-            return self.give_up_outbox(item).await.map(Some);
-        }
-        if let Some(error) = time_error {
-            item.pass = pass;
-            item.last_error = Some(diagnostic(&error));
-            self.save_item(&item).await?;
-            held = true;
-        }
-        // The reply grant is a write, and a write first sends a batch kept from an
-        // earlier call, whose settlement may commit local policy the holds read. So that
-        // batch goes first and the holds are read again after it: the entry and the
-        // delivery go by this one decision, with nothing kept settled after it.
-        if item.grant_reply && !held {
-            // A backup or a kept batch may carry an outstanding entry. Only this message's
-            // signed content can authorize it, even on the first try after a restore.
-            let plaintext = item.plaintext()?;
-            let message =
-                super::protocols::kept_message(plaintext.json()).ok_or_else(store_corrupt)?;
-            item.grant_reply = !item.resend_queued
-                && message.to != self.state.meta.identity
-                && self.protocols.adds_reply(&message, &plaintext);
-        }
-        let mut settled = Ok(());
-        if item.grant_reply && !held && self.reply_grant_owed(&item.to).await? {
-            match self
-                .resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None)
-                .await
-            {
-                Err(error) if is_local(&error) => return Err(error),
-                resumed => settled = resumed.map(|_| ()),
+            if item.last_error.as_ref() != Some(&why) {
+                item.last_error = Some(why);
+                self.save_item(&item).await?;
             }
-            held = self.delivery_waits(&item).await?;
+            return Ok(Step::Over);
         }
-        if !held {
-            item.tries = item.tries.saturating_add(1);
+        if !trying.begun {
+            trying.begun = true;
+            trying.sets_deadline = item.replay_until_ms.is_none();
         }
-        if item.grant_reply && !held {
-            let entry = match settled {
-                Ok(()) => self.grant_reply_if_owed(&item.to).await,
-                Err(error) => Err(error),
-            };
-            match entry {
-                Ok(()) => item.grant_reply = false,
-                Err(error) if is_local(&error) => return Err(error),
-                Err(error) => {
-                    item.pass = pass;
-                    item.last_error = Some(diagnostic(&error));
-                    self.save_item(&item).await?;
-                    return Ok(None);
-                }
+        let tried = match (failed, refused, corrected) {
+            (Some(error), ..) => self.try_failed(lane, trying, &mut item, error).await?,
+            (_, Some(error), _) => self.append_failed(lane, trying, &mut item, error).await?,
+            _ if held => Tried::Held,
+            (.., Some(corrected)) => self.ask_corrected(trying, &item, corrected).await?,
+            _ => self.deliver(lane, trying, &mut item).await?,
+        };
+        let tried = match tried {
+            Tried::Ask(_) | Tried::Again if held => Tried::Held,
+            tried => tried,
+        };
+        let counts = !matches!(tried, Tried::Untimed(_));
+        let (mut ends, mut refused) = (false, false);
+        match tried {
+            Tried::Ask(request) => return Ok(Step::Ask(request)),
+            Tried::Again => return Ok(Step::Again),
+            Tried::Held => {}
+            Tried::Withdraw => ends = true,
+            Tried::Accepted(answer) => return self.accepted(trying, item, &answer).await,
+            Tried::Queued(why) | Tried::Untimed(why) => item.last_error = Some(why),
+            Tried::Undeliverable(why, reason) => {
+                item.last_error = Some(why);
+                item.count_undeliverable(self.now(), reason);
+                ends = self.undeliverable(&item);
+                refused = reason != UndeliverableReason::UnknownCode;
             }
+            Tried::Failed(why) => item.failed = Some((why, self.now())),
+        }
+        if ends {
+            self.give_up_outbox(item).await?;
+            return Ok(Step::Over);
+        }
+        item.tries = item.tries.saturating_add(u64::from(counts));
+        item.unreached = trying.unreached;
+        if item.failed.is_some() {
+            self.keep_refused(&item).await?;
+        } else if !(item.unreached && self.differs_in_tries_alone(&item).await?) {
             self.save_item(&item).await?;
         }
-        if !held {
-            let tried = self.deliver(&mut item).await?;
-            item.pass = pass;
-            match tried {
-                Tried::Held => self.save_item(&item).await?,
-                Tried::Withdraw => return self.give_up_outbox(item).await.map(Some),
-                Tried::Accepted(answer) => self.accept(&item, &answer).await?,
-                Tried::Queued(why) => {
-                    item.last_error = Some(why);
-                    if !(item.unreached && self.differs_in_tries_alone(&item).await?) {
-                        self.save_item(&item).await?;
-                    }
-                }
-                Tried::Undeliverable(why, reason) => {
-                    item.last_error = Some(why);
-                    let now = self.now();
-                    item.count_undeliverable(now, reason);
-                    self.save_item(&item).await?;
-                    if reason != UndeliverableReason::UnknownCode {
-                        self.note_refused(&item, now);
-                    }
-                    if self.undeliverable(&item) {
-                        return self.give_up_outbox(item).await.map(Some);
-                    }
-                }
-                Tried::Failed(why) => {
-                    // Refused for good: the delivery ends, and its hold with it.
-                    item.failed = Some((why, self.now()));
-                    let mut tx = self.tx()?;
-                    tx.put(&out_key(&item.msg_id), &item)?;
-                    self.end_delivery(&item.msg_id, &mut tx).await?;
-                    // The refusal answers only this try: an earlier one may have been
-                    // accepted with its answer lost, and then the protocol is told so.
-                    let duty = item.give_up_duty();
-                    let unknown = matches!(duty, Duty::DeliveryUnknown { .. });
-                    if unknown {
-                        let to = self.owners_of_kind(&item.kind);
-                        self.keep_duty_for(&mut tx, to, duty.clone())?;
-                    }
-                    self.commit(tx).await?;
-                    if unknown {
-                        return Ok(Some(duty));
-                    }
-                }
-            }
+        if refused {
+            self.note_refused(&item, self.now());
         }
-        Ok(None)
+        Ok(Step::Over)
+    }
+
+    /// Whether the delivery of `item` ends whatever a try would give: its replay deadline
+    /// passed, or the firm bound of an undeliverable one.
+    fn is_too_old(&self, item: &OutboxItem) -> bool {
+        let expired = |until| self.kept_window_now() > until;
+        let undeliverable = |since| self.now().saturating_sub(since) >= UNDELIVERABLE_MAX_MS;
+        item.replay_until_ms.is_some_and(expired)
+            || item.undeliverable_ms.is_some_and(undeliverable)
+    }
+
+    /// The recipient's inbox accepted `item`.
+    async fn accepted(
+        &mut self,
+        trying: &mut Trying,
+        mut item: OutboxItem,
+        answer: &AppendAnswer,
+    ) -> Result<Step, AppError> {
+        // Every earlier append of this try was refused by a verified answer (such as `401
+        // stale_timestamp`, `409 stale_key`, or `409 identity_needed`), and this store holds no
+        // earlier send or deadline of the message. So `accept` keeps none in `sent/`, and later
+        // re-sends run for `SENT_RETENTION_MS` from `accepted_at` (Dispatch spec 11).
+        if !trying.by_deadline() {
+            item.replay_until_ms = None;
+        }
+        trying.unreached = false;
+        self.accept(&item, answer).await?;
+        Ok(Step::Over)
+    }
+
+    /// Keep `item`, just refused for good: its delivery ends, and its hold with it.
+    async fn keep_refused(&mut self, item: &OutboxItem) -> Result<(), AppError> {
+        let mut tx = self.tx()?;
+        tx.put(&out_key(&item.msg_id), item)?;
+        self.end_delivery(&item.msg_id, &mut tx).await?;
+        // The refusal answers only this try: an earlier one may have been accepted with its
+        // answer lost, and then the protocol is told so.
+        let duty = item.give_up_duty();
+        if matches!(duty, Duty::DeliveryUnknown { .. }) {
+            let to = self.owners_of_kind(&item.kind);
+            self.keep_duty_for(&mut tx, to, duty)?;
+        }
+        self.commit(tx).await
     }
 
     /// Whether the delivery of `item`, just answered `403 not_admitted`, `403 not_current` or
@@ -3640,11 +3539,11 @@ impl App {
             super::directory::put_peer(&mut tx, &item.to, &peer)?;
         }
         self.commit(tx).await?;
-        self.retry_refused_by(&item.to);
         self.events.push(AppEvent::MessageAccepted {
             msg_id: item.msg_id.clone(),
             accepted_at_ms: at,
         });
+        self.send_refused_by(&item.to).await?;
         if !own {
             self.after_accepted(&item.to, answer).await?;
         }
@@ -3727,335 +3626,466 @@ impl App {
         Ok(())
     }
 
-    /// One delivery try (module docs, steps 2 to 4): under the copy of the recipient's
-    /// `identity.json` held ([`App::deliver_under`]), and once more after reading the newest
-    /// one when an answer of its Dispatch didn't verify with the service key that copy names
-    /// and the newest names another key or Dispatch
-    /// (Dispatch spec 4.3: a copy is re-fetched after any failure). The reads are bounded
-    /// ([`App::reread_after_unverified`]); an answer that still doesn't verify is queued as
-    /// any other.
-    ///
-    /// An unverified answer allows one peer identity reread for retry. The round's budget controls
-    /// that reread, resealing after `409 stale_key` and delivery of the own identity after
-    /// `409 identity_needed`. A timestamp correction inside a Dispatch call is a separate
-    /// HTTP send. The append checks delivery holds before its timestamp retry.
+    /// The next step of a delivery (module docs), by what the app holds now: first what it
+    /// needs of the recipient's servers, one request at a time, then the reply grant, the seal
+    /// and the append.
     fn deliver<'a>(
         &'a mut self,
+        lane: &'a mut Lane,
+        trying: &'a mut Trying,
         item: &'a mut OutboxItem,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<Tried, AppError>> + Send + 'a>>
     {
         // Boxed where it is made, as `App::try_item` says.
-        Box::pin(self.deliver_inner(item))
+        Box::pin(self.deliver_inner(lane, trying, item))
     }
 
-    async fn deliver_inner(&mut self, item: &mut OutboxItem) -> Result<Tried, AppError> {
-        // The outer delivery retries share the time budget of this round.
-        let round = self.begin_budget();
-        let mut reread = false;
-        // Whether `try_item` fetched fresh service time for a deadline already on `item`.
-        let enforce_deadline = item.replay_until_ms.is_some();
-        // True while this store has committed no earlier envelope send and holds no prior
-        // replay deadline for `item` (from a restore, `queue_stored`, or a re-send). This
-        // reflects only this store's own history.
-        let mut first_try = !item.envelope_sent && item.replay_until_ms.is_none();
-        loop {
-            // Reply grant settlement or a prior retry may have committed new local
-            // policy. Re-read the common holds before further delivery work.
-            if self.delivery_waits(item).await? {
-                return Ok(Tried::Held);
-            }
-            match self.deliver_under(item, &round, enforce_deadline).await? {
-                Delivered::Tried(Tried::Accepted(answer)) => {
-                    if first_try {
-                        // Every earlier append in this call, if any (such as `401
-                        // stale_timestamp`, `409 stale_key`, or `409 identity_needed`), was
-                        // a verified refusal that appended nothing, and this store holds no
-                        // earlier send or prior deadline for `item`. Clear the pre-send
-                        // bound so `accept` records `sent/` without one and future
-                        // re-sends run for `SENT_RETENTION_MS` from `accepted_at`
-                        // (Dispatch spec 11).
-                        item.replay_until_ms = None;
-                    }
-                    return Ok(Tried::Accepted(answer));
-                }
-                Delivered::Tried(tried) => return Ok(tried),
-                // At most once a round, however long its requests take, and within its time.
-                Delivered::Unverified { held, error } => {
-                    if item.envelope_sent {
-                        first_try = false;
-                    }
-                    if reread
-                        || self.spent(&round)
-                        || !Box::pin(self.reread_after_unverified(&item.to, &held)).await?
-                    {
-                        return queued_or(error);
-                    }
-                    reread = true;
-                }
-            }
-        }
-    }
-
-    /// Read the newest `identity.json` of `to` after an answer of its Dispatch didn't verify
-    /// with the service key the copy `held` names, as after a provider loss in place, whose
-    /// new key a sender within its cache of the earlier document doesn't know (Dispatch spec
-    /// 4.3: a copy is re-fetched after any failure; 12.6). At most one such read per
-    /// identity per [`super::SENDER_REREAD_MS`], kept in memory, so a Dispatch answering under
-    /// keys no document names makes the app read no more; a read whose copy failed to
-    /// commit doesn't count. Returns whether the newest copy
-    /// names another Dispatch or key, under which the delivery is tried again; a newer copy
-    /// has the directory read again (Dispatch spec 8.1).
-    async fn reread_after_unverified(
+    async fn deliver_inner(
         &mut self,
-        to: &[u8; 32],
-        held: &IdentityDoc,
-    ) -> Result<bool, AppError> {
-        let now = self.now();
-        let lately = |at: u64| at <= now && now - at < super::SENDER_REREAD_MS;
-        if self.peer_rereads.get(to).is_some_and(|at| lately(*at)) {
-            return Ok(false);
-        }
-        let read = self.peer_identity(to, true).await;
-        // The read counts once what it took is committed, an unreadable copy included. A
-        // newer copy whose commit failed leaves the held one, and the next try reads again
-        // rather than wait out the window under a key that no longer verifies.
-        if !matches!(read, Err(AppError::Store(_))) {
-            self.peer_rereads.retain(|_, at| lately(*at));
-            self.peer_rereads.insert(*to, now);
-        }
-        let newer = match read {
-            Ok(doc) => doc,
-            Err(AppError::Store(error)) => return Err(error.into()),
-            Err(_) => return Ok(false),
-        };
-        Ok(newer.inbox() != held.inbox())
-    }
-
-    /// One try of the delivery under the recipient's `identity.json` held. Boxed where it
-    /// is made, as `App::try_item` says.
-    fn deliver_under<'a>(
-        &'a mut self,
-        item: &'a mut OutboxItem,
-        round: &'a super::CallBudget,
-        enforce_deadline: bool,
-    ) -> std::pin::Pin<
-        Box<impl std::future::Future<Output = Result<Delivered, AppError>> + Send + 'a>,
-    > {
-        Box::pin(self.deliver_under_inner(item, round, enforce_deadline))
-    }
-
-    async fn deliver_under_inner(
-        &mut self,
+        lane: &mut Lane,
+        trying: &mut Trying,
         item: &mut OutboxItem,
-        round: &super::CallBudget,
-        enforce_deadline: bool,
-    ) -> Result<Delivered, AppError> {
-        // The message is in the outbox: the own Dispatch not answering the look keeps it
-        // there, whatever it said, as nothing of the message was tried yet.
-        match self.check_own_key().await {
-            Ok(_) => {}
-            Err(error) if is_local(&error) => return Err(error),
-            Err(error) => return Ok(Delivered::Tried(Tried::Queued(diagnostic(&error)))),
-        }
+    ) -> Result<Tried, AppError> {
         let to = item.to;
         let own = to == self.state.meta.identity;
-        let invite = item.invite_code.clone();
-        // Whether this try's requests present the code. Every request whose failure goes
-        // through `failed` goes to the recipient's Dispatch: the delivery of the own
-        // `identity.json`, the directory read or the append. To another identity each of
-        // them carries the code; to the own identity none does (Dispatch wire 7.4.3, 7.4.5,
-        // 7.4.10).
-        let presented = !own && invite.is_some();
-        let doc = self.peer_identity(&to, false).await;
-        item.unreached = self.recipient_unreached(&to).await?;
-        let doc = match doc {
-            Ok(doc) => doc,
-            Err(error) => return queued_or(error).map(Delivered::Tried),
+        if own && let Some(why) = &self.lanes.own_silent {
+            return Ok(Tried::Queued(why.clone()));
+        }
+        if let Some(why) = &lane.silent {
+            trying.unreached = true;
+            return Ok(Tried::Queued(why.clone()));
+        }
+        // A fresh copy that another read brought meanwhile stands for the one the lane couldn't
+        // read.
+        trying.unreached =
+            self.lanes.just_read(&to, self.now()) == Some(true) && self.read_is_due(&to).await?;
+        let doc = match self.lane_doc(&to).await {
+            Ok(Some(doc)) => doc,
+            Ok(None) => return Ok(Tried::Ask(self.ask_lane_doc(&to))),
+            Err(error) => return queued_or(error),
         };
-        // A failed request of the try. One that presented the code and was answered `403
-        // not_admitted` drops it, as the refusal doesn't say whether the code was at fault
-        // (Dispatch spec 7): `try_item` saves the item with the undeliverable mark in one
-        // commit, and later tries present no code (Dispatch spec 11). An answer of the
-        // recipient's Dispatch that doesn't verify with the key `doc` names is tried again.
-        let failed = |item: &mut OutboxItem, error: AppError| -> Result<Delivered, AppError> {
-            if code_refused(presented, &error) {
-                item.invite_code = None;
+        match trying.reread.take() {
+            None => {}
+            Some(Reread::Address(answered, tried)) => {
+                self.peer_rereads.insert(to, self.now());
+                if *doc.inbox() == answered {
+                    return Ok(*tried);
+                }
             }
-            if is_unverified(&error) {
-                return Ok(Delivered::Unverified {
-                    held: Box::new(doc.clone()),
-                    error,
-                });
+            Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
+        }
+        // The directory just read isn't of the copy held now, which it may have brought itself:
+        // it is read again, once a lane. A recipient that names a newer document at each read
+        // would keep the app reading, so its messages wait for the next flush.
+        if trying
+            .directory
+            .as_ref()
+            .is_some_and(|read| !read.is_under(&doc))
+        {
+            trying.directory = None;
+            if std::mem::replace(&mut lane.reread, true) {
+                let why = "Dispatch spec 8.1: the recipient's directory names a newer identity.json \
+                           at each read";
+                lane.silent = Some(why.to_owned());
+                trying.unreached = true;
+                return Ok(Tried::Queued(why.to_owned()));
             }
-            queued_or(error).map(Delivered::Tried)
-        };
+        }
+        // What an earlier address was given says nothing about this one, nor does the delivery of
+        // an earlier own document: the certificate presented now may only be in the newer one.
+        let at = (Address::of(&doc), self.state.own_doc.version());
+        if trying.at.as_ref() != Some(&at) {
+            trying.at = Some(at);
+            trying.own_identity = OwnIdentity::IfOlder;
+        }
         if let Some(sealed) = &item.sealed
             && (sealed.origin != doc.inbox().url || sealed.generation != doc.generation())
         {
             item.sealed = None;
         }
-        if !own
-            && let Err(error) = self
-                .deliver_own_identity(&to, invite.as_deref(), false)
-                .await
-        {
-            return failed(item, error);
+        // Each request to the recipient's Dispatch presents the message's invite code: the
+        // delivery of the own `identity.json`, the directory read and the append. To the own
+        // identity none does (Dispatch wire 7.4.3, 7.4.5, 7.4.10).
+        let invite = item.invite_code.clone().filter(|_| !own);
+        let hands_over = match trying.own_identity {
+            _ if own => false,
+            OwnIdentity::IfOlder => self.owes_identity(&to).await?,
+            OwnIdentity::Needed => true,
+            OwnIdentity::Delivered | OwnIdentity::DeliveredAgain => false,
+        };
+        if hands_over {
+            return asked(self.ask_hand_over(&to, &doc, invite));
         }
-        if item.sealed.is_none()
-            && let Err(error) = self.seal(item, invite.as_deref()).await
-        {
-            return failed(item, error);
-        }
-        let mut resealed = 0usize;
-        let mut redelivered = false;
-        loop {
-            let Some(sealed) = item.sealed.clone() else {
-                return Ok(Delivered::Tried(Tried::Queued("not sealed".into())));
-            };
-            // Identity delivery, sealing and retry preparation may write state. The
-            // owning protocol checks the resulting state before each actual append,
-            // including every retry, for both own and peer recipients.
-            if let Some(stopped) = self.before_append(item, enforce_deadline).await? {
-                return Ok(Delivered::Tried(stopped));
-            }
-            // A prepared envelope can be held or withdrawn before its first attempt.
-            // Commit possible delivery and its replay deadline (anchored at this first
-            // possible send unless the item already carries one) immediately before the
-            // first transport call, so a crash or lost answer can neither be reported as
-            // definite non-delivery nor outlive the duplicate window (Dispatch spec 11).
-            if !item.envelope_sent {
-                let previous_deadline = item.replay_until_ms;
-                if item.replay_until_ms.is_none() {
-                    item.replay_until_ms = Some(replay_deadline(self.now()));
+        let mut routed = None;
+        if item.sealed.is_none() {
+            // Read by its signed common fields, as every kept copy is ([`own_message`]): the
+            // body rules judged it when it was queued, and a changed rule never stops it.
+            let plaintext = item.plaintext()?;
+            let message =
+                super::protocols::kept_message(plaintext.json()).ok_or_else(store_corrupt)?;
+            if own {
+                match self.routes(&to, &message, None).await {
+                    Ok(found) => routed = Some(found),
+                    Err(error) => {
+                        self.note_own_silent(&error);
+                        return queued_or(error);
+                    }
                 }
-                item.envelope_sent = true;
-                self.save_item(item).await?;
+            } else {
+                // A cached directory that leaves no app is read again once before the
+                // recipient counts as unreachable (Dispatch spec 8.1).
+                let read = trying.directory.take();
+                let just_read = read.is_some();
+                let directory = match read {
+                    Some(directory) => Some(*directory),
+                    None => self.usable_directory(&to, &doc).await?,
+                };
+                if let Some(directory) = directory {
+                    let routes = self.choose(&to, &doc, &directory, &message).await?;
+                    if !routes.is_empty() {
+                        routed = Some((routes, directory.apps_version));
+                    } else if just_read {
+                        return queued_or(no_reachable_app());
+                    }
+                }
+                if routed.is_none() {
+                    return asked(self.ask_directory(&to, &doc, invite));
+                }
+            }
+        }
+        if let Some(stopped) = self.prepare_append(item, trying.by_deadline()).await? {
+            return Ok(stopped);
+        }
+        if let Some((routes, apps_version)) = routed
+            && let Err(error) = self.seal(item, &doc, &routes, apps_version).await
+        {
+            return queued_or(error);
+        }
+        self.append(lane, trying, item, &doc).await
+    }
+
+    /// Note that the own Dispatch gave no answer, if `error` says so.
+    fn note_own_silent(&mut self, error: &AppError) {
+        if no_answer(error) {
+            self.lanes.own_silent = Some(diagnostic(error));
+        }
+    }
+
+    /// What a delivery needs of the own Dispatch before its envelope goes: the service time its
+    /// replay deadline is judged by, and the reply grant it owes. Returns what stops the try.
+    async fn prepare_append(
+        &mut self,
+        item: &mut OutboxItem,
+        enforce_deadline: bool,
+    ) -> Result<Option<Tried>, AppError> {
+        // A delivery with a replay deadline, one whose envelope may already have been sent,
+        // one a restore put back, one `queue_stored` queued, or a re-send, goes only by it,
+        // judged at the later of the device clock and a service time verified lately
+        // (Dispatch spec 11). Without one, delivery waits rather than trusting the device clock
+        // alone (Dispatch spec 10.1).
+        if enforce_deadline && let Some(deadline) = item.replay_until_ms {
+            if !self.is_fresh(self.time_fresh_at.as_ref())
+                && let Some(why) = &self.lanes.own_silent
+            {
+                return Ok(Some(Tried::Untimed(why.clone())));
+            }
+            let sampled = self.fresh_service_time().await;
+            if matches!(&sampled, Err(error) if is_local(error)) {
+                return sampled.map(|()| None);
+            }
+            // A refusal shows a time too.
+            if self.kept_window_now() > deadline {
+                return Ok(Some(Tried::Withdraw));
+            }
+            if let Err(error) = sampled {
+                self.note_own_silent(&error);
+                return Ok(Some(Tried::Untimed(diagnostic(&error))));
+            }
+        }
+        if !item.grant_reply {
+            return Ok(None);
+        }
+        // A backup or a kept batch may carry an outstanding entry. Only this message's
+        // signed content can authorize it, even on the first try after a restore.
+        let plaintext = item.plaintext()?;
+        let message = super::protocols::kept_message(plaintext.json()).ok_or_else(store_corrupt)?;
+        item.grant_reply = !item.resend_queued
+            && message.to != self.state.meta.identity
+            && self.protocols.adds_reply(&message, &plaintext);
+        // The reply grant is a write, and a write first sends a batch kept from an
+        // earlier call, whose settlement may commit local policy the holds read. So that
+        // batch goes first and the holds are read again after it: the entry and the
+        // delivery go by this one decision, with nothing kept settled after it.
+        let mut settled = Ok(());
+        let owed = item.grant_reply && self.reply_grant_owed(&item.to).await?;
+        if owed {
+            if let Some(why) = &self.lanes.own_silent {
+                return Ok(Some(Tried::Queued(why.clone())));
+            }
+            if self.kept_ahead().await?.is_some() {
+                settled = self
+                    .resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None)
+                    .await
+                    .map(drop);
+                if matches!(&settled, Err(error) if is_local(error)) {
+                    return settled.map(|()| None);
+                }
                 if self.delivery_waits(item).await? {
-                    // No transport call followed this new mark. Restore the known
-                    // non-delivery and any earlier deadline before exposing the stopped
-                    // item to another caller.
-                    item.envelope_sent = false;
-                    item.replay_until_ms = previous_deadline;
-                    self.save_item(item).await?;
-                    return Ok(Delivered::Tried(Tried::Held));
+                    return Ok(Some(Tried::Held));
                 }
             }
-            // Persisting the possible send may also have used the remaining window.
-            if enforce_deadline && let Some(stopped) = self.replay_deadline_decision(item, None) {
-                return Ok(Delivered::Tried(stopped));
-            }
-            let peer = if own {
-                None
-            } else {
-                Some(self.peer_client(&to, &doc)?)
-            };
-            let started = peer
-                .as_ref()
-                .unwrap_or(&self.client)
-                .start_append(
-                    sealed.envelope.as_bytes().to_vec(),
-                    sealed.apps_version,
-                    if own { None } else { invite.as_deref() },
-                )
-                .await;
-            let started = if own {
-                self.take(started).await
-            } else {
-                started.map_err(AppError::from)
-            };
-            let result = match started {
-                Ok(call) => {
-                    if call.needs_retry() {
-                        // Keep the first authenticated response before another decision;
-                        // a withheld timestamp retry is not a failed or accepted delivery.
-                        if own {
-                            self.keep_observations().await?;
-                        }
-                        if let Some(stopped) = self.before_append(item, enforce_deadline).await? {
-                            return Ok(Delivered::Tried(stopped));
-                        }
-                    }
-                    let answer = peer
-                        .as_ref()
-                        .unwrap_or(&self.client)
-                        .finish_append(call)
-                        .await;
-                    if own {
-                        self.take(answer).await
-                    } else {
-                        answer.map_err(AppError::from)
-                    }
-                }
+        }
+        if item.grant_reply {
+            let granted = match settled {
+                Ok(()) => self.grant_reply_if_owed(&item.to).await,
                 Err(error) => Err(error),
             };
-            match result {
-                Ok(answer) => return Ok(Delivered::Tried(Tried::Accepted(answer))),
-                Err(AppError::Dispatch(ClientError::Dispatch {
-                    code: ErrorCode::StaleKey,
-                    current,
-                    ..
-                })) if resealed < RESEALS => {
-                    resealed = resealed.saturating_add(1);
-                    self.take_stale_key(&to, &current).await?;
-                    // Past the round's time the reseal waits for the next try, which seals
-                    // to the keys just taken on its first attempt.
-                    if self.spent(round) {
-                        item.sealed = None;
-                        return Ok(Delivered::Tried(Tried::Queued(
-                            "409 stale_key: sealed again at the next try".into(),
-                        )));
-                    }
-                    if let Err(error) = self.seal(item, invite.as_deref()).await {
-                        return failed(item, error);
-                    }
+            match granted {
+                Ok(()) => item.grant_reply = false,
+                Err(error) if is_local(&error) => return Err(error),
+                Err(error) => {
+                    self.note_own_silent(&error);
+                    return Ok(Some(Tried::Queued(diagnostic(&error))));
                 }
-                Err(AppError::Dispatch(ClientError::Dispatch {
-                    code: ErrorCode::IdentityNeeded,
-                    ..
-                })) if !redelivered && !own => {
-                    redelivered = true;
-                    // Past the round's time the delivery of the own `identity.json` waits
-                    // for the next try, whose first attempt makes it: the Dispatch's copy is
-                    // taken as unknown.
-                    if self.spent(round) {
-                        self.note_known_version(&to, None).await?;
-                        return Ok(Delivered::Tried(Tried::Queued(
-                            "409 identity_needed: delivered at the next try".into(),
-                        )));
-                    }
-                    if let Err(error) = self
-                        .deliver_own_identity(&to, invite.as_deref(), true)
-                        .await
-                    {
-                        return failed(item, error);
-                    }
-                }
-                Err(AppError::Dispatch(ClientError::Dispatch {
-                    code: ErrorCode::Moved,
-                    ..
-                })) => {
-                    // Sent at the new service once the recipient's identity.json names it
-                    // (Dispatch spec 11).
-                    self.peer_identity(&to, true).await.ok();
-                    self.mark_directory_stale(&to).await?;
-                    return Ok(Delivered::Tried(Tried::Queued("moved".into())));
-                }
-                Err(error) => return failed(item, error),
             }
+        }
+        self.save_item(item).await?;
+        let waits = owed && self.delivery_waits(item).await?;
+        Ok(waits.then_some(Tried::Held))
+    }
+
+    /// A request of the try to the recipient's Dispatch failed. One that presented the
+    /// message's invite code and was answered `403 not_admitted` drops the code, as the refusal
+    /// doesn't say whether it was at fault (Dispatch spec 7): it is saved with the
+    /// undeliverable mark in one commit, and later tries present none (Dispatch spec 11).
+    ///
+    /// After an answer that doesn't verify with the service key the copy held names, the
+    /// newest `identity.json` is read, as a provider loss in place has a new key that a sender
+    /// within its cache of the earlier document doesn't know (Dispatch spec 4.3: a copy is
+    /// re-fetched after any failure; 12.6). If it names another key or Dispatch the message
+    /// goes there. At most one such read per identity per [`super::SENDER_REREAD_MS`], kept in
+    /// memory, so a Dispatch answering under keys no document names makes the app read no
+    /// more.
+    async fn try_failed(
+        &mut self,
+        lane: &mut Lane,
+        trying: &mut Trying,
+        item: &mut OutboxItem,
+        error: AppError,
+    ) -> Result<Tried, AppError> {
+        let own = item.to == self.state.meta.identity;
+        if code_refused(!own && item.invite_code.is_some(), &error) {
+            item.invite_code = None;
+        }
+        if own {
+            self.note_own_silent(&error);
+        }
+        trying.unreached |= no_answer(&error);
+        let unverified = is_unverified(&error);
+        let tried = queued_or(error)?;
+        if own || !unverified {
+            return Ok(tried);
+        }
+        trying.maybe_accepted |= item.envelope_sent;
+        let now = self.now();
+        self.peer_rereads
+            .retain(|_, at| *at <= now && now - *at < super::SENDER_REREAD_MS);
+        if self.peer_rereads.contains_key(&item.to) {
+            return Ok(tried);
+        }
+        self.read_again(lane, trying, item, tried).await
+    }
+
+    /// Read the recipient's `identity.json` again, once a lane: the service at the address held
+    /// is no longer its own. The try goes on at the address the newest copy names, or comes to
+    /// `tried` if that is the same.
+    async fn read_again(
+        &mut self,
+        lane: &mut Lane,
+        trying: &mut Trying,
+        item: &OutboxItem,
+        tried: Tried,
+    ) -> Result<Tried, AppError> {
+        let held = identity::held_copy(&self.reader(), &item.to).await?;
+        let Some((held, _)) = held.filter(|_| !lane.reread) else {
+            return Ok(tried);
+        };
+        lane.reread = true;
+        trying.reread = Some(Reread::Address(held.inbox().clone(), Box::new(tried)));
+        Ok(Tried::Ask(self.ask_lane_doc(&item.to)))
+    }
+
+    /// Append the envelope sealed, unless a hold or the replay deadline stops it. Boxed where
+    /// it is made, as `App::try_item` says.
+    fn append<'a>(
+        &'a mut self,
+        lane: &'a mut Lane,
+        trying: &'a mut Trying,
+        item: &'a mut OutboxItem,
+        doc: &'a IdentityDoc,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<Tried, AppError>> + Send + 'a>>
+    {
+        Box::pin(self.append_inner(lane, trying, item, doc))
+    }
+
+    async fn append_inner(
+        &mut self,
+        lane: &mut Lane,
+        trying: &mut Trying,
+        item: &mut OutboxItem,
+        doc: &IdentityDoc,
+    ) -> Result<Tried, AppError> {
+        let Some(sealed) = item.sealed.clone() else {
+            return Ok(Tried::Queued("not sealed".into()));
+        };
+        if let Some(stopped) = self.before_append(trying, item).await? {
+            return Ok(stopped);
+        }
+        // Commit possible delivery and its replay deadline (anchored at this first
+        // possible send unless the item already carries one) immediately before the
+        // first transport call, so a crash or lost answer can neither be reported as
+        // definite non-delivery nor outlive the duplicate window (Dispatch spec 11).
+        if !item.envelope_sent {
+            if item.replay_until_ms.is_none() {
+                item.replay_until_ms = Some(replay_deadline(self.now()));
+            }
+            item.envelope_sent = true;
+            self.save_item(item).await?;
+        }
+        // Persisting the possible send may also have used the remaining window.
+        if trying.by_deadline()
+            && let Some(stopped) = self.replay_deadline_decision(item, None)
+        {
+            return Ok(stopped);
+        }
+        let (envelope, apps_version) = (sealed.envelope.as_bytes().to_vec(), sealed.apps_version);
+        if item.to != self.state.meta.identity {
+            let client = Arc::new(self.peer_client(&item.to, doc)?);
+            let (asks, invite) = (Arc::clone(&client), item.invite_code.clone());
+            let start = async move {
+                let invite = invite.as_deref();
+                asks.start_append(envelope, apps_version, invite).await
+            };
+            let finish = async move |started| {
+                let result = match started {
+                    Ok(call) => client.finish_append(call).await,
+                    Err(error) => Err(error),
+                };
+                Came::Appended(result.map_err(Into::into))
+            };
+            return Ok(Tried::Ask(self.lane_request(
+                Address::of(doc),
+                true,
+                start,
+                finish,
+            )));
+        }
+        // The own Dispatch is asked with the app, as for every other write.
+        let started = self.client.start_append(envelope, apps_version, None).await;
+        let result = match self.take(started).await {
+            Ok(call) => {
+                if call.needs_retry() {
+                    // Keep the first authenticated response before another decision;
+                    // a withheld timestamp retry is not a failed or accepted delivery.
+                    self.keep_observations().await?;
+                    if self.delivery_waits(item).await? {
+                        return Ok(Tried::Held);
+                    }
+                    if let Some(stopped) = self.before_append(trying, item).await? {
+                        return Ok(stopped);
+                    }
+                }
+                let answer = self.client.finish_append(call).await;
+                self.take(answer).await
+            }
+            Err(error) => Err(error),
+        };
+        match result {
+            Ok(answer) => Ok(Tried::Accepted(answer)),
+            Err(error) => self.append_failed(lane, trying, item, error).await,
+        }
+    }
+
+    /// Make the last request of the try once more, under the time its refusal named. An append
+    /// is judged again first.
+    async fn ask_corrected(
+        &mut self,
+        trying: &mut Trying,
+        item: &OutboxItem,
+        corrected: Corrected,
+    ) -> Result<Tried, AppError> {
+        if corrected.appends
+            && let Some(stopped) = self.before_append(trying, item).await?
+        {
+            return Ok(stopped);
+        }
+        Ok(Tried::Ask(corrected.request))
+    }
+
+    /// The append was refused, or its answer lost.
+    async fn append_failed(
+        &mut self,
+        lane: &mut Lane,
+        trying: &mut Trying,
+        item: &mut OutboxItem,
+        error: AppError,
+    ) -> Result<Tried, AppError> {
+        let own = item.to == self.state.meta.identity;
+        match error {
+            AppError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::StaleKey,
+                current,
+                ..
+            }) if trying.resealed < RESEALS => {
+                trying.resealed = trying.resealed.saturating_add(1);
+                item.sealed = None;
+                self.save_item(item).await?;
+                let doc = match identity::held_copy(&self.reader(), &item.to).await? {
+                    Some((doc, _)) if !own => doc,
+                    _ => self.state.own_doc.clone(),
+                };
+                if !own && !lane.reread && names_unlisted_app(&item.to, &doc, &current) {
+                    lane.reread = true;
+                    trying.reread = Some(Reread::NewApp(current));
+                    return Ok(Tried::Ask(self.ask_lane_doc(&item.to)));
+                }
+                self.take_stale_key(&item.to, &doc, &current).await?;
+                Ok(Tried::Again)
+            }
+            AppError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::IdentityNeeded,
+                ..
+            }) if !own && trying.own_identity != OwnIdentity::DeliveredAgain => {
+                trying.own_identity = OwnIdentity::Needed;
+                Ok(Tried::Again)
+            }
+            AppError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::Moved,
+                ..
+            }) => {
+                self.mark_directory_stale(&item.to).await?;
+                // Sent at the new service once the recipient's identity.json names it
+                // (Dispatch spec 11). The app follows its own by itself.
+                let tried = Tried::Queued("moved".into());
+                if own {
+                    return Ok(tried);
+                }
+                self.read_again(lane, trying, item, tried).await
+            }
+            error => self.try_failed(lane, trying, item, error).await,
         }
     }
 
     /// Whether the delivery of an outbox message waits: the host holds its counterparty
     /// ([`App::hold_queued`]) or the message itself ([`App::hold_message`]), or its protocol
-    /// holds it back ([`super::Protocol::may_send`]). Every call that tries a
-    /// delivery ([`App::send`], [`App::flush_message`], [`App::resend`],
-    /// [`App::flush_outbox`]) goes through `try_item`, which asks this, so no call passes
-    /// any of the holds.
+    /// holds it back ([`super::Protocol::may_send`]). Every try of a delivery asks this at each
+    /// turn of the recipient's lane ([`App::try_item`]), so none passes any of the holds.
     async fn delivery_waits(&self, item: &OutboxItem) -> Result<bool, AppError> {
         if item.to == self.state.meta.identity && self.recovery_required().is_some() {
             return Ok(true);
         }
-        Ok(self.delivery_holds(item).await?.any())
+        // The protocol is asked last, only about a message nothing else holds.
+        Ok(self.delivery_holds(item).await?.any() || !self.may_send(item))
     }
 
     async fn delivery_holds(&self, item: &OutboxItem) -> Result<DeliveryHolds, AppError> {
@@ -4064,7 +4094,6 @@ impl App {
             message: reader.exists(&message_hold_key(&item.msg_id)).await?,
             restore: reader.exists(&restore_hold_key(&item.msg_id)).await?,
             counterparty: reader.exists(&hold_key(&item.to)).await?,
-            may_send: self.may_send(item),
         })
     }
 
@@ -4153,27 +4182,33 @@ impl App {
         }
     }
 
-    /// Check every append's replay deadline after preparation, including a signed timestamp
-    /// retry and a protocol that requests no records (Dispatch spec 11).
+    /// Check every append after preparation, including a signed timestamp retry and a protocol
+    /// that requests no records: by its protocol, by what the app acts by, and by its replay
+    /// deadline (Dispatch spec 11).
     async fn before_append(
         &mut self,
+        trying: &mut Trying,
         item: &OutboxItem,
-        enforce_deadline: bool,
     ) -> Result<Option<Tried>, AppError> {
-        let decision = self.append_decision(item).await?;
-        if enforce_deadline {
+        let decision = self.judge_append(item).await?;
+        // A request of the step to the own Dispatch, for its own entry, a time, its apps or the
+        // records, may have brought another own document. Whether the message goes, and where, is
+        // decided anew by that one.
+        if trying.authority != self.authority() {
+            return Ok(Some(Tried::Again));
+        }
+        if trying.by_deadline() {
             Ok(self.replay_deadline_decision(item, decision))
         } else {
             Ok(decision)
         }
     }
 
-    /// Read only this message owner's registered policies and keep their observations
-    /// in this attempt. A retry, including the signed timestamp retry, starts here anew.
-    async fn append_decision(&mut self, item: &OutboxItem) -> Result<Option<Tried>, AppError> {
-        if self.delivery_waits(item).await? {
-            return Ok(Some(Tried::Held));
-        }
+    /// What the protocol of `item` says of the append by the records it names, read now
+    /// ([`super::Protocol::append_records`]). Read only this message owner's registered
+    /// policies and keep their observations in this attempt. A retry, including the signed
+    /// timestamp retry, starts here anew.
+    async fn judge_append(&mut self, item: &OutboxItem) -> Result<Option<Tried>, AppError> {
         let Some(owner) = self.protocols.of_kind(&item.kind).cloned() else {
             return Ok(None);
         };
@@ -4207,15 +4242,18 @@ impl App {
         {
             return Ok(Some(Tried::Held));
         }
-        let authority = (self.state.own_doc.hash(), self.state.cert.hash());
+        if let Some(why) = &self.lanes.own_silent {
+            return Ok(Some(Tried::Queued(why.clone())));
+        }
         let mut records = Vec::with_capacity(targets.len());
         for target in targets {
-            let read = Box::pin(self.read_record_fresh(&target)).await?;
+            let (read, _, failed) = Box::pin(self.read_record_failing(&target)).await?;
+            if let Some(error) = &failed {
+                self.note_own_silent(error);
+            }
             records.push((target, read));
         }
-        if authority != (self.state.own_doc.hash(), self.state.cert.hash())
-            || self.delivery_waits(item).await?
-        {
+        if self.delivery_waits(item).await? {
             return Ok(Some(Tried::Held));
         }
         Ok(
@@ -4227,42 +4265,38 @@ impl App {
         )
     }
 
-    /// Seal the item's signed plaintext to the recipient apps, and commit the envelope
-    /// before it is sent. Boxed where it is made, as `App::try_item` says.
+    /// What the app acts by: the hashes of its own `identity.json` and of its certificate.
+    pub(super) fn authority(&self) -> [[u8; 32]; 2] {
+        [self.state.own_doc.hash(), self.state.cert.hash()]
+    }
+
+    /// Seal the item's signed plaintext to the recipient apps `routes` of `doc`'s identity,
+    /// chosen at `apps_version`, and commit the envelope before it is sent. Boxed where it is
+    /// made, as `App::try_item` says.
     fn seal<'a>(
         &'a mut self,
         item: &'a mut OutboxItem,
-        invite: Option<&'a str>,
+        doc: &'a IdentityDoc,
+        routes: &'a [Route],
+        apps_version: u64,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<(), AppError>> + Send + 'a>>
     {
-        Box::pin(self.seal_inner(item, invite))
-    }
-
-    async fn seal_inner(
-        &mut self,
-        item: &mut OutboxItem,
-        invite: Option<&str>,
-    ) -> Result<(), AppError> {
-        let plaintext = item.plaintext()?;
-        // Read by its signed common fields, as every kept copy is ([`own_message`]): the
-        // body rules judged it when it was queued, and a changed rule never stops it.
-        let message = super::protocols::kept_message(plaintext.json()).ok_or_else(store_corrupt)?;
-        let (routes, apps_version) = self.routes(&item.to, &message, invite).await?;
-        let recipients: Vec<_> = routes.iter().map(|r: &Route| r.recipient).collect();
-        let envelope = pubky_dispatch_core::envelope::seal_retained(
-            &item.to,
-            &recipients,
-            &plaintext.encode(),
-            item.notify,
-        )?;
-        let doc = self.peer_identity(&item.to, false).await?;
-        item.sealed = Some(Sealed {
-            envelope,
-            apps_version,
-            origin: doc.inbox().url.clone(),
-            generation: doc.generation(),
-        });
-        self.save_item(item).await
+        Box::pin(async move {
+            let recipients: Vec<_> = routes.iter().map(|route| route.recipient).collect();
+            let envelope = pubky_dispatch_core::envelope::seal_retained(
+                &item.to,
+                &recipients,
+                &item.plaintext()?.encode(),
+                item.notify,
+            )?;
+            item.sealed = Some(Sealed {
+                envelope,
+                apps_version,
+                origin: doc.inbox().url.clone(),
+                generation: doc.generation(),
+            });
+            self.save_item(item).await
+        })
     }
 
     /// An append the counterparty's inbox accepted, its acceptance committed: what its
@@ -4277,23 +4311,21 @@ impl App {
         {
             self.mark_directory_stale(to).await?;
         }
-        // Delivered again whenever the Dispatch shows an older version (Dispatch spec 6.1); a
-        // failure here leaves it to the next send.
-        let _ = self.deliver_own_identity(to, None, false).await;
+        // Delivered again whenever the Dispatch shows an older version (Dispatch spec 6.1), once
+        // the messages to it went; a failure leaves it to the next send.
+        if self.owes_identity(to).await? {
+            self.lanes.identity_due(*to);
+        }
         Ok(())
     }
 }
 
-/// What one try of a delivery came to.
-enum Delivered {
-    /// Held, or tried: accepted, queued, undeliverable or failed.
-    Tried(Tried),
-    /// An answer of the recipient's Dispatch that didn't verify with the service key of the
-    /// copy `held` of its `identity.json`.
-    Unverified {
-        held: Box<IdentityDoc>,
-        error: AppError,
-    },
+/// The try goes on with the answer to `request`, if it can be made.
+fn asked(request: Result<LaneRequest, AppError>) -> Result<Tried, AppError> {
+    match request {
+        Ok(request) => Ok(Tried::Ask(request)),
+        Err(error) => queued_or(error),
+    }
 }
 
 /// Whether `error` is an answer whose service signature is missing or doesn't verify with
@@ -4313,7 +4345,7 @@ pub(crate) const MAX_DIAGNOSTIC_BYTES: usize = 512;
 /// A failure's text as an outbox record keeps it: cut to [`MAX_DIAGNOSTIC_BYTES`] at a
 /// character boundary. What a failure says must never decide whether the message it
 /// answers stays queued: every text a record takes from an error goes through here.
-fn diagnostic(error: &impl std::fmt::Display) -> String {
+pub(super) fn diagnostic(error: &impl std::fmt::Display) -> String {
     let mut text = error.to_string();
     if text.len() > MAX_DIAGNOSTIC_BYTES {
         let mut end = MAX_DIAGNOSTIC_BYTES;
@@ -4587,7 +4619,6 @@ mod tests {
             resend_queued: true,
             replay_until_ms: Some(1_000 + SENT_RETENTION_MS),
             envelope_sent: true,
-            pass: None,
             unreached: false,
         }
     }
