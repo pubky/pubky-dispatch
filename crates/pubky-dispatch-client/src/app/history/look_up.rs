@@ -170,8 +170,8 @@ impl App {
     }
 
     /// What the files say of each wanted record, in the order they were asked for. Where the index
-    /// on the device doesn't say of a record what it said at [`App::look_up`], it is
-    /// [`Found::CantTell`] without a value: look it up again.
+    /// on the device doesn't say of a record what it said at [`App::look_up`], or that was another
+    /// identity's app, it is [`Found::CantTell`] without a value: look it up again.
     ///
     /// # Errors
     ///
@@ -183,6 +183,7 @@ impl App {
             files,
             current,
         } = read;
+        let is_own = look_up.identity == self.state.meta.identity;
         let view = self.history_view();
         let mut index = Judge::new(&view);
         // What the Homeserver didn't answer for is `None`.
@@ -206,7 +207,7 @@ impl App {
             let (collection, key) = (&wanted.collection, &wanted.key);
             // It may have moved while the files were read, or moved again.
             let now = index.judge(place.as_ref(), collection, key, wanted.dated_ms)?;
-            if now != judged {
+            if now != judged || !is_own {
                 let later = !matches!(now.moved, Moved::CantTell { later: false });
                 let values = Vec::new();
                 found.push(Found::CantTell { later, values });

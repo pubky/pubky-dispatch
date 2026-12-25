@@ -99,6 +99,21 @@ async fn test_history_look_up_gives_what_it_read_beside_a_missing_file() {
     }
 }
 
+/// A look-up that the app of another identity began says nothing of this one's records.
+#[tokio::test]
+async fn test_history_look_up_of_another_identity_cant_tell() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let asked = [wanted(&s, &phone, "a")];
+    let own = phone.state.meta.identity;
+    for (identity, expected) in [(own, Found::NoHistory), ([9; 32], FOUND_LATER)] {
+        let look_up = phone.look_up(&asked).await.unwrap();
+        let read = look_up.read(s.w.homeserver.as_ref()).await;
+        phone.state.meta.identity = identity;
+        assert_eq!(phone.finish_look_up(read).await.unwrap(), [expected]);
+    }
+}
+
 /// A file refused to the app has nothing to wait for. One the app can't read yet has, unless
 /// another file of the record is lost, and so has one that another Homeserver than the user's
 /// doesn't have or give.
