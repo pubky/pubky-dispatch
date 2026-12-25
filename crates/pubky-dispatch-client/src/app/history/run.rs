@@ -256,7 +256,7 @@ impl App {
     async fn history_places(&self) -> Result<VecDeque<Place>, AppError> {
         let histories = self.protocols.history_collections();
         let mut members = self.protocols.collections();
-        for name in self.protocols.collection_names() {
+        for name in self.collection_names() {
             let records = if histories.contains(&name) {
                 self.records_of(&name).await?
             } else {

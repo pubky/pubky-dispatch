@@ -40,11 +40,17 @@ impl App {
         })
     }
 
+    /// The names of the registered collections, each once also where several policies share one.
+    pub(super) fn collection_names(&self) -> BTreeSet<String> {
+        let collections = self.protocols.collections();
+        collections.into_iter().map(|c| c.name).collect()
+    }
+
     /// The copies this app keeps over a delete, of records of the history `place`, but for those
     /// no file can account for: a divergent one, and one whose value the app can't read.
     async fn kept_copies(&self, place: &Place) -> Result<Vec<SharedRecord>, AppError> {
         let mut copies = Vec::new();
-        for name in self.protocols.collection_names() {
+        for name in self.collection_names() {
             for record in self.records_needing_care(&name).await? {
                 let comparable = !record.divergent && record.content.value().is_some();
                 if !record.deleted || !comparable || record.key == place.key {
