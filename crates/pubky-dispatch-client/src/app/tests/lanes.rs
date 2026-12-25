@@ -367,6 +367,23 @@ async fn test_lanes_reply_grant_is_written_once_over_a_crash() {
     }
 }
 
+/// A reply grant removed while a request of the lane is out is written again before the message
+/// goes.
+#[tokio::test]
+async fn test_lanes_reply_grant_removed_meanwhile_is_written_before_the_append() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND - 1).await;
+    assert_eq!(grants_to(&s, &carol.pubky), 1);
+    app.remove_reply(&carol.pubky).await.unwrap();
+    finish(&mut app, &work, ask).await;
+    assert_eq!(carol.dispatch.received(), ids);
+    assert_eq!(grants_to(&s, &carol.pubky), 2);
+}
+
 /// A message taken back while a request of its lane is out isn't sent, whatever the answer. The
 /// lane goes on with the next one.
 #[tokio::test]
@@ -1014,8 +1031,41 @@ async fn test_lanes_flush_reads_the_outbox_once() {
         ));
     }
     // Values read by key, scans and commits, first of the flush, then of the lanes.
-    let (flush, lane) = ((1, 5, 0), 17);
+    let (flush, lane) = ((1, 5, 0), 18);
     assert_eq!(costs, [(flush, (lane, 0, 0)), (flush, (47 * lane, 0, 0))]);
+}
+
+/// The messages that wait for a contact look once in all for the reply grant the app holds for it.
+#[tokio::test]
+async fn test_lanes_flush_looks_for_a_reply_grant_once_a_contact() {
+    let mut reads = Vec::new();
+    for (messages, kind) in [
+        (1, "sample.resend"),
+        (1, "sample.note"),
+        (4, "sample.resend"),
+        (4, "sample.note"),
+    ] {
+        let s = Setup::new(false);
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()),
+            StoreFault::None,
+        ));
+        let (mut app, _) = s.join_latent(store.clone()).await;
+        s.w.homeserver.set_down(true);
+        let carol = identity("carol").public();
+        app.invite(&carol).await.unwrap();
+        for _ in 0..messages {
+            let mut message = note_to(carol, "hello");
+            message.kind = kind.into();
+            app.queue(message).await.unwrap();
+        }
+        app.flush_outbox().await.unwrap();
+        let before = store.gets();
+        app.flush_outbox().await.unwrap();
+        reads.push(store.gets() - before);
+    }
+    // A `sample.resend` adds no grant.
+    assert_eq!([reads[1] - reads[0], reads[3] - reads[2]], [1, 1]);
 }
 
 /// A lane sends nothing to an identity whose documents contradict each other, which it reads no

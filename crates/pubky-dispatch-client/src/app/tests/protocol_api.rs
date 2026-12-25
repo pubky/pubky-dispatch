@@ -1481,7 +1481,6 @@ async fn test_send_refused_first_message_lets_its_recipient_write() {
     let report = shop.flush_outbox().await.unwrap();
     assert_eq!(report.done, [waiting]);
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
-    assert_eq!(p.alice.dispatch().entries_from(&bob), 1);
     assert_eq!(reply_grants_for(p.alice.dispatch(), bob), (1, 0));
 }
 

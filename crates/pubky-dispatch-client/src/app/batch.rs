@@ -811,7 +811,8 @@ impl App {
 
     /// `error` of a call that decides anew at its next try whether to write its batch: one that
     /// certainly wasn't applied, as it never left or its first send was answered `429
-    /// rate_limited`, isn't kept for the next write, and the error comes back bare.
+    /// rate_limited`, isn't kept for the next write, and the error comes back bare. That was its
+    /// first send, since only the batch the call itself signed comes as [`AppError::Kept`].
     pub(super) async fn forget_unapplied(&mut self, error: AppError) -> Result<AppError, AppError> {
         let AppError::Kept { batch_id, error } = error else {
             return Ok(error);

@@ -3000,9 +3000,8 @@ async fn test_flush_outbox_asks_nothing_for_held_messages() {
 async fn test_flush_outbox_message_behind_its_kept_reply_grant_goes_without_a_read() {
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
-    s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
+    s.w.dispatch.fail_next(crate::testing::Fault::LoseAnswer {
         path: "/ops".into(),
-        after: 0,
     });
     let (msg_id, delivery) = app.send(note_to_bob(&s, "hello")).await.unwrap();
     assert!(

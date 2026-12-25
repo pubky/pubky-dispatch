@@ -10,8 +10,8 @@
 //! 1. **The reply grant** (`allow.put`, kept under `opq/` until answered, Dispatch spec 7) is
 //!    written at the first try, before anything is asked of the counterparty's servers: they may
 //!    give no answer, or refuse the app for as long as the counterparty doesn't admit it, and
-//!    with the grant the counterparty can write meanwhile. Until the envelope goes, each step
-//!    writes it again if it was removed since.
+//!    with the grant the counterparty can write meanwhile. If it was removed since, it is
+//!    written again right before the append.
 //! 2. **The own `identity.json`** goes to the counterparty's Dispatch before the first append
 //!    there (Dispatch spec 6.1), and its directory is read (Dispatch spec 8.1).
 //! 3. **Sealing**: the signed plaintext is sealed to every recipient app the directory gives
@@ -1097,8 +1097,8 @@ pub(crate) struct OutboxItem {
     plaintext: Vec<u8>,
     notify: bool,
     invite_code: Option<String>,
-    /// The reply grant is still to be settled: until the envelope goes, each try writes one if it
-    /// is owed ([`App::write_owed_grant`]).
+    /// The message adds a reply grant: until its envelope goes, each try writes one if it is owed
+    /// ([`App::write_owed_grant`]).
     grant_reply: bool,
     /// The envelope a request may have carried, which every retry sends again (Dispatch wire
     /// 7.4.3).
@@ -3717,7 +3717,9 @@ impl App {
         trying: &mut Trying,
         item: &mut OutboxItem,
     ) -> Result<Tried, AppError> {
-        if let Some(stopped) = self.write_owed_grant(item, trying.by_deadline()).await? {
+        if !lane.grant_settled
+            && let Some(stopped) = self.write_owed_grant(lane, trying, item).await?
+        {
             return Ok(stopped);
         }
         let to = item.to;
@@ -3831,6 +3833,10 @@ impl App {
                 }
             }
         }
+        // The grant may have been removed since the lane looked for it.
+        if let Some(stopped) = self.write_owed_grant(lane, trying, item).await? {
+            return Ok(stopped);
+        }
         if let Some(stopped) = self.judge_deadline(item, trying.by_deadline()).await? {
             return Ok(stopped);
         }
@@ -3887,13 +3893,14 @@ impl App {
     }
 
     /// Write the reply grant a delivery owes, if it owes one. It asks nothing of the recipient's
-    /// servers, so the grant depends on no answer of theirs (Dispatch spec 7). Each step asks
-    /// anew whether one is owed until the envelope goes, as the grant the app holds may be
-    /// removed while the recipient can't be reached. Returns what stops the try.
+    /// servers, so the grant depends on no answer of theirs (Dispatch spec 7). Until its envelope
+    /// goes, a message asks anew at each try whether one is owed, as the grant the app holds may
+    /// be removed while the recipient can't be reached. Returns what stops the try.
     async fn write_owed_grant(
         &mut self,
+        lane: &mut Lane,
+        trying: &mut Trying,
         item: &OutboxItem,
-        by_deadline: bool,
     ) -> Result<Option<Tried>, AppError> {
         if !item.grant_reply || item.resend_queued {
             return Ok(None);
@@ -3904,8 +3911,11 @@ impl App {
         let message = super::protocols::kept_message(plaintext.json()).ok_or_else(store_corrupt)?;
         if message.to == self.state.meta.identity
             || !self.protocols.adds_reply(&message, &plaintext)
-            || !self.reply_grant_owed(&item.to).await?
         {
+            return Ok(None);
+        }
+        lane.grant_settled = !self.reply_grant_owed(&item.to).await?;
+        if lane.grant_settled {
             return Ok(None);
         }
         // Nothing is sent to an identity seen equivocating, so nothing is granted for it
@@ -3913,7 +3923,7 @@ impl App {
         if let Err(error) = self.refuse_equivocated(&item.to).await {
             return queued_or(error).map(Some);
         }
-        if let Some(stopped) = self.judge_deadline(item, by_deadline).await? {
+        if let Some(stopped) = self.judge_deadline(item, trying.by_deadline()).await? {
             return Ok(Some(stopped));
         }
         if let Some(why) = &self.lanes.own_silent {
@@ -3938,7 +3948,10 @@ impl App {
             granted = self.grant_reply_if_owed(&item.to).await;
         }
         match granted {
-            Ok(()) => Ok(self.delivery_waits(item).await?.then_some(Tried::Held)),
+            Ok(()) => {
+                lane.grant_settled = true;
+                Ok(self.delivery_waits(item).await?.then_some(Tried::Held))
+            }
             Err(error) if is_local(&error) => Err(error),
             Err(error) => {
                 self.note_own_silent(&error);
