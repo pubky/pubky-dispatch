@@ -214,6 +214,23 @@ impl WantedHistories {
     }
 }
 
+/// The read scopes of the records the app holds, by collection, for each collection whose records
+/// were gone through. A write adds its own ([`App::commit`]), so no run goes through them again. One
+/// that no record has any more may stay: its history has nothing to do. In memory only.
+#[derive(Clone, Debug, Default)]
+pub(in crate::app) struct SubScopes(BTreeMap<String, BTreeSet<String>>);
+
+impl SubScopes {
+    /// Take the collection and read scope of each record of a commit.
+    pub(in crate::app) fn note(&mut self, written: Vec<(String, String)>) {
+        for (collection, scope) in written {
+            if let Some(scopes) = self.0.get_mut(&collection) {
+                scopes.insert(scope);
+            }
+        }
+    }
+}
+
 /// One thing to do at the identity's Homeserver ([`HistoryTask::run`]).
 pub struct HistoryTask {
     identity: [u8; 32],
@@ -487,7 +504,7 @@ impl App {
     /// no record any more, so there the records that belong to it count too. One that the protocol
     /// can't have is `failed` and left out.
     async fn history_places(
-        &self,
+        &mut self,
         finished: &[Finished],
         failed: &mut Option<AppError>,
     ) -> Result<VecDeque<Place>, AppError> {
@@ -510,8 +527,12 @@ impl App {
             if collection.family == PolicyFamily::SubScopes
                 && (lost || histories.contains(&collection.name))
             {
-                let records = self.records_of(&collection.name).await?;
-                scopes.extend(records.into_iter().map(|record| record.policy.read_scope));
+                let held = match self.sub_scopes.0.get(&collection.name) {
+                    Some(held) => held.clone(),
+                    None => self.read_scopes_of(&collection.name).await?,
+                };
+                scopes.extend(held.iter().cloned());
+                self.sub_scopes.0.insert(collection.name.clone(), held);
             }
         }
         let mut members = Vec::new();
@@ -620,6 +641,9 @@ impl App {
         }
         let index = match standing {
             Standing::Left | Standing::Unreadable => return Ok(Step::Done),
+            // The run for a record somebody waits for has read it as it began.
+            Standing::Unknown(_) if index_only => return Ok(Step::Done),
+            Standing::Unknown(_) => return self.read_unknown(place).await,
             // Nothing is left of the index, so that the next file begins another one.
             Standing::Behind(_) | Standing::Unjoined { .. } if at.lost.everything.is_some() => None,
             Standing::Behind(root) if at.lost.parts.is_empty() => {
@@ -696,11 +720,45 @@ impl App {
         Ok(if changed { Step::Again } else { Step::Done })
     }
 
-    /// Read the history record from the Dispatch: whether there is another one to go on from.
-    pub(super) async fn read_record_again(&mut self, place: &Place) -> Result<Step, AppError> {
+    /// Read the history record from the Dispatch: whether there is something else to go on from
+    /// than what was `asked` for. The app may have taken another write since it asked.
+    async fn read_record_again(
+        &mut self,
+        place: &Place,
+        asked: Option<&Wants>,
+    ) -> Result<Step, AppError> {
+        self.read_record(&place.target).await?;
+        let (standing, _) = standing(&self.history_view(), place)?;
+        let same = standing.wants().as_ref() == asked;
+        Ok(if same { Step::Done } else { Step::Again })
+    }
+
+    /// Read the history record from the Dispatch before a step that another write of it changes:
+    /// `None` where the app holds the current one, as before. There is nothing to go on from yet in
+    /// one that the app can't take.
+    pub(super) async fn another_write(&mut self, place: &Place) -> Result<Option<Step>, AppError> {
         let before = self.history_base(place).await?;
         self.read_record(&place.target).await?;
-        self.changed_since(place, &before).await
+        if matches!(self.changed_since(place, &before).await?, Step::Again) {
+            return Ok(Some(Step::Again));
+        }
+        let (standing, _) = standing(&self.history_view(), place)?;
+        Ok(matches!(standing, Standing::Unknown(_)).then_some(Step::Done))
+    }
+
+    /// Read the history record of which the app didn't take a write ([`Standing::Unknown`]). It
+    /// isn't asked for again in every run, unless what kept the app from taking it may pass: the
+    /// directory of the identity's apps couldn't be read.
+    async fn read_unknown(&mut self, place: &Place) -> Result<Step, AppError> {
+        self.read_record(&place.target).await?;
+        let (standing, _) = standing(&self.history_view(), place)?;
+        if !matches!(standing, Standing::Unknown(_)) {
+            return Ok(Step::Again);
+        }
+        if self.directory_failed_ms.is_none() {
+            self.note_withheld(place, standing.wants().as_ref(), None);
+        }
+        Ok(Step::Done)
     }
 
     async fn take_history_answer(
@@ -771,7 +829,8 @@ impl App {
                     self.stop(run, &place, &error);
                 } else if unread.closed.is_some() || !unread.gone.is_empty() {
                     // Another app's index may have taken the place of the one just read.
-                    match self.read_record_again(&place).await? {
+                    let asked = run.at.asked.clone();
+                    match self.read_record_again(&place, asked.as_ref()).await? {
                         Step::Done if unread.closed.is_some() => {
                             self.note_withheld(&place, run.at.asked.as_ref(), unread.closed);
                             run.leave();
@@ -827,11 +886,15 @@ impl App {
     ) -> Result<Unread, AppError> {
         let mut unread = Unread::default();
         let mut pages = Vec::new();
+        let mut lost_before = None;
         for (name, bytes) in files {
             let bytes = bytes.as_deref();
             let taken = if kind == StoredKind::Root {
                 let root = self.open_stored(place, kind, &name, bytes, IndexRoot::read);
-                root.map(|root| _ = at.roots.insert(name, root))
+                root.map(|root| {
+                    lost_before = lost_before.max(root.lost_before());
+                    at.roots.insert(name, root);
+                })
             } else {
                 let page = self.open_stored(place, kind, &name, bytes, IndexPage::read);
                 page.map(|page| pages.push((name, page)))
@@ -843,6 +906,7 @@ impl App {
             }
         }
         at.seen.extend(pages.iter().map(|(name, _)| *name));
+        self.keep_lost_before(place, lost_before).await?;
         self.keep_pages(place, pages).await?;
         Ok(unread)
     }

@@ -419,7 +419,7 @@ async fn test_history_record_is_listed_after_the_records_of_its_history() {
     // The last of them in a listing, whose first call ends before it.
     let last = names
         .iter()
-        .max_by_key(|natural| phone.record_key(&s.target(natural)).unwrap())
+        .max_by_key(|natural| b64(&phone.record_key(&s.target(natural)).unwrap()))
         .unwrap();
     let mut tablet = s.join("tablet").await;
     s.w.dispatch.lock().max_page_bytes = 1;
@@ -482,7 +482,7 @@ async fn test_history_without_access_to_the_folder_has_nothing_to_wait_for() {
 }
 
 /// The history record names another root while the first one is read, and that one is gone. It
-/// says nothing of the other.
+/// says nothing of the other, which the same run reads.
 #[tokio::test]
 async fn test_history_root_named_while_an_earlier_one_was_read_may_be_read_later() {
     let s = with_history();
@@ -500,7 +500,6 @@ async fn test_history_root_named_while_an_earlier_one_was_read_may_be_read_later
     phone.finish_history_task(&mut run, answer).await.unwrap();
     assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
     finish_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
-    background(&s, &mut phone).await;
     let listed = Moved::Listed(vec![first.name]);
     assert_eq!(moved(&s, &phone, "a").await, listed);
 }
@@ -596,6 +595,27 @@ async fn test_history_after_a_lost_part_goes_by_the_records_date() {
             [Found::Values(vec![value(&["1"])]), found.clone(), found]
         );
     }
+}
+
+/// The same where the app read only the earlier root, whose page isn't there any more.
+#[tokio::test]
+async fn test_history_keeps_the_time_of_a_lost_part_of_an_index_it_never_had() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let first = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index_after_a_loss(&s, &phone, &[first], Some(5_000));
+    for page in pages_there(&s) {
+        spoil(&s, StoredKind::Page, &unb64_array(&page).unwrap(), None);
+    }
+    name_root(&mut phone, root).await;
+    background(&s, &mut phone).await;
+    assert_eq!(moved_of(&s, &phone, "b", 5_000).await, MOVED_LOST);
+    let second = put_file(&s, &phone, &[("c", &["1"])]);
+    let root = put_index(&s, &phone, &[second]);
+    name_root(&mut phone, root).await;
+    background(&s, &mut phone).await;
+    assert_eq!(moved_of(&s, &phone, "b", 5_000).await, Moved::NotListed);
+    assert_eq!(moved_of(&s, &phone, "b", 4_999).await, MOVED_LOST);
 }
 
 /// A root without the time of a loss that an earlier one had doesn't take it back, on the device

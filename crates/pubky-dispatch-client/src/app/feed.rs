@@ -1439,6 +1439,19 @@ impl App {
                     }
                     let mut step = Step::Pass;
                     if let Some(envelope) = checked.envelopes.get(&seq) {
+                        if envelope.item_type == ItemType::Op {
+                            let FeedPage { head, .. } = page;
+                            self.note_stub(
+                                FeedPosition {
+                                    generation: envelope.generation,
+                                    seq,
+                                },
+                                FeedPosition {
+                                    generation: head.generation,
+                                    seq: head.seq,
+                                },
+                            );
+                        }
                         if let Some(key) = viewed_deletes.get(&seq)
                             && let Some(hold) = self.state.put_backs.get(key)
                             && hold.observation.generation == envelope.generation

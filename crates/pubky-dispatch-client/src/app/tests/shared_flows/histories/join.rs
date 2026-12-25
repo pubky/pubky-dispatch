@@ -618,10 +618,13 @@ async fn test_history_names_the_only_index_again_after_a_provider_loss() {
     background(&s, &mut phone).await;
     lose_service(&s, 1);
     follow_the_loss(&mut phone).await;
+    // It is back as it was written before the loss.
+    let key = phone.record_key(&history()).unwrap();
+    let record = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(record.version.generation, 1);
     assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
     background(&s, &mut phone).await;
     assert_eq!(moved(&s, &phone, "a").await, Moved::Listed(vec![file.name]));
-    let key = phone.record_key(&history()).unwrap();
     let record = phone.shared_record(&key).await.unwrap().unwrap();
     assert_eq!(record.version.generation, 2);
     let paths =
@@ -773,6 +776,24 @@ async fn test_history_of_a_sub_scope_is_found_after_a_provider_loss() {
     }
 }
 
+/// Put the file of a record of `member`, a collection of a sub-scope, at the Homeserver with an
+/// index: the record's key and the file.
+pub(super) fn put_history_of(s: &Setup, app: &App, member: &Collection) -> ([u8; 32], ListedFile) {
+    let gone = RecordTarget::new(member.clone(), b"gone");
+    let gone = app.record_key(&gone).unwrap();
+    let mut file = HistoryFile::default();
+    file.add(&member.name, gone, &value(&["2"])).unwrap();
+    let put = |kind, json: Vec<u8>| put_stored_of(s, app, &member.policy, kind, &json);
+    let file = file
+        .listed(put(StoredKind::File, file.to_json().unwrap()))
+        .unwrap();
+    let update = Index::with_files(None, [&file], None).unwrap().unwrap();
+    let page = put(StoredKind::Page, update.pages[0].to_json().unwrap());
+    let root = update.root(&[page]).unwrap();
+    put(StoredKind::Root, root.to_json().unwrap());
+    (gone, file)
+}
+
 async fn found_after_a_loss(holds: bool, only_sub_scopes: bool) {
     let fixed = Policy::new("sample-a", &["sample-a"]);
     let items = Collection::with_sub_scopes("sample.items", fixed.clone());
@@ -782,18 +803,7 @@ async fn found_after_a_loss(holds: bool, only_sub_scopes: bool) {
     s.protocol.only_sub_histories.store(only_sub_scopes, SeqCst);
     *s.protocol.collections.lock().unwrap() = Some(vec![items, histories]);
     let mut phone = joined(&s, "phone").await;
-    let gone = RecordTarget::new(shop.clone(), b"gone");
-    let gone = phone.record_key(&gone).unwrap();
-    let mut file = HistoryFile::default();
-    file.add(&shop.name, gone, &value(&["2"])).unwrap();
-    let put = |kind, json: Vec<u8>| put_stored_of(&s, &phone, &shop.policy, kind, &json);
-    let file = file
-        .listed(put(StoredKind::File, file.to_json().unwrap()))
-        .unwrap();
-    let update = Index::with_files(None, [&file], None).unwrap().unwrap();
-    let page = put(StoredKind::Page, update.pages[0].to_json().unwrap());
-    let root = update.root(&[page]).unwrap();
-    put(StoredKind::Root, root.to_json().unwrap());
+    let (gone, file) = put_history_of(&s, &phone, &shop);
     if holds {
         let held = RecordTarget::new(shop.clone(), b"held");
         let held = phone.put_record(&held, &value(&["1"]), vec![]).await;

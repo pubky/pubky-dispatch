@@ -46,6 +46,7 @@ use std::collections::BTreeSet;
 pub(crate) use collection::CollectionPolicies;
 pub use collection::{Collection, PolicyFamily, RecordTarget};
 pub use inventory::CurrentCollection;
+pub(super) use inventory::uncertain_write;
 
 use pubky_dispatch_core::chain::{ChainEnvelope, SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::{b64, serde_b64, serde_text, unb64_array};
@@ -55,6 +56,7 @@ use pubky_dispatch_core::ops::{
     Condition, IdInputs, OpKind, RecordPut, RecordVersion, SignedOp, check_permanent,
 };
 use pubky_dispatch_core::records::{AppCert, AppRecord, IdentityDoc, Standing};
+use pubky_dispatch_core::scopes::parent;
 use pubky_dispatch_core::sealed::{RecordValue, SealedValue};
 use pubky_dispatch_core::shared::{ApplicationRef, WriteVersion, date_write};
 use pubky_dispatch_core::sig::SignedDoc;
@@ -1101,6 +1103,14 @@ impl HeldRecord {
         follow.delete.as_ref()
     }
 
+    /// The version of the delete the app keeps its copy over, where the service proved it.
+    fn proved_delete(&self) -> Option<RecordVersion> {
+        let delete = self.followed_delete()?;
+        let follow = self.follow.as_ref()?;
+        let proved = delete.state == DeleteState::Taken && follow.version.authenticated;
+        proved.then_some(follow.version.version)
+    }
+
     /// Whether the app can't tell yet what the record is, for want of a key: its copy isn't
     /// open, or the write in the copy's place may be a delete (Dispatch spec 3.5, 8.2).
     fn waits_for_key(&self, protocols: &super::ProtocolSet) -> bool {
@@ -1844,6 +1854,10 @@ impl App {
         tx.put(&record_key_of(key), held)?;
         let index = collection_prefix(&self.collection_id(&held.collection));
         tx.put(&format!("{index}{}", b64(key)), &held.live())?;
+        let scope = &held.policy.read_scope;
+        if parent(scope).is_some() {
+            tx.sub_scopes.push((held.collection.clone(), scope.clone()));
+        }
         if held.needs_care(&self.protocols) {
             self.set_care(key, &held.collection, true, tx).await?;
         }
@@ -1963,10 +1977,30 @@ impl App {
                 .ok_or_else(store_corrupt)?;
             held.check_index(collection, live)?;
             if let Some(held) = self.check_held(&key, Some(held), None)? {
-                out.push(held.shared(&key, self.is_divergent(&key).await?, &self.protocols));
+                out.push(held.shared(&key, false, &self.protocols));
             }
         }
+        self.read_divergence(&mut out).await?;
         Ok(out)
+    }
+
+    /// The read scopes of the records the app holds of `collection`, as the device has them: no
+    /// record is verified for it.
+    pub(super) async fn read_scopes_of(
+        &self,
+        collection: &str,
+    ) -> Result<BTreeSet<String>, AppError> {
+        let reader = self.reader();
+        let index = collection_prefix(&self.collection_id(collection));
+        let mut scopes = BTreeSet::new();
+        for (rest, live) in reader.scan::<bool>(&index).await? {
+            let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
+            let held: Option<HeldRecord> = reader.get(&record_key_of(&key)).await?;
+            let held = held.ok_or_else(store_corrupt)?;
+            held.check_index(collection, live)?;
+            scopes.insert(held.policy.read_scope);
+        }
+        Ok(scopes)
     }
 
     /// The records the app holds of `collection` that need care: those the protocol can't go
@@ -2012,10 +2046,32 @@ impl App {
                 .filter(|held| held.collection == collection)
                 .ok_or_else(store_corrupt)?;
             if let Some(held) = self.check_held(&key, Some(held), None)? {
-                out.push(held.shared(&key, self.is_divergent(&key).await?, &self.protocols));
+                out.push(held.shared(&key, false, &self.protocols));
             }
         }
+        self.read_divergence(&mut out).await?;
         Ok(out)
+    }
+
+    // Set `divergent` of each of `records`, as `is_divergent` tells it: one read for one
+    // record, one scan of the marks for several. The app holds few marks, if any.
+    async fn read_divergence(&self, records: &mut [SharedRecord]) -> Result<(), AppError> {
+        match records {
+            [] => {}
+            [record] => record.divergent = self.is_divergent(&record.key).await?,
+            _ => {
+                let mut marks = std::collections::HashSet::new();
+                self.reader()
+                    .scan_bytes_each(super::uploaded::DIVERGENT_PREFIX, |key, _| {
+                        marks.insert(key);
+                    })
+                    .await?;
+                for record in records {
+                    record.divergent = marks.contains(b64(&record.key).as_bytes());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The writes the app refused (Dispatch spec 8.2), by record key. Each write is kept once,
@@ -2159,16 +2215,22 @@ impl App {
     pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
         let key = copy.key;
         let collection = Collection::new(&copy.collection, copy.policy.clone());
+        let held = self.held_record(&key).await?;
         let mut tx = self.tx()?;
-        self.end_record_lifetime(key, &collection, copy.version, &mut tx)?;
+        // The protocol hears of the end of a lifetime as at any other delete: of a collection that
+        // has them, by the delete that ended it, if the service proved one.
+        let deleted = held.as_ref().and_then(HeldRecord::proved_delete);
+        let owner = self.protocols.of_collection(&copy.collection);
+        let has_lifetimes =
+            owner.is_some_and(|owner| owner.protocol.mark_ends_at_delete(&copy.collection));
+        match deleted.filter(|_| has_lifetimes) {
+            Some(version) => self.end_record_lifetime(key, &collection, version, &mut tx)?,
+            None => tx.delete(&seen_key(&key))?,
+        }
         self.set_care(&key, &copy.collection, false, &mut tx)
             .await?;
         // Without its row, only this says that a listing before showed a record that is gone.
-        if let Some(gone) = self
-            .held_record(&key)
-            .await?
-            .and_then(|held| held.gone_at())
-        {
+        if let Some(gone) = held.and_then(|held| held.gone_at()) {
             let id = collection.id(&self.identity(), &self.state.naming);
             let absent = inventory::Member::Absent;
             self.observe_member(&id, &key, gone, absent, &mut tx)
@@ -2911,7 +2973,13 @@ impl App {
                             &mut tx,
                         )
                         .await?;
-                    listed_members.push(inventory::ListedMember::new(view, &id, read, covers));
+                    let listed = inventory::ListedMember::new(view, &id, read, covers);
+                    // Of one it didn't take the app keeps nothing else by the record's key.
+                    if covers && listed.member == inventory::Member::Uncertain {
+                        self.observe_member(&id, &view.key, upload_at, listed.member, &mut tx)
+                            .await?;
+                    }
+                    listed_members.push(listed);
                 } else {
                     self.take_view(
                         view,

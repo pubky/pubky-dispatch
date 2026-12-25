@@ -163,8 +163,9 @@ impl std::fmt::Debug for Stored {
 pub enum Unsealed {
     /// Its JSON.
     Json(Vec<u8>),
-    /// It is this history's, sealed under the key of this data epoch, which the app doesn't hold:
-    /// it waits for its key bundle (Dispatch spec 3.5).
+    /// It is sealed under the key of this data epoch, which the app doesn't hold: it waits for its
+    /// key bundle (Dispatch spec 3.5). It has its name and names the history's scope. Whether it is
+    /// this history's shows once it opens.
     KeyNotHeld(u64),
 }
 

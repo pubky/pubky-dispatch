@@ -386,8 +386,9 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   kept-only original intent's origin without changing that batch; an existing reconstructed
   copy is never promoted by a later queue. The inventory scans every retained producer,
   not the latest message-status index, and uses dispatch's hold and protocol decisions.
-- **A call checks the retained copies it is about.** One about a message looks up its `out/`,
-  `sent/` and `opq/` copies by `msg_id`; one about what the app still has to send checks every
+- **A call checks the retained copies it is about.** `App::sent_message` checks just the
+  `sent/` copy at `msg_id`. A call about delivery checks the message's `out/`, `sent/` and
+  `opq/` copies. A call about what the app still has to send checks every
   `out/` and `opq/` copy, each with its `sent/` copy. A re-send after a provider loss checks
   every `sent/` copy, and the other copies of the messages it sends again, before it queues
   the first. Each copy's signature is checked, and
@@ -860,7 +861,7 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 | `histp/<K>/<page>` | an index page the app opened, by its name, written before the `hist/<K>` whose root names it. A commit that keeps a later root removes each page whose files that root names all, with every key the page has for them; a page with a file or a key no later root names stays, so a file once known is known for good. A restore in place leaves these rows | |
 | `histn/<K>` | while this app moves records of the history whose record's key is `K`: the name of the history file it writes, the paths of the root and pages whose place an index with that file takes, and those of the roots and pages this app wrote to list it. Written before the file is. The next step that finds the row removes those that the current index doesn't name, and takes them out of the row. Then the row goes if an index lists the file or the file isn't there. A file that no index lists is read and listed. A path that isn't one of a root or page of this history makes the row a damaged one, and nothing is removed. A restore in place leaves the row | |
 | `clpage/<collection ID>/<after>` | readable membership from one bounded listing page, with its certificate, generation, sequence, next key and each shown write's application. The first page replaces the earlier pages. Omission applies only over this page's key range. | |
-| `clwrite/<collection ID>/<key>` | a later feed write, own application or current record observation for this key. A completed feed read combines these observations with the listing that covers each key. An indeterminate member stays visible to the caller. | |
+| `clwrite/<collection ID>/<key>` | a later feed write, own application or current record observation for this key. A completed feed read combines these observations with the listing that covers each key. An indeterminate member stays visible to the caller. Where it is a history record, the app can't say where that history's records are until it reads the record again (Dispatch spec 10.4). | |
 
 Deleting the keys on a leave also removes `clpage/`, `clwrite/`, `hist/`, `histp/`, `histn/`, `rec/`, `recc/`, `rcare/`, `hw/`, `recname/`, `out/`, `sent/`,
 `sentt/`, `invite/`, `opq/` and `opqm/`, and the ends of kept batches and their indexes (`kb/`,

@@ -658,7 +658,9 @@ impl App {
             return Err(error);
         }
         match conflict_key(&error) {
-            Some(key) if key == place.key => self.read_record_again(place).await,
+            Some(key) if key == place.key => {
+                Ok(self.another_write(place).await?.unwrap_or(Step::Done))
+            }
             Some(key) if moving.due.iter().flatten().any(|due| due.key == key) => {
                 moving.drop_due(|record| record.key == key);
                 Ok(Step::Again)
@@ -788,7 +790,7 @@ impl App {
                 at.list_anew();
                 at.moving.note_filed(written);
                 self.moved_away(&deleted, &mut at.moving).await?;
-                Ok(Step::Again)
+                self.changed_since(place, &held).await
             }
             Err(error) => {
                 let step = self.after_conflict(place, error, &mut at.moving).await?;
@@ -819,10 +821,8 @@ impl App {
         let left: Vec<_> = paths.filter(|path| !current.contains(path)).collect();
         if !left.is_empty() {
             // Another app may have named or joined some of them since.
-            return Ok(Some(match self.read_record_again(place).await? {
-                Step::Done => Step::Task(Work::Remove(left)),
-                step => step,
-            }));
+            let another = self.another_write(place).await?;
+            return Ok(Some(another.unwrap_or(Step::Task(Work::Remove(left)))));
         }
         if !index.is_some_and(|index| index.has_file(&note.file))
             && at.moving.noted != Some(note.file)

@@ -836,6 +836,8 @@ pub(crate) struct AppState {
     withheld_indexes: history::WithheldIndexes,
     /// The copies that a history file doesn't account for. In memory only.
     compared_copies: history::ComparedCopies,
+    /// Where the app may lack a write that the feed showed only as a stub. In memory only.
+    stubs: history::Stubs,
     put_backs: put_back::Holds,
     pub(crate) retries: BTreeMap<u64, RetryEntry>,
     /// The counts of the store's retries at entries stored locally, by local ID.
@@ -1011,6 +1013,8 @@ pub struct App {
     absences: history::Absences,
     /// The histories somebody waits for. In memory only.
     wanted_histories: history::WantedHistories,
+    /// The read scopes of the records held, for finding the histories. In memory only.
+    sub_scopes: history::SubScopes,
     /// The indexes this app joined that no history record names yet, in memory only.
     joined_roots: history::JoinedRoots,
     /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
@@ -1375,6 +1379,7 @@ impl App {
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
                 compared_copies: history::ComparedCopies::default(),
+                stubs: history::Stubs::default(),
                 put_backs: BTreeMap::new(),
                 retries: BTreeMap::new(),
                 stored_retries: BTreeMap::new(),
@@ -1447,6 +1452,7 @@ impl App {
                 history_run: std::sync::Weak::new(),
                 absences: history::Absences::default(),
                 wanted_histories: history::WantedHistories::default(),
+                sub_scopes: history::SubScopes::default(),
                 joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
@@ -1670,6 +1676,7 @@ impl App {
                 history_run: std::sync::Weak::new(),
                 absences: history::Absences::default(),
                 wanted_histories: history::WantedHistories::default(),
+                sub_scopes: history::SubScopes::default(),
                 joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
@@ -1767,6 +1774,8 @@ impl App {
         let (own_doc, _) = identity::held_copy(reader, &meta.identity)
             .await?
             .ok_or_else(missing)?;
+        let chain = ChainView::load(reader).await?;
+        let stubs = history::Stubs::at_start(chain.as_ref());
         let mut known_kids = BTreeMap::new();
         for (rest, known) in reader.scan::<KnownKid>("kid/").await? {
             let kid = pubky_dispatch_core::enc::unb64_array::<8>(&rest).map_err(|_| corrupt())?;
@@ -1798,13 +1807,14 @@ impl App {
             rotation: reader.get(key::ROTATION).await?.ok_or_else(missing)?,
             device: reader.get(key::DEVICE).await?.ok_or_else(missing)?,
             cursor: reader.get(key::CURSOR).await?.ok_or_else(missing)?,
-            chain: ChainView::load(reader).await?,
+            chain,
             held: reader.scan_numbered("held/").await?,
             deletions: deletion::load(reader).await?,
             deletion_receipts: deletion::load_receipts(reader).await?,
             open_indexes: history::OpenIndexes::default(),
             withheld_indexes: history::WithheldIndexes::default(),
             compared_copies: history::ComparedCopies::default(),
+            stubs,
             put_backs: put_back::load(reader).await?,
             retries: reader.scan_numbered("retry/").await?,
             stored_retries: reader.scan_numbered("sretry/").await?,
@@ -3065,6 +3075,7 @@ impl App {
             // The cursor moves made after the backup are lost with it: missing stubs aren't a
             // rollback until the service holds a cursor this app moved and it read after that.
             chain.restore = Some(RestorePending::Cursor);
+            let stubs = history::Stubs::at_start(Some(&chain));
             let mut known_kids = BTreeMap::new();
             for (kid, n) in &backup.known {
                 known_kids.insert(
@@ -3496,6 +3507,7 @@ impl App {
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
                 compared_copies: history::ComparedCopies::default(),
+                stubs,
                 put_backs,
                 retries: backup.waiting.feed_retries.iter().copied().collect(),
                 stored_retries: backup.waiting.retries.iter().copied().collect(),
@@ -3695,6 +3707,7 @@ impl App {
                 history_run: std::sync::Weak::new(),
                 absences: history::Absences::default(),
                 wanted_histories: history::WantedHistories::default(),
+                sub_scopes: history::SubScopes::default(),
                 joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
@@ -5545,8 +5558,10 @@ impl App {
         self.state.open_indexes.clear();
         self.state.withheld_indexes = history::WithheldIndexes::default();
         self.state.compared_copies = history::ComparedCopies::default();
+        self.state.stubs = history::Stubs::default();
         self.absences = history::Absences::default();
         self.wanted_histories = history::WantedHistories::default();
+        self.sub_scopes = history::SubScopes::default();
         self.joined_roots = history::JoinedRoots::default();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
@@ -5635,6 +5650,8 @@ impl App {
         let save_needs_reload = std::mem::replace(&mut self.save_needs_reload, true);
         let duties = tx.take_reports();
         let renewal = tx.renewal.take();
+        // One of a write that fails does no harm there.
+        self.sub_scopes.note(std::mem::take(&mut tx.sub_scopes));
         // Box the list checks and store write so a nested receive step can save on a small stack.
         let result = Box::pin(async {
             if let Err(error) = self.retain_list_positions(&mut tx).await {

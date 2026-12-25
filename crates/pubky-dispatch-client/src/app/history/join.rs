@@ -295,9 +295,9 @@ impl App {
         if moving
             && over.is_none()
             && !std::mem::replace(&mut at.asked_first, true)
-            && let Step::Again = self.read_record_again(place).await?
+            && let Some(step) = self.another_write(place).await?
         {
-            return Ok(Step::Again);
+            return Ok(step);
         }
         Ok(Step::Task(Work::Write(new)))
     }
@@ -475,7 +475,8 @@ impl App {
         match self.write_pointer(place, &value).await {
             Ok(()) => {
                 self.keep_root(place, name, root).await?;
-                Ok(Step::Again)
+                // A write that the app then doesn't hold isn't made again in this run.
+                self.changed_since(place, &base).await
             }
             Err(error) if error.code() == Some(ErrorCode::Conflict) => {
                 self.read_record(&place.target).await?;

@@ -210,16 +210,17 @@ impl App {
                 Moved::CantTell { later } => Found::CantTell { later },
                 Moved::Listed(_) => {
                     let mut came = Vec::with_capacity(files.len());
-                    let mut later = false;
+                    // Without one of its files the record can't be told, whatever comes of the others.
+                    let mut lost = false;
                     for at in &files {
                         match opened.get(*at) {
                             Some(Some(Opened::File(file))) => came.push(file),
-                            Some(Some(Opened::Gone)) if current => {}
-                            _ => later = true,
+                            Some(Some(Opened::Gone)) if current => lost = true,
+                            _ => {}
                         }
                     }
                     match values(&came, &wanted) {
-                        _ if came.len() < files.len() => Found::CantTell { later },
+                        _ if came.len() < files.len() => Found::CantTell { later: !lost },
                         Found::NotListed if judged.lost => Found::CantTell { later: false },
                         said => said,
                     }

@@ -31,6 +31,7 @@ mod lost;
 mod movable;
 mod moved;
 mod moving;
+mod stubs;
 
 const FOLDER: &str = "/priv/sample/history/";
 /// Can't tell, but asking again may.

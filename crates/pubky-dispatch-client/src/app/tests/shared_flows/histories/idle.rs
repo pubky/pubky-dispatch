@@ -1,6 +1,8 @@
 //! Background work that has nothing new to ask for: an app that is idle again and again makes no
 //! request at the Homeserver or the Dispatch.
 
+use super::super::collection_index::{Counting, Reads, fill, wallet_on};
+use super::join::put_history_of;
 use super::movable::movable;
 use super::moving::{
     Failing, RECORDS, finished_since, live_at_dispatch, move_all, paths, with_finished_records,
@@ -28,7 +30,7 @@ async fn renew(s: &Setup, app: &mut App, name: &str) {
 }
 
 /// The next three runs that move all of [`RECORDS`] have no task, and ask the Dispatch nothing.
-async fn assert_moving_rests(
+pub(super) async fn assert_moving_rests(
     s: &Setup,
     app: &mut App,
     homeserver: &dyn HistoryHomeserver,
@@ -385,4 +387,41 @@ async fn test_history_rests_where_everything_is_too_large_for_the_homeserver() {
         assert_eq!(paths(&s, StoredKind::File).len(), 2, "{kind:?}");
         assert!(!live_at_dispatch(&s, &phone, "r0"), "{kind:?}");
     }
+}
+
+/// After a provider loss any record held may name a history of a sub-scope, so a run goes through
+/// them, once: an idle one costs the same however many there are. It still finds the history of a
+/// record written since.
+#[tokio::test]
+async fn test_history_idle_run_goes_through_the_records_held_once() {
+    let s = with_history();
+    let fixed = Policy::new("sample-a", &["sample-a"]);
+    let items = Collection::with_sub_scopes("sample.items", fixed.clone());
+    let histories = Collection::with_sub_scopes("sample.history", fixed.permanent(None));
+    let store = Arc::new(Counting::default());
+    let mut phone = wallet_on(&s, store.clone(), vec![items.clone(), histories]).await;
+    phone.receive(None).await.unwrap();
+    let shop = items.sub_scope("shop").unwrap();
+    fill(&mut phone, &shop, 1, 0).await;
+    lose_service(&s, 1);
+    follow_the_loss(&mut phone).await;
+    let mut costs = Vec::new();
+    for more in [1, 20] {
+        fill(&mut phone, &shop, more, 0).await;
+        background(&s, &mut phone).await;
+        store.take();
+        assert_eq!(background(&s, &mut phone).await, 0);
+        let Reads { scans, gets, .. } = store.take();
+        costs.push((scans, gets));
+    }
+    assert_eq!(costs[0], costs[1]);
+    let cafe = items.sub_scope("cafe").unwrap();
+    let (gone, file) = put_history_of(&s, &phone, &cafe);
+    background(&s, &mut phone).await;
+    let answer = phone.moved(&cafe.name, &cafe.policy, &gone, 0).await;
+    assert_eq!(answer.unwrap(), MOVED_LATER);
+    fill(&mut phone, &cafe, 1, 0).await;
+    background(&s, &mut phone).await;
+    let answer = phone.moved(&cafe.name, &cafe.policy, &gone, 0).await;
+    assert_eq!(answer.unwrap(), Moved::Listed(vec![file.name]));
 }
