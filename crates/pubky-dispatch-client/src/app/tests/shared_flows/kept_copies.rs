@@ -1071,6 +1071,131 @@ async fn test_moved_record_delete_waits_for_its_key() {
     }
 }
 
+/// An app without a copy, "late", that read a delete under a key it doesn't hold yet, by `how`.
+/// The creator's delete opens only where `opens`. The tablet holds the record from before it.
+async fn unopened_delete(how: Learned, opens: bool) -> (Setup, App, App, RecordTarget) {
+    let s = Setup::new();
+    let mut late = s.join("late").await;
+    late.receive(None).await.unwrap();
+    let mut creator = s.join("creator").await;
+    let mut tablet = s.join("tablet").await;
+    let target = s.target("shared");
+    let first = value(&["original"]);
+    creator.put_record(&target, &first, vec![]).await.unwrap();
+    s.w.next_doc(|body| body.data_epoch = 2);
+    tablet.receive(None).await.unwrap();
+    store_parts_for(&s, &creator.cert().clone());
+    creator.receive(None).await.unwrap();
+    let (_, mut delete) = creator.record_op(&target, None, vec![]).await.unwrap();
+    if !opens {
+        delete = sealed_with_another_key(&s, delete);
+    }
+    s.protocol.has_history.store(true, SeqCst);
+    send_delete(&s, delete);
+    if how == Learned::Feed {
+        late.receive(None).await.unwrap();
+    } else {
+        late.read_record_fresh(&target).await.unwrap();
+    }
+    let key = late.record_key(&target).unwrap();
+    assert_waits_for_its_key(&held(&late, &key).await);
+    (s, late, tablet, target)
+}
+
+/// `record` is a write the app can't open yet, and nothing more is known of it.
+fn assert_waits_for_its_key(record: &SharedRecord) {
+    let waits = RecordContent::Unreadable(Unopened::KeyNotHeld { data_epoch: 2 });
+    assert_eq!(record.content, waits);
+    assert!(!record.deleted && !record.not_taken && !record.flagged);
+}
+
+/// An app that joined without the record holds no copy of it, only a delete it can't open. It
+/// opens that once the key arrives, also where a listing left the record out in between.
+#[tokio::test]
+async fn test_moved_record_delete_opens_later_in_an_app_without_a_copy() {
+    for how in [Learned::Read, Learned::Feed] {
+        for listed in [false, true] {
+            for opens in [true, false] {
+                let case = format!("{how:?} {listed} {opens}");
+                let (s, mut late, _tablet, target) = Box::pin(unopened_delete(how, opens)).await;
+                let key = late.record_key(&target).unwrap();
+                if listed {
+                    late.take_events();
+                    late.list_collection(&target.collection).await.unwrap();
+                    let changed = AppEvent::RecordChanged { key };
+                    assert!(!late.take_events().contains(&changed), "{case}");
+                    assert_waits_for_its_key(&held(&late, &key).await);
+                }
+                assert_eq!(uploaded(&late, &key).await, Some(true), "{case}");
+
+                store_parts_for(&s, &late.cert().clone());
+                let report = late.receive(None).await.unwrap();
+                let record = held(&late, &key).await;
+                assert_eq!(record.content == RecordContent::Deleted, opens, "{case}");
+                assert!(!record.deleted && !record.not_taken, "{case}");
+                assert_eq!(flagged_rules(&report.events).len(), usize::from(!opens));
+                if !opens {
+                    let refused = RecordContent::Unreadable(Unopened::DoesNotOpen);
+                    assert_eq!(record.content, refused, "{case}");
+                } else {
+                    let current = late.current_collection(&items(), &report).await.unwrap();
+                    let current = current.unwrap();
+                    assert!(current.live.is_empty(), "{case}");
+                    assert!(current.uncertain_keys.is_empty(), "{case}");
+                }
+                let next = value(&["next"]);
+                late.put_record(&target, &next, vec![]).await.unwrap();
+                assert_eq!(ids(held(&late, &key).await.content.value()), ["next"]);
+            }
+        }
+    }
+}
+
+/// The service forgets a delete the app never opened. The app keeps no copy over it, and takes the
+/// delete once the key arrives.
+#[tokio::test]
+async fn test_moved_record_forgotten_delete_opens_later_in_an_app_without_a_copy() {
+    let (s, mut late, _tablet, target) = Box::pin(unopened_delete(Learned::Read, true)).await;
+    let key = late.record_key(&target).unwrap();
+    s.w.dispatch.drop_record(&key).unwrap();
+    late.read_record_fresh(&target).await.unwrap();
+    assert_waits_for_its_key(&held(&late, &key).await);
+    store_parts_for(&s, &late.cert().clone());
+    late.receive(None).await.unwrap();
+    let record = held(&late, &key).await;
+    assert_eq!(record.content, RecordContent::Deleted);
+    assert!(!record.deleted && !record.not_taken);
+    let next = value(&["next"]);
+    late.put_record(&target, &next, vec![]).await.unwrap();
+    assert_eq!(ids(held(&late, &key).await.content.value()), ["next"]);
+}
+
+/// After a provider loss an own app that never read the delete puts the record back. That goes
+/// back on nothing for an app that couldn't open the delete either: it takes the record.
+#[tokio::test]
+async fn test_moved_record_put_back_over_an_unopened_delete_is_live() {
+    for listed in [false, true] {
+        let (s, mut late, mut tablet, target) =
+            Box::pin(unopened_delete(Learned::Read, true)).await;
+        let key = late.record_key(&target).unwrap();
+        lose_service(&s, 1);
+        follow_loss(&mut late).await;
+        assert_eq!(deleted_at_service(&s, &key), Some(true), "{listed}");
+        s.w.dispatch.drop_record(&key).unwrap();
+        follow_loss(&mut tablet).await;
+        assert_eq!(deleted_at_service(&s, &key), Some(false), "{listed}");
+        if listed {
+            late.list_collection(&target.collection).await.unwrap();
+        } else {
+            late.read_record_fresh(&target).await.unwrap();
+        }
+        assert_eq!(late.alarm(), None, "{listed}");
+        let record = held(&late, &key).await;
+        assert!(!record.deleted && !record.not_taken, "{listed}");
+        assert_eq!(ids(record.content.value()), ["original"], "{listed}");
+    }
+}
+
 /// What `app` uploads of the record at `key` for a move or a recovery: a delete, a live write,
 /// or nothing.
 async fn uploaded(app: &App, key: &[u8; 32]) -> Option<bool> {

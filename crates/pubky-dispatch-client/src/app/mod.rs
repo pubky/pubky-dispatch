@@ -1038,7 +1038,8 @@ pub struct App {
     failed_reads: directory::FailedReads,
     /// The requests to other people's servers, and who waits for one (`peer.rs`). In memory
     /// only.
-    peer_requests: peer::PeerRequests,
+    /// On the heap: every caller that holds the app by value has its size on the stack.
+    peer_requests: Box<peer::PeerRequests>,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
     /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
@@ -1457,7 +1458,7 @@ impl App {
                 refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
-                peer_requests: peer::PeerRequests::default(),
+                peer_requests: Box::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -1677,7 +1678,7 @@ impl App {
                 refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
-                peer_requests: peer::PeerRequests::default(),
+                peer_requests: Box::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -3699,7 +3700,7 @@ impl App {
                 refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
-                peer_requests: peer::PeerRequests::default(),
+                peer_requests: Box::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,

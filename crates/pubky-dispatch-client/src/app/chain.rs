@@ -979,7 +979,7 @@ mod tests {
                 (false, Some(RestorePending::Cursor)),
             ] {
                 let mut p = page_now(&items, after, head(&tips[8]), false);
-                p.checkpoint = Some(head(&tips[7]));
+                p.checkpoint = Some(head(&tips[8]));
                 p.scanned_through = 8;
                 let mut view = away(&stubs, &tips, &[]);
                 view.restore = restore;
