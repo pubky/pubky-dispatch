@@ -283,6 +283,42 @@ async fn test_identity_beside_claim_identity_alarm_stops_the_app() {
     }
 }
 
+#[cfg(feature = "tokio")]
+#[test]
+fn test_identity_beside_claim_stopped_app_with_a_slow_store_asks_nothing() {
+    use std::task::{Context, Waker};
+
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap()
+        .block_on(async {
+            let (w, mut app, arrivals) = setup(false).await;
+            app.raise_rollback("sample", "rollback").await.unwrap();
+            arrivals.arm(Side::Claim);
+            // Make ready_local read the stored positions. Hold the only blocking
+            // thread until the first poll so the store cannot answer at once.
+            app.told_loaded = false;
+            app.env.store = crate::store::StoreHandle::blocking(w.store.clone());
+            let (release, wait) = tokio::sync::oneshot::channel();
+            let held = tokio::task::spawn_blocking(move || wait.blocking_recv());
+            let mut read = std::pin::pin!(app.read_claim_and_identity(&CLAIM));
+            assert!(
+                read.as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            release.send(()).unwrap();
+            held.await.unwrap().unwrap();
+            assert!(matches!(
+                read.await,
+                Err(AppError::Refused(Refusal::Stopped))
+            ));
+            assert_eq!(arrivals.asked(Side::Claim), 0);
+            assert_eq!(arrivals.asked(Side::Identity), 0);
+        });
+}
+
 /// The claim's alarm is the one raised, also where the own document, first to arrive, holds
 /// one too: its answer isn't taken.
 #[tokio::test]
