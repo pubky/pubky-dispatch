@@ -15,6 +15,9 @@
 //!   the app holds names, and that the app knows to be that recent, and the app wasn't
 //!   restored and doesn't share its cursor with other devices. Otherwise the app continues
 //!   from the checkpoint with its continuity unverified, which is reconcile mode.
+//! - The service lets stubs go oldest first, so the ones it keeps run unbroken to the head:
+//!   for any app, only the first stub a page shows may fail to link to the verified chain.
+//!   A page that breaks the chain any later is a rollback.
 //!
 //! The view persists as records (`STATE.md`): its small fields in one, each chain hash and
 //! each batch ID in its own, written as a difference to what was last saved.
@@ -217,7 +220,7 @@ impl ChainView {
     }
 
     /// Hold the item a head or own-write stub names, written at `since` or later if the app
-    /// knows; one the verified chain covers isn't kept. Service time never goes back along
+    /// knows; one the verified chain covers must match it there, and isn't kept. Service time never goes back along
     /// the chain, so what is known of one item holds for every later one, whichever the app
     /// saw first.
     fn hold(
@@ -227,6 +230,9 @@ impl ChainView {
         since_named: Option<u64>,
     ) -> Result<(), AppError> {
         if seq <= self.verified_seq() {
+            if self.hash_at(seq).is_some_and(|hash| hash != chain_hash) {
+                return Err(rollback(ChainError::Head { seq }));
+            }
             return Ok(());
         }
         let mark = self.held.entry(seq).or_insert(HeldMark {
@@ -285,7 +291,7 @@ impl ChainView {
         }
         let mut check = PageCheck::default();
         let mut broken = None;
-        for stub in &stubs {
+        for (index, stub) in stubs.iter().enumerate() {
             match push_onto(&mut trial, stub) {
                 // Read again from before the checkpoint of a gap: only the stub's own hash
                 // is checked, and what the app holds since, a listing and the deny list, is
@@ -297,7 +303,7 @@ impl ChainView {
                     check.envelopes.insert(envelope.seq, envelope);
                 }
                 Err(error) => {
-                    broken = Some(error);
+                    broken = Some((index, error));
                     break;
                 }
             }
@@ -307,7 +313,7 @@ impl ChainView {
             .filter(|cp| cp.seq > position && trial.last().0 < cp.seq);
         match unreached {
             None => {
-                if let Some(error) = broken {
+                if let Some((_, error)) = broken {
                     return Err(rollback(error));
                 }
                 self.verifier = trial;
@@ -317,8 +323,16 @@ impl ChainView {
                 self.verifier = trial;
             }
             Some(cp) => {
-                if kept_for_app && self.stubs_kept(page.server_time_ms) {
-                    return Err(rollback(ChainError::Checkpoint { seq: cp.seq }));
+                // Stubs go oldest first: any that are gone lie between the verified position
+                // and the first one shown (Dispatch spec 8.3).
+                let oldest_gone = match broken {
+                    None => stubs.is_empty(),
+                    Some((index, ChainError::Link { seq })) => index == 0 && seq > position,
+                    Some(_) => false,
+                };
+                if !oldest_gone || (kept_for_app && self.stubs_kept(page.server_time_ms)) {
+                    let checkpoint = ChainError::Checkpoint { seq: cp.seq };
+                    return Err(rollback(broken.map_or(checkpoint, |(_, error)| error)));
                 }
                 // Continue from the checkpoint, continuity unverified: reconcile mode.
                 let mut from = Verifier::from_checkpoint(&cp);
@@ -370,18 +384,20 @@ impl ChainView {
             .is_some_and(|at| kept_at(at, page_ms))
     }
 
-    /// Check a page, read after `after`, against the items the app holds a head or own-write
-    /// stub of (Dispatch wire 7.4.4). A stub or checkpoint at such an item's `seq` with
-    /// another chain hash is a rollback, whatever the item's age. So is a page that covers
+    /// Check a page, read after `after`, against its own head and the items the app holds a
+    /// head or own-write stub of (Dispatch wire 7.4.4). A stub or checkpoint at such an item's
+    /// `seq` with another chain hash is a rollback, whatever the item's age, and so is a
+    /// checkpoint at the page's head that isn't that head. So is a page that covers
     /// the `seq` and leaves the item out, but only of an item the app knows to be less than
     /// 30 days old, and only with `kept_for_app`, for an app the service keeps it for: the
     /// service lets an older one go, however recent the answer that named it.
     fn check_held(&self, page: &FeedPage, after: u64, kept_for_app: bool) -> Result<(), AppError> {
         if let Some(cp) = page.checkpoint
-            && self
+            && (self
                 .held
                 .get(&cp.seq)
                 .is_some_and(|mark| mark.chain_hash != cp.chain_hash)
+                || (cp.seq == page.head.seq && cp.chain_hash != page.head.chain_hash))
         {
             return Err(rollback(ChainError::Checkpoint { seq: cp.seq }));
         }
@@ -934,6 +950,94 @@ mod tests {
             .unwrap();
         let next = page_now(&[other], 4, head(&tips[7]), true);
         assert!(view.feed_page(&next, 4, true).is_err());
+    }
+
+    #[test]
+    fn test_chain_view_a_gap_ends_at_the_first_stub_shown() {
+        // Stubs go oldest first. A page that shows one linked to the verified chain, or one
+        // the app verified, and then breaks the chain hides what the service still keeps, or
+        // tells another history: a rollback for every app, however old its position.
+        let (stubs, tips) = chain(8);
+        let (forked, _) = tips[1]
+            .append(2, START, ItemType::Identity, [99; 32], None)
+            .unwrap();
+        let (back_in_time, _) = tips[2]
+            .append(3, START, ItemType::Identity, [99; 32], None)
+            .unwrap();
+        let shown = [
+            (1, vec![forked]),
+            (1, vec![stubs[1].clone(), stubs[7].clone()]),
+            (1, vec![stubs[1].clone()]),
+            (2, vec![stubs[2].clone(), stubs[7].clone()]),
+            (2, vec![stubs[2].clone()]),
+            (2, vec![back_in_time]),
+        ];
+        for (case, (after, items)) in shown.into_iter().enumerate() {
+            for (multi_device, restore) in [
+                (false, None),
+                (true, None),
+                (false, Some(RestorePending::Cursor)),
+            ] {
+                let mut p = page_now(&items, after, head(&tips[8]), false);
+                p.checkpoint = Some(head(&tips[7]));
+                p.scanned_through = 8;
+                let mut view = away(&stubs, &tips, &[]);
+                view.restore = restore;
+                let read = view.feed_page(&p, after, multi_device);
+                assert!(matches!(read, Err(AppError::Alarm(_))), "{case}: {read:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_chain_view_an_honest_gap_ends_with_the_feed_at_its_head() {
+        // The service let go of everything up to the first stub shown, behind its checkpoint
+        // or right up to it, or of every stub. The feed ends at its head, on the page of the
+        // gap or the one after: no app takes it for a rollback.
+        let (stubs, tips) = chain(8);
+        for (first, checkpoint) in [(5, 7), (8, 7), (9, 8)] {
+            for two_pages in [false, true] {
+                for multi_device in [false, true] {
+                    let mut p = page_now(&stubs[first - 1..], 1, head(&tips[8]), two_pages);
+                    p.checkpoint = Some(head(&tips[checkpoint]));
+                    p.scanned_through = 8;
+                    let mut view = away(&stubs, &tips, &[(2, 1), (6, 2)]);
+                    let gap = view.feed_page(&p, 1, multi_device).unwrap().gap;
+                    assert_eq!(gap, Some((2, checkpoint as u64)));
+                    if two_pages {
+                        let mut end = page_now(&[], 8, head(&tips[8]), false);
+                        end.checkpoint = p.checkpoint;
+                        let gap = view.feed_page(&end, 8, multi_device).unwrap().gap;
+                        assert_eq!(gap, None);
+                    }
+                    assert_eq!(view.verified_seq(), 8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_chain_view_a_proof_behind_the_position_matches_the_verified_chain() {
+        let (stubs, tips) = chain(3);
+        let mut view = away(&stubs, &tips, &[]);
+        view.hold(2, tips[2].chain_hash, None).unwrap();
+        assert!(view.hold(2, [1; 32], None).is_err());
+        assert!(view.held.is_empty());
+    }
+
+    #[test]
+    fn test_chain_view_a_checkpoint_at_the_head_is_that_head() {
+        let (stubs, tips) = chain(6);
+        let (_, fork) = tips[5]
+            .append(6, START, ItemType::Identity, [99; 32], None)
+            .unwrap();
+        for (checkpoint, agrees) in [(&tips[6], true), (&fork, false)] {
+            let mut p = page_now(&[], 2, head(&tips[6]), false);
+            p.checkpoint = Some(head(checkpoint));
+            p.scanned_through = 6;
+            let mut view = away(&stubs, &tips, &[]);
+            assert_eq!(view.feed_page(&p, 2, false).is_ok(), agrees);
+        }
     }
 
     #[test]
