@@ -462,6 +462,13 @@ impl Creation {
             .await
             .map_err(StoreError::from_db)?;
         }
+        // An account that replaced an older one goes on with a start, which may list no App ID
+        // named by an enrollment since the generation began, even one that the version kept of
+        // the older lifetime still lists. This enrollment is the first of those (Dispatch wire
+        // 3.7; Dispatch account binding 3.1).
+        if account.activation == AccountActivation::Recovery {
+            super::recovery::hold(&mut self.tx, &account.id, &account.revoked_apps).await?;
+        }
         // The apps the enrollment's identity.json lists are listed for the first time here
         // (Dispatch wire 7.4.12 keys_through).
         if let Some(doc) = &account.identity_doc {

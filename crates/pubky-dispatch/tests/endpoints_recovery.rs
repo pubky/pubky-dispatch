@@ -4438,10 +4438,13 @@ async fn test_recovery_lasts_through_a_key_change_in_place() {
 /// alice's account of an earlier lifetime, back from a database restored to before it was
 /// lost and taken over: the older account the takeover then replaces, which requires a
 /// recovery's start (Dispatch account binding 3.1). There the wallet had left, the phone was
-/// revoked and [`HELD_REVOKED`] was named by an enrollment. Returns the key the takeover was
-/// answered with, when, and the version of `identity.json` the account keeps, which still
-/// lists the wallet and the phone.
-async fn replaced_older_account(replay: &Replay) -> ([u8; 32], u64, IdentityDoc) {
+/// revoked and [`HELD_REVOKED`] was named by an enrollment. The takeover names `revoked`.
+/// Returns the key it was answered with, when, and the version of `identity.json` the account
+/// keeps, which still lists the wallet, the phone and the executor.
+async fn replaced_older_account(
+    replay: &Replay,
+    revoked: Option<Vec<[u8; 16]>>,
+) -> ([u8; 32], u64, IdentityDoc) {
     let (_, mut at) = serving_with_a_held_app(replay).await;
     let keys = vectors("keys.json");
     let wallet = app(&keys, "wallet");
@@ -4472,7 +4475,7 @@ async fn replaced_older_account(replay: &Replay) -> ([u8; 32], u64, IdentityDoc)
     restore_image(replay, &alice_id(), "first_lifetime").await;
     at += 60_000;
     set_time(&replay.clock, &rfc3339(at));
-    let third = enroll(replay, enrollment(22, None), at).await;
+    let third = enroll(replay, enrollment(22, revoked), at).await;
     assert_eq!(
         third.status,
         200,
@@ -4509,7 +4512,7 @@ async fn test_recovery_at_a_replaced_account_takes_apps_the_version_held_lists()
     // still lists it (Dispatch wire 3.3), also where that version is of the lifetime the
     // account replaced: the signer has no other way on, since `GET /apps` answers the notice.
     let Some(replay) = replay().await else { return };
-    let (key, at, kept) = replaced_older_account(&replay).await;
+    let (key, at, kept) = replaced_older_account(&replay, None).await;
     let created = created_at(&replay).await;
     let apps = |at| {
         signer_request_at_creation(
@@ -4552,7 +4555,7 @@ async fn test_recovery_at_a_replaced_account_refuses_apps_the_version_held_does_
     // An App ID the account keeps for good and the version held doesn't list, or lists in
     // `removed`, is refused there as at any account (Dispatch wire 3.3).
     let Some(replay) = replay().await else { return };
-    let (key, at, kept) = replaced_older_account(&replay).await;
+    let (key, at, kept) = replaced_older_account(&replay, None).await;
     let removed = kept.body().removed.first().expect("a removed app").app_id;
     for (name, app_id) in [
         ("named by an enrollment", HELD_REVOKED),
@@ -4572,4 +4575,29 @@ async fn test_recovery_at_a_replaced_account_refuses_apps_the_version_held_does_
     let (answer, _) = deliver(&replay, start_after(&kept, key, |_| {}), None, at).await;
     assert_eq!(answer.status, 200);
     replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_recovery_at_a_replaced_account_refuses_apps_its_enrollment_named() {
+    // The version held still lists the App IDs, but the enrollment that replaced the older
+    // account named them: the signer removed them in a version this service lost. A start that
+    // lists one is refused, also where the service had revoked the app itself (Dispatch wire
+    // 3.7). Without them it is taken, with the wallet, which left and which nothing named.
+    let named = ["executor", "phone"].map(app_id_of);
+    let mut answers = Vec::new();
+    for listed in named {
+        let Some(replay) = replay().await else { return };
+        let (key, at, kept) = replaced_older_account(&replay, Some(named.to_vec())).await;
+        assert!(kept.listed_cert(&listed).is_some(), "the version held");
+        for still in [Some(listed), None] {
+            let start = start_after(&kept, key, |body| {
+                body.apps
+                    .retain(|app| Some(app.app_id) == still || !named.contains(&app.app_id));
+                assert_eq!(body.apps.len(), 1 + usize::from(still.is_some()));
+            });
+            answers.push(deliver(&replay, start, None, at).await.0.status);
+        }
+        replay.db.drop_database().await.expect("drop");
+    }
+    assert_eq!(answers, [400, 200, 400, 200]);
 }
