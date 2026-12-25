@@ -325,9 +325,13 @@ impl App {
 
     /// Whether the history record could be written now, as far as the app itself knows. It
     /// couldn't after a provider loss until the app's evidence is uploaded, behind a batch kept
-    /// from an earlier call, or while the app holds back its own writes.
+    /// from an earlier call, or while the app holds back its own writes. It isn't while the effect
+    /// of a message has no answer either, since that may be about a record that would move.
     pub(super) async fn may_write_now(&self) -> Result<bool, AppError> {
-        if self.may_write_own().is_err() || self.kept_ahead().await?.is_some() {
+        if self.may_write_own().is_err()
+            || self.state.pending_effect.is_some()
+            || self.kept_ahead().await?.is_some()
+        {
             return Ok(false);
         }
         match self.refuse_before_upload().await {

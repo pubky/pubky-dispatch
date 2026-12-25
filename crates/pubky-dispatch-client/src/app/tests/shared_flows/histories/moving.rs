@@ -309,6 +309,31 @@ async fn test_history_moves_nothing_behind_an_unanswered_batch() {
     assert!(!live_at_dispatch(&s, &phone, "r1"));
 }
 
+/// Nor while the effect of a message may still be answered: it may be about a record that would
+/// move.
+#[tokio::test]
+async fn test_history_moves_nothing_beside_an_unanswered_effect() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    let shop = s.peer.apps()[0].cert.app_id();
+    let (body, to) = (json!({ "text": "hello" }), [phone.app_id()]);
+    let sent = s
+        .peer
+        .send_to(&s.w.dispatch, shop, "sample.note", body, &to);
+    sent.unwrap();
+    s.w.dispatch.fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    assert!(phone.receive(None).await.is_err());
+    assert!(phone.state.pending_effect.is_some());
+    assert!(movable(&s, &phone).await.is_empty());
+    assert_eq!(move_all(&s, &mut phone).await, 0);
+    phone.receive(None).await.unwrap();
+    assert_eq!(movable(&s, &phone).await, RECORDS);
+    move_all(&s, &mut phone).await;
+    assert!(!live_at_dispatch(&s, &phone, "r0"));
+}
+
 /// While the service has the app recover first, there is nothing to judge, and a run asks for
 /// nothing. Once the app has followed its provider, the records move.
 #[tokio::test]
