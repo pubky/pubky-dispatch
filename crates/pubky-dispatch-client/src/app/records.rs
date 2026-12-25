@@ -3318,16 +3318,15 @@ impl App {
         self.to_list(collections)
     }
 
-    /// Those of `collections` the app's certificate reads, the history records last: one listed
-    /// before the records of its history could be from before a move that took a record out of
-    /// their listing (Dispatch spec 10.4).
+    /// Those of `collections` the app's certificate reads, history records after the records of
+    /// their history: one listed before them could be from before a move that took a record out
+    /// of their listing (Dispatch spec 10.4).
     fn to_list(&self, collections: Vec<Collection>) -> Vec<Collection> {
-        let histories = self.protocols.history_collections();
         let mut readable: Vec<_> = collections
             .into_iter()
             .filter(|c| c.readable_by(&self.state.cert))
             .collect();
-        readable.sort_by_key(|c| histories.contains(&c.name));
+        self.protocols.sort_for_listing(&mut readable);
         readable
     }
 

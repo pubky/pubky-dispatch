@@ -397,6 +397,21 @@ async fn test_history_is_current_to_a_message_after_the_delete() {
     assert_eq!(told, [Moved::NotListed]);
 }
 
+/// Write more records than one call lists, at one to a page: the last of them in a listing, whose
+/// first call ends before it.
+async fn put_more_than_one_call_lists(s: &Setup, app: &mut App) -> String {
+    let names = (0..=LISTING_PAGES_PER_READ).map(|n| n.to_string());
+    let names: Vec<_> = names.collect();
+    for natural in &names {
+        let (target, first) = (s.target(natural), value(&["1"]));
+        app.put_record(&target, &first, vec![]).await.unwrap();
+    }
+    let last = names
+        .into_iter()
+        .max_by_key(|natural| b64(&app.record_key(&s.target(natural)).unwrap()));
+    last.unwrap()
+}
+
 /// A listing reads the history record after the records of its history: one of them that moves
 /// between the two is missing from the first and named by the second.
 #[tokio::test]
@@ -405,31 +420,89 @@ async fn test_history_record_is_listed_after_the_records_of_its_history() {
     let collections = vec![history().collection, items()];
     *s.protocol.collections.lock().unwrap() = Some(collections);
     let mut phone = joined(&s, "phone").await;
-    // More than one call lists, at one to a page.
-    let names: Vec<_> = (0..=LISTING_PAGES_PER_READ)
-        .map(|n| n.to_string())
-        .collect();
-    for natural in &names {
-        let target = s.target(natural);
-        phone
-            .put_record(&target, &value(&["1"]), vec![])
-            .await
-            .unwrap();
-    }
-    // The last of them in a listing, whose first call ends before it.
-    let last = names
-        .iter()
-        .max_by_key(|natural| b64(&phone.record_key(&s.target(natural)).unwrap()))
-        .unwrap();
+    let last = put_more_than_one_call_lists(&s, &mut phone).await;
     let mut tablet = s.join("tablet").await;
     s.w.dispatch.lock().max_page_bytes = 1;
     assert!(tablet.list_collections().await.unwrap());
-    let file = move_record(&s, &mut phone, last, &["1"]).await;
+    let file = move_record(&s, &mut phone, &last, &["1"]).await;
     while tablet.list_collections().await.unwrap() {}
     assert!(!tablet.listing_owed().await.unwrap());
     // The feed hasn't brought the history record yet.
     background(&s, &mut tablet).await;
-    assert_eq!(moved(&s, &tablet, last).await, Moved::Listed(vec![file]));
+    assert_eq!(moved(&s, &tablet, &last).await, Moved::Listed(vec![file]));
+}
+
+/// So does one of a collection that has permanent records of its own too, registered after that of
+/// the history record. The app doesn't go by the index from before the move, also once a restart
+/// took what it knew of the listing.
+#[tokio::test]
+async fn test_history_record_is_listed_after_a_collection_with_two_policies() {
+    let s = with_history();
+    let own = Collection::new("sample.items", history().collection.policy);
+    *s.protocol.collections.lock().unwrap() = Some(vec![history().collection, items(), own]);
+    let mut phone = joined(&s, "phone").await;
+    let earlier = put_file(&s, &phone, &[("moved", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&earlier));
+    name_root(&mut phone, root).await;
+    let last = put_more_than_one_call_lists(&s, &mut phone).await;
+    let mut tablet = s.join("tablet").await;
+    s.w.dispatch.lock().max_page_bytes = 1;
+    assert!(tablet.list_collections().await.unwrap());
+    let file = move_record_after(&s, &mut phone, &last, &["1"], vec![earlier]).await;
+    while tablet.list_collections().await.unwrap() {}
+    background(&s, &mut tablet).await;
+    let tablet = restarted(&s, tablet).await;
+    let listed = Moved::Listed(vec![file.name]);
+    assert_eq!(moved(&s, &tablet, &last).await, listed);
+}
+
+/// Whatever the order of registration, a listing reads the collection that a history record lies
+/// in after every one whose records it tells of, also where that one has history records itself.
+#[tokio::test]
+async fn test_history_collections_are_listed_after_those_they_tell_of() {
+    let s = with_history();
+    let phone = joined(&s, "phone").await;
+    let histories = [("a", "b"), ("b", "c"), ("c", "d"), ("e", "c")];
+    *s.protocol.histories.lock().unwrap() = histories.to_vec();
+    let policy = Policy::new("sample-a", &["sample-a"]);
+    for of_sub_scopes in [false, true] {
+        s.protocol.only_sub_histories.store(of_sub_scopes, SeqCst);
+        let collection = |name: &str, policy: &Policy| match of_sub_scopes {
+            true => Collection::with_sub_scopes(name, policy.clone()),
+            false => Collection::new(name, policy.clone()),
+        };
+        let records = ["a", "b", "c", "e", "f"].map(|name| collection(name, &policy));
+        let permanent = policy.clone().permanent(None);
+        let told = ["b", "c", "d"].map(|name| collection(name, &permanent));
+        let mut registered = [records.as_slice(), &told].concat();
+        for reversed in [false, true] {
+            if reversed {
+                registered.reverse();
+            }
+            for _ in 0..registered.len() {
+                registered.rotate_left(1);
+                *s.protocol.collections.lock().unwrap() = Some(registered.clone());
+                let mut sorted = registered.clone();
+                phone.protocols.sort_for_listing(&mut sorted);
+                let names: Vec<_> = sorted.iter().map(|c| c.name.as_str()).collect();
+                for (of, history) in histories {
+                    let last = names.iter().rposition(|name| *name == of);
+                    let first = names.iter().position(|name| *name == history);
+                    assert!(last < first, "{history} before {of}: {names:?}");
+                }
+            }
+        }
+    }
+    // A protocol may name the history of one sub-scope alone.
+    *s.protocol.histories.lock().unwrap() = vec![("c:shop", "d")];
+    let family = |name, policy: &Policy| Collection::with_sub_scopes(name, policy.clone());
+    let permanent = policy.clone().permanent(None);
+    let [told, own, records] = [("d", &permanent), ("c", &permanent), ("c", &policy)]
+        .map(|(name, policy)| family(name, policy));
+    let mut sorted = vec![told, own, records];
+    *s.protocol.collections.lock().unwrap() = Some(sorted.clone());
+    phone.protocols.sort_for_listing(&mut sorted);
+    assert_eq!(sorted.last().unwrap().name, "d");
 }
 
 /// Without access to the folder the app never reads the index, so there is nothing to wait for
