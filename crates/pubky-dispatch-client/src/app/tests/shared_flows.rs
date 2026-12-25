@@ -33,6 +33,7 @@ use crate::testing::{Fault, PeerDispatch, Router};
 use crate::transport::Transport;
 
 pub(super) mod collection_index;
+mod histories;
 mod kept_copies;
 mod seen_marks;
 
@@ -287,12 +288,24 @@ impl Protocol for ItemsProtocol {
                 .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn history_of(&self, _: &str, _: &Policy) -> Option<crate::app::History> {
-        let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+    fn history_of(&self, _: &str, policy: &Policy) -> Option<crate::app::History> {
+        let own = |policy: &Policy| {
+            let scopes: Vec<_> = policy.write_scopes.iter().map(String::as_str).collect();
+            let policy = Policy::new(&policy.read_scope, &scopes).permanent(None);
+            Collection::new("sample.history", policy)
+        };
+        let collections = self.collections.lock().unwrap();
+        let named = collections.iter().flatten();
+        let record = named
+            .into_iter()
+            .find(|collection| collection.name == "sample.history")
+            .filter(|collection| collection.family == crate::app::PolicyFamily::Fixed)
+            .cloned()
+            .unwrap_or_else(|| own(policy));
         self.has_history
             .load(std::sync::atomic::Ordering::SeqCst)
             .then(|| crate::app::History {
-                record: RecordTarget::new(Collection::new("sample.history", policy), b""),
+                record: RecordTarget::new(record, b""),
                 folder: "/priv/sample/history/".into(),
             })
     }

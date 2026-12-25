@@ -314,6 +314,20 @@ A layered backup carries a completed observation with its owner's layer. During 
 
 A protocol whose finished records move to history files at the identity's Homeserver says so with `Protocol::history_of`. When another app has deleted such a record, or the service holds nothing at its key any more, the client keeps the last copy and sets `SharedRecord::deleted`. It names no app and raises `AppEvent::RecordChanged`. After a provider loss another own app can put the record back: `deleted` is then false again, with the same event. The copy says what the app last saw, so look in the history before acting on it. `put_record` and `update_record` on such a copy write the record again over the delete. Where the app only knows that the record is gone, as from a listing, and the service still has a delete, the first call returns `409 conflict` and reads that delete. It may be of a later write the app never saw, so look in the history again before the next call. A delete sealed under a key the app doesn't hold yet, or one it can't take for want of its date, sets `SharedRecord::not_taken` and `SharedRecord::may_be_deleted`, not `deleted`, until the app holds what was missing. With `not_taken` alone the record isn't deleted: the app didn't take some other write. When the delete arrives while `update_record` runs, the call returns `409 conflict` and changes nothing: read the record and decide again. The client refuses a local delete in such a collection (`Refusal::Usage`), and `records_needing_care` lists each copy kept so (Dispatch spec 8.2, 10.4).
 
+The client keeps the index of each such history on the device. Implement `HistoryHomeserver` on the session of the app's grant, whose capabilities must cover the protocol's history folder. Return `TransportError::Refused` only where the Homeserver says that the grant doesn't cover the folder: the app then goes on without that history. Return another error for a session that has to be opened again. `is_current` resolves the identity's Homeserver past every cache and compares it with the one the session is at. A session goes on answering at a Homeserver the user has left.
+
+Run the background work when the app is idle:
+
+```rust,ignore
+let mut run = HistoryRun::reading();
+while let Some(task) = app.next_history_task(&mut run).await? {
+    let answer = task.run(&homeserver).await;
+    app.finish_history_task(&mut run, answer).await?;
+}
+```
+
+It reads a changed index. With nothing to do it makes no request, and no user call needs to wait for it. An app has one run at a time. A run that a Homeserver failure ends, or that is dropped, loses nothing, and the next one goes on.
+
 Use `record_op` to build a write in a batch, `put_record` or `delete_record` for a single change, and `update_record` for a bounded read/modify/write. A protocol's update function can be called again on conflict. Build an `OpBatch` with operations and conditions, optionally local writes and queued messages, then `submit_batch`. Use `for_protocol` to identify the owner of local state. Use `record_condition` and `claim_condition` for the version or step the change depends on. Add operations with `op`, `op_if` or `entry` and conditions with `when`. `server_time_in` constrains service time to a half-open interval. `obligation_deadline`, `local`, `locals` and `queue` attach the deadline, local changes and deliveries to settle with the batch. Inspect `ops`, `len` and `is_empty`, or take the operations with `into_ops`.
 
 Use `keep_id_at` on a protocol batch when a restart must associate an outstanding operation with its original batch. It stores the original 16-byte batch ID under a vacant protocol-local key in the first commit that keeps the batch. Read it with `protocol_get` and check `kept_batch`. An applied-only local write can remove the marker. A backup omits native pending batches and their outcomes, so let the protocol preserve unresolved markers in its layer. After a provider loss a refusal of newly signed bytes can leave the earlier send uncertain.

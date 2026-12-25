@@ -966,6 +966,11 @@ impl HeldRecord {
         }
     }
 
+    /// Which write the next one goes over ([`HeldRecord::base_write`]).
+    pub(super) fn base_application(&self) -> ApplicationRef {
+        self.base_write().1
+    }
+
     /// Reconcile the next write's base with a covering observation (Dispatch spec 10.3).
     /// The held operation, its content and the protocol's seen mark stay separate.
     fn reconcile_base(&mut self, at: FeedPosition, current: Option<(FollowedWrite, Option<u64>)>) {
@@ -6590,7 +6595,7 @@ pub(super) fn check_record_address(
     None
 }
 
-fn store_corrupt() -> AppError {
+pub(super) fn store_corrupt() -> AppError {
     AppError::Store(crate::error::StoreError::Corrupt)
 }
 

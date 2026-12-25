@@ -98,7 +98,7 @@ pub use events::{
 pub use feed::{FEED_PAGES_PER_READ, ReceiveReport, SENDER_REREAD_MS};
 pub use health::{ProviderHealth, RecoveryNotice};
 pub use held_cursor::HeldCursor;
-pub use history::History;
+pub use history::{History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask};
 pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS};
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};
 pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordExpiry};
@@ -995,6 +995,9 @@ pub struct App {
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
     time_fresh_at: Option<ServiceTimeSample>,
+    /// The run of the histories' background work under way ([`App::next_history_task`]), while
+    /// the host has it. In memory only: a run that ended anywhere loses nothing.
+    history_run: std::sync::Weak<()>,
     /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
     /// wait, both device clock, and the answer's code: no read sends the kept batches again in
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
@@ -1423,6 +1426,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
+                history_run: std::sync::Weak::new(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -1642,6 +1646,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
+                history_run: std::sync::Weak::new(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -3657,6 +3662,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
+                history_run: std::sync::Weak::new(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -5489,6 +5495,7 @@ impl App {
         send::clear_on_leave(&mut tx)?;
         admission::clear_on_leave(&mut tx)?;
         kept::clear_on_leave(&mut tx)?;
+        history::clear_on_leave(&mut tx)?;
         let mut leave = self.state.leave.unwrap_or_default();
         leave.keys_deleted_ms = Some(now);
         tx.put(key::LEAVE, &leave)?;

@@ -198,16 +198,25 @@ fn local_scan(
     prefix: &[u8],
 ) -> Result<Vec<KeyValue>, AppError> {
     let own = [PROTOCOL_PREFIX, &qualified_key(name, b"")].concat();
-    let full = [own.as_slice(), prefix].concat();
+    scan(store, ns, &[own.as_slice(), prefix].concat(), own.len())
+}
+
+/// Every committed key under `prefix`, without its first `cut` bytes, with its value.
+fn scan(
+    store: &dyn StateStore,
+    ns: &str,
+    prefix: &[u8],
+    cut: usize,
+) -> Result<Vec<KeyValue>, AppError> {
     let mut out = Vec::new();
     let mut after: Option<Vec<u8>> = None;
     loop {
         let page = store
-            .scan(ns, &full, after.as_deref(), SCAN_PAGE)
+            .scan(ns, prefix, after.as_deref(), SCAN_PAGE)
             .map_err(store_error)?;
         let more = page.len() >= usize::try_from(SCAN_PAGE).unwrap_or(usize::MAX);
         for (key, value) in page {
-            if let Some(rest) = key.get(own.len()..) {
+            if let Some(rest) = key.get(cut..) {
                 out.push((rest.to_vec(), value));
             }
             after = Some(key);
@@ -645,6 +654,24 @@ impl<'a> ReceiveContext<'a> {
             .app_get(&super::uploaded::divergent_key(key))?
             .is_some();
         Ok(Some(held.shared(key, divergent, self.protocols)))
+    }
+
+    /// The app's state, for the parts of the client that read it through a context.
+    pub(super) fn state(&self) -> &'a AppState {
+        self.state
+    }
+
+    /// An app key's committed value, decoded.
+    pub(super) fn committed<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, AppError> {
+        self.get(key)
+    }
+
+    /// The app's committed keys under `prefix`, the rest of each after it, with their values.
+    pub(super) fn committed_under(&self, prefix: &str) -> Result<Vec<KeyValue>, AppError> {
+        scan(self.store, self.ns, prefix.as_bytes(), prefix.len())
     }
 
     /// The protocol's mark of what the app has seen in record `key`, its high water.
