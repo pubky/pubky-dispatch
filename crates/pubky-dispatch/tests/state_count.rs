@@ -7,8 +7,8 @@
 #![allow(clippy::expect_used, clippy::panic)]
 
 use pubky_dispatch::store::{
-    NewAccount,
-    testing::{TestDatabase, test_database},
+    DatabaseConfig, NewAccount,
+    testing::{TestDatabase, test_config, test_database, test_database_with},
 };
 use sqlx::{Connection, PgConnection};
 
@@ -19,7 +19,11 @@ const T0: u64 = 1_767_225_600_000;
 type Listing = (String, Option<String>, Option<String>, Option<String>);
 
 async fn with_account() -> Option<TestDatabase> {
-    let db = test_database().await?;
+    with_account_in(&test_config()).await
+}
+
+async fn with_account_in(config: &DatabaseConfig) -> Option<TestDatabase> {
+    let db = test_database_with(config).await?;
     let account = NewAccount {
         activation: pubky_dispatch_core::records::AccountActivation::Ordinary,
         id: ID.into(),
@@ -364,7 +368,11 @@ async fn test_state_count_compares_the_rows_retained_at_commit() {
 
 #[tokio::test]
 async fn test_state_count_keeps_the_touched_rows_uncompressed() {
-    let Some(db) = with_account().await else {
+    let config = DatabaseConfig {
+        max_connections: 1,
+        ..test_config()
+    };
+    let Some(db) = with_account_in(&config).await else {
         return;
     };
     // A document that compresses well: 200,000 bytes, twice that as the row's JSON.

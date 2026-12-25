@@ -571,6 +571,13 @@ mod tests {
             ),
             (
                 Limits {
+                    new_accounts_per_source_per_min: 0,
+                    ..Limits::default()
+                },
+                "new_accounts_per_source_per_min",
+            ),
+            (
+                Limits {
                     entry_overhead_bytes: 0,
                     ..Limits::default()
                 },
