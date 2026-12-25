@@ -5756,7 +5756,7 @@ async fn test_erased_account_is_gone_once_the_identity_is_unpublished() {
 /// The signer erases alice's account at the Dispatch (Dispatch wire 7.4.16): from then on the
 /// Dispatch answers every call for her with the `404` of an identity it doesn't host, signed
 /// with its service key.
-async fn signer_erases(w: &World) {
+pub(super) async fn signer_erases(w: &World) {
     let signer = crate::client::DispatchClient::new(
         ORIGIN,
         w.alice.public(),

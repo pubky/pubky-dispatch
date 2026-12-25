@@ -1021,8 +1021,9 @@ pub enum UndeliverableReason {
     /// it was answered so presents the code no more: later tries go by ordinary admission
     /// (Dispatch spec 11).
     NotAdmitted,
-    /// `403 not_current`: the sender's own certificate isn't current, until a renewal makes
-    /// it current again (Dispatch wire 3.8). Nothing about the recipient.
+    /// `403 not_current` or `403 cert_expired`: the sender's own certificate isn't current or
+    /// has expired, until a renewal makes it current again (Dispatch wire 3.8). Nothing about
+    /// the recipient.
     NotCurrent,
     /// A refusal, a `4xx`, whose code this client doesn't know, as a later service may give
     /// one (Dispatch wire 7.6): an update of the app may know it. The text of
@@ -4401,10 +4402,10 @@ pub(super) fn is_local(error: &AppError) -> bool {
 
 /// A failed try: failed for good only when the Dispatch refused it for good, the Retry column
 /// of Dispatch spec 6.4 saying "No"; queued again for everything else (the network, `429`,
-/// `503`, a refusal of the app's rules that may lift). `403 not_admitted` and `403
-/// not_current` stay queued for a bounded time: admission changes when the counterparty adds
-/// a kept peer or an invite (Dispatch spec 7), and a renewal makes a certificate current again
-/// (Dispatch wire 3.8). So does a refusal whose code this client doesn't know, which is final
+/// `503`, a refusal of the app's rules that may lift). `403 not_admitted`, `403 not_current`
+/// and `403 cert_expired` stay queued for a bounded time (Dispatch spec 11): admission changes
+/// when the counterparty adds a kept peer or an invite (Dispatch spec 7), and a renewal makes a
+/// certificate current again, also one that expired (Dispatch wire 3.8). So does a refusal whose code this client doesn't know, which is final
 /// for no bytes (Dispatch wire 7.6). Before mapping a `403 not_admitted` to a request that
 /// presented the message's invite code, the try drops the code ([`code_refused`]).
 fn queued_or(error: AppError) -> Result<Tried, AppError> {
@@ -4418,7 +4419,7 @@ fn queued_or(error: AppError) -> Result<Tried, AppError> {
             UndeliverableReason::NotAdmitted,
         )),
         AppError::Dispatch(ClientError::Dispatch {
-            code: ErrorCode::NotCurrent,
+            code: ErrorCode::NotCurrent | ErrorCode::CertExpired,
             ..
         }) => Ok(Tried::Undeliverable(
             diagnostic(&error),
@@ -4482,10 +4483,12 @@ mod tests {
             queued_or(dispatch(ErrorCode::NotAdmitted)),
             Ok(Tried::Undeliverable(_, UndeliverableReason::NotAdmitted))
         ));
-        assert!(matches!(
-            queued_or(dispatch(ErrorCode::NotCurrent)),
-            Ok(Tried::Undeliverable(_, UndeliverableReason::NotCurrent))
-        ));
+        for code in [ErrorCode::NotCurrent, ErrorCode::CertExpired] {
+            assert!(matches!(
+                queued_or(dispatch(code)),
+                Ok(Tried::Undeliverable(_, UndeliverableReason::NotCurrent))
+            ));
+        }
         assert!(matches!(
             queued_or(dispatch(ErrorCode::Conflict)),
             Ok(Tried::Queued(_))
