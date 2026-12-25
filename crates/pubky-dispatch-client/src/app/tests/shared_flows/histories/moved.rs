@@ -264,6 +264,63 @@ async fn test_history_of_a_record_found_absent_goes_by_the_history_record_since(
     }
 }
 
+/// The app may know of an earlier delete of the record, which came back and moved since. A
+/// listing ahead of the feed that hasn't got it says that the history record may be older.
+#[tokio::test]
+async fn test_history_of_a_record_found_gone_again_goes_by_the_later_time() {
+    for by_feed in [true, false] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let target = s.target("a");
+        let key = phone.record_key(&target).unwrap();
+        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        live.unwrap();
+        s.protocol.has_history.store(false, SeqCst);
+        phone.delete_record(&target, vec![]).await.unwrap();
+        s.protocol.has_history.store(true, SeqCst);
+        tablet.read_record_fresh(&target).await.unwrap();
+        tablet.receive(None).await.unwrap();
+        let held = tablet.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(held.content, RecordContent::Deleted);
+        assert_eq!(moved(&s, &tablet, "a").await, Moved::NoHistory);
+        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        live.unwrap();
+        let file = move_record(&s, &mut phone, "a", &["1"]).await;
+        s.w.dispatch.drop_record(&key).unwrap();
+        tablet.list_collection(&items()).await.unwrap();
+        assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER);
+        assert_eq!(look_up(&s, &tablet, &["a"]).await, [FOUND_LATER]);
+        if by_feed {
+            tablet.receive(None).await.unwrap();
+        }
+        index_of(&s, &mut tablet, &["a"]).await;
+        assert_eq!(moved(&s, &tablet, "a").await, Moved::Listed(vec![file]));
+    }
+}
+
+/// An answer from before one that the app has taken doesn't take that one's position back.
+#[tokio::test]
+async fn test_history_absence_keeps_the_later_position() {
+    let s = with_history();
+    let mut app = joined(&s, "phone").await;
+    let key = app.record_key(&s.target("a")).unwrap();
+    let (generation, seq) = (s.w.dispatch.generation(), s.w.dispatch.seq());
+    let at = |ahead| FeedPosition {
+        generation,
+        seq: seq + ahead,
+    };
+    for (ahead, latest) in [(2, 2), (1, 2), (3, 3)] {
+        app.note_absence(key, at(ahead));
+        assert_eq!(app.absences.of_key(&key), Some(at(latest)));
+    }
+    for (ahead, latest) in [(5, 5), (4, 5), (6, 6)] {
+        app.note_listing("sample.items", at(ahead));
+        let found = app.absences.of(&app.state, "sample.items", &key);
+        assert_eq!(found, Some(at(latest)));
+    }
+}
+
 /// How far the app knows the history record is what the device keeps: the position in memory is
 /// ahead of it after a read that failed, and isn't there yet after a restart.
 #[tokio::test]

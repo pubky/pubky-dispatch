@@ -5,7 +5,7 @@ use pubky_dispatch_core::Error;
 use pubky_dispatch_core::history::{StoredKind, Unsealed};
 use pubky_dispatch_core::keys::ScopeKeys;
 
-use super::super::App;
+use super::super::{App, AppState};
 use super::{HistoryHomeserver, Place};
 use crate::error::TransportError;
 
@@ -43,6 +43,35 @@ impl Closed {
             Self::Key(epoch) => keys.get(epoch, scope).is_none(),
             Self::Version => true,
         }
+    }
+}
+
+/// Why nothing came of reading a stored file, for as long as another read would say the same: in
+/// memory only, so a restart asks again.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Unusable {
+    /// The certificate it was read under, which says what the app may read and write.
+    certificate: [u8; 32],
+    /// Why the app can't read one that is there; `None` where the Homeserver refused or doesn't
+    /// have it.
+    pub(super) closed: Option<Closed>,
+}
+
+impl Unusable {
+    /// What this app got now.
+    pub(super) fn new(state: &AppState, closed: Option<Closed>) -> Self {
+        Self {
+            certificate: state.cert.hash(),
+            closed,
+        }
+    }
+
+    /// Whether it still is what the app would get at `place`.
+    pub(super) fn lasts(&self, state: &AppState, place: &Place) -> bool {
+        self.certificate == state.cert.hash()
+            && self
+                .closed
+                .is_none_or(|why| why.lasts(&state.scope_keys, place.read_scope()))
     }
 }
 

@@ -216,6 +216,22 @@ fn scan(
     cut: usize,
 ) -> Result<Vec<KeyValue>, AppError> {
     let mut out = Vec::new();
+    scan_each(store, ns, prefix, |key, value| {
+        if let Some(rest) = key.get(cut..) {
+            out.push((rest.to_vec(), value));
+        }
+    })?;
+    Ok(out)
+}
+
+/// Give `each` every committed key under `prefix` with its value, one page of the store in
+/// memory at a time.
+fn scan_each(
+    store: &dyn StateStore,
+    ns: &str,
+    prefix: &[u8],
+    mut each: impl FnMut(&[u8], Vec<u8>),
+) -> Result<(), AppError> {
     let mut after: Option<Vec<u8>> = None;
     loop {
         let page = store
@@ -223,13 +239,11 @@ fn scan(
             .map_err(store_error)?;
         let more = page.len() >= usize::try_from(SCAN_PAGE).unwrap_or(usize::MAX);
         for (key, value) in page {
-            if let Some(rest) = key.get(cut..) {
-                out.push((rest.to_vec(), value));
-            }
+            each(&key, value);
             after = Some(key);
         }
         if !more {
-            return Ok(out);
+            return Ok(());
         }
     }
 }
@@ -755,6 +769,16 @@ impl<'a> ReceiveContext<'a> {
     /// The app's committed keys under `prefix`, the rest of each after it, with their values.
     pub(super) fn committed_under(&self, prefix: &str) -> Result<Vec<KeyValue>, AppError> {
         scan(self.store, self.ns, prefix.as_bytes(), prefix.len())
+    }
+
+    /// The app's committed keys under `prefix`, the rest of each after it, without keeping their
+    /// values in memory.
+    pub(super) fn committed_keys_under(&self, prefix: &str) -> Result<Vec<Vec<u8>>, AppError> {
+        let mut keys = Vec::new();
+        scan_each(self.store, self.ns, prefix.as_bytes(), |key, _| {
+            keys.extend(key.get(prefix.len()..).map(<[u8]>::to_vec));
+        })?;
+        Ok(keys)
     }
 
     /// The protocol's mark of what the app has seen in record `key`, its high water.

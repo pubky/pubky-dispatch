@@ -66,6 +66,27 @@ async fn test_history_keeps_a_copy_while_a_later_index_may_name_its_file() {
     }
 }
 
+/// The same where the app hears of the second delete by a listing that hasn't got the record.
+#[tokio::test]
+async fn test_history_keeps_a_copy_that_a_later_listing_didnt_find() {
+    let (s, mut phone, mut tablet, earlier) = moved_away(&["1"], &["1"]).await;
+    index_of(&s, &mut tablet, &["a"]).await;
+    let target = s.target("a");
+    let back = value(&["1", "2"]);
+    phone.put_record(&target, &back, vec![]).await.unwrap();
+    move_record_after(&s, &mut phone, "a", &["1", "2"], vec![earlier]).await;
+    let key = phone.record_key(&target).unwrap();
+    s.w.dispatch.drop_record(&key).unwrap();
+    tablet.list_collection(&items()).await.unwrap();
+    assert_eq!(background(&s, &mut tablet).await, 0);
+    assert_eq!(copy(&s, &tablet).await, Some(vec!["1".into()]));
+    tablet.receive(None).await.unwrap();
+    background(&s, &mut tablet).await;
+    assert_eq!(copy(&s, &tablet).await, None);
+    let found = look_up(&s, &tablet, &["a"]).await;
+    assert_eq!(found, [Found::Values(vec![value(&["1"]), back])]);
+}
+
 /// The same while the file is read: the copy is judged by what the app knows once it came.
 #[tokio::test]
 async fn test_history_keeps_a_copy_found_gone_again_while_its_file_was_read() {

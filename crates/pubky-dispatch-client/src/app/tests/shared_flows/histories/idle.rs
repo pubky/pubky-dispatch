@@ -209,5 +209,17 @@ async fn test_history_rests_with_copies_that_stay() {
         let copy = tablet.shared_record(&key).await.unwrap();
         assert!(copy.unwrap().deleted, "{case}");
         assert_rests(&s, &mut tablet, homeserver, case).await;
+        if case == "refused" {
+            // A renewed certificate may have the access that this one lacks.
+            s.w.clock.advance_ms(HOUR);
+            let scopes = ["sample-a", "sample-b", "sample-c"];
+            let renewed = renewed_cert(&s, "tablet", &scopes);
+            let earlier = tablet.cert().clone();
+            s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
+            tablet.receive(None).await.unwrap();
+            assert_eq!(tablet.cert().hash(), renewed.hash());
+            assert_eq!(background(&s, &mut tablet).await, 1);
+            assert!(tablet.shared_record(&key).await.unwrap().is_none());
+        }
     }
 }

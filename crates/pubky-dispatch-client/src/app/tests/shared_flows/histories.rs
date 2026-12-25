@@ -11,6 +11,7 @@ use pubky_dispatch_core::history::{
 use pubky_dispatch_core::keys::ScopeKeys;
 
 use super::*;
+use crate::app::records::record_key_of;
 use crate::app::{
     Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader,
     HomeserverWriter, LeaveMode, Moved, UserConfirmed, Wanted,
@@ -772,6 +773,41 @@ async fn test_history_index_stays_over_a_restore_in_place() {
     for (natural, file) in ["a", "b"].iter().zip(&files) {
         let listed = Moved::Listed(vec![file.name]);
         assert_eq!(moved(&s, &phone, natural).await, listed);
+    }
+}
+
+/// A restore in place may take the history record back too, and the Dispatch may have lost it. What
+/// the device has read of an index still says that records moved, also where the app found none
+/// after an earlier provider loss. The app names the index that the Homeserver has again.
+#[tokio::test]
+async fn test_history_index_on_the_device_says_that_records_moved() {
+    for lost in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        if lost {
+            lose_service(&s, 1);
+            follow_the_loss(&mut phone).await;
+            background(&s, &mut phone).await;
+        }
+        assert_eq!(moved(&s, &phone, "a").await, Moved::NoHistory);
+        let file = put_file(&s, &phone, &[("a", &["1"])]);
+        let root = put_index(&s, &phone, std::slice::from_ref(&file));
+        name_root(&mut phone, root).await;
+        background(&s, &mut phone).await;
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, "a").await, listed);
+        let key = phone.record_key(&history()).unwrap();
+        s.w.dispatch.drop_record(&key).unwrap();
+        let mut tx = phone.tx().unwrap();
+        tx.delete(&record_key_of(&key)).unwrap();
+        phone.commit(tx).await.unwrap();
+        for natural in ["a", "b"] {
+            assert_eq!(moved(&s, &phone, natural).await, MOVED_LATER);
+        }
+        background(&s, &mut phone).await;
+        assert_eq!(moved(&s, &phone, "a").await, listed);
+        assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
+        assert!(s.w.dispatch.record(&key).is_some());
     }
 }
 

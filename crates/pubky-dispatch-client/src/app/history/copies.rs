@@ -8,17 +8,17 @@ use pubky_dispatch_core::ops::RecordVersion;
 use super::super::records::{Collection, record_mark};
 use super::super::{App, AppError, AppState, FeedPosition, SharedRecord, WriteBase};
 use super::Place;
-use super::files::{Closed, Opened, READS_AT_ONCE};
-use super::index::{KeptIndex, Standing, covers, standing};
+use super::files::{Opened, READS_AT_ONCE, Unusable};
+use super::index::{KeptIndex, Standing, covers, gone_at, standing};
 use super::run::{Step, Work};
 
 /// The copies that a history file doesn't account for: the file, the record's key and the version
-/// of the copy, with why the app can't read the file, if it can't. A file never changes, so none
-/// is read again for the same copy while that lasts. In memory only, so a restart compares them
-/// again.
+/// of the copy, with why nothing came of the file, if the app hasn't read it. A file never
+/// changes, so one read isn't read again for the same copy, and another isn't while that lasts.
+/// In memory only, so a restart compares them again.
 #[derive(Clone, Debug, Default)]
 pub(in crate::app) struct ComparedCopies(
-    BTreeMap<([u8; 32], [u8; 32], RecordVersion), Option<Closed>>,
+    BTreeMap<([u8; 32], [u8; 32], RecordVersion), Option<Unusable>>,
 );
 
 impl ComparedCopies {
@@ -30,16 +30,13 @@ impl ComparedCopies {
         file: &[u8; 32],
         copy: &SharedRecord,
     ) -> bool {
-        self.0
-            .get(&(*file, copy.key, copy.version))
-            .is_some_and(|closed| {
-                closed.is_none_or(|why| why.lasts(&state.scope_keys, place.read_scope()))
-            })
+        let compared = self.0.get(&(*file, copy.key, copy.version));
+        compared.is_some_and(|unread| unread.is_none_or(|unread| unread.lasts(state, place)))
     }
 
-    /// Note that `file` doesn't account for `copy`, or, `closed`, that the app can't read it.
-    pub(super) fn note(&mut self, file: [u8; 32], copy: &SharedRecord, closed: Option<Closed>) {
-        self.0.insert((file, copy.key, copy.version), closed);
+    /// Note that `file` doesn't account for `copy`, or, `unread`, that the app hasn't got it.
+    pub(super) fn note(&mut self, file: [u8; 32], copy: &SharedRecord, unread: Option<Unusable>) {
+        self.0.insert((file, copy.key, copy.version), unread);
     }
 }
 
@@ -89,16 +86,13 @@ impl App {
                 if !record.deleted || !comparable || record.key == place.key {
                     continue;
                 }
-                let held = self.held_record(&record.key).await?;
-                let gone = held.and_then(|held| held.gone_at());
+                let gone = gone_at(&self.history_view(), &record.collection, &record.key)?;
                 if !covers(&self.state, known, gone) {
                     continue;
                 }
-                let member = Collection::new(&record.collection, record.policy.clone());
-                if self
-                    .place_of(&member.name, &member.policy)?
-                    .is_some_and(|p| p.key == place.key)
-                {
+                // A collection whose history the protocol can't have holds up no other history.
+                let own = self.place_of(&record.collection, &record.policy);
+                if matches!(own, Ok(Some(own)) if own.key == place.key) {
                     copies.push(record);
                 }
             }
@@ -126,11 +120,11 @@ impl App {
             .collect();
         for copy in self.kept_copies(place, known).await? {
             for name in index.files_of(&copy.key) {
-                let closed = match files.get(&name) {
+                let unread = match files.get(&name) {
                     // It wasn't read this time.
                     None => continue,
-                    Some(Opened::Closed(why)) => Some(*why),
-                    Some(Opened::Gone) => None,
+                    Some(Opened::Closed(why)) => Some(Unusable::new(&self.state, Some(*why))),
+                    Some(Opened::Gone) => Some(Unusable::new(&self.state, None)),
                     Some(Opened::File(file)) => {
                         if let Some(filed) = file.record(&copy.key)
                             && filed.collection == copy.collection
@@ -142,7 +136,7 @@ impl App {
                         None
                     }
                 };
-                self.state.compared_copies.note(name, &copy, closed);
+                self.state.compared_copies.note(name, &copy, unread);
             }
         }
         Ok(())
