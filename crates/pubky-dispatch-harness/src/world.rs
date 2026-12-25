@@ -213,10 +213,11 @@ impl World {
                         store_id,
                     );
                     // The limits an enrollment announces that the scripted Dispatch has a
-                    // setting for: the inbox quota and the app limit.
+                    // setting for: both quotas and the app limit.
                     dispatch.set_enroll_limits(pubky_dispatch_core::records::Limits {
                         app_limit: u64::from(limits.app_limit),
                         quota_bytes: limits.quota_bytes,
+                        record_quota_bytes: limits.record_quota_bytes,
                         ..pubky_dispatch_core::records::Limits::default()
                     });
                     // Chain stub retention by the service's settings (Dispatch wire 9.2).
@@ -230,6 +231,8 @@ impl World {
                         }
                     }));
                     dispatch.set_uploads_per_app_per_hour(limits.uploads_per_app_per_hour);
+                    // The quota and per-kind limits of a batch (Dispatch wire 9.3).
+                    dispatch.set_ops_limits(limits.ops_limits());
                     accounts.push((identity.key().id(), dispatch.holding_transport()));
                     lock(&self.scripted).push((origin.to_owned(), dispatch));
                 }

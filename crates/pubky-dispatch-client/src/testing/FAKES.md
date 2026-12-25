@@ -35,10 +35,11 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   can pick one request of several to the same path.
 - **Rates** (Dispatch wire 6.4 step 7, 9.4): no operation, control, per-caller or
   failed-authentication limits; never `429 rate_limited`.
-- **Quotas and per-kind limits** (Dispatch wire 9.3): the claim limits at the core's defaults,
-  `max_invite_uses`, the kept peer and reply grant limits, the fixed deny limit on `deny.put`
-  and on a recovery upload's deny entries, an invite code's uses and the pending connect
-  requests; no inbox or storage quota.
+- **Quotas and per-kind limits** (Dispatch wire 9.3): every limit a batch is checked against,
+  the storage quota included, by the core's rules (`ops::Limits`), at the wire's defaults
+  unless a test sets others (`set_ops_limits`); the fixed deny limit on `deny.put` and on a
+  recovery upload's deny entries, an invite code's uses and the pending connect requests; no
+  inbox quota.
 - **Trusted time** (Dispatch wire 7.3, Dispatch spec 10.1): the test clock is trusted and may go
   back, so no request is refused for want of trusted time; a test scripts that `503
   unavailable` as any other refusal.
@@ -204,8 +205,7 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   is then `404`, its delete shows as its stub and a create at it starts afresh; a
   `record_version` condition of `{0, 0}` matches it, and only then: while the delete is
   held, a write or condition names the delete's version, by the one rule of the core
-  (`version_holds`) the service applies too. It has no record quota, so a create at the key
-  limit is `409` here where the service may answer `429` first. Unlike
+  (`version_holds`) the service applies too. Unlike
   the service: it forgets only at a cursor move, so a revocation alone frees nothing until
   the next one, not at the minute's sweep, and every such key at once, not 256 a minute;
   its cursors are `seq`s with no generation; the frozen account's exception has nothing to
