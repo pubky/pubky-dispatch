@@ -4,7 +4,7 @@
 //! installs it, and writes nothing itself. [`App::restore`] commits what it built; a backup
 //! just taken is checked by building its restore the same way ([`App::backup`]).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use pubky_dispatch_core::ident::NamingKey;
@@ -143,6 +143,293 @@ fn owed_to_every(
     let mut owed = serde_json::from_value::<feed::Owed>(value.clone()).map_err(|_| corrupt())?;
     owed.to = names.to_vec();
     serde_json::to_value(&owed).map_err(|_| corrupt())
+}
+
+/// What the restored app owes its protocols, from the backup and from the store restored in
+/// place: each notice and call once, to the protocols either names (Dispatch spec 8.3, 12.4
+/// "Notices owed to the protocol"). It is worked out before anything is written.
+struct Owed {
+    /// The protocols registered, in registration order.
+    names: Vec<String>,
+    /// What the store restored in place holds, joined with what the backup has of the same.
+    carried: Carried,
+    /// The backup's owed calls, by stored key.
+    from_backup: Vec<(String, serde_json::Value)>,
+    /// The owed calls of the backup left behind.
+    calls_left_behind: u64,
+    /// The backup's notices of dropped stored entries that the store doesn't hold.
+    waiting_notices: Vec<events::KeptDuty>,
+    /// The backup's duty events, each for the protocols registered here.
+    backup_notices: Vec<events::KeptDuty>,
+    /// Those of them that the store doesn't hold.
+    own_notices: Vec<events::KeptDuty>,
+    /// The duty events left behind, by the backup's count and here.
+    duties_left_behind: u64,
+    /// The store's duty events, each read once and keyed by what it says, with its place in
+    /// `carried`: a backup's copy of one of them is looked up, not searched for.
+    held_duties: HashMap<String, (usize, events::KeptDuty)>,
+    /// The store's duty events the backup carries too, by stored key: the backup's own, not
+    /// counted as what the store adds beside it.
+    shared_duties: BTreeSet<String>,
+    /// The store's missed-entries calls, by stored key.
+    missed: HashMap<String, MissedAgain>,
+}
+
+/// A missed-entries call the store owes, as the restore owes it again.
+struct MissedAgain {
+    /// The generation and `seq` it is kept under.
+    place: (u64, u64),
+    /// The backup's call under the same key.
+    original: Option<feed::Owed>,
+    /// What is owed; `None` for a call owed no more.
+    again: Option<feed::Owed>,
+}
+
+impl Owed {
+    /// What `backup` owes, beside what the store restored in place holds (`carried`).
+    ///
+    /// Every restore takes the backup's owed calls, each checked as a carried one is and
+    /// keeping only the protocols registered here; one that isn't whole, or is owed to none
+    /// of them, is left behind and counted. The restore replaces each protocol's local state
+    /// with its layer, or with nothing, so a call the store made after the backup is owed
+    /// again: its writes are gone with that state. A restore in place also carries the
+    /// store's own calls; for a key both hold, the missed notices follow the layer's
+    /// completed effects and each recipient's original read. Other calls keep the union of
+    /// the two owner sets.
+    fn new(
+        backup: &AppBackup,
+        mut carried: Carried,
+        protocols: &ProtocolSet,
+    ) -> Result<Self, AppError> {
+        let (from_backup, calls_left_behind) = App::owed_of_backup(backup, protocols);
+        let mut waiting_notices = Vec::new();
+        for notice in &backup.waiting.notices {
+            unverified::merge_notice(&mut waiting_notices, notice.clone())?;
+        }
+        let mut shared_duties = BTreeSet::new();
+        // An identical notice keeps every outstanding owner from both snapshots.
+        for (key, value) in &mut carried.values {
+            if !key.starts_with(key::DUTY_PREFIX) {
+                continue;
+            }
+            let mut held: events::KeptDuty =
+                serde_json::from_value(value.clone()).map_err(|_| corrupt())?;
+            if !matches!(held.duty, events::Duty::StoredEntryDropped { .. }) {
+                continue;
+            }
+            let id = unverified::notice_id(&held.duty)?;
+            if let Some(index) = waiting_notices.iter().position(|notice| {
+                unverified::notice_id(&notice.duty).is_ok_and(|other| other == id)
+            }) {
+                let notice = waiting_notices.remove(index);
+                let mut joined = vec![held];
+                unverified::merge_notice(&mut joined, notice)?;
+                held = joined.remove(0);
+                *value = serde_json::to_value(held).map_err(|_| corrupt())?;
+                shared_duties.insert(key.clone());
+            }
+        }
+        Ok(Self {
+            names: protocols.names(),
+            carried,
+            from_backup,
+            calls_left_behind,
+            waiting_notices,
+            backup_notices: Vec::new(),
+            own_notices: Vec::new(),
+            duties_left_behind: backup.duties_left_behind,
+            held_duties: HashMap::new(),
+            shared_duties,
+            missed: HashMap::new(),
+        })
+    }
+
+    /// Match the backup's duty events with the store's, before anything is written, so what
+    /// the store adds beside the backup is known wherever a write over the sizes stops the
+    /// build. Each is for the protocols registered here; one for none of them is left behind,
+    /// and counted.
+    fn match_duties(
+        &mut self,
+        backup: &AppBackup,
+        protocols: &ProtocolSet,
+    ) -> Result<(), AppError> {
+        let mut backup_notices = Vec::new();
+        for kept in &backup.duties {
+            let mut kept = kept.clone();
+            kept.to.retain(|name| protocols.contains(name));
+            if kept.to.is_empty() {
+                self.duties_left_behind = self.duties_left_behind.saturating_add(1);
+                continue;
+            }
+            kept.check_owners(protocols)?;
+            backup_notices.push(kept);
+        }
+        for (index, (key, value)) in self.carried.values.iter().enumerate() {
+            if key.starts_with(key::DUTY_PREFIX)
+                && let Ok(held) = serde_json::from_value::<events::KeptDuty>(value.clone())
+            {
+                let said = serde_json::to_string(&held.duty).map_err(|_| corrupt())?;
+                self.held_duties.entry(said).or_insert((index, held));
+            }
+        }
+        for notice in &backup_notices {
+            if !self.join_held(notice)? {
+                self.own_notices.push(notice.clone());
+            }
+        }
+        self.backup_notices = backup_notices;
+        Ok(())
+    }
+
+    /// Whether the store restored in place holds the same event as `notice`: then one copy
+    /// stays, owed to the owners of both, since the layers go back to the backup's, before
+    /// any acknowledgement the store took since.
+    fn join_held(&mut self, notice: &events::KeptDuty) -> Result<bool, AppError> {
+        let said = serde_json::to_string(&notice.duty).map_err(|_| corrupt())?;
+        let Some((index, held)) = self.held_duties.get_mut(&said) else {
+            return Ok(false);
+        };
+        held.to = self
+            .names
+            .iter()
+            .filter(|name| held.to.contains(name) || notice.to.contains(name))
+            .cloned()
+            .collect();
+        let value = serde_json::to_value(&*held).map_err(|_| corrupt())?;
+        if let Some((stored, slot)) = self.carried.values.get_mut(*index) {
+            *slot = value;
+            self.shared_duties.insert(stored.clone());
+        }
+        Ok(true)
+    }
+
+    /// Work out each missed-entries call the store owes, as the restore owes it again or not
+    /// ([`App::restore_missed`]), also before anything is written: one owed no more is
+    /// nothing the store adds, wherever the build stops.
+    fn match_missed(&mut self, app: &App, backup: &AppBackup) -> Result<(), AppError> {
+        for (stored, value) in &self.carried.values {
+            let Some(rest) = stored.strip_prefix(key::OWED_PREFIX) else {
+                continue;
+            };
+            let live: feed::Owed = serde_json::from_value(value.clone()).map_err(|_| corrupt())?;
+            if !matches!(live.call, feed::OwedCall::Missed { .. }) {
+                continue;
+            }
+            let place = live.check_place(rest)?;
+            let original = self
+                .in_backup(stored)
+                .cloned()
+                .map(serde_json::from_value::<feed::Owed>)
+                .transpose()
+                .map_err(|_| corrupt())?;
+            let again = app.restore_missed(backup, place, original.as_ref(), &live);
+            let missed = MissedAgain {
+                place,
+                original,
+                again,
+            };
+            self.missed.insert(stored.clone(), missed);
+        }
+        Ok(())
+    }
+
+    /// The backup's owed call under the stored key `stored`.
+    fn in_backup(&self, stored: &str) -> Option<&serde_json::Value> {
+        self.from_backup
+            .iter()
+            .find_map(|(key, kept)| (key == stored).then_some(kept))
+    }
+
+    /// Write the calls owed, the backup's and then the store's, between them the store's
+    /// denies that the backup doesn't hold (`held_denies`), and last how far the gaps handed
+    /// to the protocols reach (Dispatch spec 8.3).
+    fn write_calls(
+        &self,
+        app: &App,
+        backup: &AppBackup,
+        held_denies: &[String],
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        let mut held_gap = backup
+            .beyond_cursor
+            .as_ref()
+            .and_then(|layer| layer.held_gap);
+        let current_sequence = app.state.own_doc.body().recovery_from.unwrap_or(0);
+        let mut retain_gap = |generation: u64, held: Option<u64>| {
+            if generation > current_sequence
+                && let Some(held) = held
+            {
+                let previous = held_gap
+                    .filter(|(sequence, _)| *sequence == current_sequence)
+                    .map_or(0, |(_, seq)| seq);
+                held_gap = Some((current_sequence, previous.max(held)));
+            }
+        };
+        for (stored, value) in &self.from_backup {
+            let (generation, seq) =
+                feed::owed_place(stored.strip_prefix(key::OWED_PREFIX).ok_or_else(corrupt)?)?;
+            let owed: feed::Owed = serde_json::from_value(value.clone()).map_err(|_| corrupt())?;
+            retain_gap(generation, owed.call.held_gap(seq));
+            tx.put(stored, value)?;
+        }
+        for id in held_denies
+            .iter()
+            .filter(|id| backup.peers.denies().binary_search(id).is_err())
+        {
+            tx.put_raw(&format!("lc/deny/{id}"), Vec::new())?;
+        }
+        for (stored, value) in &self.carried.values {
+            if let Some(missed) = self.missed.get(stored) {
+                if let Some(owed) = &missed.again {
+                    retain_gap(missed.place.0, owed.call.held_gap(missed.place.1));
+                    // The backup's identical call is written already.
+                    if missed.original.as_ref() != Some(owed) {
+                        tx.put(stored, owed)?;
+                    }
+                }
+                continue;
+            }
+            match self.in_backup(stored) {
+                // Written once: a key the backup carried with the same value is in.
+                Some(kept) if kept == value => {}
+                Some(kept) => tx.put(stored, &union_owners(kept, value, &self.names)?)?,
+                // A call only the store holds, past the backup's cursor, came after
+                // the backup: every layer is put back to a moment before it, so a
+                // protocol that took it lost its writes with that state and is owed
+                // it again. Every registered protocol is (Dispatch spec 8.3).
+                None if app.owed_after(stored, backup.cursor) => {
+                    tx.put(stored, &owed_to_every(value, &self.names)?)?;
+                }
+                None => tx.put(stored, value)?,
+            }
+        }
+        if let Some(gap) = held_gap {
+            tx.put(held_cursor::GAP_HANDED, &gap)?;
+        }
+        Ok(())
+    }
+
+    /// How many of the store's duty events or owed calls, by the prefix of their keys, the
+    /// store adds beside the backup, which doesn't carry them itself.
+    fn beside_the_backup(&self, prefix: &str) -> u64 {
+        let owed_no_more = |stored: &str| {
+            self.missed
+                .get(stored)
+                .is_some_and(|missed| missed.again.is_none())
+        };
+        let added = self
+            .carried
+            .values
+            .iter()
+            .filter(|(stored, _)| {
+                stored.starts_with(prefix)
+                    && !self.shared_duties.contains(stored)
+                    && !owed_no_more(stored)
+                    && self.in_backup(stored).is_none()
+            })
+            .count();
+        u64::try_from(added).unwrap_or(u64::MAX)
+    }
 }
 
 impl App {
@@ -981,7 +1268,7 @@ impl App {
                     && !skipped_holds.receipts.contains_key(id)
                     && !skipped_holds.released.contains_key(id)
             });
-            let mut carried = Self::kept_for_protocol(&old, &protocols)
+            let carried = Self::kept_for_protocol(&old, &protocols)
                 .await?
                 .unwrap_or_default();
             // Each protocol checks its layer against the identity's naming key, the one the
@@ -1150,46 +1437,7 @@ impl App {
                 duty_epoch: state::DutyEpoch::random()?,
                 erasing: None,
             });
-            // Every restore takes the backup's owed calls, each checked as a carried one is
-            // and keeping only the protocols registered here; one that isn't whole, or is
-            // owed to none of them, is left behind and counted. The restore replaces each
-            // protocol's local state with its layer, or with nothing, so a call the store
-            // made after the backup is owed again: its writes are gone with that state. A
-            // restore in place also carries the store's own calls; for a key both hold, the
-            // missed notices follow the layer's completed effects and each recipient's
-            // original read. Other calls keep the union of the two owner sets.
-            let from_backup = Self::owed_of_backup(backup, &protocols);
-            let mut waiting_notices = Vec::new();
-            for notice in &backup.waiting.notices {
-                unverified::merge_notice(&mut waiting_notices, notice.clone())?;
-            }
-            // The store's duty events the backup carries too, by stored key: the backup's own,
-            // not counted as what the store adds beside it.
-            let mut shared_duties = BTreeSet::new();
-            // The store's owed calls the restore doesn't owe again, by stored key.
-            let mut dropped_owed = BTreeSet::new();
-            // An identical notice keeps every outstanding owner from both snapshots.
-            for (key, value) in &mut carried.values {
-                if !key.starts_with(key::DUTY_PREFIX) {
-                    continue;
-                }
-                let mut held: events::KeptDuty =
-                    serde_json::from_value(value.clone()).map_err(|_| corrupt())?;
-                if !matches!(held.duty, events::Duty::StoredEntryDropped { .. }) {
-                    continue;
-                }
-                let id = unverified::notice_id(&held.duty)?;
-                if let Some(index) = waiting_notices.iter().position(|notice| {
-                    unverified::notice_id(&notice.duty).is_ok_and(|other| other == id)
-                }) {
-                    let notice = waiting_notices.remove(index);
-                    let mut joined = vec![held];
-                    unverified::merge_notice(&mut joined, notice)?;
-                    held = joined.remove(0);
-                    *value = serde_json::to_value(held).map_err(|_| corrupt())?;
-                    shared_duties.insert(key.clone());
-                }
-            }
+            let mut owed = Owed::new(backup, carried, &protocols)?;
             // A restore in place keeps the store's holds beside the backup's: a hold the host
             // set after the backup still holds (`App::hold_queued`).
             let old_holds: Vec<String> = old
@@ -1247,14 +1495,13 @@ impl App {
                 .next_stored_id
                 .max(backup.stored_next)
                 .max(old_next)
-                .max(carried.stored_past)
+                .max(owed.carried.stored_past)
                 .max(duties_past);
-            state.duty_epoch = carried.epoch.unwrap_or(state.duty_epoch);
-            state.next_duty = carried.next_duty.max(FIRST_DUTY);
+            state.duty_epoch = owed.carried.epoch.unwrap_or(state.duty_epoch);
+            state.next_duty = owed.carried.next_duty.max(FIRST_DUTY);
             state.next_stored_id = next_stored_id;
             let mut client = Self::client_for(&env, &meta, &backup.keys, &cert)?;
             client.follow_own_reads(meta.generation, state.health.notice, None);
-            let protocols_names = protocols.names();
             display::restore(&client, &state)?;
             let mut app = App::from_parts(
                 MadeBy::Restore,
@@ -1268,89 +1515,8 @@ impl App {
                     client,
                 },
             );
-            // The backup's duty events, each for the protocols registered here; one for none of
-            // them is left behind, and counted (Dispatch spec 12.4 "Notices owed to the
-            // protocol"). Each is matched against the store's before anything is written, so
-            // what the store adds beside the backup is known wherever a write over the sizes
-            // stops the build.
-            let mut backup_notices = Vec::new();
-            let mut duties_left_behind = backup.duties_left_behind;
-            for kept in &backup.duties {
-                let mut kept = kept.clone();
-                kept.to.retain(|name| app.protocols.contains(name));
-                if kept.to.is_empty() {
-                    duties_left_behind = duties_left_behind.saturating_add(1);
-                    continue;
-                }
-                kept.check_owners(&app.protocols)?;
-                backup_notices.push(kept);
-            }
-            // The store's duty events, each read once and keyed by what it says: a backup's
-            // copy of one of them is looked up, not searched for.
-            let mut held_duties = std::collections::HashMap::new();
-            for (index, (key, value)) in carried.values.iter().enumerate() {
-                if key.starts_with(key::DUTY_PREFIX)
-                    && let Ok(held) = serde_json::from_value::<events::KeptDuty>(value.clone())
-                {
-                    let said = serde_json::to_string(&held.duty).map_err(|_| corrupt())?;
-                    held_duties.entry(said).or_insert((index, held));
-                }
-            }
-            // The store restored in place holds the same event: one copy, owed to the owners
-            // of both, since the layers go back to the backup's, before any acknowledgement
-            // the store took since.
-            let mut join_held =
-                |notice: &events::KeptDuty, carried: &mut Carried| -> Result<bool, AppError> {
-                    let said = serde_json::to_string(&notice.duty).map_err(|_| corrupt())?;
-                    let Some((index, held)) = held_duties.get_mut(&said) else {
-                        return Ok(false);
-                    };
-                    held.to = protocols_names
-                        .iter()
-                        .filter(|name| held.to.contains(name) || notice.to.contains(name))
-                        .cloned()
-                        .collect();
-                    let value = serde_json::to_value(&*held).map_err(|_| corrupt())?;
-                    if let Some((stored, slot)) = carried.values.get_mut(*index) {
-                        *slot = value;
-                        shared_duties.insert(stored.clone());
-                    }
-                    Ok(true)
-                };
-            let mut own_notices = Vec::new();
-            for notice in &backup_notices {
-                if !join_held(notice, &mut carried)? {
-                    own_notices.push(notice.clone());
-                }
-            }
-            // Each missed-entries call the store owes, as the restore owes it again or not,
-            // also worked out before anything is written: one owed no more is nothing the
-            // store adds, wherever the build stops.
-            let mut missed_again = std::collections::HashMap::new();
-            for (stored, value) in &carried.values {
-                let Some(rest) = stored.strip_prefix(key::OWED_PREFIX) else {
-                    continue;
-                };
-                let live: feed::Owed =
-                    serde_json::from_value(value.clone()).map_err(|_| corrupt())?;
-                if !matches!(live.call, feed::OwedCall::Missed { .. }) {
-                    continue;
-                }
-                let place = live.check_place(rest)?;
-                let original = from_backup
-                    .0
-                    .iter()
-                    .find_map(|(key, kept)| (key == stored).then_some(kept))
-                    .cloned()
-                    .map(serde_json::from_value::<feed::Owed>)
-                    .transpose()
-                    .map_err(|_| corrupt())?;
-                let again = app.restore_missed(backup, place, original.as_ref(), &live);
-                if again.is_none() {
-                    dropped_owed.insert(stored.clone());
-                }
-                missed_again.insert(stored.clone(), (place, original, again));
-            }
+            owed.match_duties(backup, &app.protocols)?;
+            owed.match_missed(&app, backup)?;
             // Every write of the one commit; what fails here is mostly a write the store
             // can't take in one batch, over its sizes.
             // A deny the store holds is kept beside the backup's on a restore in place, so a
@@ -1429,11 +1595,7 @@ impl App {
                         },
                     )?;
                 }
-                let mut held_gap = backup
-                    .beyond_cursor
-                    .as_ref()
-                    .and_then(|layer| layer.held_gap);
-                for notice in &own_notices {
+                for notice in &owed.own_notices {
                     app.keep_duty_for(&mut tx, notice.to.clone(), notice.duty.clone())?;
                 }
                 // The waits the restored holds re-offer, once their settlements are restored,
@@ -1455,17 +1617,18 @@ impl App {
                             delete: hold.observation.delete,
                         },
                     };
-                    if !backup_notices.contains(&notice) && !protocol_notices.contains(&notice) {
+                    if !owed.backup_notices.contains(&notice) && !protocol_notices.contains(&notice)
+                    {
                         protocol_notices.push(notice);
                     }
                 }
                 for notice in &protocol_notices {
                     notice.check_owners(&app.protocols)?;
-                    if !join_held(notice, &mut carried)? {
+                    if !owed.join_held(notice)? {
                         app.keep_duty_for(&mut tx, notice.to.clone(), notice.duty.clone())?;
                     }
                 }
-                for notice in &waiting_notices {
+                for notice in &owed.waiting_notices {
                     app.keep_duty_for(&mut tx, notice.to.clone(), notice.duty.clone())?;
                 }
                 for (sender, msg_id, record) in &processed {
@@ -1490,7 +1653,7 @@ impl App {
                 parked::Retell::start(&app.state, &mut tx)?;
                 // The give-ups the store restored in place still tells, and those the backup
                 // carries as duty events: such a message isn't delivered or told again.
-                let mut told = carried.given_up.clone();
+                let mut told = owed.carried.given_up.clone();
                 told.extend(
                     backup
                         .duties
@@ -1515,7 +1678,7 @@ impl App {
                     }
                 }
                 tx.local(&layer_writes)?;
-                tx.put(key::PROTOCOLS, &protocols_names)?;
+                tx.put(key::PROTOCOLS, &owed.names)?;
                 if !expiries.is_empty() {
                     tx.put(key::RECORD_EXPIRIES, &expiries)?;
                 }
@@ -1537,83 +1700,27 @@ impl App {
                         &feed::OwedGap {
                             generation: backup.cursor.generation,
                             seq: backup.cursor.seq,
-                            to: protocols_names.clone(),
+                            to: owed.names.clone(),
                         },
                     )?;
                 }
                 tx.put(key::DUTY_NEXT, &app.state.next_duty)?;
                 tx.put(key::DUTY_EPOCH, &app.state.duty_epoch)?;
-                let current_sequence = app.state.own_doc.body().recovery_from.unwrap_or(0);
-                let mut retain_gap = |generation: u64, held: Option<u64>| {
-                    if generation > current_sequence
-                        && let Some(held) = held
-                    {
-                        let previous = held_gap
-                            .filter(|(sequence, _)| *sequence == current_sequence)
-                            .map_or(0, |(_, seq)| seq);
-                        held_gap = Some((current_sequence, previous.max(held)));
-                    }
-                };
-                for (stored, value) in &from_backup.0 {
-                    let (generation, seq) = feed::owed_place(
-                        stored.strip_prefix(key::OWED_PREFIX).ok_or_else(corrupt)?,
-                    )?;
-                    let owed: feed::Owed =
-                        serde_json::from_value(value.clone()).map_err(|_| corrupt())?;
-                    retain_gap(generation, owed.call.held_gap(seq));
-                    tx.put(stored, value)?;
-                }
-                for id in held_denies
-                    .iter()
-                    .filter(|id| backup.peers.denies().binary_search(id).is_err())
-                {
-                    tx.put_raw(&format!("lc/deny/{id}"), Vec::new())?;
-                }
-                for (stored, value) in &carried.values {
-                    // Written once: a key the backup carried with the same value is in.
-                    let in_backup = from_backup
-                        .0
-                        .iter()
-                        .find_map(|(key, kept)| (key == stored).then_some(kept));
-                    if let Some((place, original, again)) = missed_again.get(stored) {
-                        if let Some(owed) = again {
-                            retain_gap(place.0, owed.call.held_gap(place.1));
-                            // The backup's identical call is written already.
-                            if original.as_ref() != Some(owed) {
-                                tx.put(stored, owed)?;
-                            }
-                        }
-                        continue;
-                    }
-                    match in_backup {
-                        Some(kept) if kept == value => {}
-                        Some(kept) => {
-                            tx.put(stored, &union_owners(kept, value, &protocols_names)?)?;
-                        }
-                        // A call only the store holds, past the backup's cursor, came after
-                        // the backup: every layer is put back to a moment before it, so a
-                        // protocol that took it lost its writes with that state and is owed
-                        // it again. Every registered protocol is (Dispatch spec 8.3).
-                        None if app.owed_after(stored, backup.cursor) => {
-                            tx.put(stored, &owed_to_every(value, &protocols_names)?)?;
-                        }
-                        None => tx.put(stored, value)?,
-                    }
-                }
-                if let Some(gap) = held_gap {
-                    tx.put(held_cursor::GAP_HANDED, &gap)?;
-                }
+                owed.write_calls(&app, backup, &held_denies, &mut tx)?;
                 // What didn't read is left behind, and the protocol told how much.
-                let lost_owed = carried
+                let lost_owed = owed
+                    .carried
                     .lost_owed
-                    .saturating_add(from_backup.1)
+                    .saturating_add(owed.calls_left_behind)
                     .saturating_add(skipped.len() as u64);
                 // In place the store counts what didn't read in it, which the backup counted
                 // too when it came from that store: the larger count, never both.
                 let lost_duties = if same_installation {
-                    carried.lost_duties.max(duties_left_behind)
+                    owed.carried.lost_duties.max(owed.duties_left_behind)
                 } else {
-                    carried.lost_duties.saturating_add(duties_left_behind)
+                    owed.carried
+                        .lost_duties
+                        .saturating_add(owed.duties_left_behind)
                 };
                 if lost_duties > 0 || lost_owed > 0 || edits_left_behind > 0 {
                     app.keep_duty(
@@ -1660,24 +1767,9 @@ impl App {
                     if !matches!(on_its_own, Ok(Restorable::Ready(..))) {
                         return restore_build_error(error);
                     }
-                    // What the store adds beside the backup: its duty events and owed calls
-                    // the backup doesn't carry itself.
-                    let count = |prefix: &str| {
-                        let n = carried
-                            .values
-                            .iter()
-                            .filter(|(stored, _)| {
-                                stored.starts_with(prefix)
-                                    && !shared_duties.contains(stored)
-                                    && !dropped_owed.contains(stored)
-                                    && !from_backup.0.iter().any(|(key, _)| key == stored)
-                            })
-                            .count();
-                        u64::try_from(n).unwrap_or(u64::MAX)
-                    };
                     Ok(Restorable::CarriedTooLarge {
-                        duty_events: count(key::DUTY_PREFIX),
-                        owed_calls: count(key::OWED_PREFIX),
+                        duty_events: owed.beside_the_backup(key::DUTY_PREFIX),
+                        owed_calls: owed.beside_the_backup(key::OWED_PREFIX),
                     })
                 }
                 Err(error) => restore_build_error(error),
