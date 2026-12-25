@@ -14,10 +14,9 @@
 //! next is in its [`Trying`], which goes along with the request.
 //!
 //! The reply grant of a first message goes to the own Dispatch before the counterparty's
-//! servers are asked anything, so it waits for none of their answers, and the lane looks for it
-//! again only before an append. For everything else a turn asks the counterparty's servers
-//! first and the own Dispatch after that, so one that runs again repeats no request to the own
-//! Dispatch.
+//! servers are asked anything, so it waits for none of their answers, and the turns after it
+//! find it held. For everything else a turn asks the counterparty's servers first and the own
+//! Dispatch after that, so one that runs again repeats no request to the own Dispatch.
 //!
 //! A message a call sends by itself goes next in its counterparty's lane, before those of a
 //! flush, which may be hundreds after a restore. The lane stops for a moment after it, so the
@@ -173,9 +172,6 @@ pub(super) struct Lane {
     /// Its `identity.json` was read again after an answer that puts the copy held in doubt, or
     /// its directory after one that isn't of that copy or wasn't kept: once a lane.
     pub(super) reread: bool,
-    /// The app holds the reply grant a message of the lane adds, or needs none: its messages
-    /// look for it once, and each again only right before its append.
-    pub(super) grant_settled: bool,
 }
 
 /// What is to be sent, and the lanes open. In memory only.
@@ -331,7 +327,6 @@ impl Lanes {
             corrected: None,
             silent: None,
             reread: false,
-            grant_settled: false,
         })
     }
 

@@ -400,6 +400,27 @@ async fn test_lanes_reply_grant_removed_meanwhile_is_written_before_the_append()
     assert_eq!(grants_to(&s, &carol.pubky), 2);
 }
 
+/// The next message of a lane looks for the reply grant itself: what the lane found for the one
+/// before may have been removed since. The grant is there although the contact then refuses it.
+#[tokio::test]
+async fn test_lanes_reply_grant_is_looked_for_by_each_message() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    carol.dispatch.admit_only(Some(&[]));
+    app.keep_peer(&carol.pubky).await.unwrap();
+    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+    app.remove_kept_peer(&carol.pubky).await.unwrap();
+    assert!(app.withdraw_message("sample", &ids[0]).await.unwrap());
+    assert_eq!(grants_to(&s, &carol.pubky), 0);
+    finish(&mut app, &work, ask).await;
+    assert_eq!(tries(&app, &ids[1..]).await, [1]);
+    assert!(carol.dispatch.received().is_empty());
+    assert_eq!(grants_to(&s, &carol.pubky), 1);
+}
+
 /// A message taken back while a request of its lane is out isn't sent, whatever the answer. The
 /// lane goes on with the next one.
 #[tokio::test]
@@ -1615,14 +1636,17 @@ async fn test_lanes_flush_reads_the_outbox_once() {
             (tried.0 - noted.0, tried.1 - noted.1, tried.2 - noted.2),
         ));
     }
-    // Values read by key, scans and commits, first of the flush, then of the lanes.
-    let (flush, lane) = ((1, 5, 0), 18);
+    // Values read by key, scans and commits, first of the flush, then of the lanes. A lane takes
+    // two steps here, before and after the read that fails, and each looks up the one row of the
+    // reply grant the app holds. That asks nothing of any server.
+    let (flush, lane) = ((1, 5, 0), 19);
     assert_eq!(costs, [(flush, (lane, 0, 0)), (flush, (47 * lane, 0, 0))]);
 }
 
-/// The messages that wait for a contact look once in all for the reply grant the app holds for it.
+/// Each further message that waits for a contact without an answer reads one row more than one
+/// that adds no reply grant: that of the grant the app holds.
 #[tokio::test]
-async fn test_lanes_flush_looks_for_a_reply_grant_once_a_contact() {
+async fn test_lanes_waiting_message_reads_one_row_for_its_reply_grant() {
     let mut reads = Vec::new();
     for (messages, kind) in [
         (1, "sample.resend"),
@@ -1649,8 +1673,9 @@ async fn test_lanes_flush_looks_for_a_reply_grant_once_a_contact() {
         app.flush_outbox().await.unwrap();
         reads.push(store.gets() - before);
     }
-    // A `sample.resend` adds no grant.
-    assert_eq!([reads[1] - reads[0], reads[3] - reads[2]], [1, 1]);
+    // A `sample.resend` adds no grant. The first message looks in both its steps, before and
+    // after the read that fails, and each of the three others once.
+    assert_eq!([reads[1] - reads[0], reads[3] - reads[2]], [2, 2 + 3]);
 }
 
 /// A lane sends nothing to an identity whose documents contradict each other, which it reads no
