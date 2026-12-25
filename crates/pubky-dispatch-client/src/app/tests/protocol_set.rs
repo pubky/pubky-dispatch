@@ -2591,8 +2591,8 @@ async fn test_protocol_set_may_send_is_asked_once_a_turn() {
     let (p, tasks, _chat, mut wallet, mut shop) = senders().await;
     let to = p.bob.identity().public();
     shop.invite(&p.alice.identity().public()).await.unwrap();
-    // The first message needs all three requests before it, the second none.
-    for expected in [vec![1, 1, 1, 2, 0], vec![1, 0]] {
+    // The first message needs the reply grant and all three requests before it, the second none.
+    for expected in [vec![2, 1, 1, 1, 0], vec![1, 0]] {
         let message = OutgoingMessage::new(to, "tasks.item", serde_json::Map::new());
         wallet.queue(message).await.unwrap();
         wallet.flush_outbox_apart().await.unwrap();

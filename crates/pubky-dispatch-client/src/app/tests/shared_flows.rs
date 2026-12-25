@@ -646,12 +646,13 @@ async fn test_send_first_message_adds_the_reply_grant_before_sending() {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
     let bob = s.w.bob.public();
+    let joined = s.log().len();
     let (msg_id, delivery) = app.send(s.note("hello")).await.unwrap();
     assert!(accepted(&delivery), "{delivery:?}");
     assert_eq!(s.peer.received(), vec![msg_id.clone()]);
     assert_eq!(s.reply_grants(&bob), 1);
     // The entry, then the own identity.json at bob's Dispatch, then the append.
-    let log = s.log();
+    let log = s.log().split_off(joined);
     let entry = position(&log, &format!("POST {ORIGIN}"));
     let peers = position(&log, &format!("PUT {PEER_ORIGIN}"));
     let append = position(&log, &format!("POST {PEER_ORIGIN}"));

@@ -2489,7 +2489,8 @@ async fn test_flush_outbox_reads_no_recipient_it_wont_send_to() {
 /// Loaded again, the app looks at its own entry once before it asks for the four recipients of a
 /// flush, not once for each. When its Dispatch gives no answer it asks nobody, the messages stay
 /// queued untried, and the next flush begins with the own entry again. When the Dispatch shows
-/// nothing of the app, it asks them all the same.
+/// nothing of the app, it asks them all the same, and looks once more before its first write, a
+/// reply grant.
 #[tokio::test]
 async fn test_flush_outbox_looks_at_the_own_entry_once_before_its_lookups() {
     for silent in [true, false] {
@@ -2521,7 +2522,7 @@ async fn test_flush_outbox_looks_at_the_own_entry_once_before_its_lookups() {
         };
         let (requests, started) = (s.router.log().len(), s.w.clock.now_ms());
         app.flush_outbox().await.unwrap();
-        assert_eq!(looks(requests), 1);
+        assert_eq!(looks(requests), if silent { 1 } else { 2 });
         if silent {
             assert_eq!(s.sent_since(requests).len(), 1);
             assert_eq!(s.w.clock.now_ms() - started, 10_000);

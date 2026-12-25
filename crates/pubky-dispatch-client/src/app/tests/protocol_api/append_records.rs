@@ -421,6 +421,10 @@ async fn test_append_records_terminal_replay_decision_survives_a_clock_jump() {
                 .await
                 .unwrap();
             super::release_held(&mut restored, "sample").await;
+            // The delivery owes no reply grant: the answer to one would show the time past the
+            // deadline before the records are read.
+            let bob = setup.pair.bob.identity().public();
+            restored.invite(&bob).await.unwrap();
             let deadline = restored
                 .outbox_record(id)
                 .await
