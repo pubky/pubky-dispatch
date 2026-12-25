@@ -3150,9 +3150,10 @@ impl App {
     /// Every recipient is sent to at the same time, up to [`super::PEERS_ASKED_AT_ONCE`] of them
     /// ([`App::work_due`]), and the messages to one go in the order they were queued. The call
     /// holds the app until the last of them ended, so for as long as the slowest of their servers
-    /// takes. A host that uses the app for anything else meanwhile calls
-    /// [`App::flush_outbox_apart`]. What it is already sending apart from the app goes with that,
-    /// and is still queued when the call returns.
+    /// takes. Nobody gives way to others meanwhile: with more recipients than places, the last
+    /// ones wait until requests of the first ended. A host that uses the app for anything else
+    /// meanwhile calls [`App::flush_outbox_apart`]. What it is already sending apart from the app
+    /// goes with that, and is still queued when the call returns.
     ///
     /// - A try first writes the reply grant the message owes. Then it reads the recipient's
     ///   `identity.json` from its Homeserver, unless the copy held is at most 10 minutes old,

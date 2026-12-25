@@ -435,12 +435,21 @@ async fn test_turns_message_at_once_has_a_whole_read() {
     assert_eq!(carol.silent.paths.lock().unwrap().len(), 3);
 }
 
+/// Whether bob has `msg_id`, which he is to have before a request to a silent server ends.
+fn in_time(s: &Setup, msg_id: &str) -> impl Fn() -> bool {
+    let began_ms = s.w.clock.now_ms();
+    move || {
+        let took_ms = s.w.clock.now_ms() - began_ms;
+        assert!(took_ms < LIMIT_MS, "it never comes");
+        s.peer.received().iter().any(|id| id == msg_id)
+    }
+}
+
 /// What the user sends goes at once, and nothing else goes by that. Older messages to the same
-/// people, as many as there are places, take turns once it is done: half of them at a time while
-/// they share a Dispatch, and all for a first turn while somebody else waits.
+/// people, as many as there are places, go in turns once it is done, and give way to somebody
+/// else.
 #[tokio::test]
 async fn test_turns_message_at_once_leaves_no_precedence() {
-    const MANY: &str = "https://many.example";
     let (s, mut app, latent, silent) = known_contacts(PEERS_ASKED_AT_ONCE).await;
     queue_to(&s, &mut app, &to(&silent)).await;
     app.flush_outbox_apart().await.unwrap();
@@ -452,14 +461,20 @@ async fn test_turns_message_at_once_leaves_no_precedence() {
     }
     let last = app.queue(note_to_bob(&s, "last")).await.unwrap();
     app.flush_message_apart(&last).await.unwrap();
-    let took_ms = drive_until(&s, &mut app, || s.peer.received().contains(&last)).await;
+    let took_ms = drive_until(&s, &mut app, in_time(&s, &last)).await;
     assert!(took_ms <= 2 * (TURN_MS + TICK_MS), "{took_ms} ms");
     assert!(
         silent
             .iter()
             .all(|contact| contact.dispatch.received().len() == 2)
     );
+}
 
+/// The same when a call sent the message with the app held, to people who share a Dispatch: the
+/// older ones have half of the places as ever.
+#[tokio::test]
+async fn test_turns_message_sent_by_a_call_leaves_no_precedence() {
+    const MANY: &str = "https://many.example";
     let (s, mut app, latent, _) = known_contacts(0).await;
     let many: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE)
         .map(|n| Contact::at(&s, &format!("many-{n}"), MANY))
@@ -479,7 +494,7 @@ async fn test_turns_message_at_once_leaves_no_precedence() {
     server.silent.paths.lock().unwrap().clear();
     let last = app.queue(note_to_bob(&s, "last")).await.unwrap();
     app.flush_message_apart(&last).await.unwrap();
-    let took_ms = drive_until(&s, &mut app, || s.peer.received().contains(&last)).await;
+    let took_ms = drive_until(&s, &mut app, in_time(&s, &last)).await;
     assert_eq!(took_ms, 0, "half of the places are free");
     let asked = server.silent.paths.lock().unwrap().len();
     assert_eq!(asked, PEERS_ASKED_AT_ONCE / 2);
@@ -547,6 +562,130 @@ async fn test_turns_call_that_holds_the_app_keeps_nobody_from_giving_way() {
         Either::Right((took_ms, _)) => took_ms,
     };
     assert!(took_ms <= TURN_MS + 2 * TICK_MS, "{took_ms} ms");
+}
+
+/// Another driver has all places but one, for people whose Homeservers never answer, and one more
+/// person who writes waits. A call that sends with the app held has the last place, for two
+/// contacts whose Dispatches take longer than a turn for each answer. Nobody else can start
+/// before the call ended, so none of its requests is given up, and the second contact comes after
+/// the first.
+#[tokio::test]
+async fn test_turns_call_that_holds_the_app_gives_up_none_of_its_requests() {
+    const ANSWER_MS: u64 = 3_000;
+    let (s, mut app, latent, contacts) = known_contacts(2).await;
+    let senders = silent_senders(&s, &latent, PEERS_ASKED_AT_ONCE - 1);
+    for sender in &senders {
+        app.keep_peer(&sender.pubky()).await.unwrap();
+    }
+    write_all(&s, &mut app, &senders).await;
+    let asked = |contact: &Contact| contact.silent.paths.lock().unwrap().len();
+    let app = &tokio::sync::Mutex::new(&mut app);
+    let calling = pin!(async {
+        while !app.lock().await.work_due().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let mut app = app.lock().await;
+        s.note(app.app_id());
+        assert_eq!(
+            app.receive(None).await.unwrap().senders_awaited,
+            PEERS_ASKED_AT_ONCE
+        );
+        for contact in &contacts {
+            contact.silent.slow_ms.store(ANSWER_MS, Ordering::SeqCst);
+            contact.silent.paths.lock().unwrap().clear();
+        }
+        let ids = queue_to(&s, &mut app, &to(&contacts)).await;
+        let began_ms = s.w.clock.now_ms();
+        let took_ms = || s.w.clock.now_ms() - began_ms;
+        let ticking = pin!(async {
+            while took_ms() < LIMIT_MS {
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                // Each has one message from longer ago.
+                let first_has_it = contacts[0].dispatch.received().len() == 2;
+                assert!(first_has_it || asked(&contacts[1]) == 0, "it gave way");
+                s.w.clock.advance_ms(TICK_MS);
+            }
+        });
+        let sending = pin!(app.flush_outbox());
+        let Either::Left((report, _)) = select(sending, ticking).await else {
+            panic!("the call never ends");
+        };
+        assert_eq!(report.unwrap().done, ids);
+        took_ms()
+    });
+    let driving = pin!(drive_peers(|turn| async move {
+        turn.run(&mut **app.lock().await).await
+    }));
+    let Either::Right((took_ms, _)) = select(driving, calling).await else {
+        panic!("the Homeservers gave no answer");
+    };
+    let asked = u64::try_from(asked(&contacts[0]) + asked(&contacts[1])).unwrap();
+    assert_eq!(took_ms, asked * ANSWER_MS);
+    assert!(
+        contacts
+            .iter()
+            .all(|contact| contact.dispatch.received().len() == 2)
+    );
+}
+
+/// Several messages with invite codes to each of as many people as have places for requests that
+/// nobody can give up. One more, whose lane is older, hears only then where to send its own. It
+/// goes once the first of the others is answered, and not after all of theirs.
+#[tokio::test]
+async fn test_turns_append_with_an_invite_code_goes_between_those_of_others() {
+    const ANSWER_MS: u64 = 8_000;
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let carol = Contact::new(&s, "carol");
+    let invited: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE / 2)
+        .map(|n| Contact::new(&s, &format!("invited-{n}")))
+        .collect();
+    let invites = |contact: &Contact| {
+        let mut note = note_to(contact.pubky, "hello");
+        note.invite_code = Some(INVITE_CODE.into());
+        note
+    };
+    carol.silence(&latent, "directory");
+    let id = app.queue(invites(&carol)).await.unwrap();
+    let mut ids = Vec::new();
+    for contact in &invited {
+        contact.silence(&latent, "inbox");
+        for _ in 0..4 {
+            s.w.clock.advance_ms(1);
+            ids.push(app.queue(invites(contact)).await.unwrap());
+        }
+    }
+    app.flush_outbox_apart().await.unwrap();
+    let is_out = |contact: &Contact| {
+        let paths = contact.silent.paths.lock().unwrap();
+        paths.iter().any(|path| path.ends_with("/inbox"))
+    };
+    let (all_out_ms, sent_ms) = (Cell::new(None), Cell::new(None));
+    drive_until(&s, &mut app, || {
+        let now = s.w.clock.now_ms();
+        if all_out_ms.get().is_none() && invited.iter().all(is_out) {
+            all_out_ms.set(Some(now));
+            carol.answer(&latent);
+            for contact in &invited {
+                contact.silent.slow_ms.store(ANSWER_MS, Ordering::SeqCst);
+                contact.answer(&latent);
+            }
+        }
+        if sent_ms.get().is_none() && carol.dispatch.received().contains(&id) {
+            sent_ms.set(Some(now));
+        }
+        invited
+            .iter()
+            .all(|contact| contact.dispatch.received().len() == 4)
+    })
+    .await;
+    let received = invited
+        .iter()
+        .flat_map(|contact| contact.dispatch.received());
+    assert_eq!(received.collect::<Vec<_>>(), ids);
+    let waited_ms = sent_ms.get().unwrap() - all_out_ms.get().unwrap();
+    assert!(waited_ms <= ANSWER_MS + TICK_MS, "{waited_ms} ms");
 }
 
 /// Many contacts at one Dispatch that never answers have half of the places, so the others don't

@@ -27,6 +27,8 @@
 //! - **What the user waits for** goes at once, whoever has places, and keeps its own until it is
 //!   done ([`Turn::at_once`]). It counts as one of those that end only by themselves. What else is
 //!   due to the same counterparty waits for a turn like any other work.
+//! - **While a call holds the app** ([`App::drive_held`]) nobody gives way: its own requests end
+//!   with an answer or by their time limits, and what other drivers' lanes were told stands.
 //!
 //! [`turns`] decides it, a pure function of the places taken and the work that waits.
 //! [`App::work_due`] asks it what may start, and tells the others by their [`Mark`] when to give
@@ -409,8 +411,8 @@ impl Taken {
 #[derive(Default)]
 pub(super) struct Places {
     taken: Vec<Taken>,
-    /// The only kind of work the driver under way does, which holds the app: nobody else starts
-    /// meanwhile ([`App::drive_held`]).
+    /// The only kind of work the driver under way does, which holds the app: nobody else gets a
+    /// place meanwhile ([`App::drive_held`]).
     pub(super) only: Option<WorkKind>,
 }
 
@@ -511,26 +513,21 @@ impl Places {
 }
 
 impl App {
-    /// Whom to start, first those that wait for no place, and who gives way when: for all that
-    /// wait, as another driver may have asked for what gives way.
+    /// Whom to start, first those that wait for no place, and who gives way when: nobody while a
+    /// call holds the app.
     fn turns_now(&self) -> Turns {
-        let turns_of = |only| {
-            let (mut at_once, places, waiting) = self.line(only);
-            let mut turns = turns(LIMITS, &places, waiting, self.now());
-            at_once.append(&mut turns.start);
-            turns.start = at_once;
-            turns
-        };
-        let mut turns = turns_of(None);
+        let (mut at_once, places, waiting) = self.line();
+        let mut turns = turns(LIMITS, &places, waiting, self.now());
+        at_once.append(&mut turns.start);
+        turns.start = at_once;
         if self.places.only.is_some() {
-            turns.start = turns_of(self.places.only).start;
+            turns.give_way.clear();
         }
         turns
     }
 
-    /// Whom to start at once, the places taken then, and who waits for one, of all kinds of work or
-    /// of one.
-    fn line(&self, only: Option<WorkKind>) -> (Vec<Work>, Vec<Place>, Vec<Waiting>) {
+    /// Whom to start at once, the places taken then, and who waits for one.
+    fn line(&self) -> (Vec<Work>, Vec<Place>, Vec<Waiting>) {
         let now = self.now();
         let open = self.places.taken.iter().filter(|taken| taken.is_open(now));
         let mut places: Vec<Place> = open.map(|taken| taken.place.clone()).collect();
@@ -538,6 +535,7 @@ impl App {
         let is_open = |work| self.places.is_open(work, now);
         let mut waiting = Vec::new();
         let lanes = self.lanes.waiting(is_open, &self.state.meta.identity);
+        let only = self.places.only;
         let due = lanes.chain(self.peer_requests.waiting());
         for next in due.filter(|next| only.is_none_or(|only| next.turn.work.0 == only)) {
             if next.turn.at_once {
@@ -550,9 +548,13 @@ impl App {
         (at_once, places, waiting)
     }
 
-    /// Whom to start now. Those that are to give way for others hear when.
+    /// Whom to start now. Those that are to give way for others hear when, but not from a call that
+    /// holds the app: what another driver's lanes were told stands.
     pub(super) fn next_turns(&self) -> Vec<Work> {
         let turns = self.turns_now();
+        if self.places.only.is_some() {
+            return turns.start;
+        }
         for taken in &self.places.taken {
             let mut going = turns.give_way.iter();
             let at = going.find(|(work, _)| *work == taken.place.turn.work);
@@ -570,12 +572,13 @@ impl App {
     }
 
     /// Whether the turn of `mark` may ask for something now that ends only by itself: its place is
-    /// one for that, or can be.
+    /// one for that, or can be, as nobody waits for one.
     pub(super) fn may_stay(&mut self, mark: &Arc<Mark>) -> bool {
-        let (_, places, _) = self.line(None);
+        let (_, places, waiting) = self.line();
+        let is_wanted = waiting.iter().any(|next| next.turn.is_long);
         self.places.entry(mark).is_some_and(|own| {
             let place = &mut own.place;
-            place.is_long |= LIMITS.takes_long(&places, &place.turn);
+            place.is_long |= !is_wanted && LIMITS.takes_long(&places, &place.turn);
             place.is_long
         })
     }
