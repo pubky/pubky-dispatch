@@ -1,25 +1,27 @@
 //! Collections and their policy members (Dispatch spec 3.3, 8.2, 10.3).
 
+use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ident::{NamingKey, Policy, collection_id};
 use pubky_dispatch_core::ops::RecordPut;
 use pubky_dispatch_core::records::AppCert;
+use serde::{Deserialize, Serialize};
 
 use super::{App, AppError, Refusal};
 
 /// Which policies a collection's records may have (Dispatch spec 3.3, 10.3).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum PolicyFamily {
     /// The fixed policy alone.
     #[default]
-    Fixed,
+    Fixed = 0,
     /// The fixed policy, whose read scope is a name, and one policy per sub-scope of that
     /// name: for `<sub>`, the read scope `<name>:<sub>`, and the write scopes with `<name>`
     /// narrowed to `<name>:<sub>` and the others kept. An app holding `<name>` reads every
     /// member, one holding only `<name>:<sub>` its own (Dispatch spec 3.3, 8.2).
-    SubScopes,
+    SubScopes = 1,
     /// Records with the same read and write scopes and a permanent policy naming
     /// their generation (Dispatch spec 10.3.1). Each record carries its own generation.
-    PermanentGenerations,
+    PermanentGenerations = 2,
 }
 
 /// A collection of a protocol and its fixed policy (Dispatch spec 10.3). The collection name
@@ -35,6 +37,16 @@ pub struct Collection {
     pub policy: Policy,
     /// The policies besides the fixed one.
     pub family: PolicyFamily,
+}
+
+/// Which policies one registered [`Collection`] adds to those of its name: its family and the
+/// hash of its policy (Dispatch wire 1.5).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub(crate) struct CollectionPolicies {
+    pub(super) name: String,
+    pub(super) family: PolicyFamily,
+    #[serde(with = "serde_b64")]
+    pub(super) policy: [u8; 32],
 }
 
 impl Collection {
@@ -70,6 +82,15 @@ impl Collection {
     /// The opaque ID of this name under the identity's naming key (Dispatch wire 1.5).
     pub fn id(&self, identity: &[u8; 32], naming: &NamingKey) -> [u8; 32] {
         collection_id(identity, naming, &self.name)
+    }
+
+    /// The policies this collection adds to those of its name.
+    pub(crate) fn policies(&self) -> Result<CollectionPolicies, AppError> {
+        Ok(CollectionPolicies {
+            name: self.name.clone(),
+            family: self.family,
+            policy: self.policy.hash()?,
+        })
     }
 
     /// The policy of sub-scope `sub` ([`PolicyFamily::SubScopes`]).
