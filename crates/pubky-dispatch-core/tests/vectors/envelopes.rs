@@ -6,13 +6,13 @@
 use pubky_dispatch_core::enc;
 use pubky_dispatch_core::enc::{app_id_decode, kid, zbase32_encode};
 use pubky_dispatch_core::envelope::{self, Recipient};
-use pubky_dispatch_core::keys::{AppKeys as SigningApp, IdentityKey, ReceiveKey};
+use pubky_dispatch_core::keys::{AppKeys as SigningApp, HandoverKey, IdentityKey, ReceiveKey};
 use pubky_dispatch_core::labels;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, VerifiedSender, message_hash};
 use pubky_dispatch_core::ops::KeyBundlePut;
 use pubky_dispatch_core::records::{
-    self, BundlePart, IdentityDoc, KeyBundle, KeyBundleContents, PartReader, RestoreStart,
-    SignerBackup, SignerHandover, SignerRecords, SkipReason, StoredPart,
+    self, AppRequest, BundlePart, IdentityDoc, KeyBundle, KeyBundleContents, PartReader,
+    RestoreStart, SignerBackup, SignerHandover, SignerRecords, SkipReason, StoredPart,
 };
 use pubky_dispatch_core::{Error, ident};
 use serde_json::{Value, json};
@@ -93,14 +93,15 @@ fn descriptions(file: &Value) {
     emit("", &[("description", json!(text))]);
     let text = format!(
         "Wire 3.12: alice's signer hands her identity to the signer in her phone app. Its JSON is split in two at \
-         its middle byte, and each part goes in its own envelope to the bundle key the phone's certificate names \
-         (documents.json), notify off, HPKE info naming alice and that key's kid, plaintext u32_be(len) | part | \
-         zeros; alice's identity key signs lp(\"{}\", identity, the phone's App ID, u32_be(2), envelope 1 bytes, \
-         envelope 2 bytes) (signatures.json). The parts, concatenated in order, are plaintext_json: alice's \
+         its middle byte, and each part goes in its own envelope to the one-time key the phone's app request names \
+         as handover_key (documents.json handover_request), notify off, HPKE info naming alice and that key's kid, \
+         plaintext u32_be(len) | part | zeros; alice's identity key signs lp(\"{}\", identity, the phone's App ID, \
+         u32_be(2), envelope 1 bytes, envelope 2 bytes) (signatures.json). The parts, concatenated in order, are plaintext_json: alice's \
          identity key, her identity.json version 3 (documents.json), the App ID she revoked, the certificates that \
          document references (its listed apps'), the Dispatch's limits and the key bundle part stored for the \
          executor (bundle_parts: the key_bundle above, data epoch 2, made for the executor's certificate). It opens \
-         only with the phone's bundle secret. The signer stores it at the Dispatch for the phone (http.json).",
+         only with the one-time key's secret, never with the phone's bundle secret. The signer stores it at the \
+         Dispatch for the phone (http.json).",
         labels::sig::SIGNER_HANDOVER,
     );
     emit("/signer_handover", &[("note", json!(text))]);
@@ -967,17 +968,16 @@ fn signer_handover_case(
         .iter()
         .map(|p| fixed_from_seeds(st(p, "seal_seed_label")))
         .collect();
-    let cert = &docs.certs[&app.name];
+    let one_time = super::documents::handover_key();
     let handover =
-        SignerHandover::seal_parts_with(&key, &app_id, &cert.bundle_key(), &parts, &randomness)
+        SignerHandover::seal_parts_with(&key, &app_id, &one_time.public(), &parts, &randomness)
             .unwrap();
     emit(
         "/signer_handover",
         &[
             ("app_id", json!(app.app_id)),
-            ("bundle_kid", json!(enc::b64(&kid(&app.bundle_public)))),
-            ("bundle_secret_hex", json!(hex::encode(app.bundle_secret))),
             ("handover", json!(handover)),
+            ("handover_kid", json!(enc::b64(&kid(&one_time.public())))),
             ("plaintext_json", json!(std::str::from_utf8(&json).unwrap())),
         ],
     );
@@ -1021,9 +1021,7 @@ fn signer_handover_case(
             }
             name => panic!("unknown hand-over rejection {name}"),
         };
-        let error = bad
-            .open(&app.identity, &app_id, &app.bundle_secret)
-            .unwrap_err();
+        let error = bad.open(&app.identity, &app_id, &one_time).unwrap_err();
         assert!(matches!(error, Error::Signature(_)) && error.to_string().contains("check 1"));
         assert_eq!(
             st(c, "reason"),
@@ -1073,7 +1071,8 @@ fn check_signer_handover(keys: &Keys, docs: &IssuedDocuments, h: &Value, rejecti
     let app = keys.app(st(h, "app"));
     let alice = app.identity;
     let app_id = app_id_decode(&app.app_id).unwrap();
-    check_bundle_key(app, st(h, "bundle_kid"), st(h, "bundle_secret_hex"));
+    let one_time = super::documents::handover_key();
+    assert_eq!(kid(&one_time.public()), b64n::<8>(st(h, "handover_kid")));
     let handover: SignerHandover = serde_json::from_value(h["handover"].clone()).unwrap();
     assert_eq!(serde_json::to_value(&handover).unwrap(), h["handover"]);
     let json = st(h, "plaintext_json").as_bytes();
@@ -1088,7 +1087,7 @@ fn check_signer_handover(keys: &Keys, docs: &IssuedDocuments, h: &Value, rejecti
     for (p, env) in parts.iter().zip(handover.envelopes()) {
         assert_eq!(env.len() as u64, int(p, "envelope_len"));
         assert_eq!(
-            envelope::content_key_of(env, &alice, &app.bundle_secret).unwrap(),
+            envelope::content_key_of(env, &alice, one_time.secret()).unwrap(),
             fixed_from_seeds(st(p, "seal_seed_label")).content_key
         );
     }
@@ -1108,7 +1107,7 @@ fn check_signer_handover(keys: &Keys, docs: &IssuedDocuments, h: &Value, rejecti
     ));
 
     // The phone opens it: checks 1 and 2.
-    let records = handover.open(&alice, &app_id, &app.bundle_secret).unwrap();
+    let records = handover.open(&alice, &app_id, &one_time).unwrap();
     assert!(
         *records.to_json().unwrap() == *json,
         "the records written again"
@@ -1133,24 +1132,32 @@ fn check_signer_handover(keys: &Keys, docs: &IssuedDocuments, h: &Value, rejecti
         "the executor's part of key_bundle"
     );
     assert!(records.prev().is_none());
-    // The Dispatch stores it for the phone, its envelopes for the phone's bundle key alone.
+    // The Dispatch stores it for the phone: one recipient, never the phone's bundle key.
     let phone_cert = &docs.certs["phone"];
     handover
         .check_stored(&alice, &app_id, &phone_cert.bundle_key())
         .unwrap();
     let wallet_id = app_id_decode(&keys.app("wallet").app_id).unwrap();
+    assert!(handover.open(&alice, &wallet_id, &one_time).is_err());
     assert!(
         handover
-            .open(&alice, &wallet_id, &keys.app("wallet").bundle_secret)
-            .is_err()
+            .open(
+                &alice,
+                &app_id,
+                &HandoverKey::from_secret(app.bundle_secret)
+            )
+            .is_err(),
+        "the phone's bundle secret opens nothing"
     );
 
     let key = keys.identity_key(&alice);
     // The signer's own split fits one envelope.
-    let own = SignerHandover::seal(&key, phone_cert, &records).unwrap();
+    let request = AppRequest::verify(&super::documents::handover_request()).unwrap();
+    assert!(request.has_keys_of(phone_cert));
+    let own = SignerHandover::seal(&key, &request, &records).unwrap();
     assert_eq!(own.envelopes().len(), 1);
     assert!(
-        *own.open(&alice, &app_id, &app.bundle_secret)
+        *own.open(&alice, &app_id, &one_time)
             .unwrap()
             .to_json()
             .unwrap()
@@ -1197,7 +1204,7 @@ fn check_signer_handover(keys: &Keys, docs: &IssuedDocuments, h: &Value, rejecti
     for case in cases {
         let name = st(case, "name");
         let bad: SignerHandover = serde_json::from_value(case["handover"].clone()).unwrap();
-        let error = bad.open(&alice, &app_id, &app.bundle_secret).unwrap_err();
+        let error = bad.open(&alice, &app_id, &one_time).unwrap_err();
         assert!(matches!(error, Error::Signature(_)), "{name}: {error}");
         assert!(error.to_string().contains("check 1"), "{name}: {error}");
         if bad.sig() != handover.sig() {

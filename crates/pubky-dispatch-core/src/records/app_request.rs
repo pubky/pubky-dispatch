@@ -37,7 +37,7 @@ pub const MAX_CAPS: usize = 32;
 pub const MAX_GRANT_PATH: usize = 255;
 
 /// The members of an app request, which refuses any other (Dispatch wire 1.1, 3.9).
-const APP_REQUEST_MEMBERS: [&str; 10] = [
+const APP_REQUEST_MEMBERS: [&str; 11] = [
     "v",
     "kind",
     "app_id",
@@ -48,6 +48,7 @@ const APP_REQUEST_MEMBERS: [&str; 10] = [
     "client_key",
     "caps",
     "secret_hash",
+    "handover_key",
 ];
 
 /// The path of an app's record on the Homeserver: `/pub/pubky-dispatch/v1/apps/<app_id>.json`
@@ -127,10 +128,20 @@ pub struct AppRequestBody {
     /// `hash(secret)` of the auth request's secret.
     #[serde(with = "serde_b64")]
     pub secret_hash: [u8; 32],
+    /// The public key of the app's [`HandoverKey`](crate::keys::HandoverKey), when it asks to
+    /// take the identity over as its new signer: the hand-over is sealed to it (Dispatch wire
+    /// 3.12).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "fmt::opt_key"
+    )]
+    pub handover_key: Option<[u8; 32]>,
 }
 
 impl AppRequestBody {
-    /// The request of the app with `keys` for `scopes`, bound to `auth`.
+    /// The request of the app with `keys` for `scopes`, bound to `auth`, asking for no
+    /// hand-over.
     pub fn new(keys: &AppKeys, scopes: Vec<String>, auth: &AuthRequest) -> Self {
         Self {
             app_id: keys.app_id_bytes(),
@@ -141,11 +152,13 @@ impl AppRequestBody {
             client_key: auth.client_key,
             caps: auth.caps.clone(),
             secret_hash: auth.secret_hash(),
+            handover_key: None,
         }
     }
 
     /// Check what step 1 of Dispatch wire 3.9 checks of the members: `app_id` derived from
-    /// `signing_key`, a bundle key not of low order, and the scope rule.
+    /// `signing_key`, a bundle key not of low order, a hand-over key, if any, that isn't of low
+    /// order nor the bundle key, and the scope rule.
     ///
     /// # Errors
     ///
@@ -156,6 +169,14 @@ impl AppRequestBody {
         }
         if x25519_low_order(&self.bundle_key) {
             return invalid("Dispatch wire 3.9: bundle_key is an X25519 key of low order");
+        }
+        if let Some(handover_key) = &self.handover_key {
+            if x25519_low_order(handover_key) {
+                return invalid("Dispatch wire 3.9: handover_key is an X25519 key of low order");
+            }
+            if *handover_key == self.bundle_key {
+                return invalid("Dispatch wire 3.9: handover_key is the bundle_key");
+            }
         }
         scopes::check_scopes(&self.scopes)
     }
@@ -247,6 +268,13 @@ impl AppRequest {
             && self.body.client_key == auth.client_key
             && self.body.caps == auth.caps
             && self.body.secret_hash == auth.secret_hash()
+    }
+
+    /// Whether `cert` certifies exactly the keys the request names: a listed App ID is never
+    /// given other keys, nor the identity handed over to an app with others (Dispatch wire 3.9
+    /// step 5, 3.12).
+    pub fn has_keys_of(&self, cert: &AppCert) -> bool {
+        cert.signing_key() == self.body.signing_key && cert.bundle_key() == self.body.bundle_key
     }
 }
 
@@ -477,7 +505,7 @@ pub fn check_app_request(
                     "no certificate for the listed App ID",
                 ));
             };
-            if cert.signing_key() != body.signing_key || cert.bundle_key() != body.bundle_key {
+            if !request.has_keys_of(cert) {
                 return Err(refuse(
                     Step::ListedKeys,
                     "a listed App ID is never given other keys",
@@ -503,7 +531,9 @@ pub fn check_app_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::records::fixtures::{app, cert, identity, other_app};
+    use crate::records::fixtures::{
+        app, cert, handover_key, handover_request, identity, other_app,
+    };
     use crate::records::{IdentityBody, IdentityPolicy, Inbox, ListedApp, RemovedApp};
 
     fn auth() -> AuthRequest {
@@ -654,6 +684,41 @@ mod tests {
             AppRequest::verify(&by_other),
             Err(crate::Error::Signature(_))
         ));
+    }
+
+    #[test]
+    fn test_app_request_names_a_handover_key_last_or_leaves_it_out() {
+        let asking = handover_request(&app());
+        assert_eq!(asking.body().handover_key, Some(handover_key().public()));
+        assert_eq!(AppRequest::verify(asking.signed()).unwrap(), asking);
+        let body = String::from_utf8(asking.signed().body_bytes().unwrap()).unwrap();
+        let last = format!(
+            r#","handover_key":"{}"}}"#,
+            crate::enc::b64(&handover_key().public())
+        );
+        assert!(body.ends_with(&last), "{body}");
+        // One that asks for none doesn't name the member, and `null` reads as none.
+        let plain = request();
+        assert_eq!(plain.body().handover_key, None);
+        let body = String::from_utf8(plain.signed().body_bytes().unwrap()).unwrap();
+        assert!(!body.contains("handover_key"));
+        let null = resign(|v| v["handover_key"] = Value::Null, &app());
+        assert_eq!(AppRequest::verify(&null).unwrap().body(), plain.body());
+    }
+
+    #[test]
+    fn test_app_request_refuses_a_handover_key_nothing_can_be_sealed_to() {
+        for (key, rule) in [
+            (crate::enc::b64(&[0; 32]), "low order"),
+            (crate::enc::b64(&app().bundle_public()), "is the bundle_key"),
+            (crate::enc::b64(&[1; 31]), ""),
+        ] {
+            let signed = resign(|v| v["handover_key"] = key.clone().into(), &app());
+            let refused = check(&signed, &auth(), &doc(false), &[], 32);
+            let error = refused.clone().unwrap_err().to_string();
+            assert!(error.contains(rule), "{error}");
+            assert_eq!(step(refused), "1");
+        }
     }
 
     #[test]

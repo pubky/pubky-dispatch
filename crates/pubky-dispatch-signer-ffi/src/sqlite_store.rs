@@ -3452,8 +3452,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let app_id = service.joined_app_ids()[0].clone();
-        old.hand_over_to(app_id, UserConfirmation::ShownAndConfirmed)
+        let (one_time, request) = fixture::asked(&service, 0).await;
+        old.hand_over_to(request, UserConfirmation::ShownAndConfirmed)
             .await
             .unwrap();
         let identity = old.identity().unwrap();
@@ -3464,9 +3464,12 @@ mod tests {
         let app_keys = || fixture::TestVault::holding(fixture::app_keys(0)).boxed();
 
         service.lose_next_identity_answer();
-        let receive =
-            hand_over::Receiving::receive(service.joined_app_receiving(0).unwrap(), app_keys())
-                .unwrap();
+        let receive = hand_over::Receiving::receive(
+            service.joined_app_receiving(0).unwrap(),
+            app_keys(),
+            one_time.boxed(),
+        )
+        .unwrap();
         let interrupted = hand_over::bind_receiving_sqlite(
             service.signer_env_factory(),
             dir.clone(),
@@ -3486,7 +3489,7 @@ mod tests {
         shutdown_sqlite_signers(dir.clone()).await.unwrap();
 
         // The encrypted store doesn't open without its key, and is left as it was.
-        let resume = || hand_over::Receiving::resume(identity.clone(), app_keys());
+        let resume = || hand_over::Receiving::resume(identity.clone(), one_time.boxed());
         let without_key = hand_over::bind_receiving_sqlite(
             service.signer_env_factory(),
             dir.clone(),
@@ -3558,8 +3561,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let app_id = service.joined_app_ids()[0].clone();
-        old.hand_over_to(app_id, UserConfirmation::ShownAndConfirmed)
+        let (one_time, request) = fixture::asked(&service, 0).await;
+        old.hand_over_to(request, UserConfirmation::ShownAndConfirmed)
             .await
             .unwrap();
         let tmp = tempfile::tempdir().unwrap();
@@ -3572,8 +3575,12 @@ mod tests {
             let (key_vault, vault) = (key_vault.clone(), vault.clone());
             let app = service.joined_app_receiving(0).unwrap();
             tokio::spawn(async move {
-                let call =
-                    crate::hand_over::Receiving::receive(app, Box::new(app_keys_vault)).unwrap();
+                let call = crate::hand_over::Receiving::receive(
+                    app,
+                    Box::new(app_keys_vault),
+                    one_time.boxed(),
+                )
+                .unwrap();
                 crate::hand_over::bind_receiving_sqlite(
                     service.signer_env_factory(),
                     dir,
@@ -3634,8 +3641,8 @@ mod tests {
             )
             .await
             .unwrap();
-        let app_id = service.joined_app_ids()[0].clone();
-        old.hand_over_to(app_id, UserConfirmation::ShownAndConfirmed)
+        let (one_time, request) = fixture::asked(&service, 0).await;
+        old.hand_over_to(request, UserConfirmation::ShownAndConfirmed)
             .await
             .unwrap();
         let identity = old.identity().unwrap();
@@ -3650,8 +3657,12 @@ mod tests {
                 dir.clone(),
                 key_vault.boxed(),
                 vault.boxed(),
-                hand_over::Receiving::receive(service.joined_app_receiving(0).unwrap(), app_keys())
-                    .unwrap(),
+                hand_over::Receiving::receive(
+                    service.joined_app_receiving(0).unwrap(),
+                    app_keys(),
+                    one_time.boxed(),
+                )
+                .unwrap(),
             )
         };
 
@@ -3671,7 +3682,7 @@ mod tests {
             dir.clone(),
             key_vault.boxed(),
             vault.boxed(),
-            hand_over::Receiving::resume(identity, app_keys()).unwrap(),
+            hand_over::Receiving::resume(identity, one_time.boxed()).unwrap(),
         )
         .await
         .unwrap_err();
@@ -3717,7 +3728,8 @@ mod tests {
         let app_id = service.joined_app_ids()[0].clone();
         let handed = old.identity_doc().await.unwrap().unwrap();
         service.lose_next_hand_over_answer();
-        old.hand_over_to(app_id.clone(), UserConfirmation::ShownAndConfirmed)
+        let (_one_time, request) = fixture::asked(&service, 0).await;
+        old.hand_over_to(request, UserConfirmation::ShownAndConfirmed)
             .await
             .unwrap_err();
         shutdown_sqlite_signers(dir.clone()).await.unwrap();
