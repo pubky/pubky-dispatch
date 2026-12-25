@@ -571,7 +571,9 @@ impl std::fmt::Debug for PeerTurn {
 
 impl PeerTurn {
     /// Take the answers that came, and give what to ask next. No work is begun twice in a
-    /// turn, so it ends whatever its steps leave due: that waits for the next turn.
+    /// turn, so it ends whatever its steps leave due: that waits for the next turn. That a
+    /// request's time runs only from its first poll ends the turn too, as none of those it gave
+    /// can be late yet.
     ///
     /// # Errors
     ///
