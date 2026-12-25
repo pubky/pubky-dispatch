@@ -15,7 +15,7 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::ops::{OpKind, Position};
 use pubky_dispatch_core::records::{
-    Freeze, FreezeBody, Inbox, ReceiveKeyBody, ReceiveKeyRecord, RemovedApp,
+    DAY_MS, Freeze, FreezeBody, Inbox, ReceiveKeyBody, ReceiveKeyRecord, RemovedApp,
 };
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Map, json};
@@ -1453,6 +1453,32 @@ async fn test_receive_says_more_only_past_the_kept_batch_budget() {
         s.w.dispatch.unfreeze(&freeze).unwrap();
         let report = app.receive(None).await.unwrap();
         assert_eq!(report.more, more, "{writes} kept");
+    }
+}
+
+#[tokio::test]
+async fn test_receive_that_reads_the_whole_feed_rotates_with_other_work_left() {
+    // The read gets to the feed's end, and says `more` only for a kept batch past its budget: a
+    // due rotation goes. So it does with an entry held, whose sender wasn't asked yet.
+    for held in [false, true] {
+        let s = Setup::new(false);
+        let mut app = s.join("wallet").await;
+        s.note(app.app_id());
+        app.receive_known(None).await.unwrap();
+        s.w.clock.advance_ms(DAY_MS);
+        if held {
+            super::peers::Sender::new(&s.w, "carol").note(&s.w, app.app_id());
+        } else {
+            let freeze = s.freeze();
+            for n in 10..15u8 {
+                app.submit_batch(reply_grant([n; 32])).await.unwrap_err();
+            }
+            s.w.dispatch.unfreeze(&freeze).unwrap();
+        }
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(report.more, !held, "{:?}", report.events);
+        assert_eq!(report.senders_awaited, usize::from(held));
+        assert_eq!(app.receive_key_numbers(), [0, 1]);
     }
 }
 

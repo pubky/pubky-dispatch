@@ -2367,13 +2367,54 @@ impl App {
         protocol: &str,
         msg_id: &str,
     ) -> Result<bool, AppError> {
+        self.withdraw_one(protocol, msg_id, |_| true).await
+    }
+
+    /// Give up the message `msg_id` as [`App::withdraw_message`] does, but only one this store
+    /// never sent: one whose give-up is told as [`AppEvent::MessageUndelivered`] with
+    /// `resend: false`, as this one is (Dispatch spec 11). It is for a message something newer
+    /// took the place of. `false`, changing nothing, also for a message being sent, one tried
+    /// without an answer, one a restore put back, one queued again from its stored plaintext,
+    /// and a re-send: each keeps its delivery.
+    ///
+    /// Another installation restored from this store's backup can have sent the message
+    /// meanwhile, which this one learns only at its next read or registration (Dispatch spec
+    /// 3.6). So a newer message must be right for a recipient that has the old one too.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::withdraw_message`].
+    pub async fn withdraw_unsent_message(
+        &mut self,
+        protocol: &str,
+        msg_id: &str,
+    ) -> Result<bool, AppError> {
+        self.withdraw_one(protocol, msg_id, |item| {
+            matches!(
+                item.give_up_duty(),
+                Duty::MessageUndelivered { resend: false, .. }
+            )
+        })
+        .await
+    }
+
+    /// Give up the message `msg_id` of the protocol `protocol` if `takes` says so of its
+    /// record, as [`App::withdraw_message`] says.
+    async fn withdraw_one(
+        &mut self,
+        protocol: &str,
+        msg_id: &str,
+        takes: fn(&OutboxItem) -> bool,
+    ) -> Result<bool, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             if self.owned_owed(protocol, msg_id).await?.is_none() {
                 return Ok(false);
             }
-            let withdrawn = self.withdraw_where(|item| item.msg_id == msg_id).await?;
+            let withdrawn = self
+                .withdraw_where(|item| item.msg_id == msg_id && takes(item))
+                .await?;
             Ok(!withdrawn.is_empty())
         })
         .await

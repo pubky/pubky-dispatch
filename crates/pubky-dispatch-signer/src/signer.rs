@@ -1731,7 +1731,7 @@ impl Signer {
 
     async fn delete_records(&mut self) -> Result<()> {
         self.unsure = true;
-        state::delete(&mut self.store, &self.state).await?;
+        state::delete(&mut self.store, &self.state.identity).await?;
         self.unsure = false;
         Ok(())
     }
