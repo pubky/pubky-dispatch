@@ -444,7 +444,12 @@ async fn test_revocation_correction_that_drops_closed_entries_is_repaired() {
     // (Dispatch spec 12.2, wire 3.3).
     let (earlier, first) = (START_MS + DAY_MS / 2, START_MS + DAY_MS - 3_600_000);
     let mut stopped_in_flow = false;
+    let mut ran_to_end = false;
     for n in 1..=12 {
+        // A run its store never stopped is the run every later stop would repeat.
+        if ran_to_end {
+            break;
+        }
         let world = World::new();
         let (mut signer, memory) = world.enrolled().await;
         let (a, b) = two_joined(&world, &mut signer).await;
@@ -498,6 +503,7 @@ async fn test_revocation_correction_that_drops_closed_entries_is_repaired() {
             .await
             .unwrap();
         let _ = signer.complete_removals().await;
+        ran_to_end = !store.stopped();
         drop(signer);
         let memory = kept;
         let Some(flow) = memory.get(&ns, b"flow").unwrap() else {
@@ -2858,14 +2864,20 @@ async fn restore_each_stop(
     refused: bool,
 ) -> usize {
     let mut restored = 0;
+    let mut ran_to_end = false;
     for n in 1..=16 {
+        // A run its store never stopped is the run every later stop would repeat.
+        if ran_to_end {
+            break;
+        }
         let world = World::new();
         let (memory, id) = setup(&world).await;
         let store = Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(n)));
-        let mut signer = Signer::open(world.env(store), world.keyring())
+        let mut signer = Signer::open(world.env(store.clone()), world.keyring())
             .await
             .unwrap();
         step(&world, &mut signer).await;
+        ran_to_end = !store.stopped();
         drop(signer);
         let ns = signer_namespace(&world.key.public());
         let Some(flow) = memory.get(&ns, b"flow").unwrap() else {

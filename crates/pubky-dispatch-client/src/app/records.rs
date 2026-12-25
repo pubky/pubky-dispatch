@@ -188,7 +188,7 @@ pub(crate) fn put_list_due(tx: &mut Tx, due: &ListDue) -> Result<(), AppError> {
 /// ([`App::receive`]): a listing that needs more goes on at the next read from the page
 /// it reached, and the read stops before any entry meanwhile (Dispatch spec 8.2, wire
 /// 7.4.4).
-pub const LISTING_PAGES_PER_READ: u32 = 4;
+pub const LISTING_PAGES_PER_READ: u32 = 8;
 
 /// What one call of [`App::list_collection`] took.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -592,6 +592,11 @@ pub struct SharedRecord {
     /// a record over a write it can't trust sees the pause here; it lasts until a write the app
     /// takes replaces it.
     pub not_taken: bool,
+    /// The write that [`Self::not_taken`] tells of may have deleted the record, one that belongs
+    /// to a history: it is a delete, or has the size of one and is sealed under a key the app
+    /// doesn't hold yet, and the certificate the app judged it with grants it (Dispatch spec
+    /// 8.2).
+    pub may_be_deleted: bool,
     /// The Dispatch holds no such record now, and [`Self::content`] is the app's last copy: the
     /// record belongs to a history ([`super::Protocol::history_of`]), so its delete, or its
     /// absence from an answer that covers what the app has seen of it, leaves the copy until
@@ -822,9 +827,17 @@ impl HeldRecord {
             || self.kept_over_delete(protocols)
     }
 
-    /// Whether the app holds a copy of the record, not its delete.
+    /// Whether the write held isn't known to be a delete, as the index of its collection says.
+    /// It can still be one the app can't open yet ([`HeldRecord::holds_copy`]).
     fn live(&self) -> bool {
         self.content != RecordContent::Deleted
+    }
+
+    /// Whether the app holds a copy of the record, which a delete leaves it where the record
+    /// belongs to a history. A write that may be a delete itself, as its key isn't held yet, is
+    /// no copy: opened, it is taken as any delete (Dispatch spec 8.2).
+    fn holds_copy(&self) -> bool {
+        self.live() && !(self.content.waits_for_key() && has_delete_size(&self.op))
     }
 
     fn check_index(&self, collection: &str, live: bool) -> Result<(), AppError> {
@@ -1045,7 +1058,7 @@ impl HeldRecord {
     fn kept_over_delete(&self, protocols: &super::ProtocolSet) -> bool {
         let taken = |delete: &SignedDelete| delete.state == DeleteState::Taken;
         let deleted = self.gone || self.followed_delete().is_some_and(taken);
-        deleted && self.live() && protocols.has_history(&self.collection, &self.policy)
+        deleted && self.holds_copy() && protocols.has_history(&self.collection, &self.policy)
     }
 
     /// The delete the app keeps its copy over, or one its certificate grants and that the app
@@ -1068,7 +1081,7 @@ impl HeldRecord {
     /// Whether the record belongs to a history and may be deleted as far as the app knows, with
     /// a copy or without.
     fn deleted_in_history(&self, protocols: &super::ProtocolSet) -> bool {
-        (self.gone || self.followed_delete().is_some() || !self.live())
+        (self.gone || self.followed_delete().is_some() || !self.holds_copy())
             && protocols.has_history(&self.collection, &self.policy)
     }
 
@@ -1105,6 +1118,7 @@ impl HeldRecord {
     ) -> SharedRecord {
         let (base_version, base_application, _) = self.base_write();
         let deleted = self.kept_over_delete(protocols);
+        let not_taken = !deleted && self.follow.as_ref().is_some_and(|f| !f.named);
         SharedRecord {
             key: *key,
             collection: self.collection.clone(),
@@ -1126,7 +1140,8 @@ impl HeldRecord {
             doubtful: self.doubtful,
             flagged: self.follow.as_ref().is_some_and(|f| f.named)
                 || self.content == RecordContent::Unreadable(Unopened::Refused),
-            not_taken: !deleted && self.follow.as_ref().is_some_and(|f| !f.named),
+            not_taken,
+            may_be_deleted: not_taken && self.followed_delete().is_some(),
             deleted,
             different_write_at_held_version: !self.gone
                 && base_version == self.version
@@ -1160,6 +1175,13 @@ fn sealed_epoch(op: &SignedDoc) -> Option<u64> {
         OpKind::RecordPut(put) => Some(put.value_sealed.data_epoch),
         _ => None,
     }
+}
+
+/// Whether a kept `record.put` has the size of a delete.
+fn has_delete_size(op: &SignedDoc) -> bool {
+    SignedOp::peek(op).is_ok_and(|op| {
+        matches!(&op.body().kind, OpKind::RecordPut(put) if put.value_sealed.looks_like_delete())
+    })
 }
 
 /// What the app reads a write from (Dispatch wire 6.2 "Accepting a write" step 1).
@@ -4410,7 +4432,7 @@ impl App {
         if is_delete
             && has_history
             && !evidence.settles_own()
-            && held.as_ref().is_some_and(HeldRecord::live)
+            && held.as_ref().is_some_and(HeldRecord::holds_copy)
         {
             let Some(followed) = followed(&cert, read) else {
                 return Ok(Err(Refused::Ignored));
@@ -5535,7 +5557,7 @@ impl App {
             // Of a copy kept already it says nothing new either: a listing leaves a deleted
             // record out whether the service still has the delete or not, and the app may know
             // the version that its next write goes over.
-            let moved = held.live()
+            let moved = held.holds_copy()
                 && self.protocols.has_history(&held.collection, &held.policy)
                 && self.state.cert.holds_scope(&held.policy.read_scope)
                 && !held.kept_over_delete(&self.protocols);
