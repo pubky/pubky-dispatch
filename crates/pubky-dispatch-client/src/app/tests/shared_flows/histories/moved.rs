@@ -1,5 +1,6 @@
 //! Where a record is, by the index on the device ([`App::moved`]).
 
+use super::moving::put_value;
 use super::*;
 use crate::app::order::{Told, told_key};
 use crate::app::records::{LIST_DUE, LISTING_PAGES_PER_READ, owe_listing};
@@ -297,6 +298,90 @@ async fn test_history_of_a_record_found_gone_again_goes_by_the_later_time() {
         index_of(&s, &mut tablet, &["a"]).await;
         assert_eq!(moved(&s, &tablet, "a").await, Moved::Listed(vec![file]));
     }
+}
+
+/// A record that a read ahead of the feed shows live may have moved and come back since the app last
+/// heard of the history record, also where the Dispatch has forgotten its delete.
+#[tokio::test]
+async fn test_history_of_a_record_back_ahead_of_the_feed_cant_tell() {
+    for (forgotten, by_feed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("forgotten {forgotten}, by feed {by_feed}");
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let target = s.target("b");
+        let key = phone.record_key(&target).unwrap();
+        put_value(&s, &mut phone, "b", &value(&["1"])).await;
+        tablet.receive(None).await.unwrap();
+        let file = move_record(&s, &mut phone, "b", &["1"]).await;
+        if forgotten {
+            s.w.dispatch.drop_record(&key).unwrap();
+            phone.read_record_fresh(&target).await.unwrap();
+        }
+        put_value(&s, &mut phone, "b", &value(&["1", "2"])).await;
+        tablet.read_record_fresh(&target).await.unwrap();
+        // It names the delete, or none that the app could know of: then it goes by itself.
+        let over = tablet.held_record(&key).await.unwrap().unwrap();
+        let is_itself = over.written_over().seq == s.w.dispatch.seq();
+        assert_eq!(is_itself, forgotten, "{case}");
+        let held = tablet.shared_record(&key).await.unwrap().unwrap();
+        let shown = value(&["1", "2"]);
+        assert_eq!(held.content.value(), Some(&shown[..]), "{case}");
+        assert!(!held.deleted, "{case}");
+        assert_eq!(moved(&s, &tablet, "b").await, MOVED_LATER, "{case}");
+        if by_feed {
+            tablet.receive(None).await.unwrap();
+        }
+        index_of(&s, &mut tablet, &["b"]).await;
+        let listed = Moved::Listed(vec![file]);
+        assert_eq!(moved(&s, &tablet, "b").await, listed, "{case}");
+    }
+}
+
+/// A write goes over the one whose version it names, with none in between. So one that the app
+/// makes or reads ahead of the feed takes nothing from what it can tell, as long as the feed has
+/// brought the one before.
+#[tokio::test]
+async fn test_history_of_a_live_record_goes_by_what_its_write_is_over() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    put_value(&s, &mut phone, "b", &value(&["1"])).await;
+    phone.receive(None).await.unwrap();
+    tablet.receive(None).await.unwrap();
+    for (items, expected) in [
+        (&["1", "2"][..], Moved::NoHistory),
+        (&["1", "2", "3"], MOVED_LATER),
+    ] {
+        put_value(&s, &mut phone, "b", &value(items)).await;
+        tablet.read_record_fresh(&s.target("b")).await.unwrap();
+        assert_eq!(moved(&s, &phone, "b").await, expected, "{items:?}");
+        assert_eq!(moved(&s, &tablet, "b").await, expected, "{items:?}");
+    }
+    phone.receive(None).await.unwrap();
+    assert_eq!(moved(&s, &phone, "b").await, Moved::NoHistory);
+}
+
+/// A record that a recovery upload brings back wasn't at the new service before, whatever its
+/// write went over at the lost one.
+#[tokio::test]
+async fn test_history_of_a_record_uploaded_ahead_of_the_feed_cant_tell() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    put_value(&s, &mut tablet, "b", &value(&["1"])).await;
+    put_value(&s, &mut tablet, "b", &value(&["1", "2"])).await;
+    lose_service(&s, 1);
+    follow_the_loss(&mut phone).await;
+    background(&s, &mut phone).await;
+    assert_eq!(moved(&s, &phone, "b").await, Moved::NoHistory);
+    follow_the_loss(&mut tablet).await;
+    phone.read_record_fresh(&s.target("b")).await.unwrap();
+    let key = phone.record_key(&s.target("b")).unwrap();
+    assert!(!phone.shared_record(&key).await.unwrap().unwrap().deleted);
+    assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER);
+    phone.receive(None).await.unwrap();
+    assert_eq!(moved(&s, &phone, "b").await, Moved::NoHistory);
 }
 
 /// An answer from before one that the app has taken doesn't take that one's position back.

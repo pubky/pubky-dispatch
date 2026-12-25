@@ -3,6 +3,9 @@
 
 use pubky_dispatch_core::history::IndexUpdate;
 
+use super::moving::{
+    RECORDS, finished_since, held, live_at_dispatch, move_all, with_finished_records,
+};
 use super::*;
 use crate::app::records::{SeenMark, seen_key};
 
@@ -28,6 +31,58 @@ async fn copy(s: &Setup, app: &App) -> Option<Vec<String>> {
     let held = app.shared_record(&key).await.unwrap()?;
     assert!(held.deleted);
     Some(ids(held.content.value()))
+}
+
+/// An app that only heard of a record's delete lets nothing go by an index alone, also not what the
+/// protocol keeps beside the record: the file that the index names has to be there, and to have the
+/// record.
+#[tokio::test]
+async fn test_history_lets_nothing_go_before_the_file_was_read() {
+    for case in ["gone", "of another record", "there"] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut late = joined(&s, "late").await;
+        let live = value(&["1"]);
+        phone
+            .put_record(&s.target("a"), &live, vec![])
+            .await
+            .unwrap();
+        let key = phone.record_key(&s.target("a")).unwrap();
+        let beside = kept_beside(&key);
+        let kept = LocalWrite::Put {
+            key: beside.clone(),
+            value: b"kept".to_vec(),
+        };
+        late.protocol_commit("sample", &[kept]).await.unwrap();
+        let mut file = put_file(&s, &phone, &[("a", &["1"])]);
+        match case {
+            "gone" => spoil(&s, StoredKind::File, &file.name, None),
+            "of another record" => {
+                let other = put_file(&s, &phone, &[("b", &["1"])]);
+                file = ListedFile::new(other.name, &[key]).unwrap();
+            }
+            _ => {}
+        }
+        let root = put_index(&s, &phone, &[file]);
+        name_root(&mut phone, root).await;
+        delete_as_moved(&s, &mut phone, "a").await;
+        late.receive(None).await.unwrap();
+        let held = late.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(held.content, RecordContent::Deleted, "{case}");
+        let seen = late.record_seen(&key).await.unwrap();
+        assert!(ids(seen.as_deref()).is_empty(), "{case}");
+        // It waits for a file, which is nothing the protocol has to care for.
+        let care = late.records_needing_care(&items().name).await.unwrap();
+        assert!(care.is_empty(), "{case}");
+        // The root, its page and the file.
+        assert_eq!(background(&s, &mut late).await, 3, "{case}");
+        let goes = case == "there";
+        let held = late.shared_record(&key).await.unwrap();
+        assert_eq!(held.is_none(), goes, "{case}");
+        let kept = late.protocol_get("sample", &beside).await.unwrap();
+        assert_eq!(kept.is_none(), goes, "{case}");
+        assert_eq!(background(&s, &mut late).await, 0, "{case}");
+    }
 }
 
 /// The record comes back, changes and moves again, to a file that only a later index names. An
@@ -301,5 +356,111 @@ async fn test_history_ends_a_lifetime_only_by_the_delete_that_ended_it() {
         let told = tablet.protocol_get("sample", &key).await.unwrap();
         assert_eq!(told.is_some(), has_lifetimes && !forgotten, "{case}");
         assert_ne!(told, Some(lifetime_version(version)), "{case}");
+    }
+}
+
+/// Which of [`RECORDS`] the protocol keeps something beside in `app`.
+async fn beside(s: &Setup, app: &App) -> Vec<&'static str> {
+    let mut kept = Vec::new();
+    for natural in RECORDS {
+        let key = kept_beside(&app.record_key(&s.target(natural)).unwrap());
+        if app.protocol_get("sample", &key).await.unwrap().is_some() {
+            kept.push(natural);
+        }
+    }
+    kept
+}
+
+/// The error that ends `run`.
+async fn error_of(s: &Setup, app: &mut App, mut run: HistoryRun) -> AppError {
+    loop {
+        let task = match app.next_history_task(&mut run).await {
+            Ok(task) => task.expect("the run ended without an error"),
+            Err(error) => return error,
+        };
+        let answer = task.run(s.w.homeserver.as_ref()).await;
+        if let Err(error) = app.finish_history_task(&mut run, answer).await {
+            return error;
+        }
+    }
+}
+
+/// What the protocol keeps beside a record goes with what the app keeps of it, in one commit: in
+/// the app that moved the record, in one with a copy, and in one that only heard of the delete.
+/// Neither goes by the delete alone, nor where the protocol fails or writes too much.
+#[tokio::test]
+async fn test_history_has_the_protocol_let_go_together_with_the_app() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    let mut tablet = joined(&s, "tablet").await;
+    tablet.list_collection(&items()).await.unwrap();
+    let mut late = joined(&s, "late").await;
+    for app in [&mut phone, &mut tablet, &mut late] {
+        let writes = RECORDS.map(|natural| LocalWrite::Put {
+            key: kept_beside(&app.record_key(&s.target(natural)).unwrap()),
+            value: b"kept".to_vec(),
+        });
+        app.protocol_commit("sample", &writes).await.unwrap();
+    }
+    for app in [&mut phone, &mut tablet, &mut late] {
+        app.receive(None).await.unwrap();
+        for fails in [
+            &s.protocol.observation_unavailable,
+            &s.protocol.large_receipt,
+        ] {
+            fails.store(true, SeqCst);
+            let run = HistoryRun::moving(finished_since(&s, app, 0).await);
+            let error = error_of(&s, app, run).await;
+            fails.store(false, SeqCst);
+            assert!(
+                matches!(error, AppError::Protocol(_) | AppError::Store(_)),
+                "{error:?}"
+            );
+            assert_eq!(beside(&s, app).await, RECORDS);
+            assert!(!live_at_dispatch(&s, app, "r0"));
+            assert!(held(&s, app, "r0").await.is_some());
+        }
+        move_all(&s, app).await;
+        assert_eq!(beside(&s, app).await, RECORDS[8..]);
+        for natural in &RECORDS[..8] {
+            assert_eq!(held(&s, app, natural).await, None, "{natural}");
+        }
+    }
+}
+
+/// The current index leaves out a file that an earlier one named. Only a device that read the
+/// earlier one finds the record there, and a backup has neither, so its copy stays. It goes once
+/// the current index lists that file.
+#[tokio::test]
+async fn test_history_keeps_a_copy_whose_file_only_an_earlier_index_has() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let live = value(&["1"]);
+    let put = phone.put_record(&s.target("a"), &live, vec![]).await;
+    put.unwrap();
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&file));
+    name_root(&mut phone, root).await;
+    tablet.receive(None).await.unwrap();
+    background(&s, &mut tablet).await;
+    let other = put_file(&s, &phone, &[("b", &["1"])]);
+    for (files, stays) in [
+        (vec![other.clone()], true),
+        (vec![other, file.clone()], false),
+    ] {
+        let root = put_index(&s, &phone, &files);
+        name_root(&mut phone, root).await;
+        if stays {
+            delete_as_moved(&s, &mut phone, "a").await;
+        }
+        tablet.receive(None).await.unwrap();
+        background(&s, &mut tablet).await;
+        let expected = stays.then(|| vec!["1".to_owned()]);
+        assert_eq!(copy(&s, &tablet).await, expected);
+        assert_eq!(
+            moved(&s, &tablet, "a").await,
+            Moved::Listed(vec![file.name])
+        );
+        assert_eq!(background(&s, &mut tablet).await, 0);
     }
 }

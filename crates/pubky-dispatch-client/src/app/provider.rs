@@ -1602,7 +1602,8 @@ impl App {
     ///   batch ID, and stay kept under the ID the batch was first kept under (`kept.rs`),
     ///   sent with the next write. After a loss, one holding an `attempt` goes instead: no
     ///   automatic attempt is made on an obligation from before the loss (Dispatch spec 12.6
-    ///   step 5).
+    ///   step 5). So does one that writes a history record: the files of every root at the
+    ///   Homeserver are joined first (Dispatch spec 10.4).
     /// - **With [`Carry::ResendFirst`],** a kept batch or effect the chain doesn't show
     ///   applied stays as it is, to be sent again unchanged, and its answer decides (Dispatch
     ///   spec 12.5 "Kept batches"). One kept longer than the service holds batch IDs, 30
@@ -1663,7 +1664,13 @@ impl App {
             let attempts = ops.iter().any(|(_, kind)| {
                 matches!(kind, OpKind::Claim(claim) if claim.kind == ClaimType::Attempt)
             });
-            if carry == Carry::AfterLoss && attempts {
+            // The root a history record would name knows nothing of those the lost service alone
+            // knew of (Dispatch spec 10.4 "After a provider loss").
+            let names_history = ops.iter().any(|(_, kind)| {
+                matches!(kind, OpKind::RecordPut(put)
+                    if self.is_history_record(&put.key, &put.policy))
+            });
+            if carry == Carry::AfterLoss && (attempts || names_history) {
                 self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
                 continue;
             }
