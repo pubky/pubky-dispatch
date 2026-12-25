@@ -515,7 +515,8 @@ async fn test_lanes_answer_too_large_for_the_store_leaves_the_message_queued() {
 }
 
 /// A directory the store can't take once `409 stale_key` brought it up to date is read again,
-/// and the message goes in the same try.
+/// and the message goes in the same try. The newer receive key counts all the same: an older one
+/// is refused from then on.
 #[tokio::test]
 async fn test_lanes_stale_key_answer_too_large_for_the_store_reads_the_directory_again() {
     let s = Setup::new(false);
@@ -528,7 +529,12 @@ async fn test_lanes_stale_key_answer_too_large_for_the_store_reads_the_directory
     store.refuse_puts_as_too_large_over(Some(b"dir/"), size / 2);
     carol.dispatch.rotate(0).unwrap();
     ids.extend(queue_to(&s, &mut app, &[carol.pubky]).await);
-    app.flush_outbox().await.unwrap();
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 1).await;
+    let floors = app.reader().scan::<u64>("rkn/").await.unwrap();
+    let highest: Vec<u64> = floors.into_iter().map(|(_, n)| n).collect();
+    assert_eq!((carol.asked("GET directory"), &highest[..]), (1, &[1][..]));
+    finish(&mut app, &work, ask).await;
     assert_eq!(carol.dispatch.received(), ids);
     assert_eq!(carol.asked("GET directory"), 2);
 }

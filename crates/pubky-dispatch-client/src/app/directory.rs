@@ -1228,7 +1228,8 @@ impl App {
             return Ok(cached);
         }
         let tx = self.tx()?;
-        self.commit_directory(tx, pubky, &cached).await?;
+        self.commit_directory(tx, pubky, &cached, &HashMap::new())
+            .await?;
         // A provider loss since the copy held: the old Dispatch's accepted messages since the
         // previous check are sent again to the new one (Dispatch spec 8.1).
         if let Some(previous) = previous
@@ -1245,13 +1246,15 @@ impl App {
     }
 
     /// Commit `tx` with `cached` as `pubky`'s directory. A store that refuses it as too large
-    /// keeps its stub alone: what the recipient's Dispatch answers never decides whether a
-    /// message to it stays queued.
+    /// keeps its stub and `floors`, the highest `n` seen of its receive keys: what the
+    /// recipient's Dispatch answers never decides whether a message to it stays queued, and an
+    /// older key is refused at the next read all the same (Dispatch spec 8.1).
     async fn commit_directory(
         &mut self,
         mut tx: Tx,
         pubky: &[u8; 32],
         cached: &CachedDirectory,
+        floors: &HashMap<String, u64>,
     ) -> Result<(), AppError> {
         keep_directory(&mut tx, pubky, cached)?;
         match self.commit(tx).await {
@@ -1259,6 +1262,9 @@ impl App {
                 self.reload_now().await?;
                 let mut tx = self.tx()?;
                 tx.put(&dir_key(pubky), &cached.stub())?;
+                for (slot, n) in floors {
+                    tx.put(slot, n)?;
+                }
                 self.commit(tx).await
             }
             committed => committed,
@@ -1595,7 +1601,7 @@ impl App {
         if !gone.is_empty() {
             cached.stale = true;
         }
-        self.commit_directory(tx, pubky, &cached).await
+        self.commit_directory(tx, pubky, &cached, &floors).await
     }
 
     // ---------------------------------------------------------------------------------
