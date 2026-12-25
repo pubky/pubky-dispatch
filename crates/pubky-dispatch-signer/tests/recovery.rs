@@ -5497,6 +5497,12 @@ async fn test_provider_loss_nearly_full_document_with_longer_origin_succeeds_and
     );
     let router = Arc::new(Router::new());
     router.add_dispatch(&longer_origin, &replacement);
+    // The version after the declaration's, which drops the certificates this install doesn't
+    // hold, doesn't arrive.
+    replacement.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 1,
+    });
 
     // Declare provider loss with the key onto the longer replacement origin; the declaration
     // builds on the nearly full `full_doc` from the Homeserver, passes `measured_recovery`

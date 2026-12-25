@@ -338,9 +338,6 @@ pub struct Creation {
     tx: LockedTx,
     account: NewAccount,
     kept: Vec<super::KeptAppId>,
-    /// The App IDs held for the start of the next generation (Dispatch wire 3.7): none but at an
-    /// account that replaced an older one.
-    held: Vec<[u8; 16]>,
 }
 
 impl std::fmt::Debug for Creation {
@@ -390,7 +387,6 @@ pub(super) async fn create(
         tx,
         account: account.clone(),
         kept: Vec::new(),
-        held: Vec::new(),
     }))
 }
 
@@ -466,7 +462,6 @@ impl Creation {
             .await
             .map_err(StoreError::from_db)?;
         }
-        super::recovery::hold(&mut self.tx, &account.id, &self.held).await?;
         // The apps the enrollment's identity.json lists are listed for the first time here
         // (Dispatch wire 7.4.12 keys_through).
         if let Some(doc) = &account.identity_doc {
@@ -522,12 +517,6 @@ impl AccountTxn {
                 "a replacement changed its retained document",
             ));
         }
-        // The account goes on with a start, which may list no App ID named by an enrollment
-        // since the generation began, even one that the version kept of the older lifetime still
-        // lists: those the older account held stay held, with those this enrollment names
-        // (Dispatch wire 3.7; Dispatch account binding 3.1).
-        let mut held_apps = self.held_revoked_apps().await?;
-        held_apps.extend(&account.revoked_apps);
         self.join_held_revoked_apps(account.created_at_ms).await?;
         let kept = self.kept_entries().await?;
         self.delete_account(account.created_at_ms).await?;
@@ -535,7 +524,6 @@ impl AccountTxn {
             "an account appeared under its identity lock",
         ))?;
         creation.kept = kept;
-        creation.held = held_apps;
         Ok(creation)
     }
 

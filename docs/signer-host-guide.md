@@ -245,7 +245,7 @@ Through the Kotlin and Swift bindings, with the errors of 2.5's binding note; ea
 
 | The case | How the host learns of it | What the user needs to know | What to do | What not to do |
 |---|---|---|---|---|
-| The Dispatch shows an app revoked or departed that this signer didn't ask for | `Alert::RemovedAtDispatch` (`left` true when it left by itself) | the app, and that it is gone for good | the user checks it was meant to go; `run_due` removes it in the next version | do not re-approve that App ID |
+| The Dispatch shows an app revoked or departed that this signer didn't ask for | `Alert::RemovedAtDispatch` (`left` true when it left by itself) | the app, and that it is gone for good | the user checks it was meant to go; `run_due`, or the call that declares a provider loss, removes it in the next version | do not re-approve that App ID |
 | An app that left is still listed | `apps()` shows `AppStanding::Listed` with the alert above | "leaving" | let `run_due` complete the removal | do not offer renew for it |
 | The Dispatch reported a removal time before a version that lists the app | `Alert::RemovalTimeBounded` (`reported`, `distrust_from`) | that the service's time was bounded; the service may be faulty | nothing, or declare a provider loss if it repeats | do not hide it |
 | A restored recovery's version was published without an earlier removal time the records hold | `Alert::EarlierRemovalNotPublished` (`distrust_from`, `published`) | the app, and that the public copy distrusts it only from `published`, not from `distrust_from` | purge a removed app to make room; the next version that fits carries the earlier time | do not hide it |

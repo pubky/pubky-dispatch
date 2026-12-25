@@ -1505,6 +1505,86 @@ pub async fn app_batch_in(
         .await
 }
 
+/// The wallet, which alice's `identity.json` at `generation` lists although the account keeps
+/// its App ID for good, counts for nothing: `GET /apps` shows it revoked and not current, and
+/// its registration, its writes, its claims, its reads and every other request of an app's are
+/// `403 not_current` (Dispatch wire 3.3, 7.3 step 5, 7.4.12).
+pub async fn wallet_is_kept_out(replay: &Replay, generation: u64, at_ms: u64) {
+    let keys = vectors("keys.json");
+    let alice_id = alice(&keys)["pubky_id"].as_str().expect("id").to_string();
+    let wallet = app(&keys, "wallet");
+    let wallet_id = wallet["app_id"].as_str().expect("id");
+    let path = |path: &str| format!("/v1/{alice_id}/{path}");
+    let created = {
+        let begun = replay.db.store().begin(&alice_id).await.expect("begin");
+        begun.expect("account").head().created_at_ms
+    };
+    let shown = signer_request_at_creation("GET", &path("apps"), Vec::new(), at_ms, Some(created));
+    let shown = replay.service.handle(shown).await;
+    let shown: Value = serde_json::from_slice(&shown.body).expect("json");
+    let newest: SignedDoc = serde_json::from_value(shown["identity"].clone()).expect("identity");
+    let newest: pubky_dispatch_core::records::IdentityBody =
+        serde_json::from_slice(&newest.body_bytes().expect("body")).expect("identity body");
+    assert_eq!(newest.generation, generation);
+    let listed = |app_id| newest.apps.iter().any(|app| app.app_id == app_id);
+    assert!(listed(app_id_of("wallet")), "the newest version lists it");
+    let status = shown["apps"]
+        .as_array()
+        .expect("apps")
+        .iter()
+        .find(|status| status["app_id"] == wallet["app_id"])
+        .expect("the wallet's status");
+    assert_eq!(status["current"], false, "{status}");
+    assert!(status["revoked_at"].is_string(), "{status}");
+
+    let mut answers = Vec::new();
+    let chain = vectors("chain.json");
+    let kind = |seq: u64| {
+        let op: SignedDoc =
+            serde_json::from_value(chain_item(&chain, seq)["item"].clone()).expect("op");
+        let op = pubky_dispatch_core::ops::SignedOp::peek(&op).expect("op");
+        op.body().kind.clone()
+    };
+    for (batch, name, ops) in [
+        (201, "register", vec![kind(3), kind(4)]),
+        (202, "record.put", vec![kind(6)]),
+        (203, "claim", vec![kind(7)]),
+    ] {
+        let answer = app_batch_in(replay, "wallet", batch, generation, ops, at_ms).await;
+        answers.push((name.to_owned(), answer));
+    }
+    let key = b64(&[1; 32]);
+    for (method, route) in [
+        ("GET", "feed?after=0".to_owned()),
+        ("GET", "records".into()),
+        ("GET", format!("records/{key}")),
+        ("GET", "claims".into()),
+        ("GET", format!("claims/{key}")),
+        ("GET", "directory".into()),
+        ("GET", "allow".into()),
+        ("GET", "connect".into()),
+        ("GET", format!("apps/{wallet_id}/keys")),
+        ("POST", format!("apps/{wallet_id}/keys")),
+        ("POST", format!("apps/{wallet_id}/leave")),
+        ("PUT", "push".into()),
+        ("POST", "recovery/upload".into()),
+    ] {
+        let request = app_request(wallet, method, &path(&route), Vec::new(), at_ms);
+        answers.push((
+            format!("{method} {route}"),
+            replay.service.handle(request).await,
+        ));
+    }
+    for (name, answer) in answers {
+        let body: Value = serde_json::from_slice(&answer.body).unwrap_or_default();
+        assert_eq!(
+            (answer.status, body["code"].as_str()),
+            (403, Some("not_current")),
+            "{name}: {body}"
+        );
+    }
+}
+
 /// alice's version after `prev`, by `change`, delivered by her signer at `at_ms`: the new
 /// document, once the service took it.
 pub async fn deliver_next(
