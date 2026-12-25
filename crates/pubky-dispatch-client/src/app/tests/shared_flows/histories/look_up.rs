@@ -62,20 +62,24 @@ async fn test_history_look_up_of_a_file_it_cant_read_cant_tell() {
     }
 }
 
-/// A file refused to the app has nothing to wait for. One the app can't read yet has, and so has
-/// one that another Homeserver than the user's doesn't have or give.
+/// A file refused to the app has nothing to wait for. One the app can't read yet has, unless
+/// another file of the record is lost, and so has one that another Homeserver than the user's
+/// doesn't have or give.
 #[tokio::test]
 async fn test_history_look_up_says_whether_a_file_may_come_later() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let first = put_file(&s, &phone, &[("a", &["1"])]);
     let later = put_stored(&s, &phone, StoredKind::File, br#"{"v":2}"#);
-    let keys = [phone.record_key(&s.target("b")).unwrap()];
+    let keys = ["b", "c"].map(|natural| phone.record_key(&s.target(natural)).unwrap());
     let later = ListedFile::new(later, &keys).unwrap();
-    let root = put_index(&s, &phone, &[first.clone(), later]);
+    let gone = put_file(&s, &phone, &[("c", &["1"])]);
+    spoil(&s, StoredKind::File, &gone.name, None);
+    let root = put_index(&s, &phone, &[first.clone(), later, gone]);
     name_root(&mut phone, root).await;
     background(&s, &mut phone).await;
-    assert_eq!(look_up(&s, &phone, &["b"]).await, [FOUND_LATER]);
+    let found = look_up(&s, &phone, &["b", "c"]).await;
+    assert_eq!(found, [FOUND_LATER, FOUND_LOST]);
     let refuses = Refuses {
         homeserver: &s.w.homeserver,
         writes: false,
