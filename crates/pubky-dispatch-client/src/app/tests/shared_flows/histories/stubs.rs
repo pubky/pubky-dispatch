@@ -226,6 +226,27 @@ async fn test_history_record_not_taken_for_want_of_a_certificate_is_read_again()
     }
 }
 
+/// As above, for a new app: its first listing shows the history record, and nothing in its feed
+/// does. It doesn't take the history for one without a record either.
+#[tokio::test]
+async fn test_history_record_not_taken_from_a_first_listing_is_read_again() {
+    let s = with_history();
+    let mut tablet = joined(&s, "tablet").await;
+    let file = put_file(&s, &tablet, &[("b", &["1"])]);
+    let files = std::slice::from_ref(&file);
+    let key = shown_with_another_cert(&s, &mut tablet, files, false).await;
+    let mut phone = s.join("phone").await;
+    // The listing reads the directory for itself first.
+    no_directory(&s, 1);
+    phone.receive(None).await.unwrap();
+    assert!(!phone.listing_owed().await.unwrap());
+    assert!(phone.shared_record(&key).await.unwrap().is_none());
+    assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER);
+    s.w.clock.advance_ms(SENDER_REREAD_MS);
+    background(&s, &mut phone).await;
+    assert_eq!(moved(&s, &phone, "b").await, Moved::Listed(vec![file.name]));
+}
+
 /// The Dispatch shows the history record with the certificate of another app, and the directory,
 /// which has the right one, doesn't answer. The app doesn't go by an earlier history record
 /// either. The background work asks for the record once more. For somebody who waits it is asked
