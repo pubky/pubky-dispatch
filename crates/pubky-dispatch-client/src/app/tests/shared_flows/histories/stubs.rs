@@ -99,6 +99,168 @@ async fn test_history_is_unknown_after_a_restart_before_a_superseded_write_is_re
     assert_eq!(moved(&s, &tablet, "b").await, listed);
 }
 
+/// Once a part of the feed with stubs is read and saved, a later one puts nothing in doubt that the
+/// app learned in between, also where the app starts again before the later one.
+#[tokio::test]
+async fn test_history_stays_known_from_before_a_later_stub() {
+    for restarts in [false, true] {
+        stays_known_from_before_a_later_stub(restarts).await;
+    }
+}
+
+async fn stays_known_from_before_a_later_stub(restarts: bool) {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    for name in ["b", "d"] {
+        let target = s.target(name);
+        let put = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        put.unwrap();
+    }
+    tablet.receive(None).await.unwrap();
+    let earlier = moved_before_a_message(&s, &mut phone, &tablet).await;
+    tablet.receive_known(None).await.unwrap();
+    background(&s, &mut tablet).await;
+    let file = move_record_after(&s, &mut phone, "d", &["1"], vec![earlier]).await;
+    tablet.receive(None).await.unwrap();
+    // It reads the index alone: the app keeps its copy of "d", which says where it saw the delete.
+    assert_ne!(index_of(&s, &mut tablet, &["d"]).await, 0);
+    let listed = Moved::Listed(vec![file.name]);
+    assert_eq!(moved(&s, &tablet, "d").await, listed);
+    if restarts {
+        tablet = restarted(&s, tablet).await;
+    }
+
+    // The first write of "e" is a stub before the message, the second comes after it.
+    told(&s);
+    let target = s.target("e");
+    let put = phone.put_record(&target, &value(&["1"]), vec![]).await;
+    put.unwrap();
+    note_to(&s, &tablet);
+    *s.protocol.asks_moved.lock().unwrap() = Some(tablet.record_key(&s.target("d")).unwrap());
+    let put = phone.put_record(&target, &value(&["2"]), vec![]).await;
+    put.unwrap();
+    tablet.receive_known(None).await.unwrap();
+    assert_eq!(told(&s), [listed], "{restarts}");
+}
+
+/// The device has the delete of "b", but only a stub of the write that listed it.
+/// A later page passes the replacement and starts another run of stubs (wire 7.5).
+/// Until that page is saved the earlier index still can't answer for "b" (spec 10.4).
+async fn interrupted_history_read(dropped: bool) {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let first = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&first));
+    name_root(&mut phone, root).await;
+    let target = s.target("b");
+    phone
+        .put_record(&target, &value(&["2"]), vec![])
+        .await
+        .unwrap();
+    tablet.receive(None).await.unwrap();
+    background(&s, &mut tablet).await;
+    assert_eq!(moved(&s, &tablet, "b").await, Moved::NotListed);
+    let before = tablet.look_up(&[wanted(&s, &tablet, "b")]).await.unwrap();
+    let before = before.read(s.w.homeserver.as_ref()).await;
+
+    let file = move_record_after(&s, &mut phone, "b", &["2"], vec![first.clone()]).await;
+    let deleted = s.w.dispatch.seq();
+    let other = put_file(&s, &phone, &[("c", &["3"])]);
+    let root = put_index(&s, &phone, &[first, file.clone(), other]);
+    name_root(&mut phone, root).await;
+    {
+        let mut dispatch = s.w.dispatch.lock();
+        dispatch.max_page_scan = Some(2);
+        dispatch.feed_limit = Some(dispatch.feed_reads + 1);
+    }
+    assert!(tablet.receive(None).await.is_err());
+    assert_eq!(tablet.cursor().seq, deleted);
+    let key = tablet.record_key(&target).unwrap();
+    assert!(tablet.shared_record(&key).await.unwrap().unwrap().deleted);
+    assert_eq!(moved(&s, &tablet, "b").await, MOVED_LATER);
+    {
+        let mut dispatch = s.w.dispatch.lock();
+        dispatch.max_page_scan = None;
+        dispatch.feed_limit = None;
+    }
+
+    // The phone's bundle is a stub to the tablet. The tablet asks for its own next.
+    store_parts_for(&s, phone.cert());
+    let read = read_to_keys(&s, &mut tablet);
+    if dropped {
+        drop(read);
+    } else {
+        s.w.dispatch.fail_next(Fault::Unreachable {
+            path: "/keys".into(),
+            after: 0,
+        });
+        assert!(matches!(
+            read.await,
+            Err(AppError::Transport(TransportError::Connect(_)))
+        ));
+    }
+    assert!(tablet.cursor().seq > deleted);
+    assert!(tablet.told("sample").1 > deleted);
+    assert_eq!(moved(&s, &tablet, "b").await, MOVED_LATER);
+    assert_eq!(tablet.finish_look_up(before).await.unwrap(), [FOUND_LATER]);
+    let asked = ["a", "b"].map(|name| wanted(&s, &tablet, name));
+    let lookup = tablet.look_up(&asked).await.unwrap();
+    assert!(lookup.is_local());
+    let read = lookup.read(s.w.homeserver.as_ref()).await;
+    assert_eq!(
+        tablet.finish_look_up(read).await.unwrap(),
+        [FOUND_LATER, FOUND_LATER]
+    );
+
+    tablet.receive(None).await.unwrap();
+    background(&s, &mut tablet).await;
+    assert_eq!(
+        moved(&s, &tablet, "b").await,
+        Moved::Listed(vec![file.name])
+    );
+    assert_eq!(
+        look_up(&s, &tablet, &["b"]).await,
+        [Found::Values(vec![value(&["2"])])]
+    );
+}
+
+#[tokio::test]
+async fn test_history_after_a_failed_receive_keeps_the_earlier_stub() {
+    interrupted_history_read(false).await;
+}
+
+#[tokio::test]
+async fn test_history_after_a_dropped_receive_keeps_the_earlier_stub() {
+    interrupted_history_read(true).await;
+}
+
+#[tokio::test]
+async fn test_history_offline_uses_the_saved_index() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&file));
+    name_root(&mut phone, root).await;
+    phone.receive(None).await.unwrap();
+    background(&s, &mut phone).await;
+    // Only "c" was found absent after the last read of the history record.
+    phone.read_record_fresh(&history()).await.unwrap();
+    store_parts_for(&s, phone.cert());
+    phone.read_record_fresh(&s.target("c")).await.unwrap();
+    s.router.remove(ORIGIN);
+    s.w.homeserver.set_down(true);
+    assert!(phone.receive(None).await.is_err());
+    assert_eq!(moved(&s, &phone, "a").await, Moved::Listed(vec![file.name]));
+    assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
+    assert_eq!(moved(&s, &phone, "c").await, MOVED_LATER);
+    assert_eq!(
+        look_up(&s, &phone, &["b", "c"]).await,
+        [Found::NotListed, FOUND_LATER]
+    );
+}
+
 /// An app that starts goes on with what it read: a message that came while it was stopped has its
 /// answer, also after a write of the app's own that the feed hadn't brought it yet.
 #[tokio::test]
