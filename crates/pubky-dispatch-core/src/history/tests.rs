@@ -94,7 +94,6 @@ fn test_history_stored_file_opens_as_its_own_kind_and_in_its_own_history_only() 
     for kind in kinds {
         let stored = history.seal(kind, &keys, 2, b"{\"v\":1}").unwrap();
         assert_eq!(stored.name, crate::enc::hash(&stored.bytes));
-        assert_eq!(stored_epoch(&stored.bytes).unwrap(), 2);
         for other in kinds {
             let opened = history.open(other, &keys, &stored.name, &stored.bytes);
             assert_eq!(opened.is_ok(), other == kind, "{kind:?} as {other:?}");
@@ -103,7 +102,7 @@ fn test_history_stored_file_opens_as_its_own_kind_and_in_its_own_history_only() 
     let kind = StoredKind::Page;
     let stored = history.seal(kind, &keys, 2, b"{\"v\":1}").unwrap();
     let opened = history.open(kind, &keys, &stored.name, &stored.bytes);
-    assert_eq!(opened.unwrap(), b"{\"v\":1}");
+    assert_eq!(opened.unwrap(), Unsealed::Json(b"{\"v\":1}".to_vec()));
 
     assert!(history.open(kind, &keys, &[0; 32], &stored.bytes).is_err());
     let mut damaged = stored.bytes.clone();
@@ -133,18 +132,33 @@ fn test_history_stored_file_opens_as_its_own_kind_and_in_its_own_history_only() 
     assert!(history.seal(kind, &keys, 3, b"{}").is_err());
 }
 
+/// Only a file of this name and history waits for the key of its data epoch.
 #[test]
-fn test_history_stored_file_has_no_epoch_0() {
-    let (identity, keys) = keys();
+fn test_history_stored_file_waits_for_the_key_of_its_own_history_only() {
+    let (identity, held) = keys();
     let kind = StoredKind::Page;
-    let stored = binding(&identity).seal(kind, &keys, 1, b"{}").unwrap();
-    assert_eq!(stored_epoch(&stored.bytes).unwrap(), 1);
+    let history = binding(&identity);
+    let stored = history.seal(kind, &held, 2, b"{}").unwrap();
+    let none = ScopeKeys::default();
+    let open = |history: Binding<'_>, name: &[u8; 32], bytes: &[u8]| {
+        history.open(kind, &none, name, bytes)
+    };
+    let waits = open(history, &stored.name, &stored.bytes);
+    assert_eq!(waits.unwrap(), Unsealed::KeyNotHeld(2));
+    let other = Binding {
+        read_scope: "other",
+        ..history
+    };
     let mut sealed: Value = serde_json::from_slice(&stored.bytes).unwrap();
     sealed["data_epoch"] = 0.into();
-    let bytes = serde_json::to_vec(&sealed).unwrap();
-    assert!(matches!(stored_epoch(&bytes), Err(Error::Invalid(_))));
-    let opened = binding(&identity).open(kind, &keys, &stored_name(&bytes), &bytes);
-    assert!(matches!(opened, Err(Error::Invalid(_))));
+    let without = serde_json::to_vec(&sealed).unwrap();
+    for refused in [
+        open(history, &[0; 32], &stored.bytes),
+        open(other, &stored.name, &stored.bytes),
+        open(history, &stored_name(&without), &without),
+    ] {
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    }
 }
 
 #[test]
@@ -162,7 +176,6 @@ fn test_history_stored_file_is_an_object() {
     let array = serde_json::to_vec(&members).unwrap();
     // The type itself takes the array for the object.
     assert_eq!(parse_json::<SealedValue>(&array).unwrap(), sealed);
-    assert!(matches!(stored_epoch(&array), Err(Error::Invalid(_))));
     let opened = binding(&identity).open(kind, &keys, &stored_name(&array), &array);
     assert!(matches!(opened, Err(Error::Invalid(_))));
 }
@@ -190,13 +203,12 @@ fn test_history_stored_file_refuses_a_delete_and_a_long_one() {
     let mut padded = stored.bytes;
     padded.resize(MAX_STORED_LEN, b' ');
     let name = stored_name(&padded);
-    assert_eq!(history.open(kind, &keys, &name, &padded).unwrap(), longest);
-    assert_eq!(stored_epoch(&padded).unwrap(), 1);
+    let opened = history.open(kind, &keys, &name, &padded).unwrap();
+    assert_eq!(opened, Unsealed::Json(longest));
 
     padded.push(b' ');
     let name = stored_name(&padded);
     assert!(history.open(kind, &keys, &name, &padded).is_err());
-    assert!(stored_epoch(&padded).is_err());
 }
 
 #[test]
@@ -592,6 +604,57 @@ fn test_history_index_adds_a_file_named_twice_only_once() {
         .unwrap();
     assert_eq!(update.pages.len(), 1);
     assert_eq!(update.pages[0].files(), [file]);
+}
+
+/// Entries of one file with other keys are a writer's fault. No key of any of them is lost, also
+/// where one is in a page that stays as it is stored.
+#[test]
+fn test_history_index_lists_the_keys_of_every_entry_of_a_file() {
+    let mut keys = [10, 11, 12].map(key);
+    keys.sort_unstable();
+    let whole = ListedFile::new(key(1), &keys).unwrap();
+    let [low, middle, high] = keys.map(|key_of| ListedFile::new(key(1), [&key_of]).unwrap());
+    let update = Index::with_files(None, [&high, &low, &middle, &high], None);
+    assert_eq!(
+        update.unwrap().unwrap().pages[0].files(),
+        std::slice::from_ref(&whole)
+    );
+
+    let index = with_files(None, std::slice::from_ref(&middle));
+    let index = with_files(Some(&index), &[high.clone(), low]);
+    assert_eq!(index.pages().len(), 1);
+    assert_eq!(index.pages()[0].files(), std::slice::from_ref(&whole));
+    assert_eq!(
+        Index::with_files(Some(&index), [&high], None).unwrap(),
+        None
+    );
+
+    let index = with_files(None, &[middle, listed(2, 15_000), listed(3, 5_000)]);
+    assert_eq!(index.pages().len(), 2);
+    let more = with_files(Some(&index), std::slice::from_ref(&whole));
+    assert_eq!(more.pages()[0], index.pages()[0]);
+    assert_eq!(unite(more.files())[0], whole);
+    for key_of in &keys {
+        assert_eq!(more.files_of(key_of).count(), 1);
+    }
+    let again = Index::with_files(Some(&more), [&whole], None);
+    assert_eq!(again.unwrap(), None);
+}
+
+/// Keys that fit no more into the entry of a full page go into the next one.
+#[test]
+fn test_history_index_page_without_room_for_more_keys_stays_as_it_is() {
+    let many: Vec<_> = (0..16_500).map(key).collect();
+    let (some, rest) = many.split_at(16_000);
+    let some = ListedFile::new(key(1), some).unwrap();
+    let other = ListedFile::new(key(2), &[key(1)]).unwrap();
+    let index = with_files(None, &[some, other]);
+    assert_eq!(index.pages().len(), 1);
+    let more: Vec<_> = rest.iter().chain(&many[..1]).copied().collect();
+    let more = ListedFile::new(key(1), &more).unwrap();
+    let joined = with_files(Some(&index), &[more]);
+    assert_eq!(joined.pages()[0], index.pages()[0]);
+    assert_eq!(joined.pages()[1].files()[0].keys().len(), rest.len());
 }
 
 #[test]
