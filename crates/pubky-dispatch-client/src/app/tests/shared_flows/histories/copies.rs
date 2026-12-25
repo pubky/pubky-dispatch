@@ -87,6 +87,35 @@ async fn test_history_keeps_a_copy_that_a_later_listing_didnt_find() {
     assert_eq!(found, [Found::Values(vec![value(&["1"]), back])]);
 }
 
+/// A collection whose history the protocol can't have, with a copy of its own, holds up no copy
+/// of another one. The run says so once it has nothing left.
+#[tokio::test]
+async fn test_history_lets_a_copy_go_beside_a_collection_that_can_have_no_history() {
+    let (s, phone, tablet, _) = moved_away(&["1"], &["1"]).await;
+    let policy = Policy::new("sample-a", &["sample-a", "sample-b"]);
+    let other = Collection::new("sample.other", policy);
+    *s.protocol.collections.lock().unwrap() =
+        Some(vec![other.clone(), items(), history().collection]);
+    let mut phone = restarted(&s, phone).await;
+    let mut tablet = restarted(&s, tablet).await;
+    s.protocol.has_history.store(false, SeqCst);
+    let target = RecordTarget::new(other, b"o");
+    let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+    live.unwrap();
+    tablet.receive(None).await.unwrap();
+    phone.delete_record(&target, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    tablet.receive(None).await.unwrap();
+    let key = tablet.record_key(&target).unwrap();
+    assert!(tablet.shared_record(&key).await.unwrap().unwrap().deleted);
+    let mut run = HistoryRun::reading();
+    let (tasks, error) = failed_at(s.w.homeserver.as_ref(), &mut tablet, &mut run).await;
+    assert!(matches!(error, AppError::Refused(Refusal::Usage(_))));
+    // The root, its page and the file.
+    assert_eq!(tasks, 3);
+    assert_eq!(copy(&s, &tablet).await, None);
+}
+
 /// The same while the file is read: the copy is judged by what the app knows once it came.
 #[tokio::test]
 async fn test_history_keeps_a_copy_found_gone_again_while_its_file_was_read() {

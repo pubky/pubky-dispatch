@@ -332,7 +332,9 @@ impl Protocol for ItemsProtocol {
             .load(std::sync::atomic::Ordering::SeqCst)
             .then(|| crate::app::History {
                 record: RecordTarget::new(record, b""),
-                folder: "/priv/sample/history/".into(),
+                folder: sub_scope.map_or("/priv/sample/history/".into(), |sub| {
+                    format!("/priv/sample/history/{sub}/")
+                }),
             })
     }
 

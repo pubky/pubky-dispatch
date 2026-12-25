@@ -15,6 +15,7 @@ use pubky_dispatch_core::scopes::split;
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::{Collection, PolicyFamily};
+use super::super::send::is_local;
 use super::super::{App, AppError, SharedRecord};
 use super::files::{Closed, FileRead, Opened, READS_AT_ONCE, current, read_all};
 use super::index::{Judge, Standing, Wants, standing};
@@ -40,6 +41,8 @@ pub struct HistoryRun {
     places: Option<VecDeque<Place>>,
     /// What the run knows of the first of them.
     at: At,
+    /// What the first history that failed failed with, which the run ends with.
+    failed: Option<AppError>,
 }
 
 /// What a run knows of the history it is at.
@@ -47,7 +50,8 @@ pub struct HistoryRun {
 pub(super) struct At {
     /// What the last task is for.
     pub(super) asked: Option<Wants>,
-    /// The roots opened, by name.
+    /// The roots opened, by name, each since the last listing: an app that replaced a root has
+    /// removed it, with the pages that only it named.
     pub(super) roots: BTreeMap<[u8; 32], IndexRoot>,
     /// The names of the roots the Homeserver has, once listed.
     pub(super) listed: Option<BTreeSet<[u8; 32]>>,
@@ -58,11 +62,19 @@ pub(super) struct At {
 }
 
 impl At {
+    /// Start the listing anew: the roots are listed again, and each is read again.
+    pub(super) fn list_anew(&mut self) {
+        self.listed = None;
+        self.roots.clear();
+    }
+
     /// Whether to list the roots again, since a root or page of the listing is gone: an app that
     /// replaced a root after it has removed that root and its last page. Once in each history and
     /// run, so that a Homeserver that names other files each time can't keep a run going.
     fn list_again(&mut self) -> bool {
-        self.listed.take().is_some() && !std::mem::replace(&mut self.listed_again, true)
+        let was_listed = self.listed.is_some();
+        self.list_anew();
+        was_listed && !std::mem::replace(&mut self.listed_again, true)
     }
 }
 
@@ -225,27 +237,38 @@ impl App {
     /// }
     /// ```
     ///
-    /// With no history record at the Dispatch, and no provider lost, it is `None` at once. It also
-    /// is while the app has still to follow its identity to another service.
+    /// With no history record at the Dispatch, no index on the device and no provider lost, it is
+    /// `None` at once. It also is while the app has still to follow its identity to another
+    /// service.
     ///
     /// # Errors
     ///
-    /// A store failure, or the refusal or failure of a write at the Dispatch. Nothing is lost by
+    /// A store failure or a stopped app, at once. What goes wrong with one history, as a write
+    /// that the Dispatch refuses or fails, leaves that history as it is and the run goes on with
+    /// the next: the first such error comes instead of the `None` at the end. Nothing is lost by
     /// one: a later run goes on.
     pub async fn next_history_task(
         &mut self,
         run: &mut HistoryRun,
     ) -> Result<Option<HistoryTask>, AppError> {
         Box::pin(async move {
-            if run.out || run.ended {
+            if run.out {
                 return Ok(None);
             }
-            let next = self.next_task(run).await;
-            match &next {
-                Ok(Some(_)) => run.out = true,
-                _ => self.end(run),
+            let next = if run.ended {
+                Ok(None)
+            } else {
+                self.next_task(run).await
+            };
+            if matches!(next, Ok(Some(_))) {
+                run.out = true;
+            } else {
+                self.end(run);
             }
-            next
+            match next {
+                Ok(None) => run.failed.take().map_or(Ok(None), Err),
+                next => next,
+            }
         })
         .await
     }
@@ -257,26 +280,44 @@ impl App {
             return Ok(None);
         }
         if run.places.is_none() {
+            let failed = &mut run.failed;
             run.places = Some(match &run.index_of {
-                Some(records) => self.places_of(records).await?,
-                None => self.history_places().await?,
+                Some(records) => self.places_of(records, failed).await?,
+                None => self.history_places(failed).await?,
             });
         }
         let index_only = run.index_of.is_some();
         while let Some(place) = run.places.as_ref().and_then(VecDeque::front).cloned() {
-            match self.history_step(&place, &mut run.at, index_only).await? {
-                Step::Task(work) => {
+            match self.history_step(&place, &mut run.at, index_only).await {
+                Ok(Step::Task(work)) => {
                     return Ok(Some(HistoryTask {
                         identity: self.state.meta.identity,
                         place,
                         work,
                     }));
                 }
-                Step::Again => {}
-                Step::Done => run.leave(),
+                Ok(Step::Again) => {}
+                Ok(Step::Done) => run.leave(),
+                Err(error) => {
+                    self.set_aside(&mut run.failed, error)?;
+                    run.leave();
+                }
             }
         }
         Ok(None)
+    }
+
+    /// Keep `error`, of one history, for the end of the run, which goes on with the others.
+    ///
+    /// # Errors
+    ///
+    /// `error`, where it isn't of one history alone: the store failed, or the app has stopped.
+    fn set_aside(&self, failed: &mut Option<AppError>, error: AppError) -> Result<(), AppError> {
+        if self.reload || is_local(&error) || self.refuse_when_stopped().is_err() {
+            return Err(error);
+        }
+        failed.get_or_insert(error);
+        Ok(())
     }
 
     /// Take what came of a task, with at most one write at the Dispatch. An answer to another run,
@@ -284,8 +325,9 @@ impl App {
     ///
     /// # Errors
     ///
-    /// As [`App::next_history_task`]. A Homeserver that fails isn't one: the run ends, and the
-    /// next one goes on.
+    /// A store failure or a stopped app. What goes wrong with this one history comes at the end of
+    /// the run ([`App::next_history_task`]). A Homeserver that fails is no error: the run ends, and
+    /// the next one goes on.
     pub async fn finish_history_task(
         &mut self,
         run: &mut HistoryRun,
@@ -298,7 +340,11 @@ impl App {
                 return Ok(());
             }
             run.out = false;
-            let taken = self.take_history_answer(run, answer).await;
+            let mut taken = self.take_history_answer(run, answer).await;
+            if let Err(error) = taken {
+                taken = self.set_aside(&mut run.failed, error);
+                run.leave();
+            }
             if taken.is_err() || run.ended {
                 self.end(run);
             }
@@ -343,8 +389,12 @@ impl App {
     /// The histories this app reads: those of its collections, with each sub-scope of a family
     /// that a certificate of an own app or a history record it holds names, or that somebody waits
     /// for. After a provider loss a history of a sub-scope may have no record any more, so there
-    /// the records that belong to it count too.
-    async fn history_places(&self) -> Result<VecDeque<Place>, AppError> {
+    /// the records that belong to it count too. One that the protocol can't have is `failed` and
+    /// left out.
+    async fn history_places(
+        &self,
+        failed: &mut Option<AppError>,
+    ) -> Result<VecDeque<Place>, AppError> {
         let mut scopes: BTreeSet<String> = self
             .own_certs()
             .await?
@@ -380,8 +430,10 @@ impl App {
         }
         let mut places = BTreeMap::new();
         for member in members {
-            if let Some(place) = self.place_of(&member.name, &member.policy)? {
-                places.entry(place.key).or_insert(place);
+            match self.place_of(&member.name, &member.policy) {
+                Ok(Some(place)) => _ = places.entry(place.key).or_insert(place),
+                Ok(None) => {}
+                Err(error) => self.set_aside(failed, error)?,
             }
         }
         for (key, (place, _)) in &self.wanted_histories.0 {
@@ -393,16 +445,26 @@ impl App {
 
     /// The histories of `records`. Where a record was found gone later than the app knows its
     /// history record, and nothing else keeps it from telling, this reads that one again. A
-    /// Dispatch that doesn't answer leaves it as it is.
-    async fn places_of(&mut self, records: &[Wanted]) -> Result<VecDeque<Place>, AppError> {
+    /// Dispatch that doesn't answer leaves it as it is. A history that one of the two fails for is
+    /// `failed` and left out.
+    async fn places_of(
+        &mut self,
+        records: &[Wanted],
+        failed: &mut Option<AppError>,
+    ) -> Result<VecDeque<Place>, AppError> {
         let mut places = BTreeMap::new();
         let mut behind = BTreeMap::new();
         {
             let view = self.history_view();
             let mut judge = Judge::new(&view);
             for record in records {
-                let Some(place) = self.place_of(&record.collection, &record.policy)? else {
-                    continue;
+                let place = match self.place_of(&record.collection, &record.policy) {
+                    Ok(Some(place)) => place,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        self.set_aside(failed, error)?;
+                        continue;
+                    }
                 };
                 if judge.needs_the_record(&place, &record.collection, &record.key)? {
                     behind.insert(place.key, place.target.clone());
@@ -410,8 +472,11 @@ impl App {
                 places.entry(place.key).or_insert(place);
             }
         }
-        for history in behind.values() {
-            self.read_record_fresh(history).await?;
+        for (key, history) in &behind {
+            if let Err(error) = self.read_record_fresh(history).await {
+                self.set_aside(failed, error)?;
+                places.remove(key);
+            }
         }
         Ok(places.into_values().collect())
     }
@@ -490,12 +555,12 @@ impl App {
         if !missing.is_empty() {
             return Ok(Some(Work::Read(StoredKind::Root, missing)));
         }
-        let kept = self.kept_pages(place)?;
+        let kept = self.kept_page_names(place)?;
         let pages: BTreeSet<_> = roots
             .iter()
             .filter_map(|root| at.roots.get(root))
             .flat_map(|root| root.pages())
-            .filter(|page| !kept.contains_key(*page))
+            .filter(|page| !kept.contains(*page))
             .copied()
             .collect();
         let missing: Vec<_> = pages.into_iter().take(READS_AT_ONCE).collect();
@@ -520,7 +585,7 @@ impl App {
     }
 
     /// Read the history record from the Dispatch: whether there is another one to go on from.
-    async fn read_again(&mut self, place: &Place) -> Result<Step, AppError> {
+    async fn read_record_again(&mut self, place: &Place) -> Result<Step, AppError> {
         let before = self.history_base(place).await?;
         self.read_record(&place.target).await?;
         self.changed_since(place, &before).await
@@ -577,7 +642,7 @@ impl App {
                     self.stop(run, &place, &error);
                 } else if unread.closed.is_some() || unread.gone {
                     // Another app's index may have taken the place of the one just read.
-                    match self.read_again(&place).await? {
+                    match self.read_record_again(&place).await? {
                         Step::Done if unread.closed.is_none() && run.at.list_again() => {}
                         Step::Done => {
                             self.note_withheld(&place, run.at.asked.as_ref(), unread.closed);
@@ -601,7 +666,7 @@ impl App {
                     run.leave();
                 }
                 // Another app may have written the history record, and its root since the listing.
-                run.at.listed = None;
+                run.at.list_anew();
             }
             Outcome::Failed(error) => self.stop(run, &place, &error),
         }
