@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use pubky_dispatch_core::enc::{b64, unb64_array};
 use pubky_dispatch_core::history::{
-    Binding, HistoryFile, HistoryPointer, Index, IndexRoot, ListedFile, StoredKind,
+    Binding, HistoryFile, HistoryPointer, Index, IndexRoot, ListedFile, StoredKind, Unsealed,
 };
 use pubky_dispatch_core::keys::ScopeKeys;
 
@@ -53,6 +53,32 @@ async fn joined(s: &Setup, name: &str) -> App {
     let mut app = s.join(name).await;
     app.receive(None).await.unwrap();
     app
+}
+
+/// The JSON of a stored file of `kind`.
+fn stored_json(s: &Setup, app: &App, kind: StoredKind, name: &[u8; 32]) -> Value {
+    let identity = s.w.alice.public();
+    let binding = Binding {
+        identity: &identity,
+        record_key: &app.record_key(&history()).unwrap(),
+        read_scope: "sample-a",
+    };
+    let path = kind.path(FOLDER, name);
+    let bytes = s.w.homeserver.file(identity, &path).unwrap();
+    let opened = binding.open(kind, &app.state.scope_keys, name, &bytes);
+    let Ok(Unsealed::Json(json)) = opened else {
+        panic!("the app can't open it");
+    };
+    serde_json::from_slice(&json).unwrap()
+}
+
+/// The root that the history record `app` holds names.
+async fn named_root(app: &App) -> [u8; 32] {
+    let key = app.record_key(&history()).unwrap();
+    let record = app.shared_record(&key).await.unwrap().unwrap();
+    HistoryPointer::read(record.content.value().unwrap())
+        .unwrap()
+        .index
 }
 
 /// Put a file of `kind` at the Homeserver as an app of the identity does: its name.
