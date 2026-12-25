@@ -1,7 +1,9 @@
-//! Moving and joining while the app keeps batches that have no answer yet (Dispatch spec 10.4
-//! "Moving records").
+//! Moving and joining while the app keeps batches that have no answer yet, or may not write
+//! (Dispatch spec 10.4 "Moving records").
 
 use std::collections::BTreeSet;
+
+use pubky_dispatch_core::http::{NoticeReason, RecoveryNotice};
 
 use super::movable::movable;
 use super::moving::{
@@ -140,6 +142,31 @@ async fn test_history_moves_no_record_that_an_open_effect_writes() {
     let held = held(&s, &phone, "n1").await.unwrap();
     let expected = value(&["n1", "first", "second", "third"]);
     assert_eq!(held.content.value(), Some(expected.as_slice()));
+}
+
+/// While the service has the app recover first, there is nothing to judge, and a run asks for
+/// nothing. Once the app has followed its provider, the records move.
+#[tokio::test]
+async fn test_history_moves_nothing_while_the_app_may_not_write() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    let notice = RecoveryNotice {
+        generation: 1,
+        reason: NoticeReason::Behind,
+        permanent: false,
+    };
+    s.w.dispatch.fail_next(Fault::Error {
+        path: "/feed".into(),
+        code: ErrorCode::RecoveryRequired,
+        current: notice.to_current(),
+    });
+    assert!(phone.receive(None).await.unwrap().stopped);
+    assert!(movable(&s, &phone).await.is_empty());
+    assert_eq!(move_all(&s, &mut phone).await, 0);
+    assert!(live_at_dispatch(&s, &phone, "r0"));
+    phone.follow_provider().await.unwrap();
+    assert_eq!(movable(&s, &phone).await, RECORDS);
+    move_all(&s, &mut phone).await;
+    assert!(!live_at_dispatch(&s, &phone, "r0"));
 }
 
 /// After a provider loss the app joins the indexes though it keeps a batch about another record.
