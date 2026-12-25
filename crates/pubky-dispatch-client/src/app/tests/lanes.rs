@@ -367,6 +367,28 @@ async fn test_lanes_contact_that_moved_meanwhile_is_asked_at_its_new_dispatch() 
     }
 }
 
+/// A Dispatch that says it doesn't host the contact has the contact's `identity.json` read
+/// again: a message for one that moved goes to the new address in the same lane.
+#[tokio::test]
+async fn test_lanes_contact_no_longer_hosted_is_looked_up_again() {
+    for (answered, part) in FIRST_MESSAGE.into_iter().enumerate().skip(1) {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let old = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[old.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &old.pubky, answered).await;
+        let gone = pubky_dispatch_core::http::not_hosted_current();
+        old.dispatch.fail_next(part, ErrorCode::NotFound, gone);
+        let new = Contact::at(&s, "carol", "https://new.example");
+        finish(&mut app, &work, ask).await;
+        assert_eq!(new.dispatch.received(), ids, "{part}");
+        assert!(old.dispatch.received().is_empty(), "{part}");
+        assert_eq!(old.dispatch.routes().len(), answered, "{part}");
+        assert!(app.outbox_delivery(&ids[0]).await.unwrap().is_none());
+    }
+}
+
 /// A message sent to a contact being asked goes in the same lane, after the one before it, and
 /// needs no request of its own for what the lane has.
 #[tokio::test]
