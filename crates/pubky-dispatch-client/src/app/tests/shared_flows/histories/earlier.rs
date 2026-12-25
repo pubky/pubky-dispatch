@@ -3,11 +3,12 @@
 
 use super::*;
 use crate::app::AppBackup;
-use crate::app::tests::own_store::{Entries, put_back};
+use crate::app::tests::own_store::{Entries, entries, put_back};
 
 /// Both, of the sample app "phone" with its test keys, as that client wrote them after it read the
-/// deletes of the records `read`, `waiting` (sealed under a key it doesn't hold) and `gone` (never
-/// read live), found `unlisted` missing from a listing, and read `live`.
+/// deletes of the records `read`, `waiting` (sealed under a key it doesn't hold), `undated` (which
+/// nothing dates, under a certificate renewed since) and `gone` (never read live), found `unlisted`
+/// missing from a listing, and read `live`.
 const WRITTEN: &str = include_str!("without_histories.json");
 
 fn written() -> (Entries, AppBackup) {
@@ -21,8 +22,9 @@ fn written() -> (Entries, AppBackup) {
     (rows.collect(), backup)
 }
 
-/// Every record reads as before. What moved can't be told yet: the app read past a history record,
-/// if there was one, and owes a listing. Until then a run has nothing to do.
+/// Every record reads as before, no row of the store changes, and those of a history are absent.
+/// What moved can't be told yet: the app read past a history record, if there was one, and owes a
+/// listing. Until then a run has nothing to do.
 #[tokio::test]
 async fn test_history_opens_a_store_from_before_histories() {
     let s = with_history();
@@ -33,11 +35,19 @@ async fn test_history_opens_a_store_from_before_histories() {
     let mut app = App::load(env, s.protocol.clone(), World::config(), id)
         .await
         .unwrap();
+    let opened = entries(&store, &id);
+    for (key, value) in &rows {
+        let row = opened.iter().find(|(name, _)| name == key);
+        let name = String::from_utf8_lossy(key);
+        assert_eq!(row.map(|(_, value)| value), Some(value), "{name}");
+    }
+    assert!(app.reader().scan_raw("hist").await.unwrap().is_empty());
     for (natural, deleted, not_taken) in [
         ("live", false, false),
         ("read", true, false),
         ("unlisted", true, false),
         ("waiting", false, true),
+        ("undated", false, true),
     ] {
         let key = app.record_key(&s.target(natural)).unwrap();
         let record = app.shared_record(&key).await.unwrap().unwrap();
@@ -53,16 +63,18 @@ async fn test_history_opens_a_store_from_before_histories() {
     let gone = app.shared_record(&gone).await.unwrap().unwrap();
     assert_eq!(gone.content, RecordContent::Deleted);
     let care = app.records_needing_care(&items().name).await.unwrap();
-    assert_eq!(care.len(), 3);
+    assert_eq!(care.len(), 4);
 
-    let all = ["live", "read", "unlisted", "waiting", "gone", "never"];
+    let all = [
+        "live", "read", "unlisted", "waiting", "undated", "gone", "never",
+    ];
     for natural in all {
         assert_eq!(moved(&s, &app, natural).await, Moved::CantTell, "{natural}");
     }
     assert_eq!(background(&s, &mut app).await, 0);
     assert_eq!(app.alarm(), None);
     let care = app.records_needing_care(&items().name).await.unwrap();
-    assert_eq!(care.len(), 3, "each copy stays");
+    assert_eq!(care.len(), 4, "each copy stays");
 }
 
 /// A backup carries no records. The restored app reads them, and the history record, from the
