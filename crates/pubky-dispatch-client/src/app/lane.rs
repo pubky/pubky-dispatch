@@ -566,9 +566,10 @@ impl App {
                 }
             }
             Came::Directory(read) => {
+                // Without one, the try reads it again.
                 let directory = self.take_directory_read(&lane.to, *read).await?;
                 if let Some(trying) = &mut lane.trying {
-                    trying.directory = Some(Box::new(directory));
+                    trying.directory = directory.map(Box::new);
                 }
             }
             Came::Appended(result) => {

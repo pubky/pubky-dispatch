@@ -4306,11 +4306,8 @@ impl App {
         to: &[u8; 32],
         answer: &AppendAnswer,
     ) -> Result<(), AppError> {
-        if let Some(cached) = self.cached_directory(to).await?
-            && answer.directory_version > cached.directory_version
-        {
-            self.mark_directory_stale(to).await?;
-        }
+        self.see_directory_version(to, answer.directory_version)
+            .await?;
         // Delivered again whenever the Dispatch shows an older version (Dispatch spec 6.1), once
         // the messages to it went; a failure leaves it to the next send.
         if self.owes_identity(to).await? {

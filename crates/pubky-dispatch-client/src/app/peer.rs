@@ -365,6 +365,9 @@ pub(super) struct PeerRequests {
     met: BTreeMap<u64, u64>,
     /// The last request of each kind made of each counterparty.
     open: HashMap<([u8; 32], Asked), OpenAsk>,
+    /// The reads of counterparties' directories that are out, each by its mark, as long as the app
+    /// learnt nothing else of that directory.
+    directory_reads: Vec<([u8; 32], Weak<()>)>,
     /// Marks the requests this app value made.
     pub(super) load: Arc<()>,
     /// How each counterparty's last read ended, for as long as its copy counts, or a sender
@@ -499,6 +502,30 @@ impl WaitEnd {
 }
 
 impl PeerRequests {
+    /// `pubky`'s directory is asked for. Returns the mark of that read.
+    pub(super) fn directory_read(&mut self, pubky: &[u8; 32]) -> Arc<()> {
+        let mark = Arc::new(());
+        let reads = &mut self.directory_reads;
+        reads.retain(|(_, read)| read.strong_count() > 0);
+        reads.push((*pubky, Arc::downgrade(&mark)));
+        mark
+    }
+
+    /// Whether the app learnt nothing else of the directory since the read `mark` stands for was
+    /// asked for, so there is none newer than what it brought.
+    pub(super) fn shows_newest(&self, mark: &Arc<()>) -> bool {
+        let mut reads = self.directory_reads.iter();
+        reads.any(|(_, read)| std::ptr::eq(read.as_ptr(), Arc::as_ptr(mark)))
+    }
+
+    /// The app learnt of `pubky`'s directory: what a read that is still out brings may be older.
+    /// No later ask shares it.
+    pub(super) fn directory_learnt(&mut self, pubky: &[u8; 32]) {
+        self.directory_reads.retain(|(of, _)| of != pubky);
+        let open = &mut self.open;
+        open.retain(|(of, asked), _| of != pubky || !matches!(asked, Asked::Directory(..)));
+    }
+
     /// The entry at `seq` is met on the feed for the first time.
     pub(super) fn entry_met(&mut self, seq: u64) {
         self.met.insert(seq, self.reads);

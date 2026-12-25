@@ -668,3 +668,17 @@ async fn test_peer_lookups_directory_is_no_answer_to_a_lookup() {
         &app.continue_identity_lookup(directory).await.unwrap_err()
     ));
 }
+
+/// A directory dropped while an ask for it is out is read again: the answer to that ask isn't
+/// kept, and a later ask is another request.
+#[tokio::test]
+async fn test_peer_lookups_directory_asked_for_before_it_was_dropped_is_not_kept() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let earlier = app.ask_peer_directory(&l.bob).await.unwrap();
+    app.forget_directory(&l.bob).await.unwrap();
+    let later = app.ask_peer_directory(&l.bob).await.unwrap();
+    assert!(later != earlier);
+    app.take_peer_directory(earlier.ask().await).await.unwrap();
+    assert!(l.certificates(&app).await.is_empty());
+}
