@@ -30,9 +30,9 @@ use super::moving::NOTE_PREFIX;
 use super::{Moved, Place};
 
 /// `hist/<K>`: the root of the history whose record is `K`, and after which loss there was none.
-const INDEX_PREFIX: &str = "hist/";
+pub(super) const INDEX_PREFIX: &str = "hist/";
 /// `histp/<K>/<page>`: an index page the app opened, by its name.
-const PAGE_PREFIX: &str = "histp/";
+pub(super) const PAGE_PREFIX: &str = "histp/";
 
 /// What a restore in place leaves of every history: what the device has opened of the index, and
 /// what it wrote for a move. No backup knows of either.
@@ -63,6 +63,12 @@ struct KeptRoot {
     #[serde(with = "serde_b64")]
     name: [u8; 32],
     json: String,
+}
+
+impl KeptRoot {
+    fn read(&self) -> Result<IndexRoot, AppError> {
+        IndexRoot::read(self.json.as_bytes()).map_err(|_| store_corrupt())
+    }
 }
 
 /// What the app can say of a history now.
@@ -349,11 +355,27 @@ fn pages(
 ) -> Result<BTreeMap<[u8; 32], IndexPage>, AppError> {
     let mut pages = BTreeMap::new();
     for (rest, value) in cx.committed_under(&page_prefix(place))? {
-        let page: String = decode(&value)?;
-        let page = IndexPage::read(page.as_bytes()).map_err(|_| store_corrupt())?;
-        pages.insert(page_name(&rest)?, page);
+        pages.insert(page_name(&rest)?, read_page(&value)?);
     }
     Ok(pages)
+}
+
+/// The page in a row's `value`.
+fn read_page(value: &[u8]) -> Result<IndexPage, AppError> {
+    let page: String = decode(value)?;
+    IndexPage::read(page.as_bytes()).map_err(|_| store_corrupt())
+}
+
+/// Whether `value` reads as the row `hist/<K>` it is under.
+pub(super) fn is_index_row(_: &str, value: &[u8]) -> bool {
+    decode::<IndexRow>(value).is_ok_and(|row| row.root.is_none_or(|root| root.read().is_ok()))
+}
+
+/// Whether `value` reads as the row `histp/<K>/<page>` it is under, `rest` being its key after the
+/// prefix.
+pub(super) fn is_page_row(rest: &str, value: &[u8]) -> bool {
+    let name = rest.rsplit('/').next().unwrap_or_default();
+    page_name(name.as_bytes()).is_ok() && read_page(value).is_ok()
 }
 
 /// The names alone of the pages the device keeps of the history `K`: reading what is in them
@@ -464,7 +486,7 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
     let Some(root) = row.root.filter(|root| root.name == name) else {
         return Ok(Standing::Behind(name));
     };
-    let root = IndexRoot::read(root.json.as_bytes()).map_err(|_| store_corrupt())?;
+    let root = root.read()?;
     let mut kept = pages(cx, place)?;
     let named: Option<Vec<IndexPage>> = root.pages().iter().map(|name| kept.remove(name)).collect();
     let Some(named) = named else {
@@ -769,8 +791,7 @@ impl App {
         let Some(root) = index_row(&self.history_view(), place)?.root else {
             return Ok(None);
         };
-        let read = IndexRoot::read(root.json.as_bytes()).map_err(|_| store_corrupt())?;
-        Ok(Some((root.name, read)))
+        Ok(Some((root.name, root.read()?)))
     }
 
     /// The names of `place`'s pages the device keeps.
