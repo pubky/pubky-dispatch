@@ -565,14 +565,15 @@ async fn test_turns_call_that_holds_the_app_keeps_nobody_from_giving_way() {
 }
 
 /// Another driver has all places but one, for people whose Homeservers never answer, and one more
-/// person who writes waits. A call that sends with the app held has the last place, for two
-/// contacts whose Dispatches take longer than a turn for each answer. Nobody else can start
-/// before the call ended, so none of its requests is given up, and the second contact comes after
-/// the first.
+/// person who writes waits. A call that sends with the app held has the last place, for first
+/// messages to two people whose Dispatches take longer than a turn for each answer. Nobody else
+/// can start before the call ended, so none of its requests is given up, and the second comes
+/// once the first has its message.
 #[tokio::test]
 async fn test_turns_call_that_holds_the_app_gives_up_none_of_its_requests() {
     const ANSWER_MS: u64 = 3_000;
-    let (s, mut app, latent, contacts) = known_contacts(2).await;
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let contacts = ["first", "second"].map(|name| Contact::new(&s, name));
     let senders = silent_senders(&s, &latent, PEERS_ASKED_AT_ONCE - 1);
     for sender in &senders {
         app.keep_peer(&sender.pubky()).await.unwrap();
@@ -592,7 +593,6 @@ async fn test_turns_call_that_holds_the_app_gives_up_none_of_its_requests() {
         );
         for contact in &contacts {
             contact.silent.slow_ms.store(ANSWER_MS, Ordering::SeqCst);
-            contact.silent.paths.lock().unwrap().clear();
         }
         let ids = queue_to(&s, &mut app, &to(&contacts)).await;
         let began_ms = s.w.clock.now_ms();
@@ -602,8 +602,7 @@ async fn test_turns_call_that_holds_the_app_gives_up_none_of_its_requests() {
                 for _ in 0..100 {
                     tokio::task::yield_now().await;
                 }
-                // Each has one message from longer ago.
-                let first_has_it = contacts[0].dispatch.received().len() == 2;
+                let first_has_it = contacts[0].dispatch.received().len() == 1;
                 assert!(first_has_it || asked(&contacts[1]) == 0, "it gave way");
                 s.w.clock.advance_ms(TICK_MS);
             }
@@ -621,12 +620,13 @@ async fn test_turns_call_that_holds_the_app_gives_up_none_of_its_requests() {
     let Either::Right((took_ms, _)) = select(driving, calling).await else {
         panic!("the Homeservers gave no answer");
     };
-    let asked = u64::try_from(asked(&contacts[0]) + asked(&contacts[1])).unwrap();
-    assert_eq!(took_ms, asked * ANSWER_MS);
+    let asked = asked(&contacts[0]) + asked(&contacts[1]);
+    assert!(asked > 2, "each is asked more than once");
+    assert_eq!(took_ms, u64::try_from(asked).unwrap() * ANSWER_MS);
     assert!(
         contacts
             .iter()
-            .all(|contact| contact.dispatch.received().len() == 2)
+            .all(|contact| contact.dispatch.received().len() == 1)
     );
 }
 
