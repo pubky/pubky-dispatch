@@ -66,7 +66,9 @@ fn pages(
             .ok()
             .and_then(|rest| unb64_array(rest).ok())
             .ok_or_else(store_corrupt)?;
-        pages.insert(name, decode(&value)?);
+        let page: String = decode(&value)?;
+        let page = IndexPage::read(page.as_bytes()).map_err(|_| store_corrupt())?;
+        pages.insert(name, page);
     }
     Ok(pages)
 }
@@ -135,6 +137,7 @@ impl App {
         pages: Vec<([u8; 32], IndexPage)>,
     ) -> Result<(), AppError> {
         for (name, page) in pages {
+            let page = String::from_utf8(page.to_json()?).map_err(|_| store_corrupt())?;
             let mut tx = self.tx()?;
             tx.put(&format!("{}{}", page_prefix(place), b64(&name)), &page)?;
             self.commit(tx).await?;
