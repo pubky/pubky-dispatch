@@ -541,6 +541,7 @@ impl App {
                 self.next_wait = super::wait::NextWait::Later;
             }
             self.read_done_ms = Some(self.now());
+            self.forget_told_absences();
             report.senders_awaited = self.senders_awaited();
             report.events = self.take_events();
             Ok(report)

@@ -10,8 +10,8 @@ use pubky_dispatch_core::sealed::RecordValue;
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::RecordAnswer;
-use super::super::{App, AppError};
-use super::files::{READS_AT_ONCE, current, read_all};
+use super::super::{App, AppError, Refusal};
+use super::files::{Closed, Opened, READS_AT_ONCE, current, read_all};
 use super::index::pointer;
 use super::run::{At, HistoryBase, Outcome, Step, Work};
 use super::{HistoryHomeserver, Place};
@@ -85,47 +85,64 @@ impl App {
     /// After a provider loss, name the files of every root the Homeserver has in one index: an
     /// app may have written one that the history record, brought back by another app's upload,
     /// doesn't name. Any of them that can't be read leaves the history as it is, or its files
-    /// would read as if they had never been written.
+    /// would read as if they had never been written. So does a key the app has yet to get: without
+    /// the one of the current data epoch it can write neither an index nor the history record.
     pub(super) async fn join_indexes(
         &mut self,
         place: &Place,
         at: &mut At,
     ) -> Result<Step, AppError> {
+        let epoch = self.state.own_doc.data_epoch();
+        let keys = &self.state.scope_keys;
+        if keys.get(epoch, place.read_scope()).is_none() {
+            return Ok(Step::Done);
+        }
+        let over = self.history_base(place).await?;
+        // An app that may not write the history record leaves the joining to one that may, if the
+        // identity has one. Without a history record it looks for a root first.
+        let policy = &place.target.collection.policy;
+        let held = self.held_record(&place.key).await?;
+        let version = held.map_or(RecordVersion::NONE, |held| {
+            held.base(&place.key, &self.state).0
+        });
+        let may_write = policy.allows_write(version, false, &self.state.cert);
+        if over.is_some() && !may_write {
+            self.note_withheld(place, at.asked.as_ref(), None);
+            return Ok(Step::Done);
+        }
+        // This app writes over the history record, so the roots it names count however far the
+        // app goes by it: no listing may show them.
+        let mut named = Vec::new();
+        if let Some((record, current)) = &over {
+            named.extend(pointer(record).map(|pointer| pointer.index));
+            if record.flagged || record.not_taken {
+                match self.refused_root(place, *current, at).await? {
+                    Opened::File(refused) => named.extend(refused),
+                    Opened::Closed(why) => {
+                        self.note_withheld(place, at.asked.as_ref(), Some(why));
+                        return Ok(Step::Done);
+                    }
+                    Opened::Gone => return Ok(Step::Done),
+                }
+            }
+        }
         let Some(listed) = &at.listed else {
             return Ok(Step::Task(Work::List));
         };
-        // This app writes over the history record, so the roots it names count however far the
-        // app goes by it: no listing may show them.
         let mut roots = listed.clone();
-        let over = self.history_base(place).await?;
-        if let Some((record, current)) = &over {
-            roots.extend(pointer(record).map(|pointer| pointer.index));
-            if record.flagged || record.not_taken {
-                let Some(refused) = self.refused_root(place, *current, at).await? else {
-                    return Ok(Step::Done);
-                };
-                roots.extend(refused);
-            }
+        roots.extend(named);
+        if roots.is_empty()
+            && over.is_none()
+            && !self.knows_an_index(place)?
+            && let Some(lost) = self.state.own_doc.body().recovery_from
+        {
+            self.keep_no_root(place, lost).await?;
+            return Ok(Step::Again);
         }
-        if roots.is_empty() {
-            if over.is_none()
-                && let Some(lost) = self.state.own_doc.body().recovery_from
-            {
-                self.keep_no_root(place, lost).await?;
-                return Ok(Step::Again);
-            }
-            // The app can't go by the history record, and there is no root to write another from.
-            self.note_withheld(place, None);
-            return Ok(Step::Done);
-        }
-        // An app that may not write the history record leaves the joining to one that may, if the
-        // identity has one.
-        let policy = &place.target.collection.policy;
-        let version = over
-            .as_ref()
-            .map_or(RecordVersion::NONE, |(record, _)| record.version);
-        if !policy.allows_write(version, false, &self.state.cert) {
-            self.note_withheld(place, None);
+        // The app has no root to write another from, though it can't go by the history record or
+        // has read an index before, or it may not write one.
+        if roots.is_empty() || !may_write {
+            self.note_withheld(place, at.asked.as_ref(), None);
             return Ok(Step::Done);
         }
         if let Some(work) = self.unread(place, &roots, at)? {
@@ -150,46 +167,71 @@ impl App {
         let pages = root.pages().iter().filter_map(|page| kept.get(page));
         let base = Index::new(root.clone(), pages.cloned().collect())?;
         let files = kept.values().flat_map(IndexPage::files);
-        match self.new_index(place, over.clone(), Some(&base), files, lost_before)? {
-            Some(new) => Ok(Step::Task(Work::Write(Box::new(new)))),
-            None => self.name_index(place, over, *first, root).await,
+        match self.new_index(place, over.clone(), &base, files, lost_before) {
+            // One root has no room for all of their pages.
+            Err(AppError::InvalidData(_)) => {
+                self.note_withheld(place, at.asked.as_ref(), None);
+                Ok(Step::Done)
+            }
+            Err(error) => Err(error),
+            Ok(Some(new)) => Ok(Step::Task(Work::Write(Box::new(new)))),
+            Ok(None) => {
+                let step = self.name_index(place, over, *first, root).await?;
+                // As after the write of a new index.
+                at.listed = None;
+                Ok(step)
+            }
         }
     }
 
     /// The root that `current` names, the Dispatch's write of the history record that this app
-    /// doesn't take: `Some(None)` where its value says none. `None` where the app can't read it
-    /// now, or not at all, for its later version or a key the app lacks: nothing goes over it.
+    /// doesn't take: `File(None)` where its value says none. Nothing goes over one the app can't
+    /// read ([`Opened::Closed`]), nor over one the Dispatch doesn't show now as this very write
+    /// ([`Opened::Gone`]): a later run asks again.
     async fn refused_root(
         &mut self,
         place: &Place,
         current: ApplicationRef,
         at: &mut At,
-    ) -> Result<Option<Option<[u8; 32]>>, AppError> {
+    ) -> Result<Opened<Option<[u8; 32]>>, AppError> {
         if let Some((_, root)) = at.refused.filter(|(write, _)| *write == current) {
-            return Ok(Some(root));
+            return Ok(Opened::File(root));
         }
-        let RecordAnswer::View(answer) = self.record_answer(&place.key, [None, None]).await? else {
-            return Ok(None);
+        let collection = &place.target.collection;
+        let uploads = self.record_uploads(&place.key, collection).await?;
+        let RecordAnswer::View(answer) = self.record_answer(&place.key, uploads).await? else {
+            return Ok(Opened::Gone);
         };
+        let shown = &answer.view;
+        let is_current =
+            answer.covers_uploads && shown.key == place.key && shown.revision == current;
+        let Some(op) = SignedOp::peek(&shown.op).ok().filter(|_| is_current) else {
+            return Ok(Opened::Gone);
+        };
+        let OpKind::RecordPut(put) = &op.body().kind else {
+            return Ok(Opened::Gone);
+        };
+        if put.key != place.key || op.item_hash()? != current.item_hash {
+            return Ok(Opened::Gone);
+        }
+        let (sealed, keys) = (&put.value_sealed, &self.state.scope_keys);
         let mut root = None;
-        if let Ok(op) = SignedOp::peek(&answer.view.op)
-            && let OpKind::RecordPut(put) = &op.body().kind
-        {
-            let (sealed, keys) = (&put.value_sealed, &self.state.scope_keys);
+        // A value sealed for another scope isn't the history record's.
+        if sealed.scope == place.read_scope() {
             if keys.get(sealed.data_epoch, &sealed.scope).is_none() {
-                return Ok(None);
+                return Ok(Opened::Closed(Closed::Key(sealed.data_epoch)));
             }
             let value = sealed.open_with(keys, &self.state.meta.identity, &place.key);
             if let Ok(RecordValue::Json(json)) = value {
                 root = match HistoryPointer::read(&json) {
                     Ok(pointer) => Some(pointer.index),
-                    Err(Error::LaterVersion(_)) => return Ok(None),
+                    Err(Error::LaterVersion(_)) => return Ok(Opened::Closed(Closed::Version)),
                     Err(_) => None,
                 };
             }
         }
         at.refused = Some((current, root));
-        Ok(Some(root))
+        Ok(Opened::File(root))
     }
 
     /// The index of `index` and `files`, sealed, for a history record written over `base`. `None`
@@ -198,11 +240,11 @@ impl App {
         &self,
         place: &Place,
         base: HistoryBase,
-        index: Option<&Index>,
+        index: &Index,
         files: impl IntoIterator<Item = &'a ListedFile>,
         lost_before: Option<u64>,
     ) -> Result<Option<NewIndex>, AppError> {
-        let Some(update) = Index::with_files(index, files, lost_before)? else {
+        let Some(update) = Index::with_files(Some(index), files, lost_before)? else {
             return Ok(None);
         };
         let mut pages = Vec::with_capacity(update.pages.len());
@@ -264,6 +306,9 @@ impl App {
             Err(error) if error.code() == Some(ErrorCode::Conflict) => {
                 self.changed_since(place, &base).await
             }
+            // Such as for a key that a change of the data epoch leaves the app without: a later
+            // run goes on, and this one with the other histories.
+            Err(AppError::Refused(Refusal::NotNow(_))) => Ok(Step::Done),
             Err(error) => Err(error),
         }
     }

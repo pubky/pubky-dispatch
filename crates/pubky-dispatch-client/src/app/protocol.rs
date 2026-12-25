@@ -1481,7 +1481,8 @@ pub trait Protocol: Send + Sync {
 
     /// The history the records of `collection` under `policy` belong to (Dispatch spec 10.4),
     /// asked with a history record's own collection and policy too. `None`, the default, for
-    /// records without one. Always the same answer for the same input. With a history:
+    /// records without one, as a history record itself is. Always the same answer for the same
+    /// input. With a history:
     /// - a record's delete, or its absence at the Dispatch, leaves the app its last copy, which
     ///   reads as [`super::SharedRecord::deleted`] and names nobody, whichever app deleted it;
     /// - a local delete is refused as [`super::Refusal::Usage`];

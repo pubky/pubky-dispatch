@@ -2144,9 +2144,21 @@ impl App {
         self.end_record_lifetime(key, &collection, copy.version, &mut tx)?;
         self.set_care(&key, &copy.collection, false, &mut tx)
             .await?;
+        // Without its row, only this says that a listing before showed a record that is gone.
+        if let Some(gone) = self
+            .held_record(&key)
+            .await?
+            .and_then(|held| held.gone_at())
+        {
+            let id = collection.id(&self.identity(), &self.state.naming);
+            let absent = inventory::Member::Absent;
+            self.observe_member(&id, &key, gone, absent, &mut tx)
+                .await?;
+        }
         let index = collection_prefix(&self.collection_id(&copy.collection));
         tx.delete(&format!("{index}{}", b64(&key)))?;
         tx.delete(&record_key_of(&key))?;
+        tx.delete_prefix(&flag_prefix(&key))?;
         self.commit(tx).await
     }
 
@@ -2202,6 +2214,7 @@ impl App {
             RecordAnswer::Absent(head)
                 if self.state.cert.holds_scope(&collection.policy.read_scope) =>
             {
+                self.note_absence(*key, head);
                 return Ok((Fetched::Absent(head), None));
             }
             RecordAnswer::Absent(_) | RecordAnswer::Inconclusive => {
@@ -2438,7 +2451,7 @@ impl App {
         Ok(self.upload_for_collection(collection, self.reader().get::<ListDue>(LIST_DUE).await?))
     }
 
-    async fn record_uploads(
+    pub(super) async fn record_uploads(
         &self,
         key: &[u8; 32],
         collection: &Collection,
@@ -2934,6 +2947,7 @@ impl App {
             if !tx.is_empty() {
                 self.commit(tx).await?;
             }
+            self.note_listing(&collection.name, position(page.head.generation, page.seq));
             match next {
                 Some(next) => after = Some(next),
                 None => return Ok(Listed::Done(listed)),
@@ -6309,18 +6323,40 @@ pub(crate) fn refuse_unmarkable(
     value: &[u8],
     seen: Option<&[u8]>,
 ) -> Result<(), AppError> {
+    // A write of the app's own begins its mark anew ([`super::Protocol::record_seen`]).
+    record_mark(protocol, state, key, collection, value, (seen, None)).map(|_| ())
+}
+
+/// The protocol's mark of the record at `key` once the app has seen `value` there, `None` where
+/// it keeps none. It goes on from the marks given: the first for a collection that qualifies its
+/// marks, the second for any other.
+///
+/// # Errors
+///
+/// [`Refusal::Usage`] for a value the protocol refuses at this key or after that mark, and for a
+/// mark over the client limit.
+pub(super) fn record_mark(
+    protocol: &super::ProtocolSet,
+    state: &super::AppState,
+    key: [u8; 32],
+    collection: &Collection,
+    value: &[u8],
+    (qualified_from, ordinary_from): (Option<&[u8]>, Option<&[u8]>),
+) -> Result<Option<Vec<u8>>, AppError> {
     let input = super::RecordMarkContext {
         key,
         collection,
         identity: state.meta.identity,
         naming: &state.naming,
     };
-    let qualified = protocol
-        .of_collection(&collection.name)
-        .and_then(|owner| owner.protocol.qualify_record_mark(&input, seen, value));
+    let qualified = protocol.of_collection(&collection.name).and_then(|owner| {
+        owner
+            .protocol
+            .qualify_record_mark(&input, qualified_from, value)
+    });
     let mark = match qualified {
         Some(result) => Some(result.map_err(Refusal::Usage)?),
-        None => protocol.record_seen(&collection.name, None, Some(value)),
+        None => protocol.record_seen(&collection.name, ordinary_from, Some(value)),
     };
     match mark {
         Some(mark) if mark.len() > MAX_SEEN_MARK_BYTES => Err(Refusal::Usage(format!(
@@ -6328,7 +6364,7 @@ pub(crate) fn refuse_unmarkable(
             mark.len()
         ))
         .into()),
-        _ => Ok(()),
+        mark => Ok(mark),
     }
 }
 

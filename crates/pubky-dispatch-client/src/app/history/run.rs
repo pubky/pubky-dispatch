@@ -16,8 +16,8 @@ use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::{Collection, PolicyFamily};
 use super::super::{App, AppError, SharedRecord};
-use super::files::{FileRead, Opened, READS_AT_ONCE, current, read_all};
-use super::index::{Standing, standing};
+use super::files::{Closed, FileRead, Opened, READS_AT_ONCE, current, read_all};
+use super::index::{Judge, Standing, Wants, standing};
 use super::join::{NewIndex, list, write};
 use super::{HistoryHomeserver, Place, Wanted};
 use crate::error::TransportError;
@@ -45,8 +45,8 @@ pub struct HistoryRun {
 /// What a run knows of the history it is at.
 #[derive(Default)]
 pub(super) struct At {
-    /// The root whose index the last task is for, `None` where it is for every root.
-    asked: Option<[u8; 32]>,
+    /// What the last task is for.
+    pub(super) asked: Option<Wants>,
     /// The roots opened, by name.
     pub(super) roots: BTreeMap<[u8; 32], IndexRoot>,
     /// The names of the roots the Homeserver has, once listed.
@@ -69,12 +69,20 @@ impl At {
 impl HistoryRun {
     /// A run that keeps the index on the device current, joins what a provider loss took apart
     /// and lets copies go. It moves no record.
+    ///
+    /// What the Homeserver answered for and didn't give, or gave in a form this app can't read
+    /// yet, it doesn't ask for again, so an idle app has nothing to do. It does after a restart,
+    /// for another index or write of the history record, under a new certificate, once the key it
+    /// lacked is there, or after a run of [`HistoryRun::index_of`] that found the indexes not
+    /// joined.
     pub fn reading() -> Self {
         Self::default()
     }
 
     /// A run for records somebody waits for: it reads the current index of their histories where
-    /// the device hasn't all of it, and does nothing else. Any other reason why
+    /// the device hasn't all of it, whatever came of it before. Where the app found a record gone
+    /// by a read ahead of the feed, it first reads the history record from the Dispatch, which may
+    /// be from before the move otherwise. It does nothing else: any other reason why
     /// [`App::moved`] can't tell ends it at once. It may run beside another run.
     pub fn index_of(records: &[Wanted]) -> Self {
         Self {
@@ -89,6 +97,34 @@ impl HistoryRun {
         if let Some(places) = &mut self.places {
             places.pop_front();
         }
+    }
+}
+
+/// The histories somebody waits for whose indexes have to be joined first, by their record's key:
+/// after a provider loss, nothing the app holds may name one of a sub-scope. Each with whether
+/// background work is still to ask the Homeserver for it, whatever that answered before. In memory
+/// only.
+#[derive(Clone, Debug, Default)]
+pub(in crate::app) struct WantedHistories(BTreeMap<[u8; 32], (Place, bool)>);
+
+impl WantedHistories {
+    fn want(&mut self, place: &Place) {
+        self.0.insert(place.key, (place.clone(), true));
+    }
+
+    fn is_asked(&self, place: &Place) -> bool {
+        self.0.get(&place.key).is_some_and(|(_, ask)| *ask)
+    }
+
+    /// The Homeserver answered.
+    pub(super) fn answered(&mut self, place: &Place) {
+        if let Some((_, ask)) = self.0.get_mut(&place.key) {
+            *ask = false;
+        }
+    }
+
+    pub(super) fn remove(&mut self, place: &Place) {
+        self.0.remove(&place.key);
     }
 }
 
@@ -163,9 +199,8 @@ impl HistoryTask {
 struct Unread {
     /// Whether one isn't there, or is another file than its name says.
     gone: bool,
-    /// Whether one is there that this app can't read: of a later version, or sealed under a key it
-    /// lacks.
-    closed: bool,
+    /// Why the app can't read one that is there.
+    closed: Option<Closed>,
 }
 
 /// What a step of a run came to.
@@ -190,7 +225,8 @@ impl App {
     /// }
     /// ```
     ///
-    /// With no history record at the Dispatch, and no provider lost, it is `None` at once.
+    /// With no history record at the Dispatch, and no provider lost, it is `None` at once. It also
+    /// is while the app has still to follow its identity to another service.
     ///
     /// # Errors
     ///
@@ -201,48 +237,50 @@ impl App {
         run: &mut HistoryRun,
     ) -> Result<Option<HistoryTask>, AppError> {
         Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            if run.out || run.ended || !self.begins(run) {
+            if run.out || run.ended {
                 return Ok(None);
             }
-            if run.places.is_none() {
-                run.places = Some(match &run.index_of {
-                    Some(records) => self.places_of(records)?,
-                    None => self.history_places().await?,
-                });
+            let next = self.next_task(run).await;
+            match &next {
+                Ok(Some(_)) => run.out = true,
+                _ => self.end(run),
             }
-            while let Some(place) = run
-                .places
-                .as_ref()
-                .and_then(|places| places.front())
-                .cloned()
-            {
-                let index_only = run.index_of.is_some();
-                match self.history_step(&place, &mut run.at, index_only).await {
-                    Ok(Step::Task(work)) => {
-                        run.out = true;
-                        return Ok(Some(HistoryTask {
-                            identity: self.state.meta.identity,
-                            place,
-                            work,
-                        }));
-                    }
-                    Ok(Step::Again) => {}
-                    Ok(Step::Done) => run.leave(),
-                    Err(error) => {
-                        self.end(run);
-                        return Err(error);
-                    }
-                }
-            }
-            self.end(run);
-            Ok(None)
+            next
         })
         .await
     }
 
-    /// Take what came of a task, with at most one write at the Dispatch.
+    async fn next_task(&mut self, run: &mut HistoryRun) -> Result<Option<HistoryTask>, AppError> {
+        self.ready_local().await?;
+        self.refuse_when_stopped()?;
+        if self.not_current_here().is_some() || !self.begins(run) {
+            return Ok(None);
+        }
+        if run.places.is_none() {
+            run.places = Some(match &run.index_of {
+                Some(records) => self.places_of(records).await?,
+                None => self.history_places().await?,
+            });
+        }
+        let index_only = run.index_of.is_some();
+        while let Some(place) = run.places.as_ref().and_then(VecDeque::front).cloned() {
+            match self.history_step(&place, &mut run.at, index_only).await? {
+                Step::Task(work) => {
+                    return Ok(Some(HistoryTask {
+                        identity: self.state.meta.identity,
+                        place,
+                        work,
+                    }));
+                }
+                Step::Again => {}
+                Step::Done => run.leave(),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Take what came of a task, with at most one write at the Dispatch. An answer to another run,
+    /// or for another app, changes nothing.
     ///
     /// # Errors
     ///
@@ -254,11 +292,12 @@ impl App {
         answer: HistoryAnswer,
     ) -> Result<(), AppError> {
         Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            if !std::mem::take(&mut run.out) || !self.begins(run) {
+            let place = run.places.as_ref().and_then(VecDeque::front);
+            let is_asked = place.is_some_and(|place| place.key == answer.place.key);
+            if !run.out || !is_asked || !self.is_under_way(run) {
                 return Ok(());
             }
+            run.out = false;
             let taken = self.take_history_answer(run, answer).await;
             if taken.is_err() || run.ended {
                 self.end(run);
@@ -271,9 +310,18 @@ impl App {
     /// End `run`, so that the next one may begin.
     fn end(&mut self, run: &mut HistoryRun) {
         run.ended = true;
-        if run.index_of.is_none() {
+        if self.is_the_one_run(run) {
             self.history_run = Weak::new();
         }
+    }
+
+    fn is_the_one_run(&self, run: &HistoryRun) -> bool {
+        Weak::ptr_eq(&self.history_run, &Arc::downgrade(&run.alive))
+    }
+
+    /// Whether `run` began here ([`App::begins`]) and hasn't ended.
+    fn is_under_way(&self, run: &HistoryRun) -> bool {
+        !run.ended && (run.index_of.is_some() || self.is_the_one_run(run))
     }
 
     /// Whether `run` may go on: it is this app's one run now, since it began or no other that did
@@ -293,11 +341,11 @@ impl App {
     }
 
     /// The histories this app reads: those of its collections, with each sub-scope of a family
-    /// that a certificate of an own app or a record it holds names. After a provider loss a
-    /// history of a sub-scope may have no record any more, so there the records that belong to it
-    /// count too.
+    /// that a certificate of an own app or a history record it holds names, or that somebody waits
+    /// for. After a provider loss a history of a sub-scope may have no record any more, so there
+    /// the records that belong to it count too.
     async fn history_places(&self) -> Result<VecDeque<Place>, AppError> {
-        let scopes: BTreeSet<String> = self
+        let mut scopes: BTreeSet<String> = self
             .own_certs()
             .await?
             .iter()
@@ -306,21 +354,23 @@ impl App {
             .collect();
         let histories = self.protocols.history_collections();
         let lost = self.state.own_doc.body().recovery_from.is_some();
+        let collections = self.protocols.collections();
+        for collection in &collections {
+            if collection.family == PolicyFamily::SubScopes
+                && (lost || histories.contains(&collection.name))
+            {
+                let records = self.records_of(&collection.name).await?;
+                scopes.extend(records.into_iter().map(|record| record.policy.read_scope));
+            }
+        }
         let mut members = Vec::new();
-        for collection in self.protocols.collections() {
+        for collection in collections {
             for scope in &scopes {
                 if let Some((name, Some(sub))) = split(scope)
                     && name == collection.policy.read_scope
                     && let Ok(member) = collection.sub_scope(sub)
                 {
                     members.push(member);
-                }
-            }
-            if collection.family == PolicyFamily::SubScopes
-                && (lost || histories.contains(&collection.name))
-            {
-                for record in self.records_of(&collection.name).await? {
-                    members.push(Collection::new(&collection.name, record.policy));
                 }
             }
             for record in self.records_needing_care(&collection.name).await? {
@@ -330,22 +380,38 @@ impl App {
         }
         let mut places = BTreeMap::new();
         for member in members {
-            if let Some(place) = self.place_of(&member.name, &member.policy)?
-                && self.state.cert.holds_scope(place.read_scope())
-            {
+            if let Some(place) = self.place_of(&member.name, &member.policy)? {
                 places.entry(place.key).or_insert(place);
             }
         }
+        for (key, (place, _)) in &self.wanted_histories.0 {
+            places.entry(*key).or_insert_with(|| place.clone());
+        }
+        places.retain(|_, place| self.state.cert.holds_scope(place.read_scope()));
         Ok(places.into_values().collect())
     }
 
-    /// The histories of `records`.
-    fn places_of(&self, records: &[Wanted]) -> Result<VecDeque<Place>, AppError> {
+    /// The histories of `records`. Where a record was found gone later than the app knows its
+    /// history record, and nothing else keeps it from telling, this reads that one again. A
+    /// Dispatch that doesn't answer leaves it as it is.
+    async fn places_of(&mut self, records: &[Wanted]) -> Result<VecDeque<Place>, AppError> {
         let mut places = BTreeMap::new();
-        for record in records {
-            if let Some(place) = self.place_of(&record.collection, &record.policy)? {
+        let mut behind = BTreeMap::new();
+        {
+            let view = self.history_view();
+            let mut judge = Judge::new(&view);
+            for record in records {
+                let Some(place) = self.place_of(&record.collection, &record.policy)? else {
+                    continue;
+                };
+                if judge.needs_the_record(&place, &record.collection, &record.key)? {
+                    behind.insert(place.key, place.target.clone());
+                }
                 places.entry(place.key).or_insert(place);
             }
+        }
+        for history in behind.values() {
+            self.read_record_fresh(history).await?;
         }
         Ok(places.into_values().collect())
     }
@@ -366,17 +432,28 @@ impl App {
         at: &mut At,
         index_only: bool,
     ) -> Result<Step, AppError> {
-        let (standing, _) = standing(&self.history_view(), place)?;
+        let (standing, known) = standing(&self.history_view(), place)?;
         if matches!(standing, Standing::None | Standing::Whole(_)) {
             self.note_given(place);
         }
         at.asked = standing.wants();
+        if let Some(wants) = &at.asked
+            && !index_only
+            && !self.wanted_histories.is_asked(place)
+            && self.is_withheld(place, wants)
+        {
+            return Ok(Step::Done);
+        }
         match standing {
-            Standing::None | Standing::Unreadable => Ok(Step::Done),
+            Standing::None | Standing::Left | Standing::Unreadable => Ok(Step::Done),
             Standing::Behind(root) => self.read_index(place, root, at).await,
-            _ if index_only => Ok(Step::Done),
-            Standing::Unjoined => self.join_indexes(place, at).await,
-            Standing::Whole(index) => self.compare_copies(place, &index).await,
+            Standing::Unjoined { .. } if index_only => {
+                self.wanted_histories.want(place);
+                Ok(Step::Done)
+            }
+            Standing::Whole(_) if index_only => Ok(Step::Done),
+            Standing::Unjoined { .. } => self.join_indexes(place, at).await,
+            Standing::Whole(index) => self.compare_copies(place, &index, known).await,
         }
     }
 
@@ -454,13 +531,20 @@ impl App {
         run: &mut HistoryRun,
         answer: HistoryAnswer,
     ) -> Result<(), AppError> {
+        self.ready_local().await?;
+        self.refuse_when_stopped()?;
+        // Nothing goes to a service the identity has left.
+        if self.not_current_here().is_some() {
+            run.ended = true;
+            return Ok(());
+        }
         let HistoryAnswer { place, outcome } = answer;
         match outcome {
             // A name that doesn't read may stand for a root, so the listing says nothing.
             Outcome::Listed(names) => match names.iter().map(|name| unb64_array(name)).collect() {
                 Ok(names) => run.at.listed = Some(names),
                 Err(_) => {
-                    self.note_withheld(&place, run.at.asked);
+                    self.note_withheld(&place, run.at.asked.as_ref(), None);
                     run.leave();
                 }
             },
@@ -470,11 +554,19 @@ impl App {
                 for (name, bytes) in files {
                     match bytes {
                         Ok(bytes) => opened.push((name, bytes)),
-                        Err(error) => failed = Some(error),
+                        // A history file the app can't have accounts for no copy.
+                        Err(error) if kind == StoredKind::File && is_refusal(&error) => {
+                            opened.push((name, None));
+                        }
+                        // One that passes says that the others may come yet, too.
+                        Err(error) => {
+                            if failed.as_ref().is_none_or(is_refusal) {
+                                failed = Some(error);
+                            }
+                        }
                     }
                 }
                 let unread = if kind == StoredKind::File {
-                    // A file that can't be read leaves its copies, and the others go on.
                     self.let_copies_go(&place, opened).await?;
                     Unread::default()
                 } else {
@@ -482,15 +574,13 @@ impl App {
                         .await?
                 };
                 if let Some(error) = failed {
-                    self.stop(run, &place, kind != StoredKind::File, &error);
-                } else if unread.closed || unread.gone {
+                    self.stop(run, &place, &error);
+                } else if unread.closed.is_some() || unread.gone {
                     // Another app's index may have taken the place of the one just read.
                     match self.read_again(&place).await? {
-                        Step::Done if !unread.closed && run.at.list_again() => {}
+                        Step::Done if unread.closed.is_none() && run.at.list_again() => {}
                         Step::Done => {
-                            if !unread.closed {
-                                self.note_withheld(&place, run.at.asked);
-                            }
+                            self.note_withheld(&place, run.at.asked.as_ref(), unread.closed);
                             run.leave();
                         }
                         _ => {
@@ -510,8 +600,10 @@ impl App {
                 if matches!(step, Step::Done) {
                     run.leave();
                 }
+                // Another app may have written the history record, and its root since the listing.
+                run.at.listed = None;
             }
-            Outcome::Failed(error) => self.stop(run, &place, true, &error),
+            Outcome::Failed(error) => self.stop(run, &place, &error),
         }
         Ok(())
     }
@@ -537,7 +629,7 @@ impl App {
             };
             match taken {
                 Opened::File(()) => {}
-                Opened::Closed => unread.closed = true,
+                Opened::Closed(why) => unread.closed = unread.closed.or(Some(why)),
                 Opened::Gone => unread.gone = true,
             }
         }
@@ -546,17 +638,21 @@ impl App {
     }
 
     /// End the run where the Homeserver may not answer at all, or leave the history where it
-    /// answers and gives nothing, as to an app without access to the folder. `index`: whether this
-    /// was for the index, and not for a history file.
-    fn stop(&mut self, run: &mut HistoryRun, place: &Place, index: bool, error: &TransportError) {
-        match error {
-            TransportError::Refused(_) | TransportError::TooLarge(_) => {
-                if index {
-                    self.note_withheld(place, run.at.asked);
-                }
-                run.leave();
-            }
-            _ => run.ended = true,
+    /// answers and doesn't give the index, as to an app without access to the folder.
+    fn stop(&mut self, run: &mut HistoryRun, place: &Place, error: &TransportError) {
+        if is_refusal(error) {
+            self.note_withheld(place, run.at.asked.as_ref(), None);
+            run.leave();
+        } else {
+            run.ended = true;
         }
     }
+}
+
+/// Whether the Homeserver answered, and asking the same again gives nothing else.
+pub(super) fn is_refusal(error: &TransportError) -> bool {
+    matches!(
+        error,
+        TransportError::Refused(_) | TransportError::TooLarge(_)
+    )
 }

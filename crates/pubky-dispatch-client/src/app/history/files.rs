@@ -3,6 +3,7 @@
 use futures_util::StreamExt;
 use pubky_dispatch_core::Error;
 use pubky_dispatch_core::history::{StoredKind, Unsealed};
+use pubky_dispatch_core::keys::ScopeKeys;
 
 use super::super::App;
 use super::{HistoryHomeserver, Place};
@@ -19,18 +20,37 @@ pub(super) type FileRead = Result<Option<Vec<u8>>, TransportError>;
 pub(super) enum Opened<T> {
     /// The file its name says.
     File(T),
-    /// The app can't have it yet: it is of a later version or sealed under a key the app lacks,
-    /// or the Homeserver didn't answer for it.
-    Closed,
+    /// It is there, and the app can't read it yet.
+    Closed(Closed),
     /// It isn't there, or is another file than its name says.
     Gone,
+}
+
+/// Why the app can't read a value that another app of the identity can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Closed {
+    /// It is sealed under the key of this data epoch, which a key bundle brings.
+    Key(u64),
+    /// It is of a later version.
+    Version,
+}
+
+impl Closed {
+    /// Whether it still is, for an app that holds `keys`. An app that reads a later version
+    /// starts anew.
+    pub(super) fn lasts(self, keys: &ScopeKeys, scope: &str) -> bool {
+        match self {
+            Self::Key(epoch) => keys.get(epoch, scope).is_none(),
+            Self::Version => true,
+        }
+    }
 }
 
 impl<T> Opened<T> {
     pub(super) fn map<U>(self, change: impl FnOnce(T) -> U) -> Opened<U> {
         match self {
             Self::File(file) => Opened::File(change(file)),
-            Self::Closed => Opened::Closed,
+            Self::Closed(why) => Opened::Closed(why),
             Self::Gone => Opened::Gone,
         }
     }
@@ -78,12 +98,12 @@ impl App {
         let binding = place.binding(&self.state.meta.identity);
         let file = match binding.open(kind, &self.state.scope_keys, name, bytes) {
             Ok(Unsealed::Json(json)) => read(&json),
-            Ok(Unsealed::KeyNotHeld(_)) => return Opened::Closed,
+            Ok(Unsealed::KeyNotHeld(epoch)) => return Opened::Closed(Closed::Key(epoch)),
             Err(error) => Err(error),
         };
         match file {
             Ok(file) => Opened::File(file),
-            Err(Error::LaterVersion(_)) => Opened::Closed,
+            Err(Error::LaterVersion(_)) => Opened::Closed(Closed::Version),
             Err(_) => Opened::Gone,
         }
     }

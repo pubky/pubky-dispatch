@@ -1011,6 +1011,10 @@ pub struct App {
     /// The run of the histories' background work under way ([`App::next_history_task`]), while
     /// the host has it. In memory only: a run that ended anywhere loses nothing.
     history_run: std::sync::Weak<()>,
+    /// What reads ahead of the feed didn't find. In memory only.
+    absences: history::Absences,
+    /// The histories somebody waits for. In memory only.
+    wanted_histories: history::WantedHistories,
     /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
     /// wait, both device clock, and the answer's code: no read sends the kept batches again in
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
@@ -1447,6 +1451,8 @@ impl App {
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
                 history_run: std::sync::Weak::new(),
+                absences: history::Absences::default(),
+                wanted_histories: history::WantedHistories::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -1667,6 +1673,8 @@ impl App {
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
                 history_run: std::sync::Weak::new(),
+                absences: history::Absences::default(),
+                wanted_histories: history::WantedHistories::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -3689,6 +3697,8 @@ impl App {
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
                 history_run: std::sync::Weak::new(),
+                absences: history::Absences::default(),
+                wanted_histories: history::WantedHistories::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -3824,6 +3834,7 @@ impl App {
                 let kept: Vec<_> = send::KEPT_IN_PLACE
                     .into_iter()
                     .chain([put_back::RELEASED_PREFIX])
+                    .chain(history::KEPT_IN_PLACE)
                     .collect();
                 tx.delete_all_but(&kept)?;
                 if !same_installation {
@@ -5535,6 +5546,10 @@ impl App {
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
         self.state.open_indexes.clear();
+        self.state.withheld_indexes = history::WithheldIndexes::default();
+        self.state.compared_copies = history::ComparedCopies::default();
+        self.absences = history::Absences::default();
+        self.wanted_histories = history::WantedHistories::default();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
     }
