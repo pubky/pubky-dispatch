@@ -1572,11 +1572,14 @@ impl App {
         version: u64,
     ) -> Result<(), AppError> {
         self.peer_requests.directory_shown(pubky, version);
-        if let Some(held) = self.cached_directory(pubky).await?
+        if let Some(mut held) = self.cached_directory(pubky).await?
             && version > held.directory_version
         {
             self.peer_requests.ask_directory_anew(pubky);
-            self.keep_as_stale(pubky, held).await?;
+            held.stale = true;
+            let mut tx = self.tx()?;
+            keep_directory(&mut tx, pubky, &held)?;
+            self.commit(tx).await?;
         }
         Ok(())
     }
@@ -1584,22 +1587,23 @@ impl App {
     /// Read `pubky`'s directory again before the next send, also when an answer to an earlier
     /// read of it comes until then.
     pub(crate) async fn mark_directory_stale(&mut self, pubky: &[u8; 32]) -> Result<(), AppError> {
-        self.peer_requests.directory_learnt(pubky);
-        match self.cached_directory(pubky).await? {
-            Some(held) => self.keep_as_stale(pubky, held).await,
-            None => Ok(()),
-        }
+        let mut tx = self.tx()?;
+        self.mark_directory_stale_in(&mut tx, pubky).await?;
+        self.commit(tx).await
     }
 
-    async fn keep_as_stale(
+    /// [`App::mark_directory_stale`] in the commit of `tx`.
+    pub(super) async fn mark_directory_stale_in(
         &mut self,
+        tx: &mut Tx,
         pubky: &[u8; 32],
-        mut held: CachedDirectory,
     ) -> Result<(), AppError> {
-        held.stale = true;
-        let mut tx = self.tx()?;
-        keep_directory(&mut tx, pubky, &held)?;
-        self.commit(tx).await
+        self.peer_requests.directory_learnt(pubky);
+        if let Some(mut held) = self.cached_directory(pubky).await? {
+            held.stale = true;
+            keep_directory(tx, pubky, &held)?;
+        }
+        Ok(())
     }
 
     /// The apps of `pubky` a message of `kind` would go to now (Dispatch spec 8.1), reading
@@ -1828,12 +1832,14 @@ impl App {
     /// The records of a `409 stale_key` answer (Dispatch wire 7.6): each current record is
     /// checked as a directory's and replaces the cached one; apps no longer current leave
     /// the cache; apps added since are checked against `doc`, which was read again if the copy
-    /// held didn't list them ([`names_unlisted_app`]), and join it; the `apps_version` moves on. A `current`
-    /// whose `receive_keys`, `not_current` and `added_apps` together name an App ID twice is
-    /// refused: nothing is taken from it, and the directory is read again. So is one missing
-    /// any member the wire lists as required, or holding one as `null`: `receive_keys`,
-    /// `not_current`, `unknown_kids`, `added_apps` and `apps_version`. A sender then never
-    /// seals again for a set of apps that part of an answer left out.
+    /// held didn't list them ([`names_unlisted_app`]), and join it; the `apps_version` moves on.
+    /// An app no longer current, or a kid the service doesn't know, makes the next seal read
+    /// the directory again. A `current` whose `receive_keys`, `not_current` and `added_apps`
+    /// together name an App ID twice is refused: nothing is taken from it, and the directory
+    /// is read again. So is one missing any member the wire lists as required, or holding one
+    /// as `null`: `receive_keys`, `not_current`, `unknown_kids`, `added_apps` and
+    /// `apps_version`. A sender then never seals again for a set of apps that part of an
+    /// answer left out.
     pub(crate) fn take_stale_key<'a>(
         &'a mut self,
         pubky: &'a [u8; 32],
@@ -1927,7 +1933,11 @@ impl App {
         if let Some(version) = current.get("apps_version").and_then(Value::as_u64) {
             cached.apps_version = version;
         }
-        if !gone.is_empty() {
+        // A kid in `unknown_kids` names no app, so the copy held still seals to it: the
+        // directory says which key replaced it, or that its app has none (Dispatch wire
+        // 7.6). A service that always answers so costs at most a read for each re-seal of a
+        // try.
+        if !gone.is_empty() || array(current, "unknown_kids").next().is_some() {
             cached.stale = true;
         }
         self.commit_directory(tx, pubky, &cached, &floors).await

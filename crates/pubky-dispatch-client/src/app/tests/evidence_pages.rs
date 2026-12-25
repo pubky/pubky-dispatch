@@ -4,9 +4,12 @@
 
 use std::sync::Arc;
 
-use pubky_dispatch_core::claims::{Basis, ClaimStatus};
+use ed25519_dalek::SigningKey;
+use pubky_dispatch_core::chain::{ChainTip, ItemType, ProofBody, ProofState, TransitionProof};
+use pubky_dispatch_core::claims::{AttemptView, Basis, ClaimStatus, ClaimView, Outcome};
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::ops::BatchRef;
 use pubky_dispatch_core::records::Inbox;
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Value, json};
@@ -278,6 +281,75 @@ async fn test_evidence_pages_object_too_large_leaves_the_others() {
     hashes.sort_unstable();
     writes.sort_unstable();
     assert_eq!((hashes, inputs.heads.len()), (writes, 0));
+}
+
+/// The `n`th proof of [`CLAIM`], about 7 MiB, as only a hostile service could sign one.
+fn large_claim_proof(n: u8) -> Evidence {
+    let attempt = AttemptView {
+        attempt_id: [n; 16],
+        owner: [1; 16],
+        outcome: Outcome::Failed,
+        opened_at: 1_000,
+        orphan_after: 60,
+        orphaned: false,
+        possibly_duplicate: false,
+        duplicate: false,
+        resolved_by: None,
+    };
+    let view = ClaimView {
+        claim_key: CLAIM,
+        status: ClaimStatus::Free,
+        owner: None,
+        attempt_id: None,
+        step: 1,
+        attempts: vec![attempt; 25_000],
+        tombstone: false,
+        deadline: None,
+        divergent: false,
+        next_possibly_duplicate: false,
+        rebuilt: false,
+    };
+    let tip = ChainTip {
+        generation: 1,
+        seq: 0,
+        chain_hash: [0; 32],
+    };
+    let batch = BatchRef {
+        id: [n; 16],
+        count: 1,
+    };
+    let (stub, _) = tip
+        .append(1, 1_000, ItemType::Op, [n; 32], Some(batch))
+        .unwrap();
+    let body = ProofBody::new(stub, b64(&CLAIM), &ProofState::Claim(view.to_value()));
+    let key = SigningKey::from_bytes(&[n; 32]);
+    Evidence::Proof(
+        TransitionProof::sign(&key, &[n; 32], body)
+            .unwrap()
+            .into_signed(),
+    )
+}
+
+#[tokio::test]
+async fn test_evidence_pages_claim_too_large_lets_the_records_after_it_go() {
+    let (world, mut app) = Large::new(2).await;
+    for n in 1..=3 {
+        app.keep_evidence(vec![large_claim_proof(n)]).await.unwrap();
+    }
+    drop(app);
+    world.lose();
+    let mut app = world.load().await;
+    let report = app.receive_known(None).await.unwrap();
+    assert_eq!(told(&report.events), (2, 1));
+    assert_eq!(step(&app).await, RecoveryStep::Done);
+    // Claims go first: the head alone, the claim that never goes, then the records.
+    let sent: Vec<_> = world
+        .bodies()
+        .iter()
+        .map(|body| (count(body, "heads"), count(body, "records")))
+        .collect();
+    assert_eq!(sent, [(1, 0), (0, 2)]);
+    assert_eq!(world.arrived(), 2);
 }
 
 #[tokio::test]

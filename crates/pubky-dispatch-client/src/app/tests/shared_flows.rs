@@ -825,6 +825,50 @@ async fn test_send_stale_key_naming_an_app_twice_reads_the_directory_again() {
     );
 }
 
+/// The peer's app registers a new receive key and the service forgets the old one, as after a
+/// recovery in place: it answers with `unknown_kids` alone.
+fn forget_the_first_key(s: &Setup) {
+    s.peer.rotate(0).unwrap();
+    s.peer.lock().apps[0].receive_keys.remove(0);
+}
+
+#[tokio::test]
+async fn test_send_stale_key_naming_only_unknown_kids_reads_the_directory_again() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    app.send(s.note("one")).await.unwrap();
+    forget_the_first_key(&s);
+    s.peer.lock().requests.clear();
+    let (_, delivery) = app.send(s.note("two")).await.unwrap();
+    assert!(accepted(&delivery), "{delivery:?}");
+    // The answer names no app: the directory gives the key to seal to (Dispatch wire 7.6).
+    let routes = s.peer.routes();
+    assert_eq!(
+        routes,
+        vec!["POST inbox", "GET directory", "POST inbox"],
+        "{routes:?}"
+    );
+    let inner = s.peer.lock();
+    let last = &inner.inbox.last().unwrap().envelope;
+    assert_eq!(
+        parse_header(last).unwrap().kids().collect::<Vec<_>>(),
+        vec![inner.apps[0].receive_keys[0].0.kid]
+    );
+}
+
+#[tokio::test]
+async fn test_send_stale_key_with_the_current_record_reads_no_directory() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    app.send(s.note("one")).await.unwrap();
+    s.peer.rotate(0).unwrap();
+    s.peer.lock().requests.clear();
+    let (_, delivery) = app.send(s.note("two")).await.unwrap();
+    assert!(accepted(&delivery), "{delivery:?}");
+    let routes = s.peer.routes();
+    assert_eq!(routes, vec!["POST inbox", "POST inbox"], "{routes:?}");
+}
+
 #[tokio::test]
 async fn test_directory_naming_an_app_twice_is_refused() {
     let s = Setup::new();
@@ -6155,6 +6199,102 @@ async fn test_receive_feed_outage_allows_read_only_calls() {
             Err(AppError::Transport(TransportError::Connect(_)))
         ));
     }
+}
+
+/// Stop at the key read a bundle on the page calls for, before the page is saved
+/// (spec 3.5, 8.2). The request still goes to the service that got it.
+fn read_to_keys<'a>(
+    s: &Setup,
+    app: &'a mut App,
+) -> crate::transport::BoxFuture<'a, Result<crate::app::ReceiveReport, AppError>> {
+    use crate::transport::{BoxFuture, Request, Response};
+    use futures_util::FutureExt;
+
+    struct PauseAtKeys(Arc<ScriptedDispatch>);
+
+    impl Transport for PauseAtKeys {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+            Box::pin(async move {
+                if request.path_and_query.ends_with("/keys") {
+                    tokio::task::yield_now().await;
+                }
+                self.0.handle(&request)
+            })
+        }
+    }
+
+    store_parts_for(s, app.cert());
+    s.router
+        .add(ORIGIN, Arc::new(PauseAtKeys(s.w.dispatch.clone())));
+    let mut read = Box::pin(app.receive(None));
+    assert!(read.as_mut().now_or_never().is_none());
+    assert!(s.log().last().unwrap().ends_with("/keys"));
+    s.router.add_dispatch(ORIGIN, &s.w.dispatch);
+    read
+}
+
+async fn receive_across_change(superseded: bool) {
+    use super::feed_wait::received;
+    use crate::app::state::{Cursor, key};
+    use pubky_dispatch_core::http::{NoticeReason, RecoveryNotice};
+
+    let s = Setup::new();
+    let phone = s.join("phone").await;
+    let mut app = s.join("tablet").await;
+    app.receive(None).await.unwrap();
+    let saved = app.cursor();
+    let (seq, message) = super::flows::notice(&s.w, &phone, app.app_id(), "first");
+    let key = format!("notes/{}", message.msg_id);
+    let reader = app.reader();
+    let read = read_to_keys(&s, &mut app);
+    assert_eq!(s.protocol.sample.received.lock().unwrap()[0].0, seq);
+    let cursor: Cursor = reader.get(key::CURSOR).await.unwrap().unwrap();
+    assert_eq!(cursor.seq, saved.seq);
+    let report = if superseded {
+        // A later head sends the app to the published document (wire 7.1).
+        change_the_key_in_place(&s);
+        s.w.dispatch.lock().tip.generation = 2;
+        let report = read.await.unwrap();
+        assert_eq!(report.cursor.generation, 2);
+        report
+    } else {
+        let notice = RecoveryNotice {
+            generation: 1,
+            reason: NoticeReason::Behind,
+            permanent: false,
+        };
+        s.w.dispatch.fail_next(Fault::Error {
+            path: "/keys".into(),
+            code: ErrorCode::RecoveryRequired,
+            current: notice.to_current(),
+        });
+        let stopped = read.await.unwrap();
+        assert!(stopped.stopped);
+        assert_eq!(stopped.cursor, saved);
+        assert!(app.recovery_required().is_some());
+        assert!(received(&stopped.events).is_empty());
+        assert_eq!(
+            app.protocol_get("sample", key.as_bytes()).await.unwrap(),
+            None
+        );
+        app.receive(None).await.unwrap()
+    };
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(
+        app.protocol_get("sample", key.as_bytes()).await.unwrap(),
+        Some(b"first".to_vec())
+    );
+    assert!(received(&app.receive(None).await.unwrap().events).is_empty());
+}
+
+#[tokio::test]
+async fn test_receive_recovery_notice_keeps_the_unsaved_entry() {
+    receive_across_change(false).await;
+}
+
+#[tokio::test]
+async fn test_receive_superseded_generation_keeps_the_unsaved_entry() {
+    receive_across_change(true).await;
 }
 
 #[tokio::test]
