@@ -197,6 +197,7 @@ pub(super) struct Pages {
 mod tests {
     use pubky_dispatch_core::chain::{ChainTip, ItemType, ProofBody, ProofState};
     use pubky_dispatch_core::claims::ClaimStatus;
+    use pubky_dispatch_core::ops::BatchRef;
 
     use super::*;
 
@@ -297,7 +298,13 @@ mod tests {
             seq: 0,
             chain_hash: [0; 32],
         };
-        let (stub, _) = tip.append(1, 1_000, ItemType::Op, [1; 32], None).unwrap();
+        let batch = BatchRef {
+            id: [2; 16],
+            count: 1,
+        };
+        let (stub, _) = tip
+            .append(1, 1_000, ItemType::Op, [1; 32], Some(batch))
+            .unwrap();
         let state = ProofState::Claim(view.to_value());
         let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
         let body = ProofBody::new(stub, b64(&[6; 32]), &state);
