@@ -254,6 +254,9 @@ pub(in crate::app) struct WithheldIndexes {
     /// The histories in whose folder it refused the app something. The app writes and removes
     /// nothing there while that lasts.
     refused: BTreeMap<[u8; 32], Unusable>,
+    /// The histories of which the app can't read the file it noted yet. It writes no other while
+    /// that lasts.
+    closed_notes: BTreeMap<[u8; 32], Unusable>,
 }
 
 /// An answer without the index. Background work doesn't ask the same again: nothing else would
@@ -728,6 +731,18 @@ impl App {
     pub(super) fn is_refused_folder(&self, place: &Place) -> bool {
         let refused = self.state.withheld_indexes.refused.get(&place.key);
         refused.is_some_and(|answer| answer.lasts(&self.state, place))
+    }
+
+    /// Note that the app can't read the file it noted for `place` yet.
+    pub(super) fn note_closed(&mut self, place: &Place, answer: Unusable) {
+        let closed = &mut self.state.withheld_indexes.closed_notes;
+        closed.insert(place.key, answer);
+    }
+
+    /// Whether the app still can't read the file it noted for `place`.
+    pub(super) fn is_note_closed(&self, place: &Place) -> bool {
+        let closed = self.state.withheld_indexes.closed_notes.get(&place.key);
+        closed.is_some_and(|answer| answer.lasts(&self.state, place))
     }
 
     /// Note that the app has what says where the records of `place` are.

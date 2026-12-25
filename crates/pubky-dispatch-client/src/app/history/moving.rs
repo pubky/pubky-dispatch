@@ -24,7 +24,7 @@ use super::Place;
 use super::files::{Opened, READS_AT_ONCE, Unusable};
 use super::index::{KeptIndex, Rests, Standing, is_trusted, pointer, standing};
 use super::join::{NewIndex, Plan};
-use super::run::{At, Step, Work};
+use super::run::{At, FilesFor, Reads, Step, Work};
 use crate::error::ClientError;
 
 /// How long after its last write, and after it was over, a record moves at the earliest: the 30
@@ -83,8 +83,6 @@ pub(super) struct Moving {
     /// Those a history file read in this run has with exactly the value held, each with the
     /// file's name.
     filed: BTreeSet<([u8; 32], [u8; 32])>,
-    /// The file this app noted, once the run read it.
-    noted: Option<[u8; 32]>,
     /// The file this app wrote that no history record names yet.
     written: Option<Written>,
 }
@@ -230,7 +228,7 @@ impl App {
             return Ok(step.unwrap_or(Step::Done));
         }
         if at.moving.written.is_none()
-            && let Some(step) = self.go_on_from_note(place, index, at).await?
+            && let Some(step) = self.go_on_from_note(place, index).await?
         {
             return Ok(step);
         }
@@ -469,8 +467,8 @@ impl App {
         Ok(keys)
     }
 
-    /// Take what the history files read from the Homeserver say of the due records: those an index
-    /// lists, or the one this app noted.
+    /// Take what these history files, read from the Homeserver, say of the due records the index
+    /// lists in them.
     pub(super) async fn take_history_files(
         &mut self,
         place: &Place,
@@ -484,17 +482,6 @@ impl App {
                 Opened::File(file) => self.filed_in(file, moving).await?,
                 Opened::Closed(_) | Opened::Gone => BTreeSet::new(),
             };
-            if moving.noted == Some(*name) {
-                if let Opened::File(file) = file {
-                    moving.written = Some(Written {
-                        file: file.listed(*name)?,
-                        stored: None,
-                        filed,
-                        index: None,
-                    });
-                }
-                continue;
-            }
             let unread = match file {
                 Opened::File(_) => None,
                 Opened::Closed(why) => Some(Unusable::new(certificate, Some(*why))),
@@ -514,6 +501,34 @@ impl App {
             moving
                 .filed
                 .extend(filed.into_iter().map(|key| (key, *name)));
+        }
+        Ok(())
+    }
+
+    /// Take the file this app noted, read from the Homeserver under `certificate`, to be listed
+    /// next. The note goes where the file isn't there: the app stopped before it was written.
+    pub(super) async fn take_noted(
+        &mut self,
+        place: &Place,
+        certificate: [u8; 32],
+        files: BTreeMap<[u8; 32], Opened<HistoryFile>>,
+        moving: &mut Moving,
+    ) -> Result<(), AppError> {
+        for (name, file) in files {
+            match file {
+                Opened::File(file) => {
+                    moving.written = Some(Written {
+                        file: file.listed(name)?,
+                        stored: None,
+                        filed: self.filed_in(&file, moving).await?,
+                        index: None,
+                    });
+                }
+                Opened::Closed(why) => {
+                    self.note_closed(place, Unusable::new(certificate, Some(why)));
+                }
+                Opened::Gone => self.drop_note(place).await?,
+            }
         }
         Ok(())
     }
@@ -548,7 +563,8 @@ impl App {
         }
         if !files.is_empty() {
             let files = files.into_iter().take(READS_AT_ONCE).collect();
-            return Ok(Some(Step::Task(Work::Read(StoredKind::File, files))));
+            let reads = Reads::Files(FilesFor::Listed);
+            return Ok(Some(Step::Task(Work::Read(reads, files))));
         }
         // On the version of the history record that names this index, which the app holds since the
         // step began: a later one may not name the file.
@@ -809,12 +825,12 @@ impl App {
     /// Go on from what an earlier write noted: first the roots and pages in the note go that the
     /// current index doesn't name, so that runs that don't get through leave no more behind than
     /// one does. A file that no index lists, since the app stopped before its history record was
-    /// accepted, is read then, to be listed next.
+    /// accepted, is read then, to be listed next. While the app can't read it yet, no other file
+    /// takes its place in the note.
     async fn go_on_from_note(
         &mut self,
         place: &Place,
         index: Option<&KeptIndex>,
-        at: &mut At,
     ) -> Result<Option<Step>, AppError> {
         let Some(note) = self.note(place).await? else {
             return Ok(None);
@@ -829,18 +845,22 @@ impl App {
             let another = self.another_write(place).await?;
             return Ok(Some(another.unwrap_or(Step::Task(Work::Remove(left)))));
         }
-        if !index.is_some_and(|index| index.has_file(&note.file))
-            && at.moving.noted != Some(note.file)
-        {
-            at.moving.noted = Some(note.file);
-            let file = vec![note.file];
-            return Ok(Some(Step::Task(Work::Read(StoredKind::File, file))));
+        if index.is_some_and(|index| index.has_file(&note.file)) {
+            self.drop_note(place).await?;
+            return Ok(None);
         }
-        // The file is listed, or it isn't there: the app stopped before it was written.
+        if self.is_note_closed(place) {
+            return Ok(Some(Step::Done));
+        }
+        let reads = Reads::Files(FilesFor::Noted);
+        Ok(Some(Step::Task(Work::Read(reads, vec![note.file]))))
+    }
+
+    /// Nothing is left to do for what this app noted for `place`.
+    async fn drop_note(&mut self, place: &Place) -> Result<(), AppError> {
         let mut tx = self.tx()?;
         tx.delete(&note_key(place))?;
-        self.commit(tx).await?;
-        Ok(None)
+        self.commit(tx).await
     }
 
     /// What this app noted for `place`.

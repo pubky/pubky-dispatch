@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pubky_dispatch_core::history::{HistoryFile, StoredKind};
+use pubky_dispatch_core::history::HistoryFile;
 use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::RecordVersion;
 
@@ -12,7 +12,7 @@ use super::super::{App, AppError, AppState, FeedPosition, RecordContent, SharedR
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE, Unusable};
 use super::index::{KeptIndex, Standing, covers, gone_at, standing};
-use super::run::{Step, Work};
+use super::run::{FilesFor, Reads, Step, Work};
 
 /// What the app holds of records that a history file lacks. In memory only, so a restart compares
 /// them again.
@@ -72,7 +72,7 @@ impl App {
         Ok(if files.is_empty() {
             Step::Done
         } else {
-            Step::Task(Work::Read(StoredKind::File, files))
+            Step::Task(Work::Read(Reads::Files(FilesFor::Listed), files))
         })
     }
 
