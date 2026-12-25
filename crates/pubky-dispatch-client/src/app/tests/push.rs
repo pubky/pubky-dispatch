@@ -28,6 +28,7 @@ struct FakeRelay {
     taken: Mutex<Vec<Taken>>,
     before: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
     answer: Mutex<Option<String>>,
+    wait: bool,
 }
 
 impl FakeRelay {
@@ -54,6 +55,9 @@ impl PushRelay for FakeRelay {
             .clone()
             .unwrap_or_else(|| format!("handle-{}", taken.len()));
         taken.push((relay_url, device_token, push_key, handle.clone()));
+        if self.wait {
+            return Box::pin(std::future::pending());
+        }
         Box::pin(async move { Ok(handle) })
     }
 }
@@ -78,6 +82,41 @@ fn relay_accepts(relay: &FakeRelay, handle: &str, signed_by: &ed25519_dalek::Sig
 
 fn push_key_at(dispatch: &ScriptedDispatch, app: &[u8; 16]) -> ed25519_dalek::SigningKey {
     dispatch.lock().push.get(app).unwrap().key.clone()
+}
+
+#[tokio::test]
+async fn test_dropped_push_reloads_before_the_next_call() {
+    use crate::store::{Fault as StoreFault, FaultStore};
+    use futures_util::FutureExt;
+
+    let w = World::new();
+    let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
+    let mut app = join_on(&w, &Router::of(&w), store.clone(), w.protocol.clone(), &[]).await;
+    app.receive(None).await.unwrap();
+    app.flush_cursor().await.unwrap();
+    let relay = FakeRelay {
+        wait: true,
+        ..FakeRelay::default()
+    };
+    assert!(
+        app.register_push(&relay, RELAY, "device-1")
+            .now_or_never()
+            .is_none()
+    );
+    let key = relay.last().2;
+    assert_eq!(app.feed_wait(1).wait().await, crate::app::Woken::ReadNow);
+    let reads = store.gets();
+    app.flush_cursor().await.unwrap();
+    assert!(store.gets() > reads);
+    let reads = store.gets();
+    app.flush_cursor().await.unwrap();
+    assert_eq!(store.gets(), reads);
+    let resumed = app
+        .reregister_push(&FakeRelay::default())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.push_key, key);
 }
 
 #[tokio::test]

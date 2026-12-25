@@ -279,6 +279,8 @@ struct Asked {
     inner: MemoryStore,
     read: Mutex<Vec<Vec<u8>>>,
     written: Mutex<Vec<KeyValue>>,
+    #[cfg(feature = "tokio")]
+    gate: Mutex<Option<ReadGate>>,
 }
 
 impl Asked {
@@ -305,6 +307,16 @@ impl Asked {
 
 impl StateStore for Asked {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        #[cfg(feature = "tokio")]
+        if let Some(gate) = self
+            .gate
+            .lock()
+            .unwrap()
+            .take_if(|gate| key == gate.key.as_bytes())
+        {
+            gate.reached.send(()).unwrap();
+            let _ = gate.resume.blocking_recv();
+        }
         self.read.lock().unwrap().push(key.to_vec());
         self.inner.get(ns, key)
     }
@@ -385,4 +397,112 @@ async fn test_undecided_read_that_brings_nothing_leaves_held_entries_alone() {
         }
         assert_eq!(app.state.held.len(), usize::from(held));
     }
+}
+
+#[cfg(feature = "tokio")]
+struct ReadGate {
+    key: String,
+    reached: tokio::sync::oneshot::Sender<()>,
+    resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "tokio")]
+async fn drop_page(write_record: bool) {
+    use super::feed_wait::{Setup, received};
+    use super::flows::notice;
+    use super::shared_flows::{items, value};
+    use crate::app::RecordTarget;
+    use crate::store::StoreHandle;
+
+    let s = Setup::new(false);
+    let phone = s.join("phone").await;
+    let store = Arc::new(Asked::default());
+    let mut app = s.join_on("wallet", store.clone()).await;
+    let me = app.app_id();
+    let bob = s.w.bob.public();
+    app.know(&bob).await;
+
+    // Leave a real cursor move for either write to send.
+    let (saved, _) = notice(&s.w, &phone, me, "saved");
+    app.receive(None).await.unwrap();
+    assert!(app.state.cursor.deferred_since_ms.is_some());
+
+    // The first entry has only local writes. Stop the second at the read
+    // of its sender's cached document, before the page commits.
+    let (first, message) = notice(&s.w, &phone, me, "first");
+    let second = s.note(me);
+    let (reached, waiting) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    *store.gate.lock().unwrap() = Some(ReadGate {
+        key: key::ident_doc(&bob),
+        reached,
+        resume: paused,
+    });
+    app.env.store = StoreHandle::blocking(store.clone());
+    tokio::select! {
+        result = app.receive(None) => panic!("read ended before the gate: {result:?}"),
+        reached = waiting => reached.unwrap(),
+    }
+    resume.send(()).unwrap();
+    assert_eq!(app.cursor().seq, first);
+    let note = format!("notes/{}", message.msg_id);
+    assert_eq!(
+        app.protocol_get("sample", note.as_bytes()).await.unwrap(),
+        None
+    );
+
+    if write_record {
+        app.put_record(&RecordTarget::new(items(), b"n1"), &value(&["a"]), vec![])
+            .await
+            .unwrap();
+    } else {
+        app.flush_cursor().await.unwrap();
+    }
+    assert_eq!(s.w.dispatch.app(&me).cursor, saved);
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [first, second]);
+    for event in &report.events {
+        if let AppEvent::MessageReceived { seq, msg_id, .. } = event {
+            let key = format!("notes/{msg_id}");
+            let text = if *seq == first { "first" } else { "hello" };
+            assert_eq!(
+                app.protocol_get("sample", key.as_bytes()).await.unwrap(),
+                Some(text.as_bytes().to_vec())
+            );
+        }
+    }
+    let again = app.receive(None).await.unwrap();
+    assert!(received(&again.events).is_empty());
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_dropped_receive_flushes_only_the_saved_cursor() {
+    drop_page(false).await;
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_dropped_receive_record_carries_only_the_saved_cursor() {
+    drop_page(true).await;
+}
+
+#[tokio::test]
+async fn test_successful_receive_needs_no_reload() {
+    let s = super::feed_wait::Setup::new(false);
+    let phone = s.join("phone").await;
+    let store = Arc::new(Asked::default());
+    let mut app = s.join_on("wallet", store.clone()).await;
+    let (seq, _) = super::flows::notice(&s.w, &phone, app.app_id(), "one");
+    store.take();
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(super::feed_wait::received(&report.events), [seq]);
+    app.flush_cursor().await.unwrap();
+    let (read, _) = store.take();
+    assert_eq!(
+        read.iter()
+            .filter(|k| k.as_slice() == key::META.as_bytes())
+            .count(),
+        0
+    );
 }

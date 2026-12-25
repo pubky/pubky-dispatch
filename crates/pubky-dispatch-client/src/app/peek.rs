@@ -89,7 +89,7 @@ impl App {
     pub(super) async fn preview_cursor_and_chain(
         &self,
     ) -> Result<(Cursor, Option<ChainView>), AppError> {
-        if self.reload {
+        if self.needs_reload() {
             let reader = self.reader();
             let cursor = reader.get(key::CURSOR).await?.ok_or_else(super::missing)?;
             return Ok((cursor, ChainView::load(&reader).await?));
