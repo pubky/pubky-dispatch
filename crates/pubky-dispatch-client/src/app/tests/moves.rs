@@ -4703,6 +4703,15 @@ async fn restore_owed_lists(layered: bool) {
         app.recovery_info().await.unwrap().unwrap().step,
         crate::app::RecoveryStep::Lists
     );
+    // Past the evidence upload no place in it is left: a backup takes no record with one.
+    let mut loss = app.loss_record().await.unwrap().unwrap();
+    for place in [Some([7; 32]), None] {
+        loss.evidence_sent = place;
+        let mut tx = app.tx().unwrap();
+        tx.put(crate::app::recovery::keys::LOSS, &loss).unwrap();
+        app.commit(tx).await.unwrap();
+        assert_eq!(app.backup().await.is_err(), place.is_some());
+    }
     let backup = if layered {
         app.backup_layered().await.unwrap()
     } else {

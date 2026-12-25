@@ -782,17 +782,22 @@ impl App {
                 loss.step = RecoveryStep::Upload;
             }
             RecoveryStep::Upload => {
-                // A restore whose key another copy's took the place of registers its own
-                // above it first, so that copy pauses before this one uploads or sends again.
-                // A service that takes no key yet waits for the record of a renewal, which
-                // goes only after the upload: the read after the recovery registers the key.
-                match self.try_restore_key().await {
-                    Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
-                    answered => answered?,
-                }
                 let pages = match evidence {
                     Some(pages) => pages,
-                    None => evidence.insert(self.loss_evidence(loss).await?),
+                    None => {
+                        // A restore whose key another copy's took the place of registers its
+                        // own above it first, so that copy pauses before this one uploads or
+                        // sends again. A service that takes no key yet waits for the record of
+                        // a renewal, which goes only after the upload: the read after the
+                        // recovery registers the key. Asked once, not before each page: a
+                        // refused registration counts against the app's control rate too
+                        // (Dispatch wire 9.4).
+                        match self.try_restore_key().await {
+                            Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
+                            answered => answered?,
+                        }
+                        evidence.insert(self.loss_evidence(loss).await?)
+                    }
                 };
                 self.loss_upload(loss, pages).await?;
                 if pages.pages.is_empty() {

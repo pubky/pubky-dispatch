@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::claims::ClaimView;
-use pubky_dispatch_core::enc::hash;
+use pubky_dispatch_core::enc::{b64, hash};
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::inventory::Details;
@@ -16,10 +16,11 @@ use crate::client::answers::{RecoveryUpload, UploadedOp};
 /// slowest they allow for ([`crate::transport::http::HttpConfig`]).
 const PAGE_BYTES: usize = 1 << 20;
 
-/// How many full pages of [`PAGE_BYTES`] there are at most; more evidence goes in larger ones.
-/// Two pages in a row always hold more than one full page, so there are at most about twice as
-/// many. An app has 60 uploads an hour (Dispatch wire 9.4), and until its evidence is up it
-/// writes nothing: what is left of the hour is for its lists and for what is sent again.
+/// Each page has room for this part of the evidence, if that is more than [`PAGE_BYTES`] and
+/// the request cap allows it. Two pages in a row always hold more than one has room for, so
+/// at most twice as many go. An app has 60 uploads an hour (Dispatch wire 9.4), and until its
+/// evidence is up it writes nothing: what is left of the hour is for its lists and for what
+/// is sent again.
 const PAGES: usize = 25;
 
 /// The evidence about one record or one claim, in the order it was read.
@@ -36,15 +37,17 @@ struct Group {
 impl Group {
     fn count(&mut self, doc: &SignedDoc) {
         // The JSON around a document is shorter than 32 bytes, and base64url needs no escapes.
-        self.bytes += doc.body.len() + doc.sig.len() + 32;
+        for bytes in [doc.body.len(), doc.sig.len(), 32] {
+            self.bytes = self.bytes.saturating_add(bytes);
+        }
         self.hash = hash(&[&self.hash[..], doc.body.as_bytes(), doc.sig.as_bytes()].concat());
     }
 }
 
-/// Evidence by the object it is about, as a proof names it (Dispatch wire 6.5). The service
-/// merges each record and each claim by itself, and what comes of a claim can depend on the
-/// order its evidence arrives in. So no page divides an object's evidence, and the pages
-/// leave the state one upload of all of it does (Dispatch wire 7.4.14).
+/// Evidence by the object it is about: a claim's key, or what a proof names (Dispatch wire
+/// 6.5). The service merges each record and each claim by itself, and what comes of a claim
+/// can depend on the order its evidence arrives in. So no page divides an object's evidence,
+/// and the pages leave the state one upload of all of it does (Dispatch wire 7.4.14).
 #[derive(Default)]
 pub(super) struct Evidence(BTreeMap<String, Group>);
 
@@ -63,16 +66,17 @@ impl Evidence {
         }
     }
 
-    /// Add a proof kept beside the operations, to what it proves.
+    /// Add a proof kept beside the operations, to what it proves: for a claim, the key its
+    /// view holds, by which the service merges it.
     pub(super) fn proof(&mut self, proof: SignedDoc) {
         let (object, claim) = TransitionProof::peek(&proof).map_or_else(
             |_| Default::default(),
             |proof| {
                 let body = proof.body();
-                (
-                    body.object.clone(),
-                    ClaimView::from_value(&body.state).is_ok(),
-                )
+                match ClaimView::from_value(&body.state) {
+                    Ok(view) => (b64(&view.claim_key), true),
+                    Err(_) => (body.object.clone(), false),
+                }
             },
         );
         let group = self.0.entry(object).or_default();
@@ -101,11 +105,17 @@ impl Evidence {
         sent: Option<[u8; 32]>,
         cap: usize,
     ) -> Pages {
-        let total: usize = self.0.values().map(|group| group.bytes).sum();
+        // What a page holds beside the objects takes at most this.
+        let frame = first.to_json().len();
+        let cap = cap.saturating_sub(frame);
+        // An object over the cap never goes, so it doesn't make the others' pages larger.
+        let sizes = self.0.values().map(|group| group.bytes);
+        let total = sizes
+            .filter(|bytes| *bytes <= cap)
+            .fold(0, usize::saturating_add);
         let room = (total / PAGES)
-            .max(PAGE_BYTES)
-            .min(cap)
-            .saturating_sub(first.to_json().len());
+            .max(PAGE_BYTES.saturating_sub(frame))
+            .min(cap);
         let mut groups: Vec<Group> = self.0.into_values().collect();
         // Stable: of one size, in the objects' order.
         groups.sort_by_key(|group| (!group.claim, group.bytes));
@@ -185,6 +195,9 @@ pub(super) struct Pages {
 
 #[cfg(test)]
 mod tests {
+    use pubky_dispatch_core::chain::{ChainTip, ItemType, ProofBody, ProofState};
+    use pubky_dispatch_core::claims::ClaimStatus;
+
     use super::*;
 
     const CAP: usize = 16 << 20;
@@ -261,6 +274,57 @@ mod tests {
             numbers(&pages(evidence, None)),
             [vec![1], vec![0, 2], vec![4], vec![3, 5]]
         );
+    }
+
+    #[test]
+    fn test_evidence_pages_send_a_proof_with_the_claim_its_view_names() {
+        // As a lost service could sign it: its `object` names another claim than its view.
+        let view = ClaimView {
+            claim_key: [5; 32],
+            status: ClaimStatus::Free,
+            owner: None,
+            attempt_id: None,
+            step: 1,
+            attempts: Vec::new(),
+            tombstone: false,
+            deadline: None,
+            divergent: false,
+            next_possibly_duplicate: false,
+            rebuilt: false,
+        };
+        let tip = ChainTip {
+            generation: 1,
+            seq: 0,
+            chain_hash: [0; 32],
+        };
+        let (stub, _) = tip.append(1, 1_000, ItemType::Op, [1; 32], None).unwrap();
+        let state = ProofState::Claim(view.to_value());
+        let key = ed25519_dalek::SigningKey::from_bytes(&[3; 32]);
+        let body = ProofBody::new(stub, b64(&[6; 32]), &state);
+        let proof = TransitionProof::sign(&key, &[4; 32], body).unwrap();
+
+        let claim = b64(&[5; 32]);
+        let mut evidence = evidence(&[("other", true, 400_000), (claim.as_str(), true, 700_000)]);
+        evidence.proof(proof.signed().clone());
+        let pages = pages(evidence, None);
+        assert_eq!(numbers(&pages), [[0], [1]]);
+        let proofs: Vec<usize> = pages
+            .pages
+            .iter()
+            .map(|page| page.upload.proofs.len())
+            .collect();
+        assert_eq!(proofs, [0, 1]);
+    }
+
+    #[test]
+    fn test_evidence_pages_dont_grow_for_an_object_over_the_cap() {
+        let of = [
+            ("a", false, 500_000),
+            ("b", false, 500_000),
+            ("c", false, 30 << 20),
+        ];
+        let pages = evidence(&of).pages(first(), [9; 32], None, 2 << 20);
+        assert_eq!(numbers(&pages), [[0], [1], [2]]);
     }
 
     #[test]
@@ -345,10 +409,30 @@ mod tests {
                 .map(|object| (object.as_str(), false, bytes))
                 .collect();
             let pages = pages(evidence(&of), None);
-            assert!(pages.pages.len() < 55, "{}", pages.pages.len());
+            assert!(pages.pages.len() <= 2 * PAGES, "{}", pages.pages.len());
             for page in &pages.pages {
                 assert!(page.upload.to_json().len() <= CAP);
             }
+            assert_eq!(numbers(&pages).concat().len(), count);
+        }
+    }
+
+    #[test]
+    fn test_evidence_pages_stay_few_beside_a_large_identity() {
+        // An `identity.json` of 256 KiB goes with each page, and takes none of the room that
+        // keeps them few: two of these objects fit as soon as 50 need it.
+        for (count, expected) in [(49, 49), (50, 25), (65, 33)] {
+            let objects: Vec<String> = (0..count).map(|n| format!("{n:03}")).collect();
+            let of: Vec<(&str, bool, usize)> = objects
+                .iter()
+                .map(|object| (object.as_str(), false, 302_000))
+                .collect();
+            let first = RecoveryUpload {
+                lost_identity: Some(doc(0, 196_000)),
+                ..RecoveryUpload::default()
+            };
+            let pages = evidence(&of).pages(first, [9; 32], None, CAP);
+            assert_eq!(pages.pages.len(), expected);
             assert_eq!(numbers(&pages).concat().len(), count);
         }
     }

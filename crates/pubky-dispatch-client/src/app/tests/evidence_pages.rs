@@ -49,12 +49,8 @@ impl Large {
             &[Permission::ClaimsRead, Permission::ClaimsWrite],
         )
         .await;
-        let value = json!({ "items": [], "pad": "x".repeat(200_000) }).to_string();
         for n in 0..records {
-            let target = RecordTarget::new(items(), format!("record {n}").as_bytes());
-            app.put_record(&target, value.as_bytes(), vec![])
-                .await
-                .unwrap();
+            put(&mut app, &format!("record {n}")).await;
         }
         let next = ScriptedDispatch::recovering(
             &w.alice,
@@ -114,6 +110,15 @@ impl Large {
         assert!(next.shared.divergent.is_empty());
         next.shared.records.len()
     }
+}
+
+/// Write the record `name`: two such writes fill a page.
+async fn put(app: &mut App, name: &str) {
+    let value = json!({ "items": [], "pad": "x".repeat(200_000) }).to_string();
+    let target = RecordTarget::new(items(), name.as_bytes());
+    app.put_record(&target, value.as_bytes(), vec![])
+        .await
+        .unwrap();
 }
 
 fn count(body: &Value, member: &str) -> usize {
@@ -226,6 +231,53 @@ async fn test_evidence_pages_refused_for_good_leave_the_others() {
     let sent = world.sent();
     let report = app.receive_known(None).await.unwrap();
     assert_eq!((told(&report.events), world.sent()), ((0, 0), sent));
+}
+
+#[tokio::test]
+async fn test_evidence_pages_object_too_large_leaves_the_others() {
+    let (world, mut app) = Large::new(0).await;
+    app.retain_loss_uploads().await.unwrap();
+    // The writes of one record, together over the cap of a request.
+    let (mut writes, mut bytes) = (Vec::new(), 0);
+    while bytes <= 16 << 20 {
+        put(&mut app, "too large").await;
+        let kept = app.shared_evidence().await.unwrap().ops.remove(0);
+        bytes += kept.op.body.len();
+        writes.push(kept.op.doc_hash().unwrap());
+        let kept = Evidence::Op {
+            op: kept.op,
+            cert: kept.cert,
+            proof: kept.proof,
+        };
+        app.keep_evidence(vec![kept]).await.unwrap();
+    }
+    put(&mut app, "record 0").await;
+    put(&mut app, "record 1").await;
+    drop(app);
+    world.lose();
+    let mut app = world.load().await;
+    let report = app.receive_known(None).await.unwrap();
+    let refused = report.events.iter().filter_map(|event| match event {
+        AppEvent::EvidenceRefused { code } => Some(code.as_str()),
+        _ => None,
+    });
+    assert_eq!(refused.collect::<Vec<_>>(), ["too_large"]);
+    assert_eq!(told(&report.events), (1, 1));
+    assert_eq!(step(&app).await, RecoveryStep::Done);
+    // It never went. The others and the newest head did.
+    assert_eq!((world.sent(), world.arrived()), (1, 2));
+    let [body]: [Value; 1] = world.bodies().try_into().unwrap();
+    assert_eq!((count(&body, "records"), count(&body, "heads")), (2, 1));
+    // The inputs kept beside the outcome are the writes of that record alone.
+    let mut too_large = app.loss_uploads(2).await.unwrap();
+    assert_eq!(too_large.len(), 2);
+    too_large.retain(|upload| matches!(upload.outcome, LossUploadOutcome::TooLarge));
+    let (inputs, _) = app.loss_upload_inputs(&too_large[0]).await.unwrap();
+    let hashes = inputs.records.iter().map(|op| op.op.doc_hash().unwrap());
+    let mut hashes: Vec<_> = hashes.collect();
+    hashes.sort_unstable();
+    writes.sort_unstable();
+    assert_eq!((hashes, inputs.heads.len()), (writes, 0));
 }
 
 #[tokio::test]

@@ -773,6 +773,7 @@ impl ListResume {
             || !loss.callback_owners.is_empty()
             || loss.answered != 0
             || !loss.reply_peers.is_empty()
+            || loss.evidence_sent.is_some()
         {
             return Err(corrupt());
         }
