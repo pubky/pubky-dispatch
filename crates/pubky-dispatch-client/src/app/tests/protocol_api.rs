@@ -31,7 +31,8 @@ use crate::app::{
     AppBackup, AppError, AppEvent, ClaimOp, Collection, DOC_CACHE_MS, Delivery, DispatchCopy,
     LISTS_TOO_LARGE_RETRY_MS, MAX_CURSOR_DEFER_MS, MAX_SEEN_MARK_BYTES, ObligationDeadline,
     OpBatch, OutgoingMessage, PolicyFamily, ReceiveContext, RecordTarget, Refusal,
-    ReplyGrantOnRelease, SENT_RETENTION_MS, SenderDisposition, SignedMessage, WontDeliver,
+    ReplyGrantOnRelease, SENT_RETENTION_MS, SenderDisposition, SignedMessage,
+    UNDELIVERABLE_QUICK_MS, WontDeliver,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::{DISPATCH_ORIGIN, Fault, Router, ScriptedDispatch};
@@ -1449,6 +1450,172 @@ async fn test_scripted_inbox_refuses_a_sender_not_admitted() {
         p.bob.dispatch().entries_from(&p.alice.identity().public()),
         0
     );
+}
+
+/// A recipient that doesn't admit the sender yet refuses the first message, and can write to the
+/// sender all the same, who granted it replies at that first try. Its message is accepted, and
+/// the one that waited goes with the next flush, also once the flushes try it seldom (Dispatch
+/// spec 7, 11).
+#[tokio::test]
+async fn test_send_refused_first_message_lets_its_recipient_write() {
+    let p = Pair::new();
+    // `Mode::Plain` answers a note with a reply grant of its own.
+    let protocol = ApiProtocol::new(Mode::LocalNote);
+    let mut shop = p.join(&p.alice, "shop", &protocol).await;
+    let mut phone = p.join(&p.bob, "phone", &protocol).await;
+    let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
+    let (waiting, delivery) = shop.send(Pair::note(&p.bob, "hello")).await.unwrap();
+    assert!(queued_with(&delivery, "not_admitted"), "{delivery:?}");
+    assert_eq!(reply_grants_for(p.alice.dispatch(), bob), (1, 0));
+    p.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
+    let report = shop.flush_outbox().await.unwrap();
+    assert_eq!(report.queued, std::slice::from_ref(&waiting));
+    let left = shop.outbox_delivery(&waiting).await.unwrap().unwrap();
+    assert_eq!(left.tries, 1, "the flush left it out");
+
+    let (_, delivery) = phone.send(Pair::note(&p.alice, "hi")).await.unwrap();
+    assert!(
+        matches!(delivery, Delivery::Accepted { .. }),
+        "{delivery:?}"
+    );
+    shop.receive_and_look_up(None).await.unwrap();
+    let report = shop.flush_outbox().await.unwrap();
+    assert_eq!(report.done, [waiting]);
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
+    assert_eq!(reply_grants_for(p.alice.dispatch(), bob), (1, 0));
+}
+
+/// Two who write to each other first, neither of whom admitted the other, both get their
+/// message (Dispatch spec 7).
+#[tokio::test]
+async fn test_send_two_who_write_first_admit_each_other() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut shop = p.join(&p.alice, "shop", &protocol).await;
+    let mut phone = p.join(&p.bob, "phone", &protocol).await;
+    let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
+    shop.queue(Pair::note(&p.bob, "hello")).await.unwrap();
+    phone.queue(Pair::note(&p.alice, "hi")).await.unwrap();
+    for _ in 0..2 {
+        shop.flush_outbox().await.unwrap();
+        phone.flush_outbox().await.unwrap();
+    }
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
+    assert_eq!(p.alice.dispatch().entries_from(&bob), 1);
+    assert_eq!(reply_grants_for(p.alice.dispatch(), bob), (1, 0));
+    assert_eq!(reply_grants_for(p.bob.dispatch(), alice), (1, 0));
+}
+
+/// A first message whose recipient can't be reached keeps the question whether a reply grant is
+/// owed: one the app holds may be removed before the message goes, which writes it again
+/// (Dispatch spec 7).
+#[tokio::test]
+async fn test_send_reply_grant_removed_before_the_message_goes_is_written_again() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut shop = p.join(&p.alice, "shop", &protocol).await;
+    let mut till = p.join(&p.alice, "till", &protocol).await;
+    let mut phone = p.join(&p.bob, "phone", &protocol).await;
+    let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
+    phone.invite(&alice).await.unwrap();
+    shop.invite(&bob).await.unwrap();
+    p.bob.dispatch().fail_next(Fault::Unreachable {
+        path: "/".into(),
+        after: 0,
+    });
+    let (waiting, delivery) = shop.send(Pair::note(&p.bob, "hello")).await.unwrap();
+    assert!(matches!(delivery, Delivery::Queued { .. }), "{delivery:?}");
+    till.remove_reply(&bob).await.unwrap();
+    shop.receive(None).await.unwrap();
+    assert_eq!(reply_grants_for(p.alice.dispatch(), bob), (1, 1));
+    let report = shop.flush_outbox().await.unwrap();
+    assert_eq!(report.done, [waiting]);
+    assert_eq!(reply_grants_for(p.alice.dispatch(), bob), (2, 1));
+}
+
+/// A reply grant that certainly wasn't applied, as it never left the device or was answered `429
+/// rate_limited`, isn't kept: the next try writes it, and a hold or a withdrawal before that ends
+/// it.
+#[tokio::test]
+async fn test_send_reply_grant_not_applied_goes_by_what_holds_the_message_then() {
+    for (withdrawn, limited) in [(false, false), (true, false), (false, true), (true, true)] {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let mut shop = p.join(&p.alice, "shop", &protocol).await;
+        let mut phone = p.join(&p.bob, "phone", &protocol).await;
+        let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
+        phone.invite(&alice).await.unwrap();
+        let path = "/ops".into();
+        p.alice.dispatch().fail_next(if limited {
+            Fault::Error {
+                path,
+                code: ErrorCode::RateLimited,
+                current: json!(null),
+            }
+        } else {
+            Fault::Unreachable { path, after: 0 }
+        });
+        let (waiting, delivery) = shop.send(Pair::note(&p.bob, "hello")).await.unwrap();
+        assert!(
+            matches!(&delivery, Delivery::Queued { last_error: Some(why), .. } if !why.contains("kept")),
+            "{delivery:?}"
+        );
+        assert!(shop.kept_ahead().await.unwrap().is_none());
+        if withdrawn {
+            assert!(shop.withdraw_message("sample", &waiting).await.unwrap());
+        } else {
+            shop.hold_queued(&bob).await.unwrap();
+        }
+        shop.flush_outbox().await.unwrap();
+        assert_eq!(reply_grants_for(p.alice.dispatch(), bob), (0, 0));
+        if !withdrawn {
+            shop.release_queued(&bob).await.unwrap();
+            assert_eq!(shop.flush_outbox().await.unwrap().done, [waiting]);
+            assert_eq!(reply_grants_for(p.alice.dispatch(), bob), (1, 0));
+        }
+    }
+}
+
+/// An app that isn't current has its reply grant refused as it would have the message: the
+/// message says so, waits for a renewal, and ends at its firm bound without one (Dispatch spec
+/// 11).
+#[tokio::test]
+async fn test_send_reply_grant_refused_to_an_app_not_current_ends_the_wait() {
+    for code in [ErrorCode::NotCurrent, ErrorCode::CertExpired] {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let mut shop = p.join(&p.alice, "shop", &protocol).await;
+        let _phone = p.join(&p.bob, "phone", &protocol).await;
+        let bob = p.bob.identity().public();
+        let waiting = shop.queue(Pair::note(&p.bob, "hello")).await.unwrap();
+        if code == ErrorCode::CertExpired {
+            p.clock.set_ms(shop.cert().expires_at() + 1);
+        } else {
+            p.alice.dispatch().fail_next(Fault::Error {
+                path: "/ops".into(),
+                code,
+                current: json!(null),
+            });
+        }
+        let first = p.clock.now_ms();
+        shop.flush_outbox().await.unwrap();
+        let delivery = shop.delivery(&waiting).await.unwrap();
+        assert!(
+            matches!(
+                delivery,
+                Some(Delivery::Queued {
+                    undeliverable_since_ms: Some(at),
+                    undeliverable_reason: Some(crate::app::UndeliverableReason::NotCurrent),
+                    ..
+                }) if at == first
+            ),
+            "{delivery:?}"
+        );
+        assert_eq!(reply_grants_for(p.alice.dispatch(), bob), (0, 0));
+        p.clock.advance_ms(crate::app::UNDELIVERABLE_MAX_MS);
+        shop.flush_outbox().await.unwrap();
+        assert!(shop.delivery(&waiting).await.unwrap().is_none());
+    }
 }
 
 #[tokio::test]
@@ -6415,6 +6582,31 @@ async fn test_backup_outbox_window_holds_on_a_device_clock_behind() {
         p.bob.dispatch().entries_from(&p.alice.identity().public()),
         0
     );
+}
+
+/// A restored message that was never tried ends at its replay deadline by the service's time,
+/// which a device clock behind doesn't show yet, and its reply grant isn't written.
+#[tokio::test]
+async fn test_backup_outbox_window_past_on_a_device_clock_behind_writes_no_reply_grant() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    drop(wallet);
+    p.clock.advance_ms(32 * DAY_MS);
+    let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+    let mut env = p.env(&p.alice, Arc::new(MemoryStore::new()));
+    env.clock = Arc::new(crate::clock::TestClock::new(p.clock.now_ms() - 3 * DAY_MS))
+        as Arc<dyn crate::clock::Clock>;
+    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
+        .await
+        .unwrap();
+    release_held(&mut restored, "sample").await;
+    let report = restored.flush_outbox().await.unwrap();
+    assert_eq!(report.unknown, [msg_id]);
+    let grants = reply_grants_for(p.alice.dispatch(), p.bob.identity().public());
+    assert_eq!(grants, (0, 0));
 }
 
 /// A restored note tried at `offset` from its replay deadline: whether it went.
