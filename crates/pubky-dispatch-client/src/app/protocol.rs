@@ -1486,7 +1486,8 @@ pub trait Protocol: Send + Sync {
     /// A collection name with a policy that is permanent in every generation, as that of history
     /// records is, has no history itself, under any of its policies: a listing reads such
     /// collections last, so that their history records aren't older than the records they tell of.
-    /// [`super::ProtocolSet::new`] refuses a protocol that says otherwise, as far as it can tell.
+    /// [`super::ProtocolSet::new`] refuses a protocol that says otherwise. Where it does so for a
+    /// certain sub-scope alone, that history is refused, as [`super::Refusal::Usage`] too.
     ///
     /// With a history:
     /// - a record's delete, or its absence at the Dispatch, leaves the app its last copy, which

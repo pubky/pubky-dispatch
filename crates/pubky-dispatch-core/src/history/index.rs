@@ -174,27 +174,6 @@ impl IndexPage {
         Ok(page)
     }
 
-    /// Add `file`, or its keys where the page names it. `false`, with nothing added, when the page
-    /// has no room for it: its JSON would pass the 262,140 bytes of a sealed value (Dispatch wire
-    /// 6.2).
-    fn add(&mut self, file: &ListedFile) -> Result<bool> {
-        let known = self.files.iter_mut().find(|known| known.name == file.name);
-        let before = known.as_deref().cloned();
-        match known {
-            Some(known) => known.take(file),
-            None => self.files.push(file.clone()),
-        }
-        if self.json().len() <= MAX_JSON_LEN {
-            return Ok(true);
-        }
-        let known = self.files.iter_mut().find(|known| known.name == file.name);
-        match known.zip(before) {
-            Some((known, before)) => *known = before,
-            None => _ = self.files.pop(),
-        }
-        Ok(false)
-    }
-
     fn check(&self) -> Result<()> {
         if self.files.is_empty() {
             return invalid("Dispatch wire 3.14: a page names a file");
@@ -204,6 +183,46 @@ impl IndexPage {
             return invalid("Dispatch wire 3.14: a page names a file once");
         }
         Ok(())
+    }
+}
+
+/// A page that takes entries, with the length of its JSON: so each entry is written out once,
+/// however many the page has.
+pub(super) struct Filling {
+    pub(super) page: IndexPage,
+    pub(super) len: usize,
+}
+
+impl Filling {
+    pub(super) fn of(page: IndexPage) -> Self {
+        let len = page.json().len();
+        Self { page, len }
+    }
+
+    /// Add `file`, or what it has besides where the page names it. `false`, with nothing added,
+    /// when the page has no room for it: its JSON would pass the 262,140 bytes of a sealed value
+    /// (Dispatch wire 6.2).
+    pub(super) fn add(&mut self, file: &ListedFile) -> bool {
+        let files = &mut self.page.files;
+        let comma = usize::from(!files.is_empty());
+        let known = files.iter_mut().find(|known| known.name == file.name);
+        let mut entry = known.as_deref().unwrap_or(file).clone();
+        let before = known.as_deref().map(|known| known.json().len());
+        entry.take(file);
+        let len = match before {
+            Some(before) => self.len.saturating_sub(before),
+            None => self.len.saturating_add(comma),
+        };
+        let len = len.saturating_add(entry.json().len());
+        if len > MAX_JSON_LEN {
+            return false;
+        }
+        match known {
+            Some(known) => *known = entry,
+            None => files.push(entry),
+        }
+        self.len = len;
+        true
     }
 }
 
@@ -438,9 +457,8 @@ impl Index {
         let mut kept = index.map_or_else(Vec::new, |index| index.root.pages.clone());
         // The page being filled, and its name while it is as stored.
         let mut stored = kept.pop();
-        let mut page = index
-            .and_then(|index| index.pages.last().cloned())
-            .unwrap_or_default();
+        let last = index.and_then(|index| index.pages.last().cloned());
+        let mut filling = Filling::of(last.unwrap_or_default());
         let mut pages = Vec::new();
         for mut file in unite(files) {
             if let Some(known) = named.get(&file.name) {
@@ -449,13 +467,13 @@ impl Index {
                 }
                 file.keys.retain(|key| !known.keys.contains(key));
             }
-            if !page.add(&file)? {
+            if !filling.add(&file) {
                 match stored {
                     Some(name) => kept.push(name),
-                    None => pages.push(page),
+                    None => pages.push(filling.page),
                 }
-                page = IndexPage::default();
-                if !page.add(&file)? {
+                filling = Filling::of(IndexPage::default());
+                if !filling.add(&file) {
                     return invalid(
                         "Dispatch wire 3.14: a file names more records than a page holds",
                     );
@@ -467,7 +485,7 @@ impl Index {
             Some(name) if index.is_some_and(|index| index.root.lost_before < lost_before) => {
                 kept.push(name);
             }
-            None if !page.files.is_empty() => pages.push(page),
+            None if !filling.page.files.is_empty() => pages.push(filling.page),
             _ => return Ok(None),
         }
         let update = IndexUpdate {
