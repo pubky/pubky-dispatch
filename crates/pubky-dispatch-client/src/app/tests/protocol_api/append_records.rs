@@ -520,17 +520,7 @@ async fn test_append_records_message_that_was_held_is_sealed_when_it_goes() {
             after: 0,
         });
         setup.wallet.flush_message(id).await.unwrap();
-        pair.bob.dispatch().revoke(phone.app_id()).unwrap();
-        let removed = RemovedApp {
-            app_id: phone.app_id(),
-            distrust_from: pair.clock.now_ms(),
-        };
-        pair.bob
-            .next_doc(|body| {
-                body.apps.retain(|app| app.app_id != phone.app_id());
-                body.removed.push(removed);
-            })
-            .unwrap();
+        remove_app(pair, &phone);
         pair.clock.advance_ms(DOC_CACHE_MS);
         let from = pair.router.log().len();
         let sent = setup.wallet.flush_message(id).await.unwrap();

@@ -14,7 +14,8 @@
 //! 3. **Sealing**: the signed plaintext is sealed to every recipient app the directory gives
 //!    (Dispatch spec 8.1). Right before the append the envelope is committed with the
 //!    `apps_version` it was sealed for, so one that a hold stops earlier is never kept: the next
-//!    try seals anew, for the apps the recipient has then. With the first, `envelope_sent`
+//!    try seals anew, for the apps the recipient has then, also where the outbox holds one that
+//!    was never sent. With the first, `envelope_sent`
 //!    and a replay deadline (`SENT_RETENTION_MS` less `CLOCK_TOLERANCE_MS` from the device
 //!    clock then, unless the item already carries one from a restore, [`App::queue_stored`],
 //!    or a re-send) commit together; a message never yet tried has no replay deadline. Every
@@ -3701,8 +3702,12 @@ impl App {
             trying.at = Some(at);
             trying.own_identity = OwnIdentity::IfOlder;
         }
+        // One that was never sent isn't sent now either: the recipient may have removed an app
+        // since.
         if let Some(sealed) = &item.sealed
-            && (sealed.origin != doc.inbox().url || sealed.generation != doc.generation())
+            && (!item.envelope_sent
+                || sealed.origin != doc.inbox().url
+                || sealed.generation != doc.generation())
         {
             item.sealed = None;
         }
@@ -3926,7 +3931,7 @@ impl App {
         Ok(Tried::Ask(self.ask_lane_doc(&item.to)))
     }
 
-    /// Append the envelope `sealed` now, or without one the envelope kept, unless a hold or the
+    /// Append the envelope `sealed` now, or without one the envelope sent before, unless a hold or the
     /// replay deadline stops it. Boxed where it is made, as `App::try_item` says.
     fn append<'a>(
         &'a mut self,
@@ -3957,10 +3962,11 @@ impl App {
         // non-delivery nor outlive the duplicate window (Dispatch spec 11). An envelope that
         // was stopped before this goes nowhere: the recipient may have removed an app since.
         let new = sealed.is_some();
-        let Some(sealed) = sealed.or_else(|| item.sealed.clone()) else {
+        let sent = || item.sealed.clone().filter(|_| item.envelope_sent);
+        let Some(sealed) = sealed.or_else(sent) else {
             return Ok(Tried::Queued("not sealed".into()));
         };
-        if new || !item.envelope_sent {
+        if new {
             if item.replay_until_ms.is_none() {
                 item.replay_until_ms = Some(replay_deadline(self.now()));
             }
