@@ -2331,7 +2331,7 @@ impl App {
         )
     }
 
-    async fn fetch_record_application(
+    pub(super) async fn fetch_record_application(
         &mut self,
         key: &[u8; 32],
         collection: &Collection,

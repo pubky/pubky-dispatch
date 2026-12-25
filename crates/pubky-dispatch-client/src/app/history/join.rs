@@ -341,7 +341,10 @@ impl App {
             standing,
             Standing::Left | Standing::Unreadable | Standing::Unknown(_)
         );
-        Ok(is_known && self.can_seal(place) && self.may_write_now().await?)
+        Ok(is_known
+            && self.can_seal(place)
+            && self.may_name_index(place).await?
+            && self.may_write_now().await?)
     }
 
     /// Whether the app has the key of the current data epoch: without it, it can write neither a

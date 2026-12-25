@@ -16,7 +16,7 @@ use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::{Collection, Fetched, PolicyFamily, WriteRead};
 use super::super::send::is_local;
-use super::super::{App, AppError, SharedRecord};
+use super::super::{App, AppError, FeedPosition, SharedRecord};
 use super::files::{Closed, FileRead, Opened, READS_AT_ONCE, Unusable, current, read_all};
 use super::index::{Judge, Rests, Standing, Wants, standing};
 use super::join::{NewIndex, list, remove, write};
@@ -366,7 +366,7 @@ enum Current {
     Held,
     /// The app doesn't take it.
     NotTaken,
-    /// Nothing: the answer is from before what the app has seen, for one.
+    /// Nothing: the answer is older than the newest one the app had, for one.
     Unsaid,
 }
 
@@ -827,19 +827,28 @@ impl App {
     async fn read_history_record(&mut self, place: &Place) -> Result<Current, AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
+        let seen = self.state.chain.as_ref().and_then(|chain| chain.newest);
         let target = &place.target;
         let natural_key = Some(target.natural_key.as_slice());
-        let read = self.fetch_record(&place.key, &target.collection, natural_key);
-        let read = read.await?;
-        let (standing, _) = standing(&self.history_view(), place)?;
+        let read = self.fetch_record_application(&place.key, &target.collection, natural_key);
+        let (read, shown) = Box::pin(read).await?;
+        let head = match read {
+            Fetched::Absent(head) => Some(head),
+            _ => shown.map(|(_, _, head)| head),
+        };
+        // An older answer may leave out a write that is there by now.
+        let is_older = seen.is_some_and(|seen| {
+            let seen = FeedPosition {
+                generation: seen.generation,
+                seq: seen.seq,
+            };
+            head.is_none_or(|head| !self.covers(head, seen))
+        });
         Ok(match read {
             Fetched::NotHosted(error) => return Err(AppError::Dispatch(*error)),
+            _ if is_older => Current::Unsaid,
             Fetched::Absent(_) | Fetched::Read(WriteRead::Taken | WriteRead::Equal) => {
-                match standing {
-                    // The answer is from before the write that the app saw and didn't take.
-                    Standing::Unknown(_) => Current::Unsaid,
-                    _ => Current::Held,
-                }
+                Current::Held
             }
             Fetched::Read(read) if read.says_of_now() => Current::NotTaken,
             Fetched::Read(_) => Current::Unsaid,
