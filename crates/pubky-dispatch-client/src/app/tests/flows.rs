@@ -10717,3 +10717,52 @@ async fn test_app_restore_signs_again_a_held_receive_key_record_that_doesnt_veri
     let record = ReceiveKeyRecord::verify(record, &cert).unwrap();
     assert_eq!((record.n(), record.kid()), (original.n(), original.kid()));
 }
+
+/// How often `events` tell the message at `seq` received.
+fn times_told(events: &[AppEvent], seq: u64) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, AppEvent::MessageReceived { seq: s, .. } if *s == seq))
+        .count()
+}
+
+/// The commit of an applied effect reports its message itself, so that what fails after it,
+/// such as the checks of an own attempt's proof, can't take the report with it.
+#[tokio::test]
+async fn test_app_effect_commit_tells_the_message_received_once() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let (seq, _) = w.note(app.app_id(), "note");
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.receive_known(None).await.is_err());
+    assert_eq!(times_told(&app.take_events(), seq), 0);
+    let pending = app.state.pending_effect.clone().unwrap();
+    let batch = crate::client::Batch::from_body(pending.body.clone()).unwrap();
+    // The commit alone, with nothing run after it.
+    app.commit_effect(&pending, &batch, &[], None)
+        .await
+        .unwrap();
+    assert_eq!(times_told(&app.take_events(), seq), 1);
+    let report = app.receive_known(None).await.unwrap();
+    assert_eq!(times_told(&report.events, seq), 0);
+    assert_eq!(times_told(&app.take_events(), seq), 0);
+}
+
+#[tokio::test]
+async fn test_app_kept_effect_found_applied_tells_the_message_once() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let (seq, _) = w.note(app.app_id(), "note");
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.receive_known(None).await.is_err());
+    let mut events = app.take_events();
+    for _ in 0..2 {
+        events.extend(app.receive_known(None).await.unwrap().events);
+        events.extend(app.take_events());
+    }
+    assert!(app.state.pending_effect.is_none());
+    assert_eq!(times_told(&events, seq), 1, "{events:?}");
+    assert_eq!(w.effects(), 1);
+}

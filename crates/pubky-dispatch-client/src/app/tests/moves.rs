@@ -11945,3 +11945,41 @@ async fn test_scripted_key_changes_take_a_cursor_from_the_sequences_first_genera
         (400, Some("bad_request".to_owned()))
     );
 }
+
+/// The page that dates a loss moves the chain, which is saved with the date also when it
+/// shows no gap (Dispatch spec 12.6 step 1).
+#[tokio::test]
+async fn test_loss_dated_without_a_gap_saves_the_chain_with_the_date() {
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
+    let lost = lost_world(Arc::clone(&store) as Arc<dyn StateStore>).await;
+    let mut app = load_loss(&lost, Arc::clone(&store) as Arc<dyn StateStore>)
+        .await
+        .unwrap();
+    app.refresh_identity().await.unwrap();
+    // The loss starts, and stays at its registration.
+    lost.next.fail_next(Fault::Error {
+        path: "ops".into(),
+        code: ErrorCode::Unavailable,
+        current: Value::Null,
+    });
+    app.receive(None).await.unwrap_err();
+    // The registration and its date are saved; the end of the step, after them, fails.
+    store.fail_put_once(crate::app::recovery::keys::LOSS.as_bytes());
+    app.receive(None).await.unwrap_err();
+    assert!(!app.chain_gap());
+    let held = app.state.chain.as_ref().unwrap();
+    let held = (held.verified_seq(), held.newest, held.read_through);
+    assert!(held.0 > 0, "the page moved the chain");
+    drop(app);
+    let app = load_loss(&lost, store).await.unwrap();
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.step, crate::app::RecoveryStep::Register);
+    let saved = app.state.chain.as_ref().unwrap();
+    assert_eq!(
+        (saved.verified_seq(), saved.newest, saved.read_through),
+        held
+    );
+}

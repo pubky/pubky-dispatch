@@ -1584,10 +1584,7 @@ impl App {
         if let Some(to) = pending.cursor_to {
             self.state.cursor.at_service = self.state.cursor.at_service.max(to);
         }
-        self.commit_effect(&pending, &batch, &[], Some(lists))
-            .await?;
-        self.effect_received(pending);
-        Ok(())
+        self.commit_effect(&pending, &batch, &[], Some(lists)).await
     }
 
     /// At a provider change, what the app signed for the generation it leaves and kept

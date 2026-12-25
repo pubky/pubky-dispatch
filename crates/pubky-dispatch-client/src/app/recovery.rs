@@ -1065,9 +1065,10 @@ impl App {
             });
             self.note_chain_gap((verified_seq, checkpoint_seq), true, tx)
                 .await?;
-            if let Some(chain) = self.state.chain.as_mut() {
-                chain.write(tx)?;
-            }
+        }
+        // The page moved the chain, also without a gap: saved with the date it gives.
+        if let Some(chain) = self.state.chain.as_mut() {
+            chain.write(tx)?;
         }
         let Some(first @ FeedItem::Chain(item)) = page.items.first() else {
             return fallback();

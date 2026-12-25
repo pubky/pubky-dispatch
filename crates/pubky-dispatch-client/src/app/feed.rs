@@ -2316,8 +2316,6 @@ impl App {
                         (entry.sender, received.message.msg_id.clone()),
                         received.hash(),
                     );
-                    let event = self.received_event(entry, &received);
-                    self.events.push(event);
                     return Ok(Step::Pass);
                 }
                 Sent::Conflict(current) => {
@@ -2475,18 +2473,6 @@ impl App {
             message.kind.clone(),
             message.msg_id.clone(),
         )
-    }
-
-    /// A kept effect found applied.
-    pub(super) fn effect_received(&mut self, effect: PendingEffect) {
-        let event = self.receipt_event(
-            effect.entry.receipt,
-            effect.seq,
-            effect.sender,
-            effect.kind,
-            effect.msg_id,
-        );
-        self.events.push(event);
     }
 
     /// The sender may admit the app now, so the next pass over the outbox
@@ -2725,7 +2711,7 @@ impl App {
 
     /// The outcome of an applied effect, with the proofs its answer carried, if any: what
     /// its operations settle, the processed pair, the protocol's local writes and the
-    /// cursor, in one commit.
+    /// cursor, in one commit, which also reports the message received.
     pub(super) async fn commit_effect(
         &mut self,
         pending: &PendingEffect,
@@ -2786,6 +2772,13 @@ impl App {
             chain.write(&mut tx)?;
         }
         self.state.pending_effect = None;
+        tx.report(self.receipt_event(
+            pending.entry.receipt,
+            pending.seq,
+            pending.sender,
+            pending.kind.clone(),
+            pending.msg_id.clone(),
+        ));
         self.commit(tx).await
     }
 
@@ -2836,9 +2829,7 @@ impl App {
             }
             Err(error) => return Err(error),
         };
-        self.commit_effect(&pending, batch, &proofs, None).await?;
-        self.effect_received(pending);
-        Ok(())
+        self.commit_effect(&pending, batch, &proofs, None).await
     }
 
     /// A kept effect answered `409 stale_generation` past the window in which that answer
@@ -2962,7 +2953,7 @@ impl App {
             return self.resend_earlier_effect(pending, &batch).await;
         }
         match self.run_effect(pending.clone(), &batch, true).await? {
-            Sent::Applied => self.effect_received(pending),
+            Sent::Applied => {}
             // The entry is read again from the cursor, which didn't pass it, or from the
             // local store, and its effect built again.
             Sent::Conflict(_)
