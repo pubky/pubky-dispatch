@@ -17,7 +17,7 @@ use super::own_store::{entries, put_back};
 use super::*;
 use crate::TransportError;
 use crate::app::claims::check_claim_page;
-use crate::app::{Alarm, AppError, ClaimLookup, ClaimOp, ObligationDeadline, Refusal};
+use crate::app::{Alarm, AppError, AppEvent, ClaimLookup, ClaimOp, ObligationDeadline, Refusal};
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault};
 use crate::transport::{BoxFuture, Request, Response, Transport};
@@ -652,6 +652,8 @@ async fn test_claim_list_reads_the_claims_asked_for_first() {
     }
     app.refresh_identity().await.unwrap();
     app.read_claim(&[2; 32]).await.unwrap().unwrap();
+    // The attempt held is orphaned by then, so the list doesn't answer for its claim.
+    w.clock.advance_ms(61_000);
     let from = router.log().len();
     assert_eq!(app.read_claims(&[[3; 32]]).await.unwrap().len(), 2);
     let log = router.log();
@@ -771,4 +773,423 @@ async fn test_claim_list_page_without_next_is_refused() {
     app.read_claims(&[[2; 32]]).await.unwrap_err();
     assert_eq!(app.alarm(), None);
     assert_eq!(app.read_claims(&[[2; 32]]).await.unwrap().len(), 1);
+}
+
+/// The phone leaves the claims of `keys` failed, and the app follows its feed, which shows it
+/// every entry.
+async fn follow_failed(w: &World, app: &mut App, phone: &AppKeys, keys: std::ops::Range<u8>) {
+    for key in keys {
+        leave(w, &w.dispatch, phone, key, Wrote::Failed, DEADLINE);
+    }
+    app.receive(None).await.unwrap();
+}
+
+/// The claims of [key; 32] for each of `keys`.
+fn claims_of(keys: std::ops::Range<u8>) -> Vec<[u8; 32]> {
+    keys.map(|key| [key; 32]).collect()
+}
+
+/// Mark every claim the app follows to read again, as a feed that showed a stub does, and read
+/// them within `budget`. Returns whether marks are left past it, and the requests.
+async fn reread(app: &mut App, router: &Router, budget: Option<u64>) -> (bool, (usize, usize)) {
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::claims::STUB_SEEN, &()).unwrap();
+    app.commit(tx).await.unwrap();
+    reread_marked(app, router, budget).await
+}
+
+/// [`reread`], of the claims marked before.
+async fn reread_marked(
+    app: &mut App,
+    router: &Router,
+    budget: Option<u64>,
+) -> (bool, (usize, usize)) {
+    if let Some(budget) = budget {
+        app.config.call_budget_ms = budget;
+    }
+    let (from, budget) = (router.log().len(), app.begin_budget());
+    let left = app.reread_claims(Some(&budget)).await.unwrap();
+    (left, reads(router, from))
+}
+
+/// The claims marked to read again.
+async fn marked(app: &App) -> usize {
+    let marks = app.reader().scan::<Value>("clread/").await.unwrap();
+    marks.len()
+}
+
+/// The claims `app` was told changed, and forget them.
+fn changed(app: &mut App) -> Vec<[u8; 32]> {
+    let events = app.take_events().into_iter();
+    let claims = events.filter_map(|event| match event {
+        AppEvent::ClaimChanged { claim_key } => Some(claim_key),
+        _ => None,
+    });
+    claims.collect()
+}
+
+/// Claims on which nothing was written since the app's feed showed them take the list and no
+/// read of their own, however many they are; the answers and the store are those of a read of
+/// each.
+#[tokio::test]
+async fn test_claim_list_answers_for_unchanged_claims() {
+    for count in [1, 10, 40] {
+        let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+        follow_failed(&w, &mut app, &phone, 1..count + 1).await;
+        let asked = claims_of(1..count + 1);
+        let from = router.log().len();
+        let found = app.read_claims(&asked).await.unwrap();
+        assert_eq!(reads(&router, from), (1, 0), "{count}");
+        let listed = kept(&app).await;
+        let mut expected = std::collections::BTreeMap::new();
+        for key in &asked {
+            let lookup = app.read_claim_with_evidence(key).await.unwrap();
+            assert!(
+                matches!(&lookup, ClaimLookup::Found { entries, .. } if entries.len() == 2),
+                "{lookup:?}"
+            );
+            expected.insert(*key, lookup);
+        }
+        assert_eq!(found, expected);
+        assert_eq!(listed, kept(&app).await);
+    }
+}
+
+/// After the stub of another claim's entry the app reads the claims it follows again: one by one
+/// below five, and from five on with one request for all on which nothing was written.
+#[tokio::test]
+async fn test_claim_list_serves_the_reads_after_a_stub() {
+    for (count, expected) in [
+        (1, (0, 1)),
+        (4, (0, 4)),
+        (5, (1, 0)),
+        (10, (1, 0)),
+        (40, (1, 0)),
+    ] {
+        let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+        follow_failed(&w, &mut app, &phone, 1..count + 1).await;
+        leave(&w, &w.dispatch, &phone, 200, Wrote::Done, DEADLINE);
+        app.take_events();
+        let from = router.log().len();
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(reads(&router, from), expected, "{count}");
+        assert!(!report.more);
+        assert_eq!(marked(&app).await, 0);
+        let is_change = |event: &AppEvent| matches!(event, AppEvent::ClaimChanged { .. });
+        assert!(!report.events.iter().any(is_change), "{:?}", report.events);
+    }
+}
+
+/// What another own app wrote is seen by the first read after it: a late `done` on a failed
+/// attempt in the list itself, a new attempt by a read of that claim alone.
+#[tokio::test]
+async fn test_claim_list_shows_what_another_app_wrote_at_once() {
+    for after_stub in [false, true] {
+        let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+        follow_failed(&w, &mut app, &phone, 1..11).await;
+        assert_eq!(app.read_claims(&[]).await.unwrap().len(), 10);
+        let done = ClaimOp::done([3; 32], 2, [3; 16], Basis::Evidence, Some([1; 32])).unwrap();
+        w.dispatch.app_op(&phone, done.kind()).unwrap();
+        let again = ClaimOp::attempt([4; 32], 2, [44; 16], 3600, Some(DEADLINE));
+        w.dispatch.app_op(&phone, again.kind()).unwrap();
+        app.take_events();
+        if after_stub {
+            let (left, requests) = reread(&mut app, &router, None).await;
+            assert_eq!((left, requests), (false, (1, 1)));
+            let mut changed = changed(&mut app);
+            changed.sort_unstable();
+            assert_eq!(changed, [[3; 32], [4; 32]]);
+        } else {
+            let from = router.log().len();
+            let found = app.read_claims(&claims_of(1..11)).await.unwrap();
+            assert_eq!(reads(&router, from), (1, 1));
+            let settled = &found[&[3; 32]];
+            assert!(
+                matches!(settled, ClaimLookup::Found { read, .. } if read.view.tombstone),
+                "{settled:?}"
+            );
+            let open = &found[&[4; 32]];
+            assert!(
+                matches!(open, ClaimLookup::Found { read, .. } if read.entries.len() == 3),
+                "{open:?}"
+            );
+        }
+        let view = async |key| app.claim_evidence(&[key; 32]).await.unwrap().unwrap().view;
+        assert_eq!(view(3).await.status, ClaimStatus::Settled);
+        assert_eq!(view(4).await.status, ClaimStatus::Attempting);
+        assert_eq!(view(5).await.status, ClaimStatus::Free);
+    }
+}
+
+/// An open attempt that aged is another view at the same step, so its claim is read once more;
+/// from then on the list answers for it, and still notes when it showed the attempt open.
+#[tokio::test]
+async fn test_claim_list_with_an_open_attempt() {
+    let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+    leave(&w, &w.dispatch, &phone, 2, Wrote::Open, DEADLINE);
+    app.receive(None).await.unwrap();
+    let shown_open = async |app: &App| {
+        let key = format!("claim/{}", b64(&[2; 32]));
+        let kept: Value = app.reader().get(&key).await.unwrap().unwrap();
+        kept["unresolved_at_ms"].as_u64()
+    };
+    assert_eq!(shown_open(&app).await, None);
+    let mut last = None;
+    for singly in [0, 1, 0] {
+        let from = router.log().len();
+        let found = app.read_claims(&[[2; 32]]).await.unwrap();
+        assert_eq!(reads(&router, from), (1, singly));
+        assert!(matches!(found[&[2; 32]], ClaimLookup::Found { .. }));
+        let at = shown_open(&app).await;
+        assert!(at > last, "{at:?} after {last:?}");
+        last = at;
+        w.clock.advance_ms(61_000);
+    }
+}
+
+/// The view alone isn't enough: a claim is read where the app lacks an entry of it, holds one of
+/// the claim before it in its place, found it deleted before, or where it was rebuilt from
+/// uploads or is divergent.
+#[tokio::test]
+async fn test_claim_list_reads_a_claim_it_cant_answer_for() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        EntryMissing,
+        EntryOfTheClaimBefore,
+        FoundDeleted,
+        Rebuilt,
+        Divergent,
+    }
+    for case in [
+        Case::EntryMissing,
+        Case::EntryOfTheClaimBefore,
+        Case::FoundDeleted,
+        Case::Rebuilt,
+        Case::Divergent,
+    ] {
+        let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+        leave(&w, &w.dispatch, &phone, 2, Wrote::Failed, EARLY);
+        app.receive(None).await.unwrap();
+        let row = async |app: &App, step: u64| {
+            let rows = app.reader().scan::<Value>("clent/").await.unwrap();
+            let (rest, value) = rows
+                .into_iter()
+                .nth(usize::try_from(step).unwrap())
+                .unwrap();
+            (format!("clent/{rest}"), value)
+        };
+        let (first, before) = row(&app, 0).await;
+        let mut again = false;
+        match case {
+            Case::EntryMissing => {
+                let mut tx = app.tx().unwrap();
+                tx.delete(&first).unwrap();
+                app.commit(tx).await.unwrap();
+            }
+            Case::EntryOfTheClaimBefore => {
+                w.clock.set_ms(LATER);
+                w.dispatch.lock().shared.delete_claim(&[2; 32]);
+                let opened = ClaimOp::attempt([2; 32], 0, [22; 16], 3600, Some(DEADLINE * 2));
+                w.dispatch.app_op(&phone, opened.kind()).unwrap();
+                let failed = ClaimOp::failed([2; 32], 1, [22; 16]);
+                w.dispatch.app_op(&phone, failed.kind()).unwrap();
+                app.refresh_identity().await.unwrap();
+                app.receive(None).await.unwrap();
+                assert_ne!(row(&app, 0).await.1, before);
+                let mut tx = app.tx().unwrap();
+                tx.put(&first, &before).unwrap();
+                app.commit(tx).await.unwrap();
+            }
+            Case::FoundDeleted => {
+                // As a read keeps it that found the claim gone.
+                let key = format!("claim/{}", b64(&[2; 32]));
+                let mut kept: Value = app.reader().get(&key).await.unwrap().unwrap();
+                kept["deleted"] = json!(true);
+                let mut tx = app.tx().unwrap();
+                tx.put(&key, &kept).unwrap();
+                app.commit(tx).await.unwrap();
+            }
+            Case::Rebuilt | Case::Divergent => {
+                {
+                    let mut service = w.dispatch.lock();
+                    let claim = service.shared.claims.get_mut(&[2; 32]).unwrap();
+                    claim.rebuilt = case == Case::Rebuilt;
+                    claim.divergent = case == Case::Divergent;
+                }
+                // Held as listed after this read, and read each time all the same.
+                app.read_claim(&[2; 32]).await.unwrap().unwrap();
+                again = true;
+            }
+        }
+        let from = router.log().len();
+        let found = app.read_claims(&[[2; 32]]).await.unwrap();
+        assert_eq!(reads(&router, from), (1, 1), "{case:?}");
+        assert_eq!(app.alarm(), None);
+        if case == Case::EntryOfTheClaimBefore {
+            let lookup = &found[&[2; 32]];
+            assert!(
+                matches!(lookup, ClaimLookup::Found { read, .. }
+                    if read.entries[0].entry.attempt_id == [22; 16]),
+                "{lookup:?}"
+            );
+        }
+        let from = router.log().len();
+        app.read_claims(&[[2; 32]]).await.unwrap();
+        assert_eq!(reads(&router, from), (1, usize::from(again)), "{case:?}");
+    }
+}
+
+/// A claim the list doesn't show isn't taken as gone from the list: a read of it decides.
+#[tokio::test]
+async fn test_claim_list_leaves_a_claim_it_doesnt_show_to_its_read() {
+    for deleted in [true, false] {
+        let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+        follow_failed(&w, &mut app, &phone, 1..11).await;
+        let deadline = if deleted { EARLY } else { DEADLINE };
+        leave(&w, &w.dispatch, &phone, 20, Wrote::Open, deadline);
+        app.receive(None).await.unwrap();
+        w.dispatch.lock().shared.delete_claim(&[20; 32]);
+        if deleted {
+            w.clock.set_ms(LATER);
+            app.refresh_identity().await.unwrap();
+            assert_eq!(reread(&mut app, &router, None).await, (false, (1, 1)));
+            let kept = app.claim_evidence(&[20; 32]).await.unwrap().unwrap();
+            assert!(kept.gone);
+            assert_eq!(marked(&app).await, 0);
+        } else {
+            let mut tx = app.tx().unwrap();
+            tx.put(crate::app::claims::STUB_SEEN, &()).unwrap();
+            app.commit(tx).await.unwrap();
+            let error = app.reread_claims(None).await.unwrap_err();
+            assert!(
+                matches!(error, AppError::Alarm(Alarm::Rollback { .. })),
+                "{error:?}"
+            );
+        }
+    }
+}
+
+/// Without the list, for whatever reason, the claims are read one by one as before, and every
+/// mark goes; a list that contradicts the chain is a rollback.
+#[tokio::test]
+async fn test_claim_list_that_fails_leaves_the_claims_to_their_reads() {
+    const PATH: &str = "/claims";
+    let unreachable = Fault::Unreachable {
+        path: PATH.into(),
+        after: 0,
+    };
+    let error = |code| Fault::Error {
+        path: PATH.into(),
+        code,
+        current: json!(null),
+    };
+    let head = |forked| {
+        move |seq: u64| Fault::Head {
+            path: "/claims".into(),
+            at: Some(seq - 1),
+            forked,
+        }
+    };
+    type Make = Box<dyn Fn(u64) -> Fault>;
+    let faults: [Make; 4] = [
+        Box::new(move |_| unreachable.clone()),
+        Box::new(move |_| error(ErrorCode::Unavailable)),
+        Box::new(move |_| error(ErrorCode::NotFound)),
+        Box::new(head(false)),
+    ];
+    for fault in faults {
+        let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+        follow_failed(&w, &mut app, &phone, 1..31).await;
+        let seq = w.dispatch.lock().seq;
+        w.dispatch.fail_next(fault(seq));
+        assert_eq!(reread(&mut app, &router, None).await, (true, (1, 16)));
+        assert_eq!(app.alarm(), None);
+        assert_eq!(marked(&app).await, 14);
+        w.dispatch.fail_next(fault(seq));
+        let next = reread_marked(&mut app, &router, None).await;
+        assert_eq!(next, (false, (1, 14)));
+        assert_eq!(marked(&app).await, 0);
+    }
+    let (w, _, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+    follow_failed(&w, &mut app, &phone, 1..11).await;
+    let seq = w.dispatch.lock().seq;
+    w.dispatch.fail_next(head(true)(seq));
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::claims::STUB_SEEN, &()).unwrap();
+    app.commit(tx).await.unwrap();
+    let error = app.reread_claims(None).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Alarm(Alarm::Rollback { .. })),
+        "{error:?}"
+    );
+}
+
+/// A list of a later generation than the app follows ends the call, as a read of a claim does:
+/// no claim is asked for at an account that may not hold it, so none counts as gone.
+#[tokio::test]
+async fn test_claim_list_of_a_later_generation_ends_the_reads() {
+    let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+    follow_failed(&w, &mut app, &phone, 1..11).await;
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::claims::STUB_SEEN, &()).unwrap();
+    app.commit(tx).await.unwrap();
+    {
+        let mut service = w.dispatch.lock();
+        service.tip.generation = 2;
+        for key in claims_of(1..11) {
+            service.shared.delete_claim(&key);
+        }
+    }
+    let from = router.log().len();
+    let error = app.reread_claims(None).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::NotNow(_))),
+        "{error:?}"
+    );
+    assert_eq!(reads(&router, from), (1, 0));
+    assert_eq!(app.alarm(), None);
+    assert_eq!(marked(&app).await, 10);
+}
+
+/// The pages of the list are read while each answers for five claims or more. One with fewer is
+/// the last, and the other claims are read one by one.
+#[tokio::test]
+async fn test_claim_list_pages_are_read_while_they_pay() {
+    for (a_page, expected) in [(6, (2, 0)), (4, (1, 8))] {
+        let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+        follow_failed(&w, &mut app, &phone, 1..13).await;
+        let page = app.client.claims(None, None).await.unwrap();
+        let bytes = page.claims[0].to_value().to_string().len();
+        // Room for the views of `a_page` claims with what separates them, not of one more.
+        w.dispatch.lock().max_page_bytes = bytes * a_page + bytes / 2;
+        assert_eq!(reread(&mut app, &router, None).await, (false, expected));
+        assert_eq!(marked(&app).await, 0);
+    }
+}
+
+/// Past its time budget a read asks for no page of the list, and still reads one claim, the one
+/// marked longest, so every mark goes in the end. A claim whose page wasn't read stays marked.
+#[tokio::test]
+async fn test_claim_list_past_the_budget_keeps_the_marks() {
+    let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+    follow_failed(&w, &mut app, &phone, 1..8).await;
+    assert_eq!(reread(&mut app, &router, Some(0)).await, (true, (0, 1)));
+    for left in (0..6).rev() {
+        assert_eq!(marked(&app).await, left + 1);
+        let read = reread_marked(&mut app, &router, Some(0)).await;
+        assert_eq!(read, (left > 0, (0, 1)));
+    }
+    assert_eq!(marked(&app).await, 0);
+
+    // The time runs out while the first of two pages is on its way.
+    let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+    follow_failed(&w, &mut app, &phone, 1..13).await;
+    let page = app.client.claims(None, None).await.unwrap();
+    let bytes = page.claims[0].to_value().to_string().len();
+    w.dispatch.lock().max_page_bytes = bytes * 6 + bytes / 2;
+    let clock = Arc::clone(&w.clock);
+    BetweenPages::route(&router, &w, move || clock.advance_ms(1_000));
+    app.client.claims(None, None).await.unwrap();
+    assert_eq!(reread(&mut app, &router, Some(500)).await, (true, (1, 1)));
+    assert_eq!(marked(&app).await, 5);
 }

@@ -688,14 +688,7 @@ impl App {
             let mut due = super::records::list_due_in(&self.reader(), &tx).await?;
             for name in self.protocols.names() {
                 let place = at.filter(|_| !self.may_tell(&name));
-                match (due.at(&name), place) {
-                    // Owed outside the feed already, or from an earlier item it is behind.
-                    (Some(None), _) | (Some(Some(_)), Some(_)) => {}
-                    _ => {
-                        due.to.retain(|(named, _)| *named != name);
-                        due.to.push((name, place));
-                    }
-                }
+                due.owe(name, place);
             }
             super::records::put_list_due(&mut tx, &due)?;
         }

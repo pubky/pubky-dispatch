@@ -189,7 +189,9 @@ pub struct ReceiveReport {
     pub senders_awaited: usize,
     /// The read judged again the page the read before it got, once a sender's `identity.json`
     /// came, and asked for no new one: it shows nothing the feed got since, and no newer
-    /// service time. [`App::receive`] then says `more`.
+    /// service time. [`App::receive`] then says `more`. A call of
+    /// [`App::receive_and_look_up`] that got the page itself isn't one, though its second read
+    /// judged that page again.
     pub page_kept: bool,
 }
 
@@ -201,6 +203,8 @@ impl ReceiveReport {
             (Some(first), Some(second)) => Some(first.worse(second)),
             (first, second) => second.or(first),
         };
+        // The page this read judged again is the one the first got, in the same call.
+        self.page_kept &= first.page_kept;
         self
     }
 }
@@ -2113,7 +2117,8 @@ impl App {
                     read.tx.pending_local(),
                     read.tx.pending_writes(),
                 )
-                .on_page(read.held_cursor.filter(|_| entry.stored.is_none()));
+                .on_page(read.held_cursor)
+                .told(&self.told);
                 let outcome = protocol.receive(&message, &mut cx);
                 (outcome, cx.into_writes())
             };

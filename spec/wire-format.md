@@ -32,12 +32,13 @@
 
 - **Text.** Every JSON document is UTF-8 without a byte order mark, and is exactly one JSON value. JSON whitespace may follow the value; anything else after it makes the document invalid.
 - **Duplicate member names** at any depth make a document invalid. Names are compared after unescaping, so `{"a":1,"\u0061":2}` is a duplicate. The service answers `400 bad_request` (except for a `Dispatch-Cert` header, where any certificate verification failure is `401 bad_signature`, 7.2); apps drop the document.
+- **Reserved member names.** Outside the opaque members below, a member name that starts with `$serde_json::private::`, compared after unescaping, makes a document invalid at any depth, and is answered or dropped as a duplicate name is. A JSON library keeps these names for itself and may read the text under one as JSON of its own, so two readers could read two different documents. Vectors: `encoding.json` `json`.
 - **Lone surrogates** (`\ud800` not followed by a low surrogate, or a low surrogate alone) make a document invalid.
 - **Unknown members** are rejected in conditions (6.3), operation bodies (6.1, 6.2), app certificates (3.1), receive key records (3.4), app requests (3.9), export transfers (3.11), the erasure body (7.4.16), enrollment intent objects and authenticated account observations (their carried HTTP response forms included; account-binding Sections 2-3), so a future restriction there is never silently skipped (spec 13.1): the service answers `400 bad_request`, and a reader drops the document. This holds at every depth: an object nested in one of these refuses unknown members as its top level does, such as an operation's `batch`, `expected_version`, `value_sealed` and `id_inputs`, a condition and its inner object, the carrying form (2.2) of a signed document an operation carries (`record`, `cert`), the key bundle object of `key_bundle.put` (3.5), each `suite_keys` entry of a certificate or a receive key record (3.1, 3.4), and an export transfer's `from` and `to`. So does each entry of a `POST /ops` body (6.4): a signed operation's carrying form has `body` and `sig` only, and a `cursor.set` has `op` and `position` only. A signed document carried inside keeps its own rule: a certificate refuses unknown members, an app record ignores them. Everywhere else readers ignore them: message bodies, records, `identity.json`, the key bundle plaintext, shared record values and export parts. A signer builds nothing on a document or records that hold one (3.3 "Written by a later version"). Vectors: `operations.json` `unknown_members`, one top-level case and nested ones, and in `batch_entries` members beside a batch entry's own.
 - **Version.** Every document with a `v` member has `v: 1`. Readers reject other values.
 - **Exact bytes.** Signatures and hashes cover the exact bytes a writer produced. Readers never re-serialize JSON to check a signature or a hash, and anything forwarded keeps its bytes: a signed document's `body`, a message's JSON inside its plaintext, a chain envelope. Writers may use any member order and whitespace, within the size caps of the document (3.1, 3.4) and of the call that carries it (7.1) (the reference prototype: compact JSON, a message body's members sorted by name).
 - **Integers** are JSON numbers without sign, fraction or exponent, from 0 to 2^53 - 1 (9007199254740991). Every binding reads such a number exactly. Readers reject a larger or negative value, and a fraction or exponent, `1.0` and `1e3` included. The rule runs on the whole document when it is parsed, before any of its fields is read, and covers every number outside the opaque members below, in members readers ignore too: the service answers `400 bad_request` (except for a `Dispatch-Cert` header, where any certificate verification failure is `401 bad_signature`, 7.2), and an app drops the document. Dispatch documents carry no other numbers. With integers in this range, a duration added to a time in milliseconds (an `orphan_after` of 2^53 - 1 seconds, say) can't overflow 64 bits; a sum past the last time 1.6 can write means "never". Inside `lp()` an integer is 8 bytes big-endian (1.4). Times are never integers on the wire, except the `_ms` and `_s` members of export parts (Section 10) and those a protocol names.
-- **Opaque members.** A protocol may name opaque members in its message bodies. They and their descendants may hold any JSON number.
+- **Opaque members.** A protocol may name opaque members in its message bodies. They and their descendants may hold any JSON number and the reserved member names.
 
   Every other member is checked, whatever its name. Vectors: `encoding.json` `json` (the cases with `read_as` are read as that document) and `operations.json` `integer_bounds`.
 - **Strings** may use JSON escapes; comparisons use the decoded text. A field documented as "no control characters" rejects U+0000 to U+001F and U+007F.
@@ -113,6 +114,7 @@ Vectors: `encoding.json` `lp` and `u64_be`.
 | Collection ID | `C = derive("pubky-dispatch/v1/collection-id", identity, naming_key, collection name)`. The inputs are the raw 32-byte public identity, the raw 32-byte naming key and the exact canonical UTF-8 name bytes, in that order. Each input has its own `u32_be` length prefix (1.4) |
 | Record blind | `record_blind(C, natural key) = derive("pubky-dispatch/v1/record-blind", naming_key, C, natural key bytes)`. Use the raw naming key and collection ID |
 | Record key | `K = derive("pubky-dispatch/v1/record", C, record_blind(C, natural key), policy hash)`. All three inputs are raw 32-byte values. Every signed `record.put` carries the record blind as `id_inputs.blinded_key` (6.2) |
+| History file binding | `derive("pubky-dispatch/v1/history-file", history record key, kind)`, `kind` being `file`, `page` or `root` in ASCII; it stands in the place of the record key in the AAD of a history file (3.14) |
 | Chain item hash | `hash(lp("pubky-dispatch/v1/item", item type, signed document bytes))` (6.6) |
 | Chain hash | `hash(lp("pubky-dispatch/v1/chain", previous chain hash, chain envelope bytes))` (6.6) |
 | Invite code hash | `hash(code bytes)`, the code decoded from base64url (1.7) |
@@ -1129,6 +1131,65 @@ The signer's records, backed up in the form of a hand-over addressed to the iden
 - **Declaring a provider loss with the key alone** (spec 12.6, 12.8), on the user's confirmation of the survey, from whatever the store holds but records another version of the app wrote, which it refuses: the install reads the Homeserver's `identity.json`, the backup if it opens, and the copies in its store's records, state and flow, wherever they still verify, the backup a delivery in flight sealed and the App IDs a declared recovery's enrollment names included; then `GET /apps` (7.4.12) at every service those copies name, and at every service the copies read there name in turn (at most 32), where an `account` association (7.4.18) shows it serves the account, and at the service picked. An answer from a named service that fails counts as none; at the service picked, discovery must answer, and a transport failure there is returned for a retry. It builds on the copy of the highest generation, then version, a service's first among equals, refused as above when it carries a member the install doesn't read. It takes the records as a recovery with the key alone does, from that copy, every backup that opens and its own records, a `listed_cert` (7.4.12) from the answer of the service that holds that copy, or, where none read holds it, of the first that answered, adding as revoked a listed app any service it read shows revoked or departed, distrusted from the earliest of a picked time, its revocation and its departure; for an app the copy removes, an earlier picked time than its `removed` entry's replaces that time in every version it signs. The App IDs revoked for good that the copy neither lists nor removes are kept as far as a move's enrollment carrying the copy can name them within seven eighths of its cap (7.1), so the identity's later versions fit. The survey binds the identity, the service picked, the key and the association and creation its discovery showed, the copy built on, each app's fate and time, the earlier times, the revoked App IDs, the earlier certificates dropped, and the backup found. At the declaration the install reads everything again and acts on the survey confirmed, with the certificates and answers the new reads add: a source that shows less, or nothing, changes nothing; a copy above the one confirmed, a revocation or an earlier time it didn't show, or another key, association or creation at the service picked refuses the declaration before anything is written. It commits the records with the recovery's state (spec 12.6 step 1) and the enrollment (3.7) at the service picked, selected from that discovery and naming every App ID revoked for good the copy doesn't list, then delivers as a declared provider loss: the next generation after the copy's, or after one a declared recovery may have started, or one the records saw a version of their own at, if higher, `recovery_from` the one before, `signer` its own install's ID by the same rule, `version` above every version any copy or the survey showed and every one its records spent (`records_behind` included, and the version after one handed over), with `prev` `null`. An enrollment answer naming another key than the discovery is refused, and the recovery declared again. It writes the backup once that delivery has won where the copy names another install, names a certificate it doesn't hold, or there is none, and before it otherwise. With no copy anywhere, the first document is the provider loss's first-document shape (3.3): `recovery_from` is the seconds of the time, the later of the device's clock and the picked service's `observed_at` (7.4.18), that one counted at most a day ahead of the device's, `generation` one more, and `version` above that time in milliseconds times 1,000, plus a random part below 1,000.
 - The `account_created` implementation and regeneration of the shared plaintext fixtures are pending as in 3.12.
 - Vectors: `envelopes.json` `signer_backup` (alice's backup in one part, with fixed randomness, at its `path`), `keys.json` (each identity's backup key) and `signatures.json` (its label).
+
+### 3.14 History files
+
+The files of a history at the Homeserver and the value of its history record (spec 10.4). A history's folder is the protocol's. Below it, each file has a kind and a name:
+
+| Kind | Path | Holds |
+|---|---|---|
+| `file` | `file/<name>` | moved records |
+| `page` | `page/<name>` | a list of history files |
+| `root` | `root/<name>` | the list of pages |
+
+- **Name:** `hash()` of the exact bytes stored (1.5), as `b64(32)`. A reader hashes what it read and refuses other bytes.
+- **Stored bytes:** the JSON of a Sealed value (6.2), without unknown members: a reader refuses a file with one. `scope` is the read scope of the history record's policy, sealed at the writer's current data epoch. In the AAD the place of the record key is taken by `derive("pubky-dispatch/v1/history-file", K, kind)`, `K` being the history record's key (32 raw bytes) and `kind` the ASCII bytes of the kind. So a file opens only as its own kind, in its own history, of its own identity. The padding and limits are those of a record's value. An empty plaintext is refused.
+- **Reading:** at most 350,571 bytes: 349,547 characters for the largest `ct` in base64url and 1,024 for the rest. A longer file is refused unread.
+- Files aren't sealed again when the data epoch changes. An approval gives an app the keys of every epoch so far (spec 3.5).
+
+**History record** (a shared record value):
+
+| Field | Type | Req | Constraints |
+|---|---|---|---|
+| `v` | int | yes | 1 |
+| `index` | `b64(32)` | yes | the name of the current root |
+
+**File:**
+
+| Field | Type | Req | Constraints |
+|---|---|---|---|
+| `v` | int | yes | 1 |
+| `records` | array | yes | at least one, ascending by the bytes of `key`, no key twice |
+| `records[].collection` | string | yes | the collection's name |
+| `records[].key` | `b64(32)` | yes | the record's key at the service |
+| `records[].value` | object | yes | the record's value as it was there, every member kept |
+
+**Page:**
+
+| Field | Type | Req | Constraints |
+|---|---|---|---|
+| `v` | int | yes | 1 |
+| `files` | array | yes | at least one, no name twice |
+| `files[].name` | `b64(32)` | yes | the history file's name |
+| `files[].keys` | `b64` | yes | the first 12 bytes of each of its keys, in the file's order, joined: a multiple of 12 bytes, at least 12 |
+
+**Root:**
+
+| Field | Type | Req | Constraints |
+|---|---|---|---|
+| `v` | int | yes | 1 |
+| `pages` | array | yes | `b64(32)` each, at least one, none twice |
+| `lost_before` | time | no | set once a part of the index was lost (spec 10.4, A lost part), and then kept by every later root |
+
+- A `v` other than 1 can't be read. An app never writes in place of a root or history record with a later `v`, nor of one sealed under a scope key it lacks.
+- A reader skips a record whose `collection` it doesn't know, and takes the rest of the file.
+- In the history record, a file, a page and a root, a reader ignores members it doesn't know. It keeps them when it writes a page, a root or the history record again.
+- Each plaintext is at most 262,140 bytes of JSON, as a record's value (6.2). A record that doesn't fit into a file alone stays at the service.
+- **Adding a file:** its entry goes into the root's last page if it fits there, giving a new page in that one's place, otherwise into a new page at the end.
+- A key whose first 12 bytes match while the file doesn't have the key isn't in that file.
+- **A key no file lists:** without `lost_before`, its record isn't in the history. With it, that holds only where the date the protocol gives the record is `lost_before` or later. A record dated before it can't be told: the lost part may have listed it.
+
+Vectors: `history.json`.
 
 ## 4. The binary envelope
 
@@ -2285,7 +2346,7 @@ A reply grant carries `written_by`, optional `code_hash`, `at` and optional `las
 - **Answer:** `{ "claim": claim view (6.8), "entries": [ { "step": int, "seq": int, "op": signed operation, "proof": transition proof } ] }`, an entry's `step` being the claim's step before it, its operation's `expected_step`. A tombstone has no entries. A claim rebuilt from uploads after a provider loss (7.4.14) lists the entries written at the service, before its rebuild and after it: an upload's change is no entry, so their `step`s skip the one each upload took. `404` when the service holds nothing for the claim key.
 - **Readers** check the entries as any operation they read (6.2, 6.5): each is a `claim` operation of this claim key at its `step`, signed by its writer where the reader knows the writer's certificate, and its proof names it, with `step` one more. Each proof is checked with the service key of its own generation, the one its stub names: the key `identity.json` names, for a stub of the generation it names, or the key `identity.json` lists for an earlier generation in `service_keys` (3.3). A proof of the current generation that doesn't verify is misbehaviour. A proof of an earlier generation that can't be checked, because no key is listed for it or it doesn't verify with the listed one, counts as no evidence, whatever other key it verifies with: the reader takes nothing from it, neither a state nor a time, and judges the entry by its signed operation and the claim view alone. The claim's `step` is one more than the last entry's, or later on a claim rebuilt from uploads after a provider loss (7.4.14), whose upload steps have no entry: a reader takes a later `step` only on a claim whose view is `rebuilt`, for an identity whose `identity.json` carries `recovery_from`, which it keeps from then on (10.5). A signed answer that fails these checks is misbehaviour (spec 10.1).
 - **`GET /claims?after=<claim_key>&limit=<n>`** lists the claims the service holds, tombstones included, each as its claim view (6.8) without entries, ordered by the 32 bytes of their keys. `after` is exclusive and compares the same way; `limit` is 1 to 1000, default 1000. A page also ends before a claim view that would take the bytes of its `claims` past `max_page_bytes`, 8 MiB (9.2); its first claim view is shown whatever its size. Answer `{ "claims": [claim view], "seq": int, "next": claim_key | null }`, `seq` and `next` as for `GET /records` (7.4.9). A claim that may be deleted (6.8) isn't listed, whether or not the service has deleted it yet.
-- **Readers of the list** have read all of it at the page whose `next` is `null`. A claim no page shows had none at the service when its place was read, as a `404` says for one. A page is of the generation of the one before it and no older, by its `seq` and its `Dispatch-Head`; otherwise the reader lists again from the start. A page whose claims aren't in order after `after`, or whose `next` isn't the key of its last claim, is misbehaviour (spec 10.1). A claim view without entries proves nothing by itself: a reader that needs a claim's entries, such as for one that isn't finished, reads that claim.
+- **Readers of the list** have read all of it at the page whose `next` is `null`. A claim no page shows had none at the service when its place was read, as a `404` says for one. A page is of the generation of the one before it and no older, by its `seq` and its `Dispatch-Head`; otherwise the reader lists again from the start. A page whose claims aren't in order after `after`, or whose `next` isn't the key of its last claim, is misbehaviour (spec 10.1). A claim view without entries proves nothing by itself: a reader that needs a claim's entries, such as for one that isn't finished, reads that claim, unless the view is the one it holds, equal in every member, with an entry held for each of its steps: then nothing was written on that claim since.
 
 #### 7.4.9 `GET /v1/{id}/records/{key}` and `GET /v1/{id}/records`
 
@@ -2567,7 +2628,7 @@ Who may read a chain item in full:
 
 Superseded record writes and key bundles, superseded app records, renewed certificates replaced or carried by the app's record, and the entries of compacted claims lose their document and show as stubs. So do the entries of a deleted claim, and a forgotten key's delete. The service deletes such a document, and an operation's transition proof with it, in the transaction that supersedes it: the write that replaces it, the request that compacts or deletes the claim, forgets the key or stops storing the part. Only the stub stays, which is all any app is shown of the item from then on, whoever reads and wherever its cursor stands. Nothing anyone checks needs the document: the chain, signed heads and checkpoints verify by stubs; an app holding the document checks it against the stub's `item_hash`; the proofs apps hold verify as before; and the service answers retries and reads from the batch, record and claim it keeps (6.4 step 5, 7.4.8, 7.4.9). A move's export carries the documents O still keeps (10.1), so none of these. (The reference prototype: the documents chained before it deleted them are checked at the account's next requests, 64 a request, oldest first, and those already superseded go then.)
 
-A stub names no object: its envelope gives the item's type (6.6), not the claim, record or app it was about, and naming one would show a claim's key to apps without `claims.read`. So an app reads a claim it follows again (`GET /claims`) at the end of any read whose feed shows the stub of an operation (`item_type` `op`), whoever wrote it, its own included, until it holds that claim as finished: SETTLED with every attempt `done` or `failed`, the state that compacts it (6.8). The stub may be an entry of that claim, compacted since, and a SETTLED claim with an attempt still open stays live, so that attempt's outcome comes as a stub too.
+A stub names no object: its envelope gives the item's type (6.6), not the claim, record or app it was about, and naming one would show a claim's key to apps without `claims.read`. So an app reads a claim it follows again (`GET /claims`) at the end of any read whose feed shows the stub of an operation (`item_type` `op`), whoever wrote it, its own included, until it holds that claim as finished: SETTLED with every attempt `done` or `failed`, the state that compacts it (6.8). The list of claims (7.4.8) serves as this read for each claim it shows as a tombstone, and for each whose listed view is the one the app holds with its entries. The stub may be an entry of that claim, compacted since, and a SETTLED claim with an attempt still open stays live, so that attempt's outcome comes as a stub too.
 
 ### 7.6 Errors
 
@@ -3424,5 +3485,6 @@ The prototype fixes every other detail above. These it leaves open, so this docu
 | A39 | How long a frozen service answers the public read with its freeze | while frozen, and after a move at least `record_max_age` counted from the last export call it answered, plus a day; the reader follows a freeze once | the prototype deletes a frozen account only when the signer erases it (7.4.16, `directory::public_identity`); `inbox_identity` |
 | A40 | A full connect request list | refused with `429 quota_exceeded` `connect_requests`, checked before the deny list; `GET /connect` reports `max_pending` and `full` | `connect::post_connect`, `get_connect`, `ConnectList` |
 | A41 | The cap on an invite code's uses | `max_invite_uses` 100 | the same |
+| A42 | History files | named by the hash of their bytes, so that a file can't be replaced; three folders by kind, so that a listing after a provider loss reads the names of roots only; 12 bytes of each key in a page, since two of a million keys share them with a chance of about 1 in 10^17 and the file has the whole key | none |
 
 The vector files follow these choices wherever the prototype has a value to compute.
