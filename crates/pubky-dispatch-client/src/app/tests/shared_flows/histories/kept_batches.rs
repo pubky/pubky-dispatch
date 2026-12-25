@@ -128,7 +128,7 @@ async fn test_history_moves_no_record_that_an_open_effect_writes() {
             .unwrap();
     }
     unreachable_once(&s);
-    let _ = phone.receive(None).await;
+    assert!(phone.receive_known(None).await.is_err());
     assert!(phone.state.pending_effect.is_some());
     let mut finished = finished_of(&s, &phone, &["n1"], 0).await;
     finished.extend(finished_since(&s, &phone, 0).await);
