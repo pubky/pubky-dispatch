@@ -181,10 +181,7 @@ async fn test_single_send_reads_do_not_grow_with_the_outbox() {
     Box::pin(async {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let store = Arc::new(RowCount {
-            inner: MemoryStore::new(),
-            rows: AtomicUsize::new(0),
-        });
+        let store = Arc::new(RowCount::default());
         let mut wallet = p
             .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
             .await;
