@@ -800,6 +800,7 @@ impl ListResume {
             reply_peers_left_out: 0,
             claim_entries_left_out: self.claim_entries_left_out,
             unverified: self.unverified,
+            evidence_sent: None,
             callback_owners: Vec::new(),
             answered: 0,
         }

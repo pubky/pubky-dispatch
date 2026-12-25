@@ -740,7 +740,8 @@ pub enum AppEvent {
     /// The app deleted its keys after leaving.
     KeysDestroyed,
     /// The app uploaded its newest head and evidence to the next service of a move, or to
-    /// the service of a recovery (Dispatch spec 12.5 step 3, 12.6 step 3).
+    /// the service of a recovery (Dispatch spec 12.5 step 3, 12.6 step 3). It comes once for
+    /// each request: the evidence for a recovery can take several.
     EvidenceUploaded {
         /// The heads the service counted.
         heads: u64,
@@ -748,7 +749,8 @@ pub enum AppEvent {
         proofs: u64,
     },
     /// The service refused the app's evidence: an import conflict the signer resolves, or
-    /// another refusal (Dispatch wire 7.4.14). The app goes on without it.
+    /// another refusal (Dispatch wire 7.4.14). The app goes on without what the refused
+    /// request carried. What went, or goes, in others isn't affected.
     EvidenceRefused {
         /// The error code of the refusal.
         code: String,
