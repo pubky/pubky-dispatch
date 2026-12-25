@@ -2584,6 +2584,35 @@ async fn test_protocol_set_may_send_holds_its_own_messages_on_every_path() {
     assert_eq!(p.bob.dispatch().entries_from(&alice), 5);
 }
 
+/// Each turn of a lane asks the protocol once whether its message may go. Only the turn that
+/// writes the reply grant asks once more, after that.
+#[tokio::test]
+async fn test_protocol_set_may_send_is_asked_once_a_turn() {
+    let (p, tasks, _chat, mut wallet, mut shop) = senders().await;
+    let to = p.bob.identity().public();
+    shop.invite(&p.alice.identity().public()).await.unwrap();
+    // The first message needs all three requests before it, the second none.
+    for expected in [vec![1, 1, 1, 2, 0], vec![1, 0]] {
+        let message = OutgoingMessage::new(to, "tasks.item", serde_json::Map::new());
+        wallet.queue(message).await.unwrap();
+        wallet.flush_outbox_apart().await.unwrap();
+        let work = wallet.work_due().remove(0);
+        let (mut asked, mut answer) = (Vec::new(), None);
+        loop {
+            tasks.asked_send.lock().unwrap().clear();
+            let next = wallet.peer_step(&work, answer).await.unwrap();
+            asked.push(tasks.asked_send.lock().unwrap().len());
+            let Some(ask) = next else { break };
+            answer = Some(ask.ask().await);
+        }
+        assert_eq!(asked, expected);
+    }
+    assert_eq!(
+        p.bob.dispatch().entries_from(&p.alice.identity().public()),
+        2
+    );
+}
+
 #[tokio::test]
 async fn test_protocol_set_may_send_hold_is_no_try_when_the_recipient_refuses() {
     // bob doesn't admit alice: `chat`'s message is tried and answered `403 not_admitted`,

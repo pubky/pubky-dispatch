@@ -224,6 +224,17 @@ pub trait Transport: Send + Sync {
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
         Box::pin(async { Err(TransportError::FirstSendUnavailable) })
     }
+
+    /// The longest a call of `class` takes before this transport gives it up, in milliseconds,
+    /// whatever its body. `None`, as by default, says that isn't known.
+    ///
+    /// The app measures a request to a counterparty's Dispatch with it by its own clock, which
+    /// goes on while a device sleeps: one that is older stands in nobody's way any more
+    /// ([`crate::app::App::work_due`]). Without a limit known, the messages to that counterparty
+    /// wait until the request ends by itself.
+    fn limit_ms(&self, _class: TimeoutClass) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(test)]

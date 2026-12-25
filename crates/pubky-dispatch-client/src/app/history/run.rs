@@ -443,7 +443,7 @@ impl App {
     }
 
     /// Read the history record from the Dispatch: whether there is another one to go on from.
-    async fn read_again(&mut self, place: &Place) -> Result<Step, AppError> {
+    async fn read_record_again(&mut self, place: &Place) -> Result<Step, AppError> {
         let before = self.history_base(place).await?;
         self.read_record(&place.target).await?;
         self.changed_since(place, &before).await
@@ -485,7 +485,7 @@ impl App {
                     self.stop(run, &place, kind != StoredKind::File, &error);
                 } else if unread.closed || unread.gone {
                     // Another app's index may have taken the place of the one just read.
-                    match self.read_again(&place).await? {
+                    match self.read_record_again(&place).await? {
                         Step::Done if !unread.closed && run.at.list_again() => {}
                         Step::Done => {
                             if !unread.closed {

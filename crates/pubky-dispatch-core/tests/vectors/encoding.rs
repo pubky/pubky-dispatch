@@ -271,7 +271,7 @@ pub(super) fn test_vectors_encoding() {
             assert!(json::check_json(&bytes).is_err(), "{c} as plain JSON");
         }
     }
-    assert_eq!(read_as, 3);
+    assert_eq!(read_as, 5);
 
     // The integer rule at every depth outside the opaque members.
     for (number, ok) in [

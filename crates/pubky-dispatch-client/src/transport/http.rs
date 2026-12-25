@@ -123,6 +123,7 @@ const LONG_BODY_BYTES: usize = 1 << 20;
 /// and the share of `long - short` its body is of [`LONG_BODY_BYTES`], at most `long`; for
 /// a bulk call `long`; for a long poll its wait, then `long`.
 fn call_timeout(request: &Request, short: Duration, long: Duration) -> Duration {
+    let longest = longest_timeout(request.timeout, short, long);
     match request.timeout {
         TimeoutClass::Ordinary => {
             let extra = long.saturating_sub(short).as_millis() * request.body.len() as u128
@@ -131,8 +132,16 @@ fn call_timeout(request: &Request, short: Duration, long: Duration) -> Duration 
                 .saturating_add(Duration::from_millis(
                     u64::try_from(extra).unwrap_or(u64::MAX),
                 ))
-                .min(long.max(short))
+                .min(longest)
         }
+        TimeoutClass::Bulk | TimeoutClass::LongPoll { .. } => longest,
+    }
+}
+
+/// The longest timeout of any call of `class` ([`call_timeout`]).
+fn longest_timeout(class: TimeoutClass, short: Duration, long: Duration) -> Duration {
+    match class {
+        TimeoutClass::Ordinary => long.max(short),
         TimeoutClass::Bulk => long,
         TimeoutClass::LongPoll { wait_s } => {
             long.saturating_add(Duration::from_secs(u64::from(wait_s)))
@@ -396,6 +405,11 @@ impl Transport for HttpTransport {
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(self.call(request, None))
+    }
+
+    fn limit_ms(&self, class: TimeoutClass) -> Option<u64> {
+        let longest = longest_timeout(class, self.request_timeout, self.long_timeout);
+        u64::try_from(longest.as_millis()).ok()
     }
 }
 
@@ -708,6 +722,12 @@ mod tests {
             Duration::from_secs(65)
         );
         assert_eq!(timeout(TimeoutClass::LongPoll { wait_s: 0 }, 0), long);
+        // No call takes longer than the limit of its class.
+        let poll = TimeoutClass::LongPoll { wait_s: 25 };
+        for class in [TimeoutClass::Ordinary, TimeoutClass::Bulk, poll] {
+            let longest = longest_timeout(class, short, long);
+            assert_eq!(timeout(class, 4 * LONG_BODY_BYTES), longest);
+        }
         // The path decides nothing: the same class has the same timeout at any path.
         let feed = Request {
             method: "GET".into(),
@@ -762,6 +782,7 @@ mod tests {
         // A long poll outlasts its wait by the long timeout.
         let poll = timed(TimeoutClass::LongPoll { wait_s: 1 }).await;
         assert!(poll >= Duration::from_millis(1_700), "{poll:?}");
+        assert_eq!(transport.limit_ms(TimeoutClass::Bulk), Some(700));
         server.abort();
     }
 
