@@ -773,6 +773,50 @@ async fn test_send_stale_key_naming_an_app_twice_reads_the_directory_again() {
     );
 }
 
+/// The peer's app registers a new receive key and the service forgets the old one, as after a
+/// recovery in place: it answers with `unknown_kids` alone.
+fn forget_the_first_key(s: &Setup) {
+    s.peer.rotate(0).unwrap();
+    s.peer.lock().apps[0].receive_keys.remove(0);
+}
+
+#[tokio::test]
+async fn test_send_stale_key_naming_only_unknown_kids_reads_the_directory_again() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    app.send(s.note("one")).await.unwrap();
+    forget_the_first_key(&s);
+    s.peer.lock().requests.clear();
+    let (_, delivery) = app.send(s.note("two")).await.unwrap();
+    assert!(accepted(&delivery), "{delivery:?}");
+    // The answer names no app: the directory gives the key to seal to (Dispatch wire 7.6).
+    let routes = s.peer.routes();
+    assert_eq!(
+        routes,
+        vec!["POST inbox", "GET directory", "POST inbox"],
+        "{routes:?}"
+    );
+    let inner = s.peer.lock();
+    let last = &inner.inbox.last().unwrap().envelope;
+    assert_eq!(
+        parse_header(last).unwrap().kids().collect::<Vec<_>>(),
+        vec![inner.apps[0].receive_keys[0].0.kid]
+    );
+}
+
+#[tokio::test]
+async fn test_send_stale_key_with_the_current_record_reads_no_directory() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    app.send(s.note("one")).await.unwrap();
+    s.peer.rotate(0).unwrap();
+    s.peer.lock().requests.clear();
+    let (_, delivery) = app.send(s.note("two")).await.unwrap();
+    assert!(accepted(&delivery), "{delivery:?}");
+    let routes = s.peer.routes();
+    assert_eq!(routes, vec!["POST inbox", "POST inbox"], "{routes:?}");
+}
+
 #[tokio::test]
 async fn test_directory_naming_an_app_twice_is_refused() {
     let s = Setup::new();
