@@ -1,7 +1,7 @@
 //! Where a record is, by the index on the device ([`App::moved`]).
 
 use super::*;
-use crate::app::records::{LIST_DUE, owe_listing};
+use crate::app::records::{LIST_DUE, LISTING_PAGES_PER_READ, owe_listing};
 use crate::app::{FeedPosition, ReceiveContext};
 
 #[tokio::test]
@@ -206,8 +206,11 @@ async fn test_history_record_is_listed_after_the_records_of_its_history() {
     let collections = vec![history().collection, items()];
     *s.protocol.collections.lock().unwrap() = Some(collections);
     let mut phone = joined(&s, "phone").await;
-    let names = ["a", "b", "c", "d", "e", "f"];
-    for natural in names {
+    // More than one call lists, at one to a page.
+    let names: Vec<_> = (0..=LISTING_PAGES_PER_READ)
+        .map(|n| n.to_string())
+        .collect();
+    for natural in &names {
         let target = s.target(natural);
         phone
             .put_record(&target, &value(&["1"]), vec![])
@@ -216,7 +219,7 @@ async fn test_history_record_is_listed_after_the_records_of_its_history() {
     }
     // The last of them in a listing, whose first call ends before it.
     let last = names
-        .into_iter()
+        .iter()
         .max_by_key(|natural| phone.record_key(&s.target(natural)).unwrap())
         .unwrap();
     let mut tablet = s.join("tablet").await;
