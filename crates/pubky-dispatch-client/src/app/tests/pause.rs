@@ -12,8 +12,8 @@ use super::moves::{self, NEXT, Router};
 use super::shared_flows::{items, value};
 use super::*;
 use crate::app::{
-    AppBackup, AppError, AppEvent, Delivery, HeldCursor, LeaveMode, LeaveReport, OutgoingMessage,
-    ProviderStatus, RecordTarget, RecoveryStep, Refusal, UserConfirmed, Woken,
+    AppBackup, AppError, AppEvent, Delivery, Evidence, HeldCursor, LeaveMode, LeaveReport,
+    OutgoingMessage, ProviderStatus, RecordTarget, RecoveryStep, Refusal, UserConfirmed, Woken,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
@@ -948,10 +948,32 @@ async fn test_restore_after_a_loss_registers_its_key_before_it_uploads() {
 
 #[tokio::test]
 async fn test_restore_after_a_loss_uploads_while_the_service_takes_no_key() {
-    // As above, but the app's own registration doesn't arrive, and then a renewal removes a
-    // scope: the service takes no key before the renewed record, which waits for the upload.
-    // The recovery goes on without the key, and the reads after it deliver both.
+    let log = loss_while_the_service_takes_no_key(0).await;
+    let upload = |line: &String| line.starts_with("POST") && line.contains("/recovery/upload");
+    assert!(log.iter().any(upload), "{log:?}");
+}
+
+#[tokio::test]
+async fn test_restore_after_a_loss_asks_for_its_key_once_for_all_evidence_pages() {
+    // Two of the records fill a page. The refused registration goes before the first alone.
+    let log = loss_while_the_service_takes_no_key(6).await;
+    let posts = |path: &str| -> Vec<usize> {
+        let to = |line: &String| line.starts_with("POST") && line.contains(path);
+        (0..log.len()).filter(|i| to(&log[*i])).collect()
+    };
+    let (writes, uploads) = (posts("/ops"), posts("/recovery/upload"));
+    let before = |upload: usize| writes.iter().filter(|write| **write < upload).count();
+    assert!(uploads.len() >= 3, "{log:?}");
+    assert_eq!((before(uploads[0]), before(uploads[2])), (1, 1), "{log:?}");
+}
+
+/// As above, but the app's own registration doesn't arrive, and then a renewal removes a
+/// scope: the service takes no key before the renewed record, which waits for the upload. The
+/// recovery goes on without the key, and the reads after it deliver both. The app keeps
+/// `records` large records as evidence. The requests sent since the renewal.
+async fn loss_while_the_service_takes_no_key(records: usize) -> Vec<String> {
     let w = World::new();
+    w.protocol.collections.lock().unwrap().push(items());
     let router = Router::of(&w);
     let mut old = App::join(
         router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>),
@@ -962,6 +984,19 @@ async fn test_restore_after_a_loss_uploads_while_the_service_takes_no_key() {
     .await
     .unwrap();
     let backup = old.backup().await.unwrap();
+    let large = json!({ "items": [], "pad": "x".repeat(200_000) }).to_string();
+    for n in 0..records {
+        let target = RecordTarget::new(items(), format!("record {n}").as_bytes());
+        old.put_record(&target, large.as_bytes(), vec![])
+            .await
+            .unwrap();
+    }
+    let kept = old.shared_evidence().await.unwrap().ops;
+    let kept = kept.into_iter().map(|kept| Evidence::Op {
+        op: kept.op,
+        cert: kept.cert,
+        proof: kept.proof,
+    });
     let next = declare_loss(&w, &router);
     old.refresh_identity().await.unwrap();
     old.receive(None).await.unwrap();
@@ -975,6 +1010,7 @@ async fn test_restore_after_a_loss_uploads_while_the_service_takes_no_key() {
     )
     .await
     .unwrap();
+    app.keep_evidence(kept.collect()).await.unwrap();
     app.refresh_identity().await.unwrap();
     // Refused with its record, the record alone, then the key.
     next.fail_next(Fault::Unreachable {
@@ -993,13 +1029,7 @@ async fn test_restore_after_a_loss_uploads_while_the_service_takes_no_key() {
         w.clock.advance_ms(1_000);
         let _ = app.receive(None).await;
     }
-    let uploaded = format!("POST {NEXT}");
     let log = router.log().split_off(from);
-    assert!(
-        log.iter()
-            .any(|line| line.starts_with(&uploaded) && line.contains("/recovery/upload")),
-        "{log:?}"
-    );
     let step = app.loss_record().await.unwrap().map(|loss| loss.step);
     assert!(matches!(step, None | Some(RecoveryStep::Done)), "{step:?}");
     assert_eq!(app.cert().hash(), renewed.hash());
@@ -1007,6 +1037,8 @@ async fn test_restore_after_a_loss_uploads_while_the_service_takes_no_key() {
     assert_eq!(next.app(&me).receive_n, Some(2));
     assert_eq!(app.receive_key_numbers().last(), Some(&2));
     assert_eq!(app.pause(), None);
+    assert_eq!(next.lock().shared.records.len(), records);
+    log
 }
 
 /// The signer renews the certificate of `app` at `next` for `sample-a` alone, lists it, and

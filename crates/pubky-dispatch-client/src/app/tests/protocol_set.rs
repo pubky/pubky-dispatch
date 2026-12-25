@@ -2864,6 +2864,12 @@ async fn restored_loss_answers(add_protocol: bool) {
     )
     .await;
     assert!(matches!(undated, Err(AppError::InvalidData(_))));
+    // Past the evidence upload no place in it is left.
+    let mut placed: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
+    placed["loss_answers"]["loss"]["evidence_sent"] = json!(vec![7u8; 32]);
+    let placed = AppBackup::from_bytes(&serde_json::to_vec(&placed).unwrap()).unwrap();
+    let placed = App::restore(env.clone(), protocols.clone(), World::config(), &placed).await;
+    assert!(matches!(placed, Err(AppError::InvalidData(_))));
     let mut app = App::restore(env.clone(), protocols.clone(), World::config(), &backup)
         .await
         .unwrap();

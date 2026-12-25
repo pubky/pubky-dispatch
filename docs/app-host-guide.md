@@ -499,11 +499,11 @@ A freeze, a new provider and a lost provider require different user messages. Us
 | `AppEvent::ReceiveKeyRolledBack` | The new service showed an older receive-key registration. Show the discrepancy and let the client re-register its current key. |
 | `AppEvent::RecoveryDenyListFull` | After a provider loss, `over` of the app's denials don't fit the replacement's deny list and nothing of the page merged. Show `App::recovery_deny_entries()` and ask the user which peers to unblock with `undeny`, then call `follow_provider` again. With `lists.manage` each unblock frees one entry. With `lists.read` alone an unblock only leaves an entry out of the upload: one the replacement already denies frees nothing, so check its lists with `allow_list` first. |
 | `AppEvent::ListsDiffer` | The new service's lists differed. Log the counts of kept peers and deny entries added back, unknown kept peers left in place and invite codes withdrawn. Ask the user nothing. Unknown kept peers at the new service stay admitted until removed. |
-| `AppEvent::EvidenceUploaded` | The service answered the evidence upload. The reported counts (zero if absent) can help diagnose what was uploaded. This answer alone does not settle every missing record or claim. |
-| `AppEvent::EvidenceRefused` | The upload received a service refusal, or was too large to send. The client reports the code and goes on. Keep the evidence and involve the signer for import conflicts. Other transport failures can be retried. |
+| `AppEvent::EvidenceUploaded` | The service answered a request of the evidence upload. After a provider loss large evidence takes several, each with its own event. The reported counts (zero if absent) can help diagnose what was uploaded. This answer alone does not settle every missing record or claim. |
+| `AppEvent::EvidenceRefused` | A request of the upload received a service refusal, or the evidence of one record or claim alone was too large to send. The client reports the code and goes on with the rest. Keep the evidence and involve the signer for import conflicts. Other transport failures can be retried. |
 | `AppEvent::ProviderLost` | The identity declared the old generation lost. Suspend new attempts. Show that old inbox entries and unbacked records may be unavailable, and that an unanswered action may already have run. |
 | `RecoveryStep::Register` | The app is registering this installation at the replacement service. Keep its recovery record and let the client resume. |
-| `RecoveryStep::Upload` | The app is submitting the signed evidence it retained. Show the upload result and any omitted items when available. |
+| `RecoveryStep::Upload` | The app is submitting the signed evidence it retained, in as many requests as it takes. A read cut off meanwhile goes on after the last one answered. Until the step is done the app writes nothing at the new service. Show the upload result and any omitted items when available. |
 | `RecoveryStep::Lists` | The app is restoring the kept peers and deny list its certificate lets it manage. |
 | `RecoveryStep::Resend` | Registered protocols are supplying the resend requests needed after loss. Allow pending callbacks to finish. |
 | `RecoveryStep::ReplyPeers` | The app is restoring reply grants at the replacement service. |
@@ -515,9 +515,9 @@ A freeze, a new provider and a lost provider require different user messages. Us
 | `AppEvent::ProviderRecovered` | The client's registration, upload, admission and resend-request steps are finished. Inspect omitted-entry counts and resolve outstanding obligations before ending reconciliation. |
 | `LossUploadOutcome::Pending` | The app kept the inventory but lacks a verified answer. Recheck the relevant records and claims before resolving a duty. |
 | `LossUploadOutcome::NoRequest` | The scan produced no upload request. Check omitted items, the protocol checkpoint and local duties before declaring the inventory empty. |
-| `LossUploadOutcome::TooLarge` | The inventory exceeded the request limit. Keep its outstanding duties until their effects can be verified. |
+| `LossUploadOutcome::TooLarge` | The evidence of one record or claim alone exceeded the request limit. Keep its outstanding duties until their effects can be verified. |
 | `LossUploadOutcome::Refused` | The service refused the upload. Use the refusal code to explain the pending recovery work. |
-| `LossUploadOutcome::Answered` | The authenticated head and transition identify the changes the service accepted. Compare the exact retained inputs with the current applications before resolving each duty. |
+| `LossUploadOutcome::Answered` | The outcome of one request; `App::loss_uploads` holds one entry for each. The authenticated head and transition identify the changes the service accepted. Compare the exact retained inputs with the current applications before resolving each duty. |
 | `Evidence::Op` | Use `keep_evidence` for a signed record write or claim entry with writer certificate and any held proof. This gives recovery a copy to upload. |
 | `Evidence::Proof` | Keep a transition proof available for upload even without an operation. Use `forget_evidence` only when the protocol no longer needs that evidence. |
 | `AppError::ExpiredUnsent` | The client retired this batch before its first handoff. Account for earlier candidates before issuing a replacement. |
