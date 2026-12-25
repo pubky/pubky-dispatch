@@ -23,7 +23,7 @@ async fn refused_by_others(s: &Setup, app: &mut App, root: [u8; 32]) {
 }
 
 /// One more name, of a file that isn't there, and another one at each listing.
-fn with_another_root(listings: u64, mut names: Vec<String>) -> Vec<String> {
+pub(super) fn with_another_root(listings: u64, mut names: Vec<String>) -> Vec<String> {
     let mut name = [0; 32];
     name[..8].copy_from_slice(&listings.to_be_bytes());
     names.push(b64(&name));

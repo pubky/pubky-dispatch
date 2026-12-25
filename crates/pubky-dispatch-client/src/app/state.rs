@@ -31,7 +31,7 @@ use crate::error::StoreError;
 use crate::store::{StoreHandle, Write, WriteBatch};
 
 /// The schema version of every value the app layer writes.
-pub const SCHEMA_VERSION: u32 = 5;
+pub const SCHEMA_VERSION: u32 = 6;
 
 /// The prefix of the protocol's own keys in the app's namespace.
 pub const PROTOCOL_PREFIX: &[u8] = b"p/";
@@ -940,6 +940,7 @@ impl Tx {
         self.local.extend(other.local);
         self.list_positions.extend(other.list_positions);
         self.advanced_list_cursor |= other.advanced_list_cursor;
+        self.sub_scopes.extend(other.sub_scopes);
         Ok(())
     }
 
@@ -1280,6 +1281,18 @@ mod tests {
             read_at_ms: 3,
         }
     }
+
+    /// What a commit notes of the records it writes goes along.
+    #[test]
+    fn test_state_appended_writes_keep_their_sub_scopes() {
+        let written = ("sample.items".to_owned(), "sample-a:shop".to_owned());
+        let mut writes = Tx::new("");
+        writes.sub_scopes.push(written.clone());
+        let mut tx = Tx::new("");
+        tx.append(writes).unwrap();
+        assert_eq!(tx.sub_scopes, [written]);
+    }
+
     use super::*;
     use crate::store::{MemoryStore, StateStore};
     use std::sync::Arc;
@@ -1448,15 +1461,15 @@ mod tests {
             sent: 6,
         };
         let bytes = encode(&cursor).unwrap();
-        assert!(bytes.starts_with(b"{\"v\":5,\"d\":"));
+        assert!(bytes.starts_with(b"{\"v\":6,\"d\":"));
         assert_eq!(decode::<Cursor>(&bytes).unwrap(), cursor);
     }
 
     #[test]
     fn test_record_of_another_schema_is_corrupt() {
         for bytes in [
-            &br#"{"v":3,"d":{"generation":1}}"#[..],
-            &br#"{"v":5,"d":{"generation":1}}"#[..],
+            &br#"{"v":5,"d":{"version":1,"generation":1}}"#[..],
+            &br#"{"v":6,"d":{"generation":1}}"#[..],
         ] {
             assert_eq!(
                 decode::<Floor>(bytes).unwrap_err(),

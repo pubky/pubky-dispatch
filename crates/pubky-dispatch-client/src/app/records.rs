@@ -841,6 +841,12 @@ impl HeldRecord {
             || self.kept_over_delete(protocols)
     }
 
+    /// Whether the record is held as a delete, without a copy, in a collection with a history. What
+    /// the app keeps of it goes once a history file accounts for it (Dispatch spec 10.4).
+    fn waits_for_file(&self, protocols: &super::ProtocolSet) -> bool {
+        !self.live() && protocols.has_history(&self.collection, &self.policy)
+    }
+
     /// Whether the write held isn't known to be a delete, as the index of its collection says.
     /// It can still be one the app can't open yet ([`HeldRecord::holds_copy`]).
     fn live(&self) -> bool {
@@ -987,6 +993,24 @@ impl HeldRecord {
             None => !self.holds_copy(),
         };
         (self.gone || deleted).then_some(self.observed)
+    }
+
+    /// What the current write of a record at the Dispatch goes over: the write whose version it
+    /// names, a delete perhaps, as the Dispatch takes none in between. The write itself where it
+    /// creates the record or came in a recovery upload.
+    pub(super) fn written_over(&self) -> FeedPosition {
+        let (write, applied) = match &self.follow {
+            Some(followed) => (followed.version, followed.applied),
+            None => (self.write_version(), self.applied),
+        };
+        let over = write.expected_version;
+        let uploaded = applied != applied_at(write.version, applied.item_hash);
+        let (generation, seq) = if uploaded || over == RecordVersion::NONE {
+            (applied.generation, applied.seq)
+        } else {
+            (over.generation, over.version)
+        };
+        FeedPosition { generation, seq }
     }
 
     /// Reconcile the next write's base with a covering observation (Dispatch spec 10.3).
@@ -1640,7 +1664,7 @@ impl WriteRead {
     /// Whether the answer that showed the write says anything of the record now: one
     /// overtaken by the write held or waiting for its owner cannot establish the current
     /// view (Dispatch spec 10.3).
-    fn says_of_now(self) -> bool {
+    pub(super) fn says_of_now(self) -> bool {
         !matches!(
             self,
             Self::Overtaken(..) | Self::Unordered | Self::NoWrite | Self::Waits
@@ -1842,9 +1866,9 @@ impl App {
 
     /// Write `held` as the record the app holds at `key`, with its row in the index of its
     /// collection (`recc/`): the only place a record is written, so the two never differ.
-    /// One that needs care is listed so in the same commit
-    /// ([`App::records_needing_care`]); it leaves that list only once its collection's
-    /// protocol observed it ([`App::observe_readable_record`]).
+    /// One that needs care, or waits for a history file, is listed so in the same commit
+    /// ([`App::records_listed_for_care`]); it leaves that list only once its collection's
+    /// protocol observed it ([`App::observe_readable_record`]), or a file accounts for it.
     pub(super) async fn put_held(
         &self,
         tx: &mut Tx,
@@ -1858,7 +1882,7 @@ impl App {
         if parent(scope).is_some() {
             tx.sub_scopes.push((held.collection.clone(), scope.clone()));
         }
-        if held.needs_care(&self.protocols) {
+        if held.needs_care(&self.protocols) || held.waits_for_file(&self.protocols) {
             self.set_care(key, &held.collection, true, tx).await?;
         }
         Ok(())
@@ -2028,6 +2052,17 @@ impl App {
         &self,
         collection: &str,
     ) -> Result<Vec<SharedRecord>, AppError> {
+        let mut records = self.records_listed_for_care(collection).await?;
+        records.retain(|(record, only_waits)| record.divergent || !only_waits);
+        Ok(records.into_iter().map(|(record, _)| record).collect())
+    }
+
+    /// The records of `collection` that need care ([`App::records_needing_care`]), and those that
+    /// wait for a history file, each with whether it only does that.
+    pub(super) async fn records_listed_for_care(
+        &self,
+        collection: &str,
+    ) -> Result<Vec<(SharedRecord, bool)>, AppError> {
         let reader = self.reader();
         let list = care_key(&self.collection_id(collection));
         let Some(count) = reader.get::<u64>(&list).await? else {
@@ -2038,6 +2073,7 @@ impl App {
             return Err(store_corrupt());
         }
         let mut out = Vec::with_capacity(rows.len());
+        let mut only_waits = Vec::with_capacity(rows.len());
         for (rest, ()) in rows {
             let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
             let held = reader
@@ -2046,11 +2082,16 @@ impl App {
                 .filter(|held| held.collection == collection)
                 .ok_or_else(store_corrupt)?;
             if let Some(held) = self.check_held(&key, Some(held), None)? {
+                let (needs_care, waits) = (
+                    held.needs_care(&self.protocols),
+                    held.waits_for_file(&self.protocols),
+                );
+                only_waits.push(waits && !needs_care);
                 out.push(held.shared(&key, false, &self.protocols));
             }
         }
         self.read_divergence(&mut out).await?;
-        Ok(out)
+        Ok(out.into_iter().zip(only_waits).collect())
     }
 
     // Set `divergent` of each of `records`, as `is_divergent` tells it: one read for one
@@ -2161,6 +2202,25 @@ impl App {
         version: RecordVersion,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
+        self.tell_record_owner(key, collection, tx, |protocol, record, context| {
+            protocol.record_lifetime_ended(record, version, context)
+        })?;
+        tx.delete(&seen_key(&key))
+    }
+
+    /// `tell` the protocol of `collection` something of the record at `key`, and add its writes to
+    /// the commit.
+    fn tell_record_owner(
+        &self,
+        key: [u8; 32],
+        collection: &Collection,
+        tx: &mut Tx,
+        tell: impl FnOnce(
+            &dyn super::Protocol,
+            &super::RecordMarkContext<'_>,
+            &super::ReceiveContext<'_>,
+        ) -> Result<Vec<super::LocalWrite>, super::StoreFailure>,
+    ) -> Result<(), AppError> {
         let owner = self
             .protocols
             .of_collection(&collection.name)
@@ -2182,10 +2242,7 @@ impl App {
             tx.pending_local(),
             tx.pending_writes(),
         );
-        let local = owner
-            .protocol
-            .record_lifetime_ended(&record, version, &context)
-            .map_err(AppError::Protocol)?;
+        let local = tell(owner.protocol.as_ref(), &record, &context).map_err(AppError::Protocol)?;
         let bytes = super::local_writes_bytes(&local);
         if bytes > super::MAX_STEP_LOCAL_BYTES {
             return Err(crate::error::StoreError::TooLarge {
@@ -2194,12 +2251,12 @@ impl App {
             }
             .into());
         }
-        tx.local(&super::protocols::qualify(&owner.name, local))?;
-        tx.delete(&seen_key(&key))
+        tx.local(&super::protocols::qualify(&owner.name, local))
     }
 
-    /// Let the copy kept over a delete go ([`SharedRecord::deleted`]): from now on the app is as
-    /// one that joined after the record moved (Dispatch spec 10.4).
+    /// Let what the app keeps of a deleted record go, once a history file accounts for it: from now
+    /// on the app is as one that joined after the record moved (Dispatch spec 10.4). Nothing else
+    /// may, since the protocol is told so ([`super::Protocol::record_let_go`]).
     pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
         let key = copy.key;
         let collection = Collection::new(&copy.collection, copy.policy.clone());
@@ -2215,6 +2272,9 @@ impl App {
             Some(version) => self.end_record_lifetime(key, &collection, version, &mut tx)?,
             None => tx.delete(&seen_key(&key))?,
         }
+        self.tell_record_owner(key, &collection, &mut tx, |protocol, record, context| {
+            protocol.record_let_go(record, context)
+        })?;
         self.set_care(&key, &copy.collection, false, &mut tx)
             .await?;
         // Without its row, only this says that a listing before showed a record that is gone.
@@ -4440,12 +4500,9 @@ impl App {
             && !certs.known.iter().any(|cert| cert.hash() == listed)
             && !self.directory_asked.contains(&listed)
         {
-            let answered = self.refresh_own_apps().await.is_ok();
+            let answered = self.reads_directory().await;
             if answered {
-                self.directory_failed_ms = None;
                 self.directory_asked.push(listed);
-            } else {
-                self.directory_failed_ms = Some(now);
             }
             if answered
                 && let Some(again) = self.writer_certs(evidence, &writer, tx).await?
@@ -4715,7 +4772,7 @@ impl App {
         let mut known: Vec<(AppCert, SignedOp)> =
             candidates.into_iter().filter_map(verify).collect();
         if view.is_none() && known.is_empty() {
-            if self.refresh_own_apps().await.is_err() {
+            if !self.reads_directory().await {
                 return Ok(None);
             }
             known = self
@@ -4733,6 +4790,14 @@ impl App {
             known: known.into_iter().map(|(cert, _)| cert).collect(),
             op,
         }))
+    }
+
+    /// Read the own directory for the certificate of a write's writer, and note whether it
+    /// answered: a write that isn't taken without an answer may be with the next one.
+    async fn reads_directory(&mut self) -> bool {
+        let answered = self.refresh_own_apps().await.is_ok();
+        self.directory_failed_ms = (!answered).then(|| self.now());
+        answered
     }
 
     /// The certificate a write is judged with (Dispatch wire 6.2 "Accepting a write" steps 1,
@@ -5639,7 +5704,10 @@ impl App {
         // The only place a record leaves the list of those needing care: here its protocol
         // was given the value as held. A write that proves or opens it elsewhere keeps the
         // record listed until it comes through here ([`App::records_needing_care`]).
-        if !divergent && !record.needs_care(&self.protocols) {
+        if !divergent
+            && !record.needs_care(&self.protocols)
+            && !record.waits_for_file(&self.protocols)
+        {
             self.set_care(key, &record.collection, false, tx).await?;
         }
         Ok(())
@@ -5998,7 +6066,7 @@ impl App {
             &member.id(&self.identity(), &self.state.naming),
             &target.natural_key,
         );
-        self.record_entry(&key, member, Some(blind), value, conditions)
+        self.record_entry(&key, member, Some(blind), value, conditions, false)
             .await
     }
 
@@ -6015,15 +6083,31 @@ impl App {
         conditions: Vec<Condition>,
     ) -> Result<(Vec<Condition>, OpKind), AppError> {
         self.reload_if_needed().await?;
-        let held = self
-            .held_record(key)
-            .await?
-            .ok_or_else(|| Refusal::Usage("the app holds no record at this key".into()))?;
-        let member = Collection::new(&held.collection, held.policy);
-        self.record_entry(key, &member, None, value, conditions)
+        let member = self.collection_held(key).await?;
+        self.record_entry(key, &member, None, value, conditions, false)
             .await
     }
 
+    /// The delete of a held record whose value is in a history file, for a batch of
+    /// [`OpBatch::moving_records`].
+    pub(super) async fn moved_record_op(
+        &mut self,
+        key: &[u8; 32],
+        conditions: Vec<Condition>,
+    ) -> Result<(Vec<Condition>, OpKind), AppError> {
+        self.reload_if_needed().await?;
+        let member = self.collection_held(key).await?;
+        self.record_entry(key, &member, None, None, conditions, true)
+            .await
+    }
+
+    async fn collection_held(&self, key: &[u8; 32]) -> Result<Collection, AppError> {
+        let collection = self.held_collection(key).await?;
+        Ok(collection
+            .ok_or_else(|| Refusal::Usage("the app holds no record at this key".into()))?)
+    }
+
+    /// `moved` for the delete of a record whose value is in a history file.
     async fn record_entry(
         &mut self,
         key: &[u8; 32],
@@ -6031,10 +6115,11 @@ impl App {
         natural_blind: Option<[u8; 32]>,
         value: Option<&[u8]>,
         conditions: Vec<Condition>,
+        moved: bool,
     ) -> Result<(Vec<Condition>, OpKind), AppError> {
         self.refuse_when_stopped()?;
         self.may_write_own()?;
-        if value.is_none() {
+        if value.is_none() && !moved {
             self.protocols.check_delete(collection)?;
         }
         refuse_non_json(value)?;

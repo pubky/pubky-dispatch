@@ -99,8 +99,8 @@ pub use feed::{FEED_PAGES_PER_READ, ReceiveReport, SENDER_REREAD_MS};
 pub use health::{ProviderHealth, RecoveryNotice};
 pub use held_cursor::HeldCursor;
 pub use history::{
-    Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, LookUp, LookUpRead,
-    Moved, Wanted,
+    FileFill, Finished, Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask,
+    LookUp, LookUpRead, Movable, Moved, Wanted,
 };
 pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS};
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};

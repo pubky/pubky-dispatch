@@ -1,27 +1,39 @@
-//! Letting copies go that a history file accounts for (Dispatch spec 8.2, 10.4).
+//! Letting go what the app keeps of deleted records that a history file accounts for (Dispatch
+//! spec 8.2, 10.4).
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pubky_dispatch_core::history::StoredKind;
+use pubky_dispatch_core::history::HistoryFile;
+use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::RecordVersion;
 
 use super::super::records::{Collection, record_mark};
-use super::super::{App, AppError, AppState, FeedPosition, SharedRecord, WriteBase};
+use super::super::{App, AppError, AppState, FeedPosition, RecordContent, SharedRecord, WriteBase};
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE, Unusable};
-use super::index::{KeptIndex, Standing, covers, gone_at, standing};
-use super::run::{Step, Work};
+use super::index::{KeptIndex, Standing, covers, standing};
+use super::run::{FilesFor, Reads, Step, Work};
 
-/// The copies that a history file doesn't account for: the file, the record's key and the version
-/// of the copy, with why nothing came of the file, if the app hasn't read it. A file never
-/// changes, so one read isn't read again for the same copy, and another isn't while that lasts.
-/// In memory only, so a restart compares them again.
+/// What the app holds of records that a history file lacks. In memory only, so a restart compares
+/// them again.
 #[derive(Clone, Debug, Default)]
-pub(in crate::app) struct ComparedCopies(
-    BTreeMap<([u8; 32], [u8; 32], RecordVersion), Option<Unusable>>,
-);
+pub(in crate::app) struct ComparedCopies {
+    /// What is kept of deleted records that the file doesn't account for.
+    kept: Compared,
+    /// The finished records whose value the file doesn't have.
+    pub(super) finished: Compared,
+    /// The finished records, by key and version, of the files that were too large for the
+    /// Homeserver.
+    pub(super) too_large: BTreeMap<([u8; 32], RecordVersion), Unusable>,
+}
 
-impl ComparedCopies {
+/// Files by the record's key and the version of the copy each was compared with, with why nothing
+/// came of the file, if the app hasn't read it. A file never changes, so one read isn't read again
+/// for the same copy, and another isn't while that lasts.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Compared(BTreeMap<([u8; 32], [u8; 32], RecordVersion), Option<Unusable>>);
+
+impl Compared {
     /// Whether reading `file` of `place` for `copy` would say what it did before.
     pub(super) fn has(
         &self,
@@ -34,110 +46,118 @@ impl ComparedCopies {
         compared.is_some_and(|unread| unread.is_none_or(|unread| unread.lasts(state, place)))
     }
 
-    /// Note that `file` doesn't account for `copy`, or, `unread`, that the app hasn't got it.
+    /// Note that `file` lacks `copy`, or, `unread`, that the app hasn't got it.
     pub(super) fn note(&mut self, file: [u8; 32], copy: &SharedRecord, unread: Option<Unusable>) {
         self.0.insert((file, copy.key, copy.version), unread);
     }
 }
 
 impl App {
-    /// Read the history files of the copies kept over a delete, by `index`, which the history
-    /// record names as far as `known`.
+    /// Read the history files of the deleted records the app keeps something of, by `index`, which
+    /// the history record names as far as `known`.
     pub(super) async fn compare_copies(
         &self,
         place: &Place,
         index: &KeptIndex,
         known: Option<FeedPosition>,
     ) -> Result<Step, AppError> {
-        let compared = &self.state.compared_copies;
+        let compared = &self.state.compared_copies.kept;
         let mut files = BTreeSet::new();
-        for copy in self.kept_copies(place, known).await? {
-            let mut listed = index.files_of(&copy.key);
-            listed.retain(|file| !compared.has(&self.state, place, file, &copy));
+        for record in self.kept_deleted(place, index, known).await? {
+            let mut listed = index.listed_in(&record.key);
+            listed.retain(|file| !compared.has(&self.state, place, file, &record));
             files.extend(listed);
         }
         let files: Vec<_> = files.into_iter().take(READS_AT_ONCE).collect();
         Ok(if files.is_empty() {
             Step::Done
         } else {
-            Step::Task(Work::Read(StoredKind::File, files))
+            Step::Task(Work::Read(Reads::Files(FilesFor::Listed), files))
         })
     }
 
-    /// The names of the registered collections, each once also where several policies share one.
-    pub(super) fn collection_names(&self) -> BTreeSet<String> {
-        let collections = self.protocols.collections();
-        collections.into_iter().map(|c| c.name).collect()
+    /// The names of the registered collections that can have records of the history `place`, each
+    /// once also where several policies share one.
+    fn collections_of(&self, place: &Place) -> BTreeSet<String> {
+        let collections = self.protocols.collections().into_iter();
+        let members = collections.filter_map(|c| c.at_scope(place.read_scope()));
+        let own = members.filter(|member| self.belongs_to(place, &member.name, &member.policy));
+        own.map(|member| member.name).collect()
     }
 
-    /// The copies this app keeps over a delete, of records of the history `place`, but for those
-    /// no file can account for: a divergent one, and one whose value the app can't read. One found
-    /// gone later than `known`, as far as the app knows the history record, waits too: the record
-    /// may have moved again since, to a file the index on the device doesn't name.
-    async fn kept_copies(
+    /// Whether the records of `collection` under `policy` are of the history `place`. A collection
+    /// whose history the protocol can't have holds up no other history.
+    fn belongs_to(&self, place: &Place, collection: &str, policy: &Policy) -> bool {
+        let own = self.place_of(collection, policy);
+        matches!(own, Ok(Some(own)) if own.key == place.key)
+    }
+
+    /// The deleted records of the history `place` that `index` lists and the app keeps something
+    /// of: a copy over the delete, or the delete alone. Not one that no file can account for: a
+    /// divergent one, one with a write the app doesn't take, or a copy whose value it can't read.
+    /// One found gone later than `known`, as far as the app knows the history record, waits too:
+    /// the record may have moved again since, to a file the index on the device doesn't name.
+    async fn kept_deleted(
         &self,
         place: &Place,
+        index: &KeptIndex,
         known: Option<FeedPosition>,
     ) -> Result<Vec<SharedRecord>, AppError> {
-        let mut copies = Vec::new();
-        for name in self.collection_names() {
-            for record in self.records_needing_care(&name).await? {
-                let comparable = !record.divergent && record.content.value().is_some();
-                if !record.deleted || !comparable || record.key == place.key {
+        let mut kept = Vec::new();
+        for name in self.collections_of(place) {
+            for (record, _) in self.records_listed_for_care(&name).await? {
+                let is_kept = match &record.content {
+                    RecordContent::Deleted => !record.flagged && !record.not_taken,
+                    content => record.deleted && content.value().is_some(),
+                };
+                if !is_kept
+                    || record.divergent
+                    || index.listed_in(&record.key).is_empty()
+                    || !self.belongs_to(place, &record.collection, &record.policy)
+                {
                     continue;
                 }
-                let gone = gone_at(&self.history_view(), &record.collection, &record.key)?;
-                if !covers(&self.state, known, gone) {
-                    continue;
-                }
-                // A collection whose history the protocol can't have holds up no other history.
-                let own = self.place_of(&record.collection, &record.policy);
-                if matches!(own, Ok(Some(own)) if own.key == place.key) {
-                    copies.push(record);
+                if covers(&self.history_view(), known, &record.collection, &record.key)? {
+                    kept.push(record);
                 }
             }
         }
-        Ok(copies)
+        Ok(kept)
     }
 
-    /// Let each copy go that one of these files, read under `certificate`, accounts for: its value
-    /// there goes back on nothing the app has seen of the record.
+    /// Let what the app keeps of each deleted record go that one of these files, read under
+    /// `certificate`, accounts for: its value there goes back on nothing the app has seen of the
+    /// record.
     pub(super) async fn let_copies_go(
         &mut self,
         place: &Place,
         certificate: [u8; 32],
-        files: Vec<([u8; 32], Option<Vec<u8>>)>,
+        files: &BTreeMap<[u8; 32], Opened<HistoryFile>>,
     ) -> Result<(), AppError> {
         // Without the index a later run compares them.
         let (Standing::Whole(index), known) = standing(&self.history_view(), place)? else {
             return Ok(());
         };
-        let files: BTreeMap<_, _> = files
-            .into_iter()
-            .map(|(name, bytes)| {
-                let file = self.open_history_file(place, &name, bytes.as_deref());
-                (name, file)
-            })
-            .collect();
-        for copy in self.kept_copies(place, known).await? {
-            for name in index.files_of(&copy.key) {
+        for record in self.kept_deleted(place, &index, known).await? {
+            for name in index.listed_in(&record.key) {
                 let unread = match files.get(&name) {
                     // It wasn't read this time.
                     None => continue,
                     Some(Opened::Closed(why)) => Some(Unusable::new(certificate, Some(*why))),
                     Some(Opened::Gone) => Some(Unusable::new(certificate, None)),
                     Some(Opened::File(file)) => {
-                        if let Some(filed) = file.record(&copy.key)
-                            && filed.collection == copy.collection
-                            && self.accounts_for(&copy, filed.value()).await?
+                        if let Some(filed) = file.record(&record.key)
+                            && filed.collection == record.collection
+                            && self.accounts_for(&record, filed.value()).await?
                         {
-                            self.let_copy_go(&copy).await?;
+                            self.let_copy_go(&record).await?;
                             break;
                         }
                         None
                     }
                 };
-                self.state.compared_copies.note(name, &copy, unread);
+                let compared = &mut self.state.compared_copies.kept;
+                compared.note(name, &record, unread);
             }
         }
         Ok(())
@@ -146,27 +166,35 @@ impl App {
     /// Whether `value`, of a history file, goes back on nothing the app has seen of `copy`: by the
     /// rules the protocol has for a write of another app (Dispatch spec 8.2), one that builds on
     /// nothing held and one that builds on the copy. What the app has seen is the protocol's mark
-    /// with the copy's own value, which the mark may go beyond. Where the protocol keeps none, the
-    /// value has to be the copy's. A mark that can't be made says nothing, so the copy stays.
+    /// with the copy's own value, if there is one, which the mark may go beyond. Where the
+    /// protocol keeps none, the value has to be the copy's. A mark that can't be made says
+    /// nothing, so the copy stays.
     pub(super) async fn accounts_for(
         &self,
         copy: &SharedRecord,
         value: &[u8],
     ) -> Result<bool, AppError> {
-        let Some(held) = copy.content.value().filter(|_| !copy.divergent) else {
+        if copy.divergent {
             return Ok(false);
-        };
+        }
+        let held = copy.content.value();
         let member = Collection::new(&copy.collection, copy.policy.clone());
         let mark = |seen: Option<&[u8]>, value: &[u8]| {
             let (protocols, state) = (&self.protocols, &self.state);
             record_mark(protocols, state, copy.key, &member, value, (seen, seen))
         };
         let stored = self.record_seen(&copy.key).await?;
-        let Ok(seen) = mark(stored.as_deref(), held) else {
-            return Ok(false);
+        let seen = match held {
+            Some(held) => match mark(stored.as_deref(), held) {
+                Ok(seen) => seen.or(stored),
+                Err(_) => return Ok(false),
+            },
+            None => stored,
         };
-        let Some(seen) = seen.or(stored) else {
-            return Ok(held == value);
+        let Some(seen) = seen else {
+            // Of a record it only knows as deleted, the app has seen nothing.
+            let is_unseen = copy.content == RecordContent::Deleted;
+            return Ok(is_unseen || held == Some(value));
         };
         if mark(Some(&seen), value).is_err() {
             return Ok(false);
