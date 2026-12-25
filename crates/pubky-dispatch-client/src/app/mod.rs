@@ -1054,7 +1054,8 @@ pub struct App {
     /// provider loss's steps goes before it. In memory only.
     loss_upload_wait: Option<u64>,
     /// When an answer of each recipient's Dispatch that didn't verify last had its
-    /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
+    /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock; for the own
+    /// identity, when a newer version that a counterparty's Dispatch named wasn't found. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
     /// The messages whose last try was refused as not admitted or not current, each with its

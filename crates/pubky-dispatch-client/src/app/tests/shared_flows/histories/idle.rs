@@ -19,7 +19,8 @@ async fn assert_rests(s: &Setup, app: &mut App, homeserver: &dyn HistoryHomeserv
     assert_eq!(s.router.log().len(), asked, "{case}");
 }
 
-/// The app takes a renewed certificate, which may have access that the earlier one lacked.
+/// `app`, which joined as `name`, takes a renewed certificate, which may have access that the
+/// earlier one lacked.
 async fn renew(s: &Setup, app: &mut App, name: &str) {
     s.w.clock.advance_ms(HOUR);
     let renewed = renewed_cert(s, name, &["sample-a", "sample-b", "sample-c"]);
@@ -69,6 +70,7 @@ async fn test_history_rests_after_an_index_the_homeserver_doesnt_give() {
         };
         assert_eq!(run_at(&mut phone, homeserver).await, 1);
         assert_rests(&s, &mut phone, homeserver, &format!("refused: {refused}")).await;
+        // A renewed certificate may have the access that this one lacks.
         renew(&s, &mut phone, "phone").await;
         assert_eq!(run_at(&mut phone, homeserver).await, 1);
         assert_rests(&s, &mut phone, homeserver, "renewed").await;
@@ -615,4 +617,42 @@ async fn test_history_idle_run_goes_through_the_records_held_once() {
     background(&s, &mut phone).await;
     let answer = phone.moved(&cafe.name, &cafe.policy, &gone, 0).await;
     assert_eq!(answer.unwrap(), Moved::Listed(vec![file.name]));
+}
+
+/// The Homeserver refuses an index, or the file of a copy, and the app takes a renewed certificate
+/// before that answer. It says nothing of the renewed one, under which the next run asks again.
+#[tokio::test]
+async fn test_history_refusal_from_before_a_renewal_is_asked_for_again() {
+    for of_copy in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let (target, first) = (s.target("a"), value(&["1"]));
+        phone.put_record(&target, &first, vec![]).await.unwrap();
+        tablet.receive(None).await.unwrap();
+        let file = move_record(&s, &mut phone, "a", &["1"]).await;
+        tablet.receive(None).await.unwrap();
+        if of_copy {
+            assert_eq!(index_of(&s, &mut tablet, &["a"]).await, 2);
+        }
+        let refuses = Refuses {
+            homeserver: &s.w.homeserver,
+            writes: false,
+        };
+        let mut run = HistoryRun::reading();
+        let task = tablet.next_history_task(&mut run).await.unwrap().unwrap();
+        let answer = task.run(&refuses).await;
+        renew(&s, &mut tablet, "tablet").await;
+        tablet.finish_history_task(&mut run, answer).await.unwrap();
+        drop(run);
+        if !of_copy {
+            assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER);
+        }
+        // The root and its page, where it hasn't read them, then the file.
+        let tasks = background(&s, &mut tablet).await;
+        assert_eq!(tasks, if of_copy { 1 } else { 3 });
+        let key = tablet.record_key(&s.target("a")).unwrap();
+        assert!(tablet.shared_record(&key).await.unwrap().is_none());
+        assert_eq!(moved(&s, &tablet, "a").await, Moved::Listed(vec![file]));
+    }
 }

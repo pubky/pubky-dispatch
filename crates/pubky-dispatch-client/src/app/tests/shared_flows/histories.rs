@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use pubky_dispatch_core::enc::{b64, unb64_array};
 use pubky_dispatch_core::history::{
-    Binding, HistoryFile, HistoryPointer, Index, IndexRoot, ListedFile, StoredKind,
+    Binding, HistoryFile, HistoryPointer, Index, IndexRoot, ListedFile, StoredKind, Unsealed,
 };
 use pubky_dispatch_core::keys::ScopeKeys;
 
@@ -14,7 +14,7 @@ use super::*;
 use crate::app::records::record_key_of;
 use crate::app::{
     Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader,
-    HomeserverWriter, LeaveMode, Moved, UserConfirmed, Wanted,
+    HomeserverWriter, LeaveMode, Moved, ProtocolSet, UserConfirmed, Wanted,
 };
 use crate::error::TransportError;
 use crate::testing::TestHomeserver;
@@ -55,6 +55,32 @@ async fn joined(s: &Setup, name: &str) -> App {
     let mut app = s.join(name).await;
     app.receive(None).await.unwrap();
     app
+}
+
+/// The JSON of a stored file of `kind`.
+fn stored_json(s: &Setup, app: &App, kind: StoredKind, name: &[u8; 32]) -> Value {
+    let identity = s.w.alice.public();
+    let binding = Binding {
+        identity: &identity,
+        record_key: &app.record_key(&history()).unwrap(),
+        read_scope: "sample-a",
+    };
+    let path = kind.path(FOLDER, name);
+    let bytes = s.w.homeserver.file(identity, &path).unwrap();
+    let opened = binding.open(kind, &app.state.scope_keys, name, &bytes);
+    let Ok(Unsealed::Json(json)) = opened else {
+        panic!("the app can't open it");
+    };
+    serde_json::from_slice(&json).unwrap()
+}
+
+/// The root that the history record `app` holds names.
+async fn named_root(app: &App) -> [u8; 32] {
+    let key = app.record_key(&history()).unwrap();
+    let record = app.shared_record(&key).await.unwrap().unwrap();
+    HistoryPointer::read(record.content.value().unwrap())
+        .unwrap()
+        .index
 }
 
 /// Put a file of `kind` at the Homeserver as an app of the identity does: its name.
@@ -767,13 +793,43 @@ async fn test_history_refuses_a_record_in_the_collection_it_belongs_to() {
     let s = with_history();
     let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
     let own = Collection::new("sample.items", policy);
+    let mut phone = joined(&s, "phone").await;
     *s.protocol.collections.lock().unwrap() = Some(vec![own.clone()]);
     *s.protocol.history_record.lock().unwrap() = Some(own.clone());
-    let mut phone = joined(&s, "phone").await;
     let refused = phone.moved(&own.name, &own.policy, &[1; 32], 0).await;
     assert!(matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))));
     let refused = phone.next_history_task(&mut HistoryRun::reading()).await;
     assert!(matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))));
+}
+
+/// A collection that can hold history records has no history itself, or a listing could read them
+/// before the records they tell of. A protocol that gives it one is refused where it is
+/// registered, also where it does so for sub-scopes only.
+#[test]
+fn test_history_of_a_collection_that_can_hold_history_records_is_refused() {
+    let s = with_history();
+    let policy = Policy::new("sample-a", &["sample-a"]);
+    let own = Collection::new("sample.items", policy.clone().permanent(None));
+    for only_sub_scopes in [false, true] {
+        s.protocol.only_sub_histories.store(only_sub_scopes, SeqCst);
+        let items = match only_sub_scopes {
+            true => Collection::with_sub_scopes("sample.items", policy.clone()),
+            false => items(),
+        };
+        let register = |collections: &[&Collection]| {
+            let collections = collections.iter().copied().cloned().collect();
+            *s.protocol.collections.lock().unwrap() = Some(collections);
+            ProtocolSet::new(vec![s.protocol.clone()])
+        };
+        assert!(register(&[&history().collection, &items]).is_ok());
+        for refused in [[&items, &own], [&own, &items]] {
+            let refused = register(&refused);
+            assert!(
+                matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
+                "only sub-scopes: {only_sub_scopes}"
+            );
+        }
+    }
 }
 
 /// The collection of the history records is known where a protocol has histories of sub-scopes
@@ -882,6 +938,47 @@ async fn test_history_answer_to_another_run_changes_nothing() {
     assert_eq!(background(&s, &mut phone).await, 0);
     drop(run);
     assert_eq!(background(&s, &mut phone).await, 2);
+}
+
+/// Several runs for somebody who waits may read one history at a time. Each takes its own answers
+/// alone, and goes on with the app that began it.
+#[tokio::test]
+async fn test_history_answer_to_another_run_for_the_same_history_changes_nothing() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&file));
+    name_root(&mut phone, root).await;
+    tablet.receive(None).await.unwrap();
+    let asked = [wanted(&s, &phone, "a")];
+    let [mut run, mut other, mut third] = [(); 3].map(|()| HistoryRun::index_of(&asked));
+    let own = phone.next_history_task(&mut run).await.unwrap().unwrap();
+    let foreign = phone.next_history_task(&mut other).await.unwrap().unwrap();
+    // The other run is refused, which says nothing of this one.
+    let refuses = Refuses {
+        homeserver: &s.w.homeserver,
+        writes: false,
+    };
+    let answer = foreign.run(&refuses).await;
+    phone.finish_history_task(&mut run, answer).await.unwrap();
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
+    assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
+    let homeserver = s.w.homeserver.as_ref();
+    let answer = own.run(homeserver).await;
+    phone.finish_history_task(&mut run, answer).await.unwrap();
+    assert_eq!(finish_at(homeserver, &mut phone, &mut run).await, 1);
+    let listed = Moved::Listed(vec![file.name]);
+    assert_eq!(moved(&s, &phone, "a").await, listed);
+
+    let task = tablet.next_history_task(&mut third).await.unwrap().unwrap();
+    let answer = task.run(homeserver).await;
+    phone.finish_history_task(&mut third, answer).await.unwrap();
+    // It still waits for its answer, and has no next task.
+    let next = tablet.next_history_task(&mut third).await.unwrap();
+    assert!(next.is_none());
+    assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER);
+    assert_eq!(background(&s, &mut tablet).await, 2);
 }
 
 /// An answer about another history changes nothing either: the run still waits for its own.

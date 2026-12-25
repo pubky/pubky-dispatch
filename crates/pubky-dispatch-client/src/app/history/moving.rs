@@ -243,7 +243,8 @@ impl App {
             let Some(file) = self.full_file(at).await? else {
                 // No file begins another index yet in place of one of which nothing is left.
                 if index.is_none() && at.lost.everything.is_some() {
-                    self.note_withheld(place, at.asked.as_ref(), None, Rests::UntilAFile);
+                    let answer = self.unusable(None);
+                    self.note_withheld(place, at.asked.as_ref(), answer, Rests::UntilAFile);
                 }
                 return Ok(Step::Done);
             };
@@ -473,6 +474,7 @@ impl App {
     pub(super) async fn take_history_files(
         &mut self,
         place: &Place,
+        certificate: [u8; 32],
         files: &BTreeMap<[u8; 32], Opened<HistoryFile>>,
         moving: &mut Moving,
     ) -> Result<(), AppError> {
@@ -495,8 +497,8 @@ impl App {
             }
             let unread = match file {
                 Opened::File(_) => None,
-                Opened::Closed(why) => Some(Unusable::new(&self.state, Some(*why))),
-                Opened::Gone => Some(Unusable::new(&self.state, None)),
+                Opened::Closed(why) => Some(Unusable::new(certificate, Some(*why))),
+                Opened::Gone => Some(Unusable::new(certificate, None)),
             };
             if let Standing::Whole(index) = &standing {
                 for due in moving.due.iter().flatten() {
@@ -658,13 +660,12 @@ impl App {
 
     /// The Homeserver takes no file as large as the one this run made, so its records stay at the
     /// Dispatch, and the next run makes one of others.
-    pub(super) fn leave_too_large(&mut self, moving: &Moving) {
+    pub(super) fn leave_too_large(&mut self, moving: &Moving, answer: Unusable) {
         let Some(written) = &moving.written else {
             return;
         };
         let due = moving.due.iter().flatten();
         let due = due.filter(|due| written.filed.contains(&due.key));
-        let answer = Unusable::new(&self.state, None);
         let too_large = &mut self.state.compared_copies.too_large;
         too_large.extend(due.map(|due| ((due.key, due.version), answer)));
     }

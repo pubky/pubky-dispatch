@@ -21,7 +21,7 @@ use pubky_dispatch_core::{
     http::{IdentityDelivery, header},
     keys::IdentityKey,
     ops::{OpKind, OpsRequest, Position, RecordPut, RecordVersion, SignedOp},
-    records::{Enrollment, EnrollmentBody, IdentityBody, IdentityDoc},
+    records::{Enrollment, EnrollmentBody, IdentityBody, IdentityDoc, ListedApp},
     sig::SignedDoc,
     time::rfc3339,
 };
@@ -4433,4 +4433,230 @@ async fn test_recovery_lasts_through_a_key_change_in_place() {
         String::from_utf8_lossy(&answer.body)
     );
     replay.db.drop_database().await.expect("drop");
+}
+
+/// alice's account where the wallet left, the phone was revoked and an enrollment named
+/// [`HELD_REVOKED`]: the time, and the version of `identity.json` it holds, which still lists the
+/// wallet, the phone and the executor.
+async fn older_account(replay: &Replay) -> (u64, IdentityDoc) {
+    let (_, at) = serving_with_a_held_app(replay).await;
+    let keys = vectors("keys.json");
+    let wallet = app(&keys, "wallet");
+    let path = format!(
+        "/v1/{}/apps/{}/leave",
+        alice_id(),
+        wallet["app_id"].as_str().expect("id")
+    );
+    let left = replay
+        .service
+        .handle(app_request(wallet, "POST", &path, Vec::new(), at))
+        .await;
+    assert_eq!(left.status, 200, "{}", String::from_utf8_lossy(&left.body));
+    (at, held(replay).await)
+}
+
+/// alice's account is lost and taken over, then its database comes back as it was before that,
+/// saved as `image`: the account of an earlier lifetime, which a takeover naming `revoked`
+/// replaces. The new one requires a recovery's start (Dispatch account binding 3.1). Returns the
+/// key the takeover was answered with, and when. `nonce` and the next one are the takeovers'.
+async fn replaced(
+    replay: &Replay,
+    image: &str,
+    nonce: u8,
+    revoked: Option<Vec<[u8; 16]>>,
+    mut at: u64,
+) -> ([u8; 32], u64) {
+    let kept = held(replay).await;
+    save_image(replay, &alice_id(), image).await;
+    // The account is gone and its mark stays: a takeover starts the next lifetime.
+    sql_on(replay, &alice_id(), "DELETE FROM accounts WHERE id = $1").await;
+    at += 60_000;
+    set_time(&replay.clock, &rfc3339(at));
+    let next = enroll(replay, enrollment(nonce, None), at).await;
+    assert_eq!(next.status, 200, "{}", String::from_utf8_lossy(&next.body));
+    // The earlier lifetime's database comes back over it: a takeover replaces that account.
+    restore_image(replay, &alice_id(), image).await;
+    at += 60_000;
+    set_time(&replay.clock, &rfc3339(at));
+    let last = enroll(replay, enrollment(nonce + 1, revoked), at).await;
+    assert_eq!(last.status, 200, "{}", String::from_utf8_lossy(&last.body));
+    assert_eq!(
+        held(replay).await.hash(),
+        kept.hash(),
+        "the version it kept"
+    );
+    (answered_key(&last), at)
+}
+
+/// [`older_account`], [`replaced`] by a takeover naming `revoked`: the key it was answered with,
+/// when, and the version of `identity.json` the account keeps.
+async fn replaced_older_account(
+    replay: &Replay,
+    revoked: Option<Vec<[u8; 16]>>,
+) -> ([u8; 32], u64, IdentityDoc) {
+    let (at, kept) = older_account(replay).await;
+    let (key, at) = replaced(replay, "first_lifetime", 21, revoked, at).await;
+    (key, at, kept)
+}
+
+/// The start of the generation after `kept`'s, which `edit` changes before it is signed.
+fn start_after(
+    kept: &IdentityDoc,
+    key: [u8; 32],
+    edit: impl FnOnce(&mut IdentityBody),
+) -> SignedDoc {
+    let next = next_generation(kept, key, Some(kept.generation()));
+    let next = IdentityDoc::verify(&next, &alice_key().public()).expect("verify");
+    let mut body = next.body().clone();
+    edit(&mut body);
+    IdentityDoc::sign(&alice_key(), body)
+        .expect("sign")
+        .signed()
+        .clone()
+}
+
+#[tokio::test]
+async fn test_recovery_at_a_replaced_account_takes_apps_the_version_held_lists() {
+    // A start may list an App ID the service revoked or saw depart while the version held
+    // still lists it (Dispatch wire 3.3), also where that version is of the lifetime the
+    // account replaced: the signer has no other way on, since `GET /apps` answers the notice.
+    let Some(replay) = replay().await else { return };
+    let (key, at, kept) = replaced_older_account(&replay, None).await;
+    let created = created_at(&replay).await;
+    let apps = |at| {
+        signer_request_at_creation(
+            "GET",
+            &format!("/v1/{}/apps", alice_id()),
+            Vec::new(),
+            at,
+            Some(created),
+        )
+    };
+    let notice = replay.service.handle(apps(at)).await;
+    assert_eq!(code(&notice), (503, "recovery_required".to_string()));
+    let (answer, _) = deliver(&replay, start_after(&kept, key, |_| {}), None, at).await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    // Both stay out for good, and the signer sees them now.
+    let read = replay.service.handle(apps(at)).await;
+    assert_eq!(read.status, 200, "{}", String::from_utf8_lossy(&read.body));
+    let keys = vectors("keys.json");
+    for (name, gone_at) in [("wallet", "departed_at"), ("phone", "revoked_at")] {
+        let status = json_of(&read)["apps"]
+            .as_array()
+            .expect("apps")
+            .iter()
+            .find(|status| status["app_id"] == app(&keys, name)["app_id"])
+            .cloned()
+            .expect("the app's status");
+        assert_eq!(status["current"], false, "{name}");
+        assert!(status[gone_at].is_string(), "{name}: {status}");
+    }
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_recovery_at_a_replaced_account_refuses_apps_the_version_held_does_not_list() {
+    // An App ID the account keeps for good and the version held doesn't list, or lists in
+    // `removed`, is refused there as at any account (Dispatch wire 3.3).
+    let Some(replay) = replay().await else { return };
+    let (key, at, kept) = replaced_older_account(&replay, None).await;
+    let removed = kept.body().removed.first().expect("a removed app").app_id;
+    for (name, app_id) in [
+        ("named by an enrollment", HELD_REVOKED),
+        ("listed in `removed`", removed),
+    ] {
+        let start = start_after(&kept, key, |body| {
+            body.removed.retain(|gone| gone.app_id != app_id);
+            body.apps.push(ListedApp {
+                app_id,
+                cert: [9; 32],
+            });
+        });
+        let (answer, _) = deliver(&replay, start, None, at).await;
+        assert_eq!(code(&answer), (400, "bad_request".to_string()), "{name}");
+    }
+    // Nothing was taken: the start without them is.
+    let (answer, _) = deliver(&replay, start_after(&kept, key, |_| {}), None, at).await;
+    assert_eq!(answer.status, 200);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_recovery_at_a_replaced_account_refuses_apps_its_enrollment_named() {
+    // The version held still lists the App IDs, but the enrollment that replaced the older
+    // account named them: the signer removed them in a version this service lost. A start that
+    // lists one is refused, also where the service had revoked the app itself (Dispatch wire
+    // 3.7). Without them it is taken, with the wallet, which left and which nothing named.
+    let named = ["executor", "phone"].map(app_id_of);
+    let mut answers = Vec::new();
+    for listed in named {
+        let Some(replay) = replay().await else { return };
+        let (key, at, kept) = replaced_older_account(&replay, Some(named.to_vec())).await;
+        assert!(kept.listed_cert(&listed).is_some(), "the version held");
+        for still in [Some(listed), None] {
+            let start = start_after(&kept, key, |body| {
+                body.apps
+                    .retain(|app| Some(app.app_id) == still || !named.contains(&app.app_id));
+                assert_eq!(body.apps.len(), 1 + usize::from(still.is_some()));
+            });
+            answers.push(deliver(&replay, start, None, at).await.0.status);
+        }
+        replay.db.drop_database().await.expect("drop");
+    }
+    assert_eq!(answers, [400, 200, 400, 200]);
+}
+
+/// The answers to a start that lists the executor, to one that lists the phone, and to one that
+/// lists neither, one after the other, at an account that keeps `kept`, which lists both.
+async fn starts_listing_named_apps(
+    replay: &Replay,
+    key: [u8; 32],
+    kept: &IdentityDoc,
+    at: u64,
+) -> Vec<u16> {
+    let named = ["executor", "phone"].map(app_id_of);
+    let mut answers = Vec::new();
+    for still in [Some(named[0]), Some(named[1]), None] {
+        let start = start_after(kept, key, |body| {
+            body.apps
+                .retain(|app| Some(app.app_id) == still || !named.contains(&app.app_id));
+            assert_eq!(body.apps.len(), 1 + usize::from(still.is_some()));
+        });
+        answers.push(deliver(replay, start, None, at).await.0.status);
+    }
+    answers
+}
+
+#[tokio::test]
+async fn test_recovery_at_a_replaced_account_refuses_apps_the_older_ones_enrollment_named() {
+    // An enrollment at the older account, while it served, named two App IDs its version still
+    // lists. The takeover that replaced it names none: a start that lists one is refused all the
+    // same, since no start came since (Dispatch wire 3.7).
+    let Some(replay) = replay().await else { return };
+    let (at, kept) = older_account(&replay).await;
+    let named = ["executor", "phone"].map(app_id_of).to_vec();
+    let answer = enroll(&replay, enrollment(31, Some(named)), at).await;
+    assert_eq!(answer.status, 200);
+    let (key, at) = replaced(&replay, "first_lifetime", 21, None, at).await;
+    let answers = starts_listing_named_apps(&replay, key, &kept, at).await;
+    replay.db.drop_database().await.expect("drop");
+    assert_eq!(answers, [400, 400, 200]);
+}
+
+#[tokio::test]
+async fn test_recovery_at_an_account_replaced_twice_refuses_apps_the_first_takeover_named() {
+    // The first takeover named two App IDs the version held still lists, and the account it made
+    // is replaced too, before any start, by a takeover that names none (Dispatch wire 3.7).
+    let Some(replay) = replay().await else { return };
+    let named = ["executor", "phone"].map(app_id_of).to_vec();
+    let (_, at, kept) = replaced_older_account(&replay, Some(named)).await;
+    let (key, at) = replaced(&replay, "second_lifetime", 23, None, at).await;
+    let answers = starts_listing_named_apps(&replay, key, &kept, at).await;
+    replay.db.drop_database().await.expect("drop");
+    assert_eq!(answers, [400, 400, 200]);
 }

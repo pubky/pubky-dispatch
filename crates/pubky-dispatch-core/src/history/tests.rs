@@ -300,6 +300,71 @@ fn test_history_keeps_members_it_does_not_know() {
     assert!(root.contains("\"more\":4"), "{root}");
 }
 
+/// Joining keeps those of every root and of every entry of a file, not those of a page. Of one that
+/// two give different values, the first counts. The files lie in as few pages as they fit.
+#[test]
+fn test_history_joined_index_keeps_members_it_does_not_know() {
+    let page = |files: &[ListedFile], entry: &str, page: &str| {
+        let json = String::from_utf8(page_of(files)).unwrap();
+        let json = json.replacen("{\"name\"", &format!("{{{entry}\"name\""), 1);
+        IndexPage::read(json.replacen('{', &format!("{{{page}"), 1).as_bytes()).unwrap()
+    };
+    let root = |more: &str| {
+        let json = format!("{{{more}\"v\":1,\"pages\":[\"{}\"]}}", b64(&key(1)));
+        IndexRoot::read(json.as_bytes()).unwrap()
+    };
+    let [one, two] = [1, 2].map(|n| listed(n, 2));
+    let first = page(std::slice::from_ref(&one), "\"tag\":1,", "");
+    let second = page(
+        &[one.clone(), two.clone()],
+        "\"tag\":2,\"by\":2,",
+        "\"of\":2,",
+    );
+    let roots = [root("\"a\":1,"), root("\"a\":2,\"b\":2,"), root("")];
+    let roots: Vec<_> = roots.iter().collect();
+    let files: Vec<_> = [&first, &second].iter().flat_map(|p| p.files()).collect();
+    let update = Index::joined(&roots, &files, Some(1)).unwrap();
+    assert!(update.kept.is_empty() && update.pages.len() == 1);
+    let text = String::from_utf8(update.pages[0].to_json().unwrap()).unwrap();
+    assert!(text.contains("\"tag\":1,\"by\":2}"), "{text}");
+    assert!(!text.contains("\"of\"") && !text.contains("\"tag\":2"));
+    let new = update.root(&[key(1)]).unwrap();
+    let text = String::from_utf8(new.to_json().unwrap()).unwrap();
+    assert!(text.ends_with("\"a\":1,\"b\":2}"), "{text}");
+    assert_eq!(new.lost_before(), Some(1));
+    assert!(Index::joined(&roots, &[], Some(1)).is_err());
+
+    // It has all of this, whatever value a member has. No index does that lacks some of it.
+    let has_all = |root: &IndexRoot, page: &IndexPage, lost_before| {
+        let index = Index::new(root.clone(), vec![page.clone()]).unwrap();
+        index.has_all(&roots, &files, lost_before)
+    };
+    let whole = &update.pages[0];
+    assert!(has_all(&new, whole, Some(1)));
+    assert!(has_all(
+        &roots[1].clone().with_lost_before(Some(1)),
+        &second,
+        Some(1)
+    ));
+    assert!(!has_all(&new, whole, Some(2)));
+    assert!(!has_all(
+        &roots[0].clone().with_lost_before(Some(1)),
+        whole,
+        Some(1)
+    ));
+    assert!(!has_all(&new, &first, Some(1)));
+    assert!(!has_all(
+        &new,
+        &page(&[one, two], "\"tag\":1,", ""),
+        Some(1)
+    ));
+    assert!(!has_all(
+        &new,
+        &page(&[listed(1, 1), listed(2, 2)], "\"tag\":1,\"by\":2,", ""),
+        None
+    ));
+}
+
 /// An object with a member name serde_json keeps for itself (Dispatch wire 1.1) is taken neither
 /// into a file nor out of any document of a history, at any depth.
 #[test]

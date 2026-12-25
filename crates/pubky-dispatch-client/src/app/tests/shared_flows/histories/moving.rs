@@ -489,7 +489,7 @@ async fn test_history_moves_only_what_the_app_may_delete_and_list() {
         let history = history.permanent(None);
         let history = Collection::new("sample.history", history);
         let policy = if permanent {
-            policy.permanent(None)
+            policy.permanent(Some(1))
         } else {
             policy.with_delete_scope(deletes)
         };

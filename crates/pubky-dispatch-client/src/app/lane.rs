@@ -127,12 +127,17 @@ pub(super) enum Came {
 impl Came {
     /// Whether the answer shows what stays true at that Dispatch whatever changed since the
     /// request went: that the inbox accepted the message, or which own `identity.json` the
-    /// Dispatch holds, which may be another one signed at the same version.
+    /// Dispatch holds, which may be another one signed at the same version. That it gave no
+    /// answer at all does too.
     fn shows_by_itself(&self) -> bool {
+        let unanswered = |error| matches!(error, Some(&ClientError::Transport(_)));
         match self {
-            Self::HandedOver(handed) => handed.shows_own(),
-            Self::Appended(result) => result.is_ok(),
-            Self::Directory(_) | Self::Corrected(_) => false,
+            Self::HandedOver(handed) => {
+                handed.shows_own() || unanswered(handed.result.as_ref().err())
+            }
+            Self::Directory(read) => unanswered(read.result.as_ref().err()),
+            Self::Appended(result) => result.as_ref().map_or_else(no_answer, |_| true),
+            Self::Corrected(_) => false,
         }
     }
 }
@@ -374,8 +379,8 @@ impl Lanes {
         self.due.get(to).is_some_and(|due| due.identity)
     }
 
-    /// `to`'s Dispatch answered to the own `identity.json`, the request failed, or there is none
-    /// to make: it is asked once.
+    /// `to`'s Dispatch answered to the own `identity.json`, or the request failed: it is asked
+    /// once.
     fn identity_answered(&mut self, to: &[u8; 32]) {
         if let Some(due) = self.due.get_mut(to) {
             due.identity = false;
@@ -651,20 +656,13 @@ impl App {
     }
 
     /// The delivery of the own `identity.json` that `lane` still owes once its messages went. It
-    /// is due until its answer is taken, so a request the host drops is made again; when there
-    /// is none to make, the next message to the counterparty brings it.
+    /// is due until its answer is taken, so a request the host drops is made again. When there is
+    /// none to make the lane ends, and the next message to the counterparty brings it.
     async fn hand_over_owed(&mut self, lane: &mut Lane) -> Result<Option<LaneRequest>, AppError> {
-        if !self.lanes.owes_identity(&lane.to) {
+        if !self.lanes.owes_identity(&lane.to) || lane.silent.is_some() {
             return Ok(None);
         }
-        let request = match lane.silent {
-            None => self.ask_owed(&lane.to).await,
-            Some(_) => Ok(None),
-        };
-        if !matches!(request, Ok(Some(_))) {
-            self.lanes.identity_answered(&lane.to);
-        }
-        request
+        self.ask_owed(&lane.to).await
     }
 
     async fn ask_owed(&mut self, to: &[u8; 32]) -> Result<Option<LaneRequest>, AppError> {

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use pubky_dispatch_core::Error;
 use pubky_dispatch_core::history::{
-    HistoryPointer, Index, IndexPage, IndexRoot, ListedFile, Stored, StoredKind,
+    HistoryPointer, Index, IndexPage, IndexRoot, IndexUpdate, ListedFile, Stored, StoredKind,
 };
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{OpKind, RecordVersion, SignedOp};
@@ -163,7 +163,7 @@ impl App {
         });
         let may_write = policy.allows_write(version, false, &self.state.cert);
         if over.is_some() && !may_write {
-            self.note_withheld(place, at.asked.as_ref(), None, Rests::All);
+            self.note_withheld(place, at.asked.as_ref(), self.unusable(None), Rests::All);
             return Ok(Step::Done);
         }
         // Nothing is asked for or uploaded for a history record that can't be written now.
@@ -192,7 +192,8 @@ impl App {
                         current = refused;
                     }
                     Opened::Closed(why) => {
-                        self.note_withheld(place, at.asked.as_ref(), Some(why), Rests::All);
+                        let answer = self.unusable(Some(why));
+                        self.note_withheld(place, at.asked.as_ref(), answer, Rests::All);
                         return Ok(Step::Done);
                     }
                     Opened::Gone => return Ok(Step::Done),
@@ -221,7 +222,7 @@ impl App {
             } else {
                 Rests::All
             };
-            self.note_withheld(place, at.asked.as_ref(), None, rests);
+            self.note_withheld(place, at.asked.as_ref(), self.unusable(None), rests);
             return Ok(Step::Done);
         }
         // The device may have a page that the Homeserver lost, which the joined index would name.
@@ -233,7 +234,7 @@ impl App {
             // meanwhile, which writes the history record too.
             if matches!(step, Step::Done) {
                 let rests = if moving { Rests::All } else { Rests::Reading };
-                self.note_withheld(place, at.asked.as_ref(), None, rests);
+                self.note_withheld(place, at.asked.as_ref(), self.unusable(None), rests);
             }
             return Ok(step);
         }
@@ -245,12 +246,14 @@ impl App {
         };
         let opened = roots.iter().filter_map(|name| at.roots.get(name));
         let mut lost_before = opened.filter_map(IndexRoot::lost_before).max();
+        lost_before = lost_before.max(self.kept_lost_before(place)?);
         if roots.is_empty() || !roots.iter().all(whole) {
             if let Some(work) = find_unlisted(&kept, at) {
                 return Ok(Step::Task(work));
             }
             if let Some(why) = at.lost.closed {
-                self.note_withheld(place, at.asked.as_ref(), Some(why), Rests::All);
+                let answer = self.unusable(Some(why));
+                self.note_withheld(place, at.asked.as_ref(), answer, Rests::All);
                 return Ok(Step::Done);
             }
             let now = self.highest_service_time();
@@ -261,9 +264,9 @@ impl App {
         }
         // The run's own file goes in too, so that the batch that writes the history record deletes
         // its first records: an account at its limits has no room for another record otherwise.
-        let mut files = at.lost.files();
-        files.extend(at.moving.new_file().cloned());
-        if kept.is_empty() && files.is_empty() {
+        let mut found = at.lost.files();
+        found.extend(at.moving.new_file().cloned());
+        if kept.is_empty() && found.is_empty() {
             at.lost.everything = lost_before;
             return Ok(Step::Again);
         }
@@ -271,36 +274,40 @@ impl App {
         // removes that root, with its pages. So the joined index has pages and a root of its own,
         // apart from two roots that nobody removes before this app's write of the history record:
         // the one this app wrote for the same write, and the one that write replaces.
+        let named = |name: &[u8; 32]| at.roots.get(name).filter(|_| roots.contains(name));
+        // The current one first: of a member that two give different values, its value counts.
+        let first = current.as_ref().and_then(named);
+        let all: Vec<_> = first
+            .into_iter()
+            .chain(roots.iter().filter_map(named))
+            .collect();
+        let first_pages = first.into_iter().flat_map(IndexRoot::pages);
+        let first_pages = first_pages.filter_map(|page| kept.get(page));
+        let files: Vec<_> = first_pages
+            .chain(kept.values())
+            .flat_map(IndexPage::files)
+            .chain(&found)
+            .collect();
         let own = self.joined_roots.get(place, &over);
-        let mut stay: Vec<_> = own.into_iter().chain(current).collect();
-        stay.retain(|name| roots.contains(name) && !at.lost.parts.contains(name));
-        let mut new = None;
-        for name in stay.into_iter().map(Some).chain([None]) {
-            if name.is_none() && new.is_some() {
-                break;
-            }
-            let base = name.and_then(|name| Some((name, at.roots.get(&name)?)));
-            let root = base.map(|(_, root)| root);
-            match self.plan_index(place, over.clone(), root, &files, lost_before, at) {
-                // It has no room for all of their pages.
-                Err(AppError::InvalidData(_)) => {}
-                Err(error) => return Err(error),
-                Ok(Plan::Read(work)) => return Ok(Step::Task(work)),
-                Ok(Plan::Write(joined)) => new = new.or(Some(joined)),
-                Ok(Plan::Same) => {
-                    // It names everything already.
-                    if let Some((name, root)) = base {
-                        let asked = at.asked.as_ref();
-                        let step = self.name_index(place, over, name, root, asked).await?;
-                        // As after the write of a new index.
-                        at.list_anew();
-                        return Ok(step);
-                    }
-                }
+        let is_there = |name: &[u8; 32]| !at.lost.parts.contains(name);
+        for name in own.iter().chain(&current) {
+            let Some(root) = named(name)
+                .filter(|root| is_there(name) && whole(name) && root.pages().iter().all(is_there))
+            else {
+                continue;
+            };
+            let pages = root.pages().iter().filter_map(|page| kept.get(page));
+            let index = Index::new(root.clone(), pages.cloned().collect())?;
+            if index.has_all(&all, &files, lost_before) {
+                let asked = at.asked.as_ref();
+                let step = self.name_index(place, over, *name, root, asked).await?;
+                // As after the write of a new index.
+                at.list_anew();
+                return Ok(step);
             }
         }
-        let Some(new) = new else {
-            self.note_withheld(place, at.asked.as_ref(), None, Rests::All);
+        let Ok(update) = Index::joined(&all, &files, lost_before) else {
+            self.note_withheld(place, at.asked.as_ref(), self.unusable(None), Rests::All);
             return Ok(Step::Done);
         };
         // Nobody removes an index that was joined and not named. So an app that moves records first
@@ -312,7 +319,8 @@ impl App {
         {
             return Ok(step);
         }
-        self.write_noted(place, new, Vec::new(), at).await
+        let new = self.seal_index(place, over, &update)?;
+        self.write_noted(place, Box::new(new), Vec::new(), at).await
     }
 
     /// Whether the history record could be written now, as far as the app itself knows. It
@@ -407,35 +415,47 @@ impl App {
             .max(root.and_then(IndexRoot::lost_before))
             .max(self.kept_lost_before(place)?);
         let files = kept.values().flat_map(IndexPage::files).chain(more);
-        let mut pages = Vec::new();
-        let new = match (
-            Index::with_files(index.as_ref(), files, lost_before)?,
-            &index,
-        ) {
-            (Some(update), _) => {
-                if let Some(work) = read_missing(StoredKind::Page, at.unseen(&update.kept), at) {
-                    return Ok(Plan::Read(work));
-                }
-                for page in &update.pages {
-                    let stored = self.seal_history(place, StoredKind::Page, &page.to_json()?)?;
-                    pages.push((stored, page.clone()));
-                }
-                let names: Vec<_> = pages.iter().map(|(stored, _)| stored.name).collect();
-                update.root(&names)?
+        if let Some(update) = Index::with_files(index.as_ref(), files, lost_before)? {
+            if let Some(work) = read_missing(StoredKind::Page, at.unseen(&update.kept), at) {
+                return Ok(Plan::Read(work));
             }
-            // Without the pages that are lost, whose files the others name.
-            (None, Some(index)) if root.is_some_and(|root| root != index.root()) => {
-                index.root().clone()
-            }
-            (None, _) => return Ok(Plan::Same),
+            let new = self.seal_index(place, base, &update)?;
+            return Ok(Plan::Write(Box::new(new)));
+        }
+        // Without the pages that are lost, whose files the others name.
+        let remains = index.filter(|index| root.is_some_and(|root| root != index.root()));
+        let Some(root) = remains.map(|index| index.root().clone()) else {
+            return Ok(Plan::Same);
         };
-        let stored = self.seal_history(place, StoredKind::Root, &new.to_json()?)?;
+        let stored = self.seal_history(place, StoredKind::Root, &root.to_json()?)?;
         Ok(Plan::Write(Box::new(NewIndex {
             base,
             file: None,
-            pages,
-            root: (stored, new),
+            pages: Vec::new(),
+            root: (stored, root),
         })))
+    }
+
+    fn seal_index(
+        &self,
+        place: &Place,
+        base: HistoryBase,
+        update: &IndexUpdate,
+    ) -> Result<NewIndex, AppError> {
+        let mut pages = Vec::with_capacity(update.pages.len());
+        for page in &update.pages {
+            let stored = self.seal_history(place, StoredKind::Page, &page.to_json()?)?;
+            pages.push((stored, page.clone()));
+        }
+        let names: Vec<_> = pages.iter().map(|(stored, _)| stored.name).collect();
+        let root = update.root(&names)?;
+        let stored = self.seal_history(place, StoredKind::Root, &root.to_json()?)?;
+        Ok(NewIndex {
+            base,
+            file: None,
+            pages,
+            root: (stored, root),
+        })
     }
 
     pub(super) fn seal_history(
@@ -503,7 +523,7 @@ impl App {
         refused: &AppError,
     ) {
         if refused.code() == Some(ErrorCode::QuotaExceeded) {
-            self.note_withheld(place, asked, None, Rests::All);
+            self.note_withheld(place, asked, self.unusable(None), Rests::All);
         }
     }
 }

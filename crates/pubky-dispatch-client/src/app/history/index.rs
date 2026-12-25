@@ -27,7 +27,7 @@ use super::super::{
     App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, Unopened,
 };
 use super::absences::later;
-use super::files::{Closed, Unusable};
+use super::files::Unusable;
 use super::moving::NOTE_PREFIX;
 use super::{Moved, Place};
 
@@ -690,18 +690,18 @@ impl App {
     }
 
     /// Note that nothing came of what was `asked` for `place` ([`Standing::wants`]), and which runs
-    /// have nothing to do then: `closed` where a file is there and the app can't read it. The
-    /// history record may want something else by now, which this says nothing of.
+    /// have nothing to do then. The history record may want something else by now, and the app may
+    /// have another certificate than it asked under, of which this says nothing.
     pub(super) fn note_withheld(
         &mut self,
         place: &Place,
         asked: Option<&Wants>,
-        closed: Option<Closed>,
+        answer: Unusable,
         rests: Rests,
     ) {
         let withheld = Withheld {
             wants: asked_for(&self.state, asked),
-            answer: Unusable::new(&self.state, closed),
+            answer,
             rests,
         };
         let indexes = &mut self.state.withheld_indexes.indexes;
@@ -719,8 +719,7 @@ impl App {
     }
 
     /// Note that the Homeserver refused the app something in the folder of `place`.
-    pub(super) fn note_refused_folder(&mut self, place: &Place) {
-        let answer = Unusable::new(&self.state, None);
+    pub(super) fn note_refused_folder(&mut self, place: &Place, answer: Unusable) {
         let refused = &mut self.state.withheld_indexes.refused;
         refused.insert(place.key, answer);
     }

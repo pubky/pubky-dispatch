@@ -126,11 +126,13 @@ impl App {
         Ok(kept)
     }
 
-    /// Let what the app keeps of each deleted record go that one of these files accounts for: its
-    /// value there goes back on nothing the app has seen of the record.
+    /// Let what the app keeps of each deleted record go that one of these files, read under
+    /// `certificate`, accounts for: its value there goes back on nothing the app has seen of the
+    /// record.
     pub(super) async fn let_copies_go(
         &mut self,
         place: &Place,
+        certificate: [u8; 32],
         files: &BTreeMap<[u8; 32], Opened<HistoryFile>>,
     ) -> Result<(), AppError> {
         // Without the index a later run compares them.
@@ -142,8 +144,8 @@ impl App {
                 let unread = match files.get(&name) {
                     // It wasn't read this time.
                     None => continue,
-                    Some(Opened::Closed(why)) => Some(Unusable::new(&self.state, Some(*why))),
-                    Some(Opened::Gone) => Some(Unusable::new(&self.state, None)),
+                    Some(Opened::Closed(why)) => Some(Unusable::new(certificate, Some(*why))),
+                    Some(Opened::Gone) => Some(Unusable::new(certificate, None)),
                     Some(Opened::File(file)) => {
                         if let Some(filed) = file.record(&record.key)
                             && filed.collection == record.collection
