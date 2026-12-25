@@ -773,6 +773,7 @@ impl ListResume {
             || !loss.callback_owners.is_empty()
             || loss.answered != 0
             || !loss.reply_peers.is_empty()
+            || loss.evidence_sent.is_some()
         {
             return Err(corrupt());
         }
@@ -800,6 +801,7 @@ impl ListResume {
             reply_peers_left_out: 0,
             claim_entries_left_out: self.claim_entries_left_out,
             unverified: self.unverified,
+            evidence_sent: None,
             callback_owners: Vec::new(),
             answered: 0,
         }

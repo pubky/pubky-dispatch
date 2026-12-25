@@ -62,6 +62,24 @@ pub struct LossInventoryDetails {
     pub omitted: Vec<OmittedClaimEntry>,
 }
 
+/// [`LossInventoryDetails`] as they are kept, encoded once for all requests of a pass.
+pub(super) struct Details {
+    blob: Blob,
+    bytes: Vec<u8>,
+}
+
+impl Details {
+    pub(super) fn of(details: &LossInventoryDetails) -> Result<Self, AppError> {
+        let bytes = serde_json::to_vec(details).map_err(|_| corrupt())?;
+        let blob = Blob::of(&bytes);
+        Ok(Self { blob, bytes })
+    }
+
+    pub(super) fn hash(&self) -> [u8; 32] {
+        self.blob.hash
+    }
+}
+
 /// The observed result for one exact set of evidence (Dispatch wire 7.4.14).
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -70,7 +88,8 @@ pub enum LossUploadOutcome {
     Pending,
     /// No record, claim, proof or head was available to send. The omission list still applies.
     NoRequest,
-    /// The submitted body exceeded the request size limit, before sending.
+    /// The submitted body, the evidence of one record or claim alone, exceeded the request
+    /// size limit, before sending.
     TooLarge,
     /// The service returned this final authenticated refusal.
     Refused(ErrorCode),
@@ -84,9 +103,13 @@ pub enum LossUploadOutcome {
     },
 }
 
-/// A locally recorded loss evidence step. The inputs include heads and evidence of every
-/// protocol. Inventory continuity, local protective work and decisions about successor
-/// values belong to the calling protocol (Dispatch spec 12.6).
+/// One locally recorded request of a loss evidence step. Evidence that takes several requests
+/// has one of these for each, once its turn comes, all with the `details_hash` of the pass
+/// that read it: together they hold its inputs once [`crate::app::RecoveryInfo::step`] is past
+/// [`crate::app::RecoveryStep::Upload`]. The evidence of one record or claim is never divided.
+/// The inputs include heads and evidence of every protocol. Inventory continuity, local
+/// protective work and decisions about successor values belong to the calling protocol
+/// (Dispatch spec 12.6).
 #[derive(Clone, Debug, PartialEq)]
 pub struct LossUpload {
     /// The account.
@@ -378,12 +401,11 @@ impl App {
         &mut self,
         loss: &LossRecord,
         bytes: &[u8],
-        omitted: &LossInventoryDetails,
+        details: &Details,
         send: bool,
     ) -> Result<Attempt, AppError> {
-        let detail_bytes = serde_json::to_vec(omitted).map_err(|_| corrupt())?;
         let body = Blob::of(bytes);
-        let omitted = Blob::of(&detail_bytes);
+        let omitted = details.blob;
         let opening = self.reader().get::<SignedDoc>(keys::OPENING).await?;
         let sent_generation = self.state.meta.generation;
         if sent_generation < loss.generation {
@@ -459,7 +481,7 @@ impl App {
             self.commit(tx).await?;
         }
         self.keep_loss_bytes(loss.generation, body, bytes).await?;
-        self.keep_loss_bytes(loss.generation, omitted, &detail_bytes)
+        self.keep_loss_bytes(loss.generation, omitted, &details.bytes)
             .await?;
         if !send && matches!(entry.outcome, StoredOutcome::Pending) {
             entry.outcome = StoredOutcome::NoRequest;
@@ -501,8 +523,8 @@ impl App {
         self.commit(tx).await
     }
 
-    /// The distinct inputs this app retained before its ordinary evidence step in the
-    /// given generation, including interrupted attempts (Dispatch spec 12.6 step 3).
+    /// The distinct inputs this app retained before each request of its ordinary evidence step
+    /// in the given generation, including interrupted attempts (Dispatch spec 12.6 step 3).
     /// Older installations can have no observations. An empty result establishes no
     /// inventory or continuity. A later loss leaves earlier observations available.
     ///
@@ -539,7 +561,7 @@ impl App {
             .collect()
     }
 
-    /// The exact records, claims, heads and proofs enumerated for this observation, and
+    /// The exact records, claims, heads and proofs of this observation's request, and
     /// the signed entries whose verifying certificates were unavailable in that pass.
     /// Earlier inputs remain readable after local evidence is retired (Dispatch spec 12.6).
     ///

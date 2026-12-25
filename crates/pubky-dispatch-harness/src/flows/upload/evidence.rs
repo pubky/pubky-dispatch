@@ -5,6 +5,7 @@ use crate::{Backend, run_here};
 use pubky_dispatch_client::app::Evidence;
 use pubky_dispatch_client::client::answers::{RecoveryUpload, UploadChanges, UploadedOp};
 use pubky_dispatch_client::error::{ClientError, TransportError};
+use pubky_dispatch_core::claims::ClaimStatus;
 use pubky_dispatch_core::sig::SignedDoc;
 
 #[tokio::test]
@@ -530,5 +531,124 @@ async fn reinstated_write(world: &World) -> FlowResult {
     );
     let retry = send_evidence(&client, doc, vec![child], vec![]).await?;
     assert_eq!(retry.unverified, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_large_evidence_of_two_apps_scripted() {
+    large_evidence(Backend::Scripted).await;
+}
+
+#[tokio::test]
+async fn test_large_evidence_of_two_apps_service() {
+    large_evidence(Backend::Service).await;
+}
+
+async fn large_evidence(backend: Backend) {
+    let trace = Box::pin(run_here(backend, async |world: &World| {
+        Box::pin(both_apps_upload_all(world)).await
+    }))
+    .await
+    .expect("recover large evidence held by two apps");
+    if backend == Backend::Scripted {
+        assert!(trace.is_some());
+    }
+}
+
+/// The evidence uploads of alice's app `name`, all but the last upload, which is its lists:
+/// for each its status, and how many records and claims it changed and made divergent.
+fn evidence_uploads(world: &World, name: &str) -> Vec<[Option<String>; 5]> {
+    let upload = upload_of(name);
+    let trace = world.trace();
+    let mut uploads: Vec<_> = trace
+        .lines
+        .iter()
+        .filter(|line| line.label == upload)
+        .map(|line| {
+            [
+                "status",
+                "body.result.records",
+                "body.result.claims",
+                "body.result.divergent",
+                "body.result.divergent_claims",
+            ]
+            .map(|fact| line.facts.get(fact).cloned())
+        })
+        .collect();
+    uploads.pop();
+    uploads
+}
+
+/// The wallet and the phone hold the same five records, two of which fill a request. Of a
+/// claim the wallet settled the phone holds the attempt alone, since the feed shows nothing of
+/// a settled claim's entries (Dispatch wire 6.8). Each uploads all it holds after the loss:
+/// the phone's brings the records and the open attempt, and the wallet's settles the claim,
+/// not divergent, and changes nothing else.
+async fn both_apps_upload_all(world: &World) -> FlowResult {
+    let alice = world.identity("alice")?;
+    world.add_dispatch(ORIGIN, &[&alice]).await?;
+    let mut signer = Box::pin(enroll(world, &alice, ORIGIN)).await?;
+    // The phone first, so that it sees the wallet join and keeps its certificate.
+    let mut phone = join_wallet(world, &alice, &mut signer, "phone").await?;
+    let mut wallet = join_wallet(world, &alice, &mut signer, "wallet").await?;
+    Box::pin(look(world, &mut phone, "the phone saw the wallet join")).await?;
+    let value = json!({ "items": [], "pad": "x".repeat(200_000) }).to_string();
+    let targets: Vec<RecordTarget> = (0..5)
+        .map(|n| RecordTarget::new(notes_collection(), format!("list {n}").as_bytes()))
+        .collect();
+    for target in &targets {
+        Box::pin(wallet.put_record(target, value.as_bytes(), vec![])).await?;
+        world.advance_ms(STEP_MS);
+    }
+    for entry in [
+        ClaimOp::attempt(CLAIM_KEY, 0, FIRST_ATTEMPT, 3_600, None),
+        ClaimOp::done(CLAIM_KEY, 1, FIRST_ATTEMPT, Basis::Owner, None)?,
+    ] {
+        Box::pin(wallet.write_claim(entry, vec![], ObligationDeadline::NotKnown)).await?;
+        world.advance_ms(STEP_MS);
+        Box::pin(look(world, &mut phone, "the phone followed the wallet")).await?;
+    }
+
+    Box::pin(lose_and_recover(world, &alice, &mut signer)).await?;
+    let changed = |records: usize, claims: usize| {
+        [
+            "200".to_owned(),
+            format!("array of {records}"),
+            format!("array of {claims}"),
+            "array of 0".to_owned(),
+            "array of 0".to_owned(),
+        ]
+        .map(Some)
+    };
+    for (name, app, expected) in [
+        (
+            "phone",
+            &mut phone,
+            [changed(2, 1), changed(2, 0), changed(1, 0)],
+        ),
+        (
+            "wallet",
+            &mut wallet,
+            [changed(0, 1), changed(0, 0), changed(0, 0)],
+        ),
+    ] {
+        Box::pin(follow_recovery(world, app, name, 1)).await?;
+        let uploads = evidence_uploads(world, name);
+        if uploads != expected {
+            return Err(format!("the {name}'s uploads show {uploads:?}, not {expected:?}").into());
+        }
+    }
+    let claim = Box::pin(read_claim(world, "the wallet read the claim", &mut wallet)).await?;
+    if claim.status != ClaimStatus::Settled || claim.divergent {
+        return Err(format!("the claim reads {claim:?}").into());
+    }
+    for target in &targets {
+        let read = Box::pin(wallet.read_record(target))
+            .await?
+            .ok_or("a record is missing")?;
+        if read.divergent {
+            return Err("a record reads divergent".into());
+        }
+    }
     Ok(())
 }
