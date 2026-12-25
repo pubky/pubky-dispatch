@@ -786,6 +786,35 @@ mod tests {
         (port, closes)
     }
 
+    /// A request given up is over: its connection closes, though the server never answered.
+    #[tokio::test]
+    async fn test_http_dropped_request_closes_its_connection() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let transport =
+            HttpTransport::without_address_checks_for_loopback_tests(HttpConfig::default())
+                .unwrap();
+        for account in [1, 2] {
+            let mut read = [0; 8192];
+            let mut socket = {
+                let mut call = transport.send(asks_account(&origin, account));
+                let asked = async {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    assert!(socket.read(&mut read).await.unwrap() > 0);
+                    socket
+                };
+                tokio::select! {
+                    ended = &mut call => panic!("{ended:?}"),
+                    socket = asked => socket,
+                }
+            };
+            let closes = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut read));
+            assert!(matches!(closes.await, Ok(Ok(0) | Err(_))), "{account}");
+        }
+    }
+
     /// The names of other people's servers wait for one of the places for those, the own Dispatch's
     /// doesn't, and what is found has to be public there too.
     #[tokio::test]

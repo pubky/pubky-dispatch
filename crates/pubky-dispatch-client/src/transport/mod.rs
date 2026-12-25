@@ -222,6 +222,11 @@ impl FirstSend {
 /// redirects and connects only where the Dispatch origin rules allow (Dispatch wire 7.1).
 pub trait Transport: Send + Sync {
     /// Send one request and return its response, whatever its status.
+    ///
+    /// Dropping the future ends the request, and frees its connection or its part of one: the app
+    /// gives up a request to one person's server that way for others that wait, and asks these at
+    /// once. A transport that hands its requests to a task or a component of the host passes the
+    /// end on.
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>>;
 
     /// Carry a batch whose first local handoff has a deadline. A transport that
