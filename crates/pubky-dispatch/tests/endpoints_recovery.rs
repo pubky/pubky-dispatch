@@ -21,7 +21,7 @@ use pubky_dispatch_core::{
     http::{IdentityDelivery, header},
     keys::IdentityKey,
     ops::{OpKind, OpsRequest, Position, RecordPut, RecordVersion, SignedOp},
-    records::{Enrollment, EnrollmentBody, IdentityBody, IdentityDoc},
+    records::{Enrollment, EnrollmentBody, IdentityBody, IdentityDoc, ListedApp},
     sig::SignedDoc,
     time::rfc3339,
 };
@@ -4432,5 +4432,144 @@ async fn test_recovery_lasts_through_a_key_change_in_place() {
         "{}",
         String::from_utf8_lossy(&answer.body)
     );
+    replay.db.drop_database().await.expect("drop");
+}
+
+/// alice's account of an earlier lifetime, back from a database restored to before it was
+/// lost and taken over: the older account the takeover then replaces, which requires a
+/// recovery's start (Dispatch account binding 3.1). There the wallet had left, the phone was
+/// revoked and [`HELD_REVOKED`] was named by an enrollment. Returns the key the takeover was
+/// answered with, when, and the version of `identity.json` the account keeps, which still
+/// lists the wallet and the phone.
+async fn replaced_older_account(replay: &Replay) -> ([u8; 32], u64, IdentityDoc) {
+    let (_, mut at) = serving_with_a_held_app(replay).await;
+    let keys = vectors("keys.json");
+    let wallet = app(&keys, "wallet");
+    let path = format!(
+        "/v1/{}/apps/{}/leave",
+        alice_id(),
+        wallet["app_id"].as_str().expect("id")
+    );
+    let left = replay
+        .service
+        .handle(app_request(wallet, "POST", &path, Vec::new(), at))
+        .await;
+    assert_eq!(left.status, 200, "{}", String::from_utf8_lossy(&left.body));
+    let kept = held(replay).await;
+    save_image(replay, &alice_id(), "first_lifetime").await;
+    // The account is gone and its mark stays: a takeover starts the second lifetime.
+    sql_on(replay, &alice_id(), "DELETE FROM accounts WHERE id = $1").await;
+    at += 60_000;
+    set_time(&replay.clock, &rfc3339(at));
+    let second = enroll(replay, enrollment(21, None), at).await;
+    assert_eq!(
+        second.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&second.body)
+    );
+    // The first lifetime's database comes back over it: a takeover replaces that account.
+    restore_image(replay, &alice_id(), "first_lifetime").await;
+    at += 60_000;
+    set_time(&replay.clock, &rfc3339(at));
+    let third = enroll(replay, enrollment(22, None), at).await;
+    assert_eq!(
+        third.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&third.body)
+    );
+    assert_eq!(
+        held(replay).await.hash(),
+        kept.hash(),
+        "the version it kept"
+    );
+    (answered_key(&third), at, kept)
+}
+
+/// The start of the generation after `kept`'s, which `edit` changes before it is signed.
+fn start_after(
+    kept: &IdentityDoc,
+    key: [u8; 32],
+    edit: impl FnOnce(&mut IdentityBody),
+) -> SignedDoc {
+    let next = next_generation(kept, key, Some(kept.generation()));
+    let next = IdentityDoc::verify(&next, &alice_key().public()).expect("verify");
+    let mut body = next.body().clone();
+    edit(&mut body);
+    IdentityDoc::sign(&alice_key(), body)
+        .expect("sign")
+        .signed()
+        .clone()
+}
+
+#[tokio::test]
+async fn test_recovery_at_a_replaced_account_takes_apps_the_version_held_lists() {
+    // A start may list an App ID the service revoked or saw depart while the version held
+    // still lists it (Dispatch wire 3.3), also where that version is of the lifetime the
+    // account replaced: the signer has no other way on, since `GET /apps` answers the notice.
+    let Some(replay) = replay().await else { return };
+    let (key, at, kept) = replaced_older_account(&replay).await;
+    let created = created_at(&replay).await;
+    let apps = |at| {
+        signer_request_at_creation(
+            "GET",
+            &format!("/v1/{}/apps", alice_id()),
+            Vec::new(),
+            at,
+            Some(created),
+        )
+    };
+    let notice = replay.service.handle(apps(at)).await;
+    assert_eq!(code(&notice), (503, "recovery_required".to_string()));
+    let (answer, _) = deliver(&replay, start_after(&kept, key, |_| {}), None, at).await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    // Both stay out for good, and the signer sees them now.
+    let read = replay.service.handle(apps(at)).await;
+    assert_eq!(read.status, 200, "{}", String::from_utf8_lossy(&read.body));
+    let keys = vectors("keys.json");
+    for (name, gone_at) in [("wallet", "departed_at"), ("phone", "revoked_at")] {
+        let status = json_of(&read)["apps"]
+            .as_array()
+            .expect("apps")
+            .iter()
+            .find(|status| status["app_id"] == app(&keys, name)["app_id"])
+            .cloned()
+            .expect("the app's status");
+        assert_eq!(status["current"], false, "{name}");
+        assert!(status[gone_at].is_string(), "{name}: {status}");
+    }
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_recovery_at_a_replaced_account_refuses_apps_the_version_held_does_not_list() {
+    // An App ID the account keeps for good and the version held doesn't list, or lists in
+    // `removed`, is refused there as at any account (Dispatch wire 3.3).
+    let Some(replay) = replay().await else { return };
+    let (key, at, kept) = replaced_older_account(&replay).await;
+    let removed = kept.body().removed.first().expect("a removed app").app_id;
+    for (name, app_id) in [
+        ("named by an enrollment", HELD_REVOKED),
+        ("listed in `removed`", removed),
+    ] {
+        let start = start_after(&kept, key, |body| {
+            body.removed.retain(|gone| gone.app_id != app_id);
+            body.apps.push(ListedApp {
+                app_id,
+                cert: [9; 32],
+            });
+        });
+        let (answer, _) = deliver(&replay, start, None, at).await;
+        assert_eq!(code(&answer), (400, "bad_request".to_string()), "{name}");
+    }
+    // Nothing was taken: the start without them is.
+    let (answer, _) = deliver(&replay, start_after(&kept, key, |_| {}), None, at).await;
+    assert_eq!(answer.status, 200);
     replay.db.drop_database().await.expect("drop");
 }
