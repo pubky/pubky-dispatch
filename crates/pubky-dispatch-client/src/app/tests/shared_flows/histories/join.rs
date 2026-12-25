@@ -930,42 +930,127 @@ async fn test_history_whose_index_the_app_opened_isnt_none_without_a_root() {
     assert_eq!(background(&s, &mut phone).await, 0);
 }
 
-/// Where the root that the history record names has no room for the others' files, the joined
-/// index gets a root of its own.
+/// The members the app doesn't know stay in the joined index, those of every root and of every
+/// entry of a file, and not those of a page. Where two indexes give one different values, the one
+/// that the history record names counts, else the first by name. The files lie in one page.
+#[tokio::test]
+async fn test_history_joined_index_keeps_the_members_the_app_doesnt_know() {
+    for named in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+        // Both have the first file. Each has a member of its own and one that the other has too.
+        let put_noted = |files: &[ListedFile], note: &str| {
+            let put = |kind, json: Value| put_stored(&s, &phone, kind, json.to_string().as_bytes());
+            let update = Index::with_files(None, files, None).unwrap().unwrap();
+            let json = update.pages[0].to_json().unwrap();
+            let mut page: Value = serde_json::from_slice(&json).unwrap();
+            page["of the page"] = json!(note);
+            page["files"][0]["note"] = json!(note);
+            page["files"][0][note] = json!(note);
+            let page = put(StoredKind::Page, page);
+            let json = update.root(&[page]).unwrap().to_json().unwrap();
+            let mut root: Value = serde_json::from_slice(&json).unwrap();
+            root["note"] = json!(note);
+            root[note] = json!(note);
+            (put(StoredKind::Root, root), page)
+        };
+        let (first, first_page) = put_noted(&files[..1], "first");
+        let (second, second_page) = put_noted(&files, "second");
+        let mut counts = [first < second, first_page < second_page];
+        if named {
+            // The one that wouldn't count by its name.
+            counts = [first > second; 2];
+            let root = if counts[0] { first } else { second };
+            name_root(&mut phone, root).await;
+        }
+        let counts = counts.map(|first| if first { "first" } else { "second" });
+        lose_service(&s, 1);
+        follow_the_loss(&mut phone).await;
+        background(&s, &mut phone).await;
+        let root = named_root(&phone).await;
+        let root = stored_json(&s, &phone, StoredKind::Root, &root);
+        let pages = root["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 1);
+        let page = unb64_array(pages[0].as_str().unwrap()).unwrap();
+        let page = stored_json(&s, &phone, StoredKind::Page, &page);
+        assert_eq!(page.get("of the page"), None);
+        let entries = page["files"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let entry = entries.iter().find(|e| e["name"] == b64(&files[0].name));
+        for (noted, counts) in [&root, entry.unwrap()].into_iter().zip(counts) {
+            assert_eq!(noted["note"], counts, "named: {named}");
+            assert_eq!([&noted["first"], &noted["second"]], ["first", "second"]);
+        }
+        for (natural, file) in ["a", "b"].iter().zip(&files) {
+            let listed = Moved::Listed(vec![file.name]);
+            assert_eq!(moved(&s, &phone, natural).await, listed);
+        }
+        assert_eq!(background(&s, &mut phone).await, 0);
+    }
+}
+
+/// A file with `keys` records, the first of them the one of `natural`, in an index entry alone.
+fn entry_of(s: &Setup, app: &App, natural: &str, keys: u32) -> ListedFile {
+    let key = app.record_key(&s.target(natural)).unwrap();
+    let others = (1..keys).map(|number| {
+        let mut other = [key[0]; 32];
+        other[1..5].copy_from_slice(&number.to_be_bytes());
+        other
+    });
+    let keys: Vec<_> = [key].into_iter().chain(others).collect();
+    ListedFile::new(key, &keys).unwrap()
+}
+
+/// The history record names a root that has no room for another page, for a member the app doesn't
+/// know. The joined index gets a root of its own where its pages, filled anew, are no more. That
+/// one has the member too. Where they are more, the indexes stay as they are.
 #[tokio::test]
 async fn test_history_joins_into_another_root_where_the_current_one_is_full() {
-    let s = with_history();
-    let mut phone = joined(&s, "phone").await;
-    // Two files with more keys than one page holds.
-    let files = ["a", "b"].map(|natural| {
-        let key = phone.record_key(&s.target(natural)).unwrap();
-        let others = (0..9_000_u32).map(|number| {
-            let mut other = [key[0]; 32];
-            other[1..5].copy_from_slice(&number.to_be_bytes());
-            other
+    for has_room in [true, false] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let entry = |natural, keys| entry_of(&s, &phone, natural, keys);
+        // The file of the other index fits into no page beside those of the second page here.
+        let pages = match has_room {
+            true => vec![vec![entry("a", 1)], vec![entry("c", 300), entry("d", 300)]],
+            false => vec![vec![entry("a", 9_000)]],
+        };
+        let others = match has_room {
+            true => vec![entry("b", 16_000), entry("e", 1), entry("f", 1)],
+            false => vec![entry("b", 9_000)],
+        };
+        let names = pages.iter().map(|files| {
+            let update = Index::with_files(None, files, None).unwrap().unwrap();
+            let page = update.pages[0].to_json().unwrap();
+            put_stored(&s, &phone, StoredKind::Page, &page)
         });
-        let keys: Vec<_> = [key].into_iter().chain(others).collect();
-        ListedFile::new(key, &keys).unwrap()
-    });
-    let update = Index::with_files(None, &files[..1], None).unwrap().unwrap();
-    let page = update.pages[0].to_json().unwrap();
-    let page = put_stored(&s, &phone, StoredKind::Page, &page);
-    let root = update.root(&[page]).unwrap().to_json().unwrap();
-    let mut full: Value = serde_json::from_slice(&root).unwrap();
-    full["note"] = json!("");
-    let room = 262_140 - full.to_string().len();
-    full["note"] = json!("x".repeat(room));
-    let full = put_stored(&s, &phone, StoredKind::Root, full.to_string().as_bytes());
-    name_root(&mut phone, full).await;
-    put_index(&s, &phone, &files[1..]);
-    lose_service(&s, 1);
-    follow_the_loss(&mut phone).await;
-    background(&s, &mut phone).await;
-    for (natural, file) in ["a", "b"].iter().zip(&files) {
-        let listed = Moved::Listed(vec![file.name]);
-        assert_eq!(moved(&s, &phone, natural).await, listed);
+        let root = IndexRoot::new(names.collect()).unwrap();
+        let root = root.to_json().unwrap();
+        let room = 262_140 - root.len() - r#","note":"""#.len();
+        let note = "x".repeat(room);
+        let mut root: Value = serde_json::from_slice(&root).unwrap();
+        root["note"] = json!(note);
+        let root = root.to_string();
+        let full = put_stored(&s, &phone, StoredKind::Root, root.as_bytes());
+        name_root(&mut phone, full).await;
+        put_index(&s, &phone, &others);
+        lose_service(&s, 1);
+        follow_the_loss(&mut phone).await;
+        background(&s, &mut phone).await;
+        let root = named_root(&phone).await;
+        assert_eq!(root != full, has_room);
+        let root = stored_json(&s, &phone, StoredKind::Root, &root);
+        assert!(root["note"] == note.as_str());
+        for (natural, file) in [("a", &pages[0][0]), ("b", &others[0])] {
+            let expected = match has_room {
+                true => Moved::Listed(vec![file.name]),
+                false => MOVED_LOST,
+            };
+            assert_eq!(moved(&s, &phone, natural).await, expected);
+        }
+        assert_eq!(background(&s, &mut phone).await, 0);
     }
-    assert_eq!(background(&s, &mut phone).await, 0);
 }
 
 /// The Dispatch can answer with an earlier write than the one the app refuses. Nothing goes over

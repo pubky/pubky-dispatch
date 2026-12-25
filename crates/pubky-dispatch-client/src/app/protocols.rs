@@ -52,6 +52,19 @@ pub(crate) struct Registered {
     pub(crate) protocol: Arc<dyn Protocol>,
 }
 
+impl Registered {
+    /// Whether records of `collection` have a history, as far as the protocol says so of its policy
+    /// or of a sub-scope's, by a name that stands for any.
+    fn gives_history(&self, collection: &Collection) -> bool {
+        let sub_scope = collection.sub_scope_policy("any").ok();
+        let policies = [Some(&collection.policy), sub_scope.as_ref()];
+        policies.into_iter().flatten().any(|policy| {
+            let history = self.protocol.history_of(&collection.name, policy);
+            history.is_some()
+        })
+    }
+}
+
 /// The set of one protocol, checked when an app is built with it: [`super::App::join`],
 /// [`super::App::load`] and [`super::App::restore`] refuse it as [`ProtocolSet::new`] would.
 impl From<Arc<dyn Protocol>> for ProtocolSet {
@@ -96,7 +109,8 @@ impl ProtocolSet {
     ///
     /// [`Refusal::Usage`] for an empty list, a name that isn't a protocol name (1 to 32
     /// characters of `a-z` and `0-9`, starting with a letter: Dispatch wire 3.1 "Scope roots"),
-    /// a name given twice, or a collection name two protocols give.
+    /// a name given twice, a collection name two protocols give, or one that can hold history
+    /// records and has a history itself ([`Protocol::history_of`]).
     pub fn new(protocols: Vec<Arc<dyn Protocol>>) -> Result<Self, AppError> {
         let set = Self {
             protocols: protocols
@@ -117,6 +131,7 @@ impl ProtocolSet {
         if self.protocols.is_empty() {
             return Err(Refusal::Usage("a protocol set needs a protocol".into()).into());
         }
+        let histories = self.history_collections();
         let mut collections = std::collections::BTreeMap::new();
         for (at, registered) in self.protocols.iter().enumerate() {
             let name = &registered.name;
@@ -132,6 +147,14 @@ impl ProtocolSet {
                 {
                     return Err(Refusal::Usage(format!(
                         "the collection `{}` is given by two protocols",
+                        collection.name
+                    ))
+                    .into());
+                }
+                if histories.contains(&collection.name) && registered.gives_history(&collection) {
+                    return Err(Refusal::Usage(format!(
+                        "Dispatch spec 10.4: the collection `{}` can hold history records, so it \
+                         has no history itself",
                         collection.name
                     ))
                     .into());
@@ -384,7 +407,9 @@ impl ProtocolSet {
 
     /// The names of the collections that can hold history records, those whose records are
     /// permanent in every generation (Dispatch spec 10.4). A protocol may name the histories of
-    /// sub-scopes only, so what it answers for a collection of them says nothing here.
+    /// sub-scopes only, so what it answers for a collection of them says nothing here. Others can
+    /// be among them: whether one record is of a history is for [`super::App::is_history_record`]
+    /// to say.
     pub(crate) fn history_collections(&self) -> BTreeSet<String> {
         self.collections()
             .into_iter()

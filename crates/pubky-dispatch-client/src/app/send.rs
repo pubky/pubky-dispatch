@@ -12,8 +12,10 @@
 //! 2. **The reply grant** (`allow.put`, kept under `opq/` until answered, Dispatch spec
 //!    7) is written before the message is sent.
 //! 3. **Sealing**: the signed plaintext is sealed to every recipient app the directory gives
-//!    (Dispatch spec 8.1), and the envelope is committed with the `apps_version` it was sealed
-//!    for before it is sent. Immediately before the first transport append, `envelope_sent`
+//!    (Dispatch spec 8.1). Right before the append the envelope is committed with the
+//!    `apps_version` it was sealed for, so one that a hold stops earlier is never kept: the next
+//!    try seals anew, for the apps the recipient has then, also where the outbox holds one that
+//!    was never sent. With the first, `envelope_sent`
 //!    and a replay deadline (`SENT_RETENTION_MS` less `CLOCK_TOLERANCE_MS` from the device
 //!    clock then, unless the item already carries one from a restore, [`App::queue_stored`],
 //!    or a re-send) commit together; a message never yet tried has no replay deadline. Every
@@ -1070,7 +1072,7 @@ pub struct OutboxReport {
     pub unknown: Vec<String>,
 }
 
-/// The envelope sealed for one try, and where.
+/// An envelope, and where it goes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Sealed {
     envelope: pubky_dispatch_core::envelope::SealedEnvelope,
@@ -1094,6 +1096,8 @@ pub(crate) struct OutboxItem {
     invite_code: Option<String>,
     /// The reply grant is owed.
     grant_reply: bool,
+    /// The envelope a request may have carried, which every retry sends again (Dispatch wire
+    /// 7.4.3).
     sealed: Option<Sealed>,
     /// Refused for good: why, without content, and when, app clock. It is forgotten after
     /// the retention of sent messages.
@@ -2361,13 +2365,54 @@ impl App {
         protocol: &str,
         msg_id: &str,
     ) -> Result<bool, AppError> {
+        self.withdraw_one(protocol, msg_id, |_| true).await
+    }
+
+    /// Give up the message `msg_id` as [`App::withdraw_message`] does, but only one this store
+    /// never sent: one whose give-up is told as [`AppEvent::MessageUndelivered`] with
+    /// `resend: false`, as this one is (Dispatch spec 11). It is for a message something newer
+    /// took the place of. `false`, changing nothing, also for a message being sent, one tried
+    /// without an answer, one a restore put back, one queued again from its stored plaintext,
+    /// and a re-send: each keeps its delivery.
+    ///
+    /// Another installation restored from this store's backup can have sent the message
+    /// meanwhile, which this one learns only at its next read or registration (Dispatch spec
+    /// 3.6). So a newer message must be right for a recipient that has the old one too.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::withdraw_message`].
+    pub async fn withdraw_unsent_message(
+        &mut self,
+        protocol: &str,
+        msg_id: &str,
+    ) -> Result<bool, AppError> {
+        self.withdraw_one(protocol, msg_id, |item| {
+            matches!(
+                item.give_up_duty(),
+                Duty::MessageUndelivered { resend: false, .. }
+            )
+        })
+        .await
+    }
+
+    /// Give up the message `msg_id` of the protocol `protocol` if `takes` says so of its
+    /// record, as [`App::withdraw_message`] says.
+    async fn withdraw_one(
+        &mut self,
+        protocol: &str,
+        msg_id: &str,
+        takes: fn(&OutboxItem) -> bool,
+    ) -> Result<bool, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             if self.owned_owed(protocol, msg_id).await?.is_none() {
                 return Ok(false);
             }
-            let withdrawn = self.withdraw_where(|item| item.msg_id == msg_id).await?;
+            let withdrawn = self
+                .withdraw_where(|item| item.msg_id == msg_id && takes(item))
+                .await?;
             Ok(!withdrawn.is_empty())
         })
         .await
@@ -3716,8 +3761,12 @@ impl App {
             trying.at = Some(at);
             trying.own_identity = OwnIdentity::IfOlder;
         }
+        // One that was never sent isn't sent now either: the recipient may have removed an app
+        // since.
         if let Some(sealed) = &item.sealed
-            && (sealed.origin != doc.inbox().url || sealed.generation != doc.generation())
+            && (!item.envelope_sent
+                || sealed.origin != doc.inbox().url
+                || sealed.generation != doc.generation())
         {
             item.sealed = None;
         }
@@ -3774,12 +3823,14 @@ impl App {
         if let Some(stopped) = self.prepare_append(item, trying.by_deadline()).await? {
             return Ok(stopped);
         }
-        if let Some((routes, apps_version)) = routed
-            && let Err(error) = self.seal(item, &doc, &routes, apps_version).await
-        {
-            return queued_or(error);
-        }
-        self.append(lane, trying, item, &doc).await
+        let sealed = match routed {
+            Some((routes, apps_version)) => match seal(item, &doc, &routes, apps_version) {
+                Ok(sealed) => Some(sealed),
+                Err(error) => return queued_or(error),
+            },
+            None => None,
+        };
+        self.append(lane, trying, item, &doc, sealed).await
     }
 
     /// Note that the own Dispatch gave no answer, if `error` says so.
@@ -3905,13 +3956,19 @@ impl App {
             return Ok(tried);
         }
         trying.maybe_accepted |= item.envelope_sent;
-        let now = self.now();
-        self.peer_rereads
-            .retain(|_, at| *at <= now && now - *at < super::SENDER_REREAD_MS);
-        if self.peer_rereads.contains_key(&item.to) {
+        if !self.may_reread(&item.to) {
             return Ok(tried);
         }
         self.read_again(lane, trying, item, tried).await
+    }
+
+    /// Whether what a counterparty's Dispatch answered may have the `identity.json` of `pubky`
+    /// read again: not within [`super::SENDER_REREAD_MS`] of the last such read.
+    pub(super) fn may_reread(&mut self, pubky: &[u8; 32]) -> bool {
+        let now = self.now();
+        self.peer_rereads
+            .retain(|_, at| *at <= now && now - *at < super::SENDER_REREAD_MS);
+        !self.peer_rereads.contains_key(pubky)
     }
 
     /// Read the recipient's `identity.json` again, once a lane: the service at the address held
@@ -3933,17 +3990,18 @@ impl App {
         Ok(Tried::Ask(self.ask_lane_doc(&item.to)))
     }
 
-    /// Append the envelope sealed, unless a hold or the replay deadline stops it. Boxed where
-    /// it is made, as `App::try_item` says.
+    /// Append the envelope `sealed` now, or without one the envelope sent before, unless a hold or the
+    /// replay deadline stops it. Boxed where it is made, as `App::try_item` says.
     fn append<'a>(
         &'a mut self,
         lane: &'a mut Lane,
         trying: &'a mut Trying,
         item: &'a mut OutboxItem,
         doc: &'a IdentityDoc,
+        sealed: Option<Sealed>,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<Tried, AppError>> + Send + 'a>>
     {
-        Box::pin(self.append_inner(lane, trying, item, doc))
+        Box::pin(self.append_inner(lane, trying, item, doc, sealed))
     }
 
     async fn append_inner(
@@ -3952,22 +4010,27 @@ impl App {
         trying: &mut Trying,
         item: &mut OutboxItem,
         doc: &IdentityDoc,
+        sealed: Option<Sealed>,
     ) -> Result<Tried, AppError> {
-        let Some(sealed) = item.sealed.clone() else {
-            return Ok(Tried::Queued("not sealed".into()));
-        };
         if let Some(stopped) = self.before_append(trying, item).await? {
             return Ok(stopped);
         }
-        // Commit possible delivery and its replay deadline (anchored at this first
-        // possible send unless the item already carries one) immediately before the
-        // first transport call, so a crash or lost answer can neither be reported as
-        // definite non-delivery nor outlive the duplicate window (Dispatch spec 11).
-        if !item.envelope_sent {
+        // Commit the envelope, possible delivery and its replay deadline (anchored at this
+        // first possible send unless the item already carries one) immediately before the
+        // transport call, so a crash or lost answer can neither be reported as definite
+        // non-delivery nor outlive the duplicate window (Dispatch spec 11). An envelope that
+        // was stopped before this goes nowhere: the recipient may have removed an app since.
+        let new = sealed.is_some();
+        let sent = || item.sealed.clone().filter(|_| item.envelope_sent);
+        let Some(sealed) = sealed.or_else(sent) else {
+            return Ok(Tried::Queued("not sealed".into()));
+        };
+        if new {
             if item.replay_until_ms.is_none() {
                 item.replay_until_ms = Some(replay_deadline(self.now()));
             }
             item.envelope_sent = true;
+            item.sealed = Some(sealed.clone());
             self.save_item(item).await?;
         }
         // Persisting the possible send may also have used the remaining window.
@@ -4188,7 +4251,7 @@ impl App {
         });
         let Some(now) = advanced else {
             return decision.or_else(|| {
-                Some(Tried::Queued(
+                Some(Tried::Untimed(
                     "a fresh service clock sample is needed".into(),
                 ))
             });
@@ -4288,35 +4351,6 @@ impl App {
         [self.state.own_doc.hash(), self.state.cert.hash()]
     }
 
-    /// Seal the item's signed plaintext to the recipient apps `routes` of `doc`'s identity,
-    /// chosen at `apps_version`, and commit the envelope before it is sent. Boxed where it is
-    /// made, as `App::try_item` says.
-    fn seal<'a>(
-        &'a mut self,
-        item: &'a mut OutboxItem,
-        doc: &'a IdentityDoc,
-        routes: &'a [Route],
-        apps_version: u64,
-    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<(), AppError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            let recipients: Vec<_> = routes.iter().map(|route| route.recipient).collect();
-            let envelope = pubky_dispatch_core::envelope::seal_retained(
-                &item.to,
-                &recipients,
-                &item.plaintext()?.encode(),
-                item.notify,
-            )?;
-            item.sealed = Some(Sealed {
-                envelope,
-                apps_version,
-                origin: doc.inbox().url.clone(),
-                generation: doc.generation(),
-            });
-            self.save_item(item).await
-        })
-    }
-
     /// An append the counterparty's inbox accepted, its acceptance committed: what its
     /// answer shows about the directory and the own `identity.json` there.
     async fn after_accepted(
@@ -4336,6 +4370,29 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// Seal the item's signed plaintext to the recipient apps `routes` of `doc`'s identity, chosen
+/// at `apps_version`.
+fn seal(
+    item: &OutboxItem,
+    doc: &IdentityDoc,
+    routes: &[Route],
+    apps_version: u64,
+) -> Result<Sealed, AppError> {
+    let recipients: Vec<_> = routes.iter().map(|route| route.recipient).collect();
+    let envelope = pubky_dispatch_core::envelope::seal_retained(
+        &item.to,
+        &recipients,
+        &item.plaintext()?.encode(),
+        item.notify,
+    )?;
+    Ok(Sealed {
+        envelope,
+        apps_version,
+        origin: doc.inbox().url.clone(),
+        generation: doc.generation(),
+    })
 }
 
 /// The try goes on with the answer to `request`, if it can be made.

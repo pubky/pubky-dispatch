@@ -403,8 +403,9 @@ impl Read {
 
 /// The least time, device clock, between two reads of one identity's `identity.json` that
 /// a failed check makes: of a sender's, a failed check 7 against a fresh copy (Dispatch wire
-/// 5.1 check 7), and of a recipient's, an answer of its Dispatch that doesn't verify with the
-/// key the held copy names (Dispatch spec 4.3). Within it, an entry that came after the
+/// 5.1 check 7), of a recipient's, an answer of its Dispatch that doesn't verify with the
+/// key the held copy names (Dispatch spec 4.3), and of the own, a newer version of it that a
+/// counterparty's Dispatch names and the last read didn't find. Within it, an entry that came after the
 /// sender's document was asked for and fails the check is held, not dropped, and the first
 /// read of the feed after it has the document asked for again; a message to the recipient
 /// stays queued.
@@ -776,7 +777,7 @@ impl App {
                 .await?;
         }
         let mut report = ReceiveReport {
-            more: kept_left || unfinished,
+            more: unfinished,
             ..ReceiveReport::default()
         };
         // Where a wait for the feed starts once this read is done ([`App::feed_wait`]).
@@ -1013,6 +1014,9 @@ impl App {
         // The walk is over: what isn't in feed order reaches only a protocol told through
         // everything the reads covered (`order` module).
         self.walk = None;
+        // Until here `more` is set only for a feed left before its end.
+        let feed_left = report.more;
+        report.more |= kept_left;
         // A registration of the feed paused the app: the read ends there (Dispatch spec 3.6).
         if self.state.pause.is_some() {
             return Ok(self.paused_report());
@@ -1067,7 +1071,7 @@ impl App {
             }
             self.delete_retired_keys().await?;
             self.forget_chain_behind_cursor().await?;
-            self.maybe_rotate().await?;
+            self.maybe_rotate(feed_left).await?;
             self.flush_cursor_if_due().await?;
         }
         // Held entries and failed callbacks need another read even when another protocol

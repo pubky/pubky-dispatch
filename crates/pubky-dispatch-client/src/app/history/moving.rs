@@ -22,7 +22,7 @@ use super::super::{
 };
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE, Unusable};
-use super::index::{KeptIndex, Standing, is_trusted, pointer, standing};
+use super::index::{KeptIndex, Rests, Standing, is_trusted, pointer, standing};
 use super::join::{NewIndex, Plan};
 use super::run::{At, Step, Work};
 use crate::error::ClientError;
@@ -124,6 +124,11 @@ impl Moving {
         }
     }
 
+    /// The file of this run that no history record names yet.
+    pub(super) fn new_file(&self) -> Option<&ListedFile> {
+        self.written.as_ref().map(|written| &written.file)
+    }
+
     /// Whether an index is at the Homeserver that the history record is to name next.
     pub(super) fn to_name(&self) -> bool {
         self.written.as_ref().is_some_and(|w| w.index.is_some())
@@ -198,7 +203,8 @@ fn conflict_key(error: &AppError) -> Option<[u8; 32]> {
     };
     let shown = current
         .get("record")
-        .or_else(|| current.get("record_version"))?;
+        .or_else(|| current.get("record_version"))
+        .or_else(|| current.get("record_view"))?;
     unb64_array(shown.get("key")?.as_str()?).ok()
 }
 
@@ -237,7 +243,8 @@ impl App {
             let Some(file) = self.full_file(at).await? else {
                 // No file begins another index yet in place of one of which nothing is left.
                 if index.is_none() && at.lost.everything.is_some() {
-                    self.note_withheld(place, at.asked.as_ref(), None);
+                    let answer = self.unusable(None);
+                    self.note_withheld(place, at.asked.as_ref(), answer, Rests::UntilAFile);
                 }
                 return Ok(Step::Done);
             };
@@ -467,6 +474,7 @@ impl App {
     pub(super) async fn take_history_files(
         &mut self,
         place: &Place,
+        certificate: [u8; 32],
         files: &BTreeMap<[u8; 32], Opened<HistoryFile>>,
         moving: &mut Moving,
     ) -> Result<(), AppError> {
@@ -489,8 +497,8 @@ impl App {
             }
             let unread = match file {
                 Opened::File(_) => None,
-                Opened::Closed(why) => Some(Unusable::new(&self.state, Some(*why))),
-                Opened::Gone => Some(Unusable::new(&self.state, None)),
+                Opened::Closed(why) => Some(Unusable::new(certificate, Some(*why))),
+                Opened::Gone => Some(Unusable::new(certificate, None)),
             };
             if let Standing::Whole(index) = &standing {
                 for due in moving.due.iter().flatten() {
@@ -652,20 +660,19 @@ impl App {
 
     /// The Homeserver takes no file as large as the one this run made, so its records stay at the
     /// Dispatch, and the next run makes one of others.
-    pub(super) fn leave_too_large(&mut self, moving: &Moving) {
+    pub(super) fn leave_too_large(&mut self, moving: &Moving, answer: Unusable) {
         let Some(written) = &moving.written else {
             return;
         };
         let due = moving.due.iter().flatten();
         let due = due.filter(|due| written.filed.contains(&due.key));
-        let answer = Unusable::new(&self.state, None);
         let too_large = &mut self.state.compared_copies.too_large;
         too_large.extend(due.map(|due| ((due.key, due.version), answer)));
     }
 
     /// A file of due records, the oldest first, once the next one doesn't fit; `None` when they
     /// don't fill one.
-    async fn full_file(&self, at: &At) -> Result<Option<HistoryFile>, AppError> {
+    pub(super) async fn full_file(&self, at: &At) -> Result<Option<HistoryFile>, AppError> {
         let mut file = FileFill::default();
         for due in at.moving.due.iter().flatten() {
             if let Some(held) = self.still_due(due).await?
@@ -692,7 +699,7 @@ impl App {
         let base = self.history_base(place).await?;
         let root = index.map(|index| &index.root);
         let files = std::slice::from_ref(&file);
-        let mut new = match self.plan_index(place, base, root, files, at.lost.everything, at)? {
+        let new = match self.plan_index(place, base, root, files, at.lost.everything, at)? {
             Plan::Read(work) => return Ok(Step::Task(work)),
             Plan::Write(new) => new,
             Plan::Same => {
@@ -708,6 +715,22 @@ impl App {
             let pages = pages.filter(|page| !new.root.1.pages().contains(page));
             index_paths(place, &index.name, pages)
         });
+        self.write_noted(place, new, replaced, at).await
+    }
+
+    /// Have the index `new` written, after this run's history file, which it lists, unless that is
+    /// at the Homeserver already. What the app writes to name that file is noted first, with the
+    /// paths that `new` takes the place of. Where the run has no such file, `new` joins others.
+    pub(super) async fn write_noted(
+        &mut self,
+        place: &Place,
+        mut new: Box<NewIndex>,
+        replaced: Vec<String>,
+        at: &mut At,
+    ) -> Result<Step, AppError> {
+        let Some(file) = at.moving.new_file().cloned() else {
+            return Ok(Step::Task(Work::Write(new)));
+        };
         let noted = self.note(place).await?;
         let mut own = noted.map_or_else(Vec::new, |note| {
             if note.file == file.name {
@@ -774,6 +797,7 @@ impl App {
                 self.changed_since(place, &held).await
             }
             Err(error) => {
+                self.rest_without_room(place, at.asked.as_ref(), &error);
                 let step = self.after_conflict(place, error, &mut at.moving).await?;
                 written.index = Some(new);
                 at.moving.written = Some(written);

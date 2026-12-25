@@ -507,6 +507,32 @@ async fn test_append_records_hold_on_an_unavailable_read_and_an_unregistered_pol
     .await;
 }
 
+/// An envelope stopped before its append is never sent: the message is sealed again when it goes,
+/// for the apps its recipient has then, so none it removed meanwhile gets one.
+#[tokio::test]
+async fn test_append_records_message_that_was_held_is_sealed_when_it_goes() {
+    Box::pin(async {
+        let mut setup = Sending::new().await;
+        let (pair, id) = (&setup.pair, setup.signed.msg_id());
+        let phone = pair.join(&pair.bob, "phone", &setup.protocol).await;
+        pair.alice.dispatch().fail_next(Fault::Unreachable {
+            path: "/records/".into(),
+            after: 0,
+        });
+        setup.wallet.flush_message(id).await.unwrap();
+        remove_app(pair, &phone);
+        pair.clock.advance_ms(DOC_CACHE_MS);
+        let from = pair.router.log().len();
+        let sent = setup.wallet.flush_message(id).await.unwrap();
+        assert!(matches!(sent, Some(Delivery::Accepted { .. })), "{sent:?}");
+        // No append was refused for the key of the app removed.
+        let mut once = setup.keys.clone();
+        once.push("append".into());
+        assert_eq!(requests(pair, from), once);
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn test_append_records_withdraw_before_any_append_reports_definite_non_delivery() {
     Box::pin(async {

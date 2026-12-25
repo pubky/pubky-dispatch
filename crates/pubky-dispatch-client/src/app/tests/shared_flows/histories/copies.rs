@@ -33,6 +33,56 @@ async fn copy(s: &Setup, app: &App) -> Option<Vec<String>> {
     Some(ids(held.content.value()))
 }
 
+/// An app that only heard of a record's delete lets nothing go by an index alone, also not what the
+/// protocol keeps beside the record: the file that the index names has to be there, and to have the
+/// record.
+#[tokio::test]
+async fn test_history_lets_nothing_go_before_the_file_was_read() {
+    for case in ["gone", "of another record", "there"] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let target = s.target("a");
+        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        let key = live.unwrap().key;
+        let mut late = joined(&s, "late").await;
+        let beside = kept_beside(&key);
+        let kept = LocalWrite::Put {
+            key: beside.clone(),
+            value: b"kept".to_vec(),
+        };
+        late.protocol_commit("sample", &[kept]).await.unwrap();
+        let mut file = put_file(&s, &phone, &[("a", &["1"])]);
+        match case {
+            "gone" => spoil(&s, StoredKind::File, &file.name, None),
+            "of another record" => {
+                let other = put_file(&s, &phone, &[("b", &["1"])]);
+                file = ListedFile::new(other.name, &[key]).unwrap();
+            }
+            _ => {}
+        }
+        let root = put_index(&s, &phone, &[file]);
+        name_root(&mut phone, root).await;
+        s.protocol.has_history.store(false, SeqCst);
+        phone.delete_record(&target, vec![]).await.unwrap();
+        s.protocol.has_history.store(true, SeqCst);
+        late.receive(None).await.unwrap();
+        let held = late.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(held.content, RecordContent::Deleted, "{case}");
+        assert_eq!(late.record_seen(&key).await.unwrap(), None, "{case}");
+        // It waits for a file, which is nothing the protocol has to care for.
+        let care = late.records_needing_care(&items().name).await.unwrap();
+        assert!(care.is_empty(), "{case}");
+        // The root, its page and the file.
+        assert_eq!(background(&s, &mut late).await, 3, "{case}");
+        let goes = case == "there";
+        let held = late.shared_record(&key).await.unwrap();
+        assert_eq!(held.is_none(), goes, "{case}");
+        let kept = late.protocol_get("sample", &beside).await.unwrap();
+        assert_eq!(kept.is_none(), goes, "{case}");
+        assert_eq!(background(&s, &mut late).await, 0, "{case}");
+    }
+}
+
 /// The record comes back, changes and moves again, to a file that only a later index names. An
 /// app that reads the second delete ahead of the feed goes by the earlier index, whose file has all
 /// of its copy: the copy stays until it knows the later one, or that file would be missed.
