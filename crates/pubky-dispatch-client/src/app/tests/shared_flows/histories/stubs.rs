@@ -151,26 +151,6 @@ async fn test_history_is_unknown_only_up_to_the_head_that_came_with_a_stub() {
     assert_eq!(moved(&s, &tablet, "b").await, Moved::NoHistory);
 }
 
-/// How an app sees a write that it can't take for now.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Shown {
-    Read,
-    Listing,
-    /// A read, by an app that holds an earlier write of the record.
-    ReadOverAnother,
-}
-
-/// The Dispatch shows the history record with a certificate that is no longer in force, and the
-/// directory, which has the current one, doesn't answer. The app doesn't take the write, and
-/// doesn't take the history for one without a record, or for the earlier one. It reads the record
-/// again once the directory may answer.
-#[tokio::test]
-async fn test_history_record_not_taken_for_want_of_a_certificate_is_read_again() {
-    for shown in [Shown::Read, Shown::Listing, Shown::ReadOverAnother] {
-        Box::pin(not_taken(shown)).await;
-    }
-}
-
 /// The history record written by the wallet under its renewed certificate, naming an index of
 /// `files`. The Dispatch shows it with the wallet's earlier certificate, or with that of `phone`.
 async fn shown_with_another_cert(
@@ -194,6 +174,11 @@ async fn shown_with_another_cert(
     key
 }
 
+async fn held_version(app: &App, key: &[u8; 32]) -> Option<RecordVersion> {
+    let held = app.shared_record(key).await.unwrap();
+    held.map(|held| held.version)
+}
+
 /// The directory doesn't answer once, after it answered `after` times.
 fn no_directory(s: &Setup, after: usize) {
     s.w.dispatch.fail_next(Fault::Unreachable {
@@ -202,66 +187,77 @@ fn no_directory(s: &Setup, after: usize) {
     });
 }
 
-async fn not_taken(shown: Shown) {
-    let s = with_history();
-    let mut phone = joined(&s, "phone").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    if shown == Shown::ReadOverAnother {
-        let root = put_index(&s, &phone, std::slice::from_ref(&first));
-        name_root(&mut phone, root).await;
-        background(&s, &mut phone).await;
-        phone.receive(None).await.unwrap();
-        assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
-    }
-    let second = put_file(&s, &phone, &[("b", &["1"])]);
-    let files = [first, second.clone()];
-    let key = shown_with_another_cert(&s, &mut phone, &files, false).await;
-    // A listing reads it for itself first.
-    no_directory(&s, usize::from(shown == Shown::Listing));
-    if shown == Shown::Listing {
-        while phone.list_collections().await.unwrap() {}
-    } else {
-        phone.read_record(&history()).await.unwrap();
-    }
-    let held = phone.shared_record(&key).await.unwrap();
-    assert_eq!(held.is_some(), shown == Shown::ReadOverAnother);
-    assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{shown:?}");
-    // The directory isn't asked again yet.
-    background(&s, &mut phone).await;
-    assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{shown:?}");
-    s.w.clock.advance_ms(SENDER_REREAD_MS);
-    if shown == Shown::Listing {
-        // The next listing takes it, so the background work asks only the Homeserver.
-        while phone.list_collections().await.unwrap() {}
-        let asked = s.router.log().len();
-        background(&s, &mut phone).await;
-        assert_eq!(s.router.log().len(), asked);
-    } else {
-        background(&s, &mut phone).await;
-    }
-    let listed = Moved::Listed(vec![second.name]);
-    assert_eq!(moved(&s, &phone, "b").await, listed, "{shown:?}");
-}
-
-/// The Dispatch shows the history record with the certificate of another app, and the directory,
-/// which has the right one, doesn't answer. The background work asks for the record once more. For
-/// somebody who waits it is asked for again. After a provider loss it doesn't count any more, and
-/// the background work joins the indexes.
+/// The Dispatch shows the history record with a certificate that is no longer in force, and the
+/// directory, which has the current one, doesn't answer. The app doesn't take the write, and
+/// doesn't take the history for one without a record. It reads the record again once the directory
+/// may answer.
 #[tokio::test]
-async fn test_history_record_that_cant_be_taken_is_asked_for_once() {
-    for lost in [false, true] {
+async fn test_history_record_not_taken_for_want_of_a_certificate_is_read_again() {
+    for listing in [false, true] {
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
         let file = put_file(&s, &phone, &[("b", &["1"])]);
         let files = std::slice::from_ref(&file);
-        let key = shown_with_another_cert(&s, &mut phone, files, true).await;
+        let key = shown_with_another_cert(&s, &mut phone, files, false).await;
+        // A listing reads the directory for itself first.
+        no_directory(&s, usize::from(listing));
+        if listing {
+            while phone.list_collections().await.unwrap() {}
+        } else {
+            phone.read_record(&history()).await.unwrap();
+        }
+        assert!(phone.shared_record(&key).await.unwrap().is_none());
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{listing}");
+        // The directory isn't asked again yet.
+        background(&s, &mut phone).await;
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{listing}");
+        s.w.clock.advance_ms(SENDER_REREAD_MS);
+        if listing {
+            // The next listing takes it, so the background work asks only the Homeserver.
+            while phone.list_collections().await.unwrap() {}
+            let asked = s.router.log().len();
+            background(&s, &mut phone).await;
+            assert_eq!(s.router.log().len(), asked);
+        } else {
+            background(&s, &mut phone).await;
+        }
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, "b").await, listed, "{listing}");
+    }
+}
+
+/// The Dispatch shows the history record with the certificate of another app, and the directory,
+/// which has the right one, doesn't answer. The app doesn't go by an earlier history record
+/// either. The background work asks for the record once more. For somebody who waits it is asked
+/// for again. After a provider loss it doesn't count any more, and the background work joins the
+/// indexes.
+#[tokio::test]
+async fn test_history_record_that_cant_be_taken_is_asked_for_once() {
+    for (earlier, lost) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("{earlier} {lost}");
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut files = Vec::new();
+        if earlier {
+            files.push(put_file(&s, &phone, &[("a", &["1"])]));
+            let root = put_index(&s, &phone, &files);
+            name_root(&mut phone, root).await;
+            phone.receive(None).await.unwrap();
+            background(&s, &mut phone).await;
+            assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
+        }
+        let file = put_file(&s, &phone, &[("b", &["1"])]);
+        files.push(file.clone());
+        let key = shown_with_another_cert(&s, &mut phone, &files, true).await;
+        let before = held_version(&phone, &key).await;
+        assert_eq!(before.is_some(), earlier);
         no_directory(&s, 0);
         no_directory(&s, 0);
         phone.read_record(&history()).await.unwrap();
-        assert!(phone.shared_record(&key).await.unwrap().is_none());
+        assert_eq!(held_version(&phone, &key).await, before, "{case}");
         background(&s, &mut phone).await;
         background(&s, &mut phone).await;
-        assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{lost}");
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{case}");
         if lost {
             lose_service(&s, 1);
             follow_the_loss(&mut phone).await;
@@ -270,6 +266,6 @@ async fn test_history_record_that_cant_be_taken_is_asked_for_once() {
             index_of(&s, &mut phone, &["b"]).await;
         }
         let listed = Moved::Listed(vec![file.name]);
-        assert_eq!(moved(&s, &phone, "b").await, listed, "{lost}");
+        assert_eq!(moved(&s, &phone, "b").await, listed, "{case}");
     }
 }
