@@ -28,7 +28,7 @@
 //! ([`ReceiveReport::page_kept`]). An answer that brings none does nothing: the next read that
 //! meets the entry notes its sender again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::ops::Bound;
 use std::pin::pin;
@@ -789,10 +789,9 @@ impl std::fmt::Debug for PeerTurn {
 }
 
 impl PeerTurn {
-    /// Take the answers that came, and give what to ask next. No work is begun twice in a
-    /// turn, so it ends whatever its steps leave due: that waits for the next turn. That a
-    /// request's time runs only from its first poll ends the turn too, as none of those it gave
-    /// can be late yet.
+    /// Take the answers that came, and give what to ask next. Each step takes its work off the
+    /// list, for a request or for good, so the turn ends once none is left to begin. A request's
+    /// time runs only from its first poll, so none of those the turn gave can be late yet.
     ///
     /// # Errors
     ///
@@ -803,12 +802,10 @@ impl PeerTurn {
             let next = app.peer_step(&work, Some(answer)).await?;
             asks.extend(next.map(|ask| (work, ask)));
         }
-        // Some need no request any more and leave their places to others: each step takes its
-        // work off the list, for a request or for good.
-        let mut begun = HashSet::new();
+        // Some need no request any more and leave their places to others.
         loop {
             let mut due = app.work_due();
-            due.retain(|work| self.part.takes(work) && begun.insert((work.kind, work.contact)));
+            due.retain(|work| self.part.takes(work));
             if due.is_empty() {
                 return Ok(asks);
             }

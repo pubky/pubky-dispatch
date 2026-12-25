@@ -176,7 +176,7 @@ impl Address {
 /// What a counterparty's Dispatch answered to the own `identity.json` ([`App::ask_hand_over`]).
 pub(super) struct HandedOver {
     own: IdentityDoc,
-    result: Result<PeersAnswer, ClientError>,
+    pub(super) result: Result<PeersAnswer, ClientError>,
 }
 
 impl HandedOver {
@@ -204,7 +204,7 @@ pub(super) struct DirectoryRead {
     /// ([`super::peer::PeerRequests::directory_read`]).
     mark: Arc<()>,
     began_ms: u64,
-    result: Result<Directory, ClientError>,
+    pub(super) result: Result<Directory, ClientError>,
 }
 
 /// A directory asked for by itself ([`App::ask_peer_directory`]), with what the request was
@@ -2082,8 +2082,15 @@ impl App {
                 .await);
         }
         let version = current.get("version").and_then(Value::as_u64);
-        if version.is_some_and(|v| v > self.state.own_doc.version()) {
+        let me = self.state.meta.identity;
+        let newer = |app: &Self| version.is_some_and(|v| v > app.state.own_doc.version());
+        // The answer shows no newer document, so a read that brought none isn't made again for
+        // each such answer: a counterparty would decide how often the app reads.
+        if newer(self) && self.may_reread(&me) {
             self.refresh_identity().await?;
+            if newer(self) {
+                self.peer_rereads.insert(me, self.now());
+            }
         }
         self.note_known_version(pubky, version).await
     }

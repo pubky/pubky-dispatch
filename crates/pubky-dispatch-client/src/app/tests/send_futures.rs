@@ -98,6 +98,7 @@ fn futures_are_sync(
 ) {
     assert_sync(&app.withdraw_queued(&[0; 32]));
     assert_sync(&app.withdraw_message("sample", ""));
+    assert_sync(&app.withdraw_unsent_message("sample", ""));
     assert_sync(&app.forget_processed("sample", [0; 32], "", &[]));
     assert_sync(&app.listing_owed());
     assert_sync(&app.queue_stored(plaintext));

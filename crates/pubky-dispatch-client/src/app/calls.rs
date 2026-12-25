@@ -41,8 +41,10 @@ impl WaitingCalls {
         WaitingCall(Arc::clone(&self.0))
     }
 
-    /// Whether a call waits now.
-    pub(super) fn any(&self) -> bool {
+    /// Whether a call waits now. A host that does work of its own after a read, one unit after
+    /// another, asks between two of them, as the read does between two items.
+    #[must_use]
+    pub fn any(&self) -> bool {
         self.0.load(Ordering::Relaxed) > 0
     }
 }
