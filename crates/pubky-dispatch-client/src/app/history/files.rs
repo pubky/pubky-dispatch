@@ -2,7 +2,7 @@
 
 use futures_util::StreamExt;
 use pubky_dispatch_core::Error;
-use pubky_dispatch_core::history::{StoredKind, stored_epoch, stored_name};
+use pubky_dispatch_core::history::{StoredKind, Unsealed};
 
 use super::super::App;
 use super::{HistoryHomeserver, Place};
@@ -72,16 +72,16 @@ impl App {
         bytes: Option<&[u8]>,
         read: impl FnOnce(&[u8]) -> Result<T, Error>,
     ) -> Opened<T> {
-        let Some(bytes) = bytes.filter(|bytes| stored_name(bytes) == *name) else {
+        let Some(bytes) = bytes else {
             return Opened::Gone;
         };
-        let keys = &self.state.scope_keys;
-        if stored_epoch(bytes).is_ok_and(|epoch| keys.get(epoch, place.read_scope()).is_none()) {
-            return Opened::Closed;
-        }
         let binding = place.binding(&self.state.meta.identity);
-        let json = binding.open(kind, keys, name, bytes);
-        match json.and_then(|json| read(&json)) {
+        let file = match binding.open(kind, &self.state.scope_keys, name, bytes) {
+            Ok(Unsealed::Json(json)) => read(&json),
+            Ok(Unsealed::KeyNotHeld(_)) => return Opened::Closed,
+            Err(error) => Err(error),
+        };
+        match file {
             Ok(file) => Opened::File(file),
             Err(Error::LaterVersion(_)) => Opened::Closed,
             Err(_) => Opened::Gone,
