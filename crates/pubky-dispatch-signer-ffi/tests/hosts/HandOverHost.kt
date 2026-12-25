@@ -35,6 +35,16 @@ private fun appKeysVault(index: Int): MemoryVault = MemoryVault().also {
     it.loadLength = 64
 }
 
+/** A vault for the one-time key of a hand-over: 64 bytes, on this device only in a real host. */
+private fun handOverKeyVault(): MemoryVault = MemoryVault().also { it.loadLength = 64 }
+
+/** A vault holding what `vault` holds, whose deletions fail as while the device is locked. */
+private fun lockedHandOverKeyVault(vault: MemoryVault): MemoryVault =
+    MemoryVault("delete", VaultFailure.Locked()).also {
+        it.replace(requireNotNull(vault.holds()))
+        it.loadLength = 64
+    }
+
 /** The refusal `failure` carries, directly or as a take-over's failure. */
 private fun refusalKind(failure: Throwable): RefusalKind? = when (failure) {
     is SignerFfiException.Refused -> failure.kind
@@ -64,18 +74,20 @@ suspend fun checkHandOver() {
                 val old = service.createSignerWithJoinedApps(oldVault, FileStore(dirs[0]), HAND_OVER_ORIGIN, 1u)
                 val appId = service.joinedAppIds()[0]
                 val handed = old.identityDoc() ?: throw IllegalStateException("the old install's identity document")
-                val shortRefused = try {
-                    old.handOverTo(ByteArray(15), UserConfirmation.SHOWN_AND_CONFIRMED)
-                    false
-                } catch (_: SignerFfiException.InvalidInput) {
-                    true
+                val unasked = try {
+                    old.handOverTo(fixtureSampleAppRequest(false).request, UserConfirmation.SHOWN_AND_CONFIRMED)
+                    null
+                } catch (failure: SignerFfiException) {
+                    refusalKind(failure)
                 }
-                verify(shortRefused, "a short app ID is refused")
+                verify(unasked == RefusalKind.NO_HAND_OVER_ASKED, "a request that asks for no hand-over is refused")
+                val oneTime = handOverKeyVault()
+                val request = service.joinedAppHandOverRequest(0u, newHandOverKey(oneTime))
 
                 // The hand-over's answer is lost: it is kept, and sent again.
                 service.loseNextHandOverAnswer()
                 val lost = try {
-                    old.handOverTo(appId, UserConfirmation.SHOWN_AND_CONFIRMED)
+                    old.handOverTo(request, UserConfirmation.SHOWN_AND_CONFIRMED)
                     false
                 } catch (_: SignerFfiException) {
                     true
@@ -93,12 +105,12 @@ suspend fun checkHandOver() {
                 verify(old.status() == SignerStatus.Signing, "the old install signs again")
 
                 // Handed over again; the new install's first delivery loses its answer.
-                old.handOverTo(appId, UserConfirmation.SHOWN_AND_CONFIRMED)
+                old.handOverTo(request, UserConfirmation.SHOWN_AND_CONFIRMED)
                 val app = service.joinedAppReceiving(0u)
                 verify(app.toString() == "ReceivingAppInfo(<redacted>)", "the app's facts are redacted")
                 val newVault = MemoryVault()
                 val missing = try {
-                    service.receiveHandOver(newVault, FileStore(dirs[1]), MemoryVault(), app)
+                    service.receiveHandOver(newVault, FileStore(dirs[1]), MemoryVault(), oneTime, app)
                     null
                 } catch (failure: TakeOverException.AppKeys) {
                     failure
@@ -107,16 +119,40 @@ suspend fun checkHandOver() {
                 verify(missing.toString().lowercase().contains("missing"), "the app-key failure is described")
                 service.loseNextIdentityAnswer()
                 val interrupted = try {
-                    service.receiveHandOver(newVault, FileStore(dirs[1]), appKeysVault(0), app)
+                    service.receiveHandOver(newVault, FileStore(dirs[1]), appKeysVault(0), oneTime, app)
                     false
                 } catch (_: TakeOverException.Failed) {
                     true
                 }
                 verify(interrupted, "an interrupted take-over fails")
                 verify(newVault.holds() == null, "the key isn't stored before the delivery won")
-                service.resumeTakeOver(newVault, FileStore(dirs[1]), appKeysVault(0), old.identity()).use { new ->
+
+                // It wins, but the one-time key can't be deleted: the next start opens the signer,
+                // whose vault holds the key now, and finds that the take-over isn't over.
+                val undeleted = try {
+                    service.resumeTakeOver(
+                        newVault, FileStore(dirs[1]), lockedHandOverKeyVault(oneTime), old.identity(),
+                    ).close()
+                    null
+                } catch (failure: TakeOverException.Failed) {
+                    failure.error
+                }
+                verify(undeleted is SignerFfiException.HandOverKey, "a one-time key that stays stops the take-over")
+                service.openSigner(newVault, FileStore(dirs[1])).use { started ->
+                    verify(started.status() == SignerStatus.TakingOver, "the start finds the take-over")
+                    val refused = try {
+                        started.resume()
+                        null
+                    } catch (failure: SignerFfiException) {
+                        refusalKind(failure)
+                    }
+                    verify(refused == RefusalKind.TAKING_OVER, "only the take-over's own call goes on with it")
+                    signerEnd(started)
+                }
+                service.resumeTakeOver(newVault, FileStore(dirs[1]), oneTime, old.identity()).use { new ->
                     verify(new.status() == SignerStatus.Signing, "the resumed take-over signs")
                     verify(newVault.holds()?.contentEquals(seed()) == true, "the new install's vault holds the key")
+                    verify(oneTime.holds() == null, "the one-time key is deleted")
                     val named = try {
                         old.resume()
                         null
@@ -141,10 +177,12 @@ suspend fun checkHandOver() {
             FixtureService(seed(), home).use { service ->
                 val oldVault = MemoryVault().also { it.import() }
                 service.createSignerWithJoinedApps(oldVault, FileStore(dirs[2]), HAND_OVER_ORIGIN, 1u).use { old ->
-                    old.handOverTo(service.joinedAppIds()[0], UserConfirmation.SHOWN_AND_CONFIRMED)
+                    val oneTime = handOverKeyVault()
+                    val request = service.joinedAppHandOverRequest(0u, newHandOverKey(oneTime))
+                    old.handOverTo(request, UserConfirmation.SHOWN_AND_CONFIRMED)
                     home.failingPut = HAND_OVER_BACKUP_PATH
                     val won = service.receiveHandOver(
-                        MemoryVault(), FileStore(dirs[3]), appKeysVault(0), service.joinedAppReceiving(0u),
+                        MemoryVault(), FileStore(dirs[3]), appKeysVault(0), oneTime, service.joinedAppReceiving(0u),
                     ).use { new ->
                         val doc = new.identityDoc()
                         new.shutdown()
@@ -166,7 +204,7 @@ suspend fun checkHandOver() {
                 }
             }
         }
-        require(completed == 19, "every hand-over check ran")
+        require(completed == 23, "every hand-over check ran")
     } finally {
         root.toFile().deleteRecursively()
     }

@@ -32,6 +32,21 @@ private func appKeysVault(_ index: UInt8) -> MemoryVault {
     return vault
 }
 
+/// A vault for the one-time key of a hand-over: 64 bytes, on this device only in a real host.
+private func handOverKeyVault() -> MemoryVault {
+    let vault = MemoryVault()
+    vault.loads(64)
+    return vault
+}
+
+/// A vault holding what `vault` holds, whose deletions fail as while the device is locked.
+private func lockedHandOverKeyVault(_ vault: MemoryVault) -> MemoryVault {
+    let locked = MemoryVault(failing: "delete", failure: VaultFailure.Locked)
+    locked.replace(vault.holds() ?? Data())
+    locked.loads(64)
+    return locked
+}
+
 /// The refusal `error` carries, directly or as a take-over's failure.
 private func refusalKind(_ error: any Error) -> RefusalKind? {
     if case .Refused(let kind, _, _, _, _, _, _, _, _, _, _, _, _)? = error as? SignerFfiError {
@@ -74,16 +89,20 @@ func checkHandOver() async {
                 return
             }
             do {
-                try await old.handOverTo(toApp: Data(count: 15), confirmation: .shownAndConfirmed)
-                check(false, "a short app ID was accepted")
-            } catch SignerFfiError.InvalidInput {
-                verify(true, "a short app ID is refused")
+                try await old.handOverTo(request: try fixtureSampleAppRequest(withGrantPaths: false).request,
+                                         confirmation: .shownAndConfirmed)
+                check(false, "a request that asks for no hand-over was accepted")
+            } catch let failure as SignerFfiError {
+                verify(refusalKind(failure) == .noHandOverAsked, "a request that asks for no hand-over is refused")
             }
+            let oneTime = handOverKeyVault()
+            let request = try service.joinedAppHandOverRequest(index: 0,
+                                                               handOverKey: try await newHandOverKey(vault: oneTime))
 
             // The hand-over's answer is lost: it is kept, and sent again.
             service.loseNextHandOverAnswer()
             do {
-                try await old.handOverTo(toApp: appId, confirmation: .shownAndConfirmed)
+                try await old.handOverTo(request: request, confirmation: .shownAndConfirmed)
                 check(false, "a hand-over whose answer was lost succeeded")
             } catch is SignerFfiError {
                 verify(true, "a hand-over whose answer was lost fails")
@@ -97,13 +116,14 @@ func checkHandOver() async {
             verify(try old.status() == .signing, "the old install signs again")
 
             // Handed over again; the new install's first delivery loses its answer.
-            try await old.handOverTo(toApp: appId, confirmation: .shownAndConfirmed)
+            try await old.handOverTo(request: request, confirmation: .shownAndConfirmed)
             let app = try service.joinedAppReceiving(index: 0)
             verify(String(reflecting: app) == "ReceivingAppInfo(<redacted>)", "the app's facts are redacted")
             let newVault = MemoryVault()
             do {
                 _ = try await service.receiveHandOver(vault: newVault, store: FileStore(dirs[1]),
-                                                      appKeysVault: MemoryVault(), app: app)
+                                                      appKeysVault: MemoryVault(), handOverKeyVault: oneTime,
+                                                      app: app)
                 check(false, "a take-over without the app's keys succeeded")
             } catch let failure as TakeOverError {
                 guard case .AppKeys(let kind) = failure else { throw failure }
@@ -114,16 +134,39 @@ func checkHandOver() async {
             service.loseNextIdentityAnswer()
             do {
                 _ = try await service.receiveHandOver(vault: newVault, store: FileStore(dirs[1]),
-                                                      appKeysVault: appKeysVault(0), app: app)
+                                                      appKeysVault: appKeysVault(0), handOverKeyVault: oneTime,
+                                                      app: app)
                 check(false, "a take-over whose answer was lost succeeded")
             } catch TakeOverError.Failed {
                 verify(true, "an interrupted take-over fails")
             }
             verify(newVault.holds() == nil, "the key isn't stored before the delivery won")
+
+            // It wins, but the one-time key can't be deleted: the next start opens the signer, whose
+            // vault holds the key now, and finds that the take-over isn't over.
+            do {
+                _ = try await service.resumeTakeOver(vault: newVault, store: FileStore(dirs[1]),
+                                                     handOverKeyVault: lockedHandOverKeyVault(oneTime),
+                                                     identity: try old.identity())
+                check(false, "a take-over whose one-time key stays succeeded")
+            } catch TakeOverError.Failed(let failure) {
+                guard case .HandOverKey = failure else { throw failure }
+                verify(true, "a one-time key that stays stops the take-over")
+            }
+            let started = try await service.openSigner(vault: newVault, store: FileStore(dirs[1]))
+            verify(try started.status() == .takingOver, "the start finds the take-over")
+            do {
+                try await started.resume()
+                check(false, "a start as any other ended the take-over")
+            } catch {
+                verify(refusalKind(error) == .takingOver, "only the take-over's own call goes on with it")
+            }
+            try await signerEnd(started)
             let new = try await service.resumeTakeOver(vault: newVault, store: FileStore(dirs[1]),
-                                                       appKeysVault: appKeysVault(0), identity: try old.identity())
+                                                       handOverKeyVault: oneTime, identity: try old.identity())
             verify(try new.status() == .signing, "the resumed take-over signs")
             verify(newVault.holds() == seed(), "the new install's vault holds the key")
+            verify(oneTime.holds() == nil, "the one-time key is deleted")
             do {
                 try await old.resume()
                 check(false, "the old install went on signing")
@@ -142,10 +185,14 @@ func checkHandOver() async {
             oldVault.importSeed()
             let old = try await service.createSignerWithJoinedApps(vault: oldVault, store: FileStore(dirs[2]),
                                                                    origin: handOverOrigin, apps: 1)
-            try await old.handOverTo(toApp: service.joinedAppIds()[0], confirmation: .shownAndConfirmed)
+            let oneTime = handOverKeyVault()
+            let request = try service.joinedAppHandOverRequest(index: 0,
+                                                               handOverKey: try await newHandOverKey(vault: oneTime))
+            try await old.handOverTo(request: request, confirmation: .shownAndConfirmed)
             await home.failPuts(of: handOverBackupPath)
             let new = try await service.receiveHandOver(vault: MemoryVault(), store: FileStore(dirs[3]),
                                                         appKeysVault: appKeysVault(0),
+                                                        handOverKeyVault: oneTime,
                                                         app: try service.joinedAppReceiving(index: 0))
             let won = try await new.identityDoc()
             try await new.shutdown()
@@ -162,7 +209,7 @@ func checkHandOver() async {
             verify(try old.status() == .signing, "the old install signs again")
             try await signerEnd(old)
         }
-        check(completed == 19, "every hand-over check ran")
+        check(completed == 23, "every hand-over check ran")
     } catch {
         check(false, "unexpected hand-over failure: \(refusalKind(error).map { "\($0)" } ?? "untyped")")
     }

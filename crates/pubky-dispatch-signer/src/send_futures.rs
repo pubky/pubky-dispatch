@@ -5,13 +5,13 @@
 
 use std::sync::Arc;
 
-use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::ConnectRequests;
+use pubky_dispatch_core::sig::SignedDoc;
 
 use crate::{
-    AlertOccurrence, AppReview, CertChange, FirstEnrollmentRestore, IdentityKeyring,
-    KeyRecoveryConfirmed, ReceivingApp, RecordsDiscarded, SecretVault, Signer, SignerEnv,
-    UserAction, UserConfirmed,
+    AlertOccurrence, AppReview, CertChange, FirstEnrollmentRestore, HandoverKeyVault,
+    IdentityKeyring, KeyRecoveryConfirmed, ReceivingApp, RecordsDiscarded, SecretVault, Signer,
+    SignerEnv, UserAction, UserConfirmed,
 };
 
 fn is_send<T: Send>(_: T) {}
@@ -30,7 +30,8 @@ fn signer_futures_are_send(
     settings: ConnectRequests,
     alert: &AlertOccurrence,
     receiving: &ReceivingApp,
-    keys: &AppKeys,
+    asked: &SignedDoc,
+    handover_vault: Arc<dyn HandoverKeyVault>,
     vault: Arc<dyn SecretVault>,
 ) {
     let confirmed = UserConfirmed::shown_and_confirmed;
@@ -74,9 +75,15 @@ fn signer_futures_are_send(
     is_send(Signer::receive_hand_over(
         env.clone(),
         receiving,
+        handover_vault.clone(),
         vault.clone(),
     ));
-    is_send(Signer::resume_take_over(env, [0; 32], keys, vault));
+    is_send(Signer::resume_take_over(
+        env,
+        [0; 32],
+        handover_vault,
+        vault,
+    ));
     // Calls on a signer, one at a time, as `&mut self` allows.
     is_send(signer.resume());
     is_send(signer.survey_first_enrollment_restore(origin));
@@ -96,7 +103,7 @@ fn signer_futures_are_send(
     is_send(signer.restore(confirmed()));
     is_send(signer.approve(review));
     is_send(signer.claim_delivered(request));
-    is_send(signer.hand_over_to([0; 16], confirmed()));
+    is_send(signer.hand_over_to(asked, confirmed()));
     is_send(signer.abort_hand_over(confirmed()));
     is_send(signer.take_back(confirmed()));
     is_send(signer.close_account(confirmed()));
