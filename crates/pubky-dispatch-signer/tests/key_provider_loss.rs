@@ -2524,3 +2524,36 @@ async fn test_key_provider_loss_above_a_start_the_homeserver_shows() {
         declares_where_it_came_back(&back, &store, case).await;
     }
 }
+
+#[tokio::test]
+async fn test_key_provider_loss_restores_a_start_generations_above_the_service() {
+    // The start two generations above the account that came back stops at its delivery, with
+    // the backup written. The service still serves the earlier generation, whose copy counts
+    // as none until it takes the version: a new install and the declaring one both go on
+    // with the recovery the backup holds (Dispatch wire 3.13 "Restoring").
+    for on in ["a new install", "the declaring install"] {
+        let back = earlier_account_came_back(SIGNER_BACKUP_PATH, false).await;
+        let world = &back.world;
+        world.dispatch.fail_next(unreachable("/identity"));
+        let cut_off = lost_at_its_origin(world, &back.starter, &world.dispatch).await;
+        cut_off.unwrap_err();
+        let sealed = world.backup().identity_doc().clone();
+        assert_eq!(sealed.generation(), back.held.generation() + 2, "{on}");
+        let served = world.dispatch.identity_doc().unwrap();
+        assert_eq!(served.hash(), back.held.hash(), "{on}");
+
+        let store = match on {
+            "a new install" => Arc::new(MemoryStore::new()),
+            _ => Arc::clone(&back.starter),
+        };
+        let taken =
+            Signer::take_over_signing(world.env(store), world.keyring(), UserAction::started());
+        let taken = taken
+            .await
+            .unwrap_or_else(|error| panic!("{on}: {error:?}"));
+        let mut signer = taken.signer;
+        let doc = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(doc.generation(), sealed.generation(), "{on}");
+        signs_past_the_start(&back, &mut signer, on).await;
+    }
+}
