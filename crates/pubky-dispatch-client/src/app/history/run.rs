@@ -56,6 +56,8 @@ pub struct HistoryRun {
 /// What a run knows of the history it is at.
 #[derive(Default)]
 pub(super) struct At {
+    /// The Dispatch's write of the history record at the last step.
+    over: Option<ApplicationRef>,
     /// Whether a run that moves records only reads at the Homeserver, since that refused the app
     /// something in this folder before.
     pub(super) only_reads: Option<bool>,
@@ -85,8 +87,9 @@ pub(super) struct At {
 }
 
 impl At {
-    /// Start the listing anew: the folder is listed again, and each root is read again. What was
-    /// lost is looked for again.
+    /// Forget what the run found in the folder: it is listed again, each root is read again, and
+    /// what was lost is looked for again. Another write of the history record comes with another
+    /// index, whose app removes the root it replaced. This run's own writes change the folder too.
     pub(super) fn list_anew(&mut self) {
         self.listed.clear();
         self.roots.clear();
@@ -686,6 +689,12 @@ impl App {
         let refused = || self.is_refused_folder(place);
         let only_reads = *run.at.only_reads.get_or_insert_with(refused);
         let (at, finished) = (&mut run.at, run.finished.as_deref());
+        // Another app may have written the history record since the last step.
+        let held = self.held_record(&place.key).await?;
+        let over = held.map(|held| held.base_application());
+        if std::mem::replace(&mut at.over, over) != over {
+            at.list_anew();
+        }
         if at.moving.to_name() {
             return self.name_written(place, at).await;
         }
@@ -931,18 +940,15 @@ impl App {
                             run.leave();
                         }
                         Step::Done => self.miss(&place, unread.gone, &mut run.at)?,
-                        _ => {
-                            run.at = At {
-                                listed_again: run.at.listed_again,
-                                ..At::default()
-                            }
-                        }
+                        // The next step goes by that one.
+                        _ => {}
                     }
                 }
             }
             Outcome::Written(new) => {
                 let names = new.pages.iter().map(|(page, _)| page.name);
                 run.at.seen.extend(names);
+                run.at.list_anew();
                 // The device keeps an index that a move wrote once the history record names it: the
                 // app removes one that none comes to name.
                 if let Err(new) = run.at.moving.written(new) {
@@ -958,9 +964,6 @@ impl App {
                     if matches!(step, Step::Done) {
                         run.leave();
                     }
-                    // Another app may have written the history record, and its root since the
-                    // listing.
-                    run.at.list_anew();
                 }
             }
             Outcome::TooLarge => {

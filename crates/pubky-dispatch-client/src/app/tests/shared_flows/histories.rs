@@ -24,6 +24,7 @@ mod copies;
 mod idle;
 mod join;
 mod look_up;
+mod meanwhile;
 mod movable;
 mod moved;
 mod moving;

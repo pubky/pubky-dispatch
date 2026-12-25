@@ -300,10 +300,7 @@ impl App {
             let index = Index::new(root.clone(), pages.cloned().collect())?;
             if index.has_all(&all, &files, lost_before) {
                 let asked = at.asked.as_ref();
-                let step = self.name_index(place, over, *name, root, asked).await?;
-                // As after the write of a new index.
-                at.list_anew();
-                return Ok(step);
+                return self.name_index(place, over, *name, root, asked).await;
             }
         }
         let Ok(update) = Index::joined(&all, &files, lost_before) else {

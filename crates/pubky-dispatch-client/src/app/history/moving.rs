@@ -788,7 +788,6 @@ impl App {
             // Another app named an index this one isn't built on, and the app holds that record.
             // The file goes into that index next. This root and its pages are in the note.
             at.moving.written = Some(written);
-            at.list_anew();
             return Ok(Step::Again);
         }
         let (batch, deleted) = self
@@ -807,7 +806,6 @@ impl App {
                 let pages = pages.into_iter().map(|(stored, page)| (stored.name, page));
                 self.keep_pages(place, pages.collect()).await?;
                 self.keep_root(place, name, &root.1).await?;
-                at.list_anew();
                 at.moving.note_filed(written);
                 self.moved_away(&deleted, &mut at.moving).await?;
                 self.changed_since(place, &held).await
