@@ -791,7 +791,7 @@ impl App {
             let position = position(backup, &own.cert, env.clock.as_ref())?;
             let (layers, edits) = layers_and_edits(backup, &own.cert, &protocols)?;
             let historical = own.historical.take();
-            let newer = Box::pin(from_the_store(
+            let mut newer = Box::pin(from_the_store(
                 &old, in_place, backup, &own, historical, edits, &protocols,
             ))
             .await?;
@@ -832,7 +832,7 @@ impl App {
                 StateParts {
                     naming_part,
                     position,
-                    record: newer.record,
+                    record: newer.record.take(),
                     cert_refused: newer.cert_refused.clone(),
                     deletions: withdrawn.deletions,
                     receipts: withdrawn.receipts,
@@ -864,261 +864,30 @@ impl App {
             );
             owed.match_duties(backup, &app.protocols)?;
             owed.match_missed(&app, backup)?;
-            // Every write of the one commit; what fails here is mostly a write the store
-            // can't take in one batch, over its sizes.
-            // A deny the store holds is kept beside the backup's on a restore in place, so a
-            // deny made after the backup still wins locally before the next list read (Dispatch
-            // spec 7, 12.4). Only the installation itself takes them: a backup's own checks
-            // build its restore onto an empty store.
-            let mut held_denies = Vec::new();
-            if in_place && layer_check.installs() {
-                for (id, _) in app.reader().scan_raw("lc/deny/").await? {
-                    pubky_dispatch_core::enc::pubky_key(&id).map_err(|_| corrupt())?;
-                    held_denies.push(id);
-                }
-            }
-            let mut marks = seen_marks::Installed::default();
+            // Only the installation itself takes the store's denies: a backup's own checks build
+            // its restore onto an empty store.
+            let held_denies = match previous.filter(|_| layer_check.installs()) {
+                Some(old) => held_denies(old).await?,
+                None => Vec::new(),
+            };
             let mut tx = Tx::new(&app.ns);
-            let built: Result<(), AppError> = async {
-                // In place, the delivery state and put-back release tombstones stay: what
-                // the world saw and what the owner ended is no state a backup takes back
-                // (Dispatch spec 12.4). Onto any other store both go with the rest. Both
-                // wipes are the same writes but the last, so a backup whose own check fits,
-                // built onto an empty store, fits in place.
-                let kept: Vec<_> = send::KEPT_IN_PLACE
-                    .into_iter()
-                    .chain([put_back::RELEASED_PREFIX])
-                    .chain(history::KEPT_IN_PLACE)
-                    .collect();
-                tx.delete_all_but(&kept)?;
-                if !in_place {
-                    tx.delete_prefixes(&kept)?;
-                }
-                for key in &store.unread_history {
-                    tx.delete(key)?;
-                }
-                // The certificate refused goes with its carried duty event, so a read that
-                // finds it again refuses it with no second event; the store's own, newer in
-                // place, wins.
-                if let Some(hash) = newer.cert_refused.as_ref() {
-                    tx.put(key::CERT_REFUSED, hash)?;
-                }
-                if let Some(historical) = &newer.historical {
-                    tx.put(writer_certs::REPLACED_CERT, historical.signed())?;
-                }
-                if let Some(generation) = newer.finished_list_upload {
-                    tx.put(recovery::lists::FINISHED, &generation)?;
-                }
-                if let Some(saved) = &backup.loss_lists {
-                    saved.restore(&mut tx)?;
-                }
-                if let Some(answers) = &backup.loss_answers {
-                    tx.put(recovery::keys::LOSS, answers.loss())?;
-                }
-                // Age and capacity selection use the backup's verified observation, never
-                // the restoring device's clock. Selection joins the installation commit.
-                let drops = app.waiting_drops_at(None, backup.taken_service_ms);
-                let change = app.waiting_change(None, None, &drops)?;
-                change.stage(&mut app, &mut tx)?;
-                app.restore_record_settlements(&backup.record_settlements, previous, &mut tx)
-                    .await?;
-                app.end_skipped_publications(withdrawn.skipped_holds, previous, &mut tx)
-                    .await?;
-                app.write_all(&mut tx).await?;
-                backup.peers.install(&mut tx, backup.meta.generation)?;
-                // The host is told what the restore brought back unverified, and what the
-                // backup left out, until it acknowledges (Dispatch spec 7, 12.4): one of the
-                // backup's own writes, so its size is the backup's.
-                let (kept, replies) = backup.peers.unverified_counts();
-                let left_out = backup.peers.left_out();
-                if kept > 0 || replies > 0 || left_out != ListsLeftOut::Nothing {
-                    app.keep_duty(
-                        &mut tx,
-                        events::Duty::ListsUnverified {
-                            kept,
-                            replies,
-                            contributed: false,
-                            left_out,
-                        },
-                    )?;
-                }
-                for notice in &owed.own_notices {
-                    app.keep_duty_for(&mut tx, notice.to.clone(), notice.duty.clone())?;
-                }
-                // The waits the restored holds re-offer, once their settlements are restored,
-                // which can end a hold: each joins the store's copy as the backup's do. A hold
-                // of an earlier generation can only end, so its wait isn't told again.
-                let mut protocol_notices = Vec::new();
-                for hold in app
-                    .state
-                    .put_backs
-                    .values()
-                    .filter(|h| h.waited && !app.can_only_end(h))
-                {
-                    // The protocol's local preparation may have been acknowledged after
-                    // this backup, or left behind with a layer. Reoffer the same delete.
-                    let notice = events::KeptDuty {
-                        to: vec![hold.observation.owner.clone()],
-                        duty: events::Duty::PutBackWaits {
-                            key: hold.observation.key,
-                            delete: hold.observation.delete,
-                        },
-                    };
-                    if !owed.backup_notices.contains(&notice) && !protocol_notices.contains(&notice)
-                    {
-                        protocol_notices.push(notice);
-                    }
-                }
-                for notice in &protocol_notices {
-                    notice.check_owners(&app.protocols)?;
-                    if !owed.join_held(notice)? {
-                        app.keep_duty_for(&mut tx, notice.to.clone(), notice.duty.clone())?;
-                    }
-                }
-                for notice in &owed.waiting_notices {
-                    app.keep_duty_for(&mut tx, notice.to.clone(), notice.duty.clone())?;
-                }
-                for (sender, msg_id, record) in &entries.processed {
-                    feed::processed_writes(
-                        &mut tx,
-                        sender,
-                        msg_id,
-                        &record.kind,
-                        record.hash,
-                        record.at_ms,
-                    )?;
-                }
-                records::owe_first_listing(&mut tx, &app.protocols)?;
-                // The backup named in the commit that restores it, so the same one restored
-                // again finds it done (Dispatch spec 12.4).
-                tx.put(
-                    key::RESTORED_FROM,
-                    &pubky_dispatch_core::enc::b64(&layer_check.source()),
-                )?;
-                // The entries it brings back are told to the protocol again, in steps after
-                // the restore commits (Dispatch spec 12.4).
-                parked::Retell::start(&app.state, &mut tx)?;
-                // The give-ups the store restored in place still tells, and those the backup
-                // carries as duty events: such a message isn't delivered or told again.
-                let mut told = owed.carried.given_up.clone();
-                told.extend(
-                    backup
-                        .duties
-                        .iter()
-                        .filter_map(|kept| kept.duty.given_up().map(str::to_owned)),
-                );
-                app.reinstall_outbox(
-                    backup,
-                    &told,
-                    &store.outbox,
-                    &store.held_messages,
-                    &store.restore_held_messages,
-                    &mut tx,
-                )?;
-                // One the backup holds too is put back with its outbox.
-                for rest in store
-                    .held_counterparties
-                    .iter()
-                    .filter(|rest| !backup.held_counterparties.contains(rest))
-                {
-                    if let Ok(pubky) = pubky_dispatch_core::enc::unb64_array::<32>(rest) {
-                        send::put_hold(&mut tx, &pubky)?;
-                    }
-                }
-                tx.local(&layer_writes)?;
-                tx.put(key::PROTOCOLS, &owed.names)?;
-                if !newer.edits.expiries.is_empty() {
-                    tx.put(key::RECORD_EXPIRIES, &newer.edits.expiries)?;
-                }
-                // The store is written anew: every held edit goes back, once, and all are
-                // told in one event, in place of what the store told of them before.
-                newer.edits.held.put(&mut tx)?;
-                app.tell_held_record_edits(&mut tx, &newer.edits.held)?;
-                // Each protocol's layer is its state as committed when the backup was taken,
-                // which may lack a deny list change or gap it was owed then: a backup
-                // carries no deny list call and no gap, and the feed doesn't hand again what
-                // the backup's cursor passed. So every restore by an app holding
-                // `lists.read` notes a gap in the deny list's history at the restored
-                // cursor, owed to every protocol, in this commit, and each is told the full
-                // list after the carried calls (Dispatch spec 8.3). The namespace's delete
-                // above takes the `dgap` the store held, so no earlier gap moves it.
-                if app.state.cert.has_permission(Permission::ListsRead) {
-                    tx.put(
-                        feed::DENY_GAP,
-                        &feed::OwedGap {
-                            generation: backup.cursor.generation,
-                            seq: backup.cursor.seq,
-                            to: owed.names.clone(),
-                        },
-                    )?;
-                }
-                tx.put(key::DUTY_NEXT, &app.state.next_duty)?;
-                tx.put(key::DUTY_EPOCH, &app.state.duty_epoch)?;
-                owed.write_calls(&app, backup, &held_denies, &mut tx)?;
-                // What didn't read is left behind, and the protocol told how much.
-                let lost_owed = owed
-                    .carried
-                    .lost_owed
-                    .saturating_add(owed.calls_left_behind)
-                    .saturating_add(withdrawn.skipped.len() as u64);
-                // In place the store counts what didn't read in it, which the backup counted
-                // too when it came from that store: the larger count, never both.
-                let lost_duties = if in_place {
-                    owed.carried.lost_duties.max(owed.duties_left_behind)
-                } else {
-                    owed.carried
-                        .lost_duties
-                        .saturating_add(owed.duties_left_behind)
-                };
-                if lost_duties > 0 || lost_owed > 0 || newer.edits.left_behind > 0 {
-                    app.keep_duty(
-                        &mut tx,
-                        events::Duty::RestoreLeftBehind {
-                            duty_events: lost_duties,
-                            owed_calls: lost_owed,
-                            record_edits: newer.edits.left_behind,
-                        },
-                    )?;
-                }
-                // Last, in the room the rest leaves: the backup's marks, in place of the store's
-                // own, which the namespace's delete above took (Dispatch spec 12.4).
-                let ns = app.ns.clone();
-                let left = seen_marks::write(&ns, &mut tx, &backup.seen_marks)?;
-                marks = seen_marks::Installed {
-                    incomplete: backup.seen_marks_incomplete || !left.is_empty(),
-                    left,
-                };
-                Ok(())
-            }
-            .await;
+            let writes = Writes {
+                backup,
+                previous,
+                source: layer_check.source(),
+                newer,
+                skipped: withdrawn.skipped.len() as u64,
+                skipped_holds: withdrawn.skipped_holds,
+                store,
+                processed: entries.processed,
+                layer_writes,
+                held_denies,
+            };
+            let built = Box::pin(write(&mut app, &mut tx, &mut owed, writes)).await;
             match built {
-                Ok(()) => Ok(Restorable::Ready(Box::new(app), tx, marks)),
-                // Over the sizes: the backup's own refusal, unless the backup fits on its own,
-                // built onto an empty store as its check builds it. Then what this store holds
-                // of an earlier installation beside it is what doesn't fit, whatever the order
-                // of the writes.
+                Ok(marks) => Ok(Restorable::Ready(Box::new(app), tx, marks)),
                 Err(error @ AppError::Store(StoreError::TooLarge { .. })) => {
-                    let Some((empty, protocols, config)) = alone else {
-                        return restore_build_error(error);
-                    };
-                    // One that fails there for any reason doesn't fit on its own.
-                    let mut authenticated = backup.clone();
-                    authenticated.naming_part = Some(app.state.naming_part.clone());
-                    let on_its_own = Self::restore_commit(
-                        empty,
-                        protocols,
-                        config,
-                        &authenticated,
-                        LayerCheck::Full,
-                    )
-                    .await;
-                    if !matches!(on_its_own, Ok(Restorable::Ready(..))) {
-                        return restore_build_error(error);
-                    }
-                    Ok(Restorable::CarriedTooLarge {
-                        duty_events: owed.beside_the_backup(key::DUTY_PREFIX),
-                        owed_calls: owed.beside_the_backup(key::OWED_PREFIX),
-                    })
+                    too_large(error, alone, backup, &app.state.naming_part, &owed).await
                 }
                 Err(error) => restore_build_error(error),
             }
@@ -2599,4 +2368,403 @@ async fn set_next_ids(
     state.next_duty = carried.next_duty.max(FIRST_DUTY);
     state.next_stored_id = next_stored_id;
     Ok(())
+}
+
+/// The peers the store denies. On a restore in place they are kept beside the backup's, so a
+/// deny made after the backup still wins locally before the next list read (Dispatch spec 7,
+/// 12.4).
+async fn held_denies(old: &Reader) -> Result<Vec<String>, AppError> {
+    let mut held_denies = Vec::new();
+    for (id, _) in old.scan_raw("lc/deny/").await? {
+        pubky_dispatch_core::enc::pubky_key(&id).map_err(|_| corrupt())?;
+        held_denies.push(id);
+    }
+    Ok(held_denies)
+}
+
+/// What a restore's commit writes beside the app's state and what it owes ([`write`]).
+struct Writes<'a> {
+    backup: &'a AppBackup,
+    /// The store restored in place.
+    previous: Option<&'a Reader>,
+    /// The hash of the backup restored ([`LayerCheck::source`]).
+    source: [u8; 32],
+    newer: Newer,
+    /// How many deletes and put-back holds are left behind.
+    skipped: u64,
+    skipped_holds: put_back::SkippedHolds,
+    store: StoreKeeps,
+    processed: Vec<([u8; 32], String, Processed)>,
+    /// What installs the protocols' layers.
+    layer_writes: Vec<LocalWrite>,
+    /// The peers the store denies.
+    held_denies: Vec<String>,
+}
+
+/// Every write of the restore's one commit, staged in `tx` (Dispatch spec 12.4): all is decided
+/// and checked before. What fails here is mostly a write the store can't take in one batch,
+/// over its sizes.
+async fn write(
+    app: &mut App,
+    tx: &mut Tx,
+    owed: &mut Owed,
+    writes: Writes<'_>,
+) -> Result<seen_marks::Installed, AppError> {
+    let Writes {
+        backup,
+        previous,
+        source,
+        newer,
+        skipped,
+        skipped_holds,
+        store,
+        processed,
+        layer_writes,
+        held_denies,
+    } = writes;
+    clear(tx, previous.is_some(), &store.unread_history)?;
+    write_recovery(tx, backup, &newer)?;
+    write_state(app, tx, backup, previous, skipped_holds).await?;
+    write_notices(app, tx, backup, owed)?;
+    write_progress(app, tx, &processed, source)?;
+    write_outbox(app, tx, backup, owed, &store)?;
+    write_layers_and_edits(app, tx, &owed.names, &layer_writes, &newer.edits)?;
+    write_deny_gap_and_counters(app, tx, backup, owed)?;
+    owed.write_calls(app, backup, &held_denies, tx)?;
+    write_left_behind(
+        app,
+        tx,
+        owed,
+        previous.is_some(),
+        skipped,
+        newer.edits.left_behind,
+    )?;
+    // Last: they take the room that is left.
+    write_marks(app, tx, backup)
+}
+
+/// Delete what the store holds of the app, but for what a restore in place leaves.
+fn clear(tx: &mut Tx, in_place: bool, unread_history: &[String]) -> Result<(), AppError> {
+    // In place, the delivery state and put-back release tombstones stay: what
+    // the world saw and what the owner ended is no state a backup takes back
+    // (Dispatch spec 12.4). Onto any other store both go with the rest. Both
+    // wipes are the same writes but the last, so a backup whose own check fits,
+    // built onto an empty store, fits in place.
+    let kept: Vec<_> = send::KEPT_IN_PLACE
+        .into_iter()
+        .chain([put_back::RELEASED_PREFIX])
+        .chain(history::KEPT_IN_PLACE)
+        .collect();
+    tx.delete_all_but(&kept)?;
+    if !in_place {
+        tx.delete_prefixes(&kept)?;
+    }
+    for key in unread_history {
+        tx.delete(key)?;
+    }
+    Ok(())
+}
+
+/// Write the certificates the app has beside its own, and where a provider loss stands (Dispatch
+/// spec 12.6).
+fn write_recovery(tx: &mut Tx, backup: &AppBackup, newer: &Newer) -> Result<(), AppError> {
+    // The certificate refused goes with its carried duty event, so a read that
+    // finds it again refuses it with no second event; the store's own, newer in
+    // place, wins.
+    if let Some(hash) = newer.cert_refused.as_ref() {
+        tx.put(key::CERT_REFUSED, hash)?;
+    }
+    if let Some(historical) = &newer.historical {
+        tx.put(writer_certs::REPLACED_CERT, historical.signed())?;
+    }
+    if let Some(generation) = newer.finished_list_upload {
+        tx.put(recovery::lists::FINISHED, &generation)?;
+    }
+    if let Some(saved) = &backup.loss_lists {
+        saved.restore(tx)?;
+    }
+    if let Some(answers) = &backup.loss_answers {
+        tx.put(recovery::keys::LOSS, answers.loss())?;
+    }
+    Ok(())
+}
+
+/// Write the app's state, once the bounds on stored entries, the settled record writes and the
+/// put-back holds that ended have changed it (Dispatch spec 8.2, 12.4).
+async fn write_state(
+    app: &mut App,
+    tx: &mut Tx,
+    backup: &AppBackup,
+    previous: Option<&Reader>,
+    skipped_holds: put_back::SkippedHolds,
+) -> Result<(), AppError> {
+    // Age and capacity selection use the backup's verified observation, never
+    // the restoring device's clock. Selection joins the installation commit.
+    let drops = app.waiting_drops_at(None, backup.taken_service_ms);
+    let change = app.waiting_change(None, None, &drops)?;
+    change.stage(app, tx)?;
+    app.restore_record_settlements(&backup.record_settlements, previous, tx)
+        .await?;
+    app.end_skipped_publications(skipped_holds, previous, tx)
+        .await?;
+    app.write_all(tx).await?;
+    Ok(())
+}
+
+/// Write the kept peers, and the notices owed that the store doesn't hold (Dispatch spec 7,
+/// 12.4 "Notices owed to the protocol"). Those of the put-back holds join the store's here,
+/// since the settlements before may have ended a hold.
+fn write_notices(
+    app: &mut App,
+    tx: &mut Tx,
+    backup: &AppBackup,
+    owed: &mut Owed,
+) -> Result<(), AppError> {
+    backup.peers.install(tx, backup.meta.generation)?;
+    // The host is told what the restore brought back unverified, and what the
+    // backup left out, until it acknowledges (Dispatch spec 7, 12.4): one of the
+    // backup's own writes, so its size is the backup's.
+    let (kept, replies) = backup.peers.unverified_counts();
+    let left_out = backup.peers.left_out();
+    if kept > 0 || replies > 0 || left_out != ListsLeftOut::Nothing {
+        app.keep_duty(
+            tx,
+            events::Duty::ListsUnverified {
+                kept,
+                replies,
+                contributed: false,
+                left_out,
+            },
+        )?;
+    }
+    for notice in &owed.own_notices {
+        app.keep_duty_for(tx, notice.to.clone(), notice.duty.clone())?;
+    }
+    // The waits the restored holds re-offer, once their settlements are restored,
+    // which can end a hold: each joins the store's copy as the backup's do. A hold
+    // of an earlier generation can only end, so its wait isn't told again.
+    let mut protocol_notices = Vec::new();
+    for hold in app
+        .state
+        .put_backs
+        .values()
+        .filter(|h| h.waited && !app.can_only_end(h))
+    {
+        // The protocol's local preparation may have been acknowledged after
+        // this backup, or left behind with a layer. Reoffer the same delete.
+        let notice = events::KeptDuty {
+            to: vec![hold.observation.owner.clone()],
+            duty: events::Duty::PutBackWaits {
+                key: hold.observation.key,
+                delete: hold.observation.delete,
+            },
+        };
+        if !owed.backup_notices.contains(&notice) && !protocol_notices.contains(&notice) {
+            protocol_notices.push(notice);
+        }
+    }
+    for notice in &protocol_notices {
+        notice.check_owners(&app.protocols)?;
+        if !owed.join_held(notice)? {
+            app.keep_duty_for(tx, notice.to.clone(), notice.duty.clone())?;
+        }
+    }
+    for notice in &owed.waiting_notices {
+        app.keep_duty_for(tx, notice.to.clone(), notice.duty.clone())?;
+    }
+    Ok(())
+}
+
+/// Write the messages processed, the first listing owed, the backup's hash and the start of
+/// telling the stored entries again (Dispatch spec 8.2, 12.4).
+fn write_progress(
+    app: &App,
+    tx: &mut Tx,
+    processed: &[([u8; 32], String, Processed)],
+    source: [u8; 32],
+) -> Result<(), AppError> {
+    for (sender, msg_id, record) in processed {
+        feed::processed_writes(tx, sender, msg_id, &record.kind, record.hash, record.at_ms)?;
+    }
+    records::owe_first_listing(tx, &app.protocols)?;
+    // The backup named in the commit that restores it, so the same one restored
+    // again finds it done (Dispatch spec 12.4).
+    tx.put(key::RESTORED_FROM, &pubky_dispatch_core::enc::b64(&source))?;
+    // The entries it brings back are told to the protocol again, in steps after
+    // the restore commits (Dispatch spec 12.4).
+    parked::Retell::start(&app.state, tx)?;
+    Ok(())
+}
+
+/// Write the outbox, and the counterparties held (Dispatch spec 11, 12.4 "The outbox").
+fn write_outbox(
+    app: &mut App,
+    tx: &mut Tx,
+    backup: &AppBackup,
+    owed: &Owed,
+    store: &StoreKeeps,
+) -> Result<(), AppError> {
+    // The give-ups the store restored in place still tells, and those the backup
+    // carries as duty events: such a message isn't delivered or told again.
+    let mut told = owed.carried.given_up.clone();
+    told.extend(
+        backup
+            .duties
+            .iter()
+            .filter_map(|kept| kept.duty.given_up().map(str::to_owned)),
+    );
+    app.reinstall_outbox(
+        backup,
+        &told,
+        &store.outbox,
+        &store.held_messages,
+        &store.restore_held_messages,
+        tx,
+    )?;
+    // One the backup holds too is put back with its outbox.
+    for rest in store
+        .held_counterparties
+        .iter()
+        .filter(|rest| !backup.held_counterparties.contains(rest))
+    {
+        if let Ok(pubky) = pubky_dispatch_core::enc::unb64_array::<32>(rest) {
+            send::put_hold(tx, &pubky)?;
+        }
+    }
+    Ok(())
+}
+
+/// Write the protocols' layers and names, and the record edits held aside with the record's
+/// expiry policies (Dispatch spec 4.2, 12.4).
+fn write_layers_and_edits(
+    app: &mut App,
+    tx: &mut Tx,
+    names: &[String],
+    layer_writes: &[LocalWrite],
+    edits: &Edits,
+) -> Result<(), AppError> {
+    tx.local(layer_writes)?;
+    tx.put(key::PROTOCOLS, &names)?;
+    if !edits.expiries.is_empty() {
+        tx.put(key::RECORD_EXPIRIES, &edits.expiries)?;
+    }
+    // The store is written anew: every held edit goes back, once, and all are
+    // told in one event, in place of what the store told of them before.
+    edits.held.put(tx)?;
+    app.tell_held_record_edits(tx, &edits.held)?;
+    Ok(())
+}
+
+/// Write the deny list gap the protocols are owed, and the counters of the duty events
+/// (Dispatch spec 8.3, 12.4 "Deny list").
+fn write_deny_gap_and_counters(
+    app: &App,
+    tx: &mut Tx,
+    backup: &AppBackup,
+    owed: &Owed,
+) -> Result<(), AppError> {
+    // Each protocol's layer is its state as committed when the backup was taken,
+    // which may lack a deny list change or gap it was owed then: a backup
+    // carries no deny list call and no gap, and the feed doesn't hand again what
+    // the backup's cursor passed. So every restore by an app holding
+    // `lists.read` notes a gap in the deny list's history at the restored
+    // cursor, owed to every protocol, in this commit, and each is told the full
+    // list after the carried calls (Dispatch spec 8.3). The namespace's delete
+    // above takes the `dgap` the store held, so no earlier gap moves it.
+    if app.state.cert.has_permission(Permission::ListsRead) {
+        tx.put(
+            feed::DENY_GAP,
+            &feed::OwedGap {
+                generation: backup.cursor.generation,
+                seq: backup.cursor.seq,
+                to: owed.names.clone(),
+            },
+        )?;
+    }
+    tx.put(key::DUTY_NEXT, &app.state.next_duty)?;
+    tx.put(key::DUTY_EPOCH, &app.state.duty_epoch)?;
+    Ok(())
+}
+
+/// Tell the protocols how much is left behind (Dispatch spec 12.4 "Notices owed to the
+/// protocol").
+fn write_left_behind(
+    app: &mut App,
+    tx: &mut Tx,
+    owed: &Owed,
+    in_place: bool,
+    skipped: u64,
+    edits_left_behind: u64,
+) -> Result<(), AppError> {
+    // What didn't read is left behind, and the protocol told how much.
+    let lost_owed = owed
+        .carried
+        .lost_owed
+        .saturating_add(owed.calls_left_behind)
+        .saturating_add(skipped);
+    // In place the store counts what didn't read in it, which the backup counted
+    // too when it came from that store: the larger count, never both.
+    let lost_duties = if in_place {
+        owed.carried.lost_duties.max(owed.duties_left_behind)
+    } else {
+        owed.carried
+            .lost_duties
+            .saturating_add(owed.duties_left_behind)
+    };
+    if lost_duties > 0 || lost_owed > 0 || edits_left_behind > 0 {
+        app.keep_duty(
+            tx,
+            events::Duty::RestoreLeftBehind {
+                duty_events: lost_duties,
+                owed_calls: lost_owed,
+                record_edits: edits_left_behind,
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// Write the backup's seen marks, and say which are left out ([`clear`] took the store's own).
+fn write_marks(
+    app: &App,
+    tx: &mut Tx,
+    backup: &AppBackup,
+) -> Result<seen_marks::Installed, AppError> {
+    // Last, in the room the rest leaves: the backup's marks, in place of the store's
+    // own, which the namespace's delete above took (Dispatch spec 12.4).
+    let ns = app.ns.clone();
+    let left = seen_marks::write(&ns, tx, &backup.seen_marks)?;
+    Ok(seen_marks::Installed {
+        incomplete: backup.seen_marks_incomplete || !left.is_empty(),
+        left,
+    })
+}
+
+/// What a restore is whose writes are over the sizes (`error`): the backup's own refusal,
+/// unless the backup fits on its own, built onto the empty store of `alone` as its check builds
+/// it. Then what this store holds of an earlier installation beside it is what doesn't fit,
+/// whatever the order of the writes ([`Refusal::CarriedTooLarge`]). `alone` is `None` for a
+/// check, which has an empty store already.
+async fn too_large(
+    error: AppError,
+    alone: Option<(AppEnv, ProtocolSet, AppConfig)>,
+    backup: &AppBackup,
+    naming_part: &KeyBundle,
+    owed: &Owed,
+) -> Result<Restorable, AppError> {
+    let Some((empty, protocols, config)) = alone else {
+        return restore_build_error(error);
+    };
+    // One that fails there for any reason doesn't fit on its own.
+    let mut authenticated = backup.clone();
+    authenticated.naming_part = Some(naming_part.clone());
+    let on_its_own =
+        App::restore_commit(empty, protocols, config, &authenticated, LayerCheck::Full).await;
+    if !matches!(on_its_own, Ok(Restorable::Ready(..))) {
+        return restore_build_error(error);
+    }
+    Ok(Restorable::CarriedTooLarge {
+        duty_events: owed.beside_the_backup(key::DUTY_PREFIX),
+        owed_calls: owed.beside_the_backup(key::OWED_PREFIX),
+    })
 }
