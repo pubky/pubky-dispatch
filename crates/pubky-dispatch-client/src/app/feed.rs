@@ -1150,8 +1150,6 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return Err(Refusal::NotNow("the app isn't registered".into()).into());
         };
-        // A restore or a registration the app has moved no cursor since.
-        let fresh = chain.restore.is_some() && self.state.cursor.at_service == 0;
         let checked = match chain.feed_page(page, after, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
@@ -1195,16 +1193,14 @@ impl App {
             });
         }
         // Items behind a checkpoint never come: a listing is owed, made before any item of
-        // the page. Only an app that has moved no cursor since a restore or a registration
-        // can count one this read made before any item, begun at the checkpoint or later: it
-        // holds no record from before that listing, where another may hold one whose delete
-        // never comes. One that read no page of records covers nothing. The deny list's
-        // history has a gap, which the protocol is told after the listing, with the list read
-        // for it, before anything of the page too (Dispatch spec 8.3, 12.4).
+        // the page. One this read made before any item counts, if none of its pages is from
+        // before the checkpoint and the app held no record as it began: the delete of one it
+        // held may never come. One that read no page of records covers nothing. The deny
+        // list's history has a gap, which the protocol is told after the listing, with the
+        // list read for it, before anything of the page too (Dispatch spec 8.3, 12.4).
         let relist = checked.gap.is_some_and(|(_, checkpoint_seq)| {
             let checkpoint = self.feed_order(self.state.cursor.generation, checkpoint_seq);
-            !fresh
-                || !self.listed_before_items
+            !self.listed_before_items
                 || self
                     .listed_since
                     .is_none_or(|(g, seq)| self.feed_order(g, seq) < checkpoint)
