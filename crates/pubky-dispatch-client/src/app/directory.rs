@@ -1285,10 +1285,12 @@ impl App {
     ///
     /// # Errors
     ///
-    /// [`Refusal::Usage`] for the answer to another ask; a store failure.
+    /// [`Refusal::Usage`] for the answer to another ask; a refusal of an app that is stopped,
+    /// which takes no answer; a store failure.
     pub async fn take_peer_directory(&mut self, answer: PeerAnswer) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
+            self.refuse_when_stopped()?;
             let AskedDirectory {
                 read,
                 authority,
@@ -1309,7 +1311,8 @@ impl App {
     }
 
     /// The certificates in the directory the app holds of `pubky`, each verified with that
-    /// identity's key: empty when it holds none, as one too large to keep. No request is made.
+    /// identity's key: empty when it holds none, as one too large to keep, and for an identity
+    /// seen equivocating (Dispatch spec 4.3). No request is made.
     /// What the directory shows may have changed since: a certificate counts only while the
     /// newest `identity.json` lists its hash ([`IdentityDoc::listed_cert`]).
     ///
@@ -1317,6 +1320,9 @@ impl App {
     ///
     /// A store failure.
     pub async fn peer_certificates(&self, pubky: &[u8; 32]) -> Result<Vec<AppCert>, AppError> {
+        if self.has_equivocated(pubky).await? {
+            return Ok(Vec::new());
+        }
         let held = self.cached_directory(pubky).await?;
         let apps = held.map(|held| held.apps).unwrap_or_default();
         let records = apps

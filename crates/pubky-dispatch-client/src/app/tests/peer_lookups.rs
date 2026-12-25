@@ -11,7 +11,8 @@ use pubky_dispatch_core::http::ErrorCode;
 use super::protocol_api::{BOB_ORIGIN, Pair, config};
 use super::*;
 use crate::app::{
-    DOC_CACHE_MS, DispatchCopy, HomeserverCopy, HomeserverReader, IdentityLookup, Initiator, MayAct,
+    AppError, DOC_CACHE_MS, DispatchCopy, HomeserverCopy, HomeserverReader, IdentityLookup,
+    Initiator, MayAct, Refusal,
 };
 use crate::error::TransportError;
 use crate::testing::Fault;
@@ -162,6 +163,16 @@ impl Lookups {
         log.iter()
             .filter(|r| r.contains(BOB_ORIGIN) && r.ends_with(what))
             .count()
+    }
+
+    /// `app` reads another body of bob's `identity.json` at the version it holds.
+    async fn equivocate(&self, app: &mut App) {
+        let bob = &self.pair().bob;
+        let mut body = bob.body();
+        body.policy.connect_requests.push = !body.policy.connect_requests.push;
+        let other = IdentityDoc::sign(bob.identity().key(), body).unwrap();
+        bob.homeserver().publish(&other).unwrap();
+        assert!(app.identity_of(&self.bob, true).await.is_err());
     }
 
     /// The certificates `app` holds of bob's apps, by App ID and hash.
@@ -501,11 +512,8 @@ async fn test_peer_lookups_homeserver_answer_of_an_earlier_load_is_not_taken() {
     assert_eq!(l.homeserver_reads(), 2);
 }
 
-fn is_usage(refused: &crate::app::AppError) -> bool {
-    matches!(
-        refused,
-        crate::app::AppError::Refused(crate::app::Refusal::Usage(_))
-    )
+fn is_usage(refused: &AppError) -> bool {
+    matches!(refused, AppError::Refused(Refusal::Usage(_)))
 }
 
 /// Bob's directory is asked for once for all who want it, while the app stays free, and shows
@@ -539,11 +547,8 @@ async fn test_peer_lookups_directory_brings_the_certificates() {
 #[tokio::test]
 async fn test_peer_lookups_directory_needs_a_copy_of_the_document() {
     let (l, mut app) = Lookups::new().await;
-    let not_now = |refused: crate::app::AppError| {
-        let refusal = matches!(
-            refused,
-            crate::app::AppError::Refused(crate::app::Refusal::NotNow(_))
-        );
+    let not_now = |refused: AppError| {
+        let refusal = matches!(refused, AppError::Refused(Refusal::NotNow(_)));
         assert!(refusal, "{refused:?}");
     };
     not_now(app.ask_peer_directory(&l.bob).await.unwrap_err());
@@ -552,17 +557,38 @@ async fn test_peer_lookups_directory_needs_a_copy_of_the_document() {
 
     app.identity_of(&l.bob, false).await.unwrap();
     let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
-    // Another body at the version held.
-    let bob = &l.pair().bob;
-    let mut body = bob.body();
-    body.policy.connect_requests.push = !body.policy.connect_requests.push;
-    let other = IdentityDoc::sign(bob.identity().key(), body).unwrap();
-    bob.homeserver().publish(&other).unwrap();
-    assert!(app.identity_of(&l.bob, true).await.is_err());
+    l.equivocate(&mut app).await;
     app.take_peer_directory(answer).await.unwrap();
-    assert!(l.certificates(&app).await.is_empty());
+    assert_eq!(app.cached_directory(&l.bob).await.unwrap(), None);
     not_now(app.ask_peer_directory(&l.bob).await.unwrap_err());
     assert_eq!(l.directory_reads(), 1);
+}
+
+/// The directory held of an identity seen equivocating since shows no certificate: nothing of
+/// that identity counts.
+#[tokio::test]
+async fn test_peer_lookups_directory_of_an_equivocating_identity_shows_no_certificate() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    app.take_peer_directory(answer).await.unwrap();
+    assert_eq!(l.certificates(&app).await.len(), 1);
+    l.equivocate(&mut app).await;
+    assert!(app.cached_directory(&l.bob).await.unwrap().is_some());
+    assert!(l.certificates(&app).await.is_empty());
+}
+
+/// An app stopped while a directory was asked for takes no answer: nothing is written.
+#[tokio::test]
+async fn test_peer_lookups_directory_is_not_taken_by_a_stopped_app() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    app.raise_rollback("sample", "a rule").await.unwrap();
+    let before = super::feed_wait::snapshot(&app, &l.store);
+    let refused = app.take_peer_directory(answer).await;
+    assert_eq!(super::feed_wait::snapshot(&app, &l.store), before);
+    assert_eq!(refused.unwrap_err(), AppError::Refused(Refusal::Stopped));
 }
 
 /// A Dispatch that gives no directory leaves none held, and is asked again by the next call.
