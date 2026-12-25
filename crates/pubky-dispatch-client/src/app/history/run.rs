@@ -282,7 +282,7 @@ impl App {
     }
 
     /// Read the history record from the Dispatch: whether it is another one than the app held.
-    async fn read_again(&mut self, place: &Place) -> Result<bool, AppError> {
+    async fn read_record_again(&mut self, place: &Place) -> Result<bool, AppError> {
         let before = self.history_base(place).await?;
         self.read_record(&place.target).await?;
         Ok(self.history_base(place).await? != before)
@@ -314,7 +314,7 @@ impl App {
             self.stop(run, &place, &error);
         } else if unread.closed || unread.gone {
             // Another app's index may have taken the place of the one just read.
-            if self.read_again(&place).await? {
+            if self.read_record_again(&place).await? {
                 run.roots.clear();
             } else {
                 if !unread.closed {

@@ -408,9 +408,10 @@ impl Inner {
         });
         for (entry_seq, sender, accepted_at) in left {
             let seq = self.next_seq();
+            let entry_id = self.entry_id(entry_seq);
             self.items.push(Item::Unreadable {
                 seq,
-                entry_id: Self::entry_id(entry_seq),
+                entry_id,
                 sender,
                 accepted_at,
                 scripted: false,

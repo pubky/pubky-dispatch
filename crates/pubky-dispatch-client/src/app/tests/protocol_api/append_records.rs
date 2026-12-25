@@ -178,6 +178,116 @@ async fn test_append_records_are_local_during_enumeration_and_read_for_each_time
     .await;
 }
 
+impl Sending {
+    /// Queue another message, whose records let it go. Returns their keys.
+    async fn queue_another(&mut self) -> Vec<String> {
+        let note = OutgoingMessage::new(
+            self.pair.bob.identity().public(),
+            "sample.note",
+            json!({"text":"again"}).as_object().unwrap().clone(),
+        );
+        let signed = self.wallet.sign_message(note).unwrap();
+        let targets = self.gate.targets(signed.msg_id().as_bytes());
+        self.wallet
+            .put_record(&targets[0], &value(&[signed.msg_id()]), vec![])
+            .await
+            .unwrap();
+        self.pair.clock.advance_ms(1);
+        self.wallet.queue_signed(signed).await.unwrap();
+        targets
+            .iter()
+            .map(|target| pubky_dispatch_core::enc::b64(&self.wallet.record_key(target).unwrap()))
+            .collect()
+    }
+}
+
+/// A message refused for its timestamp and held meanwhile, by the host or by its protocol, has
+/// none of its records read, and nothing is noted of a failure.
+#[tokio::test]
+async fn test_append_records_of_a_message_held_since_its_refusal_are_not_read() {
+    for by_protocol in [false, true] {
+        Box::pin(async {
+            let mut setup = Sending::new().await;
+            let id = setup.signed.msg_id().to_owned();
+            let now = pubky_dispatch_core::time::rfc3339(setup.pair.clock.now_ms());
+            setup.pair.bob.dispatch().fail_next(Fault::Error {
+                path: "/inbox".into(),
+                code: ErrorCode::StaleTimestamp,
+                current: json!({ "server_time": now }),
+            });
+            let from = setup.pair.router.log().len();
+            let app = &mut setup.wallet;
+            app.flush_outbox_apart().await.unwrap();
+            let work = app.work_due().remove(0);
+            let mut ask = app.peer_step(&work, None).await.unwrap().unwrap();
+            let answer = loop {
+                let answer = ask.ask().await;
+                let made = requests(&setup.pair, from);
+                if made.last().is_some_and(|line| line == "append") {
+                    break answer;
+                }
+                ask = app.peer_step(&work, Some(answer)).await.unwrap().unwrap();
+            };
+            if by_protocol {
+                *setup.protocol.delivery_check.lock().unwrap() = Some(Arc::new(|_| Ok(false)));
+            } else {
+                assert!(app.hold_message("sample", &id).await.unwrap());
+            }
+            setup.pair.alice.dispatch().fail_next(Fault::Unreachable {
+                path: "/records/".into(),
+                after: 0,
+            });
+            let from = setup.pair.router.log().len();
+            assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+            assert_eq!(setup.pair.router.log().len(), from);
+            let kept = app.delivery(&id).await.unwrap();
+            assert!(
+                matches!(
+                    kept,
+                    Some(Delivery::Queued {
+                        tries: 1,
+                        last_error: None,
+                        ..
+                    })
+                ),
+                "{kept:?}"
+            );
+        })
+        .await;
+    }
+}
+
+/// While the own Dispatch gives no answer at all, no other message of the flush asks it. One
+/// that answers, but can't serve a read for now, is asked for the next message's records.
+#[tokio::test]
+async fn test_append_records_are_read_for_the_next_message_unless_the_dispatch_is_silent() {
+    for silent in [false, true] {
+        Box::pin(async {
+            let mut setup = Sending::new().await;
+            let next = setup.queue_another().await;
+            let path = "/records/".to_owned();
+            setup.pair.alice.dispatch().fail_next(if silent {
+                Fault::Unreachable { path, after: 0 }
+            } else {
+                Fault::Error {
+                    path,
+                    code: ErrorCode::RateLimited,
+                    current: json!(null),
+                }
+            });
+            let from = setup.pair.router.log().len();
+            setup.wallet.flush_outbox().await.unwrap();
+            let mut expected = setup.keys.clone();
+            if !silent {
+                expected.extend(next);
+                expected.push("append".into());
+            }
+            assert_eq!(requests(&setup.pair, from), expected, "silent: {silent}");
+        })
+        .await;
+    }
+}
+
 #[tokio::test]
 async fn test_delivery_view_tracks_the_signed_recovery_cutoff_after_reload() {
     Box::pin(async {
@@ -317,21 +427,22 @@ async fn test_append_records_terminal_replay_decision_survives_a_clock_jump() {
                 .unwrap()
                 .replay_until_ms()
                 .unwrap();
-            if expired {
+            let sampled = expired.then(|| {
                 setup.pair.clock.set_ms(deadline - 1);
                 device.set_ms(deadline - 1);
-                setup.pair.bob.homeserver().slow_reads(
-                    setup.pair.bob.identity().public(),
-                    setup.pair.clock.clone(),
-                    2,
-                );
-            }
+                // The deadline passes between the time the try takes and the records.
+                let (own, clock) = (&setup.pair.alice, setup.pair.clock.clone());
+                super::AfterRequest::of(&setup.pair, own, "GET /feed", move || {
+                    clock.advance_ms(2);
+                })
+            });
             *setup.gate.regress_clock.lock().unwrap() = Some(device);
             let from = setup.pair.router.log().len();
             restored.flush_message(id).await.unwrap();
             assert!(setup.gate.regress_clock.lock().unwrap().is_none());
             assert_eq!(requests(&setup.pair, from), setup.keys, "no inbox POST");
-            if expired {
+            if let Some(sampled) = sampled {
+                assert!(sampled.done());
                 assert!(restored.highest_service_time().unwrap() > deadline);
             }
             assert!(restored.outbox_record(id).await.is_none());
