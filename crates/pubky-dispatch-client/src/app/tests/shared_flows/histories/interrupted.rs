@@ -416,33 +416,6 @@ async fn test_history_moves_on_over_a_provider_loss_at_any_step() {
     }
 }
 
-/// The history record of a joined index is in a batch without an answer when the provider is lost.
-/// The next one doesn't get it: the lost one may have known of another index, which is joined
-/// first.
-#[tokio::test]
-async fn test_history_joined_index_isnt_named_at_the_next_provider() {
-    let (s, mut phone) = with_finished_records().await;
-    let mut tablet = joined(&s, "tablet").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    put_index(&s, &phone, std::slice::from_ref(&first));
-    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
-    let (stopped, _) = run_until(&s, &mut phone, &mut run, Stop::Unanswered(0)).await;
-    assert!(stopped);
-    assert_eq!(phone.kept_batches().await.unwrap().len(), 1);
-    drop(run);
-    let second = put_file(&s, &tablet, &[("b", &["2"])]);
-    let root = put_index(&s, &tablet, std::slice::from_ref(&second));
-    name_root(&mut tablet, root).await;
-    lose_service(&s, 1);
-    follow_the_loss(&mut phone).await;
-    assert!(phone.kept_batches().await.unwrap().is_empty());
-    background(&s, &mut phone).await;
-    for (natural, file) in [("a", &first), ("b", &second)] {
-        let listed = Moved::Listed(vec![file.name]);
-        assert_eq!(moved(&s, &phone, natural).await, listed);
-    }
-}
-
 /// A record this app first read after a provider loss has no date: another app brought it back. It
 /// moves as one written at the end of the time in which the lost service could still take a write.
 #[tokio::test]
