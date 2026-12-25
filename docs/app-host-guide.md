@@ -384,6 +384,9 @@ Keep the local batch ID returned in `AppError::Kept`. Look it up with `kept_batc
 | `KeptBatchDrop::Refused` | A lasting refusal establishes non-application of the batch. Use the code to correct the request or abandon it. With `quota_exceeded` a limit was full when the batch went again. Free room and build the write again if it is still wanted. |
 | `KeptBatchDrop::Unsent` | The client discarded the batch before sending. No remote operation from it ran. Consider a new intent only if it is still allowed. |
 | `KeptBatchDrop::Uncertain` | The earlier send may have succeeded. Examine current records, proofs and claims, and withhold automatic repetitions. |
+| `KeptBatchesLeft::Nothing` | `send_kept_batches` left none behind: each saved batch was answered, or dropped as its event says. |
+| `KeptBatchesLeft::More` | Saved batches are left that the call didn't get to. Call it again. |
+| `KeptBatchesLeft::Unsent` | A saved batch couldn't be sent now, and those behind it wait too. Leave them to the next read or write, which tries again. |
 | `AppEvent::KeptBatchesWaiting` | A read could not send earlier batches yet (including rate-limit backoff), but could continue its feed work. Leave the queue in place, observe any retry interval and read again. |
 | `AppEvent::KeptBatchApplied` | The client established application of a saved batch and committed what it settles. Look up the original ID and use the result. |
 | `AppEvent::KeptBatchSignedAgain` | The client prepared bytes for the new generation under a new wire ID. The local tracking ID stays the same. Wait for settlement there. After loss, this does not establish what happened at the lost service. |
