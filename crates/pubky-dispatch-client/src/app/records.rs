@@ -2161,6 +2161,25 @@ impl App {
         version: RecordVersion,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
+        self.tell_record_owner(key, collection, tx, |protocol, record, context| {
+            protocol.record_lifetime_ended(record, version, context)
+        })?;
+        tx.delete(&seen_key(&key))
+    }
+
+    /// `tell` the protocol of `collection` something of the record at `key`, and add its writes to
+    /// the commit.
+    fn tell_record_owner(
+        &self,
+        key: [u8; 32],
+        collection: &Collection,
+        tx: &mut Tx,
+        tell: impl FnOnce(
+            &dyn super::Protocol,
+            &super::RecordMarkContext<'_>,
+            &super::ReceiveContext<'_>,
+        ) -> Result<Vec<super::LocalWrite>, super::StoreFailure>,
+    ) -> Result<(), AppError> {
         let owner = self
             .protocols
             .of_collection(&collection.name)
@@ -2182,10 +2201,7 @@ impl App {
             tx.pending_local(),
             tx.pending_writes(),
         );
-        let local = owner
-            .protocol
-            .record_lifetime_ended(&record, version, &context)
-            .map_err(AppError::Protocol)?;
+        let local = tell(owner.protocol.as_ref(), &record, &context).map_err(AppError::Protocol)?;
         let bytes = super::local_writes_bytes(&local);
         if bytes > super::MAX_STEP_LOCAL_BYTES {
             return Err(crate::error::StoreError::TooLarge {
@@ -2194,8 +2210,7 @@ impl App {
             }
             .into());
         }
-        tx.local(&super::protocols::qualify(&owner.name, local))?;
-        tx.delete(&seen_key(&key))
+        tx.local(&super::protocols::qualify(&owner.name, local))
     }
 
     /// The keys of the records of `collection` the app holds as deleted, without a copy.
@@ -2210,8 +2225,9 @@ impl App {
             .collect()
     }
 
-    /// Let the copy kept over a delete go ([`SharedRecord::deleted`]): from now on the app is as
-    /// one that joined after the record moved (Dispatch spec 10.4).
+    /// Let what the app keeps of a deleted record go, once a history file accounts for it: from now
+    /// on the app is as one that joined after the record moved (Dispatch spec 10.4). Nothing else
+    /// may, since the protocol is told so ([`super::Protocol::record_let_go`]).
     pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
         let key = copy.key;
         let collection = Collection::new(&copy.collection, copy.policy.clone());
@@ -2227,6 +2243,9 @@ impl App {
             Some(version) => self.end_record_lifetime(key, &collection, version, &mut tx)?,
             None => tx.delete(&seen_key(&key))?,
         }
+        self.tell_record_owner(key, &collection, &mut tx, |protocol, record, context| {
+            protocol.record_let_go(record, context)
+        })?;
         self.set_care(&key, &copy.collection, false, &mut tx)
             .await?;
         // Without its row, only this says that a listing before showed a record that is gone.

@@ -3,6 +3,9 @@
 
 use pubky_dispatch_core::history::IndexUpdate;
 
+use super::moving::{
+    RECORDS, finished_since, held, live_at_dispatch, move_all, with_finished_records,
+};
 use super::*;
 use crate::app::records::{SeenMark, seen_key};
 
@@ -301,5 +304,73 @@ async fn test_history_ends_a_lifetime_only_by_the_delete_that_ended_it() {
         let told = tablet.protocol_get("sample", &key).await.unwrap();
         assert_eq!(told.is_some(), has_lifetimes && !forgotten, "{case}");
         assert_ne!(told, Some(lifetime_version(version)), "{case}");
+    }
+}
+
+/// Which of [`RECORDS`] the protocol keeps something beside in `app`.
+async fn beside(s: &Setup, app: &App) -> Vec<&'static str> {
+    let mut kept = Vec::new();
+    for natural in RECORDS {
+        let key = kept_beside(&app.record_key(&s.target(natural)).unwrap());
+        if app.protocol_get("sample", &key).await.unwrap().is_some() {
+            kept.push(natural);
+        }
+    }
+    kept
+}
+
+/// The error that ends `run`.
+async fn error_of(s: &Setup, app: &mut App, mut run: HistoryRun) -> AppError {
+    loop {
+        let task = match app.next_history_task(&mut run).await {
+            Ok(task) => task.expect("the run ended without an error"),
+            Err(error) => return error,
+        };
+        let answer = task.run(s.w.homeserver.as_ref()).await;
+        if let Err(error) = app.finish_history_task(&mut run, answer).await {
+            return error;
+        }
+    }
+}
+
+/// What the protocol keeps beside a record goes with what the app keeps of it, in one commit: in
+/// the app that moved the record, in one with a copy, and in one that only heard of the delete.
+/// Neither goes by the delete alone, nor where the protocol fails or writes too much.
+#[tokio::test]
+async fn test_history_has_the_protocol_let_go_together_with_the_app() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    let mut tablet = joined(&s, "tablet").await;
+    tablet.list_collection(&items()).await.unwrap();
+    let mut late = joined(&s, "late").await;
+    for app in [&mut phone, &mut tablet, &mut late] {
+        let writes = RECORDS.map(|natural| LocalWrite::Put {
+            key: kept_beside(&app.record_key(&s.target(natural)).unwrap()),
+            value: b"kept".to_vec(),
+        });
+        app.protocol_commit("sample", &writes).await.unwrap();
+    }
+    for app in [&mut phone, &mut tablet, &mut late] {
+        app.receive(None).await.unwrap();
+        for fails in [
+            &s.protocol.observation_unavailable,
+            &s.protocol.large_receipt,
+        ] {
+            fails.store(true, SeqCst);
+            let run = HistoryRun::moving(finished_since(&s, app, 0).await);
+            let error = error_of(&s, app, run).await;
+            fails.store(false, SeqCst);
+            assert!(
+                matches!(error, AppError::Protocol(_) | AppError::Store(_)),
+                "{error:?}"
+            );
+            assert_eq!(beside(&s, app).await, RECORDS);
+            assert!(!live_at_dispatch(&s, app, "r0"));
+            assert!(held(&s, app, "r0").await.is_some());
+        }
+        move_all(&s, app).await;
+        assert_eq!(beside(&s, app).await, RECORDS[8..]);
+        for natural in &RECORDS[..8] {
+            assert_eq!(held(&s, app, natural).await, None, "{natural}");
+        }
     }
 }

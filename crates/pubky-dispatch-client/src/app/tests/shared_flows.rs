@@ -117,6 +117,11 @@ pub(crate) fn ids(bytes: Option<&[u8]>) -> Vec<String> {
         .collect()
 }
 
+/// The key of what [`ItemsProtocol`] keeps beside the record at `key` until that is let go.
+fn kept_beside(key: &[u8; 32]) -> Vec<u8> {
+    [b"beside/".as_slice(), key].concat()
+}
+
 impl Protocol for ItemsProtocol {
     fn name(&self) -> String {
         "sample".into()
@@ -372,6 +377,28 @@ impl Protocol for ItemsProtocol {
             key: record.key.to_vec(),
             value,
         }])
+    }
+
+    fn record_let_go(
+        &self,
+        record: &crate::app::RecordMarkContext<'_>,
+        cx: &crate::app::ReceiveContext<'_>,
+    ) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let key = kept_beside(&record.key);
+        let Some(mut value) = cx.local_get(&key).unwrap() else {
+            return Ok(Vec::new());
+        };
+        if self.observation_unavailable.load(SeqCst) {
+            return Err(crate::app::StoreFailure::unavailable(
+                crate::error::StoreError::Unavailable,
+            ));
+        }
+        if self.large_receipt.load(SeqCst) {
+            value.resize(crate::app::MAX_STEP_LOCAL_BYTES + 1, 0);
+            return Ok(vec![LocalWrite::Put { key, value }]);
+        }
+        Ok(vec![LocalWrite::Delete { key }])
     }
 
     fn record_seen(&self, _: &str, seen: Option<&[u8]>, value: Option<&[u8]>) -> Option<Vec<u8>> {
