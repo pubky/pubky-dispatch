@@ -648,40 +648,154 @@ async fn test_lanes_late_directory_answer_shows_an_equivocation() {
     }
 }
 
-/// A directory asked for before an append's answer showed a newer one is taken after it: the
-/// next send still reads the newer one (Dispatch spec 8.1), here to find that the app takes no
-/// such message any more, which no answer to an append says.
+/// A directory asked for before an append's answer showed a newer one is taken after it. An
+/// older one isn't kept: the next send reads the newer one (Dispatch spec 8.1), here to find that
+/// the app takes no such message any more, which no answer to an append says. The newer one itself
+/// is kept. Who asks once the app knows of the newer one gets no answer to the earlier ask.
 #[tokio::test]
 async fn test_lanes_directory_answer_older_than_one_shown_since_is_not_kept() {
+    for older in [true, false] {
+        let s = Setup::new(false);
+        let (mut app, latent) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let mut ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_outbox().await.unwrap();
+        let ask = app.ask_peer_directory(&carol.pubky).await.unwrap();
+        carol.silence(&latent, "directory");
+        let mut out = ask.clone().ask().boxed();
+        assert!((&mut out).now_or_never().is_none());
+        carol.answer(&latent);
+        let mut answer = None;
+        if older {
+            answer = Some((&mut out).await);
+        }
+        let version = {
+            let now = s.w.clock.now_ms();
+            let mut dispatch = carol.dispatch.lock();
+            let shop = &mut dispatch.apps[0];
+            let body = AppRecordBody::new(&shop.cert, Vec::new(), now);
+            let record = AppRecord::sign(&shop.keys, body).unwrap();
+            shop.record = record.signed().clone();
+            dispatch.directory_version += 1;
+            dispatch.directory_version
+        };
+        ids.extend(queue_to(&s, &mut app, &[carol.pubky]).await);
+        app.flush_outbox().await.unwrap();
+        assert_eq!(carol.dispatch.received(), ids);
+        assert!(app.ask_peer_directory(&carol.pubky).await.unwrap() != ask);
+        if !older {
+            answer = Some(out.await);
+        }
+        assert_eq!(carol.asked("GET directory"), 2);
+
+        app.take_peer_directory(answer.unwrap()).await.unwrap();
+        let held = app.cached_directory(&carol.pubky).await.unwrap().unwrap();
+        assert_eq!(held.stale, older);
+        let last = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_outbox().await.unwrap();
+        assert_eq!(carol.dispatch.received(), ids);
+        assert_eq!(tries(&app, &last).await, [1]);
+        assert_eq!(carol.asked("GET directory"), 3);
+        let held = app.cached_directory(&carol.pubky).await.unwrap().unwrap();
+        assert_eq!((held.directory_version, held.stale), (version, false));
+    }
+}
+
+/// An answer that isn't kept takes nothing from a read asked for later. So a send and an ask that
+/// read the directory by turns, the earlier read dropped each time, end with a directory, and
+/// the message goes.
+#[tokio::test]
+async fn test_lanes_directory_answer_not_kept_drops_no_later_read() {
+    for send_first in [true, false] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        app.know(&carol.pubky).await;
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        let mut dropped = None;
+        if !send_first {
+            dropped = Some(directory_of(&mut app, &carol).await);
+            app.forget_directory(&carol.pubky).await.unwrap();
+        }
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, 1).await;
+        let read = ask.ask().await;
+        match dropped {
+            Some(answer) => app.take_peer_directory(answer).await.unwrap(),
+            None => app.forget_directory(&carol.pubky).await.unwrap(),
+        }
+        assert_eq!(app.cached_directory(&carol.pubky).await.unwrap(), None);
+        let asked = directory_of(&mut app, &carol).await;
+        let next = app.peer_step(&work, Some(read)).await.unwrap();
+        let mut next = next.expect("the send goes on");
+        let held = app.cached_directory(&carol.pubky).await.unwrap();
+        assert_eq!(held.is_none(), send_first);
+        if send_first {
+            // The send reads it again, and the answer to the ask comes first.
+            let read = next.ask().await;
+            app.take_peer_directory(asked).await.unwrap();
+            let held = app.cached_directory(&carol.pubky).await.unwrap();
+            assert!(held.is_some_and(|held| !held.stale));
+            next = app.peer_step(&work, Some(read)).await.unwrap().unwrap();
+        } else {
+            app.take_peer_directory(asked).await.unwrap();
+        }
+        finish(&mut app, &work, next).await;
+        assert_eq!(carol.dispatch.received(), ids, "{send_first}");
+        assert_eq!(carol.asked("GET directory"), 3, "{send_first}");
+        assert_eq!(carol.asked("POST inbox"), 1, "{send_first}");
+    }
+}
+
+/// A later read whose answer turns out to be older than what an earlier one showed isn't kept:
+/// its receive key was replaced since. The next send reads the directory again and reaches the
+/// app.
+#[tokio::test]
+async fn test_lanes_later_read_older_than_a_directory_shown_is_not_kept() {
+    let s = Setup::new(false);
+    let (mut app, latent) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    app.know(&carol.pubky).await;
+    let ask = app.ask_peer_directory(&carol.pubky).await.unwrap();
+    carol.silence(&latent, "directory");
+    let mut slow = ask.ask().boxed();
+    assert!((&mut slow).now_or_never().is_none());
+    carol.answer(&latent);
+    app.forget_directory(&carol.pubky).await.unwrap();
+    let later = directory_of(&mut app, &carol).await;
+    carol.dispatch.rotate(0).unwrap();
+    app.take_peer_directory(slow.await).await.unwrap();
+    app.take_peer_directory(later).await.unwrap();
+    assert_eq!(app.cached_directory(&carol.pubky).await.unwrap(), None);
+    assert_eq!(highest_seen(&app).await, [1]);
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_outbox().await.unwrap();
+    assert_eq!(carol.dispatch.received(), ids);
+    assert_eq!(carol.asked("GET directory"), 3);
+}
+
+/// What an answer says of the own `identity.json` its Dispatch holds counts, though the
+/// directory isn't kept: a Dispatch that went back to none is given it before the next message
+/// (Dispatch spec 6.1).
+#[tokio::test]
+async fn test_lanes_directory_answer_not_kept_shows_the_own_document_is_missing() {
     let s = Setup::new(false);
     let (mut app, _) = latent_app(&s).await;
     let carol = Contact::new(&s, "carol");
     let mut ids = queue_to(&s, &mut app, &[carol.pubky]).await;
     app.flush_outbox().await.unwrap();
-    let older = directory_of(&mut app, &carol).await;
-    let version = {
-        let now = s.w.clock.now_ms();
-        let mut dispatch = carol.dispatch.lock();
-        let shop = &mut dispatch.apps[0];
-        let body = AppRecordBody::new(&shop.cert, Vec::new(), now);
-        let record = AppRecord::sign(&shop.keys, body).unwrap();
-        shop.record = record.signed().clone();
-        dispatch.directory_version += 1;
-        dispatch.directory_version
-    };
+    let earlier = directory_of(&mut app, &carol).await;
+    carol.dispatch.lock().peers.clear();
+    let later = directory_of(&mut app, &carol).await;
+    app.take_peer_directory(earlier).await.unwrap();
+    let kept = app.cached_directory(&carol.pubky).await.unwrap();
+    app.take_peer_directory(later).await.unwrap();
+    assert_eq!(app.cached_directory(&carol.pubky).await.unwrap(), kept);
     ids.extend(queue_to(&s, &mut app, &[carol.pubky]).await);
     app.flush_outbox().await.unwrap();
     assert_eq!(carol.dispatch.received(), ids);
-    assert_eq!(carol.asked("GET directory"), 2);
-
-    app.take_peer_directory(older).await.unwrap();
-    let last = queue_to(&s, &mut app, &[carol.pubky]).await;
-    app.flush_outbox().await.unwrap();
-    assert_eq!(carol.dispatch.received(), ids);
-    assert_eq!(tries(&app, &last).await, [1]);
-    assert_eq!(carol.asked("GET directory"), 3);
-    let held = app.cached_directory(&carol.pubky).await.unwrap().unwrap();
-    assert_eq!((held.directory_version, held.stale), (version, false));
+    assert_eq!(carol.asked("PUT peers"), 2);
+    assert_eq!(carol.asked("POST inbox"), 2, "none is refused for it");
 }
 
 /// The answer to an earlier ask doesn't replace the directory a send read since. One that shows
@@ -757,6 +871,63 @@ async fn test_lanes_receive_key_shown_by_a_directory_counts_as_seen() {
         assert_eq!(carol.dispatch.received(), ids);
         assert_eq!(carol.asked("POST inbox"), 1);
     }
+}
+
+/// The certificates the app gives of a contact are those the newest `identity.json` it holds
+/// lists. One that was renewed since the directory was read isn't among them, though its renewal
+/// is still open, and the new one is once the directory is read again. The directory held for
+/// the next send stays as it was.
+#[tokio::test]
+async fn test_lanes_certificate_of_a_contact_counts_while_it_is_listed() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    app.know(&carol.pubky).await;
+    let answer = directory_of(&mut app, &carol).await;
+    app.take_peer_directory(answer).await.unwrap();
+    let earlier = carol.dispatch.apps()[0].cert.clone();
+    let certs = app.peer_certificates(&carol.pubky).await.unwrap();
+    assert_eq!(certs, std::slice::from_ref(&earlier));
+
+    s.w.clock.advance_ms(1_000);
+    let spec = AppSpec::new(&["sample-a"]);
+    let renewed = carol.dispatch.renew(0, &spec).unwrap();
+    let held = app.cached_directory(&carol.pubky).await.unwrap();
+    // Until the app reads the newer document, the earlier one is what it knows.
+    let certs = app.peer_certificates(&carol.pubky).await.unwrap();
+    assert_eq!(certs, std::slice::from_ref(&earlier));
+    app.know(&carol.pubky).await;
+    let doc = s.w.homeserver.identity_doc(&carol.pubky).unwrap();
+    assert!(doc.current_now(&earlier.app_id(), &earlier.hash()));
+    let certs = app.peer_certificates(&carol.pubky).await.unwrap();
+    assert!(certs.is_empty(), "{certs:?}");
+    assert_eq!(app.cached_directory(&carol.pubky).await.unwrap(), held);
+
+    let answer = directory_of(&mut app, &carol).await;
+    app.take_peer_directory(answer).await.unwrap();
+    let certs = app.peer_certificates(&carol.pubky).await.unwrap();
+    assert_eq!(certs, [renewed]);
+}
+
+/// A contact may list an app with the signing key of this app, and so with its App ID: that app's
+/// receive key counts as seen like any other.
+#[tokio::test]
+async fn test_lanes_receive_key_of_an_app_with_the_own_app_id_counts_as_seen() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let spec = AppSpec::new(&["sample-a"]);
+    let keys = app_keys("wallet");
+    let same = carol
+        .dispatch
+        .add_app_of(keys, "same", &spec, &["sample.note"], true)
+        .unwrap();
+    assert_eq!(same, app.app_id());
+    carol.dispatch.rotate(1).unwrap();
+    app.know(&carol.pubky).await;
+    let answer = directory_of(&mut app, &carol).await;
+    app.take_peer_directory(answer).await.unwrap();
+    assert_eq!(highest_seen(&app).await, [1]);
 }
 
 /// The receive key of an app whose certificate the contact's `identity.json` doesn't list
@@ -840,6 +1011,51 @@ async fn test_lanes_contact_that_moves_at_each_read_ends_its_lane() {
             app.flush_outbox().await.unwrap();
         }
         assert_eq!(carol.dispatch.received(), ids[..2], "{moves}");
+    }
+}
+
+/// A directory that isn't kept, as it was dropped while it was read, counts as read: it is read
+/// again once a flush, also where it named a newer document. The messages then keep their
+/// places until the next flush, as those to a contact out of reach.
+#[tokio::test]
+async fn test_lanes_directory_not_kept_is_read_again_once() {
+    for moves in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let restless = Arc::new(Restless {
+            dispatch: Arc::clone(&carol.dispatch),
+            left: AtomicUsize::new(if moves { 20 } else { 0 }),
+        });
+        let transport = Arc::clone(&restless) as Arc<dyn Transport>;
+        s.router.add("https://carol.example", transport);
+        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+        let mut next = Some(ask);
+        while let Some(ask) = next {
+            let read = carol.asked("GET directory");
+            let answer = ask.ask().await;
+            assert!(
+                carol.asked("GET directory") <= 2,
+                "{moves}: read a third time"
+            );
+            // The second one, which names a newer document still, isn't kept for that alone.
+            if carol.asked("GET directory") > read && !(moves && read == 1) {
+                app.forget_directory(&carol.pubky).await.unwrap();
+            }
+            next = app.peer_step(&work, Some(answer)).await.unwrap();
+        }
+        assert_eq!(carol.asked("GET directory"), 2, "{moves}");
+        assert_eq!(carol.asked("POST inbox"), 0);
+        assert_eq!(tries(&app, &ids).await, [1, 1]);
+        for id in &ids {
+            let owed = app.outbox_delivery(id).await.unwrap().unwrap();
+            assert!(owed.unreached, "{owed:?}");
+        }
+        restless.left.store(0, Ordering::SeqCst);
+        app.flush_outbox().await.unwrap();
+        assert_eq!(carol.dispatch.received(), ids, "{moves}");
     }
 }
 

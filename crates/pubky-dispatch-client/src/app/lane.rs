@@ -162,7 +162,7 @@ pub(super) struct Lane {
     /// message.
     pub(super) silent: Option<String>,
     /// Its `identity.json` was read again after an answer that puts the copy held in doubt, or
-    /// its directory after one that isn't of that copy: once a lane.
+    /// its directory after one that isn't of that copy or wasn't kept: once a lane.
     pub(super) reread: bool,
 }
 
@@ -566,10 +566,9 @@ impl App {
                 }
             }
             Came::Directory(read) => {
-                // Without one, the try reads it again.
                 let directory = self.take_directory_read(&lane.to, *read).await?;
                 if let Some(trying) = &mut lane.trying {
-                    trying.directory = directory.map(Box::new);
+                    trying.directory_came(directory);
                 }
             }
             Came::Appended(result) => {

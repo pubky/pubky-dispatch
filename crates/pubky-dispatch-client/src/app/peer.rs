@@ -220,6 +220,15 @@ struct OpenAsk {
     polled_ms: Arc<OnceLock<u64>>,
 }
 
+/// A read of a directory that is out.
+struct OpenDirectory {
+    of: [u8; 32],
+    mark: Weak<()>,
+    /// The newest version of that directory another answer showed since: one older than that isn't
+    /// kept.
+    shown: u64,
+}
+
 /// One read of a file on a counterparty's Homeserver ([`App::ask_file`]), as served: nothing
 /// of it was checked.
 #[derive(Clone, Debug)]
@@ -365,9 +374,9 @@ pub(super) struct PeerRequests {
     met: BTreeMap<u64, u64>,
     /// The last request of each kind made of each counterparty.
     open: HashMap<([u8; 32], Asked), OpenAsk>,
-    /// The reads of counterparties' directories that are out, each by its mark, as long as the app
-    /// learnt nothing else of that directory.
-    directory_reads: Vec<([u8; 32], Weak<()>)>,
+    /// The reads of counterparties' directories that are out, as long as the app learnt nothing
+    /// else of that directory.
+    directory_reads: Vec<OpenDirectory>,
     /// Marks the requests this app value made.
     pub(super) load: Arc<()>,
     /// How each counterparty's last read ended, for as long as its copy counts, or a sender
@@ -506,22 +515,42 @@ impl PeerRequests {
     pub(super) fn directory_read(&mut self, pubky: &[u8; 32]) -> Arc<()> {
         let mark = Arc::new(());
         let reads = &mut self.directory_reads;
-        reads.retain(|(_, read)| read.strong_count() > 0);
-        reads.push((*pubky, Arc::downgrade(&mark)));
+        reads.retain(|read| read.mark.strong_count() > 0);
+        reads.push(OpenDirectory {
+            of: *pubky,
+            mark: Arc::downgrade(&mark),
+            shown: 0,
+        });
         mark
     }
 
-    /// Whether the app learnt nothing else of the directory since the read `mark` stands for was
-    /// asked for, so there is none newer than what it brought.
-    pub(super) fn shows_newest(&self, mark: &Arc<()>) -> bool {
+    /// Whether the directory at `version`, which the read `mark` stands for brought, is the newest
+    /// the app knows of: it learnt nothing else of that directory since the read was asked for,
+    /// and no answer showed a newer one.
+    pub(super) fn shows_newest(&self, mark: &Arc<()>, version: u64) -> bool {
         let mut reads = self.directory_reads.iter();
-        reads.any(|(_, read)| std::ptr::eq(read.as_ptr(), Arc::as_ptr(mark)))
+        reads.any(|read| {
+            std::ptr::eq(read.mark.as_ptr(), Arc::as_ptr(mark)) && version >= read.shown
+        })
     }
 
-    /// The app learnt of `pubky`'s directory: what a read that is still out brings may be older.
-    /// No later ask shares it.
+    /// An answer showed `pubky`'s directory at `version`.
+    pub(super) fn directory_shown(&mut self, pubky: &[u8; 32], version: u64) {
+        let reads = self.directory_reads.iter_mut();
+        for read in reads.filter(|read| read.of == *pubky) {
+            read.shown = read.shown.max(version);
+        }
+    }
+
+    /// The app learnt of `pubky`'s directory: what a read that is still out brings may be older,
+    /// whatever its version.
     pub(super) fn directory_learnt(&mut self, pubky: &[u8; 32]) {
-        self.directory_reads.retain(|(of, _)| of != pubky);
+        self.directory_reads.retain(|read| read.of != *pubky);
+        self.ask_directory_anew(pubky);
+    }
+
+    /// Share no request for `pubky`'s directory that is out with a later ask.
+    pub(super) fn ask_directory_anew(&mut self, pubky: &[u8; 32]) {
         let open = &mut self.open;
         open.retain(|(of, asked), _| of != pubky || !matches!(asked, Asked::Directory(..)));
     }

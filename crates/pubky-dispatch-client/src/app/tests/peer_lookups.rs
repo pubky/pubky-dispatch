@@ -670,7 +670,7 @@ async fn test_peer_lookups_directory_is_no_answer_to_a_lookup() {
 }
 
 /// A directory dropped while an ask for it is out is read again: the answer to that ask isn't
-/// kept, and a later ask is another request.
+/// kept, and a later ask is another request, whose answer is.
 #[tokio::test]
 async fn test_peer_lookups_directory_asked_for_before_it_was_dropped_is_not_kept() {
     let (l, mut app) = Lookups::new().await;
@@ -681,4 +681,6 @@ async fn test_peer_lookups_directory_asked_for_before_it_was_dropped_is_not_kept
     assert!(later != earlier);
     app.take_peer_directory(earlier.ask().await).await.unwrap();
     assert!(l.certificates(&app).await.is_empty());
+    app.take_peer_directory(later.ask().await).await.unwrap();
+    assert_eq!(l.certificates(&app).await.len(), 1);
 }

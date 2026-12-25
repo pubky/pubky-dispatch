@@ -1218,10 +1218,11 @@ impl App {
 
     /// Take a directory read without the app, for a send or by itself. It is kept unless the app
     /// learnt of that directory otherwise since the read was asked for: by another read, by
-    /// `409 stale_key`, by the answer to an append that showed a newer one, or because it was
-    /// dropped ([`App::forget_directory`]). The answer may be older than that, so only what it
-    /// shows by itself counts then: the copy of `identity.json` in it (Dispatch spec 4.3), the
-    /// numbers of its receive keys, and its version (Dispatch spec 8.1).
+    /// `409 stale_key`, by an answer that showed a newer one than this, or because it was dropped
+    /// ([`App::forget_directory`]). Only what the answer shows by itself counts then: the copy of
+    /// `identity.json` in it (Dispatch spec 4.3), which own one the Dispatch holds (Dispatch spec
+    /// 6.1), the numbers of its receive keys, and its version (Dispatch spec 8.1). A read asked
+    /// for later isn't affected, unless it turns out to be older than that.
     ///
     /// Returns the directory to send by, `None` when it is to be read again.
     pub(super) async fn take_directory_read(
@@ -1230,23 +1231,36 @@ impl App {
         read: DirectoryRead,
     ) -> Result<Option<CachedDirectory>, AppError> {
         let directory = read.result?;
-        if self.peer_requests.shows_newest(&read.mark) {
+        let version = directory.directory_version;
+        if self.peer_requests.shows_newest(&read.mark, version) {
             let kept = self
                 .keep_read_directory(pubky, &read.doc, read.began_ms, directory)
                 .await?;
             return Ok(Some(kept));
         }
-        let copy = directory.identity.clone();
-        let newest = self
-            .take_peer_copy(pubky, copy, CopySource::Directory)
-            .await?;
+        let newest = self.see_documents(pubky, &directory).await?;
         let mut tx = self.tx()?;
         self.see_receive_keys(pubky, &newest, &directory, &mut tx)
             .await?;
         self.commit(tx).await?;
-        self.see_directory_version(pubky, directory.directory_version)
-            .await?;
+        self.see_directory_version(pubky, version).await?;
         self.usable_directory(pubky, &newest).await
+    }
+
+    /// Take the copy of `identity.json` a counterparty's directory brought (Dispatch spec 4.3),
+    /// and which own one its Dispatch holds (Dispatch spec 6.1). Returns the newest copy held.
+    async fn see_documents(
+        &mut self,
+        pubky: &[u8; 32],
+        directory: &Directory,
+    ) -> Result<IdentityDoc, AppError> {
+        let copy = directory.identity.clone();
+        let held = self
+            .take_peer_copy(pubky, copy, CopySource::Directory)
+            .await?;
+        self.note_known_version(pubky, directory.known_version)
+            .await?;
+        Ok(held)
     }
 
     /// The read of `pubky`'s directory at the Dispatch the copy held of its `identity.json`
@@ -1337,11 +1351,18 @@ impl App {
         .await
     }
 
-    /// The certificates in the directory the app holds of `pubky`, each verified with that
-    /// identity's key: empty when it holds none, as one too large to keep, and for an identity
-    /// seen equivocating (Dispatch spec 4.3). No request is made.
-    /// What the directory shows may have changed since: a certificate counts only while the
-    /// newest `identity.json` lists its hash ([`IdentityDoc::listed_cert`]).
+    /// The certificates of `pubky`'s current apps, as far as the app holds them: those in the
+    /// directory it holds, each verified with that identity's key, whose hash the newest copy held
+    /// of `identity.json` lists ([`IdentityDoc::listed_cert`]). Where the certificate of an
+    /// app it lists is missing here, another read of the directory may bring it
+    /// ([`App::ask_peer_directory`]). No request is made.
+    ///
+    /// A certificate that a renewal replaced isn't returned, though the app's messages under it
+    /// still count while the renewal is open: what the app may do from now on is what the listed
+    /// one says. One that expired is, for as long as it is listed: it names its own expiry.
+    ///
+    /// Empty when the app holds no directory, as one too large to keep, or no copy of
+    /// `identity.json`, and for an identity seen equivocating (Dispatch spec 4.3).
     ///
     /// # Errors
     ///
@@ -1350,12 +1371,18 @@ impl App {
         if self.has_equivocated(pubky).await? {
             return Ok(Vec::new());
         }
+        let Some((doc, _)) = identity::held_copy(&self.reader(), pubky).await? else {
+            return Ok(Vec::new());
+        };
         let held = self.cached_directory(pubky).await?;
         let apps = held.map(|held| held.apps).unwrap_or_default();
         let records = apps
             .iter()
             .filter_map(|app| AppRecord::verify(&app.record, pubky).ok());
-        Ok(records.map(|record| record.cert().clone()).collect())
+        let certs = records.map(|record| record.cert().clone());
+        Ok(certs
+            .filter(|cert| doc.listed_cert(&cert.app_id()) == Some(cert.hash()))
+            .collect())
     }
 
     /// The directory of `pubky` read again, while the app waits.
@@ -1420,13 +1447,7 @@ impl App {
             if directory.identity.version() > newest.version() {
                 newest = directory.identity.clone();
             }
-            let copy = directory.identity.clone();
-            let held = self
-                .take_peer_copy(pubky, copy, CopySource::Directory)
-                .await?;
-            self.note_known_version(pubky, directory.known_version)
-                .await?;
-            held
+            self.see_documents(pubky, &directory).await?
         };
         let cached = CachedDirectory {
             origin: doc.inbox().url.clone(),
@@ -1517,16 +1538,20 @@ impl App {
         .await
     }
 
-    /// An answer of `pubky`'s Dispatch shows its directory at `version`: unless the one held is as
-    /// new, it is read again before the next send (Dispatch spec 8.1).
+    /// An answer of `pubky`'s Dispatch shows its directory at `version`: an older one held is read
+    /// again before the next send (Dispatch spec 8.1), and one that a read still out brings isn't
+    /// kept.
     pub(super) async fn see_directory_version(
         &mut self,
         pubky: &[u8; 32],
         version: u64,
     ) -> Result<(), AppError> {
-        let held = self.cached_directory(pubky).await?;
-        if held.is_none_or(|held| version > held.directory_version) {
-            self.mark_directory_stale(pubky).await?;
+        self.peer_requests.directory_shown(pubky, version);
+        if let Some(held) = self.cached_directory(pubky).await?
+            && version > held.directory_version
+        {
+            self.peer_requests.ask_directory_anew(pubky);
+            self.keep_as_stale(pubky, held).await?;
         }
         Ok(())
     }
@@ -1535,13 +1560,21 @@ impl App {
     /// read of it comes until then.
     pub(crate) async fn mark_directory_stale(&mut self, pubky: &[u8; 32]) -> Result<(), AppError> {
         self.peer_requests.directory_learnt(pubky);
-        if let Some(mut cached) = self.cached_directory(pubky).await? {
-            cached.stale = true;
-            let mut tx = self.tx()?;
-            keep_directory(&mut tx, pubky, &cached)?;
-            self.commit(tx).await?;
+        match self.cached_directory(pubky).await? {
+            Some(held) => self.keep_as_stale(pubky, held).await,
+            None => Ok(()),
         }
-        Ok(())
+    }
+
+    async fn keep_as_stale(
+        &mut self,
+        pubky: &[u8; 32],
+        mut held: CachedDirectory,
+    ) -> Result<(), AppError> {
+        held.stale = true;
+        let mut tx = self.tx()?;
+        keep_directory(&mut tx, pubky, &held)?;
+        self.commit(tx).await
     }
 
     /// The apps of `pubky` a message of `kind` would go to now (Dispatch spec 8.1), reading
@@ -1713,12 +1746,15 @@ impl App {
         tx: &mut Tx,
     ) -> Result<HashMap<String, u64>, AppError> {
         let now = self.now();
+        let own = *pubky == self.state.meta.identity;
         let mut floors = HashMap::new();
         for app in &directory.apps {
             let Some(key) = &app.receive_key else {
                 continue;
             };
-            if app.app_id != self.state.meta.app_id && is_current(&app.record, doc, now) {
+            // Another identity may list an app with this app's signing key, and so its App ID.
+            let me = own && app.app_id == self.state.meta.app_id;
+            if !me && is_current(&app.record, doc, now) {
                 self.check_receive_key(pubky, &app.record, key.signed(), &mut floors, tx)
                     .await?;
             }
