@@ -10,22 +10,24 @@ use std::sync::Arc;
 use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::keys::ScopeKeys;
 use pubky_dispatch_core::records::{
-    AppCert, AppRecord, CLOCK_TOLERANCE_MS, IdentityDoc, ReceiveKeyBody, ReceiveKeyRecord,
+    AppCert, AppRecord, CLOCK_TOLERANCE_MS, IdentityDoc, KeyBundle, ReceiveKeyBody,
+    ReceiveKeyRecord,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::chain::ChainView;
 use super::state::{
-    BundleState, HeldKey, JoinStep, Meta, Reader, RestorePending, RestoreState, Tx, key,
+    BundleState, Cursor, HeldKey, JoinStep, Meta, Reader, RestorePending, RestoreState, Tx, key,
 };
 use super::{
     App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, AppParts, AppState, BeyondCursor,
-    FIRST_DUTY, FIRST_STORED_ID, ListsLeftOut, LocalView, MadeBy, ProtocolSet, Refusal,
-    RestoreContext, context, corrupt, deletion, display, events, feed, health, held_cursor,
-    history, identity, next_stored_id, own_record, parked, protocols, provider, put_back,
-    record_members, records, recovery, seen_marks, send, state, unverified, writer_certs,
+    FIRST_DUTY, FIRST_STORED_ID, ListsLeftOut, LocalView, MadeBy, ProtocolLayer, ProtocolSet,
+    Refusal, RestoreContext, context, corrupt, deletion, display, events, feed, health,
+    held_cursor, history, identity, next_stored_id, own_record, parked, protocols, provider,
+    put_back, record_members, records, recovery, seen_marks, send, state, unverified, writer_certs,
 };
+use crate::clock::Clock;
 use crate::error::StoreError;
 use crate::store::{StoreHandle, client_namespace};
 
@@ -757,114 +759,7 @@ impl App {
                 .installs()
                 .then(|| (on_empty_store(&env), protocols.clone(), config.clone()));
             let meta = backup.meta.clone();
-            let invalid = |why: &str| AppError::InvalidData(format!("the backup: {why}"));
-            let cert = AppCert::verify(&backup.cert, &meta.identity)
-                .map_err(|_| invalid("its certificate doesn't verify"))?;
-            if cert.app_id() != meta.app_id
-                || cert.signing_key() != backup.keys.signing_public()
-                || cert.bundle_key() != backup.keys.bundle_public()
-            {
-                return Err(invalid("its certificate isn't its keys'"));
-            }
-            let backup_historical = match &backup.cert_evidence {
-                Some(signed) => {
-                    let historical = AppCert::verify(signed, &meta.identity)
-                        .map_err(|_| invalid("its historical certificate doesn't verify"))?;
-                    if historical.app_id() != meta.app_id
-                        || historical.signing_key() != backup.keys.signing_public()
-                        || historical.bundle_key() != backup.keys.bundle_public()
-                        || !historical.has_permission(Permission::ClaimsWrite)
-                    {
-                        return Err(invalid(
-                            "its historical certificate isn't its keys' claims.write certificate",
-                        ));
-                    }
-                    Some(historical)
-                }
-                None => None,
-            };
-            let mut carried_ids = BTreeSet::new();
-            for item in &backup.outbox {
-                if !carried_ids.insert(item.msg_id()) || !item.is_own(&meta, &cert) {
-                    return Err(invalid(
-                        "its outbox identity or signed message is inconsistent",
-                    ));
-                }
-                if !item.has_valid_deadline() {
-                    return Err(invalid(
-                        "its attempted outbox item is missing a replay deadline",
-                    ));
-                }
-            }
-            let mut omitted_ids = BTreeSet::new();
-            for (msg_id, _) in &backup.outbox_left_out {
-                if carried_ids.contains(msg_id.as_str()) || !omitted_ids.insert(msg_id) {
-                    return Err(invalid(
-                        "its outbox identities are both carried and omitted or repeated",
-                    ));
-                }
-            }
-            // Each duty it carries is one a backup carries, for owners named once each, and a
-            // message it gives up isn't one it left out, which the restore tells instead. A
-            // give-up told twice is no fault: delivery is at least once.
-            for kept in &backup.duties {
-                if !kept.duty.backup_carries() {
-                    return Err(invalid("it carries a duty event of the installation's own"));
-                }
-                let mut owners = BTreeSet::new();
-                if kept.to.is_empty() || !kept.to.iter().all(|name| owners.insert(name)) {
-                    return Err(invalid(
-                        "a duty event it carries names no owner, or one twice",
-                    ));
-                }
-                // The restore gives out no local ID a carried duty names: the last ID has
-                // none past it.
-                if kept.duty.stored_id() == Some(u64::MAX) {
-                    return Err(invalid("a duty event it carries names the last local ID"));
-                }
-                if let Some(msg_id) = kept.duty.given_up()
-                    && backup
-                        .outbox_left_out
-                        .iter()
-                        .any(|(left, _)| left == msg_id)
-                {
-                    return Err(invalid("a message it gives up is also one it left out"));
-                }
-                if let events::Duty::MessagesHeldAtRestore { protocol, msg_ids } = &kept.duty
-                    && (protocol.is_empty()
-                        || msg_ids.is_empty()
-                        || msg_ids.iter().any(String::is_empty)
-                        || !msg_ids.windows(2).all(|pair| pair[0] < pair[1]))
-                {
-                    return Err(invalid(
-                        "a restored-holds duty event it carries has invalid or unsorted msg_ids",
-                    ));
-                }
-            }
-            // The app record the restore installs carries that very certificate, so what the
-            // protocol checks below is all that is installed: the app writes the two
-            // together, at a join and when it takes a certificate, so they never differ in a
-            // backup it took.
-            let record = AppRecord::verify(&backup.record, &meta.identity)
-                .map_err(|_| invalid("its app record doesn't verify"))?;
-            if record.cert().hash() != cert.hash() {
-                return Err(invalid("its app record carries another certificate"));
-            }
-            // The newest record the Dispatch accepted is the app's own, signed with its key.
-            let accepted_cert = if let Some(accepted) = &backup.accepted {
-                let accepted = AppRecord::verify(accepted, &meta.identity)
-                    .map_err(|_| invalid("its accepted app record doesn't verify"))?;
-                if accepted.cert().app_id() != meta.app_id
-                    || accepted.cert().signing_key() != backup.keys.signing_public()
-                {
-                    return Err(invalid("its accepted app record isn't its keys'"));
-                }
-                Some(accepted.cert().clone())
-            } else {
-                None
-            };
-            let own_doc = IdentityDoc::verify(&backup.own_doc, &meta.identity)
-                .map_err(|_| invalid("its identity.json doesn't verify"))?;
+            let own = own_parts(backup)?;
             let ns = client_namespace(&meta.app_id);
             // A restore in place keeps the store's event epoch and counter, and what the store
             // holds of what the app still owes its protocol: the duty events not
@@ -880,201 +775,31 @@ impl App {
                 ns: ns.clone(),
                 store: env.store.clone(),
             };
-            let installation = old.get::<Meta>(key::META).await?;
-            if installation
-                .as_ref()
-                .is_some_and(|m| m.identity != meta.identity || m.app_id != meta.app_id)
-            {
-                return Err(Refusal::BackupNamingKey.into());
-            }
-            let same_installation = installation.is_some();
-            // A leave deletes the naming key with the others (Dispatch spec 12.3): over a store
-            // that holds none, the backup's is verified as on a fresh one.
-            let naming_part = if let Some(installed) = old.get::<NamingKey>(key::NAMING).await? {
-                if installed != backup.naming {
-                    return Err(Refusal::BackupNamingKey.into());
-                }
-                old.get(key::NAMING_PART).await?.ok_or_else(corrupt)?
-            } else if let Some(part) = backup.carried_naming_part(&cert)? {
-                part
-            } else if layer_check.installs() {
+            let Installation { live, naming_part } =
+                installation(&old, backup, &own, layer_check).await?;
+            let Some(naming_part) = naming_part else {
                 return Ok(Restorable::NeedsNamingPart {
-                    cert: Box::new(cert),
-                    accepted_cert: accepted_cert.map(Box::new),
-                    own_doc: Box::new(own_doc),
+                    cert: Box::new(own.cert),
+                    accepted_cert: own.accepted_cert.map(Box::new),
+                    own_doc: Box::new(own.own_doc),
                 });
-            } else {
-                return Err(Refusal::BackupNamingKey.into());
             };
-            if backup
-                .cert_refused
-                .as_deref()
-                .is_some_and(|hash| pubky_dispatch_core::enc::unb64_array::<32>(hash).is_err())
-            {
-                return Err(invalid("its refused certificate isn't a certificate hash"));
-            }
-            if backup
-                .finished_list_upload
-                .is_some_and(|end| end > meta.generation || own_doc.body().recovery_from.is_none())
-            {
-                return Err(invalid(
-                    "its completed list upload is ahead of its provider",
-                ));
-            }
-            if let Some(saved) = &backup.loss_lists {
-                saved.check(backup, &own_doc)?;
-            }
-            if let Some(answers) = &backup.loss_answers {
-                answers.check(backup, &own_doc, &cert, &protocols)?;
-            }
-            let mut at = BTreeMap::new();
-            for (seq, hash) in &backup.chain_at {
-                at.insert(
-                    *seq,
-                    pubky_dispatch_core::enc::unb64_array::<32>(hash)
-                        .map_err(|_| invalid("chain"))?,
-                );
-            }
-            let mut batches = BTreeMap::new();
-            for (id, time) in &backup.chain_batches {
-                batches.insert(
-                    pubky_dispatch_core::enc::unb64_array::<16>(id)
-                        .map_err(|_| invalid("chain"))?,
-                    *time,
-                );
-            }
-            let mut chain = ChainView::import(backup.chain.clone(), at, batches)?;
-            // The cursor moves made after the backup are lost with it: missing stubs aren't a
-            // rollback until the service holds a cursor this app moved and it read after that.
-            chain.restore = Some(RestorePending::Cursor);
-            let stubs = history::Stubs::at_start(Some(&chain));
-            let mut known_kids = BTreeMap::new();
-            for (kid, n) in &backup.known {
-                known_kids.insert(
-                    pubky_dispatch_core::enc::unb64_array::<8>(kid).map_err(|_| invalid("kids"))?,
-                    *n,
-                );
-            }
-            let mut departed = BTreeMap::new();
-            for (app, time) in &backup.departed {
-                departed.insert(
-                    pubky_dispatch_core::enc::app_id_decode(app)
-                        .map_err(|_| invalid("departures"))?,
-                    *time,
-                );
-            }
-            // A held record that doesn't verify, such as one over its size cap (Dispatch wire
-            // 3.4 Size), is signed again from the key the backup holds, with its `n` and kid, so
-            // the restored app can always register a key it holds (Dispatch spec 12.4). A
-            // registration the backup still had to send goes with its batch: the restored app
-            // registers a key of its own, and the only batch a key holds is that one's.
-            let mut receive_keys: BTreeMap<u64, HeldKey> = BTreeMap::new();
-            for held in &backup.receive_keys {
-                let mut held = held.clone();
-                held.pending.clear();
-                if ReceiveKeyRecord::verify(&held.record, &cert).is_err() {
-                    let record = ReceiveKeyRecord::sign(
-                        &backup.keys,
-                        &cert,
-                        ReceiveKeyBody::new(&cert, &held.key),
-                    )
-                    .map_err(|_| invalid("a receive key it holds can't be signed"))?;
-                    held.record = record.signed().clone();
-                }
-                receive_keys.insert(held.key.n, held);
-            }
-            let n_floor = receive_keys.keys().next_back().copied().unwrap_or(0);
-            let mut cursor = backup.cursor;
-            // The service may hold a later cursor: the first move after the restore is sent.
-            cursor.at_service = 0;
-            cursor.deferred_since_ms = Some(env.clock.now_ms());
-            // Every scope of the certificate is a registered protocol's, and each protocol
-            // runs with it, before anything is written.
-            protocols.check_cert(&cert)?;
-            protocols.check_own_certificate(&cert)?;
-            // The layers, checked before anything is written: a layer of a protocol not
-            // registered here refuses the restore, rather than drop that data, and so does
-            // a layer its protocol refuses. A registered protocol without a layer is handed
-            // none.
-            let layers = backup.layers()?;
-            if let Some(layer) = layers.iter().find(|l| !protocols.contains(&l.protocol)) {
-                return Err(invalid(&format!(
-                    "its layer of `{}` is of no registered protocol",
-                    layer.protocol
-                )));
-            }
-            // So is an expiry of the record a protocol not registered here asked for.
-            if let Some((name, _)) = backup
-                .record_expiries
-                .iter()
-                .find(|(name, _)| !protocols.contains(name))
-            {
-                return Err(invalid(&format!(
-                    "its record expiry of `{name}` is of no registered protocol"
-                )));
-            }
-            let mut expiry_owners = std::collections::BTreeSet::new();
-            if backup
-                .record_expiries
-                .iter()
-                .any(|(name, expiry)| !expiry.valid() || !expiry_owners.insert(name))
-            {
-                return Err(invalid(
-                    "its record expiry policies are invalid or repeated",
-                ));
-            }
-            let pending = record_members::RecordEdits {
-                members: backup.record_members.iter().cloned().collect(),
-                changes: backup.record_changes.clone(),
-            };
-            let pending_members = &pending.members;
-            if pending_members.len() != backup.record_members.len()
-                || pending_members
-                    .keys()
-                    .any(|name| !expiry_owners.contains(name))
-            {
-                return Err(invalid(
-                    "its pending record members are repeated or lack an expiry",
-                ));
-            }
-            record_members::check_carried(&pending, &protocols)
-                .map_err(|_| invalid("its pending record members are invalid or too large"))?;
-            // The backup's unsigned edits are held aside, never pending: no restore signs
-            // one, and its protocol decides (`App::held_record_edit`). The policies go in as
-            // the backup's signed record has them.
-            let carried: own_record::RecordExpiries =
-                backup.record_expiries.iter().cloned().collect();
-            let mut held_edits = record_members::HeldEdits::default();
-            pending.hold(&carried, &mut held_edits);
-            // The unsigned edits the restore can't hold aside, and leaves behind.
-            let mut edits_left_behind = 0u64;
-            let mut expiries = pending.without(carried);
-            if !layers.is_empty() && backup.beyond_cursor.is_none() {
-                return Err(invalid(
-                    "its layers come without the feed beyond its cursor",
-                ));
-            }
-            if let Some(beyond) = &backup.beyond_cursor {
-                // Seen marks can outlive processed pairs. The whole original roster,
-                // rather than just kinds still held in `proc/`, binds this progress to
-                // its layers. An empty layer still has an entry; a new registration has
-                // neither an original layer nor original progress (Dispatch spec 12.4).
-                let owners: BTreeSet<_> = beyond.protocols.iter().collect();
-                if owners.is_empty()
-                    || owners.len() != beyond.protocols.len()
-                    || owners.len() != layers.len()
-                    || layers.iter().any(|layer| !owners.contains(&layer.protocol))
-                    || beyond.processed.iter().any(|(_, pair)| {
-                        protocols
-                            .of_kind(&pair.kind)
-                            .is_some_and(|owner| !owners.contains(&owner.name))
-                    })
-                {
-                    return Err(invalid("its feed progress and protocol layers disagree"));
-                }
-            }
-            backup.waiting.validate(backup, &protocols)?;
-            seen_marks::check(&backup.seen_marks)?;
+            let same_installation = live.is_some();
+            check_recovery(backup, &own, &protocols)?;
+            let position = position(backup, &own.cert, env.clock.as_ref())?;
+            let (layers, edits) = layers_and_edits(backup, &own.cert, &protocols)?;
+            let OwnParts {
+                cert,
+                historical: backup_historical,
+                record,
+                own_doc,
+                ..
+            } = own;
+            let Edits {
+                held: mut held_edits,
+                mut expiries,
+                left_behind: mut edits_left_behind,
+            } = edits;
             let mut finished_list_upload = backup.finished_list_upload;
             // The store's mark of a refused renewal, read as it is: one that doesn't read
             // names nothing, the backup's stands, and it is counted with what is left
@@ -1225,7 +950,7 @@ impl App {
             let (mut deletions, mut skipped) =
                 deletion::restore(local_deletions, &backup.deletions, &protocols, &grants)?;
             let deletion_receipts = deletion::layer_receipts(&backup.layers, &mut deletions)?;
-            let previous_health = if installation.is_some_and(|live| {
+            let previous_health = if live.is_some_and(|live| {
                 live.generation == meta.generation
                     && live.service_key == meta.service_key
                     && live.origin == meta.origin
@@ -1366,20 +1091,20 @@ impl App {
                     ..backup.bundle.clone()
                 },
                 own_doc: own_doc.clone(),
-                receive_keys,
-                known_kids,
+                receive_keys: position.receive_keys,
+                known_kids: position.known_kids,
                 registrations: BTreeMap::new(),
                 rotation: backup.rotation,
                 device: backup.device,
-                cursor,
-                chain: Some(chain),
+                cursor: position.cursor,
+                chain: Some(position.chain),
                 held: backup.waiting.held.iter().copied().collect(),
                 deletions,
                 deletion_receipts,
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
                 compared_copies: history::ComparedCopies::default(),
-                stubs,
+                stubs: position.stubs,
                 put_backs,
                 retries: backup.waiting.feed_retries.iter().copied().collect(),
                 stored_retries: backup.waiting.retries.iter().copied().collect(),
@@ -1392,7 +1117,7 @@ impl App {
                     .flat_map(|layer| layer.missed.iter().copied())
                     .collect(),
                 parked,
-                departed,
+                departed: position.departed,
                 join: JoinStep::Done,
                 pending_effect: None,
                 pending_record: None,
@@ -1407,7 +1132,7 @@ impl App {
                 alarm: None,
                 pause: None,
                 restore: Some(RestoreState {
-                    n_floor,
+                    n_floor: position.n_floor,
                     key_checked: false,
                     key_open: true,
                     key_current: false,
@@ -2198,4 +1923,425 @@ impl App {
         }
         Ok(next)
     }
+}
+
+fn invalid(why: &str) -> AppError {
+    AppError::InvalidData(format!("the backup: {why}"))
+}
+
+/// What a backup says the app itself is, verified ([`own_parts`]).
+struct OwnParts {
+    cert: AppCert,
+    /// The certificate with `claims.write` that `cert` replaced, for the claims written under
+    /// it.
+    historical: Option<AppCert>,
+    /// The record the restore installs.
+    record: AppRecord,
+    /// The certificate of the newest record the Dispatch accepted.
+    accepted_cert: Option<AppCert>,
+    own_doc: IdentityDoc,
+}
+
+/// Check what the backup says the app itself is, before the store is read: its certificates,
+/// records and `identity.json` verify and are its keys', and its outbox and duty events are
+/// ones a backup carries (Dispatch spec 12.4).
+fn own_parts(backup: &AppBackup) -> Result<OwnParts, AppError> {
+    let meta = &backup.meta;
+    let cert = AppCert::verify(&backup.cert, &meta.identity)
+        .map_err(|_| invalid("its certificate doesn't verify"))?;
+    if cert.app_id() != meta.app_id
+        || cert.signing_key() != backup.keys.signing_public()
+        || cert.bundle_key() != backup.keys.bundle_public()
+    {
+        return Err(invalid("its certificate isn't its keys'"));
+    }
+    let historical = match &backup.cert_evidence {
+        Some(signed) => {
+            let historical = AppCert::verify(signed, &meta.identity)
+                .map_err(|_| invalid("its historical certificate doesn't verify"))?;
+            if historical.app_id() != meta.app_id
+                || historical.signing_key() != backup.keys.signing_public()
+                || historical.bundle_key() != backup.keys.bundle_public()
+                || !historical.has_permission(Permission::ClaimsWrite)
+            {
+                return Err(invalid(
+                    "its historical certificate isn't its keys' claims.write certificate",
+                ));
+            }
+            Some(historical)
+        }
+        None => None,
+    };
+    check_outbox(backup, &cert)?;
+    check_duties(backup)?;
+    // The app record the restore installs carries that very certificate, so what the
+    // protocol checks below is all that is installed: the app writes the two
+    // together, at a join and when it takes a certificate, so they never differ in a
+    // backup it took.
+    let record = AppRecord::verify(&backup.record, &meta.identity)
+        .map_err(|_| invalid("its app record doesn't verify"))?;
+    if record.cert().hash() != cert.hash() {
+        return Err(invalid("its app record carries another certificate"));
+    }
+    // The newest record the Dispatch accepted is the app's own, signed with its key.
+    let accepted_cert = if let Some(accepted) = &backup.accepted {
+        let accepted = AppRecord::verify(accepted, &meta.identity)
+            .map_err(|_| invalid("its accepted app record doesn't verify"))?;
+        if accepted.cert().app_id() != meta.app_id
+            || accepted.cert().signing_key() != backup.keys.signing_public()
+        {
+            return Err(invalid("its accepted app record isn't its keys'"));
+        }
+        Some(accepted.cert().clone())
+    } else {
+        None
+    };
+    let own_doc = IdentityDoc::verify(&backup.own_doc, &meta.identity)
+        .map_err(|_| invalid("its identity.json doesn't verify"))?;
+    Ok(OwnParts {
+        cert,
+        historical,
+        record,
+        accepted_cert,
+        own_doc,
+    })
+}
+
+/// Check the backup's outbox: each message once, the app's own, with a replay deadline once it
+/// was tried, and none of those it left out (Dispatch spec 11).
+fn check_outbox(backup: &AppBackup, cert: &AppCert) -> Result<(), AppError> {
+    let meta = &backup.meta;
+    let mut carried_ids = BTreeSet::new();
+    for item in &backup.outbox {
+        if !carried_ids.insert(item.msg_id()) || !item.is_own(meta, cert) {
+            return Err(invalid(
+                "its outbox identity or signed message is inconsistent",
+            ));
+        }
+        if !item.has_valid_deadline() {
+            return Err(invalid(
+                "its attempted outbox item is missing a replay deadline",
+            ));
+        }
+    }
+    let mut omitted_ids = BTreeSet::new();
+    for (msg_id, _) in &backup.outbox_left_out {
+        if carried_ids.contains(msg_id.as_str()) || !omitted_ids.insert(msg_id) {
+            return Err(invalid(
+                "its outbox identities are both carried and omitted or repeated",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Check the duty events the backup carries (Dispatch spec 12.4 "Notices owed to the
+/// protocol").
+fn check_duties(backup: &AppBackup) -> Result<(), AppError> {
+    // Each duty it carries is one a backup carries, for owners named once each, and a
+    // message it gives up isn't one it left out, which the restore tells instead. A
+    // give-up told twice is no fault: delivery is at least once.
+    for kept in &backup.duties {
+        if !kept.duty.backup_carries() {
+            return Err(invalid("it carries a duty event of the installation's own"));
+        }
+        let mut owners = BTreeSet::new();
+        if kept.to.is_empty() || !kept.to.iter().all(|name| owners.insert(name)) {
+            return Err(invalid(
+                "a duty event it carries names no owner, or one twice",
+            ));
+        }
+        // The restore gives out no local ID a carried duty names: the last ID has
+        // none past it.
+        if kept.duty.stored_id() == Some(u64::MAX) {
+            return Err(invalid("a duty event it carries names the last local ID"));
+        }
+        if let Some(msg_id) = kept.duty.given_up()
+            && backup
+                .outbox_left_out
+                .iter()
+                .any(|(left, _)| left == msg_id)
+        {
+            return Err(invalid("a message it gives up is also one it left out"));
+        }
+        if let events::Duty::MessagesHeldAtRestore { protocol, msg_ids } = &kept.duty
+            && (protocol.is_empty()
+                || msg_ids.is_empty()
+                || msg_ids.iter().any(String::is_empty)
+                || !msg_ids.windows(2).all(|pair| pair[0] < pair[1]))
+        {
+            return Err(invalid(
+                "a restored-holds duty event it carries has invalid or unsorted msg_ids",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The installation a restore replaces, and whose naming key it goes on with
+/// ([`installation`]).
+struct Installation {
+    /// The app the store holds: with one, the restore is in place.
+    live: Option<Meta>,
+    /// The signed bundle part that shows the naming key is the identity's; `None` when the
+    /// restore has to fetch it first.
+    naming_part: Option<KeyBundle>,
+}
+
+/// Decide whether the restore is in place, and authenticate the backup's naming key, before
+/// any part of the backup is installed (Dispatch spec 3.5, 12.4 step 1): against the key the
+/// store holds, or else by the signed part the backup carries. Only a restore that installs
+/// may go without one, to fetch it.
+async fn installation(
+    old: &Reader,
+    backup: &AppBackup,
+    own: &OwnParts,
+    check: LayerCheck,
+) -> Result<Installation, AppError> {
+    let meta = &backup.meta;
+    let live = old.get::<Meta>(key::META).await?;
+    if live
+        .as_ref()
+        .is_some_and(|m| m.identity != meta.identity || m.app_id != meta.app_id)
+    {
+        return Err(Refusal::BackupNamingKey.into());
+    }
+    // A leave deletes the naming key with the others (Dispatch spec 12.3): over a store
+    // that holds none, the backup's is verified as on a fresh one.
+    let naming_part = if let Some(installed) = old.get::<NamingKey>(key::NAMING).await? {
+        if installed != backup.naming {
+            return Err(Refusal::BackupNamingKey.into());
+        }
+        Some(old.get(key::NAMING_PART).await?.ok_or_else(corrupt)?)
+    } else if let Some(part) = backup.carried_naming_part(&own.cert)? {
+        Some(part)
+    } else if check.installs() {
+        None
+    } else {
+        return Err(Refusal::BackupNamingKey.into());
+    };
+    Ok(Installation { live, naming_part })
+}
+
+/// Check that what the backup keeps of a provider loss, and of a certificate refused, fits the
+/// provider and certificate it names (Dispatch spec 12.6).
+fn check_recovery(
+    backup: &AppBackup,
+    own: &OwnParts,
+    protocols: &ProtocolSet,
+) -> Result<(), AppError> {
+    if backup
+        .cert_refused
+        .as_deref()
+        .is_some_and(|hash| pubky_dispatch_core::enc::unb64_array::<32>(hash).is_err())
+    {
+        return Err(invalid("its refused certificate isn't a certificate hash"));
+    }
+    if backup.finished_list_upload.is_some_and(|end| {
+        end > backup.meta.generation || own.own_doc.body().recovery_from.is_none()
+    }) {
+        return Err(invalid(
+            "its completed list upload is ahead of its provider",
+        ));
+    }
+    if let Some(saved) = &backup.loss_lists {
+        saved.check(backup, &own.own_doc)?;
+    }
+    if let Some(answers) = &backup.loss_answers {
+        answers.check(backup, &own.own_doc, &own.cert, protocols)?;
+    }
+    Ok(())
+}
+
+/// Where the restored app goes on in its feed, and the keys it opens entries with
+/// ([`position`]).
+struct Position {
+    chain: ChainView,
+    stubs: history::Stubs,
+    known_kids: BTreeMap<[u8; 8], u64>,
+    departed: BTreeMap<[u8; 16], u64>,
+    receive_keys: BTreeMap<u64, HeldKey>,
+    /// The highest `n` of those keys.
+    n_floor: u64,
+    cursor: Cursor,
+}
+
+/// Read the backup's view of the chain, its receive keys and its cursor (Dispatch spec 3.6,
+/// 8.3, 12.4 step 1).
+fn position(backup: &AppBackup, cert: &AppCert, clock: &dyn Clock) -> Result<Position, AppError> {
+    let mut at = BTreeMap::new();
+    for (seq, hash) in &backup.chain_at {
+        at.insert(
+            *seq,
+            pubky_dispatch_core::enc::unb64_array::<32>(hash).map_err(|_| invalid("chain"))?,
+        );
+    }
+    let mut batches = BTreeMap::new();
+    for (id, time) in &backup.chain_batches {
+        batches.insert(
+            pubky_dispatch_core::enc::unb64_array::<16>(id).map_err(|_| invalid("chain"))?,
+            *time,
+        );
+    }
+    let mut chain = ChainView::import(backup.chain.clone(), at, batches)?;
+    // The cursor moves made after the backup are lost with it: missing stubs aren't a
+    // rollback until the service holds a cursor this app moved and it read after that.
+    chain.restore = Some(RestorePending::Cursor);
+    let stubs = history::Stubs::at_start(Some(&chain));
+    let mut known_kids = BTreeMap::new();
+    for (kid, n) in &backup.known {
+        known_kids.insert(
+            pubky_dispatch_core::enc::unb64_array::<8>(kid).map_err(|_| invalid("kids"))?,
+            *n,
+        );
+    }
+    let mut departed = BTreeMap::new();
+    for (app, time) in &backup.departed {
+        departed.insert(
+            pubky_dispatch_core::enc::app_id_decode(app).map_err(|_| invalid("departures"))?,
+            *time,
+        );
+    }
+    // A held record that doesn't verify, such as one over its size cap (Dispatch wire
+    // 3.4 Size), is signed again from the key the backup holds, with its `n` and kid, so
+    // the restored app can always register a key it holds (Dispatch spec 12.4). A
+    // registration the backup still had to send goes with its batch: the restored app
+    // registers a key of its own, and the only batch a key holds is that one's.
+    let mut receive_keys: BTreeMap<u64, HeldKey> = BTreeMap::new();
+    for held in &backup.receive_keys {
+        let mut held = held.clone();
+        held.pending.clear();
+        if ReceiveKeyRecord::verify(&held.record, cert).is_err() {
+            let record =
+                ReceiveKeyRecord::sign(&backup.keys, cert, ReceiveKeyBody::new(cert, &held.key))
+                    .map_err(|_| invalid("a receive key it holds can't be signed"))?;
+            held.record = record.signed().clone();
+        }
+        receive_keys.insert(held.key.n, held);
+    }
+    let n_floor = receive_keys.keys().next_back().copied().unwrap_or(0);
+    let mut cursor = backup.cursor;
+    // The service may hold a later cursor: the first move after the restore is sent.
+    cursor.at_service = 0;
+    cursor.deferred_since_ms = Some(clock.now_ms());
+    Ok(Position {
+        chain,
+        stubs,
+        known_kids,
+        departed,
+        receive_keys,
+        n_floor,
+        cursor,
+    })
+}
+
+/// The unsigned edits of the app's record, and the expiry policies its record was signed with.
+struct Edits {
+    /// Held aside: no restore signs one, and its protocol decides
+    /// ([`App::held_record_edit`]).
+    held: record_members::HeldEdits,
+    expiries: own_record::RecordExpiries,
+    /// How many the restore can't hold aside, and leaves behind.
+    left_behind: u64,
+}
+
+/// Check the protocols' part of the backup against those registered here: the certificate, the
+/// layers, the unsigned edits of the record and the feed progress, each of a registered
+/// protocol and in agreement with the others (Dispatch spec 4.2, 12.4). The edits are held
+/// aside.
+fn layers_and_edits(
+    backup: &AppBackup,
+    cert: &AppCert,
+    protocols: &ProtocolSet,
+) -> Result<(Vec<ProtocolLayer>, Edits), AppError> {
+    // Every scope of the certificate is a registered protocol's, and each protocol
+    // runs with it, before anything is written.
+    protocols.check_cert(cert)?;
+    protocols.check_own_certificate(cert)?;
+    // The layers, checked before anything is written: a layer of a protocol not
+    // registered here refuses the restore, rather than drop that data, and so does
+    // a layer its protocol refuses. A registered protocol without a layer is handed
+    // none.
+    let layers = backup.layers()?;
+    if let Some(layer) = layers.iter().find(|l| !protocols.contains(&l.protocol)) {
+        return Err(invalid(&format!(
+            "its layer of `{}` is of no registered protocol",
+            layer.protocol
+        )));
+    }
+    // So is an expiry of the record a protocol not registered here asked for.
+    if let Some((name, _)) = backup
+        .record_expiries
+        .iter()
+        .find(|(name, _)| !protocols.contains(name))
+    {
+        return Err(invalid(&format!(
+            "its record expiry of `{name}` is of no registered protocol"
+        )));
+    }
+    let mut expiry_owners = std::collections::BTreeSet::new();
+    if backup
+        .record_expiries
+        .iter()
+        .any(|(name, expiry)| !expiry.valid() || !expiry_owners.insert(name))
+    {
+        return Err(invalid(
+            "its record expiry policies are invalid or repeated",
+        ));
+    }
+    let pending = record_members::RecordEdits {
+        members: backup.record_members.iter().cloned().collect(),
+        changes: backup.record_changes.clone(),
+    };
+    let pending_members = &pending.members;
+    if pending_members.len() != backup.record_members.len()
+        || pending_members
+            .keys()
+            .any(|name| !expiry_owners.contains(name))
+    {
+        return Err(invalid(
+            "its pending record members are repeated or lack an expiry",
+        ));
+    }
+    record_members::check_carried(&pending, protocols)
+        .map_err(|_| invalid("its pending record members are invalid or too large"))?;
+    // The backup's unsigned edits are held aside, never pending: no restore signs
+    // one, and its protocol decides (`App::held_record_edit`). The policies go in as
+    // the backup's signed record has them.
+    let carried: own_record::RecordExpiries = backup.record_expiries.iter().cloned().collect();
+    let mut held = record_members::HeldEdits::default();
+    pending.hold(&carried, &mut held);
+    let expiries = pending.without(carried);
+    if !layers.is_empty() && backup.beyond_cursor.is_none() {
+        return Err(invalid(
+            "its layers come without the feed beyond its cursor",
+        ));
+    }
+    if let Some(beyond) = &backup.beyond_cursor {
+        // Seen marks can outlive processed pairs. The whole original roster,
+        // rather than just kinds still held in `proc/`, binds this progress to
+        // its layers. An empty layer still has an entry; a new registration has
+        // neither an original layer nor original progress (Dispatch spec 12.4).
+        let owners: BTreeSet<_> = beyond.protocols.iter().collect();
+        if owners.is_empty()
+            || owners.len() != beyond.protocols.len()
+            || owners.len() != layers.len()
+            || layers.iter().any(|layer| !owners.contains(&layer.protocol))
+            || beyond.processed.iter().any(|(_, pair)| {
+                protocols
+                    .of_kind(&pair.kind)
+                    .is_some_and(|owner| !owners.contains(&owner.name))
+            })
+        {
+            return Err(invalid("its feed progress and protocol layers disagree"));
+        }
+    }
+    backup.waiting.validate(backup, protocols)?;
+    seen_marks::check(&backup.seen_marks)?;
+    let edits = Edits {
+        held,
+        expiries,
+        left_behind: 0,
+    };
+    Ok((layers, edits))
 }
