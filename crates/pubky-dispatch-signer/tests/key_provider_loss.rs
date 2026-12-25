@@ -2392,3 +2392,135 @@ async fn test_key_provider_loss_keeps_a_revocation_alert_until_its_removal_is_de
 async fn test_key_provider_loss_keeps_a_revocation_alert_when_its_enrollment_fails() {
     key_provider_loss_over_an_undelivered_removal("/enroll").await;
 }
+
+/// The service at the account's own origin started empty: the same key, another store.
+fn emptied(world: &World, store_id: u8) -> Arc<ScriptedDispatch> {
+    world.clock.advance_ms(1_000);
+    ScriptedDispatch::unenrolled_at_in_store(
+        &world.key,
+        SERVICE_SECRET,
+        Arc::clone(&world.clock),
+        DISPATCH_ORIGIN,
+        [store_id; 16],
+    )
+}
+
+/// The install of `store` declares the loss with the key at the account's own origin, where
+/// `service` answers.
+async fn lost_at_its_origin(
+    world: &World,
+    store: &Arc<MemoryStore>,
+    service: &Arc<ScriptedDispatch>,
+) -> Result<Signer, SignerError> {
+    let env = || {
+        let mut env = world.env(store.clone());
+        env.transport = service.transport();
+        env
+    };
+    let shown = Signer::survey_provider_loss_with_key(env(), world.keyring(), DISPATCH_ORIGIN);
+    let shown = KeyRecoveryConfirmed::shown_and_confirmed(&shown.await?, &[]);
+    Signer::declare_provider_loss_with_key(env(), world.keyring(), shown).await
+}
+
+/// An earlier account that came back at its service after the install of `starter` had started
+/// the account again there, generations below that start.
+struct CameBack {
+    world: World,
+    /// The version the account serves, whose install's store is `old`.
+    held: IdentityDoc,
+    old: Arc<MemoryStore>,
+    /// The start the emptied service took.
+    start: IdentityDoc,
+    starter: Arc<MemoryStore>,
+    /// The newest generation and version signed.
+    newest: (u64, u64),
+}
+
+/// The service starts empty and an install starts the account again there; of that start only
+/// `written` reached the Homeserver, the signer backup or `identity.json`. A `second` start at
+/// a service emptied once more stops at its delivery. Then the operator brings the first
+/// account back with its mark.
+async fn earlier_account_came_back(written: &str, second: bool) -> CameBack {
+    let world = World::new();
+    let (mut signer, old) = world.enrolled().await;
+    joined(&world, &mut signer, 7).await;
+    drop(signer);
+    let held = world.dispatch.identity_doc().unwrap();
+    let unwritten = match written {
+        SIGNER_BACKUP_PATH => IDENTITY_PATH,
+        _ => SIGNER_BACKUP_PATH,
+    };
+    let before = world.homeserver.file(unwritten).unwrap();
+    let starter = Arc::new(MemoryStore::new());
+    let signer = lost_at_its_origin(&world, &starter, &emptied(&world, 0xe1)).await;
+    let start = signer.unwrap().identity_doc().unwrap().unwrap();
+    assert_eq!(start.generation(), held.generation() + 1);
+    world.homeserver.set(unwritten, before);
+    let mut newest = (start.generation(), start.version());
+    if second {
+        let again = emptied(&world, 0xe2);
+        again.fail_next(unreachable("/identity"));
+        let cut_off = lost_at_its_origin(&world, &starter, &again).await;
+        cut_off.unwrap_err();
+        let sealed = world.backup().identity_doc().clone();
+        assert!(sealed.version() > start.version());
+        newest = (sealed.generation(), sealed.version());
+    }
+    world.clock.advance_ms(1_000);
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), held.hash());
+    CameBack {
+        world,
+        held,
+        old,
+        start,
+        starter,
+        newest,
+    }
+}
+
+/// The install of `store` declares the loss at the account that came back: the service takes
+/// the generation after the newest one, readers of the start take the version as a later one,
+/// and the install signs on (Dispatch wire 3.3; Dispatch spec 12.8).
+async fn declares_where_it_came_back(back: &CameBack, store: &Arc<MemoryStore>, case: &str) {
+    let declared = lost_at_its_origin(&back.world, store, &back.world.dispatch).await;
+    let mut signer = declared.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+    signs_past_the_start(back, &mut signer, case).await;
+}
+
+async fn signs_past_the_start(back: &CameBack, signer: &mut Signer, case: &str) {
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert!(doc.generation() > back.newest.0, "{case}");
+    assert!(doc.version() > back.newest.1, "{case}");
+    back.start.check_successor(&doc).unwrap();
+    let lost = doc.generation() - 1;
+    signs_at_origin(
+        &back.world,
+        &back.world.dispatch,
+        signer,
+        lost,
+        DISPATCH_ORIGIN,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_above_a_start_only_its_install_knows() {
+    for second in [false, true] {
+        let back = earlier_account_came_back(SIGNER_BACKUP_PATH, second).await;
+        let case = format!("second start: {second}");
+        declares_where_it_came_back(&back, &back.starter, &case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_above_a_start_the_homeserver_shows() {
+    for case in ["the old install", "the starter", "a new one"] {
+        let back = earlier_account_came_back(IDENTITY_PATH, false).await;
+        let store = match case {
+            "the old install" => Arc::clone(&back.old),
+            "the starter" => Arc::clone(&back.starter),
+            _ => Arc::new(MemoryStore::new()),
+        };
+        declares_where_it_came_back(&back, &store, case).await;
+    }
+}
