@@ -61,7 +61,9 @@ use super::state::{Cursor, HeldKey, KnownKid, RestoreState, key};
 use super::writer_certs::WriterCertCache;
 use super::{App, KeptOp, SharedEvidence};
 use crate::client::Batch;
-use crate::client::answers::{EntryPart, FeedItem, FeedQuery, RecoveryUpload, UploadedOp};
+use crate::client::answers::{
+    EntryPart, FeedItem, FeedPage, FeedQuery, RecoveryUpload, UploadedOp,
+};
 use crate::error::{ClientError, StoreError};
 
 /// How long after a declared loss an attempt at the old service may be dated, by that
@@ -990,11 +992,8 @@ impl App {
             self.commit(tx).await?;
         };
         let mut tx = self.tx()?;
-        // First what can fail on the network: the notes below change memory, and so does a
-        // gap the look at the sequence's start met.
-        let reload = self.reload;
         loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
-        self.reload = true;
+        let guard = self.guard_step();
         if let Some(record) = &accepted {
             self.note_accepted(record, &mut tx)?;
         }
@@ -1006,7 +1005,7 @@ impl App {
             // The one any rotation was due for.
             self.rotation_done(&mut tx)?;
         }
-        self.reload = reload;
+        guard.done();
         loss.batch.clear();
         self.commit(tx).await?;
         if let Some(record) = accepted {
@@ -1028,14 +1027,6 @@ impl App {
         tx: &mut super::state::Tx,
     ) -> Result<u64, AppError> {
         let registered = self.client.last_server_time().filter(|at| *at > 0);
-        let fallback = || {
-            registered.ok_or_else(|| {
-                AppError::from(ClientError::InvalidResponse(
-                    "Dispatch wire 7.1: no service time to date the loss by".into(),
-                ))
-            })
-        };
-        let dated = |at: u64| if at > 0 { Ok(at) } else { fallback() };
         let generation = self.state.meta.generation;
         let query = FeedQuery {
             after: Some(Position { generation, seq: 0 }),
@@ -1044,6 +1035,29 @@ impl App {
         };
         let result = self.client.feed(query).await;
         let page = self.take(result).await?;
+        // A failed request can still be followed to a newer provider. Once
+        // we take the page, a gap may change the chain before the save.
+        let guard = self.guard_step();
+        let result = self.date_recovery(loss, tx, &page, registered).await;
+        guard.finish(self, result)
+    }
+
+    async fn date_recovery(
+        &mut self,
+        loss: &LossRecord,
+        tx: &mut super::state::Tx,
+        page: &FeedPage,
+        registered: Option<u64>,
+    ) -> Result<u64, AppError> {
+        let generation = self.state.meta.generation;
+        let fallback = || {
+            registered.ok_or_else(|| {
+                AppError::from(ClientError::InvalidResponse(
+                    "Dispatch wire 7.1: no service time to date the loss by".into(),
+                ))
+            })
+        };
+        let dated = |at: u64| if at > 0 { Ok(at) } else { fallback() };
         let multi = self.state.device.multi_device;
         // The recovery record opens the sequence at the generation after the lost one, which
         // a key change in place may have left since, even before the app followed the loss.
@@ -1063,7 +1077,7 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return fallback();
         };
-        let checked = match chain.feed_page(&page, 0, multi) {
+        let checked = match chain.feed_page(page, 0, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),
@@ -1071,8 +1085,6 @@ impl App {
         // The service let go of the start of its sequence: the records written there never
         // come in the feed, and no later page shows the gap again (Dispatch spec 8.3).
         if let Some((verified_seq, checkpoint_seq)) = checked.gap {
-            // Until the caller's commit, only memory holds it: a failure reads the store again.
-            self.reload = true;
             tx.report(AppEvent::ContinuityUnverified {
                 verified_seq,
                 checkpoint_seq,

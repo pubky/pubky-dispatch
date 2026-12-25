@@ -459,16 +459,15 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_to_follow()?;
+            let guard = self.guard_step();
             let result = self.provider_step().await;
             if let Err(error) = &result
                 && let Some(status) = self.recovery_refusal_status(error)
             {
+                guard.done();
                 return Ok(status);
             }
-            if result.is_err() {
-                self.reload = true;
-            }
-            result
+            guard.finish(self, result)
         })
         .await
     }
@@ -1000,7 +999,7 @@ impl App {
                 error.unkept(),
                 AppError::Dispatch(_) | AppError::Transport(_)
             ))
-            || self.reload
+            || self.needs_reload()
         {
             return;
         }

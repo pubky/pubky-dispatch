@@ -139,9 +139,12 @@ impl Signer {
     /// [`SignerError::InvalidData`] for one that fails check 1 or 2, or names another
     /// Dispatch; [`Refusal::StaleHandOver`] when check 3 fails, or, with nothing changed, when
     /// this install signed a version at the first delivery's number or above it already, for a
-    /// take-over that this one replaces or that ended here. The old signer then calls the
-    /// hand-over off, which signs a version above, and hands over again: again while that one
-    /// is refused too;
+    /// take-over that this one replaces or that ended here, or before it handed the identity
+    /// over. The old signer then calls the hand-over off, which signs a version above, and
+    /// hands over again: again while that one is refused too. Where only the generation is
+    /// lower than that of a delivery this one would replace, no hand-over of that signer gets
+    /// past it, and whoever holds the identity key signs here with
+    /// [`Signer::take_over_signing`];
     /// [`Refusal::TakeOverCancelled`] when the delivery lost; otherwise the Dispatch's, the
     /// store's or the vault's error, the take-over kept for [`Signer::resume_take_over`]. So
     /// does an error from the backup or the publication, once the take-over has won and ended;
@@ -161,8 +164,8 @@ impl Signer {
             .await?;
         let app_id = app.cert.app_id();
         let mut state = SignerState::new(identity, random_bytes()?);
-        // What a take-over that ended here signed, and below, one that this one replaces: that
-        // version stays spent.
+        // What this install signed for a take-over that ended, or before it handed the identity
+        // over, and below, for one that this one replaces: that version stays spent.
         state.signed_through = state::spent(&store).await?;
         let mut replaced = None;
         match state::load(&store, &identity).await? {
@@ -298,7 +301,7 @@ impl Signer {
             if let Flow::TakingOver { handover, .. } = &flow {
                 delete_own_key(handover_vault.as_ref(), handover_key.as_ref(), handover)?;
             }
-            state::delete(&mut store, &state).await?;
+            state::delete(&mut store, &identity).await?;
             return Err(refusal.into());
         }
         let handover_key = handover_key.ok_or(SignerError::HandoverKey(KeyError::Missing))?;
@@ -578,9 +581,9 @@ impl Signer {
 
     /// End a take-over that check 3 refused, or that lost, where `install` signs: delete the
     /// one-time key, drop the received secret, never in the vault, and delete the records and
-    /// the flow, with the hand-over, but for the version spent. The records say first that it ended ([`ended_unwon`]), so
-    /// a stop or a failure on the way leaves the rest to [`Signer::resume_take_over`], which
-    /// needs no key for it.
+    /// the flow, with the hand-over, but for the version spent. The records say first that it
+    /// ended ([`ended_unwon`]), so a stop or a failure on the way leaves the rest to
+    /// [`Signer::resume_take_over`], which needs no key for it.
     async fn end_unwon(&mut self, install: [u8; 16]) -> Result<()> {
         let mut state = self.state.clone();
         state.managed_by = Some(install);
@@ -597,10 +600,11 @@ impl Signer {
 /// hand-over of `handed`, always the version after it (Dispatch wire 3.12). An old signer that
 /// keeps to it hands over again only from above every version signed here. From any other
 /// hand-over, such as one of an old signer whose records went back, this install would sign
-/// another document at a version it signed already (Dispatch spec 4.3). `replaced`, the first
-/// delivery that a take-over this one replaces signed, isn't followed by one of a lower
-/// generation either. Any other is known by its number alone, which is enough
-/// ([`state::spent`]).
+/// another document at a version it signed already (Dispatch spec 4.3). So does one of a signer
+/// that never saw what this install signed last, such as its abort that lost. `replaced`, the
+/// first delivery that a take-over this one replaces signed, isn't followed by one of a lower
+/// generation either. Any other, also one that the take-over this one replaces had replaced
+/// itself, is known by its number alone, which is enough ([`state::spent`]).
 fn first_delivery_unspent(
     state: &SignerState,
     replaced: Option<&IdentityDoc>,
