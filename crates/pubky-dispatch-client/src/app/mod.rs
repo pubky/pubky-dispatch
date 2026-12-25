@@ -98,7 +98,10 @@ pub use events::{
 pub use feed::{FEED_PAGES_PER_READ, ReceiveReport, SENDER_REREAD_MS};
 pub use health::{ProviderHealth, RecoveryNotice};
 pub use held_cursor::HeldCursor;
-pub use history::History;
+pub use history::{
+    Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, LookUp, LookUpRead,
+    Moved, Wanted,
+};
 pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS};
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};
 pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordExpiry};
@@ -827,6 +830,12 @@ pub(crate) struct AppState {
     pub(crate) held: BTreeMap<u64, HeldEntry>,
     deletions: deletion::Observations,
     deletion_receipts: deletion::Receipts,
+    /// The indexes of histories opened from the store. In memory only.
+    open_indexes: history::OpenIndexes,
+    /// The indexes the Homeserver answered for and didn't give. In memory only.
+    withheld_indexes: history::WithheldIndexes,
+    /// The copies that a history file doesn't account for. In memory only.
+    compared_copies: history::ComparedCopies,
     put_backs: put_back::Holds,
     pub(crate) retries: BTreeMap<u64, RetryEntry>,
     /// The counts of the store's retries at entries stored locally, by local ID.
@@ -901,6 +910,31 @@ struct RenewalChanges {
     duty_owners: BTreeMap<u64, Vec<String>>,
 }
 
+/// Held while a step changes the app's memory ahead of the store. Dropped before the step
+/// ended well, by an error or because the host dropped the call, it has the next call read
+/// the store again ([`App::reload`]).
+struct ReloadGuard(Option<Arc<AtomicBool>>);
+
+impl ReloadGuard {
+    fn done(mut self) {
+        self.0 = None;
+    }
+
+    fn finish<T>(self, app: &mut App, result: Result<T, AppError>) -> Result<T, AppError> {
+        app.reload |= result.is_err();
+        self.done();
+        result
+    }
+}
+
+impl Drop for ReloadGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.0 {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// One app of an identity, on top of the Dispatch.
 pub struct App {
     env: AppEnv,
@@ -912,6 +946,8 @@ pub struct App {
     client: DispatchClient,
     /// The next state-changing call must reload from the store.
     reload: bool,
+    /// A [`ReloadGuard`] was dropped: a reload is owed, as with `reload`.
+    interrupted: Arc<AtomicBool>,
     /// Whether this run resolved the base its next record builds on after a load (Dispatch
     /// spec 4.2, "The base after a load"; `STATE.md`, "The base after a load"): false after
     /// a load until an answer whose entry verifies, or has none, is taken, or the app went on
@@ -995,6 +1031,9 @@ pub struct App {
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
     time_fresh_at: Option<ServiceTimeSample>,
+    /// The run of the histories' background work under way ([`App::next_history_task`]), while
+    /// the host has it. In memory only: a run that ended anywhere loses nothing.
+    history_run: std::sync::Weak<()>,
     /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
     /// wait, both device clock, and the answer's code: no read sends the kept batches again in
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
@@ -1354,6 +1393,9 @@ impl App {
                 held: BTreeMap::new(),
                 deletions: BTreeMap::new(),
                 deletion_receipts: BTreeMap::new(),
+                open_indexes: history::OpenIndexes::default(),
+                withheld_indexes: history::WithheldIndexes::default(),
+                compared_copies: history::ComparedCopies::default(),
                 put_backs: BTreeMap::new(),
                 retries: BTreeMap::new(),
                 stored_retries: BTreeMap::new(),
@@ -1396,6 +1438,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: true,
                 renewed_since_base: false,
                 own_key_checked: true,
@@ -1423,6 +1466,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
+                history_run: std::sync::Weak::new(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -1615,6 +1659,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: false,
                 renewed_since_base: false,
                 own_key_checked: false,
@@ -1642,6 +1687,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
+                history_run: std::sync::Weak::new(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -1773,6 +1819,9 @@ impl App {
             held: reader.scan_numbered("held/").await?,
             deletions: deletion::load(reader).await?,
             deletion_receipts: deletion::load_receipts(reader).await?,
+            open_indexes: history::OpenIndexes::default(),
+            withheld_indexes: history::WithheldIndexes::default(),
+            compared_copies: history::ComparedCopies::default(),
             put_backs: put_back::load(reader).await?,
             retries: reader.scan_numbered("retry/").await?,
             stored_retries: reader.scan_numbered("sretry/").await?,
@@ -3461,6 +3510,9 @@ impl App {
                 held: backup.waiting.held.iter().copied().collect(),
                 deletions,
                 deletion_receipts,
+                open_indexes: history::OpenIndexes::default(),
+                withheld_indexes: history::WithheldIndexes::default(),
+                compared_copies: history::ComparedCopies::default(),
                 put_backs,
                 retries: backup.waiting.feed_retries.iter().copied().collect(),
                 stored_retries: backup.waiting.retries.iter().copied().collect(),
@@ -3630,6 +3682,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: true,
                 renewed_since_base: false,
                 own_key_checked: true,
@@ -3657,6 +3710,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
+                history_run: std::sync::Weak::new(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -5489,6 +5543,7 @@ impl App {
         send::clear_on_leave(&mut tx)?;
         admission::clear_on_leave(&mut tx)?;
         kept::clear_on_leave(&mut tx)?;
+        history::clear_on_leave(&mut tx)?;
         let mut leave = self.state.leave.unwrap_or_default();
         leave.keys_deleted_ms = Some(now);
         tx.put(key::LEAVE, &leave)?;
@@ -5501,6 +5556,7 @@ impl App {
         self.forget_unawaited();
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
+        self.state.open_indexes.clear();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
     }
@@ -5641,6 +5697,16 @@ impl App {
         budget.spent(self.now())
     }
 
+    /// Take before the first await or fallible call of a step that changes memory first.
+    fn guard_step(&self) -> ReloadGuard {
+        ReloadGuard(Some(Arc::clone(&self.interrupted)))
+    }
+
+    /// Whether the state in memory may be ahead of the store.
+    fn needs_reload(&self) -> bool {
+        self.reload || self.interrupted.load(Ordering::Relaxed)
+    }
+
     /// Refuse reads after a failed or interrupted save until the app reloads from the store.
     fn require_loaded(&self) -> Result<(), AppError> {
         if self.save_needs_reload {
@@ -5653,18 +5719,19 @@ impl App {
     }
 
     async fn reload_if_needed(&mut self) -> Result<(), AppError> {
-        if self.reload {
+        if self.needs_reload() {
             Box::pin(self.ready_local()).await?;
         }
         Ok(())
     }
 
-    /// Reload after a failed commit, and refuse calls the app's state forbids.
+    /// Reload after a failed or interrupted step before using local state.
     async fn ready_local(&mut self) -> Result<(), AppError> {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
-        let told = self.reload || !self.told_loaded;
-        if self.reload {
+        let reload = self.needs_reload();
+        let told = reload || !self.told_loaded;
+        if reload {
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
@@ -5679,6 +5746,7 @@ impl App {
             // queued: a replay that fails is made again by the next call.
             self.queue_unreported_duties().await?;
             self.reload = false;
+            self.interrupted.store(false, Ordering::Relaxed);
             self.save_needs_reload = false;
         }
         self.keep_read_decisions().await?;

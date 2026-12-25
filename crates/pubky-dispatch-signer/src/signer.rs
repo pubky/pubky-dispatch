@@ -315,7 +315,7 @@ impl Signer {
             .acquire(&state::signer_namespace(&identity))
             .await?;
         let set_up = state::set_up(&store, &identity).await;
-        let mut signer = Self::restore_target(env, keyring, store)?;
+        let mut signer = Self::restore_target(env, keyring, store).await?;
         match set_up {
             Ok(false) => {}
             Ok(true) => return Err(Refusal::AlreadySetUp.into()),
@@ -346,7 +346,9 @@ impl Signer {
             return Ok(false);
         }
         let records = state::read(&self.store, &self.state.identity).await?;
-        Ok(records.show_only_a_first_set_up() && !self.shown_at_homeserver().await?)
+        // This signer's own records are new ones, which show only the version spent.
+        let first = records.show_only_a_first_set_up(self.state.signed_through);
+        Ok(first && !self.shown_at_homeserver().await?)
     }
 
     /// The signer whose records the store holds for the identity `keyring` holds the key of.
@@ -1457,13 +1459,7 @@ impl Signer {
         change: impl FnOnce(&mut IdentityBody),
         check: SizeCheck,
     ) -> Result<IdentityBody> {
-        let version = base
-            .version()
-            .max(state.signed_through)
-            .checked_add(1)
-            .ok_or(SignerError::Records(RecordsFault::Invariant(
-                "the version can't go higher",
-            )))?;
+        let version = state.next_version(Some(base))?;
         let mut body = base.next_base()?;
         body.version = version;
         body.signer = state.install;

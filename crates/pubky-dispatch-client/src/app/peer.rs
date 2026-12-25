@@ -1282,7 +1282,7 @@ impl App {
     /// has one held on the feed or stored locally. Nothing after a call that failed: the
     /// entries it took out in memory alone are there again once the state is loaded.
     pub(super) fn forget_unawaited(&mut self) {
-        if self.reload {
+        if self.needs_reload() {
             return;
         }
         let now = self.now();
