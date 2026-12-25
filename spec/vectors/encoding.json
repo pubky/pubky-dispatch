@@ -171,6 +171,28 @@
       "json_hex": "efbbbf7b7d",
       "valid": false,
       "why": "byte order mark"
+    },
+    {
+      "json": "{\"a\":{\"$serde_json::private::RawValue\":\"1\"}}",
+      "valid": false
+    },
+    {
+      "json": "{\"\\u0024serde_json::private::Number\":\"1\"}",
+      "valid": false
+    },
+    {
+      "json": "{\"$serde_json\":\"1\"}",
+      "valid": true
+    },
+    {
+      "json": "{\"v\":1,\"kind\":\"tasks.assignment\",\"body\":{\"metadata\":{\"$serde_json::private::RawValue\":\"1\"}}}",
+      "read_as": "message",
+      "valid": true
+    },
+    {
+      "json": "{\"v\":1,\"kind\":\"tasks.assignment\",\"body\":{\"proof\":{\"$serde_json::private::RawValue\":\"1\"}}}",
+      "read_as": "message",
+      "valid": false
     }
   ],
   "lp": [

@@ -5,6 +5,7 @@
 
 use pubky_dispatch_core::{
     ident::invite_code_hash,
+    json::parse_json,
     records::{AppCert, IdentityDoc},
     sig::SignedDoc,
 };
@@ -316,7 +317,7 @@ pub(super) fn verify_delivery(
     account_identity: &[u8; 32],
     other: Option<&[u8; 32]>,
 ) -> Result<Delivered, ApiError> {
-    let value: Value = serde_json::from_slice(body)
+    let value: Value = parse_json(body)
         .map_err(|_| ApiError::bad_request("7.4.5: the body is a signed identity.json"))?;
     let signed = SignedDoc::from_strict_value(&value)
         .map_err(|_| ApiError::bad_request("7.4.5: the body is a signed identity.json"))?;
