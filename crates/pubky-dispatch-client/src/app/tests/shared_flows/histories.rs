@@ -166,10 +166,22 @@ async fn move_record_after(
     files.push(file.clone());
     let root = put_index(s, app, &files);
     name_root(app, root).await;
-    s.protocol.has_history.store(false, SeqCst);
-    app.delete_record(&s.target(natural), vec![]).await.unwrap();
-    s.protocol.has_history.store(true, SeqCst);
+    delete_as_moved(s, app, natural).await;
     file
+}
+
+/// `app` deletes the record of `natural` as one that moved it: no other write may, where the
+/// protocol names a history. It holds the delete as one of a collection with a history.
+async fn delete_as_moved(s: &Setup, app: &mut App, natural: &str) {
+    let target = s.target(natural);
+    s.protocol.has_history.store(false, SeqCst);
+    app.delete_record(&target, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    let key = app.record_key(&target).unwrap();
+    let held = app.held_record(&key).await.unwrap().unwrap();
+    let mut tx = app.tx().unwrap();
+    app.put_held(&mut tx, &key, &held).await.unwrap();
+    app.commit(tx).await.unwrap();
 }
 
 /// The app after a restart of its process.

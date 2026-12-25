@@ -1026,10 +1026,7 @@ async fn test_history_keeps_what_it_saw_of_a_deleted_record_no_file_accounts_for
         let file = put_file(&s, &phone, &[("a", filed)]);
         let root = put_index(&s, &phone, std::slice::from_ref(&file));
         name_root(&mut phone, root).await;
-        // As the app that moved the record does.
-        s.protocol.has_history.store(false, SeqCst);
-        phone.delete_record(&s.target("a"), vec![]).await.unwrap();
-        s.protocol.has_history.store(true, SeqCst);
+        delete_as_moved(&s, &mut phone, "a").await;
         phone.receive(None).await.unwrap();
         // The root, its page and the file.
         assert_eq!(background(&s, &mut phone).await, 3, "{filed:?}");
