@@ -156,8 +156,11 @@ impl App {
         claim_key: &[u8; 32],
     ) -> Result<(Option<ClaimRead>, Result<IdentityRefresh, AppError>), AppError> {
         Box::pin(async move {
+            // The claim can wait for the store before it checks whether the app is
+            // stopped. Check here too, before either server is asked (Dispatch spec 10.1).
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
             let (claim, answer) = {
-                // The claim's read begins first: an app that is stopped asks neither server.
                 let identity = pin!(self.ask_own_identity());
                 let claim = pin!(self.read_claim(claim_key));
                 match select(claim, identity).await {
