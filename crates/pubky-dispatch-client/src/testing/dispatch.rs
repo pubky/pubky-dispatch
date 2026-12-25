@@ -456,8 +456,8 @@ pub(crate) struct Inner {
     /// kept peers and deny entries an upload adds up to (Dispatch wire 9.2): the wire's defaults
     /// unless a test sets them.
     pub(crate) uploads_per_app_per_hour: u32,
-    pub(crate) max_kept_peers: u64,
-    pub(crate) max_reply_peers: u64,
+    /// The per-kind limits and the storage quota of a batch's operations (Dispatch wire 9.3).
+    pub(crate) ops_limits: pubky_dispatch_core::ops::Limits,
     /// The uploads each app made in the hour of the Dispatch's clock: the hour and the count.
     upload_counts: BTreeMap<[u8; 16], (u64, u32)>,
     /// The `directory_version`: it moves whenever the directory changes.
@@ -483,8 +483,6 @@ pub(crate) struct Inner {
     pub(crate) delivery_proof: Option<SignedDoc>,
     /// The limits an enrollment announces.
     pub(crate) enroll_limits: pubky_dispatch_core::records::Limits,
-    /// The storage quota; none until [`ScriptedDispatch::fill_storage`] sets it.
-    pub(crate) record_quota: Option<u64>,
     /// The data epoch of the first delivered `identity.json` that listed each app.
     pub(crate) listed_at_epoch: BTreeMap<[u8; 16], u64>,
     /// The identity's service time, the last the Dispatch stamped: a request refused before
@@ -510,14 +508,6 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    fn admission_limits(&self) -> pubky_dispatch_core::ops::Limits {
-        pubky_dispatch_core::ops::Limits {
-            max_kept_peers: self.max_kept_peers,
-            max_reply_peers: self.max_reply_peers,
-            ..Default::default()
-        }
-    }
-
     fn fresh(
         identity: IdentityKey,
         service: SigningKey,
@@ -586,8 +576,7 @@ impl Inner {
             open_admission: false,
             admission_staged: false,
             uploads_per_app_per_hour: 60,
-            max_kept_peers: 100_000,
-            max_reply_peers: 100_000,
+            ops_limits: pubky_dispatch_core::ops::Limits::default(),
             upload_counts: BTreeMap::new(),
             directory_version: 0,
             origin: DISPATCH_ORIGIN.to_owned(),
@@ -598,7 +587,6 @@ impl Inner {
             shown_listed_certs: BTreeMap::new(),
             delivery_proof: None,
             enroll_limits: pubky_dispatch_core::records::Limits::default(),
-            record_quota: None,
             listed_at_epoch: BTreeMap::new(),
             handover: None,
             held_app_ids: Vec::new(),
@@ -1841,12 +1829,11 @@ impl ScriptedDispatch {
         self.lock().enroll_limits.quota_bytes = quota_bytes;
     }
 
-    /// Set the storage quota (Dispatch wire 9.2 `record_quota_bytes`) to what the values of the
-    /// records take now: a write that makes them larger is `429 quota_exceeded` until deletes
-    /// make room for it (Dispatch wire 9.3).
-    pub fn fill_storage(&self) {
-        let mut inner = self.lock();
-        inner.record_quota = Some(inner.shared.value_bytes().values().sum());
+    /// Set the per-kind limits and the storage quota of a batch's operations (Dispatch wire
+    /// 9.2, 9.3), the core's defaults unless set. What the account holds past a lowered limit
+    /// stays.
+    pub fn set_ops_limits(&self, limits: pubky_dispatch_core::ops::Limits) {
+        self.lock().ops_limits = limits;
     }
 
     /// Set `uploads_per_app_per_hour` (Dispatch wire 9.2): the recovery uploads the Dispatch
@@ -3381,7 +3368,7 @@ impl Inner {
         self.shared.merge_upload(
             &checked,
             upload.lists.as_ref(),
-            self.max_kept_peers,
+            &self.ops_limits,
             pubky_dispatch_core::ops::Position {
                 generation: self.tip.generation,
                 seq,

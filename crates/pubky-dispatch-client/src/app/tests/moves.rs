@@ -4035,7 +4035,7 @@ async fn two_page_upload() -> (World, Router, Arc<ScriptedDispatch>, App) {
     fill(&next, 3, 4);
     drop(app.allow_list().await.unwrap());
     let third = third_recovering(&w, &router, 3, 2);
-    third.lock().max_kept_peers = 1;
+    third.lock().ops_limits.max_kept_peers = 1;
     third.fail_next(Fault::Unanswered {
         path: "recovery/upload".into(),
         after: 1,
@@ -4156,7 +4156,7 @@ async fn test_capped_kept_peer_upload_retries_the_original_set_after_an_unknown_
     let key = next_key();
     let next =
         ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1).unwrap();
-    next.lock().max_kept_peers = 1;
+    next.lock().ops_limits.max_kept_peers = 1;
     router.add(NEXT, &next);
     publish_at(
         &w,
@@ -4485,7 +4485,7 @@ async fn test_large_signed_lists_resume_only_the_unanswered_page_after_restore()
     let third = third_recovering(&w, &router, 3, 2);
     {
         let mut service = third.lock();
-        service.max_kept_peers = 1;
+        service.ops_limits.max_kept_peers = 1;
     }
     // One raw page reaches the inactive bank, but the next page cannot be
     // stored. The last committed generation and its original duty survive.
@@ -5253,7 +5253,7 @@ async fn test_loss_upload_is_limited_per_hour_and_the_kept_list_is_capped() {
     {
         let mut next = lost.next.lock();
         next.uploads_per_app_per_hour = 2;
-        next.max_kept_peers = 0;
+        next.ops_limits.max_kept_peers = 0;
     }
     let (_, events) = follow_loss(&lost, store as Arc<dyn StateStore>)
         .await
@@ -5756,7 +5756,7 @@ async fn test_erased_account_is_gone_once_the_identity_is_unpublished() {
 /// The signer erases alice's account at the Dispatch (Dispatch wire 7.4.16): from then on the
 /// Dispatch answers every call for her with the `404` of an identity it doesn't host, signed
 /// with its service key.
-async fn signer_erases(w: &World) {
+pub(super) async fn signer_erases(w: &World) {
     let signer = crate::client::DispatchClient::new(
         ORIGIN,
         w.alice.public(),

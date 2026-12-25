@@ -21,7 +21,7 @@ use pubky_dispatch_core::records::{AppCert, AppRecord, ReceiveKeyRecord, Standin
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::json;
 
-use super::shared::{Before, OpContext, Shared, Written, check_storage};
+use super::shared::{Before, OpContext, Shared, Written};
 use super::{Answer, DispatchApp, Inner, Readers, missing};
 use crate::testing::ScriptError;
 
@@ -70,6 +70,8 @@ struct Draft {
     directory_version: u64,
     apps_version: u64,
     reachable_since: BTreeMap<[u8; 16], u64>,
+    /// What each record this batch wrote so far counts against the storage quota.
+    record_bytes: BTreeMap<[u8; 32], u64>,
 }
 
 /// What the no-op and rate rules compare a batch with, before it (Dispatch wire 6.4 step 7).
@@ -234,7 +236,7 @@ impl Inner {
         let (mut draft, states) = {
             let is_current = |app: &[u8; 16]| self.app_current(&self.apps, app);
             let cx = OpContext {
-                limits: self.admission_limits(),
+                limits: self.ops_limits,
                 writer: caller,
                 cert: cert.as_ref(),
                 apps: &self.apps,
@@ -254,19 +256,11 @@ impl Inner {
             let writer = cert.as_ref().map_or(Writer::Signer, Writer::App);
             let mut draft = self.draft();
             let mut states = Vec::with_capacity(ops.len());
-            let mut storage = self
-                .record_quota
-                .map(|quota| (quota, self.shared.value_bytes()));
             for (seq, op) in (self.seq + 1..).zip(&ops) {
                 if skip_shape {
                     check_permission(&op.body().kind, writer)?;
                 } else {
                     check_submission(op.body(), writer, now)?;
-                }
-                if let (Some((quota, held)), OpKind::RecordPut(put)) =
-                    (&mut storage, &op.body().kind)
-                {
-                    check_storage(*quota, held, put)?;
                 }
                 states.push(self.apply_op(&mut draft, op, &cx, cert.as_ref(), seq)?);
             }
@@ -460,6 +454,7 @@ impl Inner {
             directory_version: self.directory_version,
             apps_version: self.apps_version,
             reachable_since: self.reachable_since.clone(),
+            record_bytes: BTreeMap::new(),
         }
     }
 
@@ -493,12 +488,15 @@ impl Inner {
                 .ok_or_else(|| Refusal::bad_request("Dispatch wire 6.2: for an app only"))
         };
         let state = match &body.kind {
-            OpKind::RecordPut(_) => draft.shared.record_put(op, cx, generation, seq)?,
+            OpKind::RecordPut(_) => {
+                let written = &mut draft.record_bytes;
+                draft.shared.record_put(op, cx, generation, seq, written)?
+            }
             OpKind::Claim(fields) => draft.shared.claim(fields, cx)?,
             OpKind::AllowPut { pubky, reason } => draft.shared.allow_put(pubky, *reason, cx)?,
             OpKind::AllowDelete { pubky, reason } => draft.shared.allow_delete(pubky, *reason),
-            OpKind::DenyPut { pubky } => draft.shared.deny(pubky, true)?,
-            OpKind::DenyDelete { pubky } => draft.shared.deny(pubky, false)?,
+            OpKind::DenyPut { pubky } => draft.shared.deny(pubky, true, cx)?,
+            OpKind::DenyDelete { pubky } => draft.shared.deny(pubky, false, cx)?,
             OpKind::InviteCodePut(put) => draft.shared.invite_code_put(put, cx)?,
             OpKind::InviteCodeDelete { code_hash } => draft.shared.invite_code_delete(code_hash)?,
             OpKind::AppPut { record } => self.app_put(draft, own()?.0, record)?,

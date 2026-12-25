@@ -106,7 +106,8 @@ pub enum KeptBatchStatus {
 #[non_exhaustive]
 pub enum KeptBatchDrop {
     /// Refused for good with this error code at or after the service's batch ID lookup
-    /// (Dispatch wire 6.4): never applied ([`super::AppEvent::BatchRefused`]).
+    /// (Dispatch wire 6.4), a full limit (`quota_exceeded`) included: never applied
+    /// ([`super::AppEvent::BatchRefused`]).
     Refused {
         /// The error code.
         code: String,

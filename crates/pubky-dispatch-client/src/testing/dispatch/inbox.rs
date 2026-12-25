@@ -522,11 +522,10 @@ impl Inner {
         let accepted_at = self.now().max(self.stamped_ms);
         if let Some(hash) = invite_code_hash {
             if add_reply_grant {
-                if let Err(refusal) = self.shared.check_peer_capacity(
-                    &identity,
-                    PeerReason::Reply,
-                    &self.admission_limits(),
-                ) {
+                if let Err(refusal) =
+                    self.shared
+                        .check_peer_capacity(&identity, PeerReason::Reply, &self.ops_limits)
+                {
                     return Ok(super::batch::refused(&refusal));
                 }
                 self.service_transition(ServiceTransition::ReplyAdd {
@@ -1079,7 +1078,7 @@ mod tests {
             .merge_upload(
                 &pubky_dispatch_core::recovery::CheckedUpload::default(),
                 Some(&lists),
-                100,
+                &pubky_dispatch_core::ops::Limits::default(),
                 pubky_dispatch_core::ops::Position {
                     generation: 1,
                     seq: 1,

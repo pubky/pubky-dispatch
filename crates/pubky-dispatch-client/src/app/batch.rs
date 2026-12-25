@@ -16,11 +16,14 @@
 //! what to write instead, except after `409 stale_epoch`, when the app seals its record
 //! writes again at the new data epoch and sends it once more ([`App::submit_batch`]); one
 //! sent again from an earlier call is reported as
-//! [`AppEvent::BatchRefused`]. A batch whose answer didn't come back, or may pass unchanged
-//! later (`429`, `503`, `401 stale_timestamp`, an answer that doesn't verify), stays kept,
-//! and the next call that writes, and the next read before its feed, sends it again, the
-//! same bytes, so the service answers it as a retry (Dispatch spec 6.4; Dispatch wire 2.1, 6.4
-//! step 5).
+//! [`AppEvent::BatchRefused`]. A full limit (`429 quota_exceeded`) refuses a batch for good too:
+//! it is checked after the batch ID, so the batch was never applied, and a kept one would hold
+//! back the very write that frees the limit (Dispatch spec 6.4 "Full limits"; Dispatch wire 6.4
+//! steps 5 and 9). A batch whose answer didn't come back, or may pass unchanged later (`429
+//! rate_limited`, `503`, `401 stale_timestamp`, an answer that doesn't verify), stays kept, and
+//! the next call that writes, and the next read before its feed, sends it again, the same
+//! bytes, so the service answers it as a retry (Dispatch spec 6.4; Dispatch wire 2.1, 6.4 step
+//! 5).
 
 use std::collections::BTreeSet;
 
@@ -447,9 +450,11 @@ impl App {
     /// Retry after earlier batches settle.
     ///
     /// A lasting Dispatch refusal such as `409 conflict` drops the batch and returns the
-    /// refusal, including `current` on conflict. After saving, a network failure, `429`,
-    /// `503`, an unverifiable answer, a caller refusal before first send, an alarm or a
-    /// failed commit can leave the batch pending. [`AppError::Kept`] includes its cause.
+    /// refusal, including `current` on conflict. So does a full limit, `429 quota_exceeded`,
+    /// whose `current` names it as `limit`: free room and build the batch again, or give it
+    /// up. After saving, a network failure, `429 rate_limited`, `503`, an unverifiable
+    /// answer, a caller refusal before first send, an alarm or a failed commit can leave the
+    /// batch pending. [`AppError::Kept`] includes its cause.
     ///
     /// # Queue order and retries
     ///

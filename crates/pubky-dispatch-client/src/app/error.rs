@@ -358,9 +358,9 @@ pub enum AppError {
         since_ms: u64,
     },
     /// The call's own batch was signed and kept, and couldn't be settled now; `error` says
-    /// why. Most often the network failed, or the Dispatch answered `429`, `503`, `410
-    /// moved`, `401 stale_timestamp` or `409 identity_needed`, or an answer didn't verify;
-    /// also a refusal about the caller met before the batch was sent, such as `403
+    /// why. Most often the network failed, or the Dispatch answered `429 rate_limited`,
+    /// `503`, `410 moved`, `401 stale_timestamp` or `409 identity_needed`, or an answer
+    /// didn't verify; also a refusal about the caller met before the batch was sent, such as `403
     /// cert_expired` on the service time read first, an alarm, or a failed commit after the
     /// batch was kept. The app sends it again, the same bytes, before its next write and at
     /// the start of its next read ([`super::App::submit_batch`], [`super::App::receive`]),
@@ -550,9 +550,13 @@ pub(crate) fn never_left(error: &AppError) -> bool {
 
 /// Whether the Dispatch refused these exact bytes for good, so that sending them again can't
 /// pass (Dispatch spec 6.4): the Retry column says "No", or allows the call only once it is
-/// built again (after re-reading, with the key bundle, signed again or sealed again). Every
-/// other failure may pass with the same bytes later: `429`, `503`, `401 stale_timestamp`
-/// (the request is signed again, the body isn't), `409 identity_needed`, `410 moved`, a
+/// built again (after re-reading, with the key bundle, signed again or sealed again), or the
+/// batch met a full limit (`429 quota_exceeded`). That one could pass once the limit frees,
+/// but often only a later write of this identity frees it, so the batch is over rather than
+/// held in front of that write: limits are checked after the batch ID (Dispatch wire 6.4 steps
+/// 5 and 9), so it was never applied (Dispatch spec 6.4 "Full limits"). Every other failure
+/// may pass with the same bytes later: `429 rate_limited`, `503`, `401 stale_timestamp` (the
+/// request is signed again, the body isn't), `409 identity_needed`, `410 moved`, a
 /// transport failure, an answer whose signature didn't verify or that didn't read, which
 /// may not be the service's (Dispatch wire 2.1, 7.1), or one given before the body was read
 /// ([`ClientError::BodyUnread`]), which may answer other bytes. An answer with a code this
@@ -576,12 +580,12 @@ pub(crate) fn refused_for_good(error: &AppError) -> Option<ErrorCode> {
         | Retry::AfterReread
         | Retry::AfterKeyBundle
         | Retry::AfterResigning
-        | Retry::AfterResealing => Some(*code),
+        | Retry::AfterResealing
+        | Retry::WhenLimitFrees => Some(*code),
         Retry::WithNewTimestamp
         | Retry::AfterDeliveringIdentity
         | Retry::AtNextService
         | Retry::AfterRetryAfter
-        | Retry::WhenLimitFrees
         | Retry::Yes
         | Retry::HeldForNextGeneration => None,
     }
@@ -733,6 +737,7 @@ mod tests {
         test_refused_for_good_stale_epoch_needs_the_full_binding => StaleEpoch,
         test_refused_for_good_stale_generation_needs_the_full_binding => StaleGeneration,
         test_refused_for_good_stale_key_needs_the_full_binding => StaleKey,
+        test_refused_for_good_quota_exceeded_needs_the_full_binding => QuotaExceeded,
     }
 
     #[test]
@@ -752,6 +757,7 @@ mod tests {
             ErrorCode::StaleEpoch,
             ErrorCode::StaleGeneration,
             ErrorCode::StaleKey,
+            ErrorCode::QuotaExceeded,
         ];
         for code in ErrorCode::ALL {
             let error = AppError::Dispatch(ClientError::Dispatch {
@@ -837,7 +843,6 @@ mod tests {
     fn test_refused_for_good_keeps_what_may_pass_unchanged() {
         for code in [
             ErrorCode::RateLimited,
-            ErrorCode::QuotaExceeded,
             ErrorCode::Unavailable,
             ErrorCode::Staged,
             ErrorCode::StaleTimestamp,
@@ -854,6 +859,7 @@ mod tests {
             ErrorCode::StaleEpoch,
             ErrorCode::StaleGeneration,
             ErrorCode::TooLarge,
+            ErrorCode::QuotaExceeded,
         ] {
             assert_eq!(refused_for_good(&answer(code)), Some(code), "{code}");
         }

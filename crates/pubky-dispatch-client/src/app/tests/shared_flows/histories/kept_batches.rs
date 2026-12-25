@@ -29,35 +29,34 @@ async fn write(
     app.put_record(&s.target(natural), value, vec![]).await
 }
 
-/// An account at its storage quota: the Dispatch refuses a write that needs more, the app keeps
-/// it, and its other writes wait behind it. A move goes ahead of it and makes the room, also where
-/// a batch of the move itself didn't get through and waits behind it.
+/// From now on the Dispatch refuses a write that needs more storage, until deletes make room.
+fn fill_storage(s: &Setup) {
+    let mut dispatch = s.w.dispatch.lock();
+    let values = dispatch.shared.records.values();
+    let stored = values.map(|record| record.value_bytes).sum();
+    dispatch.ops_limits.record_quota_bytes = stored;
+}
+
+/// An account at its storage quota gets room from a move: the history record goes with the first
+/// deletes. Also where that batch didn't get through at once.
 #[tokio::test]
-async fn test_history_makes_the_room_a_kept_batch_waits_for() {
+async fn test_history_move_makes_room_at_the_storage_quota() {
     for cut_off in [false, true] {
         let (s, mut phone) = Box::pin(with_finished_records()).await;
-        s.w.dispatch.fill_storage();
+        fill_storage(&s);
         let refused = write(&s, &mut phone, "more", &big("more")).await;
-        let refused = refused.unwrap_err();
-        assert_eq!(refused.code(), Some(ErrorCode::QuotaExceeded));
-        let kept = refused.kept_batch().unwrap();
-        let behind = write(&s, &mut phone, "other", &value(&["1"])).await;
-        assert!(matches!(behind, Err(AppError::Ahead { .. })));
+        assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::QuotaExceeded));
+        assert!(phone.kept_batches().await.unwrap().is_empty());
         if cut_off {
             unreachable_once(&s);
             let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
             let (_, error) = failed_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
             assert!(error.kept_batch().is_some());
+            assert!(RECORDS.iter().all(|r| live_at_dispatch(&s, &phone, r)));
+            phone.receive(None).await.unwrap();
         }
-        phone.receive(None).await.unwrap();
-        assert!(RECORDS.iter().all(|r| live_at_dispatch(&s, &phone, r)));
         move_all(&s, &mut phone).await;
-        let status = phone.kept_batch(kept).await.unwrap();
-        assert!(matches!(status, Some(KeptBatchStatus::Kept { .. })));
-        assert_eq!(phone.kept_batches().await.unwrap().len(), 1);
-        phone.receive(None).await.unwrap();
-        assert!(phone.kept_batches().await.unwrap().is_empty());
-        assert!(live_at_dispatch(&s, &phone, "more"));
+        write(&s, &mut phone, "more", &big("more")).await.unwrap();
         let filed = BTreeSet::from_iter(RECORDS[..8].iter().copied());
         assert_eq!(found_in_files(&s, "new").await, filed, "{cut_off}");
     }
