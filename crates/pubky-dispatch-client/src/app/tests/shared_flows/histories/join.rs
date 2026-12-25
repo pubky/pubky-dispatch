@@ -1,7 +1,6 @@
 //! Joining the indexes after a provider loss.
 
 use super::*;
-use crate::app::records::record_key_of;
 
 /// Run `run` until `app` wrote its joined index at the Homeserver: that task's answer. First come
 /// the listing, the roots and the pages.
@@ -374,15 +373,51 @@ async fn test_history_join_gives_way_to_a_write_the_app_refuses() {
     assert_eq!(moved(&s, &phone, "c").await, listed);
 }
 
-/// The same where one root names every file, so that the app writes none, and only then hears of
-/// the write that came first.
+/// Once another write of the history record came before the app's own, the root that one replaced
+/// can go, and so can the one the app joined first. The next one it joins has no page of theirs.
+#[tokio::test]
+async fn test_history_join_takes_its_own_index_for_the_same_write_only() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+    let first = put_index(&s, &phone, &files);
+    name_root(&mut phone, first).await;
+    put_index_after_a_loss(&s, &phone, &files[1..], Some(5_000));
+    lose_service(&s, 1);
+    follow_the_loss(&mut phone).await;
+    follow_the_loss(&mut tablet).await;
+    let there = || s.w.homeserver.paths(&s.w.alice.public(), FOLDER);
+    let before = there();
+    let mut run = HistoryRun::reading();
+    let written = joined_index(&s, &mut phone, &mut run).await;
+    let with_own = there();
+    assert!(with_own.len() > before.len());
+    let root = put_index(&s, &tablet, &files[..1]);
+    refused_by_others(&s, &mut tablet, root).await;
+    phone.finish_history_task(&mut run, written).await.unwrap();
+    finish_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
+    for path in &with_own {
+        s.w.homeserver.remove(s.w.alice.public(), path);
+    }
+    let mut other = joined(&s, "other").await;
+    background(&s, &mut other).await;
+    for (natural, file) in ["a", "b"].iter().zip(&files) {
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &other, natural).await, listed);
+    }
+}
+
+/// The same where the root of the history record names every file, so that the app writes none, and
+/// only then hears of the write that came first.
 #[tokio::test]
 async fn test_history_whose_one_root_gives_way_to_a_write_lists_again() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
     let file = put_file(&s, &phone, &[("a", &["1"])]);
-    put_index(&s, &phone, std::slice::from_ref(&file));
+    let root = put_index(&s, &phone, std::slice::from_ref(&file));
+    name_root(&mut phone, root).await;
     lose_service(&s, 1);
     follow_the_loss(&mut phone).await;
     follow_the_loss(&mut tablet).await;
@@ -400,6 +435,124 @@ async fn test_history_whose_one_root_gives_way_to_a_write_lists_again() {
     finish_at(&homeserver, &mut phone, &mut run).await;
     assert_eq!(homeserver.listings.load(SeqCst), 2);
     for (natural, file) in ["a", "c"].iter().zip([&file, &later]) {
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, natural).await, listed);
+    }
+}
+
+/// The write that came first replaced a root which this app has read, and its app removed that one
+/// and its page. No history record names them again: an app that had that index in full joins the
+/// other one with what it knows, and one that hadn't leaves the record as it is.
+#[tokio::test]
+async fn test_history_names_no_root_that_another_app_removed_meanwhile() {
+    for knows in [true, false] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+        let replaced = put_index(&s, &phone, &files);
+        let pages = pages_there(&s);
+        name_root(&mut phone, replaced).await;
+        if knows {
+            background(&s, &mut phone).await;
+        }
+        lose_service(&s, 1);
+        follow_the_loss(&mut phone).await;
+        follow_the_loss(&mut tablet).await;
+        // The listing, the root and, for the first time, its page.
+        let mut run = HistoryRun::reading();
+        for _ in 0..if knows { 2 } else { 3 } {
+            let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+            let answer = task.run(s.w.homeserver.as_ref()).await;
+            phone.finish_history_task(&mut run, answer).await.unwrap();
+        }
+        let root = put_index(&s, &tablet, &files[..1]);
+        refused_by_others(&s, &mut tablet, root).await;
+        spoil(&s, StoredKind::Root, &replaced, None);
+        for page in &pages {
+            let page = unb64_array(page).unwrap();
+            spoil(&s, StoredKind::Page, &page, None);
+        }
+        finish_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
+        // What the Dispatch has now names files that are there.
+        let mut other = joined(&s, "other").await;
+        background(&s, &mut other).await;
+        let [first, second] = files.each_ref().map(|file| Moved::Listed(vec![file.name]));
+        assert_eq!(moved(&s, &other, "a").await, first);
+        if knows {
+            assert_eq!(moved(&s, &other, "b").await, second);
+            assert_eq!(moved(&s, &phone, "b").await, second);
+        } else {
+            assert_eq!(moved(&s, &other, "b").await, Moved::NotListed);
+            assert_eq!(moved(&s, &phone, "b").await, MOVED_LOST);
+        }
+    }
+}
+
+/// While the history record can't be written, the app reads and writes nothing for it: until its
+/// evidence is uploaded after the loss, and behind a batch kept from an earlier call.
+#[tokio::test]
+async fn test_history_join_waits_until_the_record_can_be_written() {
+    for uploaded in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+        for file in &files {
+            put_index(&s, &phone, std::slice::from_ref(file));
+        }
+        lose_service(&s, 1);
+        phone.refresh_identity().await.unwrap();
+        if uploaded {
+            phone.receive(None).await.unwrap();
+        }
+        let path = if uploaded { "ops" } else { "recovery/upload" }.into();
+        s.w.dispatch
+            .fail_next(Fault::Unreachable { path, after: 0 });
+        if uploaded {
+            let target = s.target("c");
+            let kept = phone.put_record(&target, &value(&["1"]), vec![]).await;
+            assert!(kept.unwrap_err().kept_batch().is_some());
+        } else {
+            assert!(phone.receive(None).await.is_err());
+        }
+        assert_eq!(background(&s, &mut phone).await, 0, "{uploaded}");
+        assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
+        phone.receive(None).await.unwrap();
+        background(&s, &mut phone).await;
+        for (natural, file) in ["a", "b"].iter().zip(&files) {
+            let listed = Moved::Listed(vec![file.name]);
+            assert_eq!(moved(&s, &phone, natural).await, listed);
+        }
+    }
+}
+
+/// A joined index whose history record the Dispatch then refused is there for the next run, which
+/// writes no other one for the same files.
+#[tokio::test]
+async fn test_history_join_writes_the_same_index_once() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let naturals = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let files = naturals.map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+    for file in &files {
+        put_index(&s, &phone, std::slice::from_ref(file));
+    }
+    lose_service(&s, 1);
+    follow_the_loss(&mut phone).await;
+    s.w.dispatch.fail_next(Fault::Error {
+        path: "ops".into(),
+        code: ErrorCode::TooLarge,
+        current: json!(null),
+    });
+    let homeserver = s.w.homeserver.as_ref();
+    let mut run = HistoryRun::reading();
+    let (_, error) = failed_at(homeserver, &mut phone, &mut run).await;
+    assert_eq!(error.code(), Some(ErrorCode::TooLarge));
+    let there = || s.w.homeserver.paths(&s.w.alice.public(), FOLDER);
+    let before = there();
+    background(&s, &mut phone).await;
+    assert_eq!(there(), before);
+    for (natural, file) in naturals.iter().zip(&files) {
         let listed = Moved::Listed(vec![file.name]);
         assert_eq!(moved(&s, &phone, natural).await, listed);
     }
@@ -488,20 +641,30 @@ async fn test_history_names_the_only_index_again_after_a_provider_loss() {
 }
 
 /// The history record can go with the provider. The roots at the Homeserver still say that
-/// records moved.
+/// records moved. The app that wrote one that no history record names may remove it and its pages,
+/// so the joined index has none of them.
 #[tokio::test]
 async fn test_history_whose_record_a_loss_took_is_found_at_the_homeserver() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     phone.receive(None).await.unwrap();
     let file = put_file(&s, &phone, &[("a", &["1"])]);
-    put_index(&s, &phone, std::slice::from_ref(&file));
+    let found = put_index(&s, &phone, std::slice::from_ref(&file));
+    let pages = pages_there(&s);
     assert_eq!(moved(&s, &phone, "a").await, Moved::NoHistory);
     lose_service(&s, 1);
     follow_the_loss(&mut phone).await;
     assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
     background(&s, &mut phone).await;
-    assert_eq!(moved(&s, &phone, "a").await, Moved::Listed(vec![file.name]));
+    let listed = Moved::Listed(vec![file.name]);
+    assert_eq!(moved(&s, &phone, "a").await, listed);
+    spoil(&s, StoredKind::Root, &found, None);
+    for page in &pages {
+        spoil(&s, StoredKind::Page, &unb64_array(page).unwrap(), None);
+    }
+    let mut other = joined(&s, "other").await;
+    background(&s, &mut other).await;
+    assert_eq!(moved(&s, &other, "a").await, listed);
 }
 
 #[tokio::test]
@@ -757,13 +920,24 @@ async fn test_history_whose_index_the_app_opened_isnt_none_without_a_root() {
     assert_eq!(background(&s, &mut phone).await, 0);
 }
 
-/// An index that one root has no room for is left as it is, and the run goes on.
+/// Where the root that the history record names has no room for the others' files, the joined
+/// index gets a root of its own.
 #[tokio::test]
-async fn test_history_leaves_indexes_that_one_root_has_no_room_for() {
+async fn test_history_joins_into_another_root_where_the_current_one_is_full() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    let update = Index::with_files(None, [&first], None).unwrap().unwrap();
+    // Two files with more keys than one page holds.
+    let files = ["a", "b"].map(|natural| {
+        let key = phone.record_key(&s.target(natural)).unwrap();
+        let others = (0..9_000_u32).map(|number| {
+            let mut other = [key[0]; 32];
+            other[1..5].copy_from_slice(&number.to_be_bytes());
+            other
+        });
+        let keys: Vec<_> = [key].into_iter().chain(others).collect();
+        ListedFile::new(key, &keys).unwrap()
+    });
+    let update = Index::with_files(None, &files[..1], None).unwrap().unwrap();
     let page = update.pages[0].to_json().unwrap();
     let page = put_stored(&s, &phone, StoredKind::Page, &page);
     let root = update.root(&[page]).unwrap().to_json().unwrap();
@@ -771,21 +945,16 @@ async fn test_history_leaves_indexes_that_one_root_has_no_room_for() {
     full["note"] = json!("");
     let room = 262_140 - full.to_string().len();
     full["note"] = json!("x".repeat(room));
-    let full = full.to_string().into_bytes();
-    // The time of a loss no longer fits. The first by name is the one the others go into.
-    let second = put_file(&s, &phone, &[("b", &["2"])]);
-    let other = put_index_after_a_loss(&s, &phone, &[second], Some(5_000));
-    while let name = put_stored(&s, &phone, StoredKind::Root, &full)
-        && name > other
-    {
-        spoil(&s, StoredKind::Root, &name, None);
-    }
+    let full = put_stored(&s, &phone, StoredKind::Root, full.to_string().as_bytes());
+    name_root(&mut phone, full).await;
+    put_index(&s, &phone, &files[1..]);
     lose_service(&s, 1);
     follow_the_loss(&mut phone).await;
-    let applied = s.w.dispatch.applied().len();
     background(&s, &mut phone).await;
-    assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST);
-    assert_eq!(s.w.dispatch.applied().len(), applied);
+    for (natural, file) in ["a", "b"].iter().zip(&files) {
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, natural).await, listed);
+    }
     assert_eq!(background(&s, &mut phone).await, 0);
 }
 

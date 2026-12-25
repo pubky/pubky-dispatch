@@ -1015,6 +1015,8 @@ pub struct App {
     absences: history::Absences,
     /// The histories somebody waits for. In memory only.
     wanted_histories: history::WantedHistories,
+    /// The indexes this app joined that no history record names yet, in memory only.
+    joined_roots: history::JoinedRoots,
     /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
     /// wait, both device clock, and the answer's code: no read sends the kept batches again in
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
@@ -1453,6 +1455,7 @@ impl App {
                 history_run: std::sync::Weak::new(),
                 absences: history::Absences::default(),
                 wanted_histories: history::WantedHistories::default(),
+                joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -1675,6 +1678,7 @@ impl App {
                 history_run: std::sync::Weak::new(),
                 absences: history::Absences::default(),
                 wanted_histories: history::WantedHistories::default(),
+                joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -3699,6 +3703,7 @@ impl App {
                 history_run: std::sync::Weak::new(),
                 absences: history::Absences::default(),
                 wanted_histories: history::WantedHistories::default(),
+                joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -5550,6 +5555,7 @@ impl App {
         self.state.compared_copies = history::ComparedCopies::default();
         self.absences = history::Absences::default();
         self.wanted_histories = history::WantedHistories::default();
+        self.joined_roots = history::JoinedRoots::default();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
     }

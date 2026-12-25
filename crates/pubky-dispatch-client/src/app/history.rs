@@ -22,6 +22,7 @@ mod run;
 pub(super) use absences::Absences;
 pub(super) use copies::ComparedCopies;
 pub(super) use index::{KEPT_IN_PLACE, OpenIndexes, WithheldIndexes, clear_on_leave, judge};
+pub(super) use join::JoinedRoots;
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
 pub(super) use run::WantedHistories;
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};

@@ -661,6 +661,7 @@ impl App {
                 let NewIndex { base, pages, root } = *new;
                 let pages = pages.into_iter().map(|(stored, page)| (stored.name, page));
                 self.keep_pages(&place, pages.collect()).await?;
+                self.joined_roots.note(&place, &base, root.0.name);
                 let step = self.name_index(&place, base, root.0.name, &root.1).await?;
                 if matches!(step, Step::Done) {
                     run.leave();
