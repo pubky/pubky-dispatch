@@ -422,7 +422,8 @@ pub enum LeaveReport {
     /// own `identity.json` may go on listing it until the user removes it in the signer, and
     /// another copy of the app may go on under the App ID. So it ends, while the app is still
     /// listed, for a paused one ([`App::pause`]), for one restored that hasn't registered its
-    /// own receive key yet, and for one whose leave the service refused (Dispatch spec 12.3).
+    /// own receive key yet, and for one whose leave the service refused or, holding no account
+    /// of the identity, couldn't take (Dispatch spec 12.3).
     EndedHere,
 }
 
@@ -2995,9 +2996,10 @@ impl App {
                 return Err(Refusal::BackupNamingKey.into());
             }
             let same_installation = installation.is_some();
-            let naming_part = if same_installation {
-                let installed = old.get::<NamingKey>(key::NAMING).await?;
-                if installed.as_ref() != Some(&backup.naming) {
+            // A leave deletes the naming key with the others (Dispatch spec 12.3): over a store
+            // that holds none, the backup's is verified as on a fresh one.
+            let naming_part = if let Some(installed) = old.get::<NamingKey>(key::NAMING).await? {
+                if installed != backup.naming {
                     return Err(Refusal::BackupNamingKey.into());
                 }
                 old.get(key::NAMING_PART).await?.ok_or_else(corrupt)?
@@ -5305,7 +5307,9 @@ impl App {
     ///   own receive key yet, with either mode, since it took nothing over from the copy in
     ///   use: neither the service nor the Homeserver is told;
     /// - with either mode, where the service refuses the leave of an app that
-    ///   `identity.json` still lists, as with an expired certificate.
+    ///   `identity.json` still lists, as with an expired certificate;
+    /// - with either mode, where the service holds no account of the identity, as after an
+    ///   erasure (Dispatch spec 12.7).
     ///
     /// An app that the own `identity.json` it holds lists no more has left already, paused or
     /// restored too: neither is told, and each mode goes on as after a leave the service took.
@@ -5352,9 +5356,17 @@ impl App {
             // (Dispatch spec 3.6). Nothing takes a leave back, so it looks each time, however
             // recently the app did.
             self.uncheck_own_key();
-            self.check_own_key().await?;
-            if !self.leave_at_service(two_step).await? {
-                return Ok(false);
+            let left = match self.check_own_key().await {
+                Ok(_) => self.leave_at_service(two_step).await,
+                Err(error) => Err(error),
+            };
+            match left {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                // Nobody to tell: the App ID ends with the account, or goes on with one the
+                // identity has again (Dispatch spec 12.7).
+                Err(error) if self.holds_no_account(&error) => return Ok(false),
+                Err(error) => return Err(error),
             }
         }
         self.release_put_backs_on_leave().await?;
@@ -5366,6 +5378,21 @@ impl App {
         self.commit(tx).await?;
         self.events.push(AppEvent::Left);
         Ok(true)
+    }
+
+    /// Whether a leave failed with `error` for want of an account: the service says with its
+    /// key that it doesn't host the identity, or the app knows the account erased, after which
+    /// the service may answer nothing it can check (Dispatch spec 12.7).
+    fn holds_no_account(&self, error: &AppError) -> bool {
+        let erased = self
+            .state
+            .gone
+            .is_some_and(|gone| gone.reason == provider::GoneReason::Erased);
+        match error.unkept() {
+            AppError::Dispatch(answer) => erased || answer.is_not_hosted(),
+            AppError::Transport(_) => erased,
+            _ => false,
+        }
     }
 
     /// How a leave whose keys are deleted ended.
