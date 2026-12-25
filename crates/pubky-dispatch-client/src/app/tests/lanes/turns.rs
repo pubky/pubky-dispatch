@@ -13,16 +13,16 @@ const TICK_MS: u64 = 100;
 const LIMIT_MS: u64 = 40_000;
 
 /// The longest that new work waits for the end of its turn when `others` came before it: in each
-/// turn three quarters of the places get to others.
+/// turn half of the places get to others.
 fn new_work_ms(others: usize) -> u64 {
-    let turns = (4 * (others + 1)).div_ceil(3 * PEERS_ASKED_AT_ONCE);
+    let turns = (2 * (others + 1)).div_ceil(PEERS_ASKED_AT_ONCE);
     u64::try_from(turns).unwrap() * (TURN_MS + TICK_MS)
 }
 
 /// The same for later work, whose turns are at most twice as long as a request takes, or a little
-/// less, and which has a quarter of the places for itself.
+/// less, and which has the other half of the places for itself.
 fn later_work_ms(others: usize) -> u64 {
-    let turns = (4 * (others + 1)).div_ceil(PEERS_ASKED_AT_ONCE);
+    let turns = (2 * (others + 1)).div_ceil(PEERS_ASKED_AT_ONCE);
     u64::try_from(turns).unwrap() * (32 * TURN_MS + TICK_MS)
 }
 
@@ -56,6 +56,13 @@ fn to(contacts: &[Contact]) -> Vec<[u8; 32]> {
 
 /// Ask what is due while the clock goes on, until `done`. Returns how long that took.
 async fn drive_until(s: &Setup, app: &mut App, done: impl Fn() -> bool) -> u64 {
+    let took_ms = drive_or_end(s, app, &done).await;
+    assert!(done(), "nothing is due any more");
+    took_ms
+}
+
+/// The same, or until nothing is due any more.
+async fn drive_or_end(s: &Setup, app: &mut App, done: impl Fn() -> bool) -> u64 {
     let began_ms = s.w.clock.now_ms();
     let took_ms = || s.w.clock.now_ms() - began_ms;
     let app = &tokio::sync::Mutex::new(app);
@@ -76,7 +83,6 @@ async fn drive_until(s: &Setup, app: &mut App, done: impl Fn() -> bool) -> u64 {
     });
     if let Either::Left((ended, _)) = select(driving, ticking).await {
         ended.unwrap();
-        assert!(done(), "nothing is due any more");
     }
     took_ms()
 }
@@ -209,7 +215,7 @@ async fn test_turns_slow_homeserver_gets_a_whole_read() {
         Either::Left((_, writing)) => writing.await,
         Either::Right((took_ms, _)) => took_ms,
     };
-    let whole_reads = (4 * (count + 1)).div_ceil(PEERS_ASKED_AT_ONCE) + 1;
+    let whole_reads = (2 * (count + 1)).div_ceil(PEERS_ASKED_AT_ONCE) + 1;
     let whole_reads = u64::try_from(whole_reads).unwrap();
     let bound_ms = TURN_MS + TICK_MS + whole_reads * (READ_LIMIT_MS + TICK_MS);
     assert!(took_ms <= bound_ms, "{took_ms} ms");
@@ -345,6 +351,34 @@ async fn test_turns_slow_first_message_arrives() {
     assert_eq!(s.reads_of(&carol.pubky), 1);
 }
 
+/// A first message that takes longer than a turn, as its servers are slow, keeps its place while
+/// only later work waits, which has its half: a whole read counts for later work, but only while
+/// it is out.
+#[tokio::test]
+async fn test_turns_slow_first_message_keeps_its_place_before_later_work() {
+    let (s, mut app, latent, silent) = known_contacts(2 * PEERS_ASKED_AT_ONCE).await;
+    for contact in &silent {
+        contact.silence(&latent, "inbox");
+    }
+    queue_to(&s, &mut app, &to(&silent)).await;
+    app.flush_outbox_apart().await.unwrap();
+    let began_ms = s.w.clock.now_ms();
+    let had_turns = || s.w.clock.now_ms() > began_ms + 4 * TURN_MS;
+    drive_until(&s, &mut app, had_turns).await;
+    let carol = Contact::new(&s, "carol");
+    latent.slow_ms.lock().unwrap().insert(carol.pubky, 1_500);
+    carol.silent.slow_ms.store(900, Ordering::SeqCst);
+    let id = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_message_apart(&id[0]).await.unwrap();
+    let took_ms = drive_until(&s, &mut app, || carol.dispatch.received() == id).await;
+    // Its Homeserver answers once and its Dispatch three times.
+    let try_ms = 1_500 + 3 * 900;
+    assert!(took_ms <= TURN_MS + TICK_MS + try_ms, "{took_ms} ms");
+    let paths = carol.silent.paths.lock().unwrap();
+    let appends = paths.iter().filter(|path| path.ends_with("/inbox"));
+    assert_eq!(appends.count(), 1);
+}
+
 /// A contact whose Homeserver answers and whose Dispatch never does, while others always wait:
 /// its first turn brings an answer, but not the one it was for, so it is later work with longer
 /// turns, until a request had all the time it gets. Then its Dispatch is known as silent.
@@ -374,4 +408,44 @@ async fn test_turns_dead_dispatch_is_found_out_while_others_wait() {
     let then_ms = s.w.clock.now_ms();
     drive_until(&s, &mut app, || s.w.clock.now_ms() > then_ms).await;
     assert!(!app.messages_to_send().contains(&id[0]), "its try ended");
+}
+
+/// Turns shorter than a request takes mean more requests to a server that never answers. While
+/// the app flushes and receives each minute, and more such servers are due than there are places,
+/// each is asked at most twice a minute for a look-up, once for a first turn and once for a whole
+/// read, and at most three times for a message, as its turns get longer. Without turns it would
+/// be once for each.
+#[tokio::test]
+async fn test_turns_silent_servers_are_not_asked_much_more_often() {
+    const MINUTES: usize = 10;
+    let count = PEERS_ASKED_AT_ONCE + 8;
+    let (s, mut app, latent, silent) = known_contacts(count).await;
+    let strangers: Vec<Sender> = (0..count)
+        .map(|n| Sender::new(&s.w, &format!("stranger {n}")))
+        .collect();
+    *latent.silent.lock().unwrap() = strangers.iter().map(Sender::pubky).collect();
+    for stranger in &strangers {
+        stranger.note(&s.w, app.app_id());
+    }
+    for contact in &silent {
+        contact.silence(&latent, "inbox");
+        contact.silent.limit_ms.store(LIMIT_MS, Ordering::SeqCst);
+        contact.silent.paths.lock().unwrap().clear();
+    }
+    queue_to(&s, &mut app, &to(&silent)).await;
+    for _ in 0..MINUTES {
+        let ends_ms = s.w.clock.now_ms() + 60_000;
+        app.flush_outbox_apart().await.unwrap();
+        while app.receive(None).await.unwrap().more {}
+        drive_or_end(&s, &mut app, || s.w.clock.now_ms() >= ends_ms).await;
+        s.w.clock.set_ms(ends_ms.max(s.w.clock.now_ms()));
+    }
+    for contact in &silent {
+        let asked = contact.silent.paths.lock().unwrap().len();
+        assert!((1..=3 * MINUTES).contains(&asked), "a message: {asked}");
+    }
+    for stranger in &strangers {
+        let asked = usize::try_from(s.reads_of(&stranger.pubky())).unwrap();
+        assert!((1..=2 * MINUTES).contains(&asked), "a look-up: {asked}");
+    }
 }

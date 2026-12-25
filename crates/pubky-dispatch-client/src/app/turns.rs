@@ -11,17 +11,16 @@
 //!   lane that has no copy yet, count for no server.
 //! - **New and later work:** a counterparty is new work again once what it was due for ended with
 //!   an answer: the try of a message, or the look-up. Until then it is later work after a turn,
-//!   and so is a sender the app knows nothing of. Later work has a quarter of the places for
-//!   itself, of all and of each server's, and new work the others. Each kind uses what the other
-//!   leaves free, but new work gets back what it lent after [`TURN_MS`]. Within a kind, first come
-//!   first served.
+//!   and so is a sender the app knows nothing of. Each kind has half of the places for
+//!   itself, of all and of each server's, and uses what the other leaves free, but new work gets
+//!   back what it lent after [`TURN_MS`]. Within a kind, first come first served.
 //! - **A turn** covers all requests of a lane and lasts [`TURN_MS`], for later work twice as long
 //!   each time, until it is longer than a request takes. Then the lane gives way to work that
 //!   waits and can take its place, and goes on later. If none waits, nothing is cut. Later work
 //!   that has to go sooner, from a place it was lent, keeps its number in the line and the length
 //!   of its turn, so it comes to a turn it can use.
 //! - **A read by the host** may end only by itself ([`App::read_limit_ms`]). As many as later work
-//!   has places for itself may take [`READ_LIMIT_MS`], and whoever makes one is later work. The
+//!   has places for itself may take [`READ_LIMIT_MS`], and count among these meanwhile. The
 //!   others end with a first turn, so all places but these change hands when they are to. Work
 //!   whose read was cut short, and that has nothing else to go by, waits for such a place.
 //!
@@ -106,6 +105,11 @@ impl Place {
         }
     }
 
+    /// Whether it is one of later work's places, as each is while a whole read is out.
+    fn is_later(&self) -> bool {
+        self.turn.later || self.is_long
+    }
+
     /// When its turn is over.
     fn ends_ms(&self) -> u64 {
         self.since_ms.saturating_add(self.turn.turn_ms)
@@ -145,19 +149,13 @@ impl Scope<'_> {
     fn taken(&self, taken: &[Place], later: bool) -> (usize, usize) {
         let here = taken.iter().filter(|place| self.holds(&place.turn));
         here.fold((0, 0), |(all, own), place| {
-            (all + 1, own + usize::from(place.turn.later == later))
+            (all + 1, own + usize::from(place.is_later() == later))
         })
     }
 
-    /// How many of the places a kind has for itself: with a quarter for later work, new work gets
-    /// through a crowd of silent servers sooner than with half, and later work still goes on.
-    fn share(&self, later: bool) -> usize {
-        let of_later = self.places / 4;
-        if later {
-            of_later
-        } else {
-            self.places - of_later
-        }
+    /// How many of the places each kind has for itself.
+    fn share(&self) -> usize {
+        self.places / 2
     }
 }
 
@@ -190,7 +188,7 @@ impl Limits {
     fn takes_long(self, taken: &[Place], turn: &Turn) -> bool {
         self.scopes(turn).all(|scope| {
             let long = taken.iter().filter(|place| place.is_long);
-            long.filter(|place| scope.holds(&place.turn)).count() < scope.share(true)
+            long.filter(|place| scope.holds(&place.turn)).count() < scope.share()
         })
     }
 
@@ -211,11 +209,11 @@ impl Limits {
             if all < scope.places {
                 continue;
             }
-            let has_share = own < scope.share(next.later);
+            let has_share = own < scope.share();
             let may_go_beyond = has_share || !wants.contains(&(scope.server, !next.later));
             // Whoever gives way at the server leaves one of all the places too.
             if let [(place, _)] = going[..]
-                && (may_go_beyond || place.turn.later == next.later)
+                && (may_go_beyond || place.is_later() == next.later)
             {
                 continue;
             }
@@ -225,10 +223,10 @@ impl Limits {
             // them.
             let later = next.later != has_share;
             let here = taken.iter();
-            let here = here.filter(|place| scope.holds(&place.turn) && place.turn.later == later);
+            let here = here.filter(|place| scope.holds(&place.turn) && place.is_later() == later);
             let (long, here): (Vec<&Place>, Vec<_>) = here.partition(|place| place.is_long);
             let kept = if has_share {
-                scope.share(later).saturating_sub(long.len())
+                scope.share().saturating_sub(long.len())
             } else {
                 0
             };
@@ -266,7 +264,7 @@ fn turns(limits: Limits, places: &[Place], mut waiting: Vec<Waiting>, now: u64) 
         waiting.retain(|w| {
             let is_free = |scope: Scope<'_>| {
                 let (all, own) = scope.taken(&taken, w.turn.later);
-                all < scope.places && (beyond || own < scope.share(w.turn.later))
+                all < scope.places && (beyond || own < scope.share())
             };
             let starts = taken.len() < limits.places
                 && limits.scopes(&w.turn).all(is_free)
@@ -578,7 +576,7 @@ impl App {
         let place = &mut own.place;
         let is_wanted = waiting.iter().any(|next| next.turn.is_long);
         if place.is_long || !is_wanted && LIMITS.takes_long(&places, &place.turn) {
-            (place.is_long, place.turn.later) = (true, true);
+            place.is_long = true;
             return READ_LIMIT_MS;
         }
         let ends_ms = LIMITS.back_ms(place);
@@ -716,7 +714,7 @@ mod tests {
     }
 
     /// However many silent contacts came before, new work starts within its bound, with few
-    /// places as with many: each turn three quarters of them get to others.
+    /// places as with many: each turn half of them get to others.
     #[test]
     fn test_turns_new_work_starts_within_its_bound() {
         for places in [8, 16, 64, 128] {
@@ -727,7 +725,7 @@ mod tests {
                         phone.comes(turn(n, (n < at_one_server).then_some("one"), false));
                     }
                     phone.comes(turn(others, Some("healthy"), false));
-                    let turns = (4 * (others + 1)).div_ceil(3 * places);
+                    let turns = (2 * (others + 1)).div_ceil(places);
                     let bound = u64::try_from(turns).unwrap() * TURN_MS;
                     let took = phone.until_asked(work(others));
                     assert!(
@@ -759,11 +757,11 @@ mod tests {
         }
     }
 
-    /// Later work has a quarter of the places while new work waits too, all of them if none does,
-    /// and what it has beyond its quarter goes back after one short turn.
+    /// Later work has half of the places while new work waits too, all of them if none does, and
+    /// what it has beyond its half goes back after one short turn.
     #[test]
-    fn test_turns_later_work_has_a_quarter() {
-        let quarter = PEERS_ASKED_AT_ONCE / 4;
+    fn test_turns_later_work_has_half() {
+        let half = PEERS_ASKED_AT_ONCE / 2;
         let mut phone = Phone::new(PEERS_ASKED_AT_ONCE);
         for n in 0..PEERS_ASKED_AT_ONCE {
             let mut later = turn(n, None, true);
@@ -777,7 +775,7 @@ mod tests {
         }
         assert_eq!(phone.starts(), Some(TURN_MS));
         phone.until_asked(work(1_000));
-        assert_eq!(phone.count(|turn| turn.later), quarter);
+        assert_eq!(phone.count(|turn| turn.later), half);
         assert_eq!(phone.now, TURN_MS);
 
         let mut phone = Phone::new(PEERS_ASKED_AT_ONCE);
@@ -786,7 +784,7 @@ mod tests {
             phone.comes(turn(1_000 + n, None, false));
         }
         phone.starts();
-        assert_eq!(phone.count(|turn| turn.later), quarter);
+        assert_eq!(phone.count(|turn| turn.later), half);
     }
 
     /// Nobody gives way while nobody waits, nor for work that couldn't take the place: the
@@ -820,16 +818,12 @@ mod tests {
     /// while the others are free, and half as many at one server as this has. So new work gets
     /// back what it lent after a first turn, whatever later work does.
     #[test]
-    fn test_turns_whole_reads_have_a_quarter() {
-        let quarter = PEERS_ASKED_AT_ONCE / 4;
+    fn test_turns_whole_reads_have_half() {
+        let half = PEERS_ASKED_AT_ONCE / 2;
         for server in [None, Some("one")] {
-            let most = if server.is_some() {
-                quarter / 2
-            } else {
-                quarter
-            };
+            let most = if server.is_some() { half / 2 } else { half };
             let mut phone = Phone::new(PEERS_ASKED_AT_ONCE);
-            for n in 0..2 * quarter {
+            for n in 0..2 * half {
                 let mut read = turn(n, server, true);
                 read.is_long = true;
                 phone.comes(read);
@@ -843,13 +837,13 @@ mod tests {
             }
             phone.starts();
             assert_eq!(phone.places.len(), PEERS_ASKED_AT_ONCE);
-            for n in 0..PEERS_ASKED_AT_ONCE - quarter {
+            for n in 0..PEERS_ASKED_AT_ONCE - half {
                 phone.comes(turn(2_000 + n, None, false));
             }
-            let last = work(2_000 + PEERS_ASKED_AT_ONCE - quarter - 1);
+            let last = work(2_000 + PEERS_ASKED_AT_ONCE - half - 1);
             assert_eq!(phone.until_asked(last), TURN_MS);
             assert_eq!(phone.count(|turn| turn.is_long), most);
-            assert_eq!(phone.count(|turn| turn.later), quarter);
+            assert_eq!(phone.count(|turn| turn.later), half);
         }
     }
 

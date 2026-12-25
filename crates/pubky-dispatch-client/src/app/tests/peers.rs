@@ -1002,8 +1002,8 @@ async fn test_peers_senders_who_need_no_request_leave_their_places() {
     assert_eq!(app.lock().await.senders_awaited(), 1);
 }
 
-/// Contacts written to and senders share the places, contacts before people the app knows nothing
-/// of, and a message the host sends at once needs none.
+/// Contacts written to and senders the app knows nothing of share the places, half for each, and a
+/// message the host sends at once needs none.
 #[tokio::test]
 async fn test_peers_contacts_and_senders_share_the_places() {
     let s = Setup::new(false);
@@ -1021,12 +1021,12 @@ async fn test_peers_contacts_and_senders_share_the_places() {
     let due = app.work_due();
     assert_eq!(due.len(), PEERS_ASKED_AT_ONCE);
     let contacts = due.iter().filter(|work| to.contains(&work.contact()));
-    assert_eq!(contacts.count(), to.len());
+    assert_eq!(contacts.count(), PEERS_ASKED_AT_ONCE / 2);
     let mut asks = Vec::new();
-    for work in due {
-        asks.push(app.peer_step(&work, None).await.unwrap().expect("an ask"));
+    while let Some(work) = app.work_due().first() {
+        asks.push(app.peer_step(work, None).await.unwrap().expect("an ask"));
     }
-    assert!(app.work_due().is_empty());
+    assert_eq!(asks.len(), PEERS_ASKED_AT_ONCE);
     let carol = Sender::new(&s.w, "carol").pubky();
     let ids = queue_to(&s, &mut app, &[carol]).await;
     app.flush_message_apart(&ids[0]).await.unwrap();
