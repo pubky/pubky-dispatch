@@ -1,5 +1,6 @@
 use serde_json::Value;
 
+use super::index::Filling;
 use super::*;
 use crate::keys::IdentityKey;
 
@@ -627,6 +628,31 @@ fn test_history_index_page_takes_an_entry_up_to_the_exact_limit() {
         MAX_JSON_LEN + 1
     );
     assert_eq!(split.pages()[1].files(), next);
+}
+
+/// A page is filled by the length that its JSON has, whatever its members and its entries are.
+#[test]
+fn test_history_page_is_filled_by_the_length_of_its_json() {
+    let noted = r#""\"of\"":"\u00e9\n\\","more":{ "a" : [1, "\/"] },"#;
+    let json = String::from_utf8(page_of(&[listed(1, 1)])).unwrap();
+    let json = json.replace('{', &format!("{{{noted}"));
+    let page = IndexPage::read(json.as_bytes()).unwrap();
+    let entry = page.files()[0].clone();
+    for page in [IndexPage::default(), page] {
+        let mut filling = Filling::of(page);
+        for file in [&listed(1, 1), &listed(1, 3), &entry, &listed(2, 1), &entry] {
+            assert!(filling.add(file));
+            assert_eq!(filling.page.to_json().unwrap().len(), filling.len);
+        }
+        let files = filling.page.files().to_vec();
+        assert_eq!((files.len(), files[0].keys().len()), (2, 3));
+        // One that has no room leaves the page as it is.
+        for file in [listed(1, 17_000), listed(3, 17_000)] {
+            assert!(!filling.add(&file));
+            assert_eq!(filling.page.files(), files);
+            assert_eq!(filling.page.to_json().unwrap().len(), filling.len);
+        }
+    }
 }
 
 /// Adding a file stores one page and one root: the last page with the file, or a new page once

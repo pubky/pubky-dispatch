@@ -230,11 +230,11 @@ impl App {
             return Ok(Step::Task(work));
         }
         if let Some(step) = at.without(&at.gone_of(&roots), moving) {
-            // One that moves records goes on without a lost part. Here another app replaced one
-            // meanwhile, which writes the history record too.
-            if matches!(step, Step::Done) {
-                let rests = if moving { Rests::All } else { Rests::Reading };
-                self.note_withheld(place, at.asked.as_ref(), self.unusable(None), rests);
+            // One that moves records goes on without a lost part. Where another app replaced one
+            // meanwhile, the next run lists the folder again.
+            if matches!(step, Step::Done) && !moving {
+                let answer = self.unusable(None);
+                self.note_withheld(place, at.asked.as_ref(), answer, Rests::Reading);
             }
             return Ok(step);
         }
@@ -325,9 +325,13 @@ impl App {
 
     /// Whether the history record could be written now, as far as the app itself knows. It
     /// couldn't after a provider loss until the app's evidence is uploaded, behind a batch kept
-    /// from an earlier call, or while the app holds back its own writes.
+    /// from an earlier call, or while the app holds back its own writes. It isn't while the effect
+    /// of a message has no answer either, since that may be about a record that would move.
     pub(super) async fn may_write_now(&self) -> Result<bool, AppError> {
-        if self.may_write_own().is_err() || self.kept_ahead().await?.is_some() {
+        if self.may_write_own().is_err()
+            || self.state.pending_effect.is_some()
+            || self.kept_ahead().await?.is_some()
+        {
             return Ok(false);
         }
         match self.refuse_before_upload().await {

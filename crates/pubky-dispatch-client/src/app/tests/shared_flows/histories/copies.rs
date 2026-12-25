@@ -41,10 +41,13 @@ async fn test_history_lets_nothing_go_before_the_file_was_read() {
     for case in ["gone", "of another record", "there"] {
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
-        let target = s.target("a");
-        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
-        let key = live.unwrap().key;
         let mut late = joined(&s, "late").await;
+        let live = value(&["1"]);
+        phone
+            .put_record(&s.target("a"), &live, vec![])
+            .await
+            .unwrap();
+        let key = phone.record_key(&s.target("a")).unwrap();
         let beside = kept_beside(&key);
         let kept = LocalWrite::Put {
             key: beside.clone(),
@@ -62,9 +65,7 @@ async fn test_history_lets_nothing_go_before_the_file_was_read() {
         }
         let root = put_index(&s, &phone, &[file]);
         name_root(&mut phone, root).await;
-        s.protocol.has_history.store(false, SeqCst);
-        phone.delete_record(&target, vec![]).await.unwrap();
-        s.protocol.has_history.store(true, SeqCst);
+        delete_as_moved(&s, &mut phone, "a").await;
         late.receive(None).await.unwrap();
         let held = late.shared_record(&key).await.unwrap().unwrap();
         assert_eq!(held.content, RecordContent::Deleted, "{case}");

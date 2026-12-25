@@ -148,12 +148,15 @@ impl Place {
         // records in them.
         let same_scopes =
             own.read_scope == policy.read_scope && own.write_scopes == policy.write_scopes;
-        let registered = protocols.of_collection(collection).is_some_and(|owner| {
-            let collections = owner.protocol.collections();
-            collections.iter().any(|c| c.name == *name && c.admits(own))
-        });
-        // A history record never moves itself.
-        if name == collection
+        let owner = protocols.of_collection(collection);
+        let collections = owner.map(|owner| owner.protocol.collections());
+        let collections = collections.unwrap_or_default();
+        let registered = collections.iter().any(|c| c.name == *name && c.admits(own));
+        // One that can hold history records, its own or another's, has no history.
+        let holds_history_records = collections
+            .iter()
+            .any(|c| c.name == collection && is_permanent_in_every_generation(&c.policy));
+        if holds_history_records
             || !is_permanent_in_every_generation(own)
             || !same_scopes
             || !registered
@@ -162,7 +165,8 @@ impl Place {
             return Err(Refusal::Usage(
                 "Dispatch spec 10.4: a history record is in another collection of its protocol, \
                  permanent in every generation, with the read and write scopes of the records \
-                 that move, and its folder ends with a slash"
+                 that move, whose own collection has no such policy, and its folder ends with a \
+                 slash"
                     .into(),
             )
             .into());

@@ -168,10 +168,22 @@ async fn move_record_after(
     files.push(file.clone());
     let root = put_index(s, app, &files);
     name_root(app, root).await;
-    s.protocol.has_history.store(false, SeqCst);
-    app.delete_record(&s.target(natural), vec![]).await.unwrap();
-    s.protocol.has_history.store(true, SeqCst);
+    delete_as_moved(s, app, natural).await;
     file
+}
+
+/// `app` deletes the record of `natural` as one that moved it: no other write may, where the
+/// protocol names a history. It holds the delete as one of a collection with a history.
+async fn delete_as_moved(s: &Setup, app: &mut App, natural: &str) {
+    let target = s.target(natural);
+    s.protocol.has_history.store(false, SeqCst);
+    app.delete_record(&target, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    let key = app.record_key(&target).unwrap();
+    let held = app.held_record(&key).await.unwrap().unwrap();
+    let mut tx = app.tx().unwrap();
+    app.put_held(&mut tx, &key, &held).await.unwrap();
+    app.commit(tx).await.unwrap();
 }
 
 /// The app after a restart of its process.
@@ -800,19 +812,30 @@ async fn test_history_refuses_a_record_of_other_scopes_or_no_collection() {
     }
 }
 
-/// A history record in the collection of the records that move would belong to itself.
+/// A collection that can hold history records has no history, in itself or in another collection:
+/// it is refused where registering couldn't tell.
 #[tokio::test]
-async fn test_history_refuses_a_record_in_the_collection_it_belongs_to() {
-    let s = with_history();
+async fn test_history_refuses_one_for_a_collection_that_can_hold_history_records() {
     let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
     let own = Collection::new("sample.items", policy);
-    let mut phone = joined(&s, "phone").await;
-    *s.protocol.collections.lock().unwrap() = Some(vec![own.clone()]);
-    *s.protocol.history_record.lock().unwrap() = Some(own.clone());
-    let refused = phone.moved(&own.name, &own.policy, &[1; 32], 0).await;
-    assert!(matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))));
-    let refused = phone.next_history_task(&mut HistoryRun::reading()).await;
-    assert!(matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))));
+    for record in [own.clone(), history().collection] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let collections = vec![items(), own.clone(), history().collection];
+        *s.protocol.collections.lock().unwrap() = Some(collections);
+        *s.protocol.history_record.lock().unwrap() = Some(record.clone());
+        let Collection { name, policy, .. } = items();
+        let refused = phone.moved(&name, &policy, &[1; 32], 0).await;
+        assert!(
+            matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
+            "{record:?}"
+        );
+        let refused = phone.next_history_task(&mut HistoryRun::reading()).await;
+        assert!(
+            matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
+            "{record:?}"
+        );
+    }
 }
 
 /// A collection that can hold history records has no history itself, or a listing could read them
