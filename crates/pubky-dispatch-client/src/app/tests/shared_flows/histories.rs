@@ -6,21 +6,26 @@ use std::sync::atomic::Ordering::SeqCst;
 
 use pubky_dispatch_core::enc::{b64, unb64_array};
 use pubky_dispatch_core::history::{
-    Binding, HistoryFile, HistoryPointer, Index, IndexRoot, ListedFile, StoredKind,
+    Binding, HistoryFile, HistoryPointer, Index, IndexRoot, ListedFile, StoredKind, Unsealed,
 };
+use pubky_dispatch_core::keys::ScopeKeys;
 
 use super::*;
+use crate::app::records::record_key_of;
 use crate::app::{
     Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader,
-    HomeserverWriter, LeaveMode, Moved, UserConfirmed, Wanted,
+    HomeserverWriter, LeaveMode, Moved, ProtocolSet, UserConfirmed, Wanted,
 };
 use crate::error::TransportError;
 use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
+mod copies;
+mod idle;
 mod join;
 mod look_up;
 mod moved;
+mod stubs;
 
 const FOLDER: &str = "/priv/sample/history/";
 /// Can't tell, but asking again may.
@@ -50,6 +55,32 @@ async fn joined(s: &Setup, name: &str) -> App {
     app
 }
 
+/// The JSON of a stored file of `kind`.
+fn stored_json(s: &Setup, app: &App, kind: StoredKind, name: &[u8; 32]) -> Value {
+    let identity = s.w.alice.public();
+    let binding = Binding {
+        identity: &identity,
+        record_key: &app.record_key(&history()).unwrap(),
+        read_scope: "sample-a",
+    };
+    let path = kind.path(FOLDER, name);
+    let bytes = s.w.homeserver.file(identity, &path).unwrap();
+    let opened = binding.open(kind, &app.state.scope_keys, name, &bytes);
+    let Ok(Unsealed::Json(json)) = opened else {
+        panic!("the app can't open it");
+    };
+    serde_json::from_slice(&json).unwrap()
+}
+
+/// The root that the history record `app` holds names.
+async fn named_root(app: &App) -> [u8; 32] {
+    let key = app.record_key(&history()).unwrap();
+    let record = app.shared_record(&key).await.unwrap().unwrap();
+    HistoryPointer::read(record.content.value().unwrap())
+        .unwrap()
+        .index
+}
+
 /// Put a file of `kind` at the Homeserver as an app of the identity does: its name.
 fn put_stored(s: &Setup, app: &App, kind: StoredKind, json: &[u8]) -> [u8; 32] {
     put_stored_of(s, app, &items().policy, kind, json)
@@ -71,8 +102,8 @@ fn put_stored_of(s: &Setup, app: &App, policy: &Policy, kind: StoredKind, json: 
         json,
     )
     .unwrap();
-    s.w.homeserver
-        .put(identity, &kind.path(FOLDER, &stored.name), stored.bytes);
+    let path = kind.path(&named.folder, &stored.name);
+    s.w.homeserver.put(identity, &path, stored.bytes);
     stored.name
 }
 
@@ -118,13 +149,33 @@ fn put_index_after_a_loss(
 /// Move the record `natural` as an app does: its file, the index and the history record, then its
 /// delete. The file's name.
 async fn move_record(s: &Setup, app: &mut App, natural: &str, held: &[&str]) -> [u8; 32] {
+    move_record_after(s, app, natural, held, vec![]).await.name
+}
+
+/// As [`move_record`], where the index names these files already.
+async fn move_record_after(
+    s: &Setup,
+    app: &mut App,
+    natural: &str,
+    held: &[&str],
+    mut files: Vec<ListedFile>,
+) -> ListedFile {
     let file = put_file(s, app, &[(natural, held)]);
-    let root = put_index(s, app, std::slice::from_ref(&file));
+    files.push(file.clone());
+    let root = put_index(s, app, &files);
     name_root(app, root).await;
     s.protocol.has_history.store(false, SeqCst);
     app.delete_record(&s.target(natural), vec![]).await.unwrap();
     s.protocol.has_history.store(true, SeqCst);
-    file.name
+    file
+}
+
+/// The app after a restart of its process.
+async fn restarted(s: &Setup, app: App) -> App {
+    let me = app.app_id();
+    drop(app);
+    let app = App::load(s.env(), s.protocol.clone(), World::config(), me);
+    app.await.unwrap()
 }
 
 async fn name_root(app: &mut App, root: [u8; 32]) {
@@ -176,8 +227,59 @@ async fn finish_at(
     tasks
 }
 
+/// As [`finish_at`], for a run that ends with an error: how many tasks came before it. A call
+/// after it has nothing left.
+async fn failed_at(
+    homeserver: &dyn HistoryHomeserver,
+    app: &mut App,
+    run: &mut HistoryRun,
+) -> (usize, AppError) {
+    let mut tasks = 0;
+    loop {
+        match app.next_history_task(run).await {
+            Ok(Some(task)) => {
+                tasks += 1;
+                assert!(tasks < 50, "the run doesn't end");
+                let answer = task.run(homeserver).await;
+                app.finish_history_task(run, answer).await.unwrap();
+            }
+            Ok(None) => panic!("the run ended without an error after {tasks} tasks"),
+            Err(error) => {
+                assert!(app.next_history_task(run).await.unwrap().is_none());
+                return (tasks, error);
+            }
+        }
+    }
+}
+
 async fn background(s: &Setup, app: &mut App) -> usize {
     finish_at(s.w.homeserver.as_ref(), app, &mut HistoryRun::reading()).await
+}
+
+/// Read the index of these records, as for somebody who waits: how many tasks it took.
+async fn index_of(s: &Setup, app: &mut App, natural: &[&str]) -> usize {
+    let asked: Vec<_> = natural.iter().map(|n| wanted(s, app, n)).collect();
+    let mut run = HistoryRun::index_of(&asked);
+    finish_at(s.w.homeserver.as_ref(), app, &mut run).await
+}
+
+/// The key of the scope the records of [`items`] are read with at data epoch 2.
+fn next_key(s: &Setup) -> ScopeKeys {
+    ScopeKeys::derive_range(&s.w.alice, &["sample-a".into()], 2, 2)
+}
+
+/// As [`put_stored`], sealed with [`next_key`].
+fn put_closed(s: &Setup, app: &App, kind: StoredKind, json: &[u8]) -> [u8; 32] {
+    let identity = s.w.alice.public();
+    let binding = Binding {
+        identity: &identity,
+        record_key: &app.record_key(&history()).unwrap(),
+        read_scope: "sample-a",
+    };
+    let stored = binding.seal(kind, &next_key(s), 2, json).unwrap();
+    s.w.homeserver
+        .put(identity, &kind.path(FOLDER, &stored.name), stored.bytes);
+    stored.name
 }
 
 /// The Homeserver, but that its listings give other names.
@@ -425,9 +527,10 @@ async fn test_history_index_keeps_the_files_a_later_one_leaves_out() {
     assert_eq!(kept(&phone).await, (Some(b64(&root)), pages));
 }
 
-/// A root or page the Homeserver hasn't, or has other bytes for, is read again in the next run.
+/// A root or page the Homeserver hasn't, or has other bytes for, is asked for once: again for a
+/// record somebody waits for, and after a restart.
 #[tokio::test]
-async fn test_history_index_that_cant_be_read_is_read_again() {
+async fn test_history_index_that_cant_be_read_is_asked_for_once() {
     for kind in [StoredKind::Root, StoredKind::Page] {
         for changed in [None, Some(b"{}".as_slice())] {
             let s = with_history();
@@ -443,12 +546,19 @@ async fn test_history_index_that_cant_be_read_is_read_again() {
             let stored = s.w.homeserver.file(s.w.alice.public(), &path).unwrap();
             spoil(&s, kind, &name, changed);
             let tasks = if kind == StoredKind::Root { 1 } else { 2 };
-            for _ in 0..2 {
+            for tasks in [tasks, 0] {
                 assert_eq!(background(&s, &mut phone).await, tasks, "{kind:?}");
                 assert_eq!(kept(&phone).await, (None, vec![]), "{kind:?}");
             }
+            assert_eq!(index_of(&s, &mut phone, &["a"]).await, tasks, "{kind:?}");
             spoil(&s, kind, &name, Some(&stored));
-            assert_eq!(background(&s, &mut phone).await, 2, "{kind:?}");
+            if changed.is_some() {
+                phone = restarted(&s, phone).await;
+                assert_eq!(background(&s, &mut phone).await, 2, "{kind:?}");
+            } else {
+                assert_eq!(background(&s, &mut phone).await, 0, "{kind:?}");
+                assert_eq!(index_of(&s, &mut phone, &["a"]).await, 2, "{kind:?}");
+            }
             assert_eq!(kept(&phone).await, (Some(b64(&root)), pages_there(&s)));
         }
     }
@@ -498,16 +608,23 @@ async fn test_history_index_is_read_at_the_current_homeserver_only() {
 /// certificate names the sub-scope. Without access to their folder it goes past each of them.
 #[tokio::test]
 async fn test_history_of_a_sub_scope_is_read_under_its_parent() {
+    for only_sub_scopes in [false, true] {
+        Box::pin(read_under_the_parent(only_sub_scopes)).await;
+    }
+}
+
+async fn read_under_the_parent(only_sub_scopes: bool) {
     let fixed = Policy::new("sample-a", &["sample-a"]);
     let items = Collection::with_sub_scopes("sample.items", fixed.clone());
     let histories = Collection::with_sub_scopes("sample.history", fixed.permanent(None));
     let s = with_history();
+    s.protocol.only_sub_histories.store(only_sub_scopes, SeqCst);
     *s.protocol.collections.lock().unwrap() = Some(vec![items.clone(), histories.clone()]);
     let mut phone = joined(&s, "phone").await;
     let mut names = Vec::new();
     for sub in ["shop", "stall"] {
         let policy = items.sub_scope(sub).unwrap().policy;
-        let file = put_file(&s, &phone, &[("a", &["1"])]);
+        let file = ListedFile::new([1; 32], &[[2; 32]]).unwrap();
         let update = Index::with_files(None, [&file], None).unwrap().unwrap();
         let put = |kind, json: Vec<u8>| put_stored_of(&s, &phone, &policy, kind, &json);
         let page = put(StoredKind::Page, update.pages[0].to_json().unwrap());
@@ -524,10 +641,114 @@ async fn test_history_of_a_sub_scope_is_read_under_its_parent() {
     };
     let mut run = HistoryRun::reading();
     assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 2);
+    assert_eq!(background(&s, &mut phone).await, 0);
+    let mut phone = restarted(&s, phone).await;
     assert_eq!(background(&s, &mut phone).await, 4);
     assert_eq!(background(&s, &mut phone).await, 0);
     let rows = phone.reader().scan_raw("hist/").await.unwrap();
     assert_eq!(rows.len(), names.len());
+}
+
+/// The histories of two sub-scopes, each with a history record of the phone's and as many indexes
+/// as `roots`, of which the record names the last. What to ask for in each: a record in its first
+/// file.
+async fn two_histories(s: &Setup, roots: u8) -> (App, [Wanted; 2]) {
+    let fixed = Policy::new("sample-a", &["sample-a"]);
+    let items = Collection::with_sub_scopes("sample.items", fixed.clone());
+    let histories = Collection::with_sub_scopes("sample.history", fixed.permanent(None));
+    *s.protocol.collections.lock().unwrap() = Some(vec![items.clone(), histories.clone()]);
+    let mut phone = joined(s, "phone").await;
+    for sub in ["shop", "stall"] {
+        let policy = items.sub_scope(sub).unwrap().policy;
+        let mut named = [0; 32];
+        for number in 1..=roots {
+            let file = ListedFile::new([number; 32], &[[number; 32]]).unwrap();
+            let update = Index::with_files(None, [&file], None).unwrap().unwrap();
+            let put = |kind, json: Vec<u8>| put_stored_of(s, &phone, &policy, kind, &json);
+            let page = put(StoredKind::Page, update.pages[0].to_json().unwrap());
+            let root = update.root(&[page]).unwrap();
+            named = put(StoredKind::Root, root.to_json().unwrap());
+        }
+        let record = RecordTarget::new(histories.sub_scope(sub).unwrap(), b"");
+        let named = HistoryPointer::new(named).to_json().unwrap();
+        phone.put_record(&record, &named, vec![]).await.unwrap();
+    }
+    let asked = ["shop", "stall"].map(|sub| Wanted {
+        collection: items.name.clone(),
+        policy: items.sub_scope(sub).unwrap().policy,
+        key: [1; 32],
+        dated_ms: 0,
+    });
+    (phone, asked)
+}
+
+/// How many of `asked` the index on the device lists.
+async fn listed_of(app: &App, asked: &[Wanted]) -> usize {
+    let mut listed = 0;
+    for record in asked {
+        let Wanted {
+            collection,
+            policy,
+            key,
+            dated_ms,
+        } = record;
+        let moved = app.moved(collection, policy, key, *dated_ms).await.unwrap();
+        listed += usize::from(moved == Moved::Listed(vec![*key]));
+    }
+    listed
+}
+
+/// What goes wrong with one history leaves that one as it is: the run goes on with the next, says
+/// what it was once nothing is left, and a later run goes on with the first. The write fails here,
+/// of an index that is there or of one the app has just joined.
+#[tokio::test]
+async fn test_history_run_goes_on_past_a_history_that_fails() {
+    for roots in [1, 2] {
+        let s = with_history();
+        let (mut phone, asked) = two_histories(&s, roots).await;
+        lose_service(&s, 1);
+        follow_the_loss(&mut phone).await;
+        s.w.dispatch.fail_next(Fault::Error {
+            path: "ops".into(),
+            code: ErrorCode::TooLarge,
+            current: json!(null),
+        });
+        let mut run = HistoryRun::reading();
+        let (_, error) = failed_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
+        assert_eq!(error.code(), Some(ErrorCode::TooLarge));
+        assert_eq!(listed_of(&phone, &asked).await, 1);
+        background(&s, &mut phone).await;
+        assert_eq!(listed_of(&phone, &asked).await, 2);
+    }
+}
+
+/// A store that fails ends the run at once, with what it was for the other histories.
+#[tokio::test]
+async fn test_history_run_ends_where_the_store_fails() {
+    let s = with_history();
+    let (mut phone, asked) = two_histories(&s, 1).await;
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    phone.env.store = StoreHandle::inline(store.clone());
+    store.fail_put_once(b"hist/");
+    let mut run = HistoryRun::reading();
+    let homeserver = s.w.homeserver.as_ref();
+    let mut tasks = 0;
+    let error = loop {
+        match phone.next_history_task(&mut run).await {
+            Ok(task) => {
+                tasks += 1;
+                let answer = task.unwrap().run(homeserver).await;
+                phone.finish_history_task(&mut run, answer).await.unwrap();
+            }
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(error, AppError::Store(_)));
+    // The first one's root and page.
+    assert_eq!(tasks, 2);
+    assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
+    background(&s, &mut phone).await;
+    assert_eq!(listed_of(&phone, &asked).await, 2);
 }
 
 /// The history record has the scopes of the records that move, in a collection of their protocol:
@@ -558,6 +779,77 @@ async fn test_history_refuses_a_record_of_other_scopes_or_no_collection() {
             "{collections:?}: {refused:?}"
         );
     }
+}
+
+/// A collection that can hold history records has no history, in itself or in another collection:
+/// it is refused where registering couldn't tell.
+#[tokio::test]
+async fn test_history_refuses_one_for_a_collection_that_can_hold_history_records() {
+    let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+    let own = Collection::new("sample.items", policy);
+    for record in [own.clone(), history().collection] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let collections = vec![items(), own.clone(), history().collection];
+        *s.protocol.collections.lock().unwrap() = Some(collections);
+        *s.protocol.history_record.lock().unwrap() = Some(record.clone());
+        let Collection { name, policy, .. } = items();
+        let refused = phone.moved(&name, &policy, &[1; 32], 0).await;
+        assert!(
+            matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
+            "{record:?}"
+        );
+        let refused = phone.next_history_task(&mut HistoryRun::reading()).await;
+        assert!(
+            matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
+            "{record:?}"
+        );
+    }
+}
+
+/// A collection that can hold history records has no history itself, or a listing could read them
+/// before the records they tell of. A protocol that gives it one is refused where it is
+/// registered, also where it does so for sub-scopes only.
+#[test]
+fn test_history_of_a_collection_that_can_hold_history_records_is_refused() {
+    let s = with_history();
+    let policy = Policy::new("sample-a", &["sample-a"]);
+    let own = Collection::new("sample.items", policy.clone().permanent(None));
+    for only_sub_scopes in [false, true] {
+        s.protocol.only_sub_histories.store(only_sub_scopes, SeqCst);
+        let items = match only_sub_scopes {
+            true => Collection::with_sub_scopes("sample.items", policy.clone()),
+            false => items(),
+        };
+        let register = |collections: &[&Collection]| {
+            let collections = collections.iter().copied().cloned().collect();
+            *s.protocol.collections.lock().unwrap() = Some(collections);
+            ProtocolSet::new(vec![s.protocol.clone()])
+        };
+        assert!(register(&[&history().collection, &items]).is_ok());
+        for refused in [[&items, &own], [&own, &items]] {
+            let refused = register(&refused);
+            assert!(
+                matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
+                "only sub-scopes: {only_sub_scopes}"
+            );
+        }
+    }
+}
+
+/// The collection of the history records is known where a protocol has histories of sub-scopes
+/// only: a listing reads it last.
+#[tokio::test]
+async fn test_history_collections_are_known_for_sub_scopes_only() {
+    let fixed = Policy::new("sample-a", &["sample-a"]);
+    let items = Collection::with_sub_scopes("sample.items", fixed.clone());
+    let histories = Collection::with_sub_scopes("sample.history", fixed.permanent(None));
+    let s = with_history();
+    s.protocol.only_sub_histories.store(true, SeqCst);
+    *s.protocol.collections.lock().unwrap() = Some(vec![histories, items]);
+    let phone = joined(&s, "phone").await;
+    let known = phone.protocols.history_collections();
+    assert_eq!(known.into_iter().collect::<Vec<_>>(), ["sample.history"]);
 }
 
 #[tokio::test]
@@ -591,6 +883,170 @@ async fn test_history_has_one_run_at_a_time() {
     assert_eq!(kept(&phone).await.0, Some(b64(&root)));
 }
 
+/// An answer goes to the run and the app it was asked for, and changes nothing elsewhere.
+#[tokio::test]
+async fn test_history_answer_to_another_run_changes_nothing() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, &[file]);
+    name_root(&mut phone, root).await;
+    tablet.receive(None).await.unwrap();
+    let homeserver = s.w.homeserver.as_ref();
+    let mut run = HistoryRun::reading();
+    let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+    let answer = task.run(homeserver).await;
+    tablet.finish_history_task(&mut run, answer).await.unwrap();
+    assert_eq!(background(&s, &mut tablet).await, 2);
+    // The run still waits for its answer.
+    assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
+    assert_eq!(background(&s, &mut phone).await, 0);
+    drop(run);
+    assert_eq!(background(&s, &mut phone).await, 2);
+}
+
+/// Several runs for somebody who waits may read one history at a time. Each takes its own answers
+/// alone, and goes on with the app that began it.
+#[tokio::test]
+async fn test_history_answer_to_another_run_for_the_same_history_changes_nothing() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&file));
+    name_root(&mut phone, root).await;
+    tablet.receive(None).await.unwrap();
+    let asked = [wanted(&s, &phone, "a")];
+    let [mut run, mut other, mut third] = [(); 3].map(|()| HistoryRun::index_of(&asked));
+    let own = phone.next_history_task(&mut run).await.unwrap().unwrap();
+    let foreign = phone.next_history_task(&mut other).await.unwrap().unwrap();
+    // The other run is refused, which says nothing of this one.
+    let refuses = Refuses {
+        homeserver: &s.w.homeserver,
+        writes: false,
+    };
+    let answer = foreign.run(&refuses).await;
+    phone.finish_history_task(&mut run, answer).await.unwrap();
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
+    assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
+    let homeserver = s.w.homeserver.as_ref();
+    let answer = own.run(homeserver).await;
+    phone.finish_history_task(&mut run, answer).await.unwrap();
+    assert_eq!(finish_at(homeserver, &mut phone, &mut run).await, 1);
+    let listed = Moved::Listed(vec![file.name]);
+    assert_eq!(moved(&s, &phone, "a").await, listed);
+
+    let task = tablet.next_history_task(&mut third).await.unwrap().unwrap();
+    let answer = task.run(homeserver).await;
+    phone.finish_history_task(&mut third, answer).await.unwrap();
+    // It still waits for its answer, and has no next task.
+    let next = tablet.next_history_task(&mut third).await.unwrap();
+    assert!(next.is_none());
+    assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER);
+    assert_eq!(background(&s, &mut tablet).await, 2);
+}
+
+/// An answer about another history changes nothing either: the run still waits for its own.
+#[tokio::test]
+async fn test_history_answer_about_another_history_changes_nothing() {
+    let fixed = Policy::new("sample-a", &["sample-a"]);
+    let items = Collection::with_sub_scopes("sample.items", fixed.clone());
+    let histories = Collection::with_sub_scopes("sample.history", fixed.permanent(None));
+    let s = with_history();
+    *s.protocol.collections.lock().unwrap() = Some(vec![items.clone(), histories.clone()]);
+    let mut phone = joined(&s, "phone").await;
+    let members = ["shop", "stall"].map(|sub| items.sub_scope(sub).unwrap());
+    for sub in ["shop", "stall"] {
+        let record = RecordTarget::new(histories.sub_scope(sub).unwrap(), b"");
+        let named = HistoryPointer::new([1; 32]).to_json().unwrap();
+        phone.put_record(&record, &named, vec![]).await.unwrap();
+    }
+    let [mut run, mut other] = members.each_ref().map(|member| {
+        HistoryRun::index_of(&[Wanted {
+            collection: member.name.clone(),
+            policy: member.policy.clone(),
+            key: [2; 32],
+            dated_ms: 0,
+        }])
+    });
+    let homeserver = s.w.homeserver.as_ref();
+    let own = phone.next_history_task(&mut run).await.unwrap().unwrap();
+    let foreign = phone.next_history_task(&mut other).await.unwrap();
+    let answer = foreign.unwrap().run(homeserver).await;
+    phone.finish_history_task(&mut run, answer).await.unwrap();
+    assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
+    let answer = own.run(homeserver).await;
+    phone.finish_history_task(&mut run, answer).await.unwrap();
+    for (member, now) in members.iter().zip([MOVED_LOST, MOVED_LATER]) {
+        let answer = phone.moved(&member.name, &member.policy, &[2; 32], 0).await;
+        assert_eq!(answer.unwrap(), now);
+    }
+}
+
+/// A restore in place takes the shared records back, and not what the device knows of the files:
+/// no later index has to name one that this app opened before.
+#[tokio::test]
+async fn test_history_index_stays_over_a_restore_in_place() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let backup = phone.backup().await.unwrap();
+    let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+    for file in &files {
+        let root = put_index(&s, &phone, std::slice::from_ref(file));
+        name_root(&mut phone, root).await;
+        background(&s, &mut phone).await;
+    }
+    let before = kept(&phone).await;
+    assert_eq!(before.1.len(), 2);
+    drop(phone);
+    let config = World::config();
+    let restored = App::restore(s.env(), s.protocol.clone(), config, &backup).await;
+    let mut phone = restored.unwrap();
+    assert_eq!(kept(&phone).await, before);
+    phone.receive(None).await.unwrap();
+    assert_eq!(background(&s, &mut phone).await, 0);
+    for (natural, file) in ["a", "b"].iter().zip(&files) {
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, natural).await, listed);
+    }
+}
+
+/// A restore in place may take the history record back too, and the Dispatch may have lost it. What
+/// the device has read of an index still says that records moved, also where the app found none
+/// after an earlier provider loss. The app names the index that the Homeserver has again.
+#[tokio::test]
+async fn test_history_index_on_the_device_says_that_records_moved() {
+    for lost in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        if lost {
+            lose_service(&s, 1);
+            follow_the_loss(&mut phone).await;
+            background(&s, &mut phone).await;
+        }
+        assert_eq!(moved(&s, &phone, "a").await, Moved::NoHistory);
+        let file = put_file(&s, &phone, &[("a", &["1"])]);
+        let root = put_index(&s, &phone, std::slice::from_ref(&file));
+        name_root(&mut phone, root).await;
+        background(&s, &mut phone).await;
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, "a").await, listed);
+        let key = phone.record_key(&history()).unwrap();
+        s.w.dispatch.drop_record(&key).unwrap();
+        let mut tx = phone.tx().unwrap();
+        tx.delete(&record_key_of(&key)).unwrap();
+        phone.commit(tx).await.unwrap();
+        for natural in ["a", "b"] {
+            assert_eq!(moved(&s, &phone, natural).await, MOVED_LATER);
+        }
+        background(&s, &mut phone).await;
+        assert_eq!(moved(&s, &phone, "a").await, listed);
+        assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
+        assert!(s.w.dispatch.record(&key).is_some());
+    }
+}
+
 #[tokio::test]
 async fn test_history_rows_go_when_the_app_leaves() {
     let s = with_history();
@@ -608,7 +1064,7 @@ async fn test_history_rows_go_when_the_app_leaves() {
         .unwrap();
     assert_eq!(kept(&phone).await, (None, vec![]));
     // An app without its keys knows of no history, which isn't that there is none.
-    assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER);
+    assert_eq!(moved(&s, &phone, "b").await, MOVED_LOST);
     let read = began.read(s.w.homeserver.as_ref()).await;
-    assert_eq!(phone.finish_look_up(read).await.unwrap(), [FOUND_LATER]);
+    assert_eq!(phone.finish_look_up(read).await.unwrap(), [FOUND_LOST]);
 }

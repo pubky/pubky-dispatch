@@ -5,7 +5,9 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::document;
-use super::text::{Members, Others, bytes32, elements, string, with_others};
+use super::text::{
+    Members, Others, bytes32, elements, has_names_of, string, take_others, with_others,
+};
 use crate::enc::{Obj, array, b64, string_array, unb64};
 use crate::error::{Result, invalid};
 use crate::sealed::MAX_JSON_LEN;
@@ -82,9 +84,10 @@ impl ListedFile {
         self.keys == other.keys || other.keys.iter().all(|key| self.keys.contains(key))
     }
 
-    /// Take the keys that `other`, an entry of the same file, lists besides. A file's records are
-    /// in the order of their keys.
-    fn take_keys(&mut self, other: &Self) {
+    /// Take what `other`, an entry of the same file, has besides: keys, and members this version
+    /// doesn't know. A file's records are in the order of their keys.
+    fn take(&mut self, other: &Self) {
+        take_others(&mut self.other, &other.other);
         if !self.has_keys_of(other) {
             self.keys.extend(&other.keys);
             self.keys.sort_unstable();
@@ -94,8 +97,9 @@ impl ListedFile {
 }
 
 /// These entries with each file once, where it first is, with the keys of all its entries. A
-/// file's name is the hash of its bytes, so entries that differ are a writer's fault. A key that
-/// one of them lists counts all the same.
+/// file's name is the hash of its bytes, so entries with other keys are a writer's fault. A key
+/// that one of them lists counts all the same. Of a member this version doesn't know, the first
+/// entry's value counts.
 pub fn unite<'a>(files: impl IntoIterator<Item = &'a ListedFile>) -> Vec<ListedFile> {
     let mut united: Vec<ListedFile> = Vec::new();
     let mut places = BTreeMap::new();
@@ -107,12 +111,18 @@ pub fn unite<'a>(files: impl IntoIterator<Item = &'a ListedFile>) -> Vec<ListedF
             }
             Entry::Occupied(place) => {
                 if let Some(known) = united.get_mut(*place.get()) {
-                    known.take_keys(file);
+                    known.take(file);
                 }
             }
         }
     }
     united
+}
+
+/// These entries by the file's name, each file once ([`unite`]).
+fn by_name<'a>(files: impl IntoIterator<Item = &'a ListedFile>) -> BTreeMap<[u8; 32], ListedFile> {
+    let files = unite(files).into_iter();
+    files.map(|file| (file.name, file)).collect()
 }
 
 /// An index page (Dispatch wire 3.14): `{"v":1,"files":[{"name":"...","keys":"..."}, ...]}`.
@@ -164,27 +174,6 @@ impl IndexPage {
         Ok(page)
     }
 
-    /// Add `file`, or its keys where the page names it. `false`, with nothing added, when the page
-    /// has no room for it: its JSON would pass the 262,140 bytes of a sealed value (Dispatch wire
-    /// 6.2).
-    fn add(&mut self, file: &ListedFile) -> Result<bool> {
-        let known = self.files.iter_mut().find(|known| known.name == file.name);
-        let before = known.as_deref().cloned();
-        match known {
-            Some(known) => known.take_keys(file),
-            None => self.files.push(file.clone()),
-        }
-        if self.json().len() <= MAX_JSON_LEN {
-            return Ok(true);
-        }
-        let known = self.files.iter_mut().find(|known| known.name == file.name);
-        match known.zip(before) {
-            Some((known, before)) => *known = before,
-            None => _ = self.files.pop(),
-        }
-        Ok(false)
-    }
-
     fn check(&self) -> Result<()> {
         if self.files.is_empty() {
             return invalid("Dispatch wire 3.14: a page names a file");
@@ -194,6 +183,47 @@ impl IndexPage {
             return invalid("Dispatch wire 3.14: a page names a file once");
         }
         Ok(())
+    }
+}
+
+/// A page that takes entries, with the length of its JSON: so each entry is written out once,
+/// however many the page has.
+pub(super) struct Filling {
+    pub(super) page: IndexPage,
+    pub(super) len: usize,
+}
+
+impl Filling {
+    pub(super) fn of(page: IndexPage) -> Self {
+        let len = page.json().len();
+        Self { page, len }
+    }
+
+    /// Add `file`, or what it has besides where the page names it. `false`, with nothing added,
+    /// when the page has no room for it: its JSON would pass the 262,140 bytes of a sealed value
+    /// (Dispatch wire 6.2).
+    pub(super) fn add(&mut self, file: &ListedFile) -> bool {
+        let files = &mut self.page.files;
+        let comma = usize::from(!files.is_empty());
+        let known = files.iter_mut().find(|known| known.name == file.name);
+        let (entry, len) = match known.as_deref() {
+            Some(known) => {
+                let mut entry = known.clone();
+                entry.take(file);
+                (entry, self.len.saturating_sub(known.json().len()))
+            }
+            None => (file.clone(), self.len.saturating_add(comma)),
+        };
+        let len = len.saturating_add(entry.json().len());
+        if len > MAX_JSON_LEN {
+            return false;
+        }
+        match known {
+            Some(known) => *known = entry,
+            None => files.push(entry),
+        }
+        self.len = len;
+        true
     }
 }
 
@@ -321,8 +351,8 @@ pub struct Index {
     pages: Vec<IndexPage>,
 }
 
-/// What a writer stores to add files to an index ([`Index::with_files`]): first the pages, then
-/// the root that names them.
+/// What a writer stores to add files to an index ([`Index::with_files`]) or to join several
+/// ([`Index::joined`]): first the pages, then the root that names them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexUpdate {
     before: Option<IndexRoot>,
@@ -424,29 +454,27 @@ impl Index {
         files: impl IntoIterator<Item = &'a ListedFile>,
         lost_before: Option<u64>,
     ) -> Result<Option<IndexUpdate>> {
-        let named = unite(index.into_iter().flat_map(Self::files));
-        let named: BTreeMap<_, _> = named.iter().map(|file| (file.name, file)).collect();
+        let named = by_name(index.into_iter().flat_map(Self::files));
         let mut kept = index.map_or_else(Vec::new, |index| index.root.pages.clone());
         // The page being filled, and its name while it is as stored.
         let mut stored = kept.pop();
-        let mut page = index
-            .and_then(|index| index.pages.last().cloned())
-            .unwrap_or_default();
+        let last = index.and_then(|index| index.pages.last().cloned());
+        let mut filling = Filling::of(last.unwrap_or_default());
         let mut pages = Vec::new();
         for mut file in unite(files) {
             if let Some(known) = named.get(&file.name) {
-                file.keys.retain(|key| !known.keys.contains(key));
-                if file.keys.is_empty() {
+                if known.has_keys_of(&file) {
                     continue;
                 }
+                file.keys.retain(|key| !known.keys.contains(key));
             }
-            if !page.add(&file)? {
+            if !filling.add(&file) {
                 match stored {
                     Some(name) => kept.push(name),
-                    None => pages.push(page),
+                    None => pages.push(filling.page),
                 }
-                page = IndexPage::default();
-                if !page.add(&file)? {
+                filling = Filling::of(IndexPage::default());
+                if !filling.add(&file) {
                     return invalid(
                         "Dispatch wire 3.14: a file names more records than a page holds",
                     );
@@ -458,7 +486,7 @@ impl Index {
             Some(name) if index.is_some_and(|index| index.root.lost_before < lost_before) => {
                 kept.push(name);
             }
-            None if !page.files.is_empty() => pages.push(page),
+            None if !filling.page.files.is_empty() => pages.push(filling.page),
             _ => return Ok(None),
         }
         let update = IndexUpdate {
@@ -469,5 +497,61 @@ impl Index {
         };
         update.check_room()?;
         Ok(Some(update))
+    }
+
+    /// One index in place of several of one history, whose roots are `roots` and whose entries are
+    /// `files`: each file in one entry, in new pages, as [`Index::with_files`] fills them, under a
+    /// root with `lost_before`.
+    ///
+    /// Of the members this version doesn't know, it has those of the roots and of the entries, not
+    /// those of a page (Dispatch wire 3.14). Where two give one member different values, the first
+    /// counts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Index::with_files`], and for no file.
+    pub fn joined(
+        roots: &[&IndexRoot],
+        files: &[&ListedFile],
+        lost_before: Option<u64>,
+    ) -> Result<IndexUpdate> {
+        let mut other = Others::new();
+        for root in roots {
+            take_others(&mut other, &root.other);
+        }
+        let root = IndexRoot {
+            pages: Vec::new(),
+            lost_before: None,
+            other,
+        };
+        let none = Self {
+            root,
+            pages: Vec::new(),
+        };
+        match Self::with_files(Some(&none), files.iter().copied(), lost_before)? {
+            Some(update) => Ok(update),
+            None => invalid("Dispatch wire 3.14: a root names a page"),
+        }
+    }
+
+    /// Whether it has all that [`Index::joined`] gives an index of these: every file with its
+    /// keys, every member this version doesn't know, whatever its value, and a
+    /// [`IndexRoot::lost_before`] as late.
+    pub fn has_all(
+        &self,
+        roots: &[&IndexRoot],
+        files: &[&ListedFile],
+        lost_before: Option<u64>,
+    ) -> bool {
+        let named = by_name(self.files());
+        let has_root = |root: &&IndexRoot| has_names_of(&self.root.other, &root.other);
+        let has_file = |file: &&ListedFile| {
+            named.get(&file.name).is_some_and(|known| {
+                known.has_keys_of(file) && has_names_of(&known.other, &file.other)
+            })
+        };
+        lost_before <= self.root.lost_before
+            && roots.iter().all(has_root)
+            && files.iter().all(has_file)
     }
 }
