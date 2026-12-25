@@ -588,7 +588,7 @@ impl App {
         // once the cursor passes the new key's registration there. Until that one is
         // answered, any other key the new service shows is another copy's, so the app looks
         // at its entry there before its first write (Dispatch spec 3.6).
-        self.own_key_checked = false;
+        self.uncheck_own_key();
         for (old_n, held) in self.state.receive_keys.iter_mut() {
             held.reg_seq = None;
             held.reg_time_ms = None;

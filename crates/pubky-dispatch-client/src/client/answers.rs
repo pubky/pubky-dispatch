@@ -412,7 +412,8 @@ pub struct AllowList {
     pub peers: Vec<PeerEntry>,
     /// The deny list.
     pub deny: Vec<[u8; 32]>,
-    /// The senders that hit rate limits at least 3 times.
+    /// Senders that hit their own rate limits at least `flag_after` times. The list is
+    /// empty when the service's `flag_after` is 0 (Dispatch wire 9.4).
     pub flagged: Vec<Flagged>,
     /// The live invite codes.
     pub invite_codes: Vec<InviteCodeStatus>,
