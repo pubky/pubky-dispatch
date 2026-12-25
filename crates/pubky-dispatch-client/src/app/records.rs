@@ -976,10 +976,14 @@ impl HeldRecord {
         self.observed
     }
 
-    /// Where the app saw that the Dispatch holds the record no more: its delete, or an answer
-    /// without it. `None` while it holds the record as far as the app knows.
+    /// Where the app saw that the Dispatch holds the record no more: its delete, one the app can't
+    /// open yet included, or an answer without it. `None` while it holds the record as far as the
+    /// app knows.
     pub(super) fn gone_at(&self) -> Option<FeedPosition> {
-        let (_, _, deleted) = self.base_write();
+        let deleted = match &self.follow {
+            Some(followed) => followed.deleted,
+            None => !self.holds_copy(),
+        };
         (self.gone || deleted).then_some(self.observed)
     }
 
@@ -4758,14 +4762,23 @@ impl App {
     }
 
     async fn kept_certs(&self, app_id: &[u8; 16]) -> Result<Vec<AppCert>, AppError> {
-        let prefix = format!(
+        self.certs_under(&format!(
             "{CERT_PREFIX}{}/",
             pubky_dispatch_core::enc::zbase32_encode(app_id)
-        );
+        ))
+        .await
+    }
+
+    /// The certificates of every own app whose records the app checked.
+    pub(super) async fn own_certs(&self) -> Result<Vec<AppCert>, AppError> {
+        self.certs_under(CERT_PREFIX).await
+    }
+
+    async fn certs_under(&self, prefix: &str) -> Result<Vec<AppCert>, AppError> {
         let identity = self.state.meta.identity;
         Ok(self
             .reader()
-            .scan::<SignedDoc>(&prefix)
+            .scan::<SignedDoc>(prefix)
             .await?
             .into_iter()
             .filter_map(|(_, signed)| AppCert::verify(&signed, &identity).ok())

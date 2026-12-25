@@ -5,8 +5,8 @@
 //! knows its files, its index and the order of the writes; what a record means stays with the
 //! protocol. The app keeps the whole index on the device, so asking whether a record was moved
 //! needs no request ([`App::moved`]), and a record is opened with one read ([`App::look_up`]).
-//! What has to be read at the Homeserver meanwhile is background work, which the host runs when
-//! idle ([`App::next_history_task`]).
+//! What has to be read or written at the Homeserver meanwhile is background work, which the
+//! host runs when idle ([`App::next_history_task`]).
 //!
 //! No call here waits for the Homeserver while it holds the app: each task and each look-up runs
 //! on the host's own handles, and its answer comes back in a call of its own.
@@ -14,6 +14,7 @@
 mod copies;
 mod files;
 mod index;
+mod join;
 mod look_up;
 mod run;
 
@@ -25,7 +26,10 @@ pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
 use pubky_dispatch_core::history::Binding;
 use pubky_dispatch_core::ident::Policy;
 
-use super::{AppError, AppState, Collection, HomeserverReader, ProtocolSet, RecordTarget, Refusal};
+use super::{
+    AppError, AppState, Collection, HomeserverReader, HomeserverWriter, ProtocolSet, RecordTarget,
+    Refusal,
+};
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
 
@@ -42,10 +46,26 @@ pub struct History {
 
 /// The app's own identity's Homeserver, for its history files. The host implements it on the
 /// session of the app's grant, which covers each history's folder. Its reads take a file of up to
-/// [`MAX_STORED_LEN`](pubky_dispatch_core::history::MAX_STORED_LEN) bytes, and fail with
-/// [`TransportError::Refused`] only where the grant of the session doesn't cover the folder: the
-/// app takes it that asking again doesn't help ([`Moved::CantTell`]).
-pub trait HistoryHomeserver: HomeserverReader {
+/// [`MAX_STORED_LEN`](pubky_dispatch_core::history::MAX_STORED_LEN) bytes.
+///
+/// Its reads, writes and listings give [`TransportError::Refused`] only where the Homeserver says
+/// that the session's grant doesn't cover the folder (`403`): the app takes it that asking again
+/// doesn't help ([`Moved::CantTell`]). What passes is another error: a session to open again
+/// (`401`), too many requests (`429`), a full Homeserver (`507`).
+pub trait HistoryHomeserver: HomeserverReader + HomeserverWriter {
+    /// The names of all files directly in `folder` of `identity`, each the last part of its path,
+    /// from every page of the listing. A folder that isn't there is an empty list.
+    ///
+    /// # Errors
+    ///
+    /// A [`TransportError`] when the Homeserver can't list it now, a refusal included: only an
+    /// answer that it is empty or absent gives an empty list.
+    fn list(
+        &self,
+        identity: [u8; 32],
+        folder: String,
+    ) -> BoxFuture<'_, Result<Vec<String>, TransportError>>;
+
     /// Whether these handles are at the Homeserver `identity` names now, looked up past every
     /// cache: a session goes on answering at a Homeserver the user has left.
     ///
@@ -70,8 +90,10 @@ pub enum Moved {
     CantTell {
         /// Whether asking again can help. `true` while the app hasn't read what says it, or the
         /// Homeserver didn't answer: the next [`HistoryRun`] or [`App::receive`] may. `false`
-        /// where there is nothing to wait for: the part of the history that may have the record
-        /// is lost at the Homeserver, or the Homeserver gives this app no access to the folder.
+        /// where this app has nothing to wait for: the part of the history that may have the
+        /// record is lost at the Homeserver, the Homeserver gives this app no access to the
+        /// folder, or this app can't join the indexes after a provider loss. The answer still
+        /// changes once another own app writes the index.
         ///
         /// [`App::receive`]: super::App::receive
         later: bool,

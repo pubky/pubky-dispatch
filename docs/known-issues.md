@@ -12,7 +12,7 @@ For a shared record, derive the collection ID with `collection_id(&identity, &na
 
 `Protocol::history_of` says which records move to history files at the identity's Homeserver (Dispatch spec 8.2, 10.4). It answers `None` by default, which changes nothing. For a collection where it answers `Some`, `Protocol::delete_forbidden` isn't asked, and an app that reads a delete keeps its copy with `SharedRecord::deleted` set. A delete it can't open or can't take yet sets `SharedRecord::may_be_deleted` instead. Code that builds a `SharedRecord` by its members, as in a test, sets both.
 
-While the Homeserver has lost the root or a page of a history's index, or has other bytes for it, `App::moved` stays at `Moved::CantTell { later: false }` on each device that hadn't read it before.
+While the Homeserver has lost the root or a page of a history's index, or has other bytes for it, `App::moved` stays at `Moved::CantTell { later: false }` on each device that hadn't read it before. After a provider loss the same holds for a name in the folder of roots that isn't a root's: it may stand for one, so no app joins the indexes until it is gone.
 
 Client stores and both backup forms use version 5. Version 4 and earlier are refused at open or decode. Each held record requires its signed blind. An app that learned a record by listing can use `App::held_record_op` with its key. Both backup writers carry a signed key-bundle part. A fresh restore must open a matching part from the backup or service. An in-place restore must match the installed naming key. Handle `Refusal::BackupNamingKey` by offering a backup with a signed part, reissue of the app's key bundle, or identity-key recovery and approval of the app again (Dispatch spec 12.4, Dispatch wire 3.5, 7.4.11).
 

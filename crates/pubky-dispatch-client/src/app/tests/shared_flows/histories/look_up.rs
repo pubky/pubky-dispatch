@@ -76,7 +76,10 @@ async fn test_history_look_up_says_whether_a_file_may_come_later() {
     name_root(&mut phone, root).await;
     background(&s, &mut phone).await;
     assert_eq!(look_up(&s, &phone, &["b"]).await, [FOUND_LATER]);
-    let refuses = Refuses(&s.w.homeserver);
+    let refuses = Refuses {
+        homeserver: &s.w.homeserver,
+        writes: false,
+    };
     let asked = [wanted(&s, &phone, "a")];
     for (left, found) in [(false, FOUND_LOST), (true, FOUND_LATER)] {
         s.w.homeserver.set_left(left);
@@ -98,9 +101,10 @@ async fn test_history_index_of_a_record_reads_only_its_index() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let asked = [wanted(&s, &phone, "a"), wanted(&s, &phone, "b")];
+    let homeserver = Lists::new(&s, |_, names| names);
     let index_of = async |phone: &mut App| {
         let mut run = HistoryRun::index_of(&asked);
-        finish_at(s.w.homeserver.as_ref(), phone, &mut run).await
+        finish_at(&homeserver, phone, &mut run).await
     };
     assert_eq!(index_of(&mut phone).await, 0);
     let file = put_file(&s, &phone, &[("a", &["1"])]);
@@ -111,12 +115,17 @@ async fn test_history_index_of_a_record_reads_only_its_index() {
     assert_eq!(moved(&s, &phone, "a").await, Moved::Listed(vec![file.name]));
     assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
     assert_eq!(index_of(&mut phone).await, 0);
-    // Nor does it wait for one that is lost.
+    // One that is lost isn't looked for in the folder.
     let root = put_index(&s, &phone, &[file, put_file(&s, &phone, &[("b", &["2"])])]);
     name_root(&mut phone, root).await;
     spoil(&s, StoredKind::Root, &root, None);
     assert_eq!(index_of(&mut phone).await, 1);
     assert_eq!(moved(&s, &phone, "b").await, MOVED_LOST);
+    // After a provider loss the joining is left to the background work.
+    lose_service(&s, 1);
+    follow_the_loss(&mut phone).await;
+    assert_eq!(index_of(&mut phone).await, 0);
+    assert_eq!(homeserver.listings.load(SeqCst), 0);
 }
 
 /// Nor the index of another history.

@@ -10,7 +10,7 @@ use super::super::{App, AppError, SharedRecord, WriteBase};
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE};
 use super::index::{KeptIndex, Standing, standing};
-use super::run::Step;
+use super::run::{Step, Work};
 
 /// The copies that a history file doesn't account for: the file, the record's key and the version
 /// of the copy. A file never changes, so none is read again for the same copy. In memory only, so
@@ -36,7 +36,7 @@ impl App {
         Ok(if files.is_empty() {
             Step::Done
         } else {
-            Step::Read(StoredKind::File, files)
+            Step::Task(Work::Read(StoredKind::File, files))
         })
     }
 

@@ -2,13 +2,14 @@
 //!
 //! The device keeps every index page it opened, one row each, and the root whose pages it has
 //! in full. The files a record is in are looked for in all of them: a later root without a file
-//! an earlier one named never takes that file away.
+//! an earlier one named never takes that file away, and this app names it again at its next write.
 
 use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use pubky_dispatch_core::Error;
 use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
 use pubky_dispatch_core::history::{
     HistoryPointer, Index, IndexPage, IndexRoot, KEY_PREFIX_LEN, ListedFile, key_prefix,
@@ -20,10 +21,12 @@ use serde::{Deserialize, Serialize};
 use super::super::records::{LIST_DUE, ListDue, store_corrupt};
 use super::super::state::{Tx, decode};
 use super::super::uploaded::record_reread_key;
-use super::super::{App, AppError, FeedPosition, ReceiveContext, SharedRecord};
+use super::super::{
+    App, AppError, FeedPosition, ReceiveContext, RecordContent, SharedRecord, Unopened,
+};
 use super::{Moved, Place};
 
-/// `hist/<K>`: the root of the history whose record is `K`.
+/// `hist/<K>`: the root of the history whose record is `K`, and after which loss there was none.
 const INDEX_PREFIX: &str = "hist/";
 /// `histp/<K>/<page>`: an index page the app opened, by its name.
 const PAGE_PREFIX: &str = "histp/";
@@ -42,6 +45,9 @@ struct IndexRow {
     /// take it back: its app didn't know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lost_before: Option<u64>,
+    /// The generation lost with a provider, after which the app found no root at the Homeserver:
+    /// with no history record either, nothing had moved before the loss.
+    none_after: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -55,14 +61,27 @@ struct KeptRoot {
 pub(super) enum Standing {
     /// There is no history record, so nothing moved.
     None,
-    /// The history record can't be gone by now: it can't be read or is in doubt, may be older than
-    /// what the app knows of the records, or is from before a provider loss, as is its absence
-    /// after one.
+    /// The history record can't be gone by now: it can't be read, or may be older than what the
+    /// app knows of the records.
     Unreadable,
+    /// The app can't go by the history record alone, and the files of every root have to be joined
+    /// first: the Dispatch was lost since it was written, or there is none since the loss; or it
+    /// is divergent, doubtful, has a refused write over it, or a value no app reads.
+    Unjoined,
     /// The history record names this root, whose pages the device hasn't in full.
     Behind([u8; 32]),
     /// The device has the current index.
     Whole(Arc<KeptIndex>),
+}
+
+impl Standing {
+    /// The root an app that can't tell has to read, `None` where that is every root.
+    pub(super) fn wants(&self) -> Option<[u8; 32]> {
+        match self {
+            Self::Behind(root) => Some(*root),
+            _ => None,
+        }
+    }
 }
 
 /// A current index as the device has it.
@@ -148,10 +167,11 @@ impl OpenIndexes {
 }
 
 /// The histories, by their record's key, whose index the Homeserver answered for and didn't give
-/// this app, with the root it was asked for: it refused, or the root or a page is lost there. In
-/// memory only, so a restart asks again.
+/// this app: the root it was asked for, `None` where that was every root. It refused, the root or
+/// a page is lost there, or this app can't join the roots. In memory only, so a restart asks
+/// again.
 #[derive(Clone, Debug, Default)]
-pub(in crate::app) struct WithheldIndexes(BTreeMap<[u8; 32], [u8; 32]>);
+pub(in crate::app) struct WithheldIndexes(BTreeMap<[u8; 32], Option<[u8; 32]>>);
 
 impl std::fmt::Debug for OpenIndexes {
     // An index says which records there are, which stays out of logs.
@@ -162,7 +182,7 @@ impl std::fmt::Debug for OpenIndexes {
 
 /// The value the app holds of the history record `record`, `None` where it doesn't read. The app
 /// may not be able to go by it ([`is_trusted`]).
-fn pointer(record: &SharedRecord) -> Option<HistoryPointer> {
+pub(super) fn pointer(record: &SharedRecord) -> Option<HistoryPointer> {
     HistoryPointer::read(record.content.value()?).ok()
 }
 
@@ -175,6 +195,18 @@ fn is_trusted(record: &SharedRecord) -> bool {
         || record.deleted
         || record.divergent
         || record.different_write_at_held_version)
+}
+
+/// Whether the value of the history record is one that only another app reads, or this one later:
+/// of a later version, or sealed under a key it hasn't yet.
+fn is_closed(record: &SharedRecord) -> bool {
+    match &record.content {
+        RecordContent::Value(value) => {
+            matches!(HistoryPointer::read(value), Err(Error::LaterVersion(_)))
+        }
+        RecordContent::Unreadable(unopened) => matches!(unopened, Unopened::KeyNotHeld { .. }),
+        RecordContent::Deleted => false,
+    }
 }
 
 /// The pages the device keeps of the history `K`.
@@ -247,14 +279,20 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
     }
     let lost = cx.state().own_doc.body().recovery_from;
     let Some(record) = cx.record(&place.target)? else {
-        return Ok(match lost {
-            Some(_) => Standing::Unreadable,
-            None => Standing::None,
-        });
+        return Ok(
+            if lost.is_some() && index_row(cx, place)?.none_after != lost {
+                Standing::Unjoined
+            } else {
+                Standing::None
+            },
+        );
     };
+    if is_closed(&record) {
+        return Ok(Standing::Unreadable);
+    }
     let settled = is_trusted(&record) && lost.is_none_or(|lost| record.version.generation > lost);
     let Some(pointer) = pointer(&record).filter(|_| settled) else {
-        return Ok(Standing::Unreadable);
+        return Ok(Standing::Unjoined);
     };
     let name = pointer.index;
     if let Some(open) = cx.state().open_indexes.get(&place.key, &name) {
@@ -347,8 +385,8 @@ impl<'a> Judge<'a> {
             _ if moved_since => Moved::CantTell { later: true },
             Standing::None => Moved::NoHistory,
             Standing::Unreadable => Moved::CantTell { later: true },
-            Standing::Behind(root) => Moved::CantTell {
-                later: withheld.get(&place.key) != Some(&*root),
+            Standing::Unjoined | Standing::Behind(_) => Moved::CantTell {
+                later: withheld.get(&place.key) != Some(&standing.wants()),
             },
             Standing::Whole(index) => {
                 lost = index.lost_before.is_some_and(|before| before > dated_ms);
@@ -384,8 +422,9 @@ impl App {
     ///   gone by a read ahead of the feed ([`App::look_up`]);
     /// - the app hasn't read the current index, as one whose certificate has no access to the
     ///   history folder never does;
-    /// - the provider was lost and the history record not written since, so there may be more files
-    ///   than its index lists;
+    /// - the provider was lost and the index not written since, so another one may list more
+    ///   files; or there is no history record since the loss, and the app hasn't found that the
+    ///   Homeserver has none of its files;
     /// - the index doesn't list the record, and a part of it was lost at the Homeserver after
     ///   `dated_ms`.
     ///
@@ -405,12 +444,11 @@ impl App {
         judge(&self.history_view(), collection, policy, key, dated_ms)
     }
 
-    /// Note that the Homeserver answered for the index of `place` and didn't give it: that of
-    /// `root`. The history record may name another one by now, which this says nothing of.
-    pub(super) fn note_withheld(&mut self, place: &Place, root: Option<[u8; 32]>) {
-        if let Some(root) = root {
-            self.state.withheld_indexes.0.insert(place.key, root);
-        }
+    /// Note that the Homeserver answered for the index of `place` and didn't give it: that of the
+    /// root `asked`, `None` for every root. The history record may name another one by now, which
+    /// this says nothing of.
+    pub(super) fn note_withheld(&mut self, place: &Place, asked: Option<[u8; 32]>) {
+        self.state.withheld_indexes.0.insert(place.key, asked);
     }
 
     /// Note that the app has what says where the records of `place` are.
@@ -440,6 +478,12 @@ impl App {
         place: &Place,
     ) -> Result<BTreeMap<[u8; 32], IndexPage>, AppError> {
         pages(&self.history_view(), place)
+    }
+
+    /// Up to when a lost part of an index of `place` may have listed a record, as far as the
+    /// device knows.
+    pub(super) fn kept_lost_before(&self, place: &Place) -> Result<Option<u64>, AppError> {
+        Ok(index_row(&self.history_view(), place)?.lost_before)
     }
 
     /// Keep index pages the app opened, by name.
@@ -486,9 +530,21 @@ impl App {
         let row = IndexRow {
             root: Some(KeptRoot { name, json }),
             lost_before: row.lost_before.max(root.lost_before()),
+            ..row
         };
         tx.put(&format!("{INDEX_PREFIX}{}", b64(&place.key)), &row)?;
         self.state.open_indexes.close(&place.key);
+        self.commit(tx).await
+    }
+
+    /// Note that the Homeserver has no root of `place` after the loss of generation `lost`.
+    pub(super) async fn keep_no_root(&mut self, place: &Place, lost: u64) -> Result<(), AppError> {
+        let row = IndexRow {
+            none_after: Some(lost),
+            ..index_row(&self.history_view(), place)?
+        };
+        let mut tx = self.tx()?;
+        tx.put(&format!("{INDEX_PREFIX}{}", b64(&place.key)), &row)?;
         self.commit(tx).await
     }
 }

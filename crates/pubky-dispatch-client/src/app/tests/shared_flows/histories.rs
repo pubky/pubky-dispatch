@@ -1,6 +1,7 @@
 //! Histories at the identity's Homeserver (Dispatch spec 10.4): the index on the device, looking
-//! records up, and letting copies go.
+//! records up, joining indexes after a provider loss, and letting copies go.
 
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::SeqCst;
 
 use pubky_dispatch_core::enc::{b64, unb64_array};
@@ -10,13 +11,14 @@ use pubky_dispatch_core::history::{
 
 use super::*;
 use crate::app::{
-    Found, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader, LeaveMode, Moved,
-    UserConfirmed, Wanted,
+    Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader,
+    HomeserverWriter, LeaveMode, Moved, UserConfirmed, Wanted,
 };
 use crate::error::TransportError;
 use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
+mod join;
 mod look_up;
 mod moved;
 
@@ -178,22 +180,136 @@ async fn background(s: &Setup, app: &mut App) -> usize {
     finish_at(s.w.homeserver.as_ref(), app, &mut HistoryRun::reading()).await
 }
 
-/// The Homeserver, for a grant without the history folder.
-struct Refuses<'a>(&'a TestHomeserver);
+/// The Homeserver, but that its listings give other names.
+struct Lists<'a> {
+    homeserver: &'a TestHomeserver,
+    /// The names, by how many listings came before and what the Homeserver has.
+    names: fn(u64, Vec<String>) -> Vec<String>,
+    listings: AtomicU64,
+}
+
+impl<'a> Lists<'a> {
+    fn new(s: &'a Setup, names: fn(u64, Vec<String>) -> Vec<String>) -> Self {
+        Self {
+            homeserver: &s.w.homeserver,
+            names,
+            listings: AtomicU64::new(0),
+        }
+    }
+}
+
+impl HomeserverReader for Lists<'_> {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        self.homeserver.get(identity, path)
+    }
+}
+
+impl HomeserverWriter for Lists<'_> {
+    fn put(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        HomeserverWriter::put(self.homeserver, identity, path, bytes)
+    }
+
+    fn delete(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.homeserver.delete(identity, path)
+    }
+}
+
+impl HistoryHomeserver for Lists<'_> {
+    fn list(
+        &self,
+        identity: [u8; 32],
+        folder: String,
+    ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
+        let before = self.listings.fetch_add(1, SeqCst);
+        Box::pin(async move {
+            let names = self.homeserver.list(identity, folder).await?;
+            Ok((self.names)(before, names))
+        })
+    }
+
+    fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
+        self.homeserver.is_current(identity)
+    }
+}
+
+/// The Homeserver, for a grant without the history folder: with `writes` only the writes there
+/// are refused.
+struct Refuses<'a> {
+    homeserver: &'a TestHomeserver,
+    writes: bool,
+}
+
+impl Refuses<'_> {
+    fn answer(&self, write: bool) -> Result<(), TransportError> {
+        if write == self.writes {
+            return Err(TransportError::Refused("no access".into()));
+        }
+        Ok(())
+    }
+}
 
 impl HomeserverReader for Refuses<'_> {
     fn get(
         &self,
-        _identity: [u8; 32],
-        _path: String,
+        identity: [u8; 32],
+        path: String,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        Box::pin(async { Err(TransportError::Refused("no access".into())) })
+        Box::pin(async move {
+            self.answer(false)?;
+            self.homeserver.get(identity, path).await
+        })
+    }
+}
+
+impl HomeserverWriter for Refuses<'_> {
+    fn put(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        Box::pin(async move {
+            self.answer(true)?;
+            HomeserverWriter::put(self.homeserver, identity, path, bytes).await
+        })
+    }
+
+    fn delete(
+        &self,
+        identity: [u8; 32],
+        path: String,
+    ) -> BoxFuture<'_, Result<(), TransportError>> {
+        self.homeserver.delete(identity, path)
     }
 }
 
 impl HistoryHomeserver for Refuses<'_> {
+    fn list(
+        &self,
+        identity: [u8; 32],
+        folder: String,
+    ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
+        Box::pin(async move {
+            self.answer(false)?;
+            self.homeserver.list(identity, folder).await
+        })
+    }
+
     fn is_current(&self, identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
-        self.0.is_current(identity)
+        self.homeserver.is_current(identity)
     }
 }
 
@@ -204,6 +320,12 @@ fn spoil(s: &Setup, kind: StoredKind, name: &[u8; 32], bytes: Option<&[u8]>) {
         Some(bytes) => s.w.homeserver.put(identity, &path, bytes.to_vec()),
         None => s.w.homeserver.remove(identity, &path),
     }
+}
+
+/// `app` follows the loss of the provider of generation `lost`.
+async fn follow_the_loss(app: &mut App) {
+    app.refresh_identity().await.unwrap();
+    app.receive(None).await.unwrap();
 }
 
 /// What the device keeps: the root whose pages it has all, and the names of its pages.
@@ -372,42 +494,6 @@ async fn test_history_index_is_read_at_the_current_homeserver_only() {
     assert_eq!(kept(&phone).await.0, Some(b64(&root)));
 }
 
-/// The app goes by the history record only where that is the Dispatch's one current write and
-/// from after the last provider loss.
-#[tokio::test]
-async fn test_history_record_in_doubt_names_no_index_to_read() {
-    for case in ["later version", "divergent", "from before a loss"] {
-        let s = with_history();
-        let mut phone = joined(&s, "phone").await;
-        let file = put_file(&s, &phone, &[("a", &["1"])]);
-        let root = put_index(&s, &phone, &[file]);
-        name_root(&mut phone, root).await;
-        let key = phone.record_key(&history()).unwrap();
-        match case {
-            "later version" => {
-                let later = json!({ "v": 2, "index": b64(&root) }).to_string();
-                let written = phone.put_record(&history(), later.as_bytes(), vec![]).await;
-                written.unwrap();
-            }
-            "divergent" => {
-                s.w.dispatch
-                    .make_divergent(app_keys("tablet").app_id_bytes(), key, [1; 32])
-                    .unwrap();
-                phone.receive(None).await.unwrap();
-                assert!(phone.shared_record(&key).await.unwrap().unwrap().divergent);
-            }
-            _ => {
-                lose_service(&s, 1);
-                phone.refresh_identity().await.unwrap();
-                phone.receive(None).await.unwrap();
-            }
-        }
-        assert_eq!(background(&s, &mut phone).await, 0, "{case}");
-        name_root(&mut phone, root).await;
-        assert_eq!(background(&s, &mut phone).await, 2, "{case}");
-    }
-}
-
 /// An app that holds a scope reads the histories of its sub-scopes, also where no app's
 /// certificate names the sub-scope. Without access to their folder it goes past each of them.
 #[tokio::test]
@@ -432,7 +518,10 @@ async fn test_history_of_a_sub_scope_is_read_under_its_parent() {
         phone.put_record(&record, &named, vec![]).await.unwrap();
         names.push(root);
     }
-    let refuses = Refuses(&s.w.homeserver);
+    let refuses = Refuses {
+        homeserver: &s.w.homeserver,
+        writes: false,
+    };
     let mut run = HistoryRun::reading();
     assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 2);
     assert_eq!(background(&s, &mut phone).await, 4);
