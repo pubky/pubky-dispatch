@@ -32,10 +32,16 @@ mod stubs;
 const FOLDER: &str = "/priv/sample/history/";
 /// Can't tell, but asking again may.
 const MOVED_LATER: Moved = Moved::CantTell { later: true };
-const FOUND_LATER: Found = Found::CantTell { later: true };
+const FOUND_LATER: Found = Found::CantTell {
+    later: true,
+    values: Vec::new(),
+};
 /// Can't tell, and asking again doesn't help.
 const MOVED_LOST: Moved = Moved::CantTell { later: false };
-const FOUND_LOST: Found = Found::CantTell { later: false };
+const FOUND_LOST: Found = Found::CantTell {
+    later: false,
+    values: Vec::new(),
+};
 
 fn history() -> RecordTarget {
     let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
@@ -300,12 +306,13 @@ fn put_closed(s: &Setup, app: &App, kind: StoredKind, json: &[u8]) -> [u8; 32] {
     stored.name
 }
 
-/// The Homeserver, but that its listings give other names.
+/// The Homeserver, but that its listings give other names, or that one file isn't answered for.
 struct Lists<'a> {
     homeserver: &'a TestHomeserver,
     /// The names, by how many listings came before and what the Homeserver has.
     names: fn(u64, Vec<String>) -> Vec<String>,
     listings: AtomicU64,
+    unanswered: Option<String>,
 }
 
 impl<'a> Lists<'a> {
@@ -314,6 +321,7 @@ impl<'a> Lists<'a> {
             homeserver: &s.w.homeserver,
             names,
             listings: AtomicU64::new(0),
+            unanswered: None,
         }
     }
 }
@@ -324,6 +332,9 @@ impl HomeserverReader for Lists<'_> {
         identity: [u8; 32],
         path: String,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        if self.unanswered.as_ref() == Some(&path) {
+            return Box::pin(async { Err(TransportError::Timeout) });
+        }
         self.homeserver.get(identity, path)
     }
 }

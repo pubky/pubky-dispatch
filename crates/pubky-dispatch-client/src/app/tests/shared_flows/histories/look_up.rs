@@ -31,7 +31,7 @@ async fn test_history_look_up_reads_each_file_once_and_gives_every_value() {
 }
 
 /// A file that is gone, changed or out of reach is no word on the record, even where another
-/// file has a value of it.
+/// file has a value of it. That one comes with the answer, so that what it shows isn't lost.
 #[tokio::test]
 async fn test_history_look_up_of_a_file_it_cant_read_cant_tell() {
     for spoiled in ["down", "gone", "changed"] {
@@ -51,7 +51,11 @@ async fn test_history_look_up_of_a_file_it_cant_read_cant_tell() {
         let cant_tell = if spoiled == "down" {
             FOUND_LATER
         } else {
-            FOUND_LOST
+            let values = vec![value(&["1"])];
+            Found::CantTell {
+                later: false,
+                values,
+            }
         };
         assert_eq!(found.first(), Some(&cant_tell), "{spoiled}");
         assert_eq!(
@@ -59,6 +63,39 @@ async fn test_history_look_up_of_a_file_it_cant_read_cant_tell() {
             spoiled != "down",
             "{spoiled}: {found:?}"
         );
+    }
+}
+
+/// Of two files that list the record, the first an earlier state of it, one may be gone or not
+/// answered for now, or both may be gone.
+#[tokio::test]
+async fn test_history_look_up_gives_what_it_read_beside_a_missing_file() {
+    for (gone, missing) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+        let case = format!("gone {gone}, missing {missing}");
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let states = [&["1"][..], &["1", "3"]];
+        let files = states.map(|items| put_file(&s, &phone, &[("a", items)]));
+        let root = put_index(&s, &phone, &files);
+        name_root(&mut phone, root).await;
+        background(&s, &mut phone).await;
+        let mut homeserver = Lists::new(&s, |_, names| names);
+        if gone {
+            spoil(&s, StoredKind::File, &files[missing].name, None);
+        } else {
+            homeserver.unanswered = Some(StoredKind::File.path(FOLDER, &files[missing].name));
+        }
+        let asked = [wanted(&s, &phone, "a")];
+        let read = phone.look_up(&asked).await.unwrap().read(&homeserver).await;
+        let found = phone.finish_look_up(read).await.unwrap();
+        let shown = format!("{found:?}");
+        assert_eq!(shown, format!("[CantTell(later: {}, values: 1)]", !gone));
+        let (later, values) = (!gone, vec![value(states[1 - missing])]);
+        assert_eq!(found, [Found::CantTell { later, values }], "{case}");
+        if gone {
+            spoil(&s, StoredKind::File, &files[1 - missing].name, None);
+            assert_eq!(look_up(&s, &phone, &["a"]).await, [FOUND_LOST], "{case}");
+        }
     }
 }
 
