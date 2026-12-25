@@ -258,6 +258,37 @@ async fn test_history_join_lists_a_lost_part_from_the_device() {
     }
 }
 
+/// A history record that is written again since its writes diverged names no index of which the
+/// Homeserver lost a part, though the app that writes it has all of that index.
+#[tokio::test]
+async fn test_history_record_written_again_names_no_index_with_a_lost_part() {
+    for lost in [StoredKind::Root, StoredKind::Page] {
+        let s = with_history();
+        let (mut phone, files, pages, root) = unread_index(&s).await;
+        background(&s, &mut phone).await;
+        let name = if lost == StoredKind::Root {
+            root
+        } else {
+            pages[0]
+        };
+        spoil(&s, lost, &name, None);
+        let key = phone.record_key(&history()).unwrap();
+        let tablet = app_keys("tablet").app_id_bytes();
+        s.w.dispatch.make_divergent(tablet, key, [1; 32]).unwrap();
+        phone.receive(None).await.unwrap();
+        background(&s, &mut phone).await;
+        let mut other = joined(&s, "other").await;
+        background(&s, &mut other).await;
+        for (natural, file) in [("a", &files[0]), ("b", &files[1])] {
+            assert_eq!(
+                moved(&s, &other, natural).await,
+                Moved::Listed(vec![file.name]),
+                "{lost:?}"
+            );
+        }
+    }
+}
+
 /// A part this app can't read, of a later version or sealed under a key it lacks, isn't lost:
 /// nothing is written over it.
 #[tokio::test]
