@@ -1932,11 +1932,14 @@ impl Signer {
         self.commit(state, self.flow.clone()).await
     }
 
-    /// Hold the first setup where the Homeserver shows the identity set up by another install,
-    /// whatever the service this one chose answers: that one can be gone, or never have been a
-    /// Dispatch (Dispatch account binding 3). Returns whether it is held. A read that fails, or a
-    /// file that doesn't read, shows nothing.
+    /// Hold a first setup in progress where the Homeserver shows the identity set up by another
+    /// install, whatever the service this one chose answers: that one can be gone, or never have
+    /// been a Dispatch (Dispatch account binding 3). Returns whether one is held. A read that
+    /// fails, or a file that doesn't read, shows nothing.
     pub(super) async fn hold_where_set_up_elsewhere(&mut self) -> Result<bool> {
+        if !matches!(self.flow, Some(Flow::Enroll { .. })) {
+            return Ok(false);
+        }
         if !self.first_enrollment_held() {
             if !matches!(self.shown_at_homeserver().await, Ok(true)) {
                 return Ok(false);
@@ -2628,12 +2631,7 @@ impl Signer {
                         state.admission_owed = true;
                     }
                 }
-                _ => {
-                    state.admission_owed = false;
-                    state
-                        .alerts
-                        .retain(|alert| *alert != Alert::AdmissionNotEnded);
-                }
+                _ => state.admission_settled(),
             }
         }
         // What the service answered for a revocation holds only while it shows it: an answer
@@ -3107,6 +3105,12 @@ impl Signer {
         let recovered = state.recovering;
         if recovered {
             Self::recovered_in(&mut state, &delivered);
+        } else if self.gives_lists_manage(&delivered)? {
+            // After a provider loss, senders wait for an app that kept the lost lists to upload
+            // them, and it may be gone for good. The app this version gives `lists.manage`
+            // manages the lists from now on. Where no wait is staged, publication's `GET /apps`
+            // settles it (Dispatch spec 12.6 step 2).
+            state.admission_owed = true;
         }
         // Where a restore's owed version is settled by a win (Dispatch wire 3.13; a refusal for
         // good settles it in `own_version_lost`): a version naming this install that isn't the
@@ -3520,13 +3524,10 @@ impl Signer {
             delivered_at: None,
         });
         state.signed_through = state.signed_through.max(version);
-        state.backup_owed = false;
-        state.owes_own_version = false;
         state.publish_after_backup = false;
         state.handover_outcome = false;
         state.handover_conflict = None;
-        state.managed_by = Some(signer);
-        state.alert(Alert::ManagedByOtherInstall { install: signer });
+        Self::managed_in(&mut state, signer);
         // An erasure in progress ends without erasing, in the same commit (Dispatch spec 12.7).
         self.end_erasure_in(&mut state)?;
         self.commit(state, None).await?;
@@ -3578,9 +3579,11 @@ impl Signer {
     /// Mark `state` managed by `install`, with its alert. Another install's backup is never
     /// written over.
     fn managed_in(state: &mut crate::state::SignerState, install: [u8; 16]) {
-        // An install managed by another owes nothing: no backup, and no version of its own.
+        // An install managed by another owes nothing: no backup, no version of its own, and no
+        // end of a staged admission.
         state.backup_owed = false;
         state.owes_own_version = false;
+        state.admission_settled();
         state.managed_by = Some(install);
         state.alert(Alert::ManagedByOtherInstall { install });
     }

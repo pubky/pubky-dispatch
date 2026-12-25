@@ -193,9 +193,7 @@ impl Signer {
             // A first setup is left to its own calls, unless the identity was set up meanwhile, by
             // another install or by this one before these records were put back: then there is
             // something to restore.
-            if matches!(signer.flow, Some(Flow::Enroll { .. })) {
-                signer.hold_where_set_up_elsewhere().await?;
-            }
+            signer.hold_where_set_up_elsewhere().await?;
             signer.check_no_other_operation()?;
             let first = Box::pin(signer.go_on_or_restore(own)).await;
             (signer, first)

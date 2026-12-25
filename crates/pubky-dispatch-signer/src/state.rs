@@ -550,9 +550,10 @@ pub(crate) struct SignerState {
     /// the install signs that version, or finishes its delivery, and nothing else.
     pub(crate) owes_own_version: bool,
     /// The staged admission a recovery started is the signer's to end (Dispatch spec 12.6 step
-    /// 2): none of the listed apps holds `lists.manage`, or the user asked. `POST
-    /// /recovery/admission` is owed, sent again at every run, after publication, until `GET
-    /// /apps` shows the wait ended or no wait.
+    /// 2): none of the listed apps holds `lists.manage`, a version delivered since gave one the
+    /// permission, or the user asked. `POST /recovery/admission` is owed, sent again at every
+    /// run, after publication, until `GET /apps` shows the wait ended or no wait, the next
+    /// recovery starts another, or another install signs.
     pub(crate) admission_owed: bool,
 }
 
@@ -1150,6 +1151,14 @@ impl SignerState {
                 .tombstones
                 .iter()
                 .any(|app| self.withheld_removals.binary_search(app).is_ok())
+    }
+
+    /// The end of a staged admission is owed no more: the wait ended, or was the one of an
+    /// earlier recovery or signer (Dispatch spec 12.6 step 2).
+    pub(crate) fn admission_settled(&mut self) {
+        self.admission_owed = false;
+        self.alerts
+            .retain(|alert| *alert != Alert::AdmissionNotEnded);
     }
 
     /// Add `alert` unless it is held already.

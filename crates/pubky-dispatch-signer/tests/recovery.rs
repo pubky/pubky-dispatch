@@ -13,12 +13,16 @@ use common::*;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router, ScriptedDispatch};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::IDENTITY_PATH;
+use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::records::{AppRecord, AppRecordBody, IDENTITY_PATH};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
-    Alert, Protocols, Refusal, Signer, SignerError, SignerStatus, UserAction, UserConfirmed,
+    Alert, CertChange, Protocols, Refusal, Signer, SignerError, SignerStatus, UserAction,
+    UserConfirmed,
 };
+use serde_json::{Value, json};
 
 /// The service the signer recovers at.
 const NEW_ORIGIN: &str = "https://recovery.example";
@@ -158,19 +162,192 @@ async fn test_provider_loss_ends_staged_admission_once_it_approves_another_list_
     // upload, so its approval ends the wait once it manages the lists itself (Dispatch spec
     // 12.6 step 2).
     let world = World::new();
-    let protocols = Protocols::new(vec![Arc::new(NotesGiving(vec![Permission::ListsManage]))]);
-    let (mut signer, service, _) = lost_with_an_app(&world, protocols.unwrap()).await;
+    let (mut signer, service, _) = waiting_for_a_list_manager(&world).await;
+    for (seed, scope, waits) in [(5, "notes_sync", true), (7, "notes", false)] {
+        approve(&mut signer, &another_app(seed, scope))
+            .await
+            .unwrap();
+        assert_eq!(service.admission_staged(), waits, "{scope}");
+    }
+}
+
+/// A provider loss of an app that manages the lists, recovered at the new service: senders wait
+/// there for that app's upload.
+async fn waiting_for_a_list_manager(world: &World) -> (Signer, Arc<ScriptedDispatch>, Arc<Router>) {
+    let gives = Protocols::new(vec![Arc::new(NotesGiving(vec![Permission::ListsManage]))]);
+    let (mut signer, service, router) = lost_with_an_app(world, gives.unwrap()).await;
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
         .unwrap();
-    for (seed, scope, waits) in [(5, "notes_sync", true), (7, "notes", false)] {
-        let keys = AppKeys::from_secrets([seed; 32], [seed + 1; 32]);
-        let app = App::with_keys(keys, &[scope], None, [seed; 32]);
-        let review = signer.review(&app.request, &app.auth).unwrap();
-        signer.approve(review).await.unwrap();
-        assert_eq!(service.admission_staged(), waits, "{scope}");
+    assert!(service.admission_staged());
+    (signer, service, router)
+}
+
+/// Another app that asks for `scope`, its keys from `seed`.
+fn another_app(seed: u8, scope: &str) -> App {
+    let keys = AppKeys::from_secrets([seed; 32], [seed + 1; 32]);
+    App::with_keys(keys, &[scope], None, [seed; 32])
+}
+
+async fn approve(signer: &mut Signer, app: &App) -> Result<(), SignerError> {
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    signer.approve(review).await.map(drop)
+}
+
+/// The admission's end isn't taken by `service` once.
+fn fail_the_admissions_end(service: &ScriptedDispatch) {
+    service.fail_next(Fault::Unreachable {
+        path: "/recovery/admission".into(),
+        after: 0,
+    });
+}
+
+#[tokio::test]
+async fn test_provider_loss_keeps_admission_staged_when_an_approval_fails() {
+    // The version that lists the other list manager is never in force: the service refuses it
+    // for good, answers with no version at all, or took another install's before it. The app
+    // isn't approved, so the wait goes on for the upload it is for (Dispatch spec 12.6 step 2).
+    for case in ["refused", "alarm", "taken over"] {
+        let world = World::new();
+        let (mut signer, service, _) = waiting_for_a_list_manager(&world).await;
+        let newest = signer.identity_doc().unwrap().unwrap();
+        let theirs = world.other_install_version(&newest, [7; 16]);
+        let (code, current) = match case {
+            "refused" => (ErrorCode::BadRequest, Value::Null),
+            "alarm" => (ErrorCode::StaleIdentity, json!({ "identity": null })),
+            _ => (
+                ErrorCode::StaleIdentity,
+                json!({ "identity": theirs.signed() }),
+            ),
+        };
+        service.fail_next(Fault::Error {
+            path: "/identity".into(),
+            code,
+            current,
+        });
+        let app = another_app(7, "notes");
+        let failed = approve(&mut signer, &app).await.unwrap_err();
+        if case == "taken over" {
+            assert_eq!(failed, SignerError::NotNamed { install: [7; 16] });
+            service.deliver_identity(&theirs).unwrap();
+        }
+        assert!(service.admission_staged(), "{case}: {failed:?}");
+        let resumed = signer.resume().await;
+        assert!(service.admission_staged(), "{case}: {resumed:?}");
+        let status = match case {
+            "refused" => SignerStatus::Signing,
+            "alarm" => SignerStatus::Alarm,
+            _ => SignerStatus::ManagedBy { install: [7; 16] },
+        };
+        assert_eq!(signer.status(), status, "{case}");
+        if case == "refused" {
+            // Approved after all, the app ends it.
+            approve(&mut signer, &app).await.unwrap();
+            assert!(!service.admission_staged());
+        }
     }
+}
+
+#[tokio::test]
+async fn test_provider_loss_admission_end_stops_with_the_role() {
+    // The other list manager is approved and the wait's end still owed when another install
+    // takes over: the wait is that install's to end now (Dispatch spec 4.3, 12.6 step 2).
+    let world = World::new();
+    let (mut signer, service, _) = waiting_for_a_list_manager(&world).await;
+    fail_the_admissions_end(&service);
+    approve(&mut signer, &another_app(7, "notes"))
+        .await
+        .unwrap();
+    assert!(service.admission_staged());
+    assert_eq!(signer.alerts(), [Alert::AdmissionNotEnded]);
+    let newest = signer.identity_doc().unwrap().unwrap();
+    let theirs = world.other_install_version(&newest, [7; 16]);
+    service.deliver_identity(&theirs).unwrap();
+    let managed = SignerError::NotNamed { install: [7; 16] };
+    assert_eq!(signer.resume().await.unwrap_err(), managed);
+    signer.resume().await.unwrap();
+    assert!(service.admission_staged());
+    assert_eq!(
+        signer.alerts(),
+        [Alert::ManagedByOtherInstall { install: [7; 16] }]
+    );
+}
+
+#[tokio::test]
+async fn test_provider_loss_second_loss_starts_its_own_wait() {
+    // The other list manager is approved and the wait's end still owed when that service is
+    // lost too. The next recovery starts a wait of its own, for the lists that app manages by
+    // then, so what the last one owed doesn't end it (Dispatch spec 12.6 step 2).
+    let world = World::new();
+    let (mut signer, service, router) = waiting_for_a_list_manager(&world).await;
+    fail_the_admissions_end(&service);
+    approve(&mut signer, &another_app(7, "notes"))
+        .await
+        .unwrap();
+    assert!(service.admission_staged());
+    router.remove(NEW_ORIGIN);
+    let third = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
+    signer
+        .declare_provider_loss(THIRD_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    assert!(third.admission_staged(), "left for an app's upload");
+    assert_eq!(signer.alerts(), []);
+    signer.resume().await.unwrap();
+    assert!(third.admission_staged());
+}
+
+#[tokio::test]
+async fn test_provider_loss_ends_staged_admission_once_a_renewal_gives_an_app_the_lists() {
+    // An app renewed with `lists.manage` manages the lists from then on, as an app approved with
+    // it does. Renewing one that held it already gives it nothing, and the wait goes on for the
+    // lists it kept (Dispatch spec 12.6 step 2).
+    let world = World::new();
+    let (mut signer, service, _) = waiting_for_a_list_manager(&world).await;
+    let manager = App::new(&["notes"], None, [9; 32]);
+    let other = another_app(5, "notes_sync");
+    approve(&mut signer, &other).await.unwrap();
+    for (app, waits) in [(&manager, true), (&other, false)] {
+        let id = app.keys.app_id_bytes();
+        let listed = signer.apps().unwrap();
+        let listed = listed.iter().find(|listed| listed.app_id == id).unwrap();
+        let cert = listed.cert.as_ref().unwrap();
+        let body = AppRecordBody::new(cert, Vec::new(), START_MS);
+        let record = AppRecord::sign(&app.keys, body).unwrap();
+        let record = record.signed().clone();
+        service
+            .app_op(&app.keys, OpKind::AppPut { record })
+            .unwrap();
+        let change = CertChange {
+            scopes: Some(vec!["notes".into(), "notes_sync".into()]),
+            ..Default::default()
+        };
+        signer.renew(id, change).await.unwrap();
+        assert_eq!(service.admission_staged(), waits, "manager {waits}");
+    }
+}
+
+#[tokio::test]
+async fn test_approval_of_a_list_manager_sends_no_more_requests() {
+    // Without a provider loss no wait is staged. The read before publication shows it, so the
+    // approval asks for nothing more than any other, then or later (Dispatch spec 12.6 step 2).
+    let mut sent = Vec::new();
+    for permission in [Permission::ListsRead, Permission::ListsManage] {
+        let world = World::new();
+        let gives = Protocols::new(vec![Arc::new(NotesGiving(vec![permission]))]);
+        let env = world.env_with(Arc::new(MemoryStore::new()), gives.unwrap());
+        let created = Signer::create(env, world.keyring(), DISPATCH_ORIGIN).await;
+        let mut signer = created.unwrap();
+        signer.resume().await.unwrap();
+        let before = world.transport.requests().len();
+        approve(&mut signer, &another_app(7, "notes"))
+            .await
+            .unwrap();
+        signer.resume().await.unwrap();
+        sent.push(world.transport.requests().len() - before);
+    }
+    assert_eq!(sent[0], sent[1]);
 }
 
 #[tokio::test]

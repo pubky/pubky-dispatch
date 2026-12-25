@@ -537,7 +537,6 @@ impl Signer {
             None => self.dispatch_at_mark().await?,
         };
         clock_agrees(read.device_ms, read.answer.server_time)?;
-        let staged = read.answer.recovery.is_some_and(|r| r.admission_staged);
         let expires = now.saturating_add(self.state.cert_lifetime_ms);
         let protocols = self.env.protocols.clone();
         let has_keys = |scope: &str| protocols.has_keys(scope);
@@ -575,10 +574,6 @@ impl Signer {
         state.certs.push(cert.signed().clone());
         state.claims.retain(|held| held.request != pending.request);
         state.claims.push(pending);
-        // After a provider loss, senders wait for an app that kept the lost lists to upload them,
-        // and it may be gone for good. This one never had them, so it uploads none, and manages
-        // the lists from now on (Dispatch spec 12.6 step 2).
-        state.admission_owed |= staged && cert.has_permission(Permission::ListsManage);
         self.commit(state, Some(flow)).await?;
         self.resume().await?;
         self.claim_of(&review.request.hash())

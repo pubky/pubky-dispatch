@@ -1797,8 +1797,8 @@ async fn test_role_leaves_an_operation_to_its_own_calls() {
     // and change nothing. Once the operation's own call ended it, the same call goes on, also
     // on records put back from a copy taken before this install ended the operation and signed
     // on. Two of those end no more in place: a separate, empty store needs nothing of them. Such
-    // records of a first setup hold nothing back: the Homeserver shows the identity set up
-    // (Dispatch spec 12.8).
+    // records of a first setup hold nothing back, nor a restore in place: the Homeserver shows
+    // the identity set up (Dispatch spec 12.8).
     for operation in [
         Operation::Erasure,
         Operation::UnansweredErasure,
@@ -1815,9 +1815,16 @@ async fn test_role_leaves_an_operation_to_its_own_calls() {
             } else {
                 Call::TakeOver
             };
-            let env = world.env(store.clone());
+            let env = world.env(copy_of(world, store));
             let mut signer = Signer::open(env, world.keyring()).await.unwrap();
             let confirmed = UserConfirmed::shown_and_confirmed();
+            if operation == Operation::FirstSetup && ended {
+                let mut restored = call.on(world, store).await.expect(&label);
+                signs_on(world, &mut restored.signer).await;
+                signer.restore(confirmed).await.expect(&label);
+                signs_on(world, &mut signer).await;
+                continue;
+            }
             let refused = signer.restore(confirmed).await.unwrap_err();
             drop(signer);
             let expected = match (operation, &refused) {
@@ -1825,11 +1832,6 @@ async fn test_role_leaves_an_operation_to_its_own_calls() {
                 (_, refused) => *refused == Refusal::FlowInProgress.into(),
             };
             assert!(expected, "{label}: {refused:?}");
-            if operation == Operation::FirstSetup && ended {
-                let mut restored = call.on(world, store).await.expect(&label);
-                signs_on(world, &mut restored.signer).await;
-                continue;
-            }
             let outside = || {
                 (
                     world.transport.requests().len(),
@@ -2051,6 +2053,37 @@ async fn test_role_first_setup_at_a_gone_service_waits_where_nothing_is_set_up()
         let waits = signer.resume().await.unwrap_err();
         assert!(matches!(waits, SignerError::Dispatch(_)), "{waits:?}");
         assert_eq!(snapshot(&world, &store), records);
+    }
+}
+
+#[tokio::test]
+async fn test_restore_in_place_of_a_first_setup_at_a_gone_service() {
+    // The signer is open, and nothing asked it to go on since another install set the identity
+    // up elsewhere: the restore the user confirms finds that itself, and refuses only where
+    // nothing is set up (Dispatch account binding 3, spec 12.8).
+    for signed in [false, true] {
+        for set_up in [false, true] {
+            let label = format!("signed {signed}, set up {set_up}");
+            let world = World::new();
+            let (store, env) = stopped_at_a_gone_service(&world, signed).await;
+            let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+            if !set_up {
+                let records = snapshot(&world, &store);
+                let refused = signer.restore(UserConfirmed::shown_and_confirmed()).await;
+                assert_eq!(
+                    refused.unwrap_err(),
+                    Refusal::FlowInProgress.into(),
+                    "{label}"
+                );
+                assert_eq!(snapshot(&world, &store), records, "{label}");
+                continue;
+            }
+            drop(world.enrolled().await);
+            let restored = signer.restore(UserConfirmed::shown_and_confirmed()).await;
+            restored.expect(&label);
+            assert_eq!(signer.alerts(), [], "{label}");
+            signs_on(&world, &mut signer).await;
+        }
     }
 }
 
