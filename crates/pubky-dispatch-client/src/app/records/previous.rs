@@ -153,6 +153,7 @@ fn read(
         return Err(store_corrupt());
     };
     held.check_put(put, key, collection, &identity, naming, None)?;
+    held.check_delete(key, collection, &identity, naming, None)?;
     let epoch = put.value_sealed.data_epoch;
     let mut keys = ScopeKeys::default();
     for name in std::iter::once(scope.as_str()).chain(pubky_dispatch_core::scopes::parent(scope)) {

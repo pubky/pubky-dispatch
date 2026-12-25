@@ -610,12 +610,16 @@ mod tests {
     }
 
     fn cert_at(issued: u64, permissions: &[Permission]) -> AppCert {
+        cert_of(&["scope-a"], issued, permissions)
+    }
+
+    fn cert_of(scopes: &[&str], issued: u64, permissions: &[Permission]) -> AppCert {
         let a = app();
         let body = AppCertBody::new(
             identity().public(),
             a.signing_public(),
             a.bundle_public(),
-            vec!["scope-a".into()],
+            scopes.iter().map(|&scope| scope.to_owned()).collect(),
             permissions,
             issued,
             issued + DEFAULT_CERT_LIFETIME_MS,
@@ -678,6 +682,49 @@ mod tests {
             id_inputs: IdInputs {
                 blinded_key: blinded,
             },
+        }
+    }
+
+    /// Every record write needs the read scope beside the scopes of its role (Dispatch wire
+    /// 6.2).
+    #[test]
+    fn test_permission_of_a_record_put_needs_the_read_scope() {
+        let held = RecordVersion::new(1, 6);
+        let roles = ["scope-create", "scope-delete", "scope-write"];
+        let all = ["scope-a", "scope-create", "scope-delete", "scope-write"];
+        let writes = Policy::new("scope-a", &["scope-write"]);
+        let split = writes
+            .clone()
+            .with_create_scope("scope-create")
+            .with_delete_scope("scope-delete");
+        for (policy, base, delete) in [
+            (&writes, RecordVersion::NONE, false),
+            (&writes, held, false),
+            (&writes, held, true),
+            (&split, RecordVersion::NONE, false),
+            (&split, held, false),
+            (&split, held, true),
+        ] {
+            let mut put = record_put(base);
+            put.policy = policy.clone();
+            if delete {
+                let id = identity();
+                put.value_sealed = SealedValue::seal(
+                    &id.scope_key(1, "scope-a"),
+                    &id.public(),
+                    1,
+                    "scope-a",
+                    &put.key,
+                    b"",
+                )
+                .unwrap();
+            }
+            let put = OpKind::RecordPut(put);
+            let blind = cert_of(&roles, ISSUED, &[]);
+            let refused = check_permission(&put, Writer::App(&blind)).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::PermissionMissing);
+            let reader = cert_of(&all, ISSUED, &[]);
+            assert!(check_permission(&put, Writer::App(&reader)).is_ok());
         }
     }
 

@@ -82,7 +82,7 @@ use super::directory::{Address, CachedDirectory, Route, names_unlisted_app, no_r
 use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
 use super::identity;
-use super::lane::{Corrected, Lane, LaneAnswer, LaneRequest, Step, no_answer};
+use super::lane::{Came, Corrected, Lane, LaneRequest, Step, no_answer};
 use super::peer::Part;
 use super::state::key;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
@@ -1124,16 +1124,14 @@ pub(crate) struct OutboxItem {
     /// spec 11). Kept through retries, reloads and later backups without moving later,
     /// cleared only when an item with no earlier deadline is accepted in the try that first
     /// sent it with every earlier append a verified refusal (`401 stale_timestamp`, `409
-    /// stale_key`, `409 identity_needed`) (or rolled back if a pre-transport hold stops the
-    /// first send before any transport call), and otherwise carried into `sent/` so future
+    /// stale_key`, `409 identity_needed`), and otherwise carried into `sent/` so future
     /// re-sends stay bounded by it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replay_until_ms: Option<u64>,
     /// An envelope of it was committed to be sent, so a request carrying it may have
     /// reached the recipient's Dispatch, its answer lost. Committed together with a replay
-    /// deadline right before the first transport call (and rolled back if a pre-transport
-    /// hold stops that call). Once a transport call is attempted, this stays set for a
-    /// give-up ([`OutboxItem::give_up_duty`]). Always written: a record without it is
+    /// deadline right before the first transport call, and set from then on, for a give-up
+    /// ([`OutboxItem::give_up_duty`]). Always written: a record without it is
     /// refused, never read as never sent.
     envelope_sent: bool,
     /// The recipient's servers gave no answer in the last try.
@@ -1495,6 +1493,8 @@ pub(super) struct Place {
 /// cut short keeps nothing: the next begins again, with what the outbox holds.
 pub(super) struct Trying {
     pub(super) msg_id: String,
+    /// What the app acted by when the step under way began ([`App::authority`]).
+    authority: [[u8; 32]; 2],
     /// Nothing held the message when the try began: from then on it counts as one.
     begun: bool,
     /// The message carried no replay deadline when the try began, so the try commits one before
@@ -1538,16 +1538,11 @@ enum Reread {
     NewApp(Value),
 }
 
-/// What an append to a counterparty's inbox came to, for the address it was made at.
-pub(super) struct Appended {
-    pub(super) at: Address,
-    pub(super) result: Result<AppendAnswer, AppError>,
-}
-
 impl Trying {
     pub(super) fn of(msg_id: &str) -> Self {
         Self {
             msg_id: msg_id.to_owned(),
+            authority: [[0; 32]; 2],
             begun: false,
             sets_deadline: false,
             maybe_accepted: false,
@@ -1560,9 +1555,15 @@ impl Trying {
         }
     }
 
-    /// The append went to an address the recipient left since, which may have accepted it.
+    /// The answer to an append doesn't count, so the message may have been accepted.
     pub(super) fn answer_lost(&mut self) {
         self.maybe_accepted = true;
+    }
+
+    /// Whether the message goes only by its replay deadline: it carried one when the try began,
+    /// or an append of this try may have been accepted (Dispatch spec 11).
+    fn by_deadline(&self) -> bool {
+        !self.sets_deadline || self.maybe_accepted
     }
 
     /// The recipient's Dispatch answered to the own `identity.json`.
@@ -2790,8 +2791,10 @@ impl App {
     /// [`App::flush_message`] that asks nobody anything: it notes that `msg_id` is to be sent,
     /// and [`super::drive_peers`] sends it, at once whatever is being sent to others. If a
     /// message to the same recipient is being sent it goes right after that one, before all
-    /// others due there. A held message isn't noted, and one past its replay deadline is given
-    /// up right away. Nothing happens for a message whose delivery the outbox doesn't owe.
+    /// others due there. A message the host holds isn't noted. One its protocol holds back is:
+    /// the protocol is asked again right before the message would go. One past its replay
+    /// deadline is given up right away. Nothing happens for a message whose delivery the outbox
+    /// doesn't owe.
     ///
     /// # Errors
     ///
@@ -2825,6 +2828,8 @@ impl App {
             self.give_up_outbox(item).await?;
             return Ok(None);
         }
+        // What holds it here is the host's. Its protocol is asked in the turn that would send it
+        // ([`App::delivery_waits`]), as it may wait only for what that turn brings.
         if self.delivery_holds(&item).await?.any() {
             return Ok(None);
         }
@@ -3325,6 +3330,7 @@ impl App {
         let failed = lane.failed.take();
         let appended = lane.appended.take();
         let corrected = lane.corrected.take();
+        trying.authority = self.authority();
         let item = self.read_row(&trying.msg_id, &[]).await?;
         let Some(mut item) = item.filter(OutboxItem::delivery_pending) else {
             return Ok(Step::Over);
@@ -3340,8 +3346,8 @@ impl App {
         // [`App::hold_message`], [`super::Protocol::may_send`]). Its replay deadline and the
         // firm bound of an undeliverable one still run. Nothing else goes on with the app until
         // the turn ends, so the try asks again only after a request it made itself to the own
-        // Dispatch whose answer can change that: a batch, the records the protocol judges by, or
-        // an append.
+        // Dispatch whose answer can change that: a batch, the records the protocol judges by, an
+        // append, or any that brought another own document ([`App::before_append`]).
         let held = self.delivery_waits(&item).await?;
         if self.is_too_old(&item) {
             self.give_up_outbox(item).await?;
@@ -3371,11 +3377,7 @@ impl App {
             (Some(error), ..) => self.try_failed(lane, trying, &mut item, error).await?,
             (_, Some(error), _) => self.append_failed(lane, trying, &mut item, error).await?,
             _ if held => Tried::Held,
-            (.., Some(corrected)) => {
-                let enforce_deadline = !trying.sets_deadline;
-                self.ask_corrected(&item, *corrected, enforce_deadline)
-                    .await?
-            }
+            (.., Some(corrected)) => self.ask_corrected(trying, &item, corrected).await?,
             _ => self.deliver(lane, trying, &mut item).await?,
         };
         let tried = match tried {
@@ -3436,7 +3438,7 @@ impl App {
         // stale_timestamp`, `409 stale_key`, or `409 identity_needed`), and this store holds no
         // earlier send or deadline of the message. So `accept` keeps none in `sent/`, and later
         // re-sends run for `SENT_RETENTION_MS` from `accepted_at` (Dispatch spec 11).
-        if trying.sets_deadline && !trying.maybe_accepted {
+        if !trying.by_deadline() {
             item.replay_until_ms = None;
         }
         trying.unreached = false;
@@ -3788,7 +3790,7 @@ impl App {
                 }
             }
         }
-        if let Some(stopped) = self.prepare_append(item, !trying.sets_deadline).await? {
+        if let Some(stopped) = self.prepare_append(item, trying.by_deadline()).await? {
             return Ok(stopped);
         }
         if let Some((routes, apps_version)) = routed
@@ -3970,11 +3972,10 @@ impl App {
         item: &mut OutboxItem,
         doc: &IdentityDoc,
     ) -> Result<Tried, AppError> {
-        let enforce_deadline = !trying.sets_deadline;
         let Some(sealed) = item.sealed.clone() else {
             return Ok(Tried::Queued("not sealed".into()));
         };
-        if let Some(stopped) = self.before_append(item, enforce_deadline).await? {
+        if let Some(stopped) = self.before_append(trying, item).await? {
             return Ok(stopped);
         }
         // Commit possible delivery and its replay deadline (anchored at this first
@@ -3989,13 +3990,14 @@ impl App {
             self.save_item(item).await?;
         }
         // Persisting the possible send may also have used the remaining window.
-        if enforce_deadline && let Some(stopped) = self.replay_deadline_decision(item, None) {
+        if trying.by_deadline()
+            && let Some(stopped) = self.replay_deadline_decision(item, None)
+        {
             return Ok(stopped);
         }
         let (envelope, apps_version) = (sealed.envelope.as_bytes().to_vec(), sealed.apps_version);
         if item.to != self.state.meta.identity {
             let client = Arc::new(self.peer_client(&item.to, doc)?);
-            let at = Address::of(doc);
             let (asks, invite) = (Arc::clone(&client), item.invite_code.clone());
             let start = async move {
                 let invite = invite.as_deref();
@@ -4006,8 +4008,7 @@ impl App {
                     Ok(call) => client.finish_append(call).await,
                     Err(error) => Err(error),
                 };
-                let result = result.map_err(Into::into);
-                LaneAnswer::Appended(Box::new(Appended { at, result }))
+                Came::Appended(result.map_err(Into::into))
             };
             return Ok(Tried::Ask(self.lane_request(
                 Address::of(doc),
@@ -4027,7 +4028,7 @@ impl App {
                     if self.delivery_waits(item).await? {
                         return Ok(Tried::Held);
                     }
-                    if let Some(stopped) = self.before_append(item, enforce_deadline).await? {
+                    if let Some(stopped) = self.before_append(trying, item).await? {
                         return Ok(stopped);
                     }
                 }
@@ -4046,12 +4047,12 @@ impl App {
     /// is judged again first.
     async fn ask_corrected(
         &mut self,
+        trying: &mut Trying,
         item: &OutboxItem,
         corrected: Corrected,
-        enforce_deadline: bool,
     ) -> Result<Tried, AppError> {
         if corrected.appends
-            && let Some(stopped) = self.before_append(item, enforce_deadline).await?
+            && let Some(stopped) = self.before_append(trying, item).await?
         {
             return Ok(stopped);
         }
@@ -4101,8 +4102,11 @@ impl App {
             }) => {
                 self.mark_directory_stale(&item.to).await?;
                 // Sent at the new service once the recipient's identity.json names it
-                // (Dispatch spec 11).
+                // (Dispatch spec 11). The app follows its own by itself.
                 let tried = Tried::Queued("moved".into());
+                if own {
+                    return Ok(tried);
+                }
                 self.read_again(lane, trying, item, tried).await
             }
             error => self.try_failed(lane, trying, item, error).await,
@@ -4215,15 +4219,22 @@ impl App {
         }
     }
 
-    /// Check every append's replay deadline after preparation, including a signed timestamp
-    /// retry and a protocol that requests no records (Dispatch spec 11).
+    /// Check every append after preparation, including a signed timestamp retry and a protocol
+    /// that requests no records: by its protocol, by what the app acts by, and by its replay
+    /// deadline (Dispatch spec 11).
     async fn before_append(
         &mut self,
+        trying: &mut Trying,
         item: &OutboxItem,
-        enforce_deadline: bool,
     ) -> Result<Option<Tried>, AppError> {
         let decision = self.judge_append(item).await?;
-        if enforce_deadline {
+        // A request of the step to the own Dispatch, for its own entry, a time, its apps or the
+        // records, may have brought another own document. Whether the message goes, and where, is
+        // decided anew by that one.
+        if trying.authority != self.authority() {
+            return Ok(Some(Tried::Again));
+        }
+        if trying.by_deadline() {
             Ok(self.replay_deadline_decision(item, decision))
         } else {
             Ok(decision)
@@ -4271,7 +4282,6 @@ impl App {
         if let Some(why) = &self.lanes.own_silent {
             return Ok(Some(Tried::Queued(why.clone())));
         }
-        let authority = self.authority();
         let mut records = Vec::with_capacity(targets.len());
         for target in targets {
             let (read, _, failed) = Box::pin(self.read_record_failing(&target)).await?;
@@ -4280,7 +4290,7 @@ impl App {
             }
             records.push((target, read));
         }
-        if authority != self.authority() || self.delivery_waits(item).await? {
+        if self.delivery_waits(item).await? {
             return Ok(Some(Tried::Held));
         }
         Ok(

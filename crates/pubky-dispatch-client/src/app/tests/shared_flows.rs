@@ -4674,6 +4674,76 @@ fn split_role_target(s: &Setup) -> RecordTarget {
     RecordTarget::new(collection, b"shared")
 }
 
+/// A record read with `sample-a` and written with `sample-b`.
+fn read_beside_write_target(s: &Setup) -> RecordTarget {
+    let collection = Collection::new("sample.items", Policy::new("sample-a", &["sample-b"]));
+    *s.protocol.collections.lock().unwrap() = Some(vec![collection.clone()]);
+    RecordTarget::new(collection, b"shared")
+}
+
+/// An app with a write scope and no read scope signs no record write, neither one the client
+/// seals nor one put into a batch as it is (Dispatch wire 6.2).
+#[tokio::test]
+async fn test_record_write_needs_the_read_scope() {
+    let s = Setup::new();
+    let target = read_beside_write_target(&s);
+    let mut blind = join_scoped(&s, "blind", &["sample-b"]).await;
+    let mut editor = join_scoped(&s, "editor", &["sample-a", "sample-b"]).await;
+    let (_, sealed) = editor
+        .record_op(&target, Some(&value(&["a"])), vec![])
+        .await
+        .unwrap();
+    let sent = s.w.dispatch.applied().len();
+    assert!(matches!(
+        blind.record_op(&target, Some(&value(&["a"])), vec![]).await,
+        Err(AppError::Refused(Refusal::Usage(_)))
+    ));
+    assert!(matches!(
+        blind.submit_batch(OpBatch::new().op(sealed.clone())).await,
+        Err(AppError::Refused(Refusal::Usage(_)))
+    ));
+    assert_eq!(s.w.dispatch.applied().len(), sent);
+    editor
+        .submit_batch(OpBatch::new().op(sealed))
+        .await
+        .unwrap();
+}
+
+/// A faulty service chains a sealed value as a write by an app that was handed it, and that
+/// holds a write scope without the read scope. The reader keeps the value it holds and names
+/// the writer; the same operation by an app with both scopes is taken (Dispatch wire 6.2
+/// "Accepting a write" step 5).
+#[tokio::test]
+async fn test_record_reader_refuses_a_writer_without_the_read_scope() {
+    let s = Setup::new();
+    let target = read_beside_write_target(&s);
+    let mut editor = join_scoped(&s, "editor", &["sample-a", "sample-b"]).await;
+    let blind = join_scoped(&s, "blind", &["sample-b"]).await;
+    let mut reader = join_scoped(&s, "reader", &["sample-a"]).await;
+    let held = editor
+        .put_record(&target, &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    let (_, sealed) = editor
+        .record_op(&target, Some(&value(&["a", "b"])), vec![])
+        .await
+        .unwrap();
+    reader.receive(None).await.unwrap();
+    for (name, app, taken) in [("blind", &blind, false), ("editor", &editor, true)] {
+        let seq =
+            s.w.dispatch
+                .chain_unchecked(&app_keys(name), Some(app.app_id()), sealed.clone())
+                .unwrap();
+        let read = read_chained_record(&s, &mut reader, seq).await.unwrap();
+        assert_eq!(read == crate::app::records::WriteRead::Taken, taken);
+        let shown = reader.shared_record(&held.key).await.unwrap().unwrap();
+        assert_eq!(ids(shown.content.value()).len(), if taken { 2 } else { 1 });
+        let flagged = reader.flagged_writes().await.unwrap();
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(flagged[0].writer, blind.app_id());
+    }
+}
+
 #[tokio::test]
 async fn test_record_address_later_app_uses_the_held_blind() {
     let s = Setup::new();
@@ -18464,9 +18534,11 @@ async fn read_chained_record(
             .unwrap();
     let envelope = pubky_dispatch_core::chain::ChainEnvelope::parse(&item.stub.envelope).unwrap();
     let mut tx = reader.tx().unwrap();
-    reader
+    let read = reader
         .feed_record_write(&item, &envelope, envelope.server_time, &mut tx)
-        .await
+        .await?;
+    reader.commit(tx).await?;
+    Ok(read)
 }
 
 #[tokio::test]
@@ -24742,7 +24814,7 @@ async fn alarms_only_on_proved_delete_without_delete_scope(history: bool) {
         ["original"]
     );
     // Now deliver the same unauthorized delete with its verified chain stub: the service
-    // proved a delete without the required delete scope, raising the rollback alarm while
+    // proved a delete without the required scopes, raising the rollback alarm while
     // keeping the last verified copy intact.
     let alarmed = read_chained_record(&s, &mut guarded, seq).await;
     assert!(
@@ -24924,7 +24996,7 @@ async fn alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope(histo
         matches!(
             &alarmed,
             Err(AppError::Alarm(Alarm::Rollback { reason }))
-                if reason.contains("proved delete without the required delete scope")
+                if reason.contains("proved delete without the required scopes")
         ),
         "{alarmed:?}"
     );

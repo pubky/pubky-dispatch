@@ -1057,8 +1057,8 @@ pub enum AppEvent {
         item_hash: [u8; 32],
     },
     /// The replacement of a deleted record was permanently refused, or its wait ended: the
-    /// app lost the write scope (`permission_missing`), left (`left`), the generation was
-    /// declared lost (`provider_loss`), or the app followed a move or a key change in place
+    /// app lost a scope the write needs (`permission_missing`), left (`left`), the generation
+    /// was declared lost (`provider_loss`), or the app followed a move or a key change in place
     /// past the delete's generation (`generation_changed`) (Dispatch spec 10.3). Its protocol
     /// reads the record and decides how to recover, such as by writing it again under the
     /// current generation. A duty kept with the release of the feed position. After a
@@ -1117,13 +1117,15 @@ pub enum AppEvent {
         messages: u64,
     },
     /// The app took a newer write of a shared record (Dispatch spec 10.3), or learned that the
-    /// Dispatch no longer holds one it keeps a copy of ([`super::SharedRecord::deleted`]).
+    /// Dispatch no longer holds one it keeps a copy of ([`super::SharedRecord::deleted`]), or
+    /// holds it again.
     RecordChanged {
         /// The record key.
         key: [u8; 32],
     },
     /// The Dispatch's current write of a shared record the app holds is one it didn't take
-    /// on the service's word only, a missing date or the certificate the service chose: it
+    /// on the service's word only, a missing date or the certificate the service chose, or may
+    /// be a delete whose key it doesn't hold yet ([`super::SharedRecord::not_taken`]): it
     /// names nobody, the record keeps what the app trusts and reads as
     /// [`super::SharedRecord::not_taken`], and the app's next write builds on that write's
     /// version (Dispatch spec 8.2). Told when the app follows a newer such write; a read

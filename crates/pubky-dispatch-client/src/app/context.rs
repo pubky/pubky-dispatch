@@ -810,8 +810,8 @@ impl<'a> ReceiveContext<'a> {
     /// # Errors
     ///
     /// [`Refusal::Usage`] when the target is another registered protocol's, in a collection
-    /// it gives or under a scope whose root it owns (Dispatch spec 3.3), the certificate holds
-    /// none of the write scopes, the record is written already in this batch (Dispatch wire
+    /// it gives or under a scope whose root it owns (Dispatch spec 3.3), the certificate lacks
+    /// a scope the write needs, the record is written already in this batch (Dispatch wire
     /// 6.2), the batch is full, or the protocol's mark of the value is over
     /// [`super::MAX_SEEN_MARK_BYTES`];
     /// [`Refusal::NotNow`] while the app lacks the read scope's key at the current data

@@ -307,7 +307,7 @@ fn seal_record(
     SealedValue::seal_with_nonce(&scope_key, &id, epoch, scope, key, value, &nonce).unwrap()
 }
 
-fn shape_cases(v: &Value, records: &RecordCases<'_>, bundle: &ops::KeyBundlePut) {
+fn shape_cases(v: &Value, records: &RecordCases<'_>, bundle: &ops::KeyBundlePut, wallet: &AppCert) {
     for (i, c) in arr(&v["shape_rejections"], "cases").iter().enumerate() {
         let name = st(c, "name");
         let base = arr(v, "operations")
@@ -391,8 +391,11 @@ fn shape_cases(v: &Value, records: &RecordCases<'_>, bundle: &ops::KeyBundlePut)
         let op = SignedOp::sign(&signer, body).unwrap();
         let read =
             SignedOp::verify(op.signed(), &public, &op.body().identity, app_id.as_ref()).unwrap();
+        // The service checks the writer's permission before the shape (Dispatch wire 6.4 step 9).
+        let writer = app_id.map_or(Writer::Signer, |_| Writer::App(wallet));
+        let answer = ops::check_submission(read.body(), writer, wallet.issued_at());
+        expect_refusal(c, &answer.expect_err(name), name);
         let refused = check_shape(read.body()).expect_err(name);
-        expect_refusal(c, &refused, name);
         assert_eq!(quoted(&refused.reason), st(c, "rule"));
         emit_signed(&format!("/shape_rejections/cases/{i}"), op.signed());
     }
@@ -518,7 +521,8 @@ pub(super) fn operation_cases(
     batch_entries(&v, &request);
     integer_bounds(keys, &v, identity, &operations);
     attempt_deadlines(&v, &operations, &source["message"]["body"]);
-    shape_cases(&v, &records, bundle);
+    let wallet = AppCert::verify(&docs["wallet certificate"], identity).unwrap();
+    shape_cases(&v, &records, bundle, &wallet);
     permanent_cases(&v, &records);
     bodies::record_scope_cases(&v["record_scopes"], keys, docs, ids);
     deny_cases(&v);

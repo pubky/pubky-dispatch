@@ -67,8 +67,8 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use super::clients::{RequestClient, Target};
 use super::restore::{
-    KeptCopy, RestoreLocal, backup_unknown, check_local_restore, local_damage, no_copy,
-    restored_alerts,
+    KeptCopy, RestoreLocal, SavedTakeOver, backup_unknown, check_local_restore, local_damage,
+    no_copy, restored_alerts,
 };
 use super::revocation::UserConfirmed;
 use super::role::check_own;
@@ -606,8 +606,8 @@ impl Signer {
             Ok(Some(_)) => return Err(Refusal::AlreadySetUp.into()),
             Err(error) => {
                 local_damage(error)?;
-                let mut local =
-                    RestoreLocal::unusable(state::read(&store, &identity).await?, &identity)?;
+                let records = state::read(&store, &identity).await?;
+                let mut local = RestoreLocal::unusable(records, &identity, SavedTakeOver::Binds)?;
                 first = local.first_account_origin.take();
                 (
                     Some(fresh_records(identity, [0; 16], Some(&local))),
@@ -804,7 +804,9 @@ impl Signer {
             Held::Unusable => {
                 let identity = self.state.identity;
                 let records = state::read(&self.store, &identity).await?;
-                Some(RestoreLocal::unusable(records, &identity)?)
+                // A take-over that binds stopped the recovery before it started.
+                let take_over = SavedTakeOver::GivenUp;
+                Some(RestoreLocal::unusable(records, &identity, take_over)?)
             }
         };
         // How the takeover and the recovery differ: both take the removals and earliest times
@@ -877,8 +879,8 @@ impl Signer {
     /// can't be stopped, and what the backup holds ahead of that copy would be lost.
     /// Otherwise the `existing` enrollment is signed. On this install's records, or a store
     /// that held none, it is committed with the records it starts from before anything is
-    /// sent. Over unusable records nothing is written before the recovery's own commit: a
-    /// refusal or a crash leaves them as found.
+    /// sent. Over unusable records, or a take-over given up, nothing is written before the
+    /// recovery's own commit: a refusal or a crash leaves them as found.
     pub(super) async fn recover_with_key(
         &mut self,
         found: Found,
@@ -2547,8 +2549,8 @@ fn fresh_records(
     if local.unusable {
         state.alert(Alert::RecordsReplaced);
     }
-    // The removals of a version a damaged flow signed, kept as the records' own: as removed
-    // App IDs and their times, never as a copy a service must have reached.
+    // The removals of a version a damaged flow or a take-over signed, kept as the records' own:
+    // as removed App IDs and their times, never as a copy a service must have reached.
     if let Some(signed) = &local.flow_signed {
         for removed in &signed.body().removed {
             if !state.tombstones.contains(&removed.app_id) {

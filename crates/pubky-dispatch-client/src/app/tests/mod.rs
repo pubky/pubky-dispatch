@@ -22,6 +22,7 @@ mod own_store;
 mod parked;
 mod passed;
 mod pause;
+mod peer_lookups;
 mod peers;
 mod protocol_api;
 mod protocol_reads;
@@ -80,6 +81,41 @@ pub(crate) async fn pending_events(app: &mut App) -> Result<Vec<super::AppEvent>
         .into_iter()
         .map(|pending| pending.event)
         .collect())
+}
+
+/// A lookup of `of`, begun and past its Homeserver's half.
+pub(crate) async fn homeserver_half(
+    app: &mut App,
+    of: &[u8; 32],
+    refresh: bool,
+) -> super::IdentityLookup {
+    let lookup = app.begin_identity_lookup(of, refresh).await.unwrap();
+    match (&lookup.identity, lookup.ask.clone()) {
+        (None, Some(ask)) => app.continue_identity_lookup(ask.ask().await).await.unwrap(),
+        _ => lookup,
+    }
+}
+
+/// The document as a lookup past its Homeserver's half has it.
+pub(crate) fn copy_of(lookup: &super::IdentityLookup) -> &super::PeerIdentity {
+    lookup.identity.as_ref().expect("the Homeserver was asked")
+}
+
+/// The answer to a lookup's Dispatch half.
+pub(crate) async fn dispatch_half(lookup: &super::IdentityLookup) -> super::PeerAnswer {
+    let ask = lookup.ask.clone().expect("the Dispatch is to be asked");
+    ask.ask().await
+}
+
+pub(crate) fn said(answer: &super::PeerAnswer) -> &super::DispatchAnswer {
+    answer.dispatch().expect("a Dispatch answered")
+}
+
+/// End a lookup with its Dispatch half's `answer`.
+pub(crate) async fn take_answer(app: &mut App, answer: super::PeerAnswer) -> super::PeerIdentity {
+    let done = app.continue_identity_lookup(answer).await.unwrap();
+    assert!(done.ask.is_none());
+    done.identity.unwrap()
 }
 
 /// The registrations told as another copy's, each with its service time.
@@ -494,10 +530,18 @@ impl World {
 }
 
 impl App {
+    /// What `pubky`'s Homeserver gives now, for [`App::take_identity`] to take later.
+    pub(super) async fn identity_read(&mut self, pubky: &[u8; 32]) -> super::peer::IdentityRead {
+        let answer = self.ask_identity(pubky).ask().await;
+        answer.identity().unwrap().clone()
+    }
+
     /// Hold a fresh copy of `pubky`'s document, so a read of the feed judges its messages.
     pub(crate) async fn know(&mut self, pubky: &[u8; 32]) {
-        let read = self.ask_identity(pubky).await;
-        self.take_identity(&read).await.unwrap();
+        let answer = self.ask_identity(pubky).ask().await;
+        self.take_identity(answer.identity().unwrap())
+            .await
+            .unwrap();
     }
 
     /// [`App::receive`] as a host calls it that had bob asked before: bob is who writes to the
@@ -508,8 +552,8 @@ impl App {
     ) -> Result<super::ReceiveReport, super::AppError> {
         let bob = identity("bob").public();
         if self.read_is_due(&bob).await.unwrap_or(false) {
-            let read = self.ask_identity(&bob).await;
-            let _ = self.take_identity(&read).await;
+            let answer = self.ask_identity(&bob).ask().await;
+            let _ = self.take_identity(answer.identity().unwrap()).await;
         }
         self.receive(wait).await
     }

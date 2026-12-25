@@ -3,32 +3,36 @@
 //! A counterparty's server may be slow, silent or gone, and that delays only what concerns
 //! that counterparty. So such a request is a value: a call on the app gives a [`PeerAsk`],
 //! the host makes it while the app is free for its other calls, and a later call takes the
-//! [`PeerAnswer`]. Two kinds of work make them:
+//! [`PeerAnswer`]. Two kinds of values make them:
 //!
-//! - **A sender's check** reads the sender's `identity.json` from its Homeserver (Dispatch
-//!   spec 4.3).
-//! - **A counterparty's lane** sends the messages queued for it (`lane.rs`).
+//! - **A read** ([`PeerAsk`]) is of a counterparty's `identity.json`, from its Homeserver or
+//!   its Dispatch (Dispatch spec 4.3), or of another file on its Homeserver.
+//! - **A step** ([`StepAsk`]) goes on with work of the app: a sender's check, which reads the
+//!   sender's `identity.json`, or a counterparty's lane, which sends the messages queued for it
+//!   (`lane.rs`).
 //!
-//! At most one read of a counterparty's `identity.json` is under way: whoever wants it
-//! meanwhile gets the same one ([`App::ask_identity`]). The app knows a request only for as
-//! long as somebody holds the ask or its answer, so a host that drops one never keeps the
+//! At most one read of a kind is under way for a counterparty: whoever wants the same
+//! meanwhile gets the same one ([`App::share_ask`]). The app knows a request only for as long
+//! as somebody holds the ask or its answer, so a host that drops one never keeps the
 //! counterparty from being asked again. Nothing of a request is stored.
 //!
-//! **Who is asked, and when.** [`App::work_due`] lists the counterparties with work to do,
-//! [`App::peer_step`] gives the ask for one and takes its answer, [`drive_peers`] does both
-//! for all of them. A lane is due once a call of the host asked to send. A sender is due once
-//! a read of the feed can't judge an entry of it by the copy held. An answer a waiting entry
-//! can be judged by ends the waits for the feed ([`super::FeedWait`]), and the next read
-//! judges the entry (Dispatch spec 8.2), from the page the last one got if nothing else
-//! changed ([`ReceiveReport::page_kept`]). An answer that brings none does nothing: the next
-//! read that meets the entry notes its sender again.
+//! **Who is asked, and when.** An action on a counterparty's public app records asks for that
+//! counterparty ([`App::begin_identity_lookup`], [`App::ask_file`]). For the app's own work,
+//! [`App::work_due`] lists the counterparties with something to do, [`App::peer_step`] gives
+//! the ask for one and takes its answer, [`drive_peers`] does both for all of them. A lane is
+//! due once a call of the host asked to send. A sender is due once a read of the feed can't
+//! judge an entry of it by the copy held. An answer a waiting entry can be judged by ends the
+//! waits for the feed ([`super::FeedWait`]), and the next read judges the entry (Dispatch
+//! spec 8.2), from the page the last one got if nothing else changed
+//! ([`ReceiveReport::page_kept`]). An answer that brings none does nothing: the next read that
+//! meets the entry notes its sender again.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Bound;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::task::Poll;
 
 use futures_util::future::{Either, Shared, WeakShared, poll_fn, select};
@@ -39,36 +43,36 @@ use futures_util::{FutureExt, StreamExt};
 use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::IdentityDoc;
 
+use super::directory::{DispatchAnswer, HomeserverCopy};
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
 use super::lane::{Lane, LaneAnswer, LaneRequest};
 use super::{
-    App, AppError, AppEvent, PARKED_RETRIES_PER_READ, ReceiveReport, ServiceTimeSample, identity,
+    App, AppError, AppEvent, PARKED_RETRIES_PER_READ, ReceiveReport, Refusal, ServiceTimeSample,
+    identity,
 };
 use crate::client::answers::FeedPage;
+use crate::error::TransportError;
 use crate::transport::BoxFuture;
 
-type SharedRead = Shared<BoxFuture<'static, IdentityRead>>;
+type SharedRead = Shared<BoxFuture<'static, PeerRead>>;
 
 /// How many counterparties [`App::work_due`] lets be asked at the same time, for each kind of
 /// work. Those whose last request failed have as many places of their own, so they never take
 /// the others'.
 pub const PEERS_ASKED_AT_ONCE: usize = 32;
 
-/// A request to a counterparty's server ([`App::peer_step`]): owned, `Send` and `'static`, so
-/// the app stays free for other calls while [`PeerAsk::ask`] waits for a server that doesn't
-/// answer. One that sends a message holds the app's signing key, as the app does, and never
-/// shows it. Dropping it changes nothing in the app, which asks again when the answer is still
-/// wanted; a request already made may still have reached the server.
+/// A read from a counterparty's server ([`App::begin_identity_lookup`], [`App::ask_file`]):
+/// owned, `Send` and `'static`, so the app stays free for other calls while [`PeerAsk::ask`]
+/// waits for a server that doesn't answer. It holds the host's reader and whom to ask, and no
+/// secret. Dropping it changes nothing: the app asks again when the answer is still wanted. A
+/// clone is the same request.
+#[derive(Clone)]
 pub struct PeerAsk {
-    kind: Asked,
-}
-
-enum Asked {
-    /// A read of an `identity.json`, for a sender's check.
-    Sender(SharedRead),
-    /// The next request of a lane, which goes along with it.
-    Lane(Box<Lane>, LaneRequest),
+    read: SharedRead,
+    /// What the lookup this ask was handed out for found at the Homeserver: others that share
+    /// the request may have found something else.
+    pub(super) homeserver: HomeserverCopy,
 }
 
 impl std::fmt::Debug for PeerAsk {
@@ -79,54 +83,131 @@ impl std::fmt::Debug for PeerAsk {
 }
 
 impl PeerAsk {
-    pub(super) fn of_lane(lane: Box<Lane>, request: LaneRequest) -> Self {
-        Self {
-            kind: Asked::Lane(lane, request),
+    fn new(read: SharedRead) -> Self {
+        let homeserver = HomeserverCopy::Held;
+        Self { read, homeserver }
+    }
+
+    /// Make the request, which takes as long as the host's reader allows. Two asks for the
+    /// same make it once, and both get its answer.
+    pub async fn ask(self) -> PeerAnswer {
+        let read = self.read.clone().await;
+        PeerAnswer {
+            read,
+            homeserver: self.homeserver,
+            _open: self.read,
         }
     }
 
-    /// Make the request, which takes as long as the host's reader or transport allows. Two
-    /// asks for the same `identity.json` read it once, and both get the answer.
-    pub async fn ask(self) -> PeerAnswer {
-        let kind = match self.kind {
-            Asked::Sender(read) => Answered::Sender(read_of(read).await),
-            Asked::Lane(lane, request) => Answered::Lane(lane, request.answer().await),
-        };
-        PeerAnswer { kind }
+    /// The answer if it has come: this neither makes the request nor waits.
+    #[must_use]
+    pub fn answered(&self) -> Option<PeerAnswer> {
+        Some(PeerAnswer {
+            read: self.read.peek()?.clone(),
+            homeserver: self.homeserver,
+            _open: self.read.clone(),
+        })
     }
 }
 
-/// What a [`PeerAsk`] came to, for the app to take ([`App::peer_step`]). A document in it is
-/// verified with its identity's key, and still goes through the version floor and the
-/// equivocation check there.
+/// Equal when they are one request.
+impl PartialEq for PeerAsk {
+    fn eq(&self, other: &Self) -> bool {
+        self.read.ptr_eq(&other.read)
+    }
+}
+
+impl Eq for PeerAsk {}
+
+/// What a [`PeerAsk`] came to, for the app to take ([`App::continue_identity_lookup`]): a
+/// document verified with its identity's key, which still goes through the version floor and
+/// the equivocation check there, a file as it was served, or that it couldn't be read.
 pub struct PeerAnswer {
-    kind: Answered,
-}
-
-enum Answered {
-    Sender(Box<IdentityAnswer>),
-    Lane(Box<Lane>, LaneAnswer),
-}
-
-/// What a read of an `identity.json` gave whoever waited for it.
-pub(super) struct IdentityAnswer {
-    pub(super) read: IdentityRead,
-    /// Keeps the read known to the app until the answer is taken.
+    pub(super) read: PeerRead,
+    /// As in the [`PeerAsk`].
+    pub(super) homeserver: HomeserverCopy,
+    /// Keeps the request known to the app until the answer is taken.
     _open: SharedRead,
 }
 
-/// Wait for `read`.
-pub(super) async fn read_of(read: SharedRead) -> Box<IdentityAnswer> {
-    Box::new(IdentityAnswer {
-        read: read.clone().await,
-        _open: read,
-    })
+impl PeerAnswer {
+    /// What the counterparty's Dispatch answered, for an ask of its copy of the document.
+    #[must_use]
+    pub fn dispatch(&self) -> Option<&DispatchAnswer> {
+        match &self.read {
+            PeerRead::Dispatch(answer) => Some(answer),
+            _ => None,
+        }
+    }
+
+    /// The file, for an ask of [`App::ask_file`].
+    #[must_use]
+    pub fn file(&self) -> Option<&FileRead> {
+        match &self.read {
+            PeerRead::File(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// The Homeserver's `identity.json`, for an ask of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Usage`] for the answer to another ask.
+    pub(super) fn identity(&self) -> Result<&IdentityRead, AppError> {
+        match &self.read {
+            PeerRead::Identity(read) => Ok(read),
+            _ => Err(Refusal::Usage("the answer is to another ask".into()).into()),
+        }
+    }
 }
 
 impl std::fmt::Debug for PeerAnswer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PeerAnswer")
     }
+}
+
+/// The answer to one request.
+#[derive(Clone)]
+pub(super) enum PeerRead {
+    Identity(Box<IdentityRead>),
+    Dispatch(DispatchAnswer),
+    File(FileRead),
+}
+
+/// What is asked of a counterparty, for whoever wants the same to share it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum Asked {
+    /// `identity.json` on its Homeserver.
+    Identity,
+    /// The copy of it at the Dispatch with this address and service key, for this version of
+    /// the document.
+    Dispatch(String, [u8; 32], u64),
+    /// Another file on its Homeserver.
+    File(String),
+}
+
+/// A request made, while somebody holds it.
+struct OpenAsk {
+    read: WeakShared<BoxFuture<'static, PeerRead>>,
+    /// When the app first gave it out, app clock.
+    began_ms: u64,
+    /// When it was first polled, app clock: nothing is asked before.
+    polled_ms: Arc<OnceLock<u64>>,
+}
+
+/// One read of a file on a counterparty's Homeserver ([`App::ask_file`]), as served: nothing
+/// of it was checked.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct FileRead {
+    /// When the request began, app clock.
+    pub began_ms: u64,
+    /// When it ended, app clock.
+    pub ended_ms: u64,
+    /// The bytes, `None` when there is no such file.
+    pub bytes: Result<Option<Vec<u8>>, TransportError>,
 }
 
 /// One read of a counterparty's `identity.json` from its Homeserver.
@@ -147,6 +228,65 @@ pub(super) struct ReadBegan {
     pub(super) load: Weak<()>,
     /// When it began, app clock: how old its copy is.
     pub(super) at_ms: u64,
+}
+
+/// A request that goes on with work of the app ([`App::peer_step`]): owned, `Send` and
+/// `'static`, so the app stays free for other calls while [`StepAsk::ask`] waits for a server
+/// that doesn't answer. One that sends a message holds the app's signing key, as the app does,
+/// and never shows it. Dropping it changes nothing in the app, which asks again when the
+/// answer is still wanted; a request already made may still have reached the server.
+pub struct StepAsk {
+    kind: StepKind,
+}
+
+enum StepKind {
+    /// A read of an `identity.json`, for a sender's check.
+    Sender(PeerAsk),
+    /// The next request of a lane, which goes along with it.
+    Lane(Box<Lane>, LaneRequest),
+}
+
+impl std::fmt::Debug for StepAsk {
+    // Not whom the user writes to.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepAsk")
+    }
+}
+
+impl StepAsk {
+    pub(super) fn of_lane(lane: Box<Lane>, request: LaneRequest) -> Self {
+        Self {
+            kind: StepKind::Lane(lane, request),
+        }
+    }
+
+    /// Make the request, which takes as long as the host's reader or transport allows. Two
+    /// asks for the same `identity.json` read it once, and both get the answer.
+    pub async fn ask(self) -> StepAnswer {
+        let kind = match self.kind {
+            StepKind::Sender(read) => Stepped::Sender(Box::new(read.ask().await)),
+            StepKind::Lane(lane, request) => Stepped::Lane(lane, request.answer().await),
+        };
+        StepAnswer { kind }
+    }
+}
+
+/// What a [`StepAsk`] came to, for the app to take ([`App::peer_step`]). A document in it is
+/// verified with its identity's key, and still goes through the version floor and the
+/// equivocation check there.
+pub struct StepAnswer {
+    kind: Stepped,
+}
+
+enum Stepped {
+    Sender(Box<PeerAnswer>),
+    Lane(Box<Lane>, LaneAnswer),
+}
+
+impl std::fmt::Debug for StepAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepAnswer")
+    }
 }
 
 /// A counterparty the app needs something of ([`App::work_due`]).
@@ -200,9 +340,9 @@ pub(super) struct PeerRequests {
     reads: u64,
     /// The count at which this app value first met each entry held on the feed, by `seq`.
     met: BTreeMap<u64, u64>,
-    /// The last read of each counterparty's `identity.json` made, while somebody holds it.
-    open: HashMap<[u8; 32], WeakShared<BoxFuture<'static, IdentityRead>>>,
-    /// Marks the reads this app value asked for.
+    /// The last request of each kind made of each counterparty.
+    open: HashMap<([u8; 32], Asked), OpenAsk>,
+    /// Marks the requests this app value made.
     pub(super) load: Arc<()>,
     /// How each counterparty's last read ended, for as long as its copy counts, or a sender
     /// asked in vain is awaited.
@@ -539,7 +679,7 @@ impl PeerRequests {
 #[derive(Default)]
 pub struct PeerTurn {
     part: Part,
-    answers: Vec<(PeerWork, PeerAnswer)>,
+    answers: Vec<(PeerWork, StepAnswer)>,
 }
 
 /// Which of the work due a driver takes up.
@@ -578,7 +718,7 @@ impl PeerTurn {
     /// # Errors
     ///
     /// As [`App::peer_step`]. An answer not taken is asked for again.
-    pub async fn run(self, app: &mut App) -> Result<Vec<(PeerWork, PeerAsk)>, AppError> {
+    pub async fn run(self, app: &mut App) -> Result<Vec<(PeerWork, StepAsk)>, AppError> {
         let mut asks = Vec::new();
         for (work, answer) in self.answers {
             let next = app.peer_step(&work, Some(answer)).await?;
@@ -623,7 +763,7 @@ impl PeerTurn {
 pub async fn drive_peers<F, Fut>(run: F) -> Result<(), AppError>
 where
     F: FnMut(PeerTurn) -> Fut,
-    Fut: Future<Output = Result<Vec<(PeerWork, PeerAsk)>, AppError>>,
+    Fut: Future<Output = Result<Vec<(PeerWork, StepAsk)>, AppError>>,
 {
     drive(Part::All, run).await
 }
@@ -631,7 +771,7 @@ where
 async fn drive<F, Fut>(part: Part, mut run: F) -> Result<(), AppError>
 where
     F: FnMut(PeerTurn) -> Fut,
-    Fut: Future<Output = Result<Vec<(PeerWork, PeerAsk)>, AppError>>,
+    Fut: Future<Output = Result<Vec<(PeerWork, StepAsk)>, AppError>>,
 {
     let new_turn = || PeerTurn {
         part,
@@ -684,8 +824,9 @@ impl App {
     /// The page the read before this one kept, for this read alone: if a copy came to judge an
     /// entry by, the page's service time still counts as fresh, and neither the cursor nor the
     /// service's head the app knows moved since. The page brings that time with it, as old as
-    /// it is ([`App::fresh_service_time`]), and what that read covered. A restore and an app
-    /// whose devices share its cursor always ask.
+    /// it is ([`App::fresh_service_time`]), and what that read covered. A restore, until
+    /// the feed was read to its end after a cursor move (Dispatch wire 7.4.4), and an app whose
+    /// devices share its cursor always ask.
     pub(super) fn take_page(&mut self) -> Option<FeedPage> {
         let kept = self.peer_requests.page.take()?;
         let chain = self.state.chain.as_ref()?;
@@ -694,6 +835,7 @@ impl App {
             && kept.read.wrapping_add(1) == self.reads_begun
             && kept.cursor == self.cursor()
             && chain.newest == Some(kept.page.head)
+            && chain.restore.is_none()
             && self.state.restore_cursor.is_none()
             && !self.state.restore_page_owed
             && !self.state.device.multi_device;
@@ -705,40 +847,98 @@ impl App {
         Some(kept.page)
     }
 
-    /// The read of `pubky`'s `identity.json`, the one place the app asks for one: that under
-    /// way, or a new one.
-    pub(super) fn ask_identity(&mut self, pubky: &[u8; 32]) -> SharedRead {
-        let requests = &mut self.peer_requests;
-        let open = &mut requests.open;
-        open.retain(|_, read| read.upgrade().is_some());
-        // An answer that came and wasn't taken yet may be of any age.
-        if let Some(read) = open.get(pubky).and_then(WeakShared::upgrade)
-            && read.peek().is_none()
-        {
-            return read;
+    /// The request for `asked` of `pubky` under way, with when it was made: now for one that
+    /// nobody polled yet. One that has its answer, or was given out over 10 minutes ago, isn't
+    /// under way: what it brings may be too old (Dispatch spec 4.3).
+    pub(super) fn open_ask(&self, pubky: &[u8; 32], asked: &Asked) -> Option<(PeerAsk, u64)> {
+        let open = self.peer_requests.open.get(&(*pubky, asked.clone()))?;
+        let read = open.read.upgrade()?;
+        let age = self.now().checked_sub(open.began_ms)?;
+        let under_way = read.peek().is_none() && age < identity::DOC_CACHE_MS;
+        let made_ms = open.polled_ms.get().copied();
+        under_way.then(|| (PeerAsk::new(read), made_ms.unwrap_or_else(|| self.now())))
+    }
+
+    /// Share no request for `pubky`'s `identity.json` that began before now, at its Homeserver
+    /// or its Dispatch, with a later ask. Those who hold one still get its answer.
+    pub(super) fn ask_identity_anew(&mut self, pubky: &[u8; 32]) {
+        let open = &mut self.peer_requests.open;
+        open.retain(|(of, asked), _| of != pubky || matches!(asked, Asked::File(_)));
+    }
+
+    /// The request for `asked` of `pubky`: the one under way, or else `request`, a new one.
+    /// The app asks a counterparty's Homeserver or Dispatch for a document nowhere else.
+    pub(super) fn share_ask(
+        &mut self,
+        pubky: &[u8; 32],
+        asked: Asked,
+        request: BoxFuture<'static, PeerRead>,
+    ) -> PeerAsk {
+        if let Some((ask, _)) = self.open_ask(pubky, &asked) {
+            return ask;
         }
-        requests.reads += 1;
-        let number = requests.reads;
-        let load = Arc::downgrade(&requests.load);
+        let began_ms = self.now();
+        let polled_ms = Arc::new(OnceLock::new());
+        let (clock, polled) = (Arc::clone(&self.env.clock), Arc::clone(&polled_ms));
+        let request: BoxFuture<'static, PeerRead> = Box::pin(async move {
+            polled.get_or_init(|| clock.now_ms());
+            request.await
+        });
+        let read = request.shared();
+        let open = &mut self.peer_requests.open;
+        open.retain(|_, ask| ask.read.upgrade().is_some());
+        if let Some(weak) = read.downgrade() {
+            let ask = OpenAsk {
+                read: weak,
+                began_ms,
+                polled_ms,
+            };
+            open.insert((*pubky, asked), ask);
+        }
+        PeerAsk::new(read)
+    }
+
+    /// The read of `pubky`'s `identity.json` from its Homeserver.
+    pub(super) fn ask_identity(&mut self, pubky: &[u8; 32]) -> PeerAsk {
         let homeserver = Arc::clone(&self.env.homeserver);
         let clock = Arc::clone(&self.env.clock);
-        let pubky = *pubky;
-        let read: BoxFuture<'static, IdentityRead> = Box::pin(async move {
+        let load = Arc::downgrade(&self.peer_requests.load);
+        self.peer_requests.reads += 1;
+        let number = self.peer_requests.reads;
+        let of = *pubky;
+        let request = async move {
             let at_ms = clock.now_ms();
-            let read = identity::read_homeserver(homeserver.as_ref(), &pubky).await;
-            IdentityRead {
-                pubky,
+            let read = identity::read_homeserver(homeserver.as_ref(), &of).await;
+            PeerRead::Identity(Box::new(IdentityRead {
+                pubky: of,
                 began: ReadBegan {
                     number,
                     load,
                     at_ms,
                 },
                 copy: read.ok().flatten(),
-            }
-        });
-        let read = read.shared();
-        open.extend(read.downgrade().map(|weak| (pubky, weak)));
-        read
+            }))
+        };
+        self.share_ask(pubky, Asked::Identity, Box::pin(request))
+    }
+
+    /// The read of the file at `path` on `pubky`'s Homeserver, such as an app record (Dispatch
+    /// spec 4.2), as a request that runs without the app ([`PeerAnswer::file`]). The caller
+    /// checks what it brings.
+    pub fn ask_file(&mut self, pubky: &[u8; 32], path: String) -> PeerAsk {
+        let homeserver = Arc::clone(&self.env.homeserver);
+        let clock = Arc::clone(&self.env.clock);
+        let (of, asked) = (*pubky, Asked::File(path.clone()));
+        let request = async move {
+            let began_ms = clock.now_ms();
+            let bytes = homeserver.get(of, path).await;
+            PeerRead::File(FileRead {
+                began_ms,
+                ended_ms: clock.now_ms(),
+                bytes,
+            })
+        };
+        self.share_ask(pubky, asked, Box::pin(request))
     }
 
     /// The counterparties whose servers are to be asked for something now, from memory alone:
@@ -772,8 +972,10 @@ impl App {
         };
         let open = requests.open.iter();
         let asked: BTreeMap<_, _> = open
-            .filter(|(pubky, read)| requests.is_due(pubky) && read.upgrade().is_some())
-            .map(|(pubky, _)| (*pubky, work(pubky)))
+            .filter(|((pubky, asked), ask)| {
+                *asked == Asked::Identity && requests.is_due(pubky) && ask.read.upgrade().is_some()
+            })
+            .map(|((pubky, _), _)| (*pubky, work(pubky)))
             .collect();
         let places = |unreached| {
             let taken = asked.values().filter(|work| work.unreached == unreached);
@@ -805,7 +1007,7 @@ impl App {
 
     /// One step of `work`: with no `answer`, what to ask for it, and with the answer to that,
     /// take it. `None` when nothing is left to ask. No step makes a request to a
-    /// counterparty's server: the host makes it with [`PeerAsk::ask`] while the app is free,
+    /// counterparty's server: the host makes it with [`StepAsk::ask`] while the app is free,
     /// and gives the answer to the next step. One that never gives it, dropped ask included,
     /// finds the work due again.
     ///
@@ -816,8 +1018,8 @@ impl App {
     pub async fn peer_step(
         &mut self,
         work: &PeerWork,
-        answer: Option<PeerAnswer>,
-    ) -> Result<Option<PeerAsk>, AppError> {
+        answer: Option<StepAnswer>,
+    ) -> Result<Option<StepAsk>, AppError> {
         Box::pin(async move {
             let step = self.take_step(work, answer).await;
             if step.is_err() {
@@ -831,16 +1033,16 @@ impl App {
     async fn take_step(
         &mut self,
         work: &PeerWork,
-        answer: Option<PeerAnswer>,
-    ) -> Result<Option<PeerAsk>, AppError> {
+        answer: Option<StepAnswer>,
+    ) -> Result<Option<StepAsk>, AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         match answer.map(|answer| answer.kind) {
-            Some(Answered::Sender(answer)) => {
-                self.take_identity(&answer.read).await?;
+            Some(Stepped::Sender(answer)) => {
+                self.take_identity(answer.identity()?).await?;
                 Ok(None)
             }
-            Some(Answered::Lane(lane, answer)) => self.lane_turn(lane, answer).await,
+            Some(Stepped::Lane(lane, answer)) => self.lane_turn(lane, answer).await,
             None => match work.kind {
                 WorkKind::Sender => self.ask_sender(&work.contact).await,
                 WorkKind::Lane => self.open_lane(&work.contact).await,
@@ -958,7 +1160,7 @@ impl App {
     /// this up for that one request, and once more after a load, though
     /// [`ReceiveReport::senders_awaited`] goes on to count them. In reconcile mode the end of the
     /// last such request ends the wait for the feed too ([`super::Woken::Ready`]), so the next
-    /// read comes at once. A dropped [`PeerAsk`] is due again, as after any read. A sender is
+    /// read comes at once. A dropped [`StepAsk`] is due again, as after any read. A sender is
     /// asked at most once a minute for a certificate their fresh copy doesn't list, and doesn't
     /// count here in between, not for a newer message either. `false` for an app that is stopped.
     /// From memory alone.
@@ -1036,7 +1238,7 @@ impl App {
 
     /// The ask for the sender `pubky`, whose entries wait. None for one there is no copy to
     /// take of, one just looked up, and one a copy came of since.
-    async fn ask_sender(&mut self, pubky: &[u8; 32]) -> Result<Option<PeerAsk>, AppError> {
+    async fn ask_sender(&mut self, pubky: &[u8; 32]) -> Result<Option<StepAsk>, AppError> {
         let requests = &self.peer_requests;
         let sender = requests.awaited.get(pubky);
         let Some(sender) = sender.filter(|sender| sender.due == Due::Now) else {
@@ -1047,8 +1249,8 @@ impl App {
             let fresh = fresh.map(|doc| doc.version());
             let helped = fresh.is_some_and(|version| requests.helps(pubky, sender, version));
             if !helped && self.just_looked_up(pubky, self.now()) != Some(true) {
-                let kind = Asked::Sender(self.ask_identity(pubky));
-                return Ok(Some(PeerAsk { kind }));
+                let kind = StepKind::Sender(self.ask_identity(pubky));
+                return Ok(Some(StepAsk { kind }));
             }
             self.sender_read(pubky, fresh);
         }

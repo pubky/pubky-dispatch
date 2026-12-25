@@ -200,9 +200,16 @@ impl FeedItem {
     fn read(o: Obj<'_>) -> Result<Option<Self>, ClientError> {
         let seq = o.u64("seq")?;
         let stub = |o: &Obj<'_>| {
-            o.get("stub")
+            let stub = o
+                .get("stub")
                 .and_then(|value| Stub::from_value(value).ok())
-                .ok_or_else(|| bad("Dispatch wire 7.5: a feed item's stub doesn't read"))
+                .ok_or_else(|| bad("Dispatch wire 7.5: a feed item's stub doesn't read"))?;
+            if stub.open().is_ok_and(|envelope| envelope.seq != seq) {
+                return Err(bad(
+                    "Dispatch wire 7.5: a feed item's stub is of another seq",
+                ));
+            }
+            Ok(stub)
         };
         Ok(Some(match o.str("type")? {
             "entry" => FeedItem::Entry(EntryItem {
@@ -313,6 +320,20 @@ impl FeedPage {
             .into_iter()
             .filter_map(|item| FeedItem::read(item).transpose())
             .collect::<Result<_, _>>()?;
+        // The head is the newest of the page's own snapshot, its checkpoint an earlier one or
+        // the same, and a page with nothing after it covers every `seq` given out: one that
+        // ends the feed before its head would leave out what lies between without showing it,
+        // and is malformed too.
+        let head = o.head("head")?;
+        let checkpoint = o.opt_head("checkpoint")?;
+        let more = o.bool("more")?;
+        if checkpoint.is_some_and(|checkpoint| checkpoint.seq > head.seq)
+            || (!more && head.seq > scanned_through)
+        {
+            return Err(bad(
+                "Dispatch wire 7.4.4: a feed page's checkpoint is after its head, or the page ends the feed before its head",
+            ));
+        }
         // The service's facts about an entry are checked here, once, before anything of the
         // page is kept: an inbox accepts an entry before any page shows it, so no `entry` or
         // `unreadable` item is accepted after the page's own time, which the app keeps as
@@ -332,10 +353,10 @@ impl FeedPage {
             items,
             next,
             scanned_through,
-            more: o.bool("more")?,
+            more,
             cursor: o.u64("cursor")?,
-            head: o.head("head")?,
-            checkpoint: o.opt_head("checkpoint")?,
+            head,
+            checkpoint,
             freeze,
         })
     }
@@ -391,7 +412,8 @@ pub struct AllowList {
     pub peers: Vec<PeerEntry>,
     /// The deny list.
     pub deny: Vec<[u8; 32]>,
-    /// The senders that hit rate limits at least 3 times.
+    /// Senders that hit their own rate limits at least `flag_after` times. The list is
+    /// empty when the service's `flag_after` is 0 (Dispatch wire 9.4).
     pub flagged: Vec<Flagged>,
     /// The live invite codes.
     pub invite_codes: Vec<InviteCodeStatus>,
@@ -1696,6 +1718,51 @@ mod tests {
             assert_eq!(page.items.len(), 1);
             Ok(())
         });
+    }
+
+    /// Dispatch wire 7.4.4: a page that ends the feed covers its head, whether it carries a
+    /// checkpoint or not; one that has more to follow may end before it. No checkpoint is
+    /// after the head.
+    #[test]
+    fn test_feed_page_ends_the_feed_no_sooner_than_its_head() {
+        let read = |head: &Value, scanned: u64, more: bool, checkpoint: Value| {
+            let page = json!({
+                "items": [], "next": format!("1:{scanned}"), "scanned_through": scanned,
+                "more": more, "cursor": 0, "head": head, "checkpoint": checkpoint
+            });
+            FeedPage::read(Obj::of(&page, "feed")?, &account(), 1, [1; 32])
+        };
+        let value = head_value();
+        let seq = SignedHead::from_value(&value).unwrap().seq;
+        assert!(seq > 0);
+        for checkpoint in [Value::Null, value.clone()] {
+            assert!(read(&value, seq - 1, false, checkpoint.clone()).is_err());
+            assert!(read(&value, seq - 1, true, checkpoint.clone()).is_ok());
+            assert!(read(&value, seq, false, checkpoint).is_ok());
+        }
+        let mut earlier = value.clone();
+        earlier["seq"] = json!(seq - 1);
+        assert!(read(&earlier, seq, false, value.clone()).is_err());
+        assert!(read(&value, seq, false, earlier).is_ok());
+    }
+
+    /// Dispatch wire 7.5: a stub shown at another `seq` than its own is malformed, or the
+    /// checks of the chain and of the items would each go by another one.
+    #[test]
+    fn test_feed_item_stub_is_of_the_items_seq() {
+        let tip = ChainTip {
+            generation: 1,
+            seq: 0,
+            chain_hash: ZERO_HASH,
+        };
+        let (stub, _) = tip
+            .append(5, AT, ItemType::Identity, [9; 32], None)
+            .unwrap();
+        for (seq, reads) in [(5, true), (6, false)] {
+            let item = json!({ "type": "stub", "seq": seq, "stub": stub.to_value() });
+            let read = FeedItem::read(Obj::of(&item, "item").unwrap());
+            assert_eq!(read.is_ok(), reads, "{seq}");
+        }
     }
 
     /// Dispatch wire 7.4.4: `cursor` is required; a page without it is refused.

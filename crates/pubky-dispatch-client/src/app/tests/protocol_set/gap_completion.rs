@@ -55,12 +55,15 @@ impl GapCase {
         assert!(app.reader().exists(DENY_GAP).await.unwrap());
         let denied = [47; 32];
         manager.deny(&denied).await.unwrap();
-        Self {
+        let mut case = Self {
             pair,
             app,
             manager,
             denied,
-        }
+        };
+        // An app loaded again reads the lists for the gap, whose answer is gone.
+        case.reload().await;
+        case
     }
 
     async fn fault(&mut self, fault: StoreFault) -> Arc<FaultStore> {

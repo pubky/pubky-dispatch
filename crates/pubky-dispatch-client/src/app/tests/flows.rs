@@ -10420,12 +10420,13 @@ async fn test_deny_list_gap_told_without_the_list_is_owed_again() {
     // a gap again: told without the list at each read while the answer can't be read,
     // then with the list.
     let w = World::new();
+    let store = Arc::new(MemoryStore::new());
     let protocol = Arc::new(SampleProtocol::default());
     let mut reader = join_with(
         &w,
         "reader",
         &[Permission::ListsRead],
-        Arc::new(MemoryStore::new()),
+        Arc::clone(&store),
         Arc::clone(&protocol) as Arc<dyn Protocol>,
     )
     .await;
@@ -10440,6 +10441,15 @@ async fn test_deny_list_gap_told_without_the_list_is_owed_again() {
             .await
             .unwrap()
     );
+    // Loaded again, the app reads the lists for the gap.
+    let mut reader = App::load(
+        w.env_on(store),
+        Arc::clone(&protocol) as Arc<dyn Protocol>,
+        World::config(),
+        reader.app_id(),
+    )
+    .await
+    .unwrap();
     for _ in 0..2 {
         w.dispatch.fail_next(Fault::LeaveOut {
             path: "/allow".into(),

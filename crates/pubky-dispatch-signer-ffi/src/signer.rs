@@ -649,8 +649,8 @@ pub(crate) enum CallKey {
     /// The keyring of the key the host's vault holds.
     Keyring(IdentityKeyring),
     /// A take-over's: the identity's vault, empty until the take-over has won (Dispatch wire
-    /// 3.12), with the take-over itself, its certificate checked and the receiving app's keys,
-    /// which open the identity secret from the hand-over, read on the call's own thread.
+    /// 3.12), with the vault of the one-time key that opens the identity secret from the
+    /// hand-over, and the receiving app where the hand-over is fetched now.
     Receiving(crate::hand_over::ReceivingKey),
 }
 

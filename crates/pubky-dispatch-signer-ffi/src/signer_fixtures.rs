@@ -314,15 +314,38 @@ impl FixtureService {
         })
     }
 
+    /// The app request with which the app joined at `index` asks for the hand-over, sealed to
+    /// the key [`crate::new_hand_over_key`] gave (Dispatch wire 3.9, 3.12).
+    pub fn joined_app_hand_over_request(
+        &self,
+        index: u32,
+        hand_over_key: Vec<u8>,
+    ) -> Result<SignedDocView, SignerFfiError> {
+        let tag = u8::try_from(index).unwrap_or(0);
+        let (keys, _, mut body) = joined_app_request(tag);
+        let hand_over_key = hand_over_key
+            .try_into()
+            .map_err(|_| SignerFfiError::InvalidInput {
+                reason: "a hand-over key must be 32 bytes".into(),
+            })?;
+        body.handover_key = Some(hand_over_key);
+        let request =
+            AppRequest::sign(&keys, body).map_err(|failure| SignerFfiError::InvalidData {
+                kind: (&failure).into(),
+            })?;
+        Ok(request.signed().clone().into())
+    }
+
     /// [`crate::SignerEnvironment::receive_hand_over`] at the scripted service.
     pub async fn receive_hand_over(
         &self,
         vault: Box<dyn HostVault>,
         store: Box<dyn HostStore>,
         app_keys_vault: Box<dyn HostVault>,
+        hand_over_key_vault: Box<dyn HostVault>,
         app: ReceivingAppInfo,
     ) -> Result<Arc<Signer>, TakeOverError> {
-        let call = hand_over::Receiving::receive(app, app_keys_vault)?;
+        let call = hand_over::Receiving::receive(app, app_keys_vault, hand_over_key_vault)?;
         hand_over::bind_receiving(|handle| self.signer_env(handle), store, vault, call).await
     }
 
@@ -331,10 +354,10 @@ impl FixtureService {
         &self,
         vault: Box<dyn HostVault>,
         store: Box<dyn HostStore>,
-        app_keys_vault: Box<dyn HostVault>,
+        hand_over_key_vault: Box<dyn HostVault>,
         identity: Vec<u8>,
     ) -> Result<Arc<Signer>, TakeOverError> {
-        let call = hand_over::Receiving::resume(identity, app_keys_vault)?;
+        let call = hand_over::Receiving::resume(identity, hand_over_key_vault)?;
         hand_over::bind_receiving(|handle| self.signer_env(handle), store, vault, call).await
     }
 
@@ -394,15 +417,8 @@ impl FixtureService {
         let mut joined = Vec::with_capacity(usize::try_from(apps).unwrap_or(0));
         for index in 0..apps {
             let tag = u8::try_from(index).unwrap_or(0);
-            let keys = AppKeys::from_secrets([10 + tag; 32], [50 + tag; 32]);
+            let (keys, auth, body) = joined_app_request(tag);
             let app_id = keys.app_id_bytes();
-            let auth = AuthRequest {
-                client_id: format!("app-{index}.example"),
-                client_key: [80 + tag; 32],
-                caps: format!("{}:rw", app_record_path(&app_id)),
-                secret: [120 + tag; 32],
-            };
-            let body = AppRequestBody::new(&keys, vec!["sample-a".into()], &auth);
             let request =
                 AppRequest::sign(&keys, body).map_err(|failure| SignerFfiError::InvalidData {
                     kind: (&failure).into(),
@@ -446,6 +462,20 @@ impl FixtureService {
         *self.joined.lock().unwrap_or_else(PoisonError::into_inner) = joined;
         Ok(())
     }
+}
+
+/// The fixed test keys of the joined app `tag`, its auth request, and its app request's members
+/// ([`FixtureService::join_apps`]).
+fn joined_app_request(tag: u8) -> (AppKeys, AuthRequest, AppRequestBody) {
+    let keys = AppKeys::from_secrets([10 + tag; 32], [50 + tag; 32]);
+    let auth = AuthRequest {
+        client_id: format!("app-{tag}.example"),
+        client_key: [80 + tag; 32],
+        caps: format!("{}:rw", app_record_path(&keys.app_id_bytes())),
+        secret: [120 + tag; 32],
+    };
+    let body = AppRequestBody::new(&keys, vec!["sample-a".into()], &auth);
+    (keys, auth, body)
 }
 
 /// The sample app the host programs approve: fixed test keys, which no production build has.

@@ -4,8 +4,9 @@
 //! unverified, and so does one restored from an older backup.
 
 use super::*;
-use crate::app::OpBatch;
-use crate::testing::Retention;
+use crate::app::{AppEvent, OpBatch};
+use crate::store::{Fault as StoreFault, FaultStore};
+use crate::testing::{Fault, Retention};
 
 const DAY: u64 = 24 * 60 * 60 * 1000;
 
@@ -19,7 +20,8 @@ fn retention(behind: u64) -> Option<Retention> {
 
 /// An app of the account that may change its lists, so it can write chain items.
 async fn writer(w: &World, name: &str) -> App {
-    let spec = sample_app(&["sample-a"]).with_permissions(&[Permission::ListsManage]);
+    let permissions = [Permission::ClaimsRead, Permission::ListsManage];
+    let spec = sample_app(&["sample-a"]).with_permissions(&permissions);
     let request = w.signer.approve(&app_keys(name), &spec).unwrap();
     App::join(w.env(), w.protocol.clone(), World::config(), request)
         .await
@@ -97,6 +99,113 @@ async fn test_retention_a_cursor_holds_stubs_back_for_30_days() {
 }
 
 #[tokio::test]
+async fn test_retention_a_retried_batch_is_no_evidence_against_the_service() {
+    // The phone's write is applied, its answer lost. 29 days on it asks for the answer again,
+    // gets the proof of then, and is offline for its feed. Two days later the service, at
+    // its default settings, has let go of the write with 1,000 other items, all of them 30
+    // days old: the phone goes on past the gap, with no alarm.
+    let w = World::new();
+    w.dispatch.set_retention(Some(Retention::default()));
+    let mut wallet = writer(&w, "wallet").await;
+    let mut phone = writer(&w, "phone").await;
+    read_a_note(&w, &mut [&mut wallet, &mut phone]).await;
+    phone.receive(None).await.unwrap();
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    let deny = OpBatch::new().op(OpKind::DenyPut { pubky: [0xaa; 32] });
+    assert!(phone.submit_batch(deny).await.is_err());
+    let written = w.dispatch.seq();
+    for n in 0..150u8 {
+        let batch = (0..8).fold(OpBatch::new(), |batch, m| {
+            let pubky = [[n; 16], [m; 16]].concat().try_into().unwrap();
+            batch.op(OpKind::DenyPut { pubky })
+        });
+        wallet.submit_batch(batch).await.unwrap();
+    }
+    w.clock.advance_ms(29 * DAY);
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 1,
+    });
+    assert!(phone.receive(None).await.is_err());
+    w.clock.advance_ms(2 * DAY);
+    write(&mut wallet, 1).await;
+    assert!(
+        w.dispatch.retained().1 >= written,
+        "the write wasn't dropped"
+    );
+    phone.receive(None).await.unwrap();
+    assert_eq!(phone.alarm(), None);
+    assert!(phone.reconcile_mode());
+}
+
+#[tokio::test]
+async fn test_retention_a_recent_write_behind_a_checkpoint_at_the_head_is_no_rollback() {
+    // More than 30 days behind, the phone writes, and the Dispatch then signs its checkpoint
+    // at the head: it drops the old stubs, and shows the phone's recent one behind the
+    // checkpoint.
+    let w = World::new();
+    w.dispatch.set_retention(Some(Retention {
+        checkpoint_behind: 3,
+        at_head: true,
+        ..Retention::default()
+    }));
+    let mut wallet = writer(&w, "wallet").await;
+    let mut phone = writer(&w, "phone").await;
+    read_a_note(&w, &mut [&mut wallet, &mut phone]).await;
+    phone.receive(None).await.unwrap();
+    write(&mut wallet, 1).await;
+    let old = w.dispatch.seq();
+    w.clock.advance_ms(31 * DAY);
+    write(&mut phone, 1).await;
+    let recent = w.dispatch.seq();
+    write(&mut wallet, 5).await;
+    let (checkpoint, dropped) = w.dispatch.retained();
+    assert!(checkpoint.unwrap().seq >= recent);
+    assert_eq!(dropped, old);
+    phone.receive(None).await.unwrap();
+    assert_eq!(phone.alarm(), None);
+    assert!(phone.reconcile_mode());
+}
+
+#[tokio::test]
+async fn test_retention_a_dropped_item_a_head_names_is_a_rollback_once_known_to_be_recent() {
+    // More than 30 days behind, the phone reads claims, whose answers carry the head, but
+    // not its feed. The Dispatch then drops everything it can, that head's item with it. An
+    // earlier answer, a day before the item, tells the phone the item is recent: a rollback.
+    // Without one the item may be 30 days old, for all the phone knows, and gone honestly.
+    for answered_before in [true, false] {
+        let w = World::new();
+        w.dispatch.set_retention(retention(3));
+        let mut wallet = writer(&w, "wallet").await;
+        let mut phone = writer(&w, "phone").await;
+        read_a_note(&w, &mut [&mut wallet, &mut phone]).await;
+        phone.receive(None).await.unwrap();
+        write(&mut wallet, 1).await;
+        w.clock.advance_ms(31 * DAY);
+        if answered_before {
+            phone.read_claims(&[[7; 32]]).await.unwrap();
+        }
+        w.clock.advance_ms(DAY);
+        write(&mut wallet, 1).await;
+        let recent = w.dispatch.seq();
+        phone.read_claims(&[[7; 32]]).await.unwrap();
+        w.dispatch.set_retention(Some(Retention {
+            checkpoint_behind: 1,
+            cursor_hold_ms: 0,
+            ..Retention::default()
+        }));
+        write(&mut wallet, 3).await;
+        assert!(w.dispatch.retained().1 >= recent, "the item stayed");
+        let read = phone.receive(None).await;
+        assert_eq!(read.is_err(), answered_before, "{:?}", phone.alarm());
+        assert_eq!(phone.alarm().is_some(), answered_before);
+        assert_eq!(phone.chain_gap(), !answered_before);
+    }
+}
+
+#[tokio::test]
 async fn test_retention_an_app_restored_from_before_a_checkpoint_continues_unverified() {
     // The wallet's backup is from before five items the Dispatch then checkpoints and drops:
     // restored from it, the wallet continues from the checkpoint with its continuity
@@ -121,6 +230,149 @@ async fn test_retention_an_app_restored_from_before_a_checkpoint_continues_unver
     .unwrap();
     restored.receive(None).await.unwrap();
     assert!(restored.reconcile_mode());
+}
+
+#[tokio::test]
+async fn test_retention_a_restored_app_passes_dropped_stubs_over_several_pages() {
+    // As above, but the dropped stubs take several pages, which show nothing, and the
+    // restored wallet moved its cursor before it read the first: no page of them is evidence.
+    let w = World::new();
+    w.dispatch.set_retention(retention(3));
+    let mut wallet = writer(&w, "wallet").await;
+    wallet.receive(None).await.unwrap();
+    let backup = wallet.backup().await.unwrap();
+    write(&mut wallet, 7).await;
+    read_a_note(&w, &mut [&mut wallet]).await;
+    write(&mut wallet, 1).await;
+    drop(wallet);
+    w.dispatch.lock().positions_per_page = 2;
+    let mut restored = App::restore(
+        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        w.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    restored.flush_cursor().await.unwrap();
+    let pending = restored.state.chain.as_ref().unwrap().restore;
+    assert_eq!(pending, Some(crate::app::state::RestorePending::Read));
+    let read = restored.receive(None).await;
+    assert_eq!(restored.alarm(), None);
+    read.unwrap();
+    assert!(restored.chain_gap());
+}
+
+/// A device's clock eight minutes behind the service's.
+struct Behind(Arc<TestClock>);
+
+impl crate::clock::Clock for Behind {
+    fn now_ms(&self) -> u64 {
+        self.0.now_ms() - 8 * 60 * 1000
+    }
+}
+
+#[tokio::test]
+async fn test_retention_a_devices_clock_behind_the_services_raises_nothing() {
+    // The stubs after the phone's position are 30 days old and dropped, by the service's
+    // time. By the phone's clock they are eight minutes younger, which decides nothing.
+    let w = World::new();
+    w.dispatch.set_retention(retention(3));
+    let mut wallet = writer(&w, "wallet").await;
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut env = w.env_on(Arc::clone(&store));
+    env.clock = Arc::new(Behind(Arc::clone(&w.clock)));
+    let request = w
+        .signer
+        .approve(
+            &app_keys("phone"),
+            &sample_app(&["sample-a"]).with_permissions(&[Permission::ListsManage]),
+        )
+        .unwrap();
+    let mut phone = App::join(env, w.protocol.clone(), World::config(), request)
+        .await
+        .unwrap();
+    phone.receive(None).await.unwrap();
+    let at = w.dispatch.seq();
+    write(&mut wallet, 5).await;
+    w.clock.advance_ms(30 * DAY + 1_000);
+    write(&mut wallet, 1).await;
+    assert!(w.dispatch.retained().1 > at, "nothing dropped");
+    let read = phone.receive(None).await;
+    assert_eq!(phone.alarm(), None);
+    read.unwrap();
+    assert!(phone.reconcile_mode());
+}
+
+#[tokio::test]
+async fn test_retention_a_gap_that_isnt_saved_is_told_once_it_is() {
+    // The store fails as the phone saves the gap with the listing it owes: the next read
+    // meets the gap again, and the host is told of the one that was saved only.
+    let w = World::new();
+    w.dispatch.set_retention(retention(3));
+    let mut wallet = writer(&w, "wallet").await;
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
+    let request = w.approve(&app_keys("phone"), &["sample-a"]);
+    let env = w.env_on(Arc::clone(&store) as Arc<dyn StateStore>);
+    let mut phone = App::join(env, w.protocol.clone(), World::config(), request)
+        .await
+        .unwrap();
+    phone.receive(None).await.unwrap();
+    write(&mut wallet, 5).await;
+    w.clock.advance_ms(31 * DAY);
+    write(&mut wallet, 1).await;
+    store.fail_put_once(b"list_due");
+    phone.receive(None).await.unwrap_err();
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        events.extend(phone.receive(None).await.unwrap().events);
+    }
+    let told = |event: &&AppEvent| matches!(event, AppEvent::ContinuityUnverified { .. });
+    assert_eq!(events.iter().filter(told).count(), 1, "{events:?}");
+}
+
+/// Without this the host could tell the user twice that items may be missing, for the one gap
+/// in a frozen service's chain: once for a gap the store never saved (Dispatch spec 8.3,
+/// 12.5 step 3).
+#[tokio::test]
+async fn test_retention_a_gap_at_a_frozen_service_that_isnt_saved_is_told_once_it_is() {
+    use super::moves::{NEXT, Router, freeze_for, next_key};
+    let w = World::new();
+    w.dispatch.set_retention(retention(3));
+    let router = Router::of(&w);
+    let mut wallet = writer(&w, "wallet").await;
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
+    let request = w.approve(&app_keys("phone"), &["sample-a"]);
+    let env = router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>);
+    let mut phone = App::join(env, w.protocol.clone(), World::config(), request)
+        .await
+        .unwrap();
+    phone.receive(None).await.unwrap();
+    write(&mut wallet, 5).await;
+    w.clock.advance_ms(31 * DAY);
+    write(&mut wallet, 1).await;
+    let key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &key, 2)).unwrap();
+    router.add(NEXT, &w.dispatch.import_into(key.to_bytes()));
+    // The page that shows the freeze ends short of the checkpoint: the gap is met in the
+    // read of the frozen service's feed to its end.
+    w.dispatch.lock().positions_per_page = 2;
+    store.fail_put_once(b"list_due");
+    phone.receive(None).await.unwrap_err();
+    let mut events = Vec::new();
+    for _ in 0..3 {
+        events.extend(phone.receive(None).await.unwrap().events);
+    }
+    assert!(phone.chain_gap());
+    assert_eq!(phone.cursor().generation, 1, "read at the frozen service");
+    let told = |event: &&AppEvent| matches!(event, AppEvent::ContinuityUnverified { .. });
+    assert_eq!(events.iter().filter(told).count(), 1, "{events:?}");
 }
 
 /// The `seq`s of the batch of three operations in the Dispatch's chain.

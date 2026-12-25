@@ -1568,11 +1568,15 @@ fn test_upload_record_uses_the_signed_base_and_delete_marker() {
     ] {
         let put = put_at(expected, policy.clone(), delete);
         let op = op_at(LOST, OpKind::RecordPut(put));
-        let mut item = uploaded(&op, None);
-        item.cert = cert_with(scopes, &[]).signed().clone();
-        let checked = check(&body_with(vec![item], vec![]), &[]);
-        assert_eq!(checked.records.len(), usize::from(accepted));
-        assert_eq!(checked.unverified, u64::from(!accepted));
+        // The read scope is needed beside them.
+        let readable = [&[SCOPE], scopes].concat();
+        for (scopes, accepted) in [(&readable[..], accepted), (scopes, false)] {
+            let mut item = uploaded(&op, None);
+            item.cert = cert_with(scopes, &[]).signed().clone();
+            let checked = check(&body_with(vec![item], vec![]), &[]);
+            assert_eq!(checked.records.len(), usize::from(accepted));
+            assert_eq!(checked.unverified, u64::from(!accepted));
+        }
     }
 }
 
