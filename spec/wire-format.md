@@ -1175,7 +1175,7 @@ The files of a history at the Homeserver and the value of its history record (sp
 - A `v` other than 1 can't be read. An app never writes in place of a root or history record with a later `v`, nor of one sealed under a scope key it lacks.
 - A reader skips a record whose `collection` it doesn't know, and takes the rest of the file.
 - A reader ignores members it doesn't know, and keeps them when it writes a page, a root or the history record again.
-- Each plaintext is at most 262,140 bytes of JSON, as a record's value (6.2). A record that doesn't fit into a file alone stays at the service.
+- Each plaintext is at most 262,140 bytes of JSON, as a record's value (6.2). A record that doesn't fit into a file alone stays at the service, and so does one whose value has white space before or after the object, which a file wouldn't give back.
 - **Adding a file:** its entry goes into the root's last page if it fits there, giving a new page in that one's place, otherwise into a new page at the end.
 - A key whose first 12 bytes match while the file doesn't have the key isn't in that file.
 - **A key no file lists:** without `lost_before`, its record isn't in the history. With it, that holds only where the date the protocol gives the record is `lost_before` or later. A record dated before it can't be told: the lost part may have listed it.
