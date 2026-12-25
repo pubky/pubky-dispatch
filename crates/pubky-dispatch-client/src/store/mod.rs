@@ -110,6 +110,8 @@ pub trait StateStore: Send + Sync {
 
     /// The entries of `ns` whose keys start with `prefix`, in ascending byte order of key,
     /// starting after `after` (exclusive), at most `limit` of them.
+    /// After a seek, a prefix scan must cost only as much as the rows it returns. In SQL use
+    /// `key >= prefix` and `key < next_prefix` (if one exists), never a function of the key.
     ///
     /// # Errors
     ///
