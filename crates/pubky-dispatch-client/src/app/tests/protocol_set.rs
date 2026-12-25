@@ -1832,6 +1832,48 @@ async fn test_protocol_set_restore_lists_again_after_a_listing_from_before_a_che
     assert_eq!(listings(&app, log), [2, 2], "{log:?}");
 }
 
+/// Without this a record the host read or listed right after a restore, and another app then
+/// deleted, would stay shown as live: its delete lies behind the checkpoint, and the listing
+/// made ahead of the feed only leaves the record out. An app that held none lists once
+/// (Dispatch spec 8.3).
+#[tokio::test]
+async fn test_protocol_set_restore_learns_of_the_delete_of_a_record_read_before_its_first_page() {
+    for held in ["read", "listed", ""] {
+        let p = listed_pair();
+        let mut writer = p.join_with(&[]).await;
+        let router = super::moves::Router::of(&p.w);
+        let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+        let backup = app.backup_layered().await.unwrap();
+        drop(app);
+        let target = crate::app::RecordTarget::new(list_of("tasks"), b"deleted");
+        writer.put_record(&target, b"{}", vec![]).await.unwrap();
+        let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+        let mut app = App::restore(router.env(&p.w, store), p.set(), World::config(), &backup)
+            .await
+            .unwrap();
+        let key = app.record_key(&target).unwrap();
+        match held {
+            "read" => drop(app.read_record(&target).await.unwrap()),
+            "listed" => drop(app.list_collection(&target.collection).await.unwrap()),
+            _ => {}
+        }
+        let copy = app.shared_record(&key).await.unwrap();
+        assert_eq!(copy.is_some(), !held.is_empty());
+        assert_eq!(app.state.cursor.at_service, 0);
+        writer.delete_record(&target, vec![]).await.unwrap();
+        write_after_a_long_time_away(&p, &mut writer).await;
+        let before = router.log().len();
+        read(&mut app, 4).await;
+        assert!(app.chain_gap() && !app.listing_owed().await.unwrap());
+        let copy = app.shared_record(&key).await.unwrap();
+        let deleted = crate::app::RecordContent::Deleted;
+        assert!(copy.is_none_or(|copy| copy.content == deleted), "{held}");
+        let times = 1 + usize::from(!held.is_empty());
+        let log = &router.log()[before..];
+        assert_eq!(listings(&app, log), [times, times], "{held}: {log:?}");
+    }
+}
+
 /// Without this a record another app deleted while a restored app wasn't reading would stay
 /// shown as live. The app moved its cursor since the restore and holds records from before the
 /// listing it then makes, so it lists again past a gap in the chain (Dispatch spec 8.3).

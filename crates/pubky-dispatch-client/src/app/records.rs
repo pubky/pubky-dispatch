@@ -253,13 +253,14 @@ pub(crate) struct ListProgress {
     /// The collection being listed, and the last key of its last page taken.
     at: Option<(String, String)>,
     /// The lowest `seq` any page taken was read at, `None` before the first: the listing
-    /// misses nothing written up to there.
+    /// misses nothing written up to there. 0 for one that began while the app held a record:
+    /// it only leaves out one deleted since, and tells nothing of the delete.
     #[serde(deserialize_with = "Option::deserialize")]
     since: Option<u64>,
 }
 
 impl ListProgress {
-    fn for_reader(saved: Option<Self>, cert: [u8; 32], generation: u64) -> Self {
+    fn for_reader(saved: Option<Self>, cert: [u8; 32], generation: u64, holds: bool) -> Self {
         saved
             .filter(|progress| progress.cert == cert && progress.generation == generation)
             .unwrap_or(Self {
@@ -267,7 +268,7 @@ impl ListProgress {
                 generation,
                 done: Vec::new(),
                 at: None,
-                since: None,
+                since: holds.then_some(0),
             })
     }
 
@@ -2687,6 +2688,7 @@ impl App {
                 self.reader().get(&key).await?,
                 self.state.cert.hash(),
                 self.state.meta.generation,
+                false,
             );
             let after = progress.after(&listing_scope(&id, collection, None)?)?;
             let mut pages = LISTING_PAGES_PER_READ;
@@ -2876,6 +2878,20 @@ impl App {
         }
     }
 
+    /// How far the listing of the collections got (`list_at`), or a new one, which notes
+    /// whether the app holds a record as it begins ([`ListProgress::since`]).
+    async fn owed_listing_progress(&self) -> Result<ListProgress, AppError> {
+        let reader = self.reader();
+        let saved = reader.get(LIST_AT).await?;
+        let held = reader.scan::<bool>(COLLECTION_PREFIX).await?;
+        Ok(ListProgress::for_reader(
+            saved,
+            self.state.cert.hash(),
+            self.state.meta.generation,
+            held.into_iter().any(|(_, live)| live),
+        ))
+    }
+
     /// Whether a listing of the collections is owed (`list_due`): from joining or a restore,
     /// a certificate taken that reads a collection the one before didn't, a `missed` item, a
     /// gap in the chain before a checkpoint, or an `upload` transition past
@@ -2998,11 +3014,7 @@ impl App {
         if all_wait {
             return Ok(Listing::WaitsForKey);
         }
-        let mut progress: ListProgress = ListProgress::for_reader(
-            self.reader().get(LIST_AT).await?,
-            self.state.cert.hash(),
-            self.state.meta.generation,
-        );
+        let mut progress = self.owed_listing_progress().await?;
         let before = *pages;
         for name in &listing {
             let collections = self.readable_collections(name);
@@ -3187,11 +3199,7 @@ impl App {
         pages: &mut u32,
         budget: Option<&super::CallBudget>,
     ) -> Result<bool, AppError> {
-        let mut progress: ListProgress = ListProgress::for_reader(
-            self.reader().get(LIST_AT).await?,
-            self.state.cert.hash(),
-            self.state.meta.generation,
-        );
+        let mut progress = self.owed_listing_progress().await?;
         let registered = self.protocols.collections();
         let has_collections = !registered.is_empty();
         let collections: Vec<Collection> = registered
