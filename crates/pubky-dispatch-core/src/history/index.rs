@@ -435,10 +435,10 @@ impl Index {
         let mut pages = Vec::new();
         for mut file in unite(files) {
             if let Some(known) = named.get(&file.name) {
-                file.keys.retain(|key| !known.keys.contains(key));
-                if file.keys.is_empty() {
+                if known.has_keys_of(&file) {
                     continue;
                 }
+                file.keys.retain(|key| !known.keys.contains(key));
             }
             if !page.add(&file)? {
                 match stored {
