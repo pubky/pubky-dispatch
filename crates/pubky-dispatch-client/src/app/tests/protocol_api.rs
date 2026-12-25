@@ -1459,7 +1459,8 @@ async fn test_scripted_inbox_refuses_a_sender_not_admitted() {
 #[tokio::test]
 async fn test_send_refused_first_message_lets_its_recipient_write() {
     let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
+    // `Mode::Plain` answers a note with a reply grant of its own.
+    let protocol = ApiProtocol::new(Mode::LocalNote);
     let mut shop = p.join(&p.alice, "shop", &protocol).await;
     let mut phone = p.join(&p.bob, "phone", &protocol).await;
     let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
