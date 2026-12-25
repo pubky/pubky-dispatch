@@ -1089,6 +1089,31 @@ async fn test_lanes_owed_identity_goes_after_the_message_out() {
     assert_eq!(copy.version(), app.own_identity().version());
 }
 
+/// A Dispatch that gives a request no answer is silent, whatever changed at the app since the
+/// request went: it is asked nothing more until the next flush, and the message was tried once.
+#[tokio::test]
+async fn test_lanes_silence_counts_whatever_the_request_was_made_under() {
+    for (answered, part) in FIRST_MESSAGE.into_iter().enumerate().skip(1) {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        *carol.silent.fails.lock().unwrap() = Some(part);
+        let answer = ask.ask().await;
+        s.remove_an_app(&mut app).await;
+        let next = app.peer_step(&work, Some(answer)).await.unwrap();
+        assert!(next.is_none(), "{part}");
+        assert!(app.work_due().is_empty(), "{part}");
+        let left = app.outbox_delivery(&ids[0]).await.unwrap().unwrap();
+        assert_eq!((left.tries, left.unreached), (1, true), "{part}");
+        *carol.silent.fails.lock().unwrap() = None;
+        app.flush_outbox().await.unwrap();
+        assert_eq!(carol.dispatch.received(), ids, "{part}");
+    }
+}
+
 /// The delivery of an own `identity.json` owed to a contact is no message's. A host that drops
 /// it finds it due again, one refused for its time or under a certificate renewed meanwhile goes
 /// once more, and one refused for good says nothing of a message queued meanwhile, which goes in

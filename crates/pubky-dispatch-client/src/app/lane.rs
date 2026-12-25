@@ -127,12 +127,17 @@ pub(super) enum Came {
 impl Came {
     /// Whether the answer shows what stays true at that Dispatch whatever changed since the
     /// request went: that the inbox accepted the message, or which own `identity.json` the
-    /// Dispatch holds, which may be another one signed at the same version.
+    /// Dispatch holds, which may be another one signed at the same version. That it gave no
+    /// answer at all does too.
     fn shows_by_itself(&self) -> bool {
+        let unanswered = |error| matches!(error, Some(&ClientError::Transport(_)));
         match self {
-            Self::HandedOver(handed) => handed.shows_own(),
-            Self::Appended(result) => result.is_ok(),
-            Self::Directory(_) | Self::Corrected(_) => false,
+            Self::HandedOver(handed) => {
+                handed.shows_own() || unanswered(handed.result.as_ref().err())
+            }
+            Self::Directory(read) => unanswered(read.result.as_ref().err()),
+            Self::Appended(result) => result.as_ref().map_or_else(no_answer, |_| true),
+            Self::Corrected(_) => false,
         }
     }
 }

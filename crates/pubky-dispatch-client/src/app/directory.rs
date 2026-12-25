@@ -170,7 +170,7 @@ impl Address {
 /// What a counterparty's Dispatch answered to the own `identity.json` ([`App::ask_hand_over`]).
 pub(super) struct HandedOver {
     own: IdentityDoc,
-    result: Result<PeersAnswer, ClientError>,
+    pub(super) result: Result<PeersAnswer, ClientError>,
 }
 
 impl HandedOver {
@@ -193,7 +193,7 @@ pub(super) struct DirectoryRead {
     /// The document it was read under.
     doc: IdentityDoc,
     began_ms: u64,
-    result: Result<Directory, ClientError>,
+    pub(super) result: Result<Directory, ClientError>,
 }
 
 /// `ident/<pubky>/dispatch_read`: when the app last looked up a counterparty's Dispatch copy of its
