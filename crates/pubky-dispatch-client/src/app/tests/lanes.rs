@@ -533,6 +533,42 @@ async fn test_lanes_stale_key_answer_too_large_for_the_store_reads_the_directory
     assert_eq!(carol.asked("GET directory"), 2);
 }
 
+/// A directory that itself names the generation after a provider loss is read again there. The
+/// messages the lost Dispatch accepted since the read before that one go again, those of the
+/// time up to now included.
+#[tokio::test]
+async fn test_lanes_directory_that_names_a_provider_loss_leaves_no_message_behind() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        ids.extend(queue_to(&s, &mut app, &[carol.pubky]).await);
+        app.flush_outbox().await.unwrap();
+        s.w.clock.advance_ms(1_000);
+    }
+    assert_eq!(carol.asked("GET directory"), 1);
+    app.mark_directory_stale(&carol.pubky).await.unwrap();
+    let service = carol.dispatch.lock().service.to_bytes();
+    carol.dispatch.recover_in_place(service).unwrap();
+    carol.dispatch.set_staged(false);
+    app.take_events();
+    ids.extend(queue_to(&s, &mut app, &[carol.pubky]).await);
+    app.flush_outbox().await.unwrap();
+    assert_eq!(carol.asked("GET directory"), 3);
+    let events = app.take_events();
+    let again = events.iter().find_map(|event| match event {
+        AppEvent::ResendAfterLoss { messages, .. } => Some(*messages),
+        _ => None,
+    });
+    assert_eq!(again, Some(2), "{events:?}");
+    let arrived = |id: &&String| carol.dispatch.received().iter().filter(|r| r == id).count();
+    assert_eq!(
+        ids.iter().map(|id| arrived(&id)).collect::<Vec<_>>(),
+        [2, 2, 1]
+    );
+}
+
 /// A Dispatch whose directory names a newer document, of the next generation, at each of its
 /// next `left` reads.
 struct Restless {

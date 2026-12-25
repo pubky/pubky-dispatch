@@ -1222,6 +1222,11 @@ impl App {
             stale: false,
             read_ms: began_ms.min(self.now()),
         };
+        // One that names another Dispatch or generation is read again there, and that read
+        // compares with the directory held before (Dispatch spec 8.1).
+        if !cached.is_under(&newest) {
+            return Ok(cached);
+        }
         let tx = self.tx()?;
         self.commit_directory(tx, pubky, &cached).await?;
         // A provider loss since the copy held: the old Dispatch's accepted messages since the
