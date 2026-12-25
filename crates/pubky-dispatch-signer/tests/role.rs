@@ -3488,7 +3488,8 @@ async fn test_role_conflict_at_any_request_drops_nothing() {
                 let label = format!("{step}, after {after}, {shown}");
                 let case = Enrolled::new().await;
                 let world = &case.world;
-                let later = later_backup(world);
+                let later =
+                    (shown == "a later signer").then(|| (SIGNER_BACKUP_PATH, later_backup(world)));
                 let store = case.before(step).await;
                 let before = world.dispatch.identity_doc().unwrap();
                 let env = world.env(store.clone());
@@ -3502,8 +3503,7 @@ async fn test_role_conflict_at_any_request_drops_nothing() {
                     "records behind" => {
                         Some((IDENTITY_PATH, version_ahead(world, &before, install)))
                     }
-                    "a later signer" => Some((SIGNER_BACKUP_PATH, later)),
-                    _ => None,
+                    _ => later,
                 };
                 let replaced = Arc::new(Mutex::new(None));
                 let (homeserver, kept) = (world.homeserver.clone(), replaced.clone());
