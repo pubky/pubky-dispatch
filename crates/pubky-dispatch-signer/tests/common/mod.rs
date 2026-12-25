@@ -15,7 +15,7 @@ use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, ScriptedDispatch};
 use pubky_dispatch_client::transport::{BoxFuture, MockTransport};
 use pubky_dispatch_core::enc::{b64, unb64};
 use pubky_dispatch_core::envelope::{Recipient, seal_framed};
-use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+use pubky_dispatch_core::keys::{AppKeys, HandoverKey, IdentityKey};
 use pubky_dispatch_core::labels::sig;
 use pubky_dispatch_core::records::{
     AppCert, AppRecord, AppRecordBody, AppRequest, AppRequestBody, AuthRequest, IDENTITY_PATH,
@@ -26,9 +26,9 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
-    AddOutcome, Alert, AlertOccurrence, CertChange, GrantPath, Homeserver, IdentityKeyring,
-    IdentitySecret, Protocol, Protocols, ScopeDef, SecretVault, Signer, SignerEnv, SignerError,
-    SignerStatus, VaultError,
+    AddOutcome, Alert, AlertOccurrence, CertChange, GrantPath, HandoverKeyVault, Homeserver,
+    IdentityKeyring, IdentitySecret, Protocol, Protocols, ScopeDef, SecretVault, Signer, SignerEnv,
+    SignerError, SignerStatus, VaultError,
 };
 use serde_json::Value;
 
@@ -58,6 +58,84 @@ impl SecretVault for Vault {
         }
         Ok(())
     }
+}
+
+/// A new signer's vault of the one-time key it asks for a hand-over with.
+#[derive(Default)]
+pub struct OneTimeVault {
+    pub key: Mutex<Option<HandoverKey>>,
+    /// Deletions fail, as while the device is locked.
+    pub failing_deletes: Mutex<bool>,
+}
+
+impl OneTimeVault {
+    pub fn holding(key: HandoverKey) -> Arc<Self> {
+        Arc::new(Self {
+            key: Mutex::new(Some(key)),
+            ..Self::default()
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.public().is_none()
+    }
+
+    /// The public key of the one-time key it holds.
+    pub fn public(&self) -> Option<[u8; 32]> {
+        self.key.lock().unwrap().as_ref().map(HandoverKey::public)
+    }
+}
+
+impl HandoverKeyVault for OneTimeVault {
+    fn load(&self) -> Result<Option<HandoverKey>, VaultError> {
+        Ok(self.key.lock().unwrap().clone())
+    }
+    fn replace(&self, key: &HandoverKey) -> Result<(), VaultError> {
+        *self.key.lock().unwrap() = Some(key.clone());
+        Ok(())
+    }
+    fn delete(&self, expected: &HandoverKey) -> Result<(), VaultError> {
+        if *self.failing_deletes.lock().unwrap() {
+            return Err(VaultError("locked".into()));
+        }
+        let mut held = self.key.lock().unwrap();
+        if held
+            .as_ref()
+            .is_some_and(|key| key.secret() == expected.secret())
+        {
+            *held = None;
+        }
+        Ok(())
+    }
+}
+
+/// The one-time key the tests' new signers ask for a hand-over with.
+pub fn one_time_key() -> HandoverKey {
+    HandoverKey::from_secret([21; 32])
+}
+
+/// A new signer's vault holding the key that [`asks`] names.
+pub fn one_time_vault() -> Arc<OneTimeVault> {
+    OneTimeVault::holding(one_time_key())
+}
+
+/// The request with which the app of `keys` asks for the hand-over, naming the key that
+/// [`one_time_vault`] holds.
+pub fn asks(keys: &AppKeys) -> SignedDoc {
+    asks_with(keys, one_time_key().public())
+}
+
+/// The request with which the app of `keys` asks for the hand-over to `handover_key`.
+pub fn asks_with(keys: &AppKeys, handover_key: [u8; 32]) -> SignedDoc {
+    let auth = AuthRequest {
+        client_id: "app.example".into(),
+        client_key: [8; 32],
+        caps: format!("{}:rw", app_record_path(&keys.app_id_bytes())),
+        secret: [20; 32],
+    };
+    let mut body = AppRequestBody::new(keys, vec!["notes".into()], &auth);
+    body.handover_key = Some(handover_key);
+    AppRequest::sign(keys, body).unwrap().signed().clone()
 }
 
 /// The identity's Homeserver: its files, every write in order, and a switch to take it down.

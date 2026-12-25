@@ -2,10 +2,10 @@
 //! Dispatch wire 3.12, 7.4.17).
 //!
 //! The old signer's side is three calls of its [`Signer`]: [`Signer::hand_over_to`] seals the
-//! records to the target app and stores the hand-over at the Dispatch,
-//! [`Signer::abort_hand_over`] ends it while the Dispatch still holds the version handed over,
-//! and [`Signer::take_back`] takes the identity back from a new signer lost before it proved
-//! it holds the key. `resume` sends an unanswered hand-over again, and finds when it has taken
+//! records to the one-time key the new signer's app request names and stores the hand-over at
+//! the Dispatch, [`Signer::abort_hand_over`] ends it while the Dispatch still holds the version
+//! handed over, and [`Signer::take_back`] takes the identity back from a new signer lost before
+//! it proved it holds the key. `resume` sends an unanswered hand-over again, and finds when it has taken
 //! effect: the key and the records are deleted then, and that call, and every later one that
 //! runs a step, answers [`SignerFfiError::HandedOver`]. What the handle answers at once is
 //! what an install another one replaced shows, which keeps its key: `status` is
@@ -13,31 +13,34 @@
 //! `identity_doc` the last version this install knew. `HandedOver` is what tells the two
 //! apart: the host keeps that the key is gone and shuts the handle down.
 //!
-//! The new signer's side binds a signer to a store as a set-up does:
+//! The new signer's side starts with [`new_hand_over_key`]: the one-time key its app request
+//! names, whose secret crosses only between the bindings and the host's `hand_over_key_vault`,
+//! [`HAND_OVER_KEY_BYTES`] bytes, in storage of this device only and never in a backup. Then it
+//! binds a signer to a store as a set-up does:
 //! [`SignerEnvironment::receive_hand_over`] fetches and checks the hand-over and delivers the
 //! first version naming this install, and [`SignerEnvironment::resume_take_over`] goes on with
 //! one a failure interrupted. The identity's vault stays empty until that delivery has won.
-//! The receiving app's keys, which open the identity secret from the hand-over, are a secret:
-//! they cross only as what the host's `app_keys_vault` loads, 64 bytes, the app's 32-byte
-//! Ed25519 signing seed then its 32-byte X25519 bundle secret. The bindings only read that
-//! vault, and wipe what it loaded once the keys are built.
+//! The receiving app's keys, which sign and read its calls, are a secret too: they cross only
+//! as what the host's `app_keys_vault` loads, 64 bytes, the app's 32-byte Ed25519 signing seed
+//! then its 32-byte X25519 bundle secret. The bindings only read that vault, and wipe what it
+//! loaded once the keys are built.
 
 use crate::environment::HostEnv;
 use crate::signer::{
-    CallKey, Opening, SignerWork, StoreCall, app_id, bind_signer, open_entry, validate_origin,
+    CallKey, Opening, SignerWork, StoreCall, bind_signer, open_entry, validate_origin,
 };
 use crate::vault::native_vault;
 use crate::{
     HostStore, HostVault, IdentityDocView, KeyFailure, SignedDocView, Signer, SignerEnvironment,
-    SignerFfiError, TakeOverError, UserConfirmation, runtime,
+    SignerFfiError, TakeOverError, UserConfirmation, VaultAddOutcome, runtime,
 };
 use pubky_dispatch_client::store::StoreHandle;
-use pubky_dispatch_core::keys::AppKeys;
+use pubky_dispatch_core::keys::{AppKeys, HandoverKey};
 use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{
-    AbortOutcome, IdentityKeyring, ReceivingApp, SecretVault, Signer as NativeSigner, SignerEnv,
-    UserConfirmed,
+    AbortOutcome, HandoverKeyVault, IdentityKeyring, ReceivingApp, SecretVault,
+    Signer as NativeSigner, SignerEnv, SignerError, UserConfirmed, VaultError,
 };
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -45,6 +48,86 @@ use zeroize::Zeroizing;
 
 /// The bytes an app-keys vault loads: the 32-byte signing seed, then the 32-byte bundle secret.
 pub const APP_KEYS_BYTES: u64 = 64;
+
+/// The bytes a hand-over key vault holds: the one-time key's 32-byte secret, then its 32-byte
+/// public key. The bindings read, replace and delete nothing else, so another vault passed by
+/// mistake keeps what it holds.
+pub const HAND_OVER_KEY_BYTES: u64 = 64;
+
+/// Make the one-time key this app asks for a hand-over with, store it in `vault` in place of
+/// an earlier one, and return its 32-byte public key: the `handover_key` of the app request
+/// the user shows the current signer (Dispatch spec 12.8, Dispatch wire 3.9, 3.12). The
+/// hand-over is sealed to it alone, so the app's own keys, as a backup of the app holds them,
+/// don't open one.
+///
+/// `vault` is the host's for this key only: storage of this device, which no backup of the
+/// device or the app includes, and no log or export. It holds [`HAND_OVER_KEY_BYTES`] bytes.
+/// The take-over deletes the key once the identity key is in its own vault, or when it is
+/// refused or cancelled; a host whose user gives up deletes it itself. A new key makes a
+/// hand-over asked for with an earlier one useless: call this once for each request.
+///
+/// Fails with [`SignerFfiError::HandOverKey`]: `Vault` for a vault that failed or holds
+/// something else, which stays, `Mismatch` for one that doesn't read back what was stored, and
+/// `Crypto` when the random generator failed. The earlier key is deleted before the new one is
+/// added, so a failure can leave the vault empty: call this again.
+#[uniffi::export]
+pub async fn new_hand_over_key(vault: Box<dyn HostVault>) -> Result<Vec<u8>, SignerFfiError> {
+    runtime::run(move || async move {
+        let public = runtime::blocking(move || {
+            pubky_dispatch_signer::new_handover_key(&HandOverVault(vault))
+        })
+        .await?
+        .map_err(SignerError::HandoverKey)?;
+        Ok(public.to_vec())
+    })
+    .await
+}
+
+/// The host's vault of the one-time key as the signer's.
+struct HandOverVault(Box<dyn HostVault>);
+
+impl HandOverVault {
+    /// The bytes the vault holds for `key`: its secret, then its public key.
+    fn bytes(key: &HandoverKey) -> Vec<u8> {
+        [key.secret().as_slice(), &key.public()].concat()
+    }
+}
+
+impl HandoverKeyVault for HandOverVault {
+    fn load(&self) -> Result<Option<HandoverKey>, VaultError> {
+        runtime::in_callback(|| self.0.load())?
+            .map(hand_over_key_from)
+            .transpose()
+    }
+
+    /// Deletes the key the vault holds, then adds `key`: a [`HostVault`] has no replacement in
+    /// one step. A failure between the two leaves the vault empty.
+    fn replace(&self, key: &HandoverKey) -> Result<(), VaultError> {
+        if let Some(held) = self.load()? {
+            self.delete(&held)?;
+        }
+        match runtime::in_callback(|| self.0.add(Self::bytes(key)))? {
+            VaultAddOutcome::Stored => Ok(()),
+            VaultAddOutcome::Occupied => Err(VaultError("the vault was filled meanwhile".into())),
+        }
+    }
+
+    fn delete(&self, expected: &HandoverKey) -> Result<(), VaultError> {
+        runtime::in_callback(|| self.0.delete(Self::bytes(expected)))?;
+        Ok(())
+    }
+}
+
+/// The one-time key from what its vault loaded, wiped here whatever it is: a secret followed
+/// by its public key, and nothing else.
+fn hand_over_key_from(loaded: Vec<u8>) -> Result<HandoverKey, VaultError> {
+    let loaded = Zeroizing::new(loaded);
+    let key = loaded
+        .first_chunk::<32>()
+        .map(|secret| HandoverKey::from_secret(*secret));
+    key.filter(|key| *Zeroizing::new(HandOverVault::bytes(key)) == *loaded)
+        .ok_or_else(|| VaultError("the vault holds something other than a hand-over key".into()))
+}
 
 /// What an abort of a hand-over came to (Dispatch wire 3.12).
 #[derive(Clone, PartialEq, Eq, uniffi::Enum)]
@@ -104,14 +187,17 @@ impl fmt::Debug for ReceivingAppInfo {
 }
 
 /// The key a take-over runs with: the identity it takes over, the identity's vault, empty
-/// until it has won, and the take-over with the receiving app's keys (Dispatch wire 3.12).
+/// until it has won, and the vault of the one-time key its hand-over is sealed to (Dispatch
+/// wire 3.12).
 pub(crate) struct ReceivingKey {
     /// The identity's public key, whose files the take-over writes, and which the built-in
     /// store's key must not be the seed of.
     pub(crate) identity: [u8; 32],
     /// The host's identity vault, as the signer's.
     vault: Arc<dyn SecretVault>,
-    /// The take-over, its facts checked and the app's keys read.
+    /// The host's vault of the one-time key the hand-over is sealed to.
+    hand_over_key_vault: Arc<dyn HandoverKeyVault>,
+    /// The take-over, received now or resumed.
     taking: Taking,
 }
 
@@ -120,18 +206,21 @@ pub(crate) struct ReceivingKey {
 enum Taking {
     /// [`NativeSigner::receive_hand_over`], on a store that holds no records for the identity.
     Receive(Box<ReceivingApp>),
-    /// [`NativeSigner::resume_take_over`], on the store that holds the take-over, with the
-    /// receiving app's keys.
-    Resume(AppKeys),
+    /// [`NativeSigner::resume_take_over`], on the store that holds the take-over.
+    Resume,
 }
 
 /// The app's facts for a hand-over received, only their form checked: the certificate is
 /// verified, and the app's keys read, by the call itself ([`Receiving::call_key`]).
 struct ReceivedFacts {
+    /// The Dispatch's origin.
+    origin: String,
     /// The app's certificate.
     certificate: SignedDoc,
     /// The account's service key.
     service_key: [u8; 32],
+    /// The host's vault of the receiving app's keys, read once.
+    app_keys_vault: runtime::OffWorkers<Box<dyn HostVault>>,
 }
 
 /// An app-key failure of a take-over, kept for its export to answer as
@@ -170,22 +259,22 @@ impl AppKeysFailure {
 pub(crate) struct Receiving {
     /// The identity's public key.
     identity: [u8; 32],
-    /// The Dispatch's origin, for a hand-over received; none for a take-over resumed.
-    origin: Option<String>,
-    /// The app's facts for a hand-over received, until the call takes them.
+    /// The app's facts for a hand-over received, none for a take-over resumed.
     received: Option<ReceivedFacts>,
-    /// The host's vault of the receiving app's keys, read once.
-    app_keys_vault: Option<runtime::OffWorkers<Box<dyn HostVault>>>,
+    /// The host's vault of the one-time key, until the call takes it.
+    hand_over_key_vault: Option<runtime::OffWorkers<Box<dyn HostVault>>>,
     /// Where an app-key failure is kept for the export.
     failure: AppKeysFailure,
 }
 
 impl Receiving {
-    /// A hand-over received for `app`, whose keys `app_keys_vault` holds: its facts' form
-    /// checked here, on the caller's thread, with nothing read.
+    /// A hand-over received for `app`, whose keys `app_keys_vault` holds, with the one-time key
+    /// in `hand_over_key_vault`: its facts' form checked here, on the caller's thread, with
+    /// nothing read.
     pub(crate) fn receive(
         app: ReceivingAppInfo,
         app_keys_vault: Box<dyn HostVault>,
+        hand_over_key_vault: Box<dyn HostVault>,
     ) -> Result<Self, SignerFfiError> {
         runtime::refuse_reentry()?;
         let identity = key_32(&app.identity, "an identity")?;
@@ -193,27 +282,27 @@ impl Receiving {
         validate_origin(&app.origin)?;
         Ok(Self {
             identity,
-            origin: Some(app.origin),
             received: Some(ReceivedFacts {
+                origin: app.origin,
                 certificate: SignedDoc::from(app.certificate),
                 service_key,
+                app_keys_vault: runtime::OffWorkers::new(app_keys_vault),
             }),
-            app_keys_vault: Some(runtime::OffWorkers::new(app_keys_vault)),
+            hand_over_key_vault: Some(runtime::OffWorkers::new(hand_over_key_vault)),
             failure: AppKeysFailure::default(),
         })
     }
 
-    /// A take-over of `identity` resumed with the keys `app_keys_vault` holds.
+    /// A take-over of `identity` resumed with the one-time key in `hand_over_key_vault`.
     pub(crate) fn resume(
         identity: Vec<u8>,
-        app_keys_vault: Box<dyn HostVault>,
+        hand_over_key_vault: Box<dyn HostVault>,
     ) -> Result<Self, SignerFfiError> {
         runtime::refuse_reentry()?;
         Ok(Self {
             identity: key_32(&identity, "an identity")?,
-            origin: None,
             received: None,
-            app_keys_vault: Some(runtime::OffWorkers::new(app_keys_vault)),
+            hand_over_key_vault: Some(runtime::OffWorkers::new(hand_over_key_vault)),
             failure: AppKeysFailure::default(),
         })
     }
@@ -226,45 +315,28 @@ impl Receiving {
     /// The take-over, its facts checked and the app's keys read: the certificate verified
     /// for the identity (Dispatch wire 3.1), then the keys, which must be the certificate's
     /// app's, both its signing key and its bundle key (Dispatch wire 3.12). A take-over
-    /// resumed has no certificate here: keys of another app fail when they open the
-    /// hand-over the store holds, as `InvalidData`. A vault read: on the call's own thread.
-    fn taking(&mut self) -> Result<Taking, SignerFfiError> {
-        let received = match self.received.take() {
-            Some(facts) => {
-                let cert =
-                    AppCert::verify(&facts.certificate, &self.identity).map_err(|failure| {
-                        SignerFfiError::InvalidData {
-                            kind: (&failure).into(),
-                        }
-                    })?;
-                Some((cert, facts))
-            }
-            None => None,
+    /// resumed needs neither. A vault read: on the call's own thread.
+    fn taking(&self) -> Result<Taking, SignerFfiError> {
+        let Some(facts) = &self.received else {
+            return Ok(Taking::Resume);
         };
-        let vault = self
-            .app_keys_vault
-            .take()
-            .and_then(runtime::OffWorkers::into_inner)
-            .ok_or_else(|| self.failure.keep(KeyFailure::Vault))?;
-        let keys = read_app_keys(vault.as_ref()).map_err(|kind| self.failure.keep(kind))?;
-        drop(vault);
-        Ok(match (received, &self.origin) {
-            (Some((cert, facts)), Some(origin)) => {
-                let body = cert.body();
-                if keys.signing_public() != body.signing_key
-                    || keys.bundle_public() != body.bundle_key
-                {
-                    return Err(self.failure.keep(KeyFailure::Mismatch));
-                }
-                Taking::Receive(Box::new(ReceivingApp {
-                    keys,
-                    cert,
-                    origin: origin.clone(),
-                    service_key: facts.service_key,
-                }))
+        let cert = AppCert::verify(&facts.certificate, &self.identity).map_err(|failure| {
+            SignerFfiError::InvalidData {
+                kind: (&failure).into(),
             }
-            _ => Taking::Resume(keys),
-        })
+        })?;
+        let keys =
+            read_app_keys(facts.app_keys_vault.as_ref()).map_err(|kind| self.failure.keep(kind))?;
+        let body = cert.body();
+        if keys.signing_public() != body.signing_key || keys.bundle_public() != body.bundle_key {
+            return Err(self.failure.keep(KeyFailure::Mismatch));
+        }
+        Ok(Taking::Receive(Box::new(ReceivingApp {
+            keys,
+            cert,
+            origin: facts.origin.clone(),
+            service_key: facts.service_key,
+        })))
     }
 }
 
@@ -274,12 +346,12 @@ impl StoreCall for Receiving {
 
     #[cfg(feature = "sqlite-store")]
     fn origin(&self) -> Option<&str> {
-        self.origin.as_deref()
+        self.received.as_ref().map(|facts| facts.origin.as_str())
     }
 
     #[cfg(feature = "sqlite-store")]
     fn starts_store(&self) -> bool {
-        self.origin.is_some()
+        self.received.is_some()
     }
 
     fn run(self, _: SignerEnv, _: IdentityKeyring) -> SignerWork<'static, NativeSigner> {
@@ -293,9 +365,17 @@ impl StoreCall for Receiving {
 
     fn call_key(&mut self, vault: Box<dyn HostVault>) -> Result<CallKey, SignerFfiError> {
         let taking = self.taking()?;
+        let hand_over_key_vault = self
+            .hand_over_key_vault
+            .take()
+            .and_then(runtime::OffWorkers::into_inner)
+            .ok_or(SignerFfiError::HandOverKey {
+                kind: KeyFailure::Vault,
+            })?;
         Ok(CallKey::Receiving(ReceivingKey {
             identity: self.identity,
             vault: native_vault(vault),
+            hand_over_key_vault: Arc::new(HandOverVault(hand_over_key_vault)),
             taking,
         }))
     }
@@ -307,15 +387,22 @@ impl StoreCall for Receiving {
                     reason: "a take-over runs with its vault".into(),
                 });
             };
+            let hand_over_key = key.hand_over_key_vault;
             Ok(match key.taking {
                 Taking::Receive(app) => {
-                    Box::pin(NativeSigner::receive_hand_over(env, &app, key.vault)).await?
+                    Box::pin(NativeSigner::receive_hand_over(
+                        env,
+                        &app,
+                        hand_over_key,
+                        key.vault,
+                    ))
+                    .await?
                 }
-                Taking::Resume(keys) => {
+                Taking::Resume => {
                     Box::pin(NativeSigner::resume_take_over(
                         env,
                         self.identity,
-                        &keys,
+                        hand_over_key,
                         key.vault,
                     ))
                     .await?
@@ -397,10 +484,22 @@ pub(crate) async fn bind_receiving_sqlite(
 impl SignerEnvironment {
     /// Take the identity over from the hand-over the Dispatch holds for the app `app`, as
     /// the user confirmed on this device (Dispatch spec 12.8, Dispatch wire 3.12): fetch it
-    /// with the app's keys and check it, then deliver the version handed over plus 1, naming
-    /// this install. Once that delivery has won, the identity secret goes into `vault`, which
-    /// must be empty or hold that identity's, the backup is written, then the version
-    /// published. The user's prompts, before and after, are the host's.
+    /// with the app's keys, open it with the one-time key and check it, then deliver the
+    /// version handed over plus 1, naming this install. Once that delivery has won, the
+    /// identity secret goes into `vault`, which must be empty or hold that identity's, the
+    /// backup is written, then the version published. The user's prompts, before and after,
+    /// are the host's.
+    ///
+    /// `hand_over_key_vault` is the one [`new_hand_over_key`] filled for the request the
+    /// current signer was shown. The key is deleted from it once the identity secret is in
+    /// `vault`, and when the take-over is refused or cancelled as below. An empty one, as on a
+    /// device restored from a backup, answers [`SignerFfiError::HandOverKey`] with `Missing`,
+    /// and nothing is sent: the user starts again with a new request. A failure of the vault
+    /// itself, as while the device is locked, answers it with `Vault`: before anything is sent
+    /// when the key can't be read, but also when it can't be deleted, once the take-over has
+    /// won, or was refused or cancelled. Once the vault works, the host calls
+    /// [`SignerEnvironment::resume_take_over`], or this again where that answers
+    /// `RefusalKind::NotSetUp`.
     ///
     /// `app_keys_vault` holds the app's keys: [`APP_KEYS_BYTES`] bytes, its signing seed then
     /// its bundle secret. The bindings only read it, on the call's own thread once the call
@@ -409,52 +508,65 @@ impl SignerEnvironment {
     /// that aren't the certificate's app's, its signing key and its bundle key, answer
     /// [`TakeOverError::AppKeys`] before the store's records are taken or anything is sent;
     /// every other failure is [`TakeOverError::Failed`]: `RefusalKind::AlreadySetUp` for a
-    /// store that holds records for the identity, `KeyFailure::Occupied` for a vault holding
-    /// another identity's secret, `InvalidData` for a hand-over that fails its checks,
+    /// store that holds records for the identity, other than a take-over's whose one-time key
+    /// a new one replaced, which this one replaces too, unless it has won and `vault` holds the
+    /// secret, where `resume_take_over` ends it; `KeyFailure::Occupied` for a vault holding
+    /// another identity's secret, `InvalidData` for a hand-over that fails its checks, as one
+    /// sealed to an earlier request's key does,
     /// `RefusalKind::WrittenByLaterVersion` for one a later version of the signer sealed,
     /// `RefusalKind::StaleHandOver` when the Dispatch or the Homeserver moved past the
-    /// version handed over, and `RefusalKind::TakeOverCancelled` when the delivery lost.
+    /// version handed over, or when that version isn't past what a take-over this one would
+    /// replace signed, which changes nothing, and `RefusalKind::TakeOverCancelled` when the
+    /// delivery lost.
     /// The take-over is kept in the store only once the hand-over was fetched and passed
     /// checks 1 and 2: a failure before then, such as a Dispatch that didn't answer the fetch,
     /// keeps nothing, and the host calls this again, while
     /// [`SignerEnvironment::resume_take_over`] answers `RefusalKind::NotSetUp`. Once it is
-    /// kept, `StaleHandOver` and `TakeOverCancelled` end it: the take-over and its records
-    /// are deleted, and a resume answers `NotSetUp` too. The attempt is over then, and if the
-    /// user still wants the identity here, the current signer hands it over again and this
-    /// install receives that. Any other failure after the take-over is kept leaves it in the
+    /// kept, `StaleHandOver` and `TakeOverCancelled` end it: the one-time key, the take-over
+    /// and its records are deleted, and a resume answers `NotSetUp` too, or the same refusal
+    /// where a failure cut the deletion short, which that resume finishes. The attempt is over
+    /// then, and if the user still wants the identity here, this install asks again, with a
+    /// new key and a new request. Any other failure after the take-over is kept leaves it in the
     /// store, and `resume_take_over` goes on with it. A signer call, as `open_signer` is.
     pub async fn receive_hand_over(
         &self,
         vault: Box<dyn HostVault>,
         store: Box<dyn HostStore>,
         app_keys_vault: Box<dyn HostVault>,
+        hand_over_key_vault: Box<dyn HostVault>,
         app: ReceivingAppInfo,
     ) -> Result<Arc<Signer>, TakeOverError> {
-        let call = Receiving::receive(app, app_keys_vault)?;
+        let call = Receiving::receive(app, app_keys_vault, hand_over_key_vault)?;
         bind_receiving(|handle| self.signer_env(handle), store, vault, call).await
     }
 
     /// Go on with the take-over of `identity` the store holds, interrupted after
     /// [`SignerEnvironment::receive_hand_over`] committed it (Dispatch wire 3.12): its first
-    /// delivery is sent again, the same bytes, until it is decided. A take-over that has won
-    /// already opens as `open_signer` would, with the key `vault` holds. `app_keys_vault` is
-    /// as for `receive_hand_over`.
+    /// delivery is sent again, the same bytes, until it is decided. One that has won, with its
+    /// key in `vault` already, needs the one-time key no more: this deletes it if it is still
+    /// held, and ends the take-over. Only this goes on with a take-over: a signer
+    /// [`SignerEnvironment::open_signer`] opened on one shows `SignerStatus::TakingOver` and
+    /// refuses `resume` and `run_due` with `RefusalKind::TakingOver`, so shut it down and call
+    /// this. `hand_over_key_vault` is as for `receive_hand_over`; no key in it is deleted but
+    /// the one the take-over's hand-over is sealed to.
     ///
+    /// Fails with `HandOverKey`, `Missing` or `Mismatch`, when the one-time key of the
+    /// take-over is gone or was replaced before it won. It can't go on then: the user starts
+    /// again with a new request, and `receive_hand_over` replaces it, or signs here with the
+    /// identity key, and [`SignerEnvironment::take_over_signing`] does.
     /// Refused with `RefusalKind::NotSetUp` for a store with no records for the identity: after
     /// a receipt that failed before it kept the take-over, receive it again; after
     /// `StaleHandOver` or `TakeOverCancelled`, which end it, the attempt is over. Refused with
     /// `RefusalKind::NotTakingOver` for one whose records hold no take-over; otherwise
-    /// as `receive_hand_over`. The certificate is the store's here, so keys of another app
-    /// aren't `AppKeys`: they fail to open the hand-over the store holds, and answer
-    /// `Failed` with `InvalidData`, the store's records let go and nothing sent.
+    /// as `receive_hand_over`.
     pub async fn resume_take_over(
         &self,
         vault: Box<dyn HostVault>,
         store: Box<dyn HostStore>,
-        app_keys_vault: Box<dyn HostVault>,
+        hand_over_key_vault: Box<dyn HostVault>,
         identity: Vec<u8>,
     ) -> Result<Arc<Signer>, TakeOverError> {
-        let call = Receiving::resume(identity, app_keys_vault)?;
+        let call = Receiving::resume(identity, hand_over_key_vault)?;
         bind_receiving(|handle| self.signer_env(handle), store, vault, call).await
     }
 }
@@ -477,10 +589,11 @@ impl SignerEnvironment {
         store_dir: String,
         store_key_vault: Box<dyn HostVault>,
         app_keys_vault: Box<dyn HostVault>,
+        hand_over_key_vault: Box<dyn HostVault>,
         app: ReceivingAppInfo,
     ) -> Result<Arc<Signer>, TakeOverError> {
         crate::sqlite_store::validate_store_dir(&store_dir)?;
-        let call = Receiving::receive(app, app_keys_vault)?;
+        let call = Receiving::receive(app, app_keys_vault, hand_over_key_vault)?;
         bind_receiving_sqlite(
             self.signer_env_factory(),
             store_dir,
@@ -499,11 +612,11 @@ impl SignerEnvironment {
         vault: Box<dyn HostVault>,
         store_dir: String,
         store_key_vault: Box<dyn HostVault>,
-        app_keys_vault: Box<dyn HostVault>,
+        hand_over_key_vault: Box<dyn HostVault>,
         identity: Vec<u8>,
     ) -> Result<Arc<Signer>, TakeOverError> {
         crate::sqlite_store::validate_store_dir(&store_dir)?;
-        let call = Receiving::resume(identity, app_keys_vault)?;
+        let call = Receiving::resume(identity, hand_over_key_vault)?;
         bind_receiving_sqlite(
             self.signer_env_factory(),
             store_dir,
@@ -517,27 +630,31 @@ impl SignerEnvironment {
 
 #[uniffi::export]
 impl Signer {
-    /// Hand the identity over to the app `to_app`, on the user's confirmation (Dispatch spec
-    /// 12.8, Dispatch wire 3.12): seal the records, the identity secret in them, to its
-    /// certified bundle key, and store the hand-over at the Dispatch. From then on this
-    /// install signs nothing for the identity but the abort or a take-back, and its status is
+    /// Hand the identity over to the app that signed `request`, on the user's confirmation
+    /// (Dispatch spec 12.8, Dispatch wire 3.12): seal the records, the identity secret in them,
+    /// to the one-time key the request names, and store the hand-over at the Dispatch.
+    /// `request` is the app request of the link the user opened, as
+    /// `AppReviewView::hand_over_request` gives it; an app that isn't listed is approved with
+    /// it first. From then on this install signs nothing for the identity but the abort or a take-back, and its status is
     /// `SignerStatus::HandingOver`; `resume` sends the hand-over again until the Dispatch
     /// answers, and finds when it has taken effect. The user's prompts are the host's.
     ///
-    /// Refused with `RefusalKind::ClosingOwed` while a reduction's closing delivery is owed,
+    /// Refused with `RefusalKind::NoHandOverAsked` for a request that names no `handover_key`,
+    /// and `AppRequest` for one that doesn't verify or whose keys aren't the ones the newest
+    /// version lists for the app; with `RefusalKind::ClosingOwed` while a reduction's closing delivery is owed,
     /// `RevocationOwed` while a revocation isn't delivered, `NotListed` when the newest
     /// version doesn't list the app, and `TargetNotCurrent` when the Dispatch doesn't show it
     /// current; then the Dispatch's failure, the hand-over kept and sent again by `resume`. A
     /// signer call: never awaited from inside a host callback of this signer (module docs).
     pub async fn hand_over_to(
         &self,
-        to_app: Vec<u8>,
+        request: SignedDocView,
         confirmation: UserConfirmation,
     ) -> Result<(), SignerFfiError> {
-        let to_app = app_id(&to_app)?;
+        let request = SignedDoc::from(request);
         let confirmed = UserConfirmed::from(confirmation);
         self.call(move |signer| {
-            Box::pin(async move { Ok(Box::pin(signer.hand_over_to(to_app, confirmed)).await?) })
+            Box::pin(async move { Ok(Box::pin(signer.hand_over_to(&request, confirmed)).await?) })
         })
         .await
     }
@@ -736,6 +853,18 @@ pub(crate) mod tests {
         (signer, store)
     }
 
+    /// The vault a new install filled with its one-time key, and the request with which the
+    /// joined app `index` asks for the hand-over to that key.
+    pub(crate) async fn asked(
+        service: &FixtureService,
+        index: u32,
+    ) -> (Arc<TestVault>, SignedDocView) {
+        let vault = TestVault::empty();
+        let key = new_hand_over_key(vault.boxed()).await.unwrap();
+        let request = service.joined_app_hand_over_request(index, key).unwrap();
+        (vault, request)
+    }
+
     fn refusal(failure: &SignerFfiError) -> RefusalKind {
         match failure {
             SignerFfiError::Refused { kind, .. } => *kind,
@@ -755,7 +884,8 @@ pub(crate) mod tests {
         let (service, _, old_vault) = world();
         let (old, _) = old_signer(&service, &old_vault, 1).await;
         let app_id = service.joined_app_ids()[0].clone();
-        old.hand_over_to(app_id.clone(), CONFIRMED).await.unwrap();
+        let (one_time, request) = asked(&service, 0).await;
+        old.hand_over_to(request, CONFIRMED).await.unwrap();
         assert_eq!(
             old.status().unwrap(),
             SignerStatus::HandingOver {
@@ -771,12 +901,14 @@ pub(crate) mod tests {
                 vault.boxed(),
                 store.boxed(),
                 TestVault::holding(app_keys(0)).boxed(),
+                one_time.boxed(),
                 service.joined_app_receiving(0).unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(new.status().unwrap(), SignerStatus::Signing);
         assert_eq!(vault.held(), Some(SEED.to_vec()));
+        assert_eq!(one_time.held(), None, "the one-time key is deleted");
         let first = new.identity_doc().await.unwrap().unwrap();
         assert_eq!(first.version, handed.version + 1);
 
@@ -810,9 +942,8 @@ pub(crate) mod tests {
         let app_id = service.joined_app_ids()[0].clone();
         let handed = old.identity_doc().await.unwrap().unwrap();
         service.lose_next_hand_over_answer();
-        old.hand_over_to(app_id.clone(), CONFIRMED)
-            .await
-            .unwrap_err();
+        let (one_time, request) = asked(&service, 0).await;
+        old.hand_over_to(request, CONFIRMED).await.unwrap_err();
         assert_eq!(
             old.status().unwrap(),
             SignerStatus::HandingOver {
@@ -846,6 +977,7 @@ pub(crate) mod tests {
                 vault.boxed(),
                 store.boxed(),
                 TestVault::holding(app_keys(0)).boxed(),
+                one_time.boxed(),
                 service.joined_app_receiving(0).unwrap(),
             )
             .await
@@ -857,8 +989,8 @@ pub(crate) mod tests {
     async fn test_take_over_interrupted_is_resumed_and_wins() {
         let (service, _, old_vault) = world();
         let (old, _) = old_signer(&service, &old_vault, 1).await;
-        let app_id = service.joined_app_ids()[0].clone();
-        old.hand_over_to(app_id, CONFIRMED).await.unwrap();
+        let (one_time, request) = asked(&service, 0).await;
+        old.hand_over_to(request, CONFIRMED).await.unwrap();
         let identity = old.identity().unwrap();
 
         let store = MemoryHost::default();
@@ -869,6 +1001,7 @@ pub(crate) mod tests {
                 vault.boxed(),
                 store.boxed(),
                 TestVault::holding(app_keys(0)).boxed(),
+                one_time.boxed(),
                 service.joined_app_receiving(0).unwrap(),
             )
             .await
@@ -885,7 +1018,7 @@ pub(crate) mod tests {
             .resume_take_over(
                 vault.boxed(),
                 store.boxed(),
-                TestVault::holding(app_keys(0)).boxed(),
+                one_time.boxed(),
                 identity.clone(),
             )
             .await
@@ -897,12 +1030,7 @@ pub(crate) mod tests {
 
         // Resumed again once it has won, it opens as `open_signer` would.
         let again = service
-            .resume_take_over(
-                vault.boxed(),
-                store.boxed(),
-                TestVault::holding(app_keys(0)).boxed(),
-                identity,
-            )
+            .resume_take_over(vault.boxed(), store.boxed(), one_time.boxed(), identity)
             .await
             .unwrap();
         assert_eq!(again.install_id().unwrap(), install);
@@ -916,8 +1044,8 @@ pub(crate) mod tests {
     async fn test_take_back_from_a_new_signer_lost_before_its_backup() {
         let (service, home, old_vault) = world();
         let (old, _) = old_signer(&service, &old_vault, 1).await;
-        let app_id = service.joined_app_ids()[0].clone();
-        old.hand_over_to(app_id, CONFIRMED).await.unwrap();
+        let (one_time, request) = asked(&service, 0).await;
+        old.hand_over_to(request, CONFIRMED).await.unwrap();
         // Nothing to take back while the new signer hasn't delivered.
         let early = old.take_back(CONFIRMED).await.unwrap_err();
         assert_eq!(refusal(&early), RefusalKind::NothingToTakeBack);
@@ -928,6 +1056,7 @@ pub(crate) mod tests {
                 TestVault::empty().boxed(),
                 MemoryHost::default().boxed(),
                 TestVault::holding(app_keys(0)).boxed(),
+                one_time.boxed(),
                 service.joined_app_receiving(0).unwrap(),
             )
             .await
@@ -951,9 +1080,8 @@ pub(crate) mod tests {
     async fn test_take_over_app_key_failures_touch_nothing() {
         let (service, _, old_vault) = world();
         let (old, _) = old_signer(&service, &old_vault, 2).await;
-        let app_id = service.joined_app_ids()[0].clone();
-        old.hand_over_to(app_id, CONFIRMED).await.unwrap();
-        let identity = old.identity().unwrap();
+        let (one_time, request) = asked(&service, 0).await;
+        old.hand_over_to(request, CONFIRMED).await.unwrap();
         let mut short = app_keys(0);
         short.pop();
         let mut stale_bundle = app_keys(0);
@@ -971,6 +1099,7 @@ pub(crate) mod tests {
             (TestVault::holding(stale_bundle), KeyFailure::Mismatch),
             (TestVault::holding(stale_signing), KeyFailure::Mismatch),
         ];
+        let mut shown = String::new();
         for (app_keys_vault, expected) in cases {
             let store = MemoryHost::default();
             let vault = TestVault::empty();
@@ -979,10 +1108,12 @@ pub(crate) mod tests {
                     vault.boxed(),
                     store.boxed(),
                     app_keys_vault.boxed(),
+                    one_time.boxed(),
                     service.joined_app_receiving(0).unwrap(),
                 )
                 .await
                 .unwrap_err();
+            shown.push_str(&format!("{failure:?} {failure}"));
             match failure {
                 TakeOverError::AppKeys { kind } => assert_eq!(kind, expected),
                 other => panic!("not an app-key failure: {other:?}"),
@@ -990,26 +1121,9 @@ pub(crate) mod tests {
             assert_eq!(store.state().calls, 0, "the store wasn't touched");
             assert_eq!(vault.held(), None);
         }
-        // Resuming reads the keys first too.
-        let store = MemoryHost::default();
-        let failure = service
-            .resume_take_over(
-                TestVault::empty().boxed(),
-                store.boxed(),
-                TestVault::failing().boxed(),
-                identity,
-            )
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            failure,
-            TakeOverError::AppKeys {
-                kind: KeyFailure::Vault
-            }
-        ));
-        assert_eq!(store.state().calls, 0);
+        // Only `load` was called on the one-time key's vault, if at all: nothing deleted it.
+        assert!(one_time.held().is_some());
         // No description shows the keys.
-        let shown = format!("{failure:?} {failure}");
         assert!(!shown.contains("10, 10") && !shown.contains("0a0a"));
     }
 
@@ -1058,9 +1172,10 @@ pub(crate) mod tests {
         let wait = std::time::Duration::from_secs(10);
         let (service, _, old_vault) = world();
         let (old, _) = old_signer(&service, &old_vault, 1).await;
-        let app_id = service.joined_app_ids()[0].clone();
-        old.hand_over_to(app_id, CONFIRMED).await.unwrap();
+        let (one_time, request) = asked(&service, 0).await;
+        old.hand_over_to(request, CONFIRMED).await.unwrap();
         let (app_keys_vault, entered, release) = HeldVault::new();
+        let held_key = one_time.clone();
         let store = MemoryHost::default();
         let vault = TestVault::empty();
         let receiving = {
@@ -1068,7 +1183,13 @@ pub(crate) mod tests {
             let app = service.joined_app_receiving(0).unwrap();
             tokio::spawn(async move {
                 service
-                    .receive_hand_over(vault.boxed(), store.boxed(), Box::new(app_keys_vault), app)
+                    .receive_hand_over(
+                        vault.boxed(),
+                        store.boxed(),
+                        Box::new(app_keys_vault),
+                        held_key.boxed(),
+                        app,
+                    )
                     .await
             })
         };
@@ -1114,6 +1235,7 @@ pub(crate) mod tests {
         let (service, _, old_vault) = world();
         let (old, _) = old_signer(&service, &old_vault, 1).await;
         let identity = old.identity().unwrap();
+        let (one_time, _) = asked(&service, 0).await;
         let good = service.joined_app_receiving(0).unwrap();
         let mut bad_identity = good.clone();
         bad_identity.identity.pop();
@@ -1128,6 +1250,7 @@ pub(crate) mod tests {
                     TestVault::empty().boxed(),
                     store.boxed(),
                     TestVault::holding(app_keys(0)).boxed(),
+                    one_time.boxed(),
                     app,
                 )
                 .await
@@ -1140,25 +1263,130 @@ pub(crate) mod tests {
             ));
             assert_eq!(store.state().calls, 0);
         }
-        // No hand-over in progress: no records to resume, and a hand-over to an app the
-        // identity doesn't list is refused.
+        // No hand-over in progress: no records to resume.
         let failure = service
             .resume_take_over(
                 TestVault::empty().boxed(),
                 MemoryHost::default().boxed(),
-                TestVault::holding(app_keys(0)).boxed(),
+                one_time.boxed(),
                 identity,
             )
             .await
             .unwrap_err();
         assert_eq!(take_over_refusal(failure), RefusalKind::NotSetUp);
-        let unlisted = old.hand_over_to(vec![9; 16], CONFIRMED).await.unwrap_err();
-        assert_eq!(refusal(&unlisted), RefusalKind::NotListed);
-        assert!(matches!(
-            old.hand_over_to(vec![9; 15], CONFIRMED).await.unwrap_err(),
-            SignerFfiError::InvalidInput { .. }
-        ));
         assert_eq!(old.status().unwrap(), SignerStatus::Signing);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_hand_over_refuses_a_request_that_asks_for_none_or_isnt_the_apps() {
+        let (service, _, old_vault) = world();
+        let (old, _) = old_signer(&service, &old_vault, 1).await;
+        let (_, good) = asked(&service, 0).await;
+        // An app of the fixture's that never joined.
+        let (_, unlisted) = asked(&service, 5).await;
+        let mut changed = good.clone();
+        changed.body = unlisted.body.clone();
+        // Any other app request asks for no hand-over.
+        let plain = crate::fixture_sample_app_request(false).unwrap().request;
+        for (request, expected) in [
+            (plain, RefusalKind::NoHandOverAsked),
+            (unlisted, RefusalKind::NotListed),
+            (changed, RefusalKind::AppRequest),
+        ] {
+            let failure = old.hand_over_to(request, CONFIRMED).await.unwrap_err();
+            assert_eq!(refusal(&failure), expected);
+            assert_eq!(old.status().unwrap(), SignerStatus::Signing);
+        }
+        old.hand_over_to(good, CONFIRMED).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_new_hand_over_key_replaces_only_a_key_of_its_own() {
+        let vault = TestVault::empty();
+        let first = new_hand_over_key(vault.boxed()).await.unwrap();
+        let held = vault.held().unwrap();
+        assert_eq!(u64::try_from(held.len()).unwrap(), HAND_OVER_KEY_BYTES);
+        assert_eq!(held[32..], first, "the public key follows the secret");
+        let second = new_hand_over_key(vault.boxed()).await.unwrap();
+        assert_ne!(first, second);
+        assert_eq!(vault.held().unwrap()[32..], second);
+
+        // The identity's vault, the app's keys and a key cut short, passed by mistake, keep
+        // what they hold.
+        let mut short = vault.held().unwrap();
+        short.pop();
+        for held in [SEED.to_vec(), app_keys(0), short] {
+            let other = TestVault::holding(held.clone());
+            let failure = new_hand_over_key(other.boxed()).await.unwrap_err();
+            assert!(matches!(
+                failure,
+                SignerFfiError::HandOverKey {
+                    kind: KeyFailure::Vault
+                }
+            ));
+            assert_eq!(other.held(), Some(held));
+        }
+        let failure = new_hand_over_key(TestVault::failing().boxed())
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            failure,
+            SignerFfiError::HandOverKey {
+                kind: KeyFailure::Vault
+            }
+        ));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_take_over_without_its_one_time_key_starts_again() {
+        let (service, _, old_vault) = world();
+        let (old, _) = old_signer(&service, &old_vault, 1).await;
+        let (_lost, request) = asked(&service, 0).await;
+        old.hand_over_to(request, CONFIRMED).await.unwrap();
+
+        // A device restored from a backup has the app's keys, never the one-time key: nothing
+        // opens the hand-over.
+        let store = MemoryHost::default();
+        let vault = TestVault::empty();
+        let restored = TestVault::empty();
+        let failure = service
+            .receive_hand_over(
+                vault.boxed(),
+                store.boxed(),
+                TestVault::holding(app_keys(0)).boxed(),
+                restored.boxed(),
+                service.joined_app_receiving(0).unwrap(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            failure,
+            TakeOverError::Failed {
+                error: SignerFfiError::HandOverKey {
+                    kind: KeyFailure::Missing
+                }
+            }
+        ));
+        assert_eq!(vault.held(), None);
+
+        // The user aborts, and the new install asks again with a key of its own.
+        old.abort_hand_over(CONFIRMED).await.unwrap();
+        let key = new_hand_over_key(restored.boxed()).await.unwrap();
+        let request = service.joined_app_hand_over_request(0, key).unwrap();
+        old.hand_over_to(request, CONFIRMED).await.unwrap();
+        let new = service
+            .receive_hand_over(
+                vault.boxed(),
+                store.boxed(),
+                TestVault::holding(app_keys(0)).boxed(),
+                restored.boxed(),
+                service.joined_app_receiving(0).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(new.status().unwrap(), SignerStatus::Signing);
+        assert_eq!(vault.held(), Some(SEED.to_vec()));
+        assert_eq!(restored.held(), None, "the one-time key is deleted");
     }
 
     #[test]
@@ -1177,5 +1405,24 @@ pub(crate) mod tests {
             keys.app_id_bytes(),
             AppKeys::from_secrets([10; 32], [50; 32]).app_id_bytes()
         );
+    }
+
+    #[test]
+    fn test_hand_over_key_from_takes_only_a_secret_and_its_public_key() {
+        let key = HandoverKey::from_secret([7; 32]);
+        let bytes = HandOverVault::bytes(&key);
+        let read = hand_over_key_from(bytes.clone()).unwrap();
+        assert_eq!(read.secret(), key.secret());
+
+        let (secret, public) = bytes.split_at(32);
+        for other in [
+            vec![],
+            secret.to_vec(),
+            [secret, &public[..31]].concat(),
+            [secret, public, &[0]].concat(),
+            app_keys(0),
+        ] {
+            assert!(hand_over_key_from(other).is_err());
+        }
     }
 }

@@ -10,14 +10,14 @@ mod vector_protocol;
 
 use std::sync::{Arc, Mutex};
 
-use common::{TestHomeserver, Vault};
+use common::{OneTimeVault, TestHomeserver, Vault};
 use pubky_dispatch_client::client::{Credentials, DispatchClient};
 use pubky_dispatch_client::clock::TestClock;
 use pubky_dispatch_client::store::{MemoryStore, StoreHandle};
 use pubky_dispatch_client::testing::{Fault, ScriptedDispatch};
 use pubky_dispatch_client::transport::MockTransport;
 use pubky_dispatch_core::enc::{b64, unb64};
-use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+use pubky_dispatch_core::keys::{AppKeys, HandoverKey, IdentityKey};
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
     AppCert, BACKUP_KIND, Enrollment, EnrollmentBody, EnrollmentIntent, HANDOVER_KIND, IdentityDoc,
@@ -269,6 +269,13 @@ impl Alice {
     }
 }
 
+/// The phone's vault of the one-time key its `documents.json` `handover_request` names.
+fn phone_one_time_vault() -> Arc<OneTimeVault> {
+    let request = &load("documents.json")["handover_request"];
+    let secret = hex32(text(request, "handover_key_secret_hex"));
+    OneTimeVault::holding(HandoverKey::from_secret(secret))
+}
+
 fn empty_vault() -> Arc<Vault> {
     Arc::new(Vault(Mutex::new(None)))
 }
@@ -428,9 +435,14 @@ async fn test_vectors_new_signer_takes_over_from_the_vectors_handover() {
     alice.store_handover(None);
     let vault = empty_vault();
     let store = Arc::new(MemoryStore::new());
-    let signer = Signer::receive_hand_over(alice.env(store), &alice.phone(), vault.clone())
-        .await
-        .unwrap();
+    let signer = Signer::receive_hand_over(
+        alice.env(store),
+        &alice.phone(),
+        phone_one_time_vault(),
+        vault.clone(),
+    )
+    .await
+    .unwrap();
     let install = signer.install_id();
     assert_eq!(signer.status(), SignerStatus::Signing);
 
@@ -472,10 +484,14 @@ async fn test_vectors_new_signer_refuses_the_vectors_rejections() {
         alice.store_handover(Some(&case["handover"]));
         let vault = empty_vault();
         let store = Arc::new(MemoryStore::new());
-        let error =
-            Signer::receive_hand_over(alice.env(store.clone()), &alice.phone(), vault.clone())
-                .await
-                .unwrap_err();
+        let error = Signer::receive_hand_over(
+            alice.env(store.clone()),
+            &alice.phone(),
+            phone_one_time_vault(),
+            vault.clone(),
+        )
+        .await
+        .unwrap_err();
         let SignerError::InvalidData(core) = &error else {
             panic!("{name}: {error:?}");
         };
@@ -510,15 +526,19 @@ async fn test_vectors_take_over_answered_with_the_vectors_abort_is_cancelled() {
         path: "/identity".into(),
         after: 0,
     });
-    Signer::receive_hand_over(alice.env(store.clone()), &alice.phone(), vault.clone())
-        .await
-        .unwrap_err();
+    Signer::receive_hand_over(
+        alice.env(store.clone()),
+        &alice.phone(),
+        phone_one_time_vault(),
+        vault.clone(),
+    )
+    .await
+    .unwrap_err();
     alice.dispatch.deliver_identity(&alice.doc(ABORT)).unwrap();
-    let phone = alice.phone();
     let lost = Signer::resume_take_over(
         alice.env(store.clone()),
         alice.key.public(),
-        &phone.keys,
+        phone_one_time_vault(),
         vault.clone(),
     )
     .await

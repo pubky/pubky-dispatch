@@ -19,10 +19,10 @@ use pubky_dispatch_client::testing::{
 use pubky_dispatch_client::transport::{BoxFuture, FirstSend, Request, Response, Transport};
 use pubky_dispatch_core::enc::zbase32_encode;
 use pubky_dispatch_core::http::header;
-use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+use pubky_dispatch_core::keys::{AppKeys, HandoverKey, IdentityKey};
 use pubky_dispatch_signer::{
-    AddOutcome, Homeserver, IdentityKeyring, IdentitySecret, Protocols, SecretVault, SignerEnv,
-    VaultError,
+    AddOutcome, HandoverKeyVault, Homeserver, IdentityKeyring, IdentitySecret, Protocols,
+    SecretVault, SignerEnv, VaultError,
 };
 use serde_json::Value;
 
@@ -706,6 +706,11 @@ impl World {
         Arc::new(MemoryVault(Mutex::new(None)))
     }
 
+    /// An empty vault of a one-time key, as on an install about to ask for a hand-over.
+    pub fn empty_handover_vault(&self) -> Arc<dyn HandoverKeyVault> {
+        Arc::new(MemoryHandoverVault(Mutex::new(None)))
+    }
+
     /// The environment of an app on `store`: this world's transport, clock and Homeservers,
     /// which it reads, and writes its record to when it publishes one.
     pub fn app_env(&self, store: Arc<dyn StateStore>) -> AppEnv {
@@ -1026,6 +1031,28 @@ impl SecretVault for MemoryVault {
     fn delete(&self, expected: &IdentitySecret) -> Result<(), VaultError> {
         let mut held = lock(&self.0);
         if held.as_ref() == Some(expected.as_bytes()) {
+            *held = None;
+        }
+        Ok(())
+    }
+}
+
+/// A vault of a one-time hand-over key in memory.
+struct MemoryHandoverVault(Mutex<Option<HandoverKey>>);
+
+impl HandoverKeyVault for MemoryHandoverVault {
+    fn load(&self) -> Result<Option<HandoverKey>, VaultError> {
+        Ok(lock(&self.0).clone())
+    }
+
+    fn replace(&self, key: &HandoverKey) -> Result<(), VaultError> {
+        *lock(&self.0) = Some(key.clone());
+        Ok(())
+    }
+
+    fn delete(&self, expected: &HandoverKey) -> Result<(), VaultError> {
+        let mut held = lock(&self.0);
+        if held.as_ref().map(HandoverKey::secret) == Some(expected.secret()) {
             *held = None;
         }
         Ok(())

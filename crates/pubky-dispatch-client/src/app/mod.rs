@@ -74,6 +74,7 @@ mod writer_certs;
 
 mod admission;
 mod batch;
+mod calls;
 mod claims;
 mod context;
 mod directory;
@@ -84,6 +85,7 @@ mod send;
 #[cfg(test)]
 mod tests;
 
+pub use calls::{WaitingCall, WaitingCalls};
 pub use chain::{HELD_MARKS, STUBS_KEPT_FOR_MS};
 pub use display::{DisplayRead, DisplayReceipt};
 pub use error::{Alarm, AppError, KeptAhead, Refusal, WontDeliver};
@@ -105,7 +107,9 @@ pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordEx
 pub use parked::{ParkedMessage, ParkedSummary};
 pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
-pub use peer::{PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, drive_peers};
+pub use peer::{
+    FileRead, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, drive_peers,
+};
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
     FeedPosition, LOCAL_WRITE_OVERHEAD_BYTES, LocalWrite, MAX_CLAIM_READS, MAX_LOSS_REPLY_PEERS,
@@ -150,8 +154,8 @@ pub use claims::{
 };
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{
-    DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, IdentityLookup, Initiator,
-    LookedUpRecipient, MayAct, PEER_DELIVERY_MS, PeerIdentity,
+    DispatchAnswer, DispatchCopy, HomeserverCopy, IdentityLookup, Initiator, LookedUpRecipient,
+    MayAct, PEER_DELIVERY_MS, PeerIdentity,
 };
 pub use records::{
     Collection, CollectionListed, CurrentCollection, FlaggedWrite, KeptOp, KeptReason,
@@ -167,6 +171,7 @@ pub use send::{
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
@@ -267,16 +272,31 @@ pub const DEFAULT_CALL_BUDGET_MS: u64 = 20_000;
 /// The time budget of one bounded call ([`AppConfig::call_budget_ms`]): when it began, by
 /// the app's clock. Passed down to the loops of the call, so a call made inside another
 /// keeps its own and a dropped call leaves nothing behind.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct CallBudget {
     began_ms: u64,
     budget_ms: u64,
+    /// The calls one of which spends the budget by waiting: of a read alone
+    /// ([`App::receive_until_called`]).
+    calls: Option<WaitingCalls>,
+    /// Whether one did, so that something was left for it.
+    gave_way: AtomicBool,
 }
 
 impl CallBudget {
-    /// Whether the call has spent its budget at `now_ms`: it starts no further request.
+    /// Whether the call has spent its budget at `now_ms`: it starts no further request. Asked
+    /// only with something left to do.
     pub(crate) fn spent(&self, now_ms: u64) -> bool {
+        if self.calls.as_ref().is_some_and(WaitingCalls::any) {
+            self.gave_way.store(true, Ordering::Relaxed);
+            return true;
+        }
         now_ms.saturating_sub(self.began_ms) >= self.budget_ms
+    }
+
+    /// Whether the call left something because another one waited.
+    pub(crate) fn gave_way(&self) -> bool {
+        self.gave_way.load(Ordering::Relaxed)
     }
 
     /// Don't count `ms` of the time since the call began.
@@ -438,8 +458,9 @@ impl std::fmt::Debug for DeviceKeys {
 }
 
 /// An app's backup (Dispatch spec 12.4), as the app's own backup scheme stores it, encrypted
-/// under a key the app or its user holds. It holds the signing key: apps should keep it out
-/// of routine backups or encrypt it apart (Dispatch spec 12.4). Its `Debug` shows no key.
+/// under a key the app or its user holds. It holds the signing key, so whoever opens it can act
+/// as the app until the app is revoked: the app keeps the key that opens it apart from it
+/// (Dispatch spec 12.4). Its `Debug` shows no key.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AppBackup {
     #[serde(deserialize_with = "AppBackup::read_version")]
@@ -1017,7 +1038,8 @@ pub struct App {
     failed_reads: directory::FailedReads,
     /// The requests to other people's servers, and who waits for one (`peer.rs`). In memory
     /// only.
-    peer_requests: peer::PeerRequests,
+    /// On the heap: every caller that holds the app by value has its size on the stack.
+    peer_requests: Box<peer::PeerRequests>,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
     /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
@@ -1034,8 +1056,8 @@ pub struct App {
     /// [`AppEvent::HeldCursorAhead`], so a report isn't told again at every page; cleared by
     /// a page that isn't ahead. In memory only.
     held_ahead_told: Option<(u64, u64)>,
-    /// The read under way made a listing before handing any item: it covers a gap ahead its
-    /// first page shows (`feed.rs`). In memory only.
+    /// The read under way made a listing before handing any item, or before any of the page
+    /// it reads next: it covers a gap ahead that page shows (`feed.rs`). In memory only.
     listed_before_items: bool,
     /// Whether a protocol's listing waits for a scope key while the read under way goes on
     /// for the others, as its listing step left it. In memory only.
@@ -1043,7 +1065,8 @@ pub struct App {
     /// Whether the read under way made its listing for every protocol. In memory only.
     listed_every: bool,
     /// The lowest position a page of that listing was read at, in this read or an earlier
-    /// one, `None` when it asked for no page (`records::ListProgress`). In memory only.
+    /// one, 0 if the app held a record as it began, `None` when it asked for no page
+    /// (`records::ListProgress`). In memory only.
     listed_since: Option<(u64, u64)>,
     /// Whether the last listing step found no own app record in the directory that verifies,
     /// but one that doesn't (`records/page_reader.rs`). In memory only.
@@ -1435,7 +1458,7 @@ impl App {
                 refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
-                peer_requests: peer::PeerRequests::default(),
+                peer_requests: Box::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -1558,10 +1581,8 @@ impl App {
                 (view, 0)
             }
         };
-        view.observe_head(head)?;
-        if let Some(time) = self.client.last_server_time() {
-            view.note_held(head.seq, time);
-        }
+        let proofs = first.map_or(&[][..], std::slice::from_ref);
+        view.observe_answer(head, proofs, self.client.last_server_time())?;
         view.write_all(tx)?;
         self.state.chain = Some(view);
         self.state.cursor = Cursor {
@@ -1657,7 +1678,7 @@ impl App {
                 refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
-                peer_requests: peer::PeerRequests::default(),
+                peer_requests: Box::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -3679,7 +3700,7 @@ impl App {
                 refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
-                peer_requests: peer::PeerRequests::default(),
+                peer_requests: Box::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -5644,6 +5665,8 @@ impl App {
         CallBudget {
             began_ms: self.now(),
             budget_ms: self.config.call_budget_ms,
+            calls: None,
+            gave_way: AtomicBool::new(false),
         }
     }
 
@@ -5980,19 +6003,14 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return Ok(());
         };
-        chain.observe_head(head).map_err(|error| match error {
-            AppError::Alarm(alarm) => alarm,
-            other => Alarm::Rollback {
-                reason: other.to_string(),
-            },
-        })?;
-        if let Some(time) = time {
-            chain.note_held(head.seq, time);
-            for proof in proofs {
-                chain.note_held(proof.envelope().seq, time);
-            }
-        }
-        Ok(())
+        chain
+            .observe_answer(head, proofs, time)
+            .map_err(|error| match error {
+                AppError::Alarm(alarm) => alarm,
+                other => Alarm::Rollback {
+                    reason: other.to_string(),
+                },
+            })
     }
 
     /// The batch's operations, signed for the generation the app follows, with the

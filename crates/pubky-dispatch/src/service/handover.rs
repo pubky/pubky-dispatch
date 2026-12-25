@@ -1,9 +1,10 @@
 //! `PUT` and `GET /v1/{id}/handover` (Dispatch wire 7.4.17): the signer stores a hand-over
 //! for a current app of the identity, and that app fetches it.
 //!
-//! The hand-over holds the identity secret, sealed to the target's certified bundle key
-//! (3.12). The service never opens it: it checks the envelopes' form, their one recipient
-//! and the identity key's signature, then keeps the body as received, one per account. Only
+//! The hand-over holds the identity secret, sealed to a one-time key the target made for it
+//! (3.12). The service never opens it: it checks the envelopes' form, that they all have one
+//! recipient, the same and never the target's certified bundle key, and the identity key's
+//! signature, then keeps the body as received, one per account. Only
 //! the target and the signer read it back; any other own app gets the `404` of a call when
 //! none is held, so it learns nothing of a hand-over to another. The stored hand-over goes
 //! when the account takes the next `identity.json` version (`identity::chain_delivery`),
@@ -90,9 +91,10 @@ impl Service {
     ///
     /// # Errors
     ///
-    /// `400` for a body that doesn't read, an envelope out of form or not for the target's
-    /// certified bundle key alone, or a signature that doesn't verify; `409 conflict` when
-    /// the target isn't a current app; `503` for a store failure.
+    /// `400` for a body that doesn't read, an envelope out of form, envelopes that don't all
+    /// have one recipient, the same and other than the target's certified bundle key, or a
+    /// signature that doesn't verify; `409 conflict` when the target isn't a current app;
+    /// `503` for a store failure.
     pub(super) async fn put_handover(
         &self,
         txn: &mut AccountTxn,

@@ -131,7 +131,7 @@ pub(super) struct Setup {
     shop: [u8; 16],
     gate: Arc<Gate>,
     pub(super) router: Arc<Router>,
-    protocol: Arc<ItemsProtocol>,
+    pub(super) protocol: Arc<ItemsProtocol>,
 }
 
 impl Setup {
@@ -172,7 +172,7 @@ impl Setup {
         }
     }
 
-    async fn join_on(&self, name: &str, store: Arc<dyn StateStore>) -> App {
+    pub(super) async fn join_on(&self, name: &str, store: Arc<dyn StateStore>) -> App {
         let app = AppSpec::new(&["sample-a"]).with_permissions(&Permission::ALL);
         let request = self.w.signer.approve(&app_keys(name), &app).unwrap();
         let env = self
@@ -194,12 +194,12 @@ impl Setup {
         assert!(app.state.cursor.deferred_since_ms.is_none());
     }
 
-    async fn join(&self, name: &str) -> App {
+    pub(super) async fn join(&self, name: &str) -> App {
         self.join_on(name, Arc::new(MemoryStore::new())).await
     }
 
     /// A note from bob's shop to `to`.
-    fn note(&self, to: [u8; 16]) -> u64 {
+    pub(super) fn note(&self, to: [u8; 16]) -> u64 {
         self.peer
             .send_to(
                 &self.w.dispatch,
@@ -903,13 +903,15 @@ async fn test_send_kept_batches_keeps_one_that_gets_no_answer() {
 
 #[tokio::test]
 async fn test_receive_lists_within_its_page_budget_and_goes_on_at_the_next_read() {
-    // A `missed` item owes a listing; with one record a page, ten records take ten pages.
-    // The first read lists four after the item and stops there; the next lists four more
-    // before the feed, and hands nothing over either; the third lists the last two and
-    // only then takes the entry after the item.
+    // A `missed` item owes a listing; with one record a page, each record takes a page.
+    // The first read lists as many as its page budget after the item and stops there; the
+    // next lists as many more before the feed, and hands nothing over either; the third
+    // lists the last two and only then takes the entry after the item.
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
-    for n in 0..10 {
+    let budget = LISTING_PAGES_PER_READ as usize;
+    let records = 2 * budget + 2;
+    for n in 0..records {
         let target = RecordTarget::new(items(), format!("n{n}").as_bytes());
         app.put_record(&target, &value(&["a"]), vec![])
             .await
@@ -927,7 +929,6 @@ async fn test_receive_lists_within_its_page_budget_and_goes_on_at_the_next_read(
             .count()
     };
     let before = pages();
-    let budget = LISTING_PAGES_PER_READ as usize;
     for read in 1..=2 {
         let report = app.receive_known(None).await.unwrap();
         assert!(report.more, "read {read}");
@@ -937,7 +938,7 @@ async fn test_receive_lists_within_its_page_budget_and_goes_on_at_the_next_read(
     }
     let report = app.receive_known(None).await.unwrap();
     assert!(!report.more);
-    assert_eq!(pages() - before, 10, "the listing goes on, not again");
+    assert_eq!(pages() - before, records, "the listing goes on, not again");
     assert!(!app.listing_owed().await.unwrap());
     assert_eq!(received(&report.events), vec![note]);
 }
@@ -1381,7 +1382,9 @@ async fn test_receive_goes_on_with_a_listing_across_a_restart() {
         .join_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
         .await;
     let id = app.app_id();
-    for n in 0..10 {
+    let budget = LISTING_PAGES_PER_READ as usize;
+    let records = 2 * budget + 2;
+    for n in 0..records {
         let target = RecordTarget::new(items(), format!("n{n}").as_bytes());
         app.put_record(&target, &value(&["a"]), vec![])
             .await
@@ -1400,7 +1403,7 @@ async fn test_receive_goes_on_with_a_listing_across_a_restart() {
     };
     let before = pages();
     assert!(app.receive_known(None).await.unwrap().more);
-    assert_eq!(pages() - before, 4);
+    assert_eq!(pages() - before, budget);
     drop(app);
     let env =
         s.w.signer
@@ -1411,7 +1414,7 @@ async fn test_receive_goes_on_with_a_listing_across_a_restart() {
     assert!(app.receive_known(None).await.unwrap().more);
     let report = app.receive_known(None).await.unwrap();
     assert!(!report.more);
-    assert_eq!(pages() - before, 10, "the listing goes on, not again");
+    assert_eq!(pages() - before, records, "the listing goes on, not again");
     assert_eq!(received(&report.events), vec![note]);
 }
 

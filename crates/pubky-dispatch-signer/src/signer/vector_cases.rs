@@ -24,7 +24,7 @@ use pubky_dispatch_core::enc::{app_id_decode, unb64, unb64_array};
 use pubky_dispatch_core::http::{
     self, BodyField, ReceivedHeaders, ReceivedRequest, RequestHeaders, RequestTarget, ResponseParts,
 };
-use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+use pubky_dispatch_core::keys::{AppKeys, HandoverKey, IdentityKey};
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
     ACCOUNT_OBSERVATION_VALIDITY_MS, AccountAssociation, AccountObservationBody, AppCert,
@@ -40,6 +40,7 @@ use serde_json::Value;
 use super::{AbortOutcome, CertChange, Signer, SignerEnv, UserConfirmed};
 use crate::alert::Alert;
 use crate::error::{Refusal, SignerError, SizedBody};
+use crate::handover_key::tests::MemoryHandoverVault;
 use crate::homeserver::Homeserver;
 use crate::key::{AddOutcome, IdentityKeyring, IdentitySecret, SecretVault, VaultError};
 use crate::protocol::{Protocol, Protocols, ScopeDef};
@@ -572,6 +573,27 @@ fn app_keys(keys: &Value, name: &str) -> AppKeys {
     )
 }
 
+/// The phone's request for the hand-over, `documents.json`'s.
+fn phone_request() -> SignedDoc {
+    let file = load("documents.json");
+    let entry = named(
+        &file["documents"],
+        "phone app request, asking for a hand-over",
+    );
+    serde_json::from_value(entry["signed"].clone()).unwrap()
+}
+
+/// The one-time key that request names.
+fn phone_one_time_key() -> HandoverKey {
+    let request = &load("documents.json")["handover_request"];
+    HandoverKey::from_secret(hex32(text(request, "handover_key_secret_hex")))
+}
+
+/// The phone's vault of that key.
+fn phone_one_time_vault() -> Arc<MemoryHandoverVault> {
+    Arc::new(MemoryHandoverVault::holding(&phone_one_time_key()))
+}
+
 /// `signer_handover`'s records with `doc` in place of version 3, and `prev`, as a backup's
 /// plaintext in JSON bytes: its own `kind` and no `identity_secret` (Dispatch wire 3.13).
 fn records_with(plaintext: &[u8], doc: &SignedDoc, prev: [u8; 32]) -> Vec<u8> {
@@ -599,13 +621,13 @@ fn records_with(plaintext: &[u8], doc: &SignedDoc, prev: [u8; 32]) -> Vec<u8> {
 }
 
 /// `envelopes.json` `signer_handover` (Dispatch wire 3.12): the hand-over alice's signer stores
-/// for her phone holds exactly the vector's records, and opens only with the phone's bundle
-/// secret; its `PUT /handover` body has `http.json`'s members.
+/// for her phone, asked with `documents.json`'s request, holds exactly the vector's records, and
+/// opens only with the one-time key; its `PUT /handover` body has `http.json`'s members.
 #[tokio::test]
 async fn test_vectors_old_signer_hands_over_the_vectors_records() {
     let mut old = old_signer().await;
     old.signer
-        .hand_over_to(old.phone, UserConfirmed::shown_and_confirmed())
+        .hand_over_to(&phone_request(), UserConfirmed::shown_and_confirmed())
         .await
         .unwrap();
     let (target, body) = old.dispatch.stored_handover_body().unwrap();
@@ -621,13 +643,9 @@ async fn test_vectors_old_signer_hands_over_the_vectors_records() {
     assert_eq!(body["app_id"], vector["app_id"]);
     let handover: SignerHandover = serde_json::from_value(body["handover"].clone()).unwrap();
     let keys = load("keys.json");
-    let phone = named(&keys["apps"], "phone");
+    let one_time = phone_one_time_key();
     let records = handover
-        .open(
-            &old.key.public(),
-            &old.phone,
-            &hex32(text(phone, "bundle_secret_hex")),
-        )
+        .open(&old.key.public(), &old.phone, &one_time)
         .unwrap();
     assert!(
         *records.to_json().unwrap() == *old.plaintext,
@@ -639,7 +657,17 @@ async fn test_vectors_old_signer_hands_over_the_vectors_records() {
             .open(
                 &old.key.public(),
                 &app_id_decode(text(wallet, "app_id")).unwrap(),
-                &hex32(text(wallet, "bundle_secret_hex")),
+                &one_time,
+            )
+            .is_err()
+    );
+    let bundle_secret = hex32(text(named(&keys["apps"], "phone"), "bundle_secret_hex"));
+    assert!(
+        handover
+            .open(
+                &old.key.public(),
+                &old.phone,
+                &HandoverKey::from_secret(bundle_secret),
             )
             .is_err()
     );
@@ -653,7 +681,7 @@ async fn test_vectors_old_signer_hands_over_the_vectors_records() {
 async fn test_vectors_old_signer_abort_is_the_vectors_version_5() {
     let mut old = old_signer().await;
     old.signer
-        .hand_over_to(old.phone, UserConfirmed::shown_and_confirmed())
+        .hand_over_to(&phone_request(), UserConfirmed::shown_and_confirmed())
         .await
         .unwrap();
     let outcome = old
@@ -1215,7 +1243,7 @@ async fn test_vectors_new_signer_is_told_of_a_large_identity_at_its_take_over() 
     let mut old = old_signer().await;
     with_renewed(&mut old, 1_200, Some(VECTOR_START_MS)).await;
     old.signer
-        .hand_over_to(old.phone, UserConfirmed::shown_and_confirmed())
+        .hand_over_to(&phone_request(), UserConfirmed::shown_and_confirmed())
         .await
         .unwrap();
     let keys = load("keys.json");
@@ -1234,9 +1262,14 @@ async fn test_vectors_new_signer_is_told_of_a_large_identity_at_its_take_over() 
         homeserver: old.homeserver.clone(),
         protocols: Protocols::new(vec![Arc::new(VectorScopes::new())]).unwrap(),
     };
-    let new = Signer::receive_hand_over(env, &phone, Arc::new(Vault(Mutex::new(None))))
-        .await
-        .unwrap();
+    let new = Signer::receive_hand_over(
+        env,
+        &phone,
+        phone_one_time_vault(),
+        Arc::new(Vault(Mutex::new(None))),
+    )
+    .await
+    .unwrap();
     assert!(near_limit(&new));
 }
 
@@ -1779,7 +1812,7 @@ async fn test_vectors_new_signer_takes_over_at_the_edge_after_a_revocation_at_th
     let wallet = app_keys(&keys, "wallet").app_id_bytes();
     old.dispatch.revoke(wallet).unwrap();
     old.signer
-        .hand_over_to(old.phone, UserConfirmed::shown_and_confirmed())
+        .hand_over_to(&phone_request(), UserConfirmed::shown_and_confirmed())
         .await
         .unwrap();
     let alice = old.key.public();
@@ -1797,9 +1830,14 @@ async fn test_vectors_new_signer_takes_over_at_the_edge_after_a_revocation_at_th
         homeserver: old.homeserver.clone(),
         protocols: Protocols::new(vec![Arc::new(VectorScopes::new())]).unwrap(),
     };
-    let new = Signer::receive_hand_over(env, &phone, Arc::new(Vault(Mutex::new(None))))
-        .await
-        .unwrap();
+    let new = Signer::receive_hand_over(
+        env,
+        &phone,
+        phone_one_time_vault(),
+        Arc::new(Vault(Mutex::new(None))),
+    )
+    .await
+    .unwrap();
     assert!(new.state.tombstones.contains(&wallet));
     let taken = new.identity_doc().unwrap().unwrap();
     assert_eq!(old.dispatch.identity_doc().unwrap().hash(), taken.hash());
@@ -1844,7 +1882,7 @@ async fn test_vectors_new_signer_takes_over_at_the_edge_ignoring_removals_of_app
     let mut old = old_signer().await;
     let (six, _) = at_the_edge(&mut old, 16, 20).await;
     old.signer
-        .hand_over_to(old.phone, UserConfirmed::shown_and_confirmed())
+        .hand_over_to(&phone_request(), UserConfirmed::shown_and_confirmed())
         .await
         .unwrap();
     for app in NEVER_LISTED {
@@ -1866,9 +1904,14 @@ async fn test_vectors_new_signer_takes_over_at_the_edge_ignoring_removals_of_app
         homeserver: old.homeserver.clone(),
         protocols: Protocols::new(vec![Arc::new(VectorScopes::new())]).unwrap(),
     };
-    let new = Signer::receive_hand_over(env, &phone, Arc::new(Vault(Mutex::new(None))))
-        .await
-        .unwrap();
+    let new = Signer::receive_hand_over(
+        env,
+        &phone,
+        phone_one_time_vault(),
+        Arc::new(Vault(Mutex::new(None))),
+    )
+    .await
+    .unwrap();
     assert!(
         NEVER_LISTED
             .iter()
@@ -2214,7 +2257,7 @@ async fn test_hand_over_checks_removal_room_and_take_over_accepts_and_refuses_gr
     let sent = over.transport.requests().len();
     let refused = over
         .signer
-        .hand_over_to(over.phone, UserConfirmed::shown_and_confirmed())
+        .hand_over_to(&phone_request(), UserConfirmed::shown_and_confirmed())
         .await
         .unwrap_err();
     assert!(
@@ -2243,7 +2286,7 @@ async fn test_hand_over_checks_removal_room_and_take_over_accepts_and_refuses_gr
     let mut old = old_signer().await;
     with_renewed(&mut old, 1_300, Some(VECTOR_START_MS)).await;
     old.signer
-        .hand_over_to(old.phone, UserConfirmed::shown_and_confirmed())
+        .hand_over_to(&phone_request(), UserConfirmed::shown_and_confirmed())
         .await
         .unwrap();
     let keys = load("keys.json");
@@ -2262,9 +2305,14 @@ async fn test_hand_over_checks_removal_room_and_take_over_accepts_and_refuses_gr
         homeserver: old.homeserver.clone(),
         protocols: Protocols::new(vec![Arc::new(VectorScopes::new())]).unwrap(),
     };
-    let mut new = Signer::receive_hand_over(env, &phone, Arc::new(Vault(Mutex::new(None))))
-        .await
-        .unwrap();
+    let mut new = Signer::receive_hand_over(
+        env,
+        &phone,
+        phone_one_time_vault(),
+        Arc::new(Vault(Mutex::new(None))),
+    )
+    .await
+    .unwrap();
     assert!(near_limit(&new));
     assert!(matches!(
         new.set_record_max_age(Some(60)).await,

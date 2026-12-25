@@ -54,20 +54,28 @@ async fn check_winning_receiver(backend: Backend) {
     assert!(matches!(result, Ok(Some(_))), "{result:?}");
 }
 
-async fn offer(
-    world: &World,
-) -> Result<(TestIdentity, Signer, ReceivingApp), Box<dyn std::error::Error>> {
+/// alice's identity, her old signer that hands it over, and the install taking it over with the
+/// vault of its one-time key.
+type Offer = (
+    TestIdentity,
+    Signer,
+    ReceivingApp,
+    Arc<dyn HandoverKeyVault>,
+);
+
+async fn offer(world: &World) -> Result<Offer, Box<dyn std::error::Error>> {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut old = Box::pin(enroll(world, &alice, ORIGIN)).await?;
     let (wallet, _) = Box::pin(joined(world, &alice, &mut old, "wallet")).await?;
     let recipient = receiving(world, &alice, "wallet", &wallet)?;
-    Box::pin(old.hand_over_to(wallet.app_id(), UserConfirmed::shown_and_confirmed())).await?;
-    Ok((alice, old, recipient))
+    let (one_time, request) = asked(world, &alice, "wallet")?;
+    Box::pin(old.hand_over_to(&request, UserConfirmed::shown_and_confirmed())).await?;
+    Ok((alice, old, recipient, one_time))
 }
 
 async fn winning_receiver(world: &World) -> FlowResult {
-    let (alice, old, recipient) = Box::pin(offer(world)).await?;
+    let (alice, old, recipient, one_time) = Box::pin(offer(world)).await?;
     let identity = alice.public();
     let original = old.identity_doc()?.ok_or("missing original document")?;
     drop(old);
@@ -80,6 +88,7 @@ async fn winning_receiver(world: &World) -> FlowResult {
     let error = Box::pin(Signer::receive_hand_over(
         env.clone(),
         &recipient,
+        one_time.clone(),
         vault.clone(),
     ))
     .await
@@ -107,7 +116,7 @@ async fn winning_receiver(world: &World) -> FlowResult {
     let resumed = Box::pin(Signer::resume_take_over(
         env.clone(),
         identity,
-        &recipient.keys,
+        one_time.clone(),
         vault.clone(),
     ))
     .await;
@@ -121,6 +130,7 @@ async fn winning_receiver(world: &World) -> FlowResult {
         ),
         "{resumed:?}"
     );
+    assert!(one_time.load()?.is_none(), "deleted with the key installed");
     let keyring = || IdentityKeyring::open(vault.clone());
     let receiver = Box::pin(Signer::open(env.clone(), keyring()?)).await?;
     let won = receiver
@@ -205,7 +215,7 @@ async fn check_undecided_receiver(backend: Backend) {
 }
 
 async fn undecided_receiver(world: &World, aborted: bool) -> FlowResult {
-    let (alice, mut old, recipient) = Box::pin(offer(world)).await?;
+    let (alice, mut old, recipient, one_time) = Box::pin(offer(world)).await?;
     let identity = alice.public();
     let store = Arc::new(MemoryStore::new());
     let mut env = world.signer_env(&alice, store.clone())?;
@@ -215,6 +225,7 @@ async fn undecided_receiver(world: &World, aborted: bool) -> FlowResult {
         Box::pin(Signer::receive_hand_over(
             env.clone(),
             &recipient,
+            one_time.clone(),
             vault.clone()
         ))
         .await,
@@ -258,7 +269,7 @@ async fn undecided_receiver(world: &World, aborted: bool) -> FlowResult {
     let error = Box::pin(Signer::resume_take_over(
         env,
         identity,
-        &recipient.keys,
+        one_time.clone(),
         vault.clone(),
     ))
     .await
@@ -271,6 +282,7 @@ async fn undecided_receiver(world: &World, aborted: bool) -> FlowResult {
         "{error:?}"
     );
     assert_eq!(records()?, held);
+    assert!(one_time.load()?.is_some(), "kept until it is decided");
     assert!(matches!(
         IdentityKeyring::open(vault),
         Err(KeyError::Missing)
