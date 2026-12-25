@@ -7,7 +7,7 @@ use std::sync::Arc;
 use pubky_dispatch_core::ops::Position;
 
 use super::*;
-use crate::app::ReceiveReport;
+use crate::app::{ReceiveContext, ReceiveReport};
 use crate::client::answers::RecordPage;
 
 const PAGES_PREFIX: &str = "clpage/";
@@ -95,6 +95,20 @@ struct InventoryPage {
 struct Observation {
     at: FeedPosition,
     member: Member,
+}
+
+/// Where a write of the record at `key` of `collection` was that the app didn't take, `None` where
+/// it took the last one it saw.
+pub(in crate::app) fn uncertain_write(
+    cx: &ReceiveContext<'_>,
+    collection: &str,
+    key: &[u8; 32],
+) -> Result<Option<FeedPosition>, AppError> {
+    let id = cx.collection_id(collection);
+    let last =
+        cx.record_data::<Observation>(&format!("{WRITES_PREFIX}{}/{}", b64(&id), b64(key)))?;
+    let uncertain = last.filter(|last| last.member == Member::Uncertain);
+    Ok(uncertain.map(|last| last.at))
 }
 
 impl App {

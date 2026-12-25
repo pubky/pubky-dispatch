@@ -382,12 +382,14 @@ impl ProtocolSet {
             .and_then(|r| r.protocol.history_of(collection, policy))
     }
 
-    /// The names of the collections that hold history records.
+    /// The names of the collections that can hold history records, those whose records are
+    /// permanent in every generation (Dispatch spec 10.4). A protocol may name the histories of
+    /// sub-scopes only, so what it answers for a collection of them says nothing here.
     pub(crate) fn history_collections(&self) -> BTreeSet<String> {
         self.collections()
-            .iter()
-            .filter_map(|c| self.history_of(&c.name, &c.policy))
-            .map(|history| history.record.collection.name)
+            .into_iter()
+            .filter(|c| is_permanent_in_every_generation(&c.policy))
+            .map(|c| c.name)
             .collect()
     }
 
@@ -414,6 +416,12 @@ impl ProtocolSet {
         self.of_collection(collection)
             .is_some_and(|r| r.protocol.delete_forbidden(collection))
     }
+}
+
+/// Whether records under `policy` are permanent whatever the generation, as history records are
+/// (Dispatch spec 10.4).
+pub(crate) fn is_permanent_in_every_generation(policy: &Policy) -> bool {
+    policy.permanent.is_some_and(|p| p.generation.is_none())
 }
 
 /// The `kind` a message plaintext's JSON names, read without its other members.
