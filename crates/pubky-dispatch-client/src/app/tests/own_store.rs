@@ -35,13 +35,13 @@ async fn went_on(w: &World) -> (App, Entries) {
     let me = app.app_id();
     journal(&mut app, b"then").await;
     w.note(me, "one");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     let then = entries(&w.store, &me);
     journal(&mut app, b"since").await;
     w.note(me, "two");
     assert!(app.rotate().await.unwrap());
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     assert_eq!(w.dispatch.app(&me).receive_n, Some(1));
     (app, then)
@@ -75,7 +75,7 @@ async fn goes_on(w: &World, app: &mut App) {
         Some(b"then".to_vec())
     );
     let (note, _) = w.note(app.app_id(), "three");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.receive_key_numbers().last(), Some(&2));
     assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
     assert_eq!(taken(app), vec![1]);
@@ -84,7 +84,7 @@ async fn goes_on(w: &World, app: &mut App) {
     // one is sealed to the restored app's own.
     assert!(app.cursor().seq >= note);
     let (note, _) = w.note(app.app_id(), "four");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, note));
     assert_eq!(app.pause(), None);
 }
@@ -109,7 +109,7 @@ async fn test_restore_from_store_ends_a_pause_the_store_holds() {
     drop(app);
     let store = put_back(&then, &me);
     let mut paused = load_on(&w, store.clone(), me).await;
-    assert!(paused.receive(None).await.unwrap().stopped);
+    assert!(paused.receive_known(None).await.unwrap().stopped);
     drop(paused);
     assert!(load_on(&w, store.clone(), me).await.pause().is_some());
     let mut app = restore_on(&w, store, me).await.unwrap();

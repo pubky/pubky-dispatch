@@ -26,7 +26,7 @@ fn small_retention() -> Limits {
 
 /// `app` reads its feed to the end and moves its cursor; the flow notes where it stands.
 async fn read(world: &World, name: &str, app: &mut App) -> FlowResult {
-    app.receive(None).await?;
+    app.receive_and_look_up(None).await?;
     app.flush_cursor().await?;
     world.outcome(name, &json!({ "app": app_status(app) }));
     world.advance_ms(STEP_MS);

@@ -612,7 +612,7 @@ fn kinds(protocol: &Named) -> Vec<String> {
 
 async fn read(app: &mut App, times: usize) {
     for _ in 0..times {
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
 }
 
@@ -714,7 +714,7 @@ async fn test_protocol_set_hands_each_kind_to_its_owner_only() {
     p.send(me, "tasks.item");
     p.send(me, "chat.item");
     let other = p.send(me, "news.item");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(kinds(&p.tasks), ["tasks.item"]);
     assert_eq!(kinds(&p.chat), ["chat.item"]);
     // Only the owner judges a kind at check 8: `chat` is never asked about `tasks`'s.
@@ -847,7 +847,7 @@ async fn test_protocol_set_held_entry_keeps_its_first_observation_for_every_hold
             // The call `tasks` fails, and owes, at a read of its own.
             let now = p.w.clock.now_ms();
             p.w.dispatch.push_missed(3, now, now);
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
         }
         let seq = p.send(me, "tasks.item");
         // The hold's cause, for two reads.
@@ -877,14 +877,14 @@ async fn test_protocol_set_held_entry_keeps_its_first_observation_for_every_hold
         for fault in faults {
             p.w.dispatch.fail_next(fault);
         }
-        let failed = app.receive(None).await.is_err();
+        let failed = app.receive_known(None).await.is_err();
         assert_eq!(failed, matches!(hold, Hold::KeyFetchFails), "{hold:?}");
         assert!(app.cursor().seq < seq, "{hold:?}: held");
         let Some(first) = app.state.held.get(&seq).copied() else {
             panic!("{hold:?}: no observation kept")
         };
         p.w.clock.advance_ms(1);
-        let failed = app.receive(None).await.is_err();
+        let failed = app.receive_known(None).await.is_err();
         assert_eq!(failed, matches!(hold, Hold::LostAnswer), "{hold:?}");
         assert!(app.cursor().seq < seq, "{hold:?}: held again");
         drop(app);
@@ -916,7 +916,7 @@ async fn test_protocol_set_call_one_protocol_keeps_failing_never_stops_the_other
     read(&mut app, 2).await;
     for n in 0..3 {
         p.send(me, "chat.item");
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert!(!report.stopped, "read {n}: {report:?}");
     }
     assert_eq!(kinds(&p.chat).len(), 3);
@@ -954,7 +954,7 @@ async fn test_protocol_set_upload_past_a_call_one_protocol_owes_waits_for_it() {
     *p.chat.failing_missed.lock().unwrap() = 2;
     let mut app = p.join_with(&[Permission::ListsRead]).await;
     let me = app.app_id();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let now = p.w.clock.now_ms();
     p.w.dispatch.push_missed(3, now, now);
     p.send(me, "chat.item");
@@ -988,7 +988,7 @@ async fn test_protocol_set_deny_change_one_protocol_fails_stops_the_read_for_all
     let mut manager = manager(&p).await;
     manager.deny(&[7; 32]).await.unwrap();
     p.send(me, "tasks.item");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     // `tasks` took the change; `chat` failed it, so nothing later goes to anyone.
     assert!(report.stopped, "{report:?}");
     assert_eq!(*p.tasks.denies.lock().unwrap(), [[7; 32]]);
@@ -1024,7 +1024,7 @@ async fn test_protocol_set_restore_gap_one_protocol_fails_is_told_again_to_each(
         .await
         .unwrap();
     p.send(me, "tasks.item");
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     assert!(report.stopped, "{report:?}");
     assert_eq!(*p.tasks.gaps.lock().unwrap(), [(at, true)]);
     assert!(p.chat.gaps.lock().unwrap().is_empty());
@@ -1464,7 +1464,7 @@ async fn stubs_dropped_behind(p: &Pair, writer: &mut App, app: &mut App) {
     let deny = |n: u8| OpBatch::new().op(OpKind::DenyPut { pubky: [n; 32] });
     for reader in [&mut *writer, &mut *app] {
         p.send(reader.app_id(), "tasks.item");
-        reader.receive(None).await.unwrap();
+        reader.receive_known(None).await.unwrap();
         reader.submit_batch(deny(0xee)).await.unwrap();
     }
     let at = p.w.dispatch.lock().apps[&app.app_id()].cursor;
@@ -1472,7 +1472,7 @@ async fn stubs_dropped_behind(p: &Pair, writer: &mut App, app: &mut App) {
         writer.submit_batch(deny(n)).await.unwrap();
     }
     p.send(writer.app_id(), "tasks.item");
-    writer.receive(None).await.unwrap();
+    writer.receive_known(None).await.unwrap();
     writer.submit_batch(deny(0xee)).await.unwrap();
     p.w.clock
         .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
@@ -1793,7 +1793,7 @@ async fn restored_before_dropped_stubs(p: &Pair) -> (Arc<MemoryStore>, AppConfig
     .unwrap();
     for reader in [&mut writer, &mut app] {
         p.send(reader.app_id(), "tasks.item");
-        reader.receive(None).await.unwrap();
+        reader.receive_known(None).await.unwrap();
         reader.submit_batch(deny(0xee)).await.unwrap();
     }
     let backup = app.backup_layered().await.unwrap();
@@ -1806,7 +1806,7 @@ async fn restored_before_dropped_stubs(p: &Pair) -> (Arc<MemoryStore>, AppConfig
         writer.submit_batch(deny(n)).await.unwrap();
     }
     p.send(writer.app_id(), "tasks.item");
-    writer.receive(None).await.unwrap();
+    writer.receive_known(None).await.unwrap();
     writer.submit_batch(deny(0xee)).await.unwrap();
     p.w.clock
         .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
@@ -1926,7 +1926,7 @@ async fn test_protocol_set_kept_effect_lost_answer_lands_both_protocols_writes_o
     p.w.dispatch.fail_next(Fault::LoseAnswer {
         path: "/ops".into(),
     });
-    let _ = app.receive(None).await;
+    let _ = app.receive_known(None).await;
     drop(app);
     let mut app = p.load(me).await.unwrap();
     read(&mut app, 2).await;
@@ -2238,7 +2238,7 @@ async fn restored_loss_answers(add_protocol: bool) {
     let before_loss = super::moves::backup_before_loss(&mut source).await;
     source.refresh_identity().await.unwrap();
     assert!(
-        matches!(source.receive(None).await, Err(AppError::Protocol(error))
+        matches!(source.receive_known(None).await, Err(AppError::Protocol(error))
         if *error.error() == StoreError::Unavailable)
     );
     let before = source.recovery_info().await.unwrap().unwrap();
@@ -2321,7 +2321,7 @@ async fn restored_loss_answers(add_protocol: bool) {
         .await
         .unwrap();
     }
-    let events = app.receive(None).await.unwrap().events;
+    let events = app.receive_known(None).await.unwrap().events;
     assert_eq!(
         events
             .iter()
@@ -2343,7 +2343,7 @@ async fn restored_loss_answers(add_protocol: bool) {
         .await
         .unwrap();
     assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
-    let events = app.receive(None).await.unwrap().events;
+    let events = app.receive_known(None).await.unwrap().events;
     assert!(
         !events
             .iter()
@@ -2746,7 +2746,7 @@ async fn renewed_and_listed(p: &Pair, app: &mut App, scopes: &[&str]) -> AppCert
             cert: renewed.signed().clone(),
         })
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     p.w.next_doc(|body| {
         body.apps.retain(|a| a.app_id != me);
         body.apps.push(pubky_dispatch_core::records::ListedApp {
@@ -2761,7 +2761,7 @@ async fn renewed_and_listed(p: &Pair, app: &mut App, scopes: &[&str]) -> AppCert
                 until: None,
             });
     });
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     renewed
 }
 
@@ -3139,12 +3139,12 @@ async fn test_protocol_set_single_protocol_failing_a_call_stops_the_read() {
     read(&mut app, 1).await;
     let now = p.w.clock.now_ms();
     let seq = p.w.dispatch.push_missed(1, now, now);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.stopped, "{report:?}");
     p.tasks.gaps.lock().unwrap().clear();
     app.allow_list().await.unwrap();
     p.send(me, "tasks.item");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.stopped, "{report:?}");
     assert!(p.tasks.gaps.lock().unwrap().is_empty());
     assert!(kinds(&p.tasks).is_empty());
@@ -3240,9 +3240,9 @@ async fn test_protocol_set_call_every_protocol_owes_stops_the_read() {
     read(&mut app, 1).await;
     let now = p.w.clock.now_ms();
     let seq = p.w.dispatch.push_missed(1, now, now);
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     p.send(me, "chat.item");
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     assert!(kinds(&p.chat).is_empty());
     *p.chat.failing_missed.lock().unwrap() = 0;
     read(&mut app, 2).await;
@@ -3432,14 +3432,14 @@ async fn test_protocol_set_upload_transition_waits_behind_a_call_its_protocol_ow
     };
     let mut events = Vec::new();
     for _ in 0..2 {
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert_eq!(divergent(&events), 0, "{events:?}");
     assert_eq!(kinds(&p.chat), ["chat.item"]);
     *p.tasks.failing_missed.lock().unwrap() = 0;
     let mut events = Vec::new();
     for _ in 0..3 {
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert_eq!(*p.tasks.missed.lock().unwrap(), [missed]);
     assert_eq!(divergent(&events), 1, "{events:?}");
@@ -3590,7 +3590,7 @@ fn owing_spec(extra: &[&str]) -> AppSpec {
 async fn read_quiet(app: &mut App) -> (Vec<AppEvent>, crate::app::ReceiveReport) {
     let mut events = Vec::new();
     for _ in 0..6 {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         events.extend(report.events.clone());
         if !report.more {
             return (events, report);
@@ -3687,7 +3687,7 @@ impl Owing {
         let now = p.w.clock.now_ms();
         let first = p.w.dispatch.push_missed(1, now, now);
         p.w.dispatch.lock().shared.record_reads.clear();
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert_eq!(
             p.w.dispatch.lock().shared.record_reads,
             [chat_record],
@@ -4318,12 +4318,12 @@ async fn test_protocol_set_marks_wait_for_what_was_held_before_them() {
         .unwrap();
     let marked_at = p.w.dispatch.seq();
     // Read part of the way: the last read stops on its pages with more left.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.take_events();
     *p.tasks.failing_missed.lock().unwrap() = 0;
     let mut told = false;
     for _ in 0..12 {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         if report
             .events
             .iter()

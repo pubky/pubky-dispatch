@@ -1345,7 +1345,7 @@ async fn test_hold_message_cached_restore_preserves_exact_retry_bytes() {
                 restored.flush_message(signed.msg_id()).await.unwrap(),
                 Some(Delivery::Accepted { .. })
             ));
-            shop.receive(None).await.unwrap();
+            shop.receive_and_look_up(None).await.unwrap();
             assert_eq!(
                 protocol
                     .seen()
@@ -1589,7 +1589,7 @@ async fn test_hold_message_current_input_completion_preserves_delivery_hold() {
             );
             let (incoming, delivery) = shop.send(Pair::note(&p.alice, "input")).await.unwrap();
             assert!(matches!(delivery, Delivery::Accepted { .. }));
-            wallet.receive(None).await.unwrap();
+            wallet.receive_known(None).await.unwrap();
             assert!(protocol.seen().iter().any(|seen| seen.msg_id == incoming));
             let local = wallet
                 .protocol_get("sample", format!("notes/{incoming}").as_bytes())
@@ -1654,11 +1654,11 @@ async fn test_hold_message_backup_keeps_admission_custody_and_notice() {
             shop.invite(&p.alice.identity().public()).await.unwrap();
             let (expired, delivery) = shop.send(Pair::note(&p.alice, "old input")).await.unwrap();
             assert!(matches!(delivery, Delivery::Accepted { .. }));
-            wallet.receive(None).await.unwrap();
+            wallet.receive_known(None).await.unwrap();
             assert_eq!(wallet.parked_entries().await.unwrap().len(), 1);
             p.clock.advance_ms(crate::app::MAX_UNVERIFIED_AGE_MS + 1);
-            wallet.receive(None).await.unwrap();
-            wallet.receive(None).await.unwrap();
+            wallet.receive_known(None).await.unwrap();
+            wallet.receive_known(None).await.unwrap();
             let old_notice = wallet.unacknowledged_events().await.unwrap().into_iter().find_map(|event| match event {
                 AppEvent::StoredEntryDropped { message, receipt, notice_id, .. } if message.msg_id == expired => Some((message, receipt, notice_id)),
                 _ => None,
@@ -1666,7 +1666,7 @@ async fn test_hold_message_backup_keeps_admission_custody_and_notice() {
             assert!(wallet.parked_entries().await.unwrap().is_empty());
             let (waiting, delivery) = shop.send(Pair::note(&p.alice, "current input")).await.unwrap();
             assert!(matches!(delivery, Delivery::Accepted { .. }));
-            wallet.receive(None).await.unwrap();
+            wallet.receive_known(None).await.unwrap();
             let custody = wallet.parked_entries().await.unwrap();
             assert_eq!(custody.len(), 1);
             let receipt = wallet.stored_at(custody[0].seq).unwrap().receipt;
@@ -1692,7 +1692,7 @@ async fn test_hold_message_backup_keeps_admission_custody_and_notice() {
             assert!(!restored.unacknowledged_events().await.unwrap().iter().any(|event| matches!(event, AppEvent::StoredEntryDropped { message, .. } if message.msg_id == expired)));
             *protocol.mode.lock().unwrap() = Mode::Consume;
             p.clock.advance_ms(10_000);
-            restored.receive(None).await.unwrap();
+            restored.receive_known(None).await.unwrap();
             assert!(restored.parked_entries().await.unwrap().is_empty());
             assert!(!restored.reader().exists(&crate::app::state::key::processed(&p.bob.identity().public(), &waiting)).await.unwrap());
             restored.flush_outbox().await.unwrap();

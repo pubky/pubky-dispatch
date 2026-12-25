@@ -81,7 +81,7 @@ pub async fn restore(world: &World) -> FlowResult {
 /// `app` follows its feed, moves its cursor and fetches its key bundle, with what it raised
 /// and where it stands after each.
 async fn follow(world: &World, app: &mut App, name: &str) -> FlowResult {
-    let report = app.receive(None).await?;
+    let report = app.receive_and_look_up(None).await?;
     app.flush_cursor().await?;
     world.outcome(
         &format!("{name}: received"),

@@ -105,7 +105,7 @@ async fn join(
     ))
     .await
     .unwrap();
-    Box::pin(app.receive(None)).await.unwrap();
+    Box::pin(app.receive_and_look_up(None)).await.unwrap();
     (app, protocol)
 }
 
@@ -122,7 +122,7 @@ fn note(to: [u8; 32], text: &str, code: Option<&str>) -> OutgoingMessage {
 async fn receipts(app: &mut App, protocol: &TestProtocol) -> Vec<(String, EntryReceipt)> {
     let mut events = Vec::new();
     loop {
-        let report = Box::pin(app.receive(None)).await.unwrap();
+        let report = Box::pin(app.receive_and_look_up(None)).await.unwrap();
         events.extend(report.events.into_iter().filter_map(|event| match event {
             AppEvent::MessageReceived {
                 msg_id, receipt, ..
@@ -207,7 +207,7 @@ async fn invitation_delivery(world: &World) -> FlowResult {
         before,
         "permission refusals send nothing"
     );
-    Box::pin(creator.receive(None)).await?;
+    Box::pin(creator.receive_and_look_up(None)).await?;
     let backup = creator.backup().await?;
     let first = creator
         .register_invite_code(world.now_ms() + HOUR_MS, 1)
@@ -528,7 +528,7 @@ async fn kept_peer_after_loss(world: &World) -> FlowResult {
             ))
             .await?;
             assert!(!manager.admits(&kept_peer).await? && !manager.admits(&reply_only).await?);
-            Box::pin(manager.receive(None)).await?;
+            Box::pin(manager.receive_and_look_up(None)).await?;
         }
         previous = next;
     }

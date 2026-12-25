@@ -231,7 +231,7 @@ async fn joined_with_both(
         asking.join_request(identity.public(), &approved)?,
     )
     .await?;
-    app.receive(None).await?;
+    app.receive_and_look_up(None).await?;
     world.outcome("joined", &app_status(&mut app));
     world.advance_ms(STEP_MS);
     Ok(app)
@@ -312,7 +312,7 @@ pub async fn two_protocols(world: &World) -> FlowResult {
         world.advance_ms(STEP_MS);
     }
 
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     wallet.flush_cursor().await?;
     let before = kept(&wallet).await?;
     let kinds = |protocol: &TestProtocol| -> Vec<String> {
@@ -385,7 +385,7 @@ pub async fn two_protocols(world: &World) -> FlowResult {
         .await?;
         world.advance_ms(STEP_MS);
     }
-    let report = restored.receive(None).await?;
+    let report = restored.receive_and_look_up(None).await?;
     world.outcome(
         "the restored wallet read on",
         &json!({
@@ -478,7 +478,12 @@ async fn ordered_deny(world: &World, wait: WaitFor) -> FlowResult {
     ))
     .await?;
     wallet.keep_peer(&bob.public()).await?;
-    wallet.receive(None).await?;
+    // With a fresh copy of bob's document his messages are judged in the feed's order, those
+    // before the block without it.
+    if let Some(ask) = wallet.recipient_lookup(&bob.public()).await? {
+        let _ = wallet.take_recipient(ask.ask().await).await?;
+    }
+    wallet.receive_and_look_up(None).await?;
     if !retry {
         for _ in 0..8 {
             let mut body = serde_json::Map::new();
@@ -489,11 +494,11 @@ async fn ordered_deny(world: &World, wait: WaitFor) -> FlowResult {
                 body,
             ))
             .await?;
-            manager.receive(None).await?;
+            manager.receive_and_look_up(None).await?;
             manager.flush_cursor().await?;
             world.advance_ms(STEP_MS);
         }
-        wallet.receive(None).await?;
+        wallet.receive_and_look_up(None).await?;
         if wallet.owed_protocol_calls().await? == 0 {
             return Err("inbox pressure did not leave the missed callback owed".into());
         }
@@ -508,7 +513,7 @@ async fn ordered_deny(world: &World, wait: WaitFor) -> FlowResult {
         world.advance_ms(STEP_MS);
     }
     manager.deny(&bob.public()).await?;
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     if wait == WaitFor::ProtocolData {
         let seq = report
             .events
@@ -524,7 +529,7 @@ async fn ordered_deny(world: &World, wait: WaitFor) -> FlowResult {
             })
             .ok_or("the host did not see the tasks prerequisite")?;
         for _ in 1..pubky_dispatch_client::app::RETRY_EVENT_READS {
-            let report = wallet.receive(None).await?;
+            let report = wallet.receive_and_look_up(None).await?;
             if report.cursor.seq >= seq
                 || report.events.iter().any(|event| {
                     matches!(
@@ -546,7 +551,7 @@ async fn ordered_deny(world: &World, wait: WaitFor) -> FlowResult {
         return Err("the ready protocol did not take its earlier message".into());
     }
     tasks.held.store(false, Ordering::Relaxed);
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     if wait == WaitFor::ProtocolData {
         let received: Vec<_> = report
             .events
@@ -558,7 +563,7 @@ async fn ordered_deny(world: &World, wait: WaitFor) -> FlowResult {
             .collect();
         if received != ["tasks.item"]
             || wallet
-                .receive(None)
+                .receive_and_look_up(None)
                 .await?
                 .events
                 .iter()
@@ -773,7 +778,7 @@ mod tests {
         ))
         .await?;
         wallet.keep_peer(&bob.public()).await?;
-        wallet.receive(None).await?;
+        wallet.receive_and_look_up(None).await?;
         wallet.allow_list().await?;
         // The message precedes the deny in the feed, but the gap reads the newer list.
         shop.send(OutgoingMessage::new(
@@ -786,7 +791,7 @@ mod tests {
         manager.deny(&bob.public()).await?;
         store.fail_put_once(b"lc/lists_at");
         if !matches!(
-            wallet.receive(None).await,
+            wallet.receive_and_look_up(None).await,
             Err(AppError::Store(StoreError::Unavailable))
         ) {
             return Err("the replacement did not reach its failed commit".into());
@@ -798,7 +803,7 @@ mod tests {
             wallet.app_id(),
         )
         .await?;
-        wallet.receive(None).await?;
+        wallet.receive_and_look_up(None).await?;
         let blocked = wallet.protocol_get(TASKS, b"blocked").await?;
         if blocked != Some(vec![1]) {
             return Err("a message used the obsolete baseline after gap completion".into());
@@ -967,7 +972,7 @@ mod tests {
             ids.push(id);
             world.advance_ms(STEP_MS);
         }
-        wallet.receive(None).await?;
+        wallet.receive_and_look_up(None).await?;
         let stored = wallet.parked_entries().await?;
         assert_eq!(
             stored.len(),
@@ -1004,7 +1009,7 @@ mod tests {
         world.advance_ms(STEP_MS);
         restored.refresh_identity().await?;
         tasks.admitted.store(true, Ordering::SeqCst);
-        restored.receive(None).await?;
+        restored.receive_and_look_up(None).await?;
         assert!(restored.parked_entries().await?.is_empty());
         assert_eq!(
             restored.protocol_get(TASKS, b"completed").await?,

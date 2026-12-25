@@ -154,7 +154,7 @@ async fn wallet(w: &World, protocol: &Arc<Keyed>, transport: &Arc<MockTransport>
     let mut app = App::join(env, protocol.clone(), World::config(), request)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     app
 }
 
@@ -267,9 +267,9 @@ fn notes_from(w: &World, peer: &Peer, to: [u8; 16], n: usize) -> Vec<u64> {
 /// have deferred: the requests it sends.
 async fn idle_read(w: &World, app: &mut App, transport: &MockTransport) -> Vec<String> {
     w.clock.advance_ms(MAX_CURSOR_DEFER_MS + 1);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     let from = transport.requests().len();
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     requests_since(transport, from)
 }
 
@@ -287,7 +287,7 @@ async fn test_awaiting_key_that_never_comes_costs_one_request_then_goes_at_the_b
     w.next_doc(|body| body.data_epoch = 2);
     let (seq, note) = w.note(app.app_id(), "hello");
     let from = transport.requests().len();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     let sent = requests_since(&transport, from);
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(2));
     assert!(app.cursor().seq >= seq, "the cursor passes the entry");
@@ -313,7 +313,7 @@ async fn test_awaiting_key_that_never_comes_costs_one_request_then_goes_at_the_b
     let mut events = Vec::new();
     for _ in 0..5 {
         w.clock.advance_ms(3 * pubky_dispatch_core::records::DAY_MS);
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     let sent = requests_since(&transport, from);
     assert_eq!(
@@ -327,7 +327,7 @@ async fn test_awaiting_key_that_never_comes_costs_one_request_then_goes_at_the_b
     // Past the bound from its acceptance, by the service time verified: it goes, told once.
     w.clock.advance_ms(MAX_UNVERIFIED_AGE_MS);
     for _ in 0..3 {
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     let dropped: Vec<&AppEvent> = events
         .iter()
@@ -344,7 +344,7 @@ async fn test_awaiting_key_that_never_comes_costs_one_request_then_goes_at_the_b
         } if *s == seq && dropped[0].is_duty()
     ));
     assert!(app.stored_at(seq).is_none());
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(!has(&report.events, |e| matches!(
         e,
         AppEvent::AwaitingKeys { .. }
@@ -364,17 +364,17 @@ async fn test_awaiting_key_that_comes_late_takes_the_entry_once() {
     let cert = app.cert().clone();
     w.next_doc(|body| body.data_epoch = 2);
     let (seq, note) = w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(2));
     let id = app.stored_id_at(seq).unwrap();
     assert_eq!(protocol.runs_of(&note.msg_id), 1);
     // Reads before the key run nothing.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(protocol.runs_of(&note.msg_id), 1);
     // The signer answers the full-bundle request: the read that brings the part takes the
     // entry.
     store_parts(&w, app.app_id(), &cert, 1, 2);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(record_puts(&w), 1);
     assert_eq!(protocol.runs_of(&note.msg_id), 2);
     assert!(app.stored_at(seq).is_none());
@@ -386,7 +386,7 @@ async fn test_awaiting_key_that_comes_late_takes_the_entry_once() {
     )));
     for _ in 0..3 {
         w.clock.advance_ms(MAX_CURSOR_DEFER_MS + 1);
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert_eq!(record_puts(&w), 1);
     assert_eq!(protocol.runs_of(&note.msg_id), 2);
@@ -405,7 +405,7 @@ async fn test_awaiting_key_from_await_key_and_from_a_write_without_the_key() {
     w.next_doc(|body| body.data_epoch = 2);
     let (checked, _) = w.note(app.app_id(), "checks first");
     let from = transport.requests().len();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let sent = requests_since(&transport, from);
     assert_eq!(app.stored_at(checked).map(|s| s.reason), awaiting(2));
     assert!(app.cursor().seq >= checked);
@@ -414,7 +414,7 @@ async fn test_awaiting_key_from_await_key_and_from_a_write_without_the_key() {
     *protocol.mode.lock().unwrap() = Mode::Write;
     let (written, _) = w.note(app.app_id(), "writes anyway");
     let from = transport.requests().len();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let sent = requests_since(&transport, from);
     assert_eq!(app.stored_at(written).map(|s| s.reason), awaiting(2));
     assert!(app.cursor().seq >= written, "the cursor passes the entry");
@@ -428,7 +428,7 @@ async fn test_awaiting_key_from_await_key_and_from_a_write_without_the_key() {
     *protocol.mode.lock().unwrap() = Mode::Await(3);
     let (later, _) = w.note(app.app_id(), "a later epoch");
     let from = transport.requests().len();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     let sent = requests_since(&transport, from);
     assert_eq!(app.stored_at(later).map(|s| s.reason), awaiting(3));
     assert_eq!(
@@ -456,7 +456,7 @@ async fn test_awaiting_key_keeps_first_observation_through_a_failed_fetch() {
         path: "/keys".into(),
         after: 0,
     });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert_eq!(protocol.runs_of(&note.msg_id), 1);
     drop(app);
 
@@ -466,7 +466,7 @@ async fn test_awaiting_key_keeps_first_observation_through_a_failed_fetch() {
     let held = app.state.held[&seq];
     assert!(app.cursor().seq < seq);
     w.clock.advance_ms(1);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let stored = app.stored_at(seq).unwrap();
     assert_eq!(stored.receipt, held.receipt);
     assert_eq!(stored.accepted_at_ms, held.accepted_at_ms);
@@ -489,14 +489,14 @@ async fn test_awaiting_key_raises_no_store_failing_and_keeps_no_retry_count() {
     let (seq, _) = w.note(app.app_id(), "hello");
     let mut events = Vec::new();
     for _ in 0..2 {
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert_eq!(app.retry_reads_at(seq), Some(2));
     assert!(
         app.cursor().seq < seq,
         "held while the store is unavailable"
     );
-    events.extend(app.receive(None).await.unwrap().events);
+    events.extend(app.receive_known(None).await.unwrap().events);
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(2));
     assert!(
         app.no_retries(),
@@ -504,7 +504,7 @@ async fn test_awaiting_key_raises_no_store_failing_and_keeps_no_retry_count() {
     );
     for _ in 0..(RETRY_READS + 2) {
         w.clock.advance_ms(World::config().park_after_ms + 1);
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert!(!store_failing(&events), "{events:?}");
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(2));
@@ -524,7 +524,7 @@ async fn test_awaiting_key_many_senders_bounded_and_reads_stay_flat() {
     let mut app = wallet(&w, &protocol, &transport).await;
     w.next_doc(|body| body.data_epoch = 2);
     let (first, _) = w.note(app.app_id(), "the first to wait");
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     assert_eq!(app.stored_at(first).map(|s| s.reason), awaiting(2));
     let one_waiting = idle_read(&w, &mut app, &transport).await;
 
@@ -537,10 +537,10 @@ async fn test_awaiting_key_many_senders_bounded_and_reads_stay_flat() {
     for peer in &peers {
         seqs.push(notes_from(&w, peer, app.app_id(), over));
     }
-    let mut events = app.receive(None).await.unwrap().events;
+    let mut events = app.receive_and_look_up(None).await.unwrap().events;
     assert!(app.state.parked.len() <= MAX_UNVERIFIED_TOTAL);
     // The input-inclusive bounds already hold; another read does not admit a larger pool.
-    events.extend(app.receive(None).await.unwrap().events);
+    events.extend(app.receive_and_look_up(None).await.unwrap().events);
     let waiting: Vec<_> = app
         .state
         .parked
@@ -593,15 +593,15 @@ async fn test_awaiting_key_counts_with_unverified_entries_against_the_bounds() {
     w.next_doc(|body| body.data_epoch = 2);
     let peer = published_peer(&w, "carol");
     let waiting = notes_from(&w, &peer, app.app_id(), 40);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     // The sender's Homeserver goes down, and its copy grows stale: its next entries are
     // held, then stored as unverifiable.
     w.homeserver.set_down(true);
     w.clock.advance_ms(DOC_CACHE_MS + 1);
     let unverified = notes_from(&w, &peer, app.app_id(), 40);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     w.clock.advance_ms(World::config().park_after_ms + 1);
-    let mut events = app.receive(None).await.unwrap().events;
+    let mut events = app.receive_and_look_up(None).await.unwrap().events;
     for seq in &unverified {
         assert_eq!(
             app.stored_at(*seq).map(|s| s.reason),
@@ -609,7 +609,7 @@ async fn test_awaiting_key_counts_with_unverified_entries_against_the_bounds() {
             "{seq}"
         );
     }
-    events.extend(app.receive(None).await.unwrap().events);
+    events.extend(app.receive_and_look_up(None).await.unwrap().events);
     let dropped: Vec<u64> = events
         .iter()
         .filter_map(|e| match e {
@@ -637,20 +637,20 @@ async fn test_awaiting_key_waits_for_an_owed_listing() {
     let cert = app.cert().clone();
     w.next_doc(|body| body.data_epoch = 2);
     let (seq, note) = w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(2));
     // A `missed` item, which the read lists for, the key's part, and a second `missed`
     // item, which owes another listing and ends the read: it lists at most once.
     w.dispatch.push_missed(3, START, START + 1);
     store_parts(&w, app.app_id(), &cert, 1, 2);
     w.dispatch.push_missed(3, START, START + 1);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.holds_epoch_keys(2), "the key came in that read");
     assert!(app.listing_owed().await.unwrap());
     assert_eq!(protocol.runs_of(&note.msg_id), 1, "not handed over");
     assert_eq!(record_puts(&w), 0);
     let from = transport.requests().len();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let sent = requests_since(&transport, from);
     assert_eq!(protocol.runs_of(&note.msg_id), 2);
     assert_eq!(record_puts(&w), 1);
@@ -676,7 +676,7 @@ async fn test_awaiting_key_of_a_later_epoch_fetches_nothing() {
     let (first, _) = w.note(app.app_id(), "one");
     let (second, _) = w.note(app.app_id(), "two");
     let from = transport.requests().len();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let sent = requests_since(&transport, from);
     assert_eq!(app.stored_at(first).map(|s| s.reason), awaiting(2));
     assert_eq!(app.stored_at(second).map(|s| s.reason), awaiting(2));
@@ -708,14 +708,14 @@ async fn test_awaiting_key_drop_names_both_messages_with_separate_standing() {
             &[app.app_id()],
         )
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     assert_eq!(app.stored_at(waiting).map(|s| s.reason), awaiting(2));
     w.homeserver.set_down(true);
     w.clock.advance_ms(DOC_CACHE_MS + 1);
     let unverified = notes_from(&w, &peer, app.app_id(), 1)[0];
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     w.clock.advance_ms(World::config().park_after_ms + 1);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     assert_eq!(
         app.stored_at(unverified).map(|s| s.reason),
         Some(ParkReason::Unverifiable)
@@ -725,7 +725,7 @@ async fn test_awaiting_key_drop_names_both_messages_with_separate_standing() {
     w.clock.advance_ms(MAX_UNVERIFIED_AGE_MS);
     let mut events = Vec::new();
     for _ in 0..2 {
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_and_look_up(None).await.unwrap().events);
     }
     let dropped: Vec<(u64, String, bool)> = events
         .iter()
@@ -824,7 +824,7 @@ async fn wallet_on(
     let mut app = App::join(env, protocol.clone(), World::config(), request)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app
 }
 
@@ -839,7 +839,7 @@ async fn test_awaiting_key_layered_restore_keeps_the_entry_and_takes_it_once() {
     let cert = app.cert().clone();
     w.next_doc(|body| body.data_epoch = 2);
     let (seq, note) = w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(2));
     let backup = app.backup_layered().await.unwrap();
     drop(app);
@@ -851,14 +851,14 @@ async fn test_awaiting_key_layered_restore_keeps_the_entry_and_takes_it_once() {
         .await
         .unwrap();
     assert_eq!(restored.stored_at(seq).map(|s| s.reason), awaiting(2));
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert_eq!(restored.stored_at(seq).map(|s| s.reason), awaiting(2));
     assert_eq!(protocol.runs_of(&note.msg_id), 1);
     store_parts(&w, restored.app_id(), &cert, 1, 2);
     let mut events = Vec::new();
     for _ in 0..3 {
         w.clock.advance_ms(MAX_CURSOR_DEFER_MS + 1);
-        events.extend(restored.receive(None).await.unwrap().events);
+        events.extend(restored.receive_known(None).await.unwrap().events);
     }
     assert!(restored.stored_at(seq).is_none(), "{events:?}");
     assert_eq!(record_puts(&w), 1);
@@ -892,11 +892,11 @@ async fn test_awaiting_key_effect_commit_failure_applies_once_after_a_reload() {
     let app_id = app.app_id();
     w.next_doc(|body| body.data_epoch = 2);
     let (seq, note) = w.note(app_id, "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(2));
     store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
     store_parts(&w, app_id, &cert, 1, 2);
-    let failed = app.receive(None).await;
+    let failed = app.receive_known(None).await;
     assert!(failed.is_err(), "{failed:?}");
     assert!(!store.armed.load(std::sync::atomic::Ordering::SeqCst));
     assert_eq!(record_puts(&w), 1, "the Dispatch applied it");
@@ -911,7 +911,7 @@ async fn test_awaiting_key_effect_commit_failure_applies_once_after_a_reload() {
     let mut events = Vec::new();
     for _ in 0..3 {
         w.clock.advance_ms(MAX_CURSOR_DEFER_MS + 1);
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert!(app.stored_at(seq).is_none(), "{events:?}");
     assert_eq!(record_puts(&w), 1, "{events:?}");
@@ -936,12 +936,12 @@ async fn test_awaiting_key_drop_is_delivered_again_after_a_reload() {
     let app_id = app.app_id();
     w.next_doc(|body| body.data_epoch = 2);
     let (seq, note) = w.note(app_id, "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(2));
     w.clock.advance_ms(MAX_UNVERIFIED_AGE_MS + 1);
     let mut events = Vec::new();
     for _ in 0..2 {
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     let told = |events: &[AppEvent]| {
         events
@@ -995,21 +995,21 @@ async fn test_awaiting_key_drop_names_the_copy_while_another_waits() {
         .dispatch
         .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock
         .advance_ms(10 * pubky_dispatch_core::records::DAY_MS);
     let second = w
         .dispatch
         .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(first).map(|s| s.reason), awaiting(2));
     assert_eq!(app.stored_at(second).map(|s| s.reason), awaiting(2));
     w.clock
         .advance_ms(12 * pubky_dispatch_core::records::DAY_MS);
     let mut events = Vec::new();
     for _ in 0..2 {
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert!(app.stored_at(first).is_none(), "{events:?}");
     assert_eq!(app.stored_at(second).map(|s| s.reason), awaiting(2));
@@ -1020,7 +1020,7 @@ async fn test_awaiting_key_drop_names_the_copy_while_another_waits() {
     store_parts(&w, app_id, &cert, 1, 2);
     for _ in 0..2 {
         w.clock.advance_ms(MAX_CURSOR_DEFER_MS + 1);
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert!(app.stored_at(second).is_none());
     assert_eq!(
@@ -1062,14 +1062,14 @@ async fn test_awaiting_key_two_copies_apply_once_when_the_key_comes() {
         .dispatch
         .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(first).map(|s| s.reason), awaiting(2));
     assert_eq!(app.stored_at(second).map(|s| s.reason), awaiting(2));
     store_parts(&w, app_id, &cert, 1, 2);
     let mut events = Vec::new();
     for _ in 0..2 {
         w.clock.advance_ms(MAX_CURSOR_DEFER_MS + 1);
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert!(app.stored_seqs().is_empty(), "{events:?}");
     assert_eq!(record_puts(&w), 1);
@@ -1158,13 +1158,13 @@ async fn test_awaiting_key_for_a_scope_not_given_runs_the_step_only_once() {
     let mut app = App::join(env, protocol.clone(), World::config(), request)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let (seq, _) = w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(1));
     let after_first = *protocol.runs.lock().unwrap();
     for _ in 0..5 {
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     let runs = *protocol.runs.lock().unwrap();
     assert_eq!(
@@ -1190,7 +1190,7 @@ async fn unkeyed_wallet(w: &World, protocol: &Arc<Unkeyed>, transport: &Arc<Mock
     )
     .await
     .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app
 }
 
@@ -1216,7 +1216,7 @@ async fn test_awaiting_key_waiting_again_for_the_same_epoch_is_not_stored_again(
     let mut app = unkeyed_wallet(&w, &protocol, &transport).await;
     let cert = app.cert().clone();
     let (seq, _) = w.note(app.app_id(), "hello");
-    let mut events = app.receive(None).await.unwrap().events;
+    let mut events = app.receive_known(None).await.unwrap().events;
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(1));
     assert_eq!(*protocol.runs.lock().unwrap(), 1);
     // A rotation brings the next epoch's keys: the entry is due and runs once.
@@ -1224,7 +1224,7 @@ async fn test_awaiting_key_waiting_again_for_the_same_epoch_is_not_stored_again(
     store_parts(&w, app.app_id(), &cert, 1, 2);
     for _ in 0..4 {
         w.clock.advance_ms(MAX_CURSOR_DEFER_MS + 1);
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert!(app.scope_key(2, "sample-a").is_some());
     assert_eq!(*protocol.runs.lock().unwrap(), 2);
@@ -1243,20 +1243,20 @@ async fn test_awaiting_key_held_at_the_start_runs_once_a_read() {
     let cert = app.cert().clone();
     w.next_doc(|body| body.data_epoch = 2);
     let (seq, note) = w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(2));
     // The key comes; the run at the end of that read is held.
     store_parts(&w, app.app_id(), &cert, 1, 2);
     *protocol.unavailable.lock().unwrap() = 1;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(protocol.runs_of(&note.msg_id), 2);
     assert!(app.stored_at(seq).is_some());
     // Due at the next read's start, and held there again: once in that read.
     *protocol.unavailable.lock().unwrap() = 1;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(protocol.runs_of(&note.msg_id), 3, "once a read");
     assert!(app.stored_at(seq).is_some());
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(app.stored_at(seq).is_none());
     assert_eq!(record_puts(&w), 1);
 }
@@ -1275,12 +1275,12 @@ async fn test_awaiting_key_entries_a_key_brings_are_retried_within_the_per_read_
     for n in 0..many {
         w.note(app.app_id(), &format!("note {n}"));
     }
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_seqs().len(), many);
     store_parts(&w, app.app_id(), &cert, 1, 2);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(record_puts(&w), crate::app::PARKED_RETRIES_PER_READ);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(record_puts(&w), many);
     assert!(app.stored_seqs().is_empty());
 }
@@ -1295,13 +1295,13 @@ async fn test_awaiting_key_of_a_later_epoch_isnt_due_for_an_earlier_epochs_keys(
     let mut app = wallet(&w, &protocol, &transport).await;
     let cert = app.cert().clone();
     let (seq, note) = w.note(app.app_id(), "hello");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(3));
     w.next_doc(|body| body.data_epoch = 2);
     store_parts(&w, app.app_id(), &cert, 1, 2);
     for _ in 0..3 {
         w.clock.advance_ms(MAX_CURSOR_DEFER_MS + 1);
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert!(app.scope_key(2, "sample-a").is_some());
     assert_eq!(protocol.runs_of(&note.msg_id), 1);
@@ -1332,21 +1332,21 @@ async fn test_awaiting_key_processed_copy_retires_waiting_entry() {
         .dispatch
         .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(waiting).map(|s| s.reason), awaiting(3));
     // A second copy is processed while the first still waits.
     *protocol.mode.lock().unwrap() = Mode::Write;
     w.dispatch
         .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
         .unwrap();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(app.stored_at(waiting).is_none());
     assert!(has(&report.events, |event| matches!(event,
         AppEvent::Duplicate { seq, conflicting: false } if *seq == waiting)));
     w.clock.advance_ms(MAX_UNVERIFIED_AGE_MS + 1);
     let mut events = Vec::new();
     for _ in 0..2 {
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert!(app.stored_at(waiting).is_none());
     assert!(

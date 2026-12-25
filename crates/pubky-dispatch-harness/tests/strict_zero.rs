@@ -463,7 +463,9 @@ async fn recovered_record(world: &World) -> (Writer, RecordTarget, RecordApplica
         Box::pin(signer.end_staged_admission()).await.unwrap();
         Box::pin(writer.app.refresh_identity()).await.unwrap();
         Box::pin(writer.app.follow_provider()).await.unwrap();
-        Box::pin(writer.app.receive(None)).await.unwrap();
+        Box::pin(writer.app.receive_and_look_up(None))
+            .await
+            .unwrap();
         if next == RECOVERY {
             let first = writer
                 .app

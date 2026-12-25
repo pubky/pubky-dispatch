@@ -218,7 +218,7 @@ async fn hold_listing(
         );
     }
     for _ in 0..4 {
-        Box::pin(wallet.receive(None)).await?;
+        Box::pin(wallet.receive_and_look_up(None)).await?;
     }
     assert!(wallet.listing_owed().await?);
     assert!(
@@ -255,7 +255,7 @@ async fn listing_and_gap(world: &World, restore: bool) -> FlowResult {
     let mut waiting = Box::pin(hold_listing(world, setup, restore)).await?;
     Box::pin(waiting.signer.run_due()).await?;
     for _ in 0..4 {
-        Box::pin(waiting.wallet.receive(None)).await?;
+        Box::pin(waiting.wallet.receive_and_look_up(None)).await?;
     }
     assert!(waiting.wallet.scope_key(2, TASKS).is_some());
     assert!(!waiting.wallet.listing_owed().await?);

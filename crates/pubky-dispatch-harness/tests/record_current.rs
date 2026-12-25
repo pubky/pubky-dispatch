@@ -704,7 +704,9 @@ async fn current_collection(world: &World) {
     wallet
         .write(1, b"first", RecordVersion::NONE, br#"{"v":1}"#)
         .await;
-    let report = Box::pin(wallet.app.receive(None)).await.unwrap();
+    let report = Box::pin(wallet.app.receive_and_look_up(None))
+        .await
+        .unwrap();
     let current = wallet
         .app
         .current_collection(&collection, &report)

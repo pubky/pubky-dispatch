@@ -34,7 +34,7 @@ async fn restored_into(
 async fn backup_ahead_of_the_service(w: &World, app: &mut App) -> crate::app::AppBackup {
     let me = app.app_id();
     w.other_app("phone", &[]);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let backup = app.backup().await.unwrap();
     assert!(w.dispatch.app(&me).cursor < backup.cursor.seq);
     backup
@@ -48,7 +48,7 @@ async fn restored_past_the_backup(w: &World) -> App {
     w.other_app("tablet", &[]);
     drop(app);
     let mut restored = restored_on(w, &Router::of(w), &backup).await;
-    restored.receive(None).await.unwrap();
+    restored.receive_known(None).await.unwrap();
     assert!(restored.cursor().seq > backup.cursor.seq);
     assert_eq!(restored.restore_held_cursor(), None);
     restored
@@ -333,7 +333,7 @@ async fn test_held_cursor_restore_of_a_rotation_under_way_is_clean() {
         let w = World::new();
         let mut app = w.join("wallet").await;
         let me = app.app_id();
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         w.dispatch.fail_next(if applied {
             Fault::LoseAnswer { path: "ops".into() }
         } else {
@@ -348,7 +348,7 @@ async fn test_held_cursor_restore_of_a_rotation_under_way_is_clean() {
         drop(app);
         let (note, _) = w.note(me, "after the backup");
         let mut restored = restored(&w, &backup).await;
-        let report = restored.receive(None).await.unwrap();
+        let report = restored.receive_known(None).await.unwrap();
         assert_eq!(
             restored.restore_held_cursor(),
             Some(HeldCursor::Clean),
@@ -519,7 +519,7 @@ async fn move_and_read_on(w: &World, router: &Router, app: &mut App, position: u
     w.dispatch.freeze(&freeze).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(moves::NEXT, &next);
-    let _ = app.receive(None).await;
+    let _ = app.receive_known(None).await;
     moves::publish_at(
         w,
         &next,
@@ -527,10 +527,10 @@ async fn move_and_read_on(w: &World, router: &Router, app: &mut App, position: u
         2,
         None,
     );
-    let _ = app.receive(None).await;
+    let _ = app.receive_known(None).await;
     assert_eq!(app.cursor().generation, 2);
     moves::note_at(w, &next, me, "at the next service");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     assert!(next.app(&me).cursor > position);
 }
@@ -686,13 +686,13 @@ async fn test_held_cursor_restore_verdict_survives_a_load() {
 async fn backup_before_an_effect(w: &World, ahead: bool) -> (crate::app::AppBackup, HeldCursor) {
     let mut app = w.join("wallet").await;
     let me = app.app_id();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     let backup = app.backup().await.unwrap();
     let mut verdict = HeldCursor::Clean;
     if ahead {
         w.note(me, "passed since");
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         app.flush_cursor().await.unwrap();
         let position = backup.cursor.seq;
         let held = w.dispatch.app(&me).cursor;
@@ -724,13 +724,13 @@ async fn test_held_cursor_restore_verdict_of_a_page_with_an_effect_survives_a_lo
         let store = Arc::new(MemoryStore::new());
         let effects = w.effects();
         let mut restored = restored_into(&w, Arc::clone(&store) as _, &backup).await;
-        restored.receive(None).await.unwrap();
+        restored.receive_known(None).await.unwrap();
         assert!(w.effects() > effects, "ahead: {ahead}");
         assert_eq!(restored.restore_held_cursor(), Some(verdict));
         drop(restored);
         let mut loaded = load_on(&w, Arc::clone(&store) as _).await.unwrap();
         assert_eq!(loaded.restore_held_cursor(), Some(verdict));
-        loaded.receive(None).await.unwrap();
+        loaded.receive_known(None).await.unwrap();
         assert_eq!(loaded.restore_held_cursor(), Some(verdict));
     }
 }
@@ -749,14 +749,14 @@ async fn test_held_cursor_restore_verdict_survives_an_effect_whose_answer_is_los
             after: 1,
         });
         let effects = w.effects();
-        assert!(restored.receive(None).await.is_err());
+        assert!(restored.receive_known(None).await.is_err());
         assert!(w.effects() > effects, "reload: {reload}");
         assert_eq!(restored.restore_held_cursor(), Some(verdict));
         if reload {
             drop(restored);
             restored = load_on(&w, Arc::clone(&store) as _).await.unwrap();
         }
-        restored.receive(None).await.unwrap();
+        restored.receive_known(None).await.unwrap();
         assert_eq!(
             restored.restore_held_cursor(),
             Some(verdict),

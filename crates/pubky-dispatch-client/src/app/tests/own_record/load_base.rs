@@ -536,6 +536,24 @@ async fn test_own_record_load_under_a_refused_renewal_holds_the_change() {
 }
 
 #[tokio::test]
+async fn test_own_record_under_a_refused_renewal_waits_while_a_newer_one_is_listed() {
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let (mut app, refused) = under_a_refused_renewal(&w, &store).await;
+    let id = app.app_id();
+    assert_change_held(&mut app).await;
+    let next = renew(&w, &refused, &["sample-a"]);
+    list_renewal(&w, id, &refused, &next);
+    app.refresh_identity().await.unwrap();
+    assert_eq!(app.own_identity().listed_cert(&id), Some(next.hash()));
+    assert_eq!(
+        app.state.cert_refused,
+        Some(pubky_dispatch_core::enc::b64(&refused.hash()))
+    );
+    assert!(app.record_waits_for_renewal());
+}
+
+#[tokio::test]
 async fn test_own_record_under_a_refused_renewal_waits_until_another_is_taken() {
     // The record waits for a renewal the app runs with. Once that is taken, with the document
     // or by the first read after another load, a change waits only for the next read.

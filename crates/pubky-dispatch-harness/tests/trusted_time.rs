@@ -52,7 +52,7 @@ async fn join(
     ))
     .await
     .unwrap();
-    Box::pin(app.receive(None)).await.unwrap();
+    Box::pin(app.receive_and_look_up(None)).await.unwrap();
     (app, protocol)
 }
 
@@ -144,7 +144,7 @@ async fn test_trusted_time_missing_for_hours_loses_nothing_and_asks_nothing() {
         }
         for app in [&mut wallet, &mut shop] {
             for _ in 0..3 {
-                let read = Box::pin(app.receive(None)).await;
+                let read = Box::pin(app.receive_and_look_up(None)).await;
                 assert!(
                     matches!(&read, Err(AppError::Dispatch(error)) if error.code() == Some(ErrorCode::Unavailable)),
                     "{read:?}"
@@ -184,9 +184,9 @@ async fn test_trusted_time_missing_for_hours_loses_nothing_and_asks_nothing() {
     Box::pin(carols.run_due()).await.unwrap();
     assert_eq!(carols.status(), SignerStatus::Signing);
     for _ in 0..2 {
-        Box::pin(wallet.receive(None)).await.unwrap();
+        Box::pin(wallet.receive_and_look_up(None)).await.unwrap();
         Box::pin(wallet.flush_outbox()).await.unwrap();
-        Box::pin(shop.receive(None)).await.unwrap();
+        Box::pin(shop.receive_and_look_up(None)).await.unwrap();
     }
     assert_eq!(received.received().len(), 2);
     assert_eq!(wallet.provider_health(), ProviderHealth::Ok);
