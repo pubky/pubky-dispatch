@@ -1483,6 +1483,7 @@ async fn nearly_full(w: &World, protocol: &Arc<FlakyProtocol>, kept: u16, denied
     let kept_prefixes: Vec<_> = crate::app::send::KEPT_IN_PLACE
         .into_iter()
         .chain([crate::app::put_back::RELEASED_PREFIX])
+        .chain(crate::app::history::KEPT_IN_PLACE)
         .collect();
     let mut wipe = app.tx().unwrap();
     wipe.delete_all_but(&kept_prefixes).unwrap();
@@ -3128,7 +3129,8 @@ async fn test_restore_in_place_refused_when_newly_held_messages_overflow_the_com
         let protocol = CertCheckProtocol::new(Some(JOURNAL), None);
         let mut app = app_at_the_size_edge(&w, &protocol, &store, 64, false, 0).await;
         let backup = layered(&mut app).await;
-        for _ in 0..2 {
+        // In place the wipe is smaller by the deletes of what it keeps, some 60 bytes each.
+        for _ in 0..4 {
             app.queue(crate::app::OutgoingMessage::new(
                 [9; 32],
                 "sample.note",

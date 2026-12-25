@@ -906,6 +906,8 @@ The Dispatch coordinates what is in use. Records that are finished can move to t
 - a **history folder** at the Homeserver, under a path the protocol adds to the app's grant (Section 3.4);
 - which records are finished and since when, what an app may do with a copy kept over a delete (Section 8.2), and what it means for the protocol that a record isn't at the service.
 
+A collection that history records lie in holds nothing that moves itself, and neither does any other with a policy that is permanent in every generation: an app knows by that policy which collections it lists last (Looking a record up, below).
+
 For example, `tasks` could keep one history for its closed tasks, with the history record in `task_history` and the folder `/priv/tasks/v1/history/`.
 
 **What there is:**
@@ -924,7 +926,7 @@ Files, pages and roots are sealed under the read scope's key as record values ar
 - An app keeps the index it has read, as a union: a later root that lacks a file the app knows never removes it, and one with an earlier `lost_before`, or none, never takes a later one back.
 - An app whose grant lacks the folder can't tell, and does everything that needs no look-up.
 
-**After a provider loss** (Section 12.6), or while the app finds no history record and `recovery_from` is set, the history record may be older than the files. A history record is settled when its version's generation is above `recovery_from`, its view shows it neither divergent nor doubtful, and the app takes its current write. Until then an app that looks up or moves first lists the folder's roots, reads every one and joins them: the files of all, each once, in new pages and a new root, which it names in the history record it writes. Before that, *not listed* is no answer. An empty folder without a history record means that nothing was moved.
+**After a provider loss** (Section 12.6), or while the app finds no history record and `recovery_from` is set, the history record may be older than the files. A history record is settled when its version's generation is above `recovery_from`, its view shows it neither divergent nor doubtful, and the app takes its current write. Until then an app that looks up or moves first lists the folder's roots, reads every one and joins them: the files of all, each once, in new pages and a new root, which it names in the history record it writes. Where the root that the current history record names, or one that the app itself wrote to join over that same record, has all of this already, the app names that one instead. Before that, *not listed* is no answer. An empty folder without a history record means that nothing was moved.
 
 **A lost part.** The Homeserver the identity names can lose the root or a page: it answers that the file isn't there, or gives bytes that differ from the name or don't open, while the history record, or a root still in the folder, names it. An answer that doesn't come, or a refusal, is no loss. A lost history file needs nothing: its page still says which records can't be told.
 

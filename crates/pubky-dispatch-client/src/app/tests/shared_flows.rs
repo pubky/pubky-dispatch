@@ -80,6 +80,13 @@ pub(crate) struct ItemsProtocol {
     pub(crate) forbids_deletes: std::sync::atomic::AtomicBool,
     /// Whether the finished records of the protocol's collections move to history files.
     pub(crate) has_history: std::sync::atomic::AtomicBool,
+    /// Whether only the records of sub-scopes have one.
+    only_sub_histories: std::sync::atomic::AtomicBool,
+    /// The collection of the history record, in place of `sample.history`.
+    history_record: std::sync::Mutex<Option<Collection>>,
+    /// Whether a value other than the one seen goes back on it: for a write that builds on what
+    /// is held (`true`), or for one that doesn't.
+    fixed_where_held: std::sync::Mutex<Option<bool>>,
     /// The item each receive step asks for in the history, and what it was told.
     asks_moved: std::sync::Mutex<Option<[u8; 32]>>,
     told_moved: std::sync::Mutex<Vec<crate::app::Moved>>,
@@ -296,7 +303,16 @@ impl Protocol for ItemsProtocol {
                 .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn history_of(&self, _: &str, policy: &Policy) -> Option<crate::app::History> {
+    fn history_of(&self, collection: &str, policy: &Policy) -> Option<crate::app::History> {
+        let sub_scope = pubky_dispatch_core::scopes::split(&policy.read_scope).and_then(|s| s.1);
+        if collection == "sample.history"
+            || (sub_scope.is_none()
+                && self
+                    .only_sub_histories
+                    .load(std::sync::atomic::Ordering::SeqCst))
+        {
+            return None;
+        }
         let own = |policy: &Policy| {
             let scopes: Vec<_> = policy.write_scopes.iter().map(String::as_str).collect();
             let policy = Policy::new(&policy.read_scope, &scopes).permanent(None);
@@ -310,11 +326,15 @@ impl Protocol for ItemsProtocol {
             .filter(|collection| collection.family == crate::app::PolicyFamily::Fixed)
             .cloned()
             .unwrap_or_else(|| own(policy));
+        let other = self.history_record.lock().unwrap().clone();
+        let record = other.unwrap_or(record);
         self.has_history
             .load(std::sync::atomic::Ordering::SeqCst)
             .then(|| crate::app::History {
                 record: RecordTarget::new(record, b""),
-                folder: "/priv/sample/history/".into(),
+                folder: sub_scope.map_or("/priv/sample/history/".into(), |sub| {
+                    format!("/priv/sample/history/{sub}/")
+                }),
             })
     }
 
@@ -513,6 +533,7 @@ impl Protocol for ItemsProtocol {
         value: Option<&[u8]>,
         base: WriteBase,
     ) -> Option<String> {
+        let is_fixed = *self.fixed_where_held.lock().unwrap() == Some(base.held);
         self.bases.lock().unwrap().push(base);
         let Some(value) = value else {
             return ((seen.is_some()
@@ -529,6 +550,9 @@ impl Protocol for ItemsProtocol {
             && held.contains(forbidden)
         {
             return Some("sample: a forbidden item".to_owned());
+        }
+        if is_fixed && ids(seen) != held {
+            return Some("sample: a record changed".to_owned());
         }
         let pad = "\u{e9}".repeat(*self.pad.lock().unwrap());
         ids(seen)

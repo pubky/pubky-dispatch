@@ -62,20 +62,24 @@ async fn test_history_look_up_of_a_file_it_cant_read_cant_tell() {
     }
 }
 
-/// A file refused to the app has nothing to wait for. One the app can't read yet has, and so has
-/// one that another Homeserver than the user's doesn't have or give.
+/// A file refused to the app has nothing to wait for. One the app can't read yet has, unless
+/// another file of the record is lost, and so has one that another Homeserver than the user's
+/// doesn't have or give.
 #[tokio::test]
 async fn test_history_look_up_says_whether_a_file_may_come_later() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let first = put_file(&s, &phone, &[("a", &["1"])]);
     let later = put_stored(&s, &phone, StoredKind::File, br#"{"v":2}"#);
-    let keys = [phone.record_key(&s.target("b")).unwrap()];
+    let keys = ["b", "c"].map(|natural| phone.record_key(&s.target(natural)).unwrap());
     let later = ListedFile::new(later, &keys).unwrap();
-    let root = put_index(&s, &phone, &[first.clone(), later]);
+    let gone = put_file(&s, &phone, &[("c", &["1"])]);
+    spoil(&s, StoredKind::File, &gone.name, None);
+    let root = put_index(&s, &phone, &[first.clone(), later, gone]);
     name_root(&mut phone, root).await;
     background(&s, &mut phone).await;
-    assert_eq!(look_up(&s, &phone, &["b"]).await, [FOUND_LATER]);
+    let found = look_up(&s, &phone, &["b", "c"]).await;
+    assert_eq!(found, [FOUND_LATER, FOUND_LOST]);
     let refuses = Refuses {
         homeserver: &s.w.homeserver,
         writes: false,
@@ -214,7 +218,8 @@ async fn test_history_index_of_a_record_goes_beside_the_background_work() {
     assert_eq!(moved(&s, &phone, "a").await, listed);
 }
 
-/// A record the index didn't list when the look-up began may have moved while it ran.
+/// A record may have moved while the look-up ran, one that the index didn't list when it began and
+/// one that it did: then it is in one more file.
 #[tokio::test]
 async fn test_history_look_up_over_a_changed_index_cant_tell() {
     let s = with_history();
@@ -231,7 +236,12 @@ async fn test_history_look_up_over_a_changed_index_cant_tell() {
     let read = began.read(s.w.homeserver.as_ref()).await;
     assert_eq!(
         phone.finish_look_up(read).await.unwrap(),
-        [Found::Values(vec![value(&["1"])]), FOUND_LATER]
+        [FOUND_LATER, FOUND_LATER]
+    );
+    background(&s, &mut phone).await;
+    assert_eq!(
+        look_up(&s, &phone, &["a", "b"]).await,
+        ["1", "2"].map(|item| Found::Values(vec![value(&[item])]))
     );
 }
 
@@ -318,10 +328,7 @@ async fn test_history_lets_a_copy_go_that_a_file_accounts_for() {
         );
         // A copy that stays is compared with a file once, until the app starts again.
         assert_eq!(background(&s, &mut phone).await, 0);
-        let me = phone.app_id();
-        drop(phone);
-        let phone = App::load(s.env(), s.protocol.clone(), World::config(), me);
-        let mut phone = phone.await.unwrap();
+        let mut phone = restarted(&s, phone).await;
         // It has to list the history record's collection first, which it didn't have when it joined.
         phone.receive(None).await.unwrap();
         assert_eq!(background(&s, &mut phone).await, usize::from(!goes));

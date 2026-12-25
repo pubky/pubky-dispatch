@@ -14,6 +14,21 @@ use crate::json::check_json;
 /// The members of a document this version doesn't know, in their order, each with its value's text.
 pub(super) type Others = Vec<(String, String)>;
 
+/// Take each member of `more` whose name `others` doesn't have yet.
+pub(super) fn take_others(others: &mut Others, more: &Others) {
+    for (name, value) in more {
+        if !others.iter().any(|(known, _)| known == name) {
+            others.push((name.clone(), value.clone()));
+        }
+    }
+}
+
+/// Whether `others` has a member of each name that `more` has.
+pub(super) fn has_names_of(others: &Others, more: &Others) -> bool {
+    more.iter()
+        .all(|(name, _)| others.iter().any(|(known, _)| known == name))
+}
+
 /// The members of a JSON object, each with its value's text.
 pub(super) struct Members<'a>(Vec<(String, &'a str)>);
 
