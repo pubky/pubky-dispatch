@@ -1178,6 +1178,70 @@ async fn test_recovery_in_place_takes_a_first_receive_key_above_zero() {
     replay.db.drop_database().await.expect("drop");
 }
 
+#[tokio::test]
+async fn test_recovery_in_place_starts_at_any_higher_generation() {
+    // The account serves generation 1 while the identity's newest one is 2, which this service
+    // never served or lost with its mark. A provider loss of 2 starts generation 3 here, as a
+    // loss of 1 starts 2: the chain begins with its record, the mark moves, and the App IDs
+    // held for the next generation join (Dispatch wire 3.3, 3.7, 7.3 Table 3, 7.4.2).
+    let Some(replay) = replay().await else { return };
+    let (key, at) = serving_with_a_held_app(&replay).await;
+    let before = held(&replay).await;
+    assert_eq!(before.generation(), 1);
+    sweep_before_delivery(&replay, at).await;
+    let (state, mark) = (snapshot(&replay).await, mark_of(&replay).await);
+    let started = |generation, recovery_from| {
+        start_after(&before, key, move |body| {
+            body.generation = generation;
+            body.recovery_from = recovery_from;
+        })
+    };
+    let key_change = start_after(&before, key, |body| {
+        body.generation = 3;
+        body.recovery_from = None;
+        body.service_keys
+            .push(pubky_dispatch_core::records::ServiceKeyEntry { generation: 1, key });
+    });
+    let not_higher = start_after(&before, key, |body| {
+        body.generation = 3;
+        body.recovery_from = Some(2);
+        body.version = before.version();
+    });
+    for (what, doc, refused) in [
+        (
+            "another lost generation",
+            started(3, Some(1)),
+            "bad_request",
+        ),
+        ("a key change", key_change, "bad_request"),
+        ("not a higher version", not_higher, "stale_identity"),
+    ] {
+        let (answer, _) = deliver(&replay, doc, Some(before.hash()), at).await;
+        assert_eq!(code(&answer).1, refused, "{what}");
+        assert_eq!(snapshot(&replay).await, state, "{what}: nothing changes");
+        assert_eq!(mark_of(&replay).await, mark, "{what}: the mark stays");
+    }
+    let (answer, _) = deliver(&replay, started(3, Some(2)), None, at).await;
+    assert_eq!(answer.status, 200, "{}", json_of(&answer));
+    let head = head_of(&answer);
+    assert_eq!((head.generation, head.seq), (3, 2), "the record, then it");
+    assert_eq!(held(&replay).await.generation(), 3);
+    assert_eq!(mark_of(&replay).await.generation, 3);
+    let created = created_at(&replay).await;
+    let path = format!("/v1/{}/apps", alice_id());
+    let shown = signer_request_at_creation("GET", &path, Vec::new(), at, Some(created));
+    let shown = json_of(&replay.service.handle(shown).await);
+    assert_eq!(shown["recovery"]["recovery_from"], 2, "{shown}");
+    let kept = shown["apps"].as_array().expect("apps").iter();
+    let held_out = pubky_dispatch_core::enc::zbase32_encode(&HELD_REVOKED);
+    assert!(
+        kept.into_iter()
+            .any(|app| app["app_id"] == held_out.as_str()),
+        "{shown}"
+    );
+    replay.db.drop_database().await.expect("drop");
+}
+
 /// alice's next version of `on`, in its generation, as `edit` changes it.
 async fn deliver_after(
     replay: &Replay,

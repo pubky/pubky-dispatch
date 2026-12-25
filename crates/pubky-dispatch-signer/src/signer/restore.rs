@@ -11,9 +11,10 @@
 //!   every answer there is checked with it; after a service key change, an answer the key
 //!   the version names didn't sign is read again under the key the Homeserver's copy of the
 //!   lost generation names, at that origin and below the backup's version, and under no
-//!   other key. Either way its copy of the lost generation below the backup's version, or a
-//!   signed `503 recovery_required` naming the lost generation or the backup's, counts as no
-//!   copy. Any other copy makes the backup stale, and the restore is refused;
+//!   other key. Either way its copy of the lost generation or an earlier one below the
+//!   backup's version, or a signed `503 recovery_required` naming a generation up to the
+//!   backup's, counts as no copy. Any other copy makes the backup stale, and the restore is
+//!   refused;
 //! - the Homeserver's copy is neither newer than the backup's version nor another document at
 //!   it.
 //!
@@ -1277,8 +1278,8 @@ impl Signer {
             // A recovery's version is in progress again also where the service the recovery
             // went to can't be reached (Dispatch spec 12.6 step 1, wire 3.13).
             Err(ClientError::Transport(_)) if is_recovery(&view) => no_copy(),
-            // In place, before the service takes the version, its notice for the lost
-            // generation or the version's counts as no copy (Dispatch wire 3.13).
+            // In place, before the service takes the version, its notice for a generation up to
+            // the version's counts as no copy (Dispatch wire 3.13).
             Err(ClientError::Dispatch {
                 code: ErrorCode::RecoveryRequired,
                 current,
@@ -1324,8 +1325,8 @@ impl Signer {
             .identity
             .as_ref()
             .and_then(|signed| IdentityDoc::verify(signed, &identity).ok());
-        // In place, the service still serves the lost generation until it takes the version:
-        // its copy of that generation counts as no copy (Dispatch wire 3.13).
+        // In place, the service still serves the lost generation or an earlier one until it
+        // takes the version: its copy counts as no copy (Dispatch wire 3.13).
         let answer = without_the_lost_copy(&view, answer, &identity);
         let (first, verified) = self
             .check_restore(&view, answer.identity.as_ref(), local.as_ref(), read)
@@ -1804,9 +1805,9 @@ impl Signer {
     /// `GET /apps` read again under `serving`, the key the recovery's service served the
     /// lost generation with before it changed its key (Dispatch wire 3.13). The answer is
     /// returned whole: [`Signer::restore_from_copy`] takes its copy as a source of removals
-    /// and then leaves a copy of the lost generation out, as for every answer. A signed
-    /// `503 recovery_required` naming the lost generation or the backup's shows no copy, and
-    /// the restore is that recovery in progress again.
+    /// and then leaves a copy of the lost generation or an earlier one out, as for every
+    /// answer. A signed `503 recovery_required` naming a generation up to the backup's shows no
+    /// copy, and the restore is that recovery in progress again.
     async fn apps_under_serving_key(
         &self,
         view: &BackupView,
@@ -2499,8 +2500,9 @@ fn serving_key_in_place(view: &BackupView, published: Option<&IdentityDoc>) -> O
 }
 
 /// `answer` with its copy left out when, under a backup of a recovery's version, that copy is
-/// the lost generation's, at the origin the version names and below its version: the service
-/// still serving there until it takes the version, a recovery in place (Dispatch wire 3.13).
+/// the lost generation's or an earlier one's, at the origin the version names and below its
+/// version: the service still serving there until it takes the version, a recovery in place
+/// (Dispatch wire 3.13).
 // Its one caller is `restore_from_copy`, after it has taken the verified copy as a source:
 // no path into the restore leaves the copy out before that.
 fn without_the_lost_copy(
@@ -2515,7 +2517,7 @@ fn without_the_lost_copy(
             .as_ref()
             .and_then(|signed| IdentityDoc::verify(signed, identity).ok())
             .is_some_and(|copy| {
-                Some(copy.generation()) == doc.body().recovery_from
+                copy.generation() < doc.generation()
                     && copy.version() < doc.version()
                     && copy.inbox().url == doc.inbox().url
             });
@@ -2525,16 +2527,14 @@ fn without_the_lost_copy(
     answer
 }
 
-/// Whether a signed `503 recovery_required`'s `current` names the lost generation or the
+/// Whether a signed `503 recovery_required`'s `current` names a generation up to the
 /// version's, under a backup of a recovery's version: the service before it takes the version
 /// (Dispatch wire 3.13, 7.6).
 fn notice_before_the_recovery(view: &BackupView, current: &serde_json::Value) -> bool {
     let doc = &view.identity_doc;
     is_recovery(view)
-        && pubky_dispatch_core::http::RecoveryNotice::from_current(current).is_ok_and(|notice| {
-            Some(notice.generation) == doc.body().recovery_from
-                || notice.generation == doc.generation()
-        })
+        && pubky_dispatch_core::http::RecoveryNotice::from_current(current)
+            .is_ok_and(|notice| notice.generation <= doc.generation())
 }
 
 /// Whether the backup `view` holds the version that starts a recovery: `recovery_from` the
