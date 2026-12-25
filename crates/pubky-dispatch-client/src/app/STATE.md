@@ -224,7 +224,8 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   blind. The stored blind lets a reader build the next write after a listing, including
   on a restored app (Dispatch wire 1.5, 6.2).
 - **A restore is one commit:** the namespace cleared (in place, all of it but the delivery
-  state, "A restore decides on each message" below), the app's restored state and each
+  state, the ends of put-back holds and what the device keeps of the histories, "A restore
+  decides on each message" below), the app's restored state and each
   registered protocol's backup layer under its `p/<name>/`, all checked before it, so a
   failure leaves none of them. A layer of a protocol not registered refuses the restore,
   and a newly registered protocol without a layer is handed none, as every protocol is
@@ -273,8 +274,12 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   message, so a record that stands costs the commit nothing and no acceptance, refusal or
   give-up is undone, by this restore or the next. It leaves `hist/`, `histp/` and `histn/`
   too (`history::KEPT_IN_PLACE`): the device opened or wrote those files, and no backup names
-  them. A fresh restore, onto an empty store or another installation's, wipes them too and
-  holds nothing of any message: the first row.
+  them. One of these rows that doesn't read as the app reads it is deleted in the same commit
+  (`history::unreadable_rows`), and the app reads the index again from the Homeserver: left
+  there, it would fail every look at its history. A restore of the backup restored last looks for
+  such rows too, so it repairs the store instead of finding nothing to do. A fresh restore, onto
+  an empty store or another installation's, wipes all of this too and holds nothing of any
+  message: the first row.
 
   | The store holds \ the backup carries | nothing | owed a first delivery | owed a re-send | refused for good |
   |---|---|---|---|---|
@@ -326,10 +331,10 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   the same way, so no later restore undoes or repeats either; an `out/`, `sent/` or `sentt/` record that doesn't read, sits under
   another message's key or disagrees with its message's outbox record is deleted; an
   `outgone/` mark whose time doesn't read is written again. A store deletes by prefix, so
-  the wipe that leaves those five prefixes is every other prefix spelled out, about 200 KiB
-  of deletes (`Tx::delete_all_but`). Every restore pays them, a fresh one deleting the five
-  as well, so a backup that passes its own check fits in place when the store adds nothing;
-  what the store adds (its holds, a restore hold per newly held message, the
+  the wipe that leaves the eight prefixes, these four, `holdend/`, `hist/`, `histp/` and
+  `histn/`, is every other prefix spelled out, about 235 KiB of deletes (`Tx::delete_all_but`).
+  Every restore pays them, a fresh one deleting the eight as well, so a backup that passes its
+  own check fits in place when the store adds nothing; what the store adds (its holds, a restore hold per newly held message, the
   `MessagesHeldAtRestore` duty events naming them, its duty events and owed
   calls) must fit the commit beside the backup (`Refusal::CarriedTooLarge`).
 - **A give-up says "undelivered" only when no request can have carried the message:** an
@@ -871,7 +876,8 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 Deleting the keys on a leave also removes `clpage/`, `clwrite/`, `hist/`, `histp/`, `histn/`, `rec/`, `recc/`, `rcare/`, `hw/`, `recname/`, `out/`, `sent/`,
 `sentt/`, `invite/`, `opq/` and `opqm/`, and the ends of kept batches and their indexes (`kb/`,
 `kbt/`, `kbm/`, `kba/`): a left app flushes no outbox, so nothing would prune them after. A restore replaces the namespace, these keys included, but
-for the `out/` records and `hw/` marks its backup carries, and sets `list_due`. `rec/`, `clent/` and `claim/` hold the evidence of the shared state that
+for the `out/` records and `hw/` marks its backup carries, and sets `list_due`. In place it leaves `out/`,
+`sent/`, `sentt/`, `hist/`, `histp/` and `histn/` as they are, but for the rows of them that don't read. `rec/`, `clent/` and `claim/` hold the evidence of the shared state that
 uploads carry (`App::shared_evidence`).
 
 ## What the app owes its protocol: restores and provider changes

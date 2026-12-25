@@ -2737,10 +2737,13 @@ impl App {
             // A load reads only part of the store. What it leaves unread and damaged could
             // fail every read of the feed, so it is found here and the restore repairs it:
             // the owed calls as each read takes them, one owed to a protocol not registered
-            // here included, which the restore leaves out.
+            // here included, which the restore leaves out, and what is kept of the histories.
             Self::owed_calls_in(&reader, protocols).await?;
             let kept = Self::kept_for_protocol(&reader, protocols).await?;
-            if kept.is_none_or(|kept| kept.lost_duties > 0) || !reader.reads_whole().await? {
+            if kept.is_none_or(|kept| kept.lost_duties > 0)
+                || !reader.reads_whole().await?
+                || !history::unreadable_rows(&reader).await?.is_empty()
+            {
                 return Ok(None);
             }
             let mut app =
@@ -3654,6 +3657,12 @@ impl App {
             } else {
                 send::LiveOutbox::default()
             };
+            // The wipe leaves what the device keeps of the histories, but none that doesn't read.
+            let unread_history = if same_installation {
+                history::unreadable_rows(&old).await?
+            } else {
+                Vec::new()
+            };
             // The store's message holds, kept apart by kind for the deliveries the restored
             // outbox owes.
             let store_held: BTreeSet<String> = if same_installation {
@@ -3880,6 +3889,9 @@ impl App {
                 tx.delete_all_but(&kept)?;
                 if !same_installation {
                     tx.delete_prefixes(&kept)?;
+                }
+                for key in &unread_history {
+                    tx.delete(key)?;
                 }
                 // The certificate refused goes with its carried duty event, so a read that
                 // finds it again refuses it with no second event; the store's own, newer in

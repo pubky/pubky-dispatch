@@ -19546,14 +19546,10 @@ async fn test_record_put_back_release_from_prior_wait_notice_respects_its_delete
     assert!(replacement_at(&reader, &second.0).is_none());
 }
 
-#[tokio::test]
-async fn test_record_put_back_provider_loss_ends_the_hold() {
+/// The service is lost, and the identity goes on at another one, whose feed starts again:
+/// generation 2.
+fn lose_to_another_service(s: &Setup) -> Arc<crate::testing::ScriptedDispatch> {
     use super::moves::{NEXT, next_key, publish_at};
-    let s = Setup::new();
-    let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
-    let key = reader.record_key(&target).unwrap();
-    read_on(&mut reader).await;
-    assert!(replacement_at(&reader, &key).is_some());
     s.w.clock.advance_ms(60_000);
     let signing = next_key();
     let next = crate::testing::ScriptedDispatch::recovering(
@@ -19573,6 +19569,17 @@ async fn test_record_put_back_provider_loss_ends_the_hold() {
         Some(1),
     );
     s.w.dispatch.lock().not_hosted_unpinned = true;
+    next
+}
+
+#[tokio::test]
+async fn test_record_put_back_provider_loss_ends_the_hold() {
+    let s = Setup::new();
+    let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
+    let key = reader.record_key(&target).unwrap();
+    read_on(&mut reader).await;
+    assert!(replacement_at(&reader, &key).is_some());
+    lose_to_another_service(&s);
     reader.refresh_identity().await.unwrap();
     // Ended in the loss's own commit: a follow without a read leaves no hold.
     reader.follow_provider().await.unwrap();
@@ -19598,6 +19605,140 @@ async fn test_record_put_back_provider_loss_ends_the_hold() {
             .await
             .unwrap()
             .is_empty()
+    );
+}
+
+/// A protocol beside [`ItemsProtocol`] that takes missed items alone.
+#[derive(Default)]
+struct Beside {
+    /// The `seq` of each missed item it took, in order.
+    missed: Mutex<Vec<u64>>,
+    /// The `seq` of the missed item whose call fails.
+    failing: Mutex<Option<u64>>,
+}
+
+impl Protocol for Beside {
+    fn name(&self) -> String {
+        "beside".into()
+    }
+
+    fn has_keys(&self, _: &str) -> bool {
+        false
+    }
+
+    fn sent_between_own_apps(&self, _: &str) -> bool {
+        false
+    }
+
+    fn check_scopes(&self, _: &Message, _: &AppCert, _: &AppCert) -> Result<(), String> {
+        Err("beside: takes no messages".into())
+    }
+
+    fn accepts(&self, _: &AppCert) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn check_body(&self, _: &crate::app::ReceivedMessage) -> Result<(), String> {
+        Err("beside: takes no messages".into())
+    }
+
+    fn resend_needed(
+        &self,
+        _: &crate::app::ResendNeeded,
+    ) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
+        Ok(Vec::new())
+    }
+
+    fn missed(&self, missed: &MissedEntries) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
+        if *self.failing.lock().unwrap() == Some(missed.seq) {
+            return Err(crate::error::StoreError::Unavailable.into());
+        }
+        self.missed.lock().unwrap().push(missed.seq);
+        Ok(Vec::new())
+    }
+}
+
+/// Reads until one says there is no more to read: how many it took.
+async fn read_to_the_end(app: &mut App) -> usize {
+    for reads in 1..50 {
+        if !app.receive(None).await.unwrap().more {
+            return reads;
+        }
+    }
+    panic!("the reads don't end");
+}
+
+/// A protocol that lacks a call from before a provider loss stands in the lost sequence, at a
+/// higher `seq` than any item since. That is no place in the current sequence: the other protocol
+/// is told every item of it, in order, also while a hold bounds the cursor (Dispatch spec 8.3,
+/// 10.3). The app may not read the lists: the gap that a loss leaves in the deny list would hold
+/// every protocol until the call is taken.
+#[tokio::test]
+async fn test_receive_after_a_loss_tells_every_item_beside_a_call_from_before() {
+    let s = Setup::new();
+    let beside = Arc::new(Beside::default());
+    let mut writer = s.join("wallet").await;
+    let protocols = crate::app::ProtocolSet::new(vec![
+        s.protocol.clone() as Arc<dyn Protocol>,
+        beside.clone() as Arc<dyn Protocol>,
+    ])
+    .unwrap();
+    let config = AppConfig {
+        page_size: 1,
+        ..World::config()
+    };
+    let mut permissions = ALL_PERMISSIONS.to_vec();
+    permissions.retain(|permission| *permission != Permission::ListsRead);
+    let request = s.approve(&app_keys("phone"), &permissions);
+    let reader = App::join(s.env(), protocols, config, request);
+    let mut reader = Box::pin(reader).await.unwrap();
+    let now = s.w.clock.now_ms();
+    let mut lacked = 0;
+    for _ in 0..40 {
+        lacked = s.w.dispatch.push_missed(1, now, now);
+    }
+    *beside.failing.lock().unwrap() = Some(lacked);
+    read_to_the_end(&mut reader).await;
+    assert_eq!(reader.told("beside"), (1, lacked - 1));
+
+    let next = lose_to_another_service(&s);
+    for app in [&mut writer, &mut reader] {
+        app.refresh_identity().await.unwrap();
+        app.follow_provider().await.unwrap();
+        read_to_the_end(app).await;
+    }
+    let target = s.target("protected");
+    writer
+        .put_record(&target, &value(&["trusted"]), vec![])
+        .await
+        .unwrap();
+    read_to_the_end(&mut reader).await;
+    s.protocol
+        .hold_deletes
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    writer.delete_record(&target, vec![]).await.unwrap();
+    read_to_the_end(&mut reader).await;
+    assert_ne!(reader.put_back_limit(None), u64::MAX);
+    assert_eq!(reader.cursor().generation, 2);
+
+    s.protocol.sample.missed.lock().unwrap().clear();
+    beside.missed.lock().unwrap().clear();
+    let later: Vec<_> = (0..10).map(|_| next.push_missed(1, now, now)).collect();
+    assert!(later.iter().all(|seq| *seq < lacked - 1));
+    assert!(read_to_the_end(&mut reader).await > 1);
+    let told: Vec<_> = {
+        let missed = s.protocol.sample.missed.lock().unwrap();
+        missed.iter().map(|missed| missed.seq).collect()
+    };
+    assert_eq!(told, later);
+    assert_eq!(reader.told("beside"), (1, lacked - 1));
+    assert!(beside.missed.lock().unwrap().is_empty());
+    // It is told all of them too, once it takes the call.
+    *beside.failing.lock().unwrap() = None;
+    read_to_the_end(&mut reader).await;
+    assert_eq!(
+        *beside.missed.lock().unwrap(),
+        [&[lacked], &later[..]].concat()
     );
 }
 

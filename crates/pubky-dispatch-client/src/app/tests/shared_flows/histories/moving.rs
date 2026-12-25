@@ -8,9 +8,11 @@ use pubky_dispatch_core::http::{NoticeReason, RecoveryNotice};
 use super::movable::movable;
 use super::*;
 use crate::app::records::{SeenMark, seen_key};
+use crate::app::state::encode;
 use crate::app::{
     Finished, HistoryHomeserver, HomeserverReader, HomeserverWriter, Movable, SharedRecord,
 };
+use crate::error::StoreError;
 use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
@@ -940,6 +942,65 @@ async fn test_history_restored_app_removes_no_listed_file() {
                 "{written}: {path}"
             );
         }
+    }
+}
+
+/// A row of a history that the device can't read fails every step of that history. A restore in
+/// place, which leaves the other rows, deletes it, also where it is of the backup restored last.
+/// The app then reads the index again from the Homeserver.
+#[tokio::test]
+async fn test_history_row_that_doesnt_read_goes_with_a_restore_in_place() {
+    let not_a_note = json!({ "file": b64(&[1; 32]), "replaced": ["x"], "own": [] });
+    for (prefix, is_json) in ["hist/", "histp/", "histn/"]
+        .into_iter()
+        .flat_map(|prefix| [(prefix, false), (prefix, true)])
+    {
+        let case = format!("{prefix}, JSON: {is_json}");
+        let (s, mut phone) = Box::pin(with_finished_records()).await;
+        let backup = phone.backup().await.unwrap();
+        move_all(&s, &mut phone).await;
+        let listed = moved(&s, &phone, "r0").await;
+        assert!(matches!(listed, Moved::Listed(_)), "{case}");
+        for restored_before in [false, true] {
+            let mut rows = phone.reader().scan_raw(prefix).await.unwrap();
+            let (rest, row) = rows.pop().unwrap_or_else(|| {
+                let key = phone.record_key(&history()).unwrap();
+                (b64(&key), encode(&not_a_note).unwrap())
+            });
+            let mut row: Value = serde_json::from_slice(&row).unwrap();
+            match prefix {
+                "hist/" => row["d"]["root"]["json"] = json!("{}"),
+                "histp/" => row["d"] = json!("{}"),
+                _ => row["d"] = not_a_note.clone(),
+            }
+            let damaged = if is_json {
+                serde_json::to_vec(&row).unwrap()
+            } else {
+                b"not a value".to_vec()
+            };
+            let key = format!("{prefix}{rest}");
+            let mut tx = phone.tx().unwrap();
+            tx.put_raw(&key, damaged.clone()).unwrap();
+            phone.commit(tx).await.unwrap();
+            phone = restarted(&s, phone).await;
+            let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+            let (_, error) = failed_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
+            let corrupt = matches!(error, AppError::Store(StoreError::Corrupt));
+            assert!(corrupt, "{case}: {error:?}");
+            drop(phone);
+            let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &backup);
+            phone = Box::pin(restored).await.unwrap();
+            assert!(!phone.already_restored(), "{case}, {restored_before}");
+            let rows = phone.reader().scan_raw(prefix).await.unwrap();
+            assert!(rows.iter().all(|(_, row)| *row != damaged), "{case}");
+            phone.refresh_identity().await.unwrap();
+            phone.receive(None).await.unwrap();
+            move_all(&s, &mut phone).await;
+            assert_eq!(moved(&s, &phone, "r0").await, listed, "{case}");
+        }
+        drop(phone);
+        let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &backup);
+        assert!(Box::pin(restored).await.unwrap().already_restored());
     }
 }
 
