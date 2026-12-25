@@ -1381,14 +1381,14 @@ impl App {
     }
 
     /// The page of the list of claims after `before`, or the first one (`GET /claims`, Dispatch
-    /// wire 7.4.8), checked, and the commit for what is taken from it, which keeps its head: a
-    /// page of another generation than the one the app follows, or older than the newest state
-    /// the app has seen or than `before`, is refused, and one that contradicts the chain or
+    /// wire 7.4.8), checked, and the commit for what is taken from it, which keeps its head.
+    /// `None` for a page of an earlier generation than the one the app follows, or older than
+    /// the newest state the app has seen or than `before`. One that contradicts the chain or
     /// itself is a rollback.
     async fn claim_page(
         &mut self,
         before: Option<&ClaimPage>,
-    ) -> Result<(ClaimPage, Tx), AppError> {
+    ) -> Result<Option<(ClaimPage, Tx)>, AppError> {
         let after = before.and_then(|page| page.next);
         let result = self.client.claims(after.as_ref(), None).await;
         let page = self.take(result).await?;
@@ -1416,12 +1416,9 @@ impl App {
             || before.is_some_and(|before| page.seq < before.seq);
         if !followed || older {
             self.commit(tx).await?;
-            return Err(Refusal::NotNow(
-                "a page of claims isn't of the state the app has seen".into(),
-            )
-            .into());
+            return Ok(None);
         }
-        Ok((page, tx))
+        Ok(Some((page, tx)))
     }
 
     /// Read the claims of `claim_keys`, and every other claim this app keeps evidence of, in
@@ -1483,7 +1480,12 @@ impl App {
             if before.is_some() && self.spent(&budget) {
                 return Ok(found);
             }
-            let (page, mut tx) = self.claim_page(before.as_ref()).await?;
+            let Some((page, mut tx)) = self.claim_page(before.as_ref()).await? else {
+                return Err(Refusal::NotNow(
+                    "a page of claims isn't of the state the app has seen".into(),
+                )
+                .into());
+            };
             for view in &page.claims {
                 let claim_key = view.claim_key;
                 if !asked.contains(&claim_key) && !singly.contains(&claim_key) {
@@ -1525,8 +1527,9 @@ impl App {
     /// clears the feed's note of the stub (`clstub`, written with the page that passed it,
     /// so a crash loses no mark). With [`CLAIMS_PER_LISTED_PAGE`] marked or more, the list of
     /// claims answers for those it can first ([`Self::reread_from_list`]); a list that fails
-    /// on the network or the Dispatch, or isn't of the state the app has seen, leaves them
-    /// marked. Then at most [`CLAIM_REREADS_PER_READ`] of those left, the oldest marks first,
+    /// on the network or the Dispatch, or is older than the state the app has seen, leaves
+    /// them marked, and an answer of a later generation ends the call, as it does for a read
+    /// of a claim. Then at most [`CLAIM_REREADS_PER_READ`] of those left, the oldest marks first,
     /// are read (`GET /claims/{claim_key}`, one request each): one at least, whatever the
     /// time, so no mark stays for good. [`AppEvent::ClaimChanged`] is raised for each whose
     /// held view or SETTLED proof the read changed. A claim read is unmarked in the commit of
@@ -1567,12 +1570,7 @@ impl App {
         let mut marks = self.reader().scan::<u64>(REREAD_PREFIX).await?;
         if marks.len() >= CLAIMS_PER_LISTED_PAGE && !budget.is_some_and(|b| self.spent(b)) {
             match self.reread_from_list(&marks, budget).await {
-                Ok(())
-                | Err(
-                    AppError::Transport(_)
-                    | AppError::Dispatch(_)
-                    | AppError::Refused(Refusal::NotNow(_)),
-                ) => {}
+                Ok(()) | Err(AppError::Transport(_) | AppError::Dispatch(_)) => {}
                 Err(error) => return Err(error),
             }
             marks = self.reader().scan::<u64>(REREAD_PREFIX).await?;
@@ -1627,7 +1625,9 @@ impl App {
         let held = |kept: KeptClaim| (kept.shown.view, kept.settled_proof);
         let mut before: Option<ClaimPage> = None;
         loop {
-            let (page, mut tx) = self.claim_page(before.as_ref()).await?;
+            let Some((page, mut tx)) = self.claim_page(before.as_ref()).await? else {
+                return Ok(());
+            };
             let mut shown = 0usize;
             for view in &page.claims {
                 let claim_key = view.claim_key;

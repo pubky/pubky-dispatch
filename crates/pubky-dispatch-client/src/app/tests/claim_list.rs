@@ -1124,6 +1124,33 @@ async fn test_claim_list_that_fails_leaves_the_claims_to_their_reads() {
     );
 }
 
+/// A list of a later generation than the app follows ends the call, as a read of a claim does:
+/// no claim is asked for at an account that may not hold it, so none counts as gone.
+#[tokio::test]
+async fn test_claim_list_of_a_later_generation_ends_the_reads() {
+    let (w, router, mut app, phone) = wallet_and_phone(Arc::new(MemoryStore::new())).await;
+    follow_failed(&w, &mut app, &phone, 1..11).await;
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::claims::STUB_SEEN, &()).unwrap();
+    app.commit(tx).await.unwrap();
+    {
+        let mut service = w.dispatch.lock();
+        service.tip.generation = 2;
+        for key in claims_of(1..11) {
+            service.shared.delete_claim(&key);
+        }
+    }
+    let from = router.log().len();
+    let error = app.reread_claims(None).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::NotNow(_))),
+        "{error:?}"
+    );
+    assert_eq!(reads(&router, from), (1, 0));
+    assert_eq!(app.alarm(), None);
+    assert_eq!(marked(&app).await, 10);
+}
+
 /// The pages of the list are read while each answers for five claims or more. One with fewer is
 /// the last, and the other claims are read one by one.
 #[tokio::test]
