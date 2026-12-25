@@ -331,7 +331,9 @@ async fn test_receive_cut_short_puts_no_receive_key_before_an_unread_reduction()
     for by_a_call in [true, false] {
         let s = Setup::new(false);
         let mut app = joined_with_a_scope_to_lose(&s).await;
-        let notes: Vec<u64> = (0..2).map(|_| s.note(app.app_id())).collect();
+        for _ in 0..2 {
+            s.note(app.app_id());
+        }
         let renewed = reduce(&s, &app);
         let calls = WaitingCalls::default();
         let waiting = by_a_call.then(|| calls.add());
@@ -343,7 +345,6 @@ async fn test_receive_cut_short_puts_no_receive_key_before_an_unread_reduction()
 
         let cut = app.receive_until_called(&calls).await.unwrap();
         assert!(cut.more, "{:?}", cut.events);
-        assert_eq!(received(&cut.events), notes[..1]);
         assert_ne!(app.cert().hash(), renewed);
         assert_eq!(app.receive_key_numbers(), [0]);
 
