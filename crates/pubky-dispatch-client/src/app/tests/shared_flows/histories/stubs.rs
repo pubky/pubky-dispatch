@@ -282,10 +282,8 @@ async fn test_history_moves_nothing_beside_a_record_it_cant_take() {
         let file = put_file(&s, &phone, &[("b", &["1"])]);
         let files = std::slice::from_ref(&file);
         Box::pin(shown_with_another_cert(&s, &mut phone, files, true)).await;
-        // The directory answered already, and didn't have the certificate either.
-        let writer = app_keys("wallet").app_id_bytes();
-        let listed = phone.state.own_doc.listed_cert(&writer).unwrap();
-        phone.directory_asked.push(listed);
+        no_directory(&s, 0);
+        no_directory(&s, 0);
         if seen {
             phone.read_record(&history()).await.unwrap();
         }

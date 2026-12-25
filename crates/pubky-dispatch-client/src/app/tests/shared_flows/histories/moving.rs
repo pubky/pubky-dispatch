@@ -731,42 +731,46 @@ async fn test_history_record_written_meanwhile_stays_and_moves_again() {
 }
 
 /// A device restored from a backup made between the writes at the Homeserver and the history
-/// record's removes nothing that the index names by now.
+/// record's removes nothing that the index names by now: the first index, or one that follows the
+/// index in the backup.
 #[tokio::test]
 async fn test_history_restored_app_removes_no_listed_file() {
-    let (s, mut phone) = with_finished_records().await;
-    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
-    for _ in 0..2 {
-        let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
-        let answer = task.run(s.w.homeserver.as_ref()).await;
-        phone.finish_history_task(&mut run, answer).await.unwrap();
-    }
-    assert_eq!(paths(&s, StoredKind::File).len(), 1);
-    let noted = phone.reader().scan_raw("histn").await.unwrap();
-    assert!(!noted.is_empty());
-    let backup = phone.backup().await.unwrap();
-    finish(&s, &mut phone, &mut run).await;
-    let files = paths(&s, StoredKind::File);
-    assert_eq!(files.len(), 2);
-    drop(phone);
-    let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
-    let mut restored = App::restore(
-        s.env_on(store),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
-    let finished = finished_since(&s, &restored, 0).await;
-    let mut run = HistoryRun::moving(finished);
-    while let Ok(Some(task)) = restored.next_history_task(&mut run).await {
-        let answer = task.run(s.w.homeserver.as_ref()).await;
-        let _ = restored.finish_history_task(&mut run, answer).await;
-    }
-    assert_eq!(found_in_files(&s, "new").await.len(), 8);
-    for path in files {
-        assert!(paths(&s, StoredKind::File).contains(&path), "{path}");
+    for written in 1..=2 {
+        let (s, mut phone) = Box::pin(with_finished_records()).await;
+        let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+        while paths(&s, StoredKind::File).len() < written {
+            let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+            let answer = task.run(s.w.homeserver.as_ref()).await;
+            phone.finish_history_task(&mut run, answer).await.unwrap();
+        }
+        let noted = phone.reader().scan_raw("histn").await.unwrap();
+        assert!(!noted.is_empty(), "{written}");
+        let backup = phone.backup().await.unwrap();
+        finish(&s, &mut phone, &mut run).await;
+        let files = paths(&s, StoredKind::File);
+        assert_eq!(files.len(), 2, "{written}");
+        drop(phone);
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+        let (env, config) = (s.env_on(store), World::config());
+        let restored = App::restore(env, s.protocol.clone(), config, &backup);
+        let mut restored = Box::pin(restored).await.unwrap();
+        let finished = finished_since(&s, &restored, 0).await;
+        let mut run = HistoryRun::moving(finished);
+        while let Ok(Some(task)) = restored.next_history_task(&mut run).await {
+            let answer = task.run(s.w.homeserver.as_ref()).await;
+            let _ = restored.finish_history_task(&mut run, answer).await;
+        }
+        let mut other = joined(&s, "new").await;
+        let found = found_by(&s, &mut other, &RECORDS, big).await;
+        assert_eq!(found.len(), 8, "{written}");
+        // No part of the index was lost, so a record it doesn't list never moved.
+        assert_eq!(moved(&s, &other, "z").await, Moved::NotListed, "{written}");
+        for path in files {
+            assert!(
+                paths(&s, StoredKind::File).contains(&path),
+                "{written}: {path}"
+            );
+        }
     }
 }
 
