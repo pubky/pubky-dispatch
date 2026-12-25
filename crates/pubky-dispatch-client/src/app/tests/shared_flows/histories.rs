@@ -14,7 +14,7 @@ use super::*;
 use crate::app::records::record_key_of;
 use crate::app::{
     Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader,
-    HomeserverWriter, LeaveMode, Moved, UserConfirmed, Wanted,
+    HomeserverWriter, LeaveMode, Moved, ProtocolSet, UserConfirmed, Wanted,
 };
 use crate::error::TransportError;
 use crate::testing::TestHomeserver;
@@ -787,13 +787,43 @@ async fn test_history_refuses_a_record_in_the_collection_it_belongs_to() {
     let s = with_history();
     let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
     let own = Collection::new("sample.items", policy);
+    let mut phone = joined(&s, "phone").await;
     *s.protocol.collections.lock().unwrap() = Some(vec![own.clone()]);
     *s.protocol.history_record.lock().unwrap() = Some(own.clone());
-    let mut phone = joined(&s, "phone").await;
     let refused = phone.moved(&own.name, &own.policy, &[1; 32], 0).await;
     assert!(matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))));
     let refused = phone.next_history_task(&mut HistoryRun::reading()).await;
     assert!(matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))));
+}
+
+/// A collection that can hold history records has no history itself, or a listing could read them
+/// before the records they tell of. A protocol that gives it one is refused where it is
+/// registered, also where it does so for sub-scopes only.
+#[test]
+fn test_history_of_a_collection_that_can_hold_history_records_is_refused() {
+    let s = with_history();
+    let policy = Policy::new("sample-a", &["sample-a"]);
+    let own = Collection::new("sample.items", policy.clone().permanent(None));
+    for only_sub_scopes in [false, true] {
+        s.protocol.only_sub_histories.store(only_sub_scopes, SeqCst);
+        let items = match only_sub_scopes {
+            true => Collection::with_sub_scopes("sample.items", policy.clone()),
+            false => items(),
+        };
+        let register = |collections: &[&Collection]| {
+            let collections = collections.iter().copied().cloned().collect();
+            *s.protocol.collections.lock().unwrap() = Some(collections);
+            ProtocolSet::new(vec![s.protocol.clone()])
+        };
+        assert!(register(&[&history().collection, &items]).is_ok());
+        for refused in [[&items, &own], [&own, &items]] {
+            let refused = register(&refused);
+            assert!(
+                matches!(refused, Err(AppError::Refused(Refusal::Usage(_)))),
+                "only sub-scopes: {only_sub_scopes}"
+            );
+        }
+    }
 }
 
 /// The collection of the history records is known where a protocol has histories of sub-scopes
