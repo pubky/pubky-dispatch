@@ -1,7 +1,9 @@
 //! Where a record is, by the index on the device ([`App::moved`]).
 
 use super::*;
+use crate::app::order::{Told, told_key};
 use crate::app::records::{LIST_DUE, LISTING_PAGES_PER_READ, owe_listing};
+use crate::app::state::{Cursor, key};
 use crate::app::{FeedPosition, ReceiveContext};
 
 #[tokio::test]
@@ -55,11 +57,7 @@ async fn test_history_index_answers_from_the_device_once_read() {
     );
     assert_eq!(moved(&s, &tablet, "c").await, Moved::NotListed);
     // A restart keeps it.
-    let me = tablet.app_id();
-    drop(tablet);
-    let tablet = App::load(s.env(), s.protocol.clone(), World::config(), me)
-        .await
-        .unwrap();
+    let tablet = restarted(&s, tablet).await;
     assert_eq!(moved(&s, &tablet, "c").await, Moved::NotListed);
 }
 
@@ -206,6 +204,109 @@ async fn test_history_goes_by_where_a_delete_that_waits_for_its_key_was_read() {
     );
 }
 
+/// The same for a record the app never held, which a read by its key or a listing didn't find.
+/// What tells again is the feed, or the read of the history record that the run before a look-up
+/// makes: where the history record is as it was, where there is none, and where it changed.
+#[tokio::test]
+async fn test_history_of_a_record_found_absent_goes_by_the_history_record_since() {
+    let mut cases = Vec::new();
+    for listed in [false, true] {
+        for by_feed in [false, true] {
+            cases.extend(["none", "same", "changed"].map(|record| (listed, by_feed, record)));
+        }
+    }
+    for (listed, by_feed, record) in cases {
+        let case = format!("listed {listed}, by feed {by_feed}, {record}");
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let mut before = Moved::NoHistory;
+        if record != "none" {
+            let file = put_file(&s, &phone, &[("a", &["1"])]);
+            let root = put_index(&s, &phone, &[file]);
+            name_root(&mut phone, root).await;
+            before = Moved::NotListed;
+        }
+        tablet.receive(None).await.unwrap();
+        background(&s, &mut tablet).await;
+        assert_eq!(moved(&s, &tablet, "b").await, before, "{case}");
+        let target = s.target("b");
+        let mut after = before;
+        let live = phone.put_record(&target, &value(&["2"]), vec![]).await;
+        live.unwrap();
+        if record == "changed" {
+            after = Moved::Listed(vec![move_record(&s, &mut phone, "b", &["2"]).await]);
+        }
+        // The Dispatch has forgotten it.
+        let key = phone.record_key(&target).unwrap();
+        s.w.dispatch.drop_record(&key).unwrap();
+        if listed {
+            tablet.list_collection(&items()).await.unwrap();
+        } else {
+            tablet.read_record_fresh(&target).await.unwrap();
+        }
+        assert!(tablet.shared_record(&key).await.unwrap().is_none());
+        assert_eq!(moved(&s, &tablet, "b").await, MOVED_LATER, "{case}");
+        assert_eq!(look_up(&s, &tablet, &["b"]).await, [FOUND_LATER], "{case}");
+        if by_feed {
+            tablet.receive(None).await.unwrap();
+        }
+        let tasks = if record == "changed" { 2 } else { 0 };
+        assert_eq!(index_of(&s, &mut tablet, &["b"]).await, tasks, "{case}");
+        assert_eq!(moved(&s, &tablet, "b").await, after, "{case}");
+        let found = look_up(&s, &tablet, &["b"]).await;
+        let expected = match after {
+            Moved::NoHistory => Found::NoHistory,
+            Moved::NotListed => Found::NotListed,
+            _ => Found::Values(vec![value(&["2"])]),
+        };
+        assert_eq!(found, [expected], "{case}");
+    }
+}
+
+/// How far the app knows the history record is what the device keeps: the position in memory is
+/// ahead of it after a read that failed, and isn't there yet after a restart.
+#[tokio::test]
+async fn test_history_goes_by_the_position_on_the_device() {
+    for restarts in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let target = s.target("a");
+        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        live.unwrap();
+        tablet.receive(None).await.unwrap();
+        let file = move_record(&s, &mut phone, "a", &["1"]).await;
+        tablet.read_record_fresh(&target).await.unwrap();
+        assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER);
+        let (generation, seq) = (s.w.dispatch.generation(), s.w.dispatch.seq());
+        if restarts {
+            // The cursor is ahead of what the protocol has been told.
+            let (_, told) = tablet.told("sample");
+            let told = Told {
+                generation,
+                seq: told,
+            };
+            let cursor = Cursor {
+                seq,
+                ..tablet.state.cursor
+            };
+            let mut tx = tablet.tx().unwrap();
+            tx.put(&told_key("sample"), &told).unwrap();
+            tx.put(key::CURSOR, &cursor).unwrap();
+            tablet.commit(tx).await.unwrap();
+            tablet = restarted(&s, tablet).await;
+        } else {
+            tablet.state.cursor.seq = seq;
+            tablet.told.insert("sample".into(), (generation, seq));
+        }
+        assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER, "{restarts}");
+        assert_eq!(look_up(&s, &tablet, &["a"]).await, [FOUND_LATER]);
+        assert_eq!(index_of(&s, &mut tablet, &["a"]).await, 2);
+        assert_eq!(moved(&s, &tablet, "a").await, Moved::Listed(vec![file]));
+    }
+}
+
 /// A message is judged after every write that comes before it in the feed, the delete of a record
 /// and the history record included.
 #[tokio::test]
@@ -304,11 +405,7 @@ async fn test_history_without_access_to_the_folder_has_nothing_to_wait_for() {
         finish_at(&refuses, &mut phone, &mut HistoryRun::reading()).await;
         assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST, "{lost}");
         assert_eq!(look_up(&s, &phone, &["a"]).await, [FOUND_LOST], "{lost}");
-        let me = phone.app_id();
-        drop(phone);
-        let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), me)
-            .await
-            .unwrap();
+        let mut phone = restarted(&s, phone).await;
         assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER, "{lost}");
         finish_at(&refuses, &mut phone, &mut HistoryRun::reading()).await;
         assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST, "{lost}");
@@ -371,7 +468,7 @@ async fn test_history_index_of_a_later_version_may_be_read_later() {
 }
 
 /// Where the Homeserver answers and hasn't a root or page, or has other bytes for it, that part is
-/// lost, unless a later run finds it there again.
+/// lost, unless a run for somebody who waits finds it there again.
 #[tokio::test]
 async fn test_history_index_that_is_lost_has_nothing_to_wait_for() {
     for kind in [StoredKind::Root, StoredKind::Page] {
@@ -398,7 +495,7 @@ async fn test_history_index_that_is_lost_has_nothing_to_wait_for() {
             assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST, "{kind:?}");
             assert_eq!(moved(&s, &phone, "b").await, MOVED_LOST, "{kind:?}");
             s.w.homeserver.put(identity, &path, kept);
-            background(&s, &mut phone).await;
+            assert_eq!(index_of(&s, &mut phone, &["a"]).await, 2);
             assert_eq!(
                 moved(&s, &phone, "a").await,
                 Moved::Listed(vec![file.name]),
