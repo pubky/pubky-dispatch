@@ -570,8 +570,9 @@ impl App {
     /// The page the read before this one kept, for this read alone: if a copy came to judge an
     /// entry by, the page's service time still counts as fresh, and neither the cursor nor the
     /// service's head the app knows moved since. The page brings that time with it, as old as
-    /// it is ([`App::fresh_service_time`]), and what that read covered. A restore and an app
-    /// whose devices share its cursor always ask.
+    /// it is ([`App::fresh_service_time`]), and what that read covered. A restore, until
+    /// the feed was read to its end after a cursor move (Dispatch wire 7.4.4), and an app whose
+    /// devices share its cursor always ask.
     pub(super) fn take_page(&mut self) -> Option<FeedPage> {
         let kept = self.peer_requests.page.take()?;
         let chain = self.state.chain.as_ref()?;
@@ -580,6 +581,7 @@ impl App {
             && kept.read.wrapping_add(1) == self.reads_begun
             && kept.cursor == self.cursor()
             && chain.newest == Some(kept.page.head)
+            && chain.restore.is_none()
             && self.state.restore_cursor.is_none()
             && !self.state.restore_page_owed
             && !self.state.device.multi_device;
