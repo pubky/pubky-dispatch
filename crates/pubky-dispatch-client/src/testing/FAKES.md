@@ -378,8 +378,8 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   checks, for scripting what another signer or a faulty service did. `forget_delivery_proof`
   makes a retry answer with no proof.
 - **Staged admission** (Dispatch spec 12.6 step 2, wire 7.4.14), in `dispatch/signer.rs` and
-  `dispatch/inbox.rs`: as at the service, staged at a recovery whose first document lists an
-  app; while it lasts, a sender not otherwise admitted, a stranger asking to connect
+  `dispatch/inbox.rs`: as at the service, staged at a recovery whose first document lists a
+  current app; while it lasts, a sender not otherwise admitted, a stranger asking to connect
   included, gets `503 staged` at `PUT /peers`, at the inbox and at the directory;
   `POST /recovery/admission` ends it with the `admission` transition's proof, answers no
   proof when it isn't staged, and `404` without a recovery. Unlike the service: a Dispatch

@@ -963,8 +963,11 @@ impl Inner {
                     let at = self.now();
                     self.recovery_from = Some(recovery_from);
                     self.recovery_declared_at = Some(at);
-                    // Staged whenever the document lists an app (Dispatch spec 12.6 step 2).
-                    self.admission_staged = !doc.body().apps.is_empty();
+                    // Staged whenever the document lists a current app (Dispatch spec 12.6
+                    // step 2).
+                    let mut apps = doc.body().apps.iter();
+                    self.admission_staged =
+                        apps.any(|app| !self.kept_app_ids.contains(&app.app_id));
                     self.service_transition(ServiceTransition::Recovery { recovery_from, at })?;
                 }
                 let proof = self.chain_identity(&doc)?;
@@ -1836,6 +1839,8 @@ mod tests {
             assert!(inner.keep_passed && inner.open_admission);
             // Pending connect requests don't outlive it (Dispatch spec 12.6 step 1, wire 7.4.7).
             assert!(inner.shared.connect.is_empty());
+            // The one app it lists isn't current: no staged admission (Dispatch wire 7.4.14).
+            assert!(!inner.admission_staged);
         }
         let (status, again) = enroll_at(&dispatch, &identity, &first_enrollment);
         assert_eq!((status, again), (200, first));
@@ -1945,6 +1950,69 @@ mod tests {
         assert!(!inner.admission_staged);
         let (status, body) = inner.recovery_admission(&[]).unwrap();
         assert_eq!((status, body["proofs"].clone()), (200, json!([])));
+    }
+
+    #[test]
+    fn test_scripted_recovery_first_document_keeps_an_app_its_enrollment_named_out() {
+        // As at the service: the start of a provider loss at a new account may list an App ID
+        // its enrollment named. The app's first call is refused, and admission isn't staged for
+        // it (Dispatch wire 3.3, 3.7, 7.4.14). The same app is taken where nothing named it.
+        use pubky_dispatch_core::records::{
+            AppCert, AppCertBody, AppRecord, AppRecordBody, IdentityBody, IdentityPolicy, Inbox,
+            ListedApp,
+        };
+        let identity = pubky_dispatch_core::keys::IdentityKey::from_secret([1; 32]);
+        let keys = pubky_dispatch_core::keys::AppKeys::from_secrets([8; 32], [9; 32]);
+        let app = keys.app_id_bytes();
+        let cert = AppCertBody::new(
+            identity.public(),
+            keys.signing_public(),
+            keys.bundle_public(),
+            vec!["notes".into()],
+            &[],
+            0,
+            86_400_000,
+        );
+        let cert = AppCert::issue(&identity, cert).unwrap();
+        let record = AppRecord::sign(&keys, AppRecordBody::new(&cert, vec![], 0)).unwrap();
+        for named in [true, false] {
+            let dispatch = ScriptedDispatch::unenrolled_at(
+                &identity,
+                [2; 32],
+                Arc::new(crate::clock::TestClock::new(0)),
+                DISPATCH_ORIGIN,
+            );
+            let enrollment = enrollment_for(&dispatch, &identity, 1, named.then(|| vec![app]));
+            assert_eq!(enroll_at(&dispatch, &identity, &enrollment).0, 200);
+            let service = dispatch.lock().service.verifying_key().to_bytes();
+            let mut body = IdentityBody::first(
+                identity.public(),
+                [3; 16],
+                Inbox::new(DISPATCH_ORIGIN, service),
+                IdentityPolicy::default(),
+            );
+            body.generation = 2;
+            body.recovery_from = Some(1);
+            body.apps.push(ListedApp {
+                app_id: app,
+                cert: cert.hash(),
+            });
+            let doc = IdentityDoc::sign(&identity, body).unwrap();
+            let delivery = json!({ "identity": doc.signed(), "prev": null }).to_string();
+            let taken = dispatch.lock().put_identity(delivery.as_bytes()).unwrap();
+            assert_eq!(taken.0, 200, "{}", taken.1);
+            assert_eq!(dispatch.lock().admission_staged, !named);
+            let put = pubky_dispatch_core::ops::OpKind::AppPut {
+                record: record.signed().clone(),
+            };
+            match dispatch.app_op(&keys, put) {
+                Err(ScriptError::Refused { status, body }) => {
+                    assert!(named, "{body}");
+                    assert_eq!((status, &body["code"]), (403, &json!("not_current")));
+                }
+                taken => assert!(taken.is_ok() && !named, "{taken:?}"),
+            }
+        }
     }
 
     #[test]

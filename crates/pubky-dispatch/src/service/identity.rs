@@ -118,6 +118,17 @@ async fn refused_app_ids(
         .collect())
 }
 
+/// Whether the provider loss that `doc` starts stages admission: `doc` lists an app that is
+/// current from that start, one whose App ID the account neither keeps for good nor holds for
+/// the generation (Dispatch spec 12.6 step 2; Dispatch wire 7.4.14). The service can't see the
+/// apps' permissions yet.
+async fn stages_admission(txn: &mut AccountTxn, doc: &IdentityDoc) -> Result<bool, ApiError> {
+    let mut kept_out = txn.kept_app_ids().await.map_err(|e| store_error(&e))?;
+    kept_out.extend(txn.held_revoked_apps().await.map_err(|e| store_error(&e))?);
+    let mut apps = doc.body().apps.iter();
+    Ok(apps.any(|app| !kept_out.contains(&app.app_id)))
+}
+
 impl Service {
     /// `PUT /v1/{id}/identity`, from the signer (Dispatch wire 7.4.2), under the verdict
     /// `judged`; `afresh` where it is the start a failing or bounded account takes (Dispatch
@@ -249,9 +260,7 @@ impl Service {
                     ));
                 }
                 let recovery_from = doc.body().recovery_from.unwrap_or_default();
-                // Admission is staged whenever the document lists an app: the service can't
-                // see their permissions yet (Dispatch spec 12.6 step 2).
-                let stages = !doc.body().apps.is_empty();
+                let stages = stages_admission(txn, &doc).await?;
                 txn.start_recovery(doc.generation(), recovery_from, time_ms, stages)
                     .await
                     .map_err(|e| store_error(&e))?;
@@ -508,14 +517,10 @@ impl Service {
                 .await
                 .map_err(|e| store_error(&e))?;
         }
-        txn.start_afresh(
-            doc.generation(),
-            recovery_from,
-            time_ms,
-            !doc.body().apps.is_empty(),
-        )
-        .await
-        .map_err(|e| store_error(&e))?;
+        let stages = stages_admission(txn, doc).await?;
+        txn.start_afresh(doc.generation(), recovery_from, time_ms, stages)
+            .await
+            .map_err(|e| store_error(&e))?;
         self.chain_recovery(txn, signer, recovery_from, time_ms)
             .await?;
         self.chain_delivery(txn, signer, Delivered::new(None, doc), time_ms)

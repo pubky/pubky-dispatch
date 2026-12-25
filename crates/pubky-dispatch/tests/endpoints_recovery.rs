@@ -1226,6 +1226,7 @@ async fn test_recovery_in_place_keeps_an_app_an_enrollment_held_out() {
     let (answer, _) = deliver(&replay, recovery, Some(before.hash()), at).await;
     assert_eq!(answer.status, 200, "{}", json_of(&answer));
     wallet_is_kept_out(&replay, 2, at).await;
+    assert_eq!(admission_staged(&replay, at).await, json!(true));
     let start = held(&replay).await;
     let without = deliver_after(&replay, &start, at, |body| list_the_wallet(body, None)).await;
     assert_eq!(without.status, 200, "{}", json_of(&without));
@@ -1269,16 +1270,39 @@ async fn first_document_listing_the_wallet(
 #[tokio::test]
 async fn test_recovery_first_document_keeps_an_app_the_enrollment_named_out() {
     // At a new account too the start of a provider loss is taken when it lists an App ID its
-    // first enrollment named, and the app stays out (Dispatch wire 3.3, 3.7).
+    // first enrollment named, and the app stays out (Dispatch wire 3.3, 3.7). It isn't a current
+    // app, so a start that lists no other one stages no admission, there and in place
+    // (Dispatch wire 7.4.14).
     let Some(replay) = replay().await else { return };
     let (answer, at) = first_document_listing_the_wallet(&replay, |body| {
         body.version = 9;
         body.generation = 2;
         body.recovery_from = Some(1);
+        body.apps.retain(|app| app.app_id == wallet_app_id());
     })
     .await;
     assert_eq!(answer.status, 200, "{}", json_of(&answer));
     wallet_is_kept_out(&replay, 2, at).await;
+    assert_eq!(admission_staged(&replay, at).await, json!(false));
+    for (nonce, named, listed) in [(2, [0x5a; 16], [0x5b; 16]), (3, [0x5c; 16], [0x5c; 16])] {
+        let on = held(&replay).await;
+        let answer = enroll(&replay, enrollment(nonce, Some(vec![named])), at).await;
+        assert_eq!(answer.status, 200);
+        let mut body = on.body().clone();
+        body.version += 1;
+        body.recovery_from = Some(body.generation);
+        body.generation += 1;
+        body.inbox.service_key = answered_key(&answer);
+        body.apps = vec![ListedApp {
+            app_id: listed,
+            cert: [9; 32],
+        }];
+        let doc = IdentityDoc::sign(&alice_key(), body).expect("sign");
+        let (answer, _) = deliver(&replay, doc.signed().clone(), Some(on.hash()), at).await;
+        assert_eq!(answer.status, 200, "{}", json_of(&answer));
+        let staged = admission_staged(&replay, at).await;
+        assert_eq!(staged, json!(listed != named));
+    }
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -1891,11 +1915,12 @@ async fn admission(replay: &Replay, body: Vec<u8>, at_ms: u64) -> DispatchRespon
 }
 
 async fn admission_staged(replay: &Replay, at_ms: u64) -> Value {
-    let request = signer_request(
+    let request = signer_request_at_creation(
         "GET",
         &format!("/v1/{}/apps", alice_id()),
         Vec::new(),
         at_ms,
+        Some(created_at(replay).await),
     );
     let apps = replay.service.handle(request).await;
     assert_eq!(apps.status, 200);
