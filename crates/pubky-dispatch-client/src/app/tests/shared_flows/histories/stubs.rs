@@ -94,9 +94,15 @@ async fn test_history_is_unknown_after_a_restart_before_a_superseded_write_is_re
 }
 
 /// Once a part of the feed with stubs is read and saved, a later one puts nothing in doubt that the
-/// app learned in between.
+/// app learned in between, also where the app starts again before the later one.
 #[tokio::test]
 async fn test_history_stays_known_from_before_a_later_stub() {
+    for restarts in [false, true] {
+        stays_known_from_before_a_later_stub(restarts).await;
+    }
+}
+
+async fn stays_known_from_before_a_later_stub(restarts: bool) {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
@@ -114,6 +120,9 @@ async fn test_history_stays_known_from_before_a_later_stub() {
     background(&s, &mut tablet).await;
     let listed = Moved::Listed(vec![file.name]);
     assert_eq!(moved(&s, &tablet, "d").await, listed);
+    if restarts {
+        tablet = restarted(&s, tablet).await;
+    }
 
     // The first write of "e" is a stub before the message, the second comes after it.
     told(&s);
@@ -125,7 +134,7 @@ async fn test_history_stays_known_from_before_a_later_stub() {
     let put = phone.put_record(&target, &value(&["2"]), vec![]).await;
     put.unwrap();
     tablet.receive_known(None).await.unwrap();
-    assert_eq!(told(&s), [listed]);
+    assert_eq!(told(&s), [listed], "{restarts}");
 }
 
 /// The device has the delete of "b", but only a stub of the write that listed it.

@@ -87,8 +87,8 @@ impl App {
         }));
     }
 
-    /// Forget the part whose end every protocol was told of, once a page is saved: until then the
-    /// app's place in the feed is ahead of the store.
+    /// Forget the part whose end every protocol was told of, once a page is saved or the state is
+    /// loaded: while a page is read, the app's place in the feed is ahead of the store.
     pub(in crate::app) fn end_stubs(&mut self) {
         let Some(span) = self.state.stubs.0 else {
             return;
