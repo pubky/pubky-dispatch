@@ -1247,6 +1247,25 @@ impl App {
         self.usable_directory(pubky, &newest).await
     }
 
+    /// Judge the copy of `identity.json` in a directory that doesn't count any more, as one from a
+    /// Dispatch the counterparty left. They signed it, so it may still show an equivocation or a
+    /// newer version (Dispatch spec 4.3). Nothing else of the directory is taken.
+    pub(super) async fn see_identity_alone(
+        &mut self,
+        pubky: &[u8; 32],
+        read: &DirectoryRead,
+    ) -> Result<(), AppError> {
+        if let Ok(directory) = &read.result
+            && *pubky != self.state.meta.identity
+            && !self.has_equivocated(pubky).await?
+        {
+            let copy = directory.identity.clone();
+            self.observe_peer_copy(pubky, copy, CopySource::Directory)
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Take the copy of `identity.json` a counterparty's directory brought (Dispatch spec 4.3),
     /// and which own one its Dispatch holds (Dispatch spec 6.1). Returns the newest copy held.
     async fn see_documents(
@@ -1319,10 +1338,11 @@ impl App {
     /// (Dispatch spec 8.1). The directory itself is held from then on, unless the app learnt of it
     /// otherwise since the ask, as by a send: this answer may be older.
     ///
-    /// The answer changes nothing where it brought none, where what the request was made under no
-    /// longer stands (the counterparty moved to another Dispatch or was seen equivocating, or
-    /// this app acts by another certificate or `identity.json` of its own), and where another app
-    /// value asked, such as this app before it was closed.
+    /// Only that copy counts where what the request was made under no longer stands (the
+    /// counterparty moved to another Dispatch, or this app acts by another certificate or
+    /// `identity.json` of its own), and where another app value asked, such as this app before it
+    /// was closed. The answer changes nothing where it brought no directory, and for a
+    /// counterparty seen equivocating.
     ///
     /// # Errors
     ///
@@ -1338,28 +1358,34 @@ impl App {
                 load,
             } = answer.directory()?;
             let (pubky, at) = (read.doc.identity(), Address::of(&read.doc));
-            if !self.asked_here(load) || !self.still_stands(&pubky, &at, authority).await? {
-                return Ok(());
-            }
-            match self.take_directory_read(&pubky, read.clone()).await {
+            let counts = self.asked_here(load) && self.still_stands(&pubky, &at, authority).await?;
+            let taken = if counts {
+                let directory = self.take_directory_read(&pubky, read.clone()).await;
+                directory.map(|_| ())
+            } else {
+                self.see_identity_alone(&pubky, read).await
+            };
+            match taken {
                 // As good as not read.
                 Err(AppError::Store(StoreError::TooLarge { .. })) => self.reload_now().await,
                 Err(error) if super::send::is_local(&error) => Err(error),
-                Ok(_) | Err(_) => Ok(()),
+                Ok(()) | Err(_) => Ok(()),
             }
         })
         .await
     }
 
     /// The certificates of `pubky`'s current apps, as far as the app holds them: those in the
-    /// directory it holds, each verified with that identity's key, whose hash the newest copy held
-    /// of `identity.json` lists ([`IdentityDoc::listed_cert`]). Where the certificate of an
-    /// app it lists is missing here, another read of the directory may bring it
-    /// ([`App::ask_peer_directory`]). No request is made.
+    /// directory it holds, each verified with that identity's key, that a send would go by now
+    /// (Dispatch wire 3.8). So each is unexpired, and current in the newest copy held of
+    /// `identity.json` ([`IdentityDoc::current_now`]), wherever and whenever the directory was
+    /// read. No request is made.
     ///
-    /// A certificate that a renewal replaced isn't returned, though the app's messages under it
-    /// still count while the renewal is open: what the app may do from now on is what the listed
-    /// one says. One that expired is, for as long as it is listed: it names its own expiry.
+    /// While a renewal is open, the earlier certificate counts like the listed one, and it is what
+    /// the directory shows until the app takes the renewal. [`IdentityDoc::listed_cert`] tells
+    /// them apart, for a caller that goes by the listed one alone. Where the certificate of a
+    /// listed app is missing here, another read of the directory may bring it
+    /// ([`App::ask_peer_directory`]).
     ///
     /// Empty when the app holds no directory, as one too large to keep, or no copy of
     /// `identity.json`, and for an identity seen equivocating (Dispatch spec 4.3).
@@ -1376,13 +1402,12 @@ impl App {
         };
         let held = self.cached_directory(pubky).await?;
         let apps = held.map(|held| held.apps).unwrap_or_default();
+        let now = self.now();
         let records = apps
             .iter()
             .filter_map(|app| AppRecord::verify(&app.record, pubky).ok());
-        let certs = records.map(|record| record.cert().clone());
-        Ok(certs
-            .filter(|cert| doc.listed_cert(&cert.app_id()) == Some(cert.hash()))
-            .collect())
+        let current = records.filter(|record| is_current(record, &doc, now));
+        Ok(current.map(|record| record.cert().clone()).collect())
     }
 
     /// The directory of `pubky` read again, while the app waits.

@@ -543,6 +543,21 @@ async fn test_peer_lookups_directory_brings_the_certificates() {
     assert_eq!(l.directory_reads(), 1);
 }
 
+/// A look-up anew shares no earlier read of the document, but a directory that is being read stays
+/// shared: it is asked for once.
+#[tokio::test]
+async fn test_peer_lookups_directory_stays_shared_beside_a_lookup_anew() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let one = app.ask_peer_directory(&l.bob).await.unwrap();
+    app.begin_identity_lookup(&l.bob, true).await.unwrap();
+    let two = app.ask_peer_directory(&l.bob).await.unwrap();
+    assert!(one == two);
+    app.take_peer_directory(one.ask().await).await.unwrap();
+    app.take_peer_directory(two.ask().await).await.unwrap();
+    assert_eq!(l.directory_reads(), 1);
+}
+
 /// A directory is asked for only of a counterparty the app holds a document of that counts.
 #[tokio::test]
 async fn test_peer_lookups_directory_needs_a_copy_of_the_document() {
@@ -630,6 +645,25 @@ async fn test_peer_lookups_directory_of_another_place_or_load_is_not_taken() {
     app.identity_of(&l.bob, true).await.unwrap();
     app.take_peer_directory(answer).await.unwrap();
     assert!(l.certificates(&app).await.is_empty());
+}
+
+/// An app of bob's takes nothing from a directory of bob's that another app asked for, in its
+/// store either: it takes its own document only with all that depends on it.
+#[tokio::test]
+async fn test_peer_lookups_directory_of_the_own_identity_leaves_the_own_document() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let pair = l.pair();
+    let store = Arc::new(MemoryStore::new());
+    let mut phone = pair.join_on(&pair.bob, "phone", protocol(), store).await;
+    let version = phone.own_identity().version();
+    assert!(pair.bob.next_doc(|_| ()).unwrap().version() > version);
+    let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    phone.take_peer_directory(answer).await.unwrap();
+    assert_eq!(phone.own_identity().version(), version);
+    let held = crate::app::identity::held_copy(&phone.reader(), &l.bob).await;
+    let (doc, _) = held.unwrap().unwrap();
+    assert_eq!(doc.version(), version);
 }
 
 /// Nor does it count once the app acts by another `identity.json` of its own than the one it

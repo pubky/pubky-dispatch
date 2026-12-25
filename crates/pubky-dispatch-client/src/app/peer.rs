@@ -939,10 +939,13 @@ impl App {
     }
 
     /// Share no request for `pubky`'s `identity.json` that began before now, at its Homeserver
-    /// or its Dispatch, with a later ask. Those who hold one still get its answer.
+    /// or its Dispatch, with a later ask. Those who hold one still get its answer. The
+    /// request for another file stays shared, and so does the one for the directory, which is
+    /// asked for under the version of the document held.
     pub(super) fn ask_identity_anew(&mut self, pubky: &[u8; 32]) {
         let open = &mut self.peer_requests.open;
-        open.retain(|(of, asked), _| of != pubky || matches!(asked, Asked::File(_)));
+        let other = |asked: &Asked| matches!(asked, Asked::File(_) | Asked::Directory(..));
+        open.retain(|(of, asked), _| of != pubky || other(asked));
     }
 
     /// The request for `asked` of `pubky`: the one under way, or else `request`, a new one.

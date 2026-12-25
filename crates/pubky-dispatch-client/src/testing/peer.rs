@@ -510,7 +510,7 @@ impl PeerInner {
         Ok(IdentityDoc::sign(self.identity.key(), self.body.clone())?)
     }
 
-    fn publish(&mut self) -> Result<(), ScriptError> {
+    pub(crate) fn publish(&mut self) -> Result<(), ScriptError> {
         let doc = self.doc()?;
         self.homeserver.publish(&doc)
     }

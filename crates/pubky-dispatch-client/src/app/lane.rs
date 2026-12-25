@@ -534,8 +534,9 @@ impl App {
     /// acts by the same document and certificate. Once any of it changed, a refusal says nothing
     /// about the message as it would go now: nothing of it is taken, and the lane asks anew for
     /// what it still needs. Only what an answer from the Dispatch still named shows by itself
-    /// counts then too ([`Came::shows_by_itself`]). An append whose answer doesn't count may
-    /// have been accepted.
+    /// counts then too ([`Came::shows_by_itself`]), and the counterparty's own document in a
+    /// directory ([`App::see_identity_alone`]). An append whose answer doesn't count may have
+    /// been accepted.
     ///
     /// # Errors
     ///
@@ -554,6 +555,9 @@ impl App {
         if !counts {
             if let (Came::Appended(_), Some(trying)) = (&came, &mut lane.trying) {
                 trying.answer_lost();
+            }
+            if let Came::Directory(read) = &came {
+                self.see_identity_alone(&lane.to, read).await?;
             }
             return Ok(());
         }
