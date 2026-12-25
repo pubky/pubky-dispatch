@@ -4,6 +4,7 @@
 
 use pubky_dispatch_core::http::not_hosted_current;
 
+use super::idle::renew_with;
 use super::moving::{
     Failing, RECORDS, big, finished_of, finished_since, found_in_files, live_at_dispatch, move_all,
     paths, with_finished_records,
@@ -262,11 +263,17 @@ fn names(s: &Setup, kind: StoredKind) -> Vec<[u8; 32]> {
 
 /// The history record names an index that this app wrote, and the app doesn't know, as after a
 /// batch whose answer never came. It removes no part of that index while the Dispatch doesn't say
-/// what the record names now.
+/// what the record names now, also where the app has seen no more than how far the feed is.
 #[tokio::test]
 async fn test_history_removes_no_index_without_an_answer_about_the_record() {
-    for (written, hosted) in [(1, false), (2, false), (2, true)] {
-        let case = format!("{written} {hosted}");
+    for (written, answer) in [
+        (1, "not hosted"),
+        (2, "not hosted"),
+        (2, "of the start"),
+        (1, "of before"),
+        (2, "of before"),
+    ] {
+        let case = format!("{written}, {answer}");
         let (s, mut phone) = Box::pin(with_finished_records()).await;
         let first = at_the_dispatch(&s, &phone);
         let mut tablet = joined(&s, "tablet").await;
@@ -286,11 +293,18 @@ async fn test_history_removes_no_index_without_an_answer_about_the_record() {
         let [root] = roots[..] else {
             panic!("{case}: {} roots that the record doesn't name", roots.len());
         };
+        let last = at_the_dispatch(&s, &phone);
         tablet.read_record(&history()).await.unwrap();
         name_root(&mut tablet, root).await;
+        phone.read_record(&s.target("r9")).await.unwrap();
         let index = || [StoredKind::Root, StoredKind::Page].map(|kind| paths(&s, kind));
         let before = index();
-        move_unanswered(&s, &mut phone, hosted.then_some(first)).await;
+        let from = match answer {
+            "not hosted" => None,
+            "of the start" => Some(first),
+            _ => Some(last),
+        };
+        move_unanswered(&s, &mut phone, from).await;
         assert_eq!(index(), before, "{case}");
         phone.receive(None).await.unwrap();
         for _ in 0..2 {
@@ -306,7 +320,7 @@ async fn test_history_removes_no_index_without_an_answer_about_the_record() {
 /// so, it takes no part of the index for lost, and writes none.
 #[tokio::test]
 async fn test_history_takes_nothing_for_lost_without_an_answer_about_the_record() {
-    for hosted in [false, true] {
+    for answer in ["not hosted", "of the start", "of before"] {
         let (s, mut phone) = Box::pin(with_finished_records()).await;
         let first = at_the_dispatch(&s, &phone);
         let mut tablet = joined(&s, "tablet").await;
@@ -316,29 +330,33 @@ async fn test_history_takes_nothing_for_lost_without_an_answer_about_the_record(
         let pages = names(&s, StoredKind::Page);
         let other = put_file(&s, &phone, &[("b", &["2"])]);
         let root = put_index(&s, &phone, &[file, other]);
+        let last = at_the_dispatch(&s, &phone);
         tablet.read_record(&history()).await.unwrap();
         name_root(&mut tablet, root).await;
+        phone.read_record(&s.target("r9")).await.unwrap();
         spoil(&s, StoredKind::Root, &earlier, None);
         for page in &pages {
             spoil(&s, StoredKind::Page, page, None);
         }
-        move_unanswered(&s, &mut phone, hosted.then_some(first)).await;
-        assert_eq!(names(&s, StoredKind::Root), [root], "{hosted}");
+        let from = match answer {
+            "not hosted" => None,
+            "of the start" => Some(first),
+            _ => Some(last),
+        };
+        move_unanswered(&s, &mut phone, from).await;
+        assert_eq!(names(&s, StoredKind::Root), [root], "{answer}");
         move_all(&s, &mut phone).await;
-        assert_eq!(paths(&s, StoredKind::Root).len(), 1, "{hosted}");
-        assert_eq!(found_in_files(&s, "after").await.len(), 8, "{hosted}");
-        assert_eq!(moved(&s, &phone, "z").await, Moved::NotListed, "{hosted}");
+        assert_eq!(paths(&s, StoredKind::Root).len(), 1, "{answer}");
+        assert_eq!(found_in_files(&s, "after").await.len(), 8, "{answer}");
+        assert_eq!(moved(&s, &phone, "z").await, Moved::NotListed, "{answer}");
     }
 }
 
-/// The app stopped after the Dispatch took its history record and before it kept the index. Then
-/// the Homeserver loses the page and the file. The root stays for as long as the history record
-/// names it.
-#[tokio::test]
-async fn test_history_keeps_the_root_the_record_names_when_all_else_is_lost() {
-    let (s, mut phone) = with_finished_records().await;
-    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
-    while paths(&s, StoredKind::File).is_empty() {
+/// `phone` stops after the Dispatch took its history record and before it kept the index. Then the
+/// Homeserver loses the page and the file. The app, started again.
+async fn left_with_a_root(s: &Setup, mut phone: App) -> App {
+    let mut run = HistoryRun::moving(finished_since(s, &phone, 0).await);
+    while paths(s, StoredKind::File).is_empty() {
         let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
         let answer = task.run(s.w.homeserver.as_ref()).await;
         phone.finish_history_task(&mut run, answer).await.unwrap();
@@ -348,14 +366,21 @@ async fn test_history_keeps_the_root_the_record_names_when_all_else_is_lost() {
     });
     assert!(phone.next_history_task(&mut run).await.is_err());
     drop(run);
-    let mut phone = restarted(&s, phone).await;
-    phone.receive(None).await.unwrap();
-    assert_eq!(names(&s, StoredKind::Root), [named_root(&phone).await]);
     for kind in [StoredKind::Page, StoredKind::File] {
-        for name in names(&s, kind) {
-            spoil(&s, kind, &name, None);
+        for name in names(s, kind) {
+            spoil(s, kind, &name, None);
         }
     }
+    restarted(s, phone).await
+}
+
+/// The root stays for as long as the history record names it.
+#[tokio::test]
+async fn test_history_keeps_the_root_the_record_names_when_all_else_is_lost() {
+    let (s, phone) = with_finished_records().await;
+    let mut phone = left_with_a_root(&s, phone).await;
+    phone.receive(None).await.unwrap();
+    assert_eq!(names(&s, StoredKind::Root), [named_root(&phone).await]);
     let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
     while let Some(task) = phone.next_history_task(&mut run).await.unwrap() {
         let answer = task.run(s.w.homeserver.as_ref()).await;
@@ -366,6 +391,58 @@ async fn test_history_keeps_the_root_the_record_names_when_all_else_is_lost() {
     // The next file began another index.
     assert_eq!(paths(&s, StoredKind::File).len(), 1);
     assert!(!live_at_dispatch(&s, &phone, "r4"));
+}
+
+/// The service that took the history record is lost before the app hears of it. The root is all
+/// that shows that something moved, so it stays, and no app says that there is no history.
+#[tokio::test]
+async fn test_history_keeps_the_last_root_after_a_provider_loss() {
+    let (s, phone) = with_finished_records().await;
+    let mut phone = left_with_a_root(&s, phone).await;
+    lose_service(&s, 1);
+    follow_the_loss(&mut phone).await;
+    finish(&s, &mut phone, &mut HistoryRun::moving(Vec::new())).await;
+    assert_eq!(paths(&s, StoredKind::Root).len(), 1);
+    let mut tablet = joined(&s, "tablet").await;
+    background(&s, &mut tablet).await;
+    assert_eq!(moved(&s, &tablet, "z").await, MOVED_LOST);
+}
+
+/// A renewed certificate lacks the scope that writes the history record, which the app had when it
+/// wrote the index to name there. The run ends without the write, and without an error.
+#[tokio::test]
+async fn test_history_names_no_index_without_the_scope_for_the_record() {
+    let s = with_history();
+    let policy = Policy::new("sample-a", &["sample-update"]);
+    let items = Collection::new("sample.items", policy.clone());
+    let record = Collection::new("sample.history", policy.permanent(None));
+    *s.protocol.collections.lock().unwrap() = Some(vec![items, record.clone()]);
+    let mut writer = join_scoped(&s, "writer", &["sample-a", "sample-update"]).await;
+    let [root, _] = ["a", "b"].map(|natural| {
+        let file = put_file(&s, &writer, &[(natural, &["1"])]);
+        put_index(&s, &writer, &[file])
+    });
+    let value = HistoryPointer::new(root).to_json().unwrap();
+    let target = RecordTarget::new(record, b"");
+    writer.put_record(&target, &value, vec![]).await.unwrap();
+    let key = writer.record_key(&target).unwrap();
+    let tablet = app_keys("tablet").app_id_bytes();
+    s.w.dispatch.make_divergent(tablet, key, [1; 32]).unwrap();
+    writer.receive(None).await.unwrap();
+    let mut run = HistoryRun::reading();
+    let answer = loop {
+        let task = writer.next_history_task(&mut run).await.unwrap().unwrap();
+        let answer = task.run(s.w.homeserver.as_ref()).await;
+        if paths(&s, StoredKind::Root).len() > 2 {
+            break answer;
+        }
+        writer.finish_history_task(&mut run, answer).await.unwrap();
+    };
+    renew_with(&s, &mut writer, "writer", &["sample-a"]).await;
+    let applied = s.w.dispatch.applied().len();
+    writer.finish_history_task(&mut run, answer).await.unwrap();
+    assert_eq!(finish(&s, &mut writer, &mut run).await, 0);
+    assert_eq!(s.w.dispatch.applied().len(), applied);
 }
 
 /// `phone` has a message whose effect the Dispatch doesn't answer for, once it looks again.

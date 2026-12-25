@@ -845,7 +845,8 @@ impl App {
 
     /// Go on from what an earlier write noted: first the roots and pages in the note go that the
     /// current index doesn't name, so that runs that don't get through leave no more behind than
-    /// one does. Where nothing is left of the index that a history record names, all of them stay.
+    /// one does. Where nothing is left of the index that a history record names, or that a lost
+    /// service may have had, all of them stay: they may be all that shows it.
     /// A file that no index lists, since the app stopped before its history record was accepted,
     /// is read then, to be listed next. While the app can't read it yet, no other file takes its
     /// place in the note.
@@ -863,7 +864,7 @@ impl App {
         });
         let paths = note.replaced.into_iter().chain(note.own);
         let left: Vec<_> = paths.filter(|path| !current.contains(path)).collect();
-        let is_known = index.is_some() || at.over.is_none();
+        let is_known = index.is_some() || at.over.is_none() && at.lost.everything.is_none();
         if is_known && !left.is_empty() {
             // Another app may have named or joined some of them since.
             let another = self.another_write(place).await?;
