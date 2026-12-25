@@ -704,29 +704,35 @@ async fn test_history_names_no_index_without_deletes_after_a_stop() {
 }
 
 /// A restore in place takes the records back and not the note of a move that stopped, so the next
-/// run lists the file that one wrote.
+/// run lists the file that one wrote. It takes back the history record too, and drops the kept
+/// batch. Where the Dispatch took that one, the run removes nothing of the index it names.
 #[tokio::test]
 async fn test_history_moves_on_after_a_restore_in_place() {
-    let (s, mut phone) = with_finished_records().await;
-    let file = put_file(&s, &phone, &[("z", &["1"])]);
-    let root = put_index(&s, &phone, &[file]);
-    name_root(&mut phone, root).await;
-    background(&s, &mut phone).await;
-    let backup = phone.backup().await.unwrap();
-    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
-    let (stopped, _) = run_until(&s, &mut phone, &mut run, Stop::Answers(0)).await;
-    assert!(stopped);
-    drop(run);
-    drop(phone);
-    let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &backup).await;
-    let mut phone = restored.unwrap();
-    phone.receive(None).await.unwrap();
-    for _ in 0..2 {
+    for stop in [Stop::Answers(0), Stop::AnswerLost(0)] {
+        let (s, mut phone) = Box::pin(with_finished_records()).await;
+        let file = put_file(&s, &phone, &[("z", &["1"])]);
+        let root = put_index(&s, &phone, &[file]);
+        name_root(&mut phone, root).await;
+        background(&s, &mut phone).await;
+        let backup = phone.backup().await.unwrap();
+        let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+        let (stopped, _) = run_until(&s, &mut phone, &mut run, stop).await;
+        assert!(stopped, "{stop:?}");
+        drop(run);
+        drop(phone);
+        let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &backup);
+        let mut phone = Box::pin(restored).await.unwrap();
         move_all(&s, &mut phone).await;
+        phone.receive(None).await.unwrap();
+        move_all(&s, &mut phone).await;
+        let mut other = joined(&s, "after").await;
+        let found = found_by(&s, &mut other, &RECORDS, big).await;
+        assert_eq!(found.len(), 8, "{stop:?}");
+        // No part of the index was lost, so a record it doesn't list never moved.
+        assert_eq!(moved(&s, &other, "y").await, Moved::NotListed, "{stop:?}");
+        assert_no_left_overs(&s, 3);
+        assert_settled(&phone, "restored").await;
     }
-    assert_eq!(found_in_files(&s, "after").await.len(), 8);
-    assert_no_left_overs(&s, 3);
-    assert_settled(&phone, "restored").await;
 }
 
 /// A record whose value a file wouldn't give back byte for byte stays at the Dispatch, and the
