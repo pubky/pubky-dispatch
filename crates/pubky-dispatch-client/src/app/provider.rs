@@ -619,7 +619,8 @@ impl App {
         }
     }
 
-    /// After a read: follow what stopped it, once.
+    /// After a read: follow what stopped it, once. Before following an error, reload the
+    /// last saved page. The read may have passed an entry it never saved (spec 8.2).
     pub(crate) async fn take_over(&mut self, result: Result<ReceiveReport, AppError>) -> TakeOver {
         match self.take_over_inner(result).await {
             Ok(over) => over,
@@ -640,8 +641,8 @@ impl App {
             }
             Err(error) => error,
         };
-        if matches!(error.unkept(), AppError::Dispatch(failure) if failure.code() == Some(ErrorCode::RecoveryRequired))
-        {
+        if error.code() == Some(ErrorCode::RecoveryRequired) {
+            self.reload_now().await?;
             self.read_provider_document(None).await?;
             if self.provider_superseded() {
                 return Ok(TakeOver::ReadAgain);
@@ -652,6 +653,7 @@ impl App {
         }
         match &error {
             AppError::Refused(super::Refusal::NotNow(_)) if self.provider_superseded() => {
+                self.reload_now().await?;
                 Ok(TakeOver::ReadAgain)
             }
             AppError::Dispatch(ClientError::Dispatch {

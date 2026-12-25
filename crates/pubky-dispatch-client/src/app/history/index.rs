@@ -4,6 +4,7 @@
 //! in full. The files a record is in are looked for in all of them: a later root without a file
 //! an earlier one named never takes that file away, and this app names it again at its next write.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -610,8 +611,9 @@ impl App {
         key: &[u8; 32],
         dated_ms: u64,
     ) -> Result<Moved, AppError> {
-        self.require_loaded()?;
-        judge(&self.history_view(), collection, policy, key, dated_ms)
+        let state = self.history_state().await?;
+        let view = self.history_view_of(&state);
+        judge(&view, collection, policy, key, dated_ms)
     }
 
     /// Note that the Homeserver answered for what `place` was asked for, and that the app can't go
@@ -644,10 +646,27 @@ impl App {
         self.wanted_histories.remove(place);
     }
 
-    /// The app's committed state, to read a history from, with what it read ahead of the feed.
+    /// After a failed or interrupted read, judge the index as on restart (spec 10.4).
+    /// In particular, the saved head bounds the writes seen only as stubs (wire 7.5).
+    pub(super) async fn history_state(&self) -> Result<Cow<'_, AppState>, AppError> {
+        self.require_loaded()?;
+        if self.needs_reload() {
+            let state = Box::pin(Self::read_state(&self.reader())).await?;
+            return Ok(Cow::Owned(state));
+        }
+        Ok(Cow::Borrowed(&self.state))
+    }
+
+    /// The view for a history task that has already reloaded if needed.
     pub(super) fn history_view(&self) -> ReceiveContext<'_> {
+        self.history_view_of(&self.state)
+    }
+
+    /// Reads ahead of the feed still count. Their absences are noted after the read's
+    /// writes commit and forgotten only after a successful receive.
+    pub(super) fn history_view_of<'a>(&'a self, state: &'a AppState) -> ReceiveContext<'a> {
         ReceiveContext::new(
-            &self.state,
+            state,
             &self.protocols,
             "",
             self.env.store.store().as_ref(),

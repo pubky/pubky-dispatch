@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use pubky_dispatch_core::history::{HistoryFile, StoredKind, stored_name};
 use pubky_dispatch_core::ident::Policy;
 
-use super::super::{App, AppError};
+use super::super::{App, AppError, AppState};
 use super::files::{FileRead, Opened, current, read_all};
 use super::index::{Judge, Judged};
 use super::run::is_refusal;
@@ -118,7 +118,7 @@ impl App {
     /// each record, from the device alone. Then read them ([`LookUp::read`]), and give what came
     /// of it to [`App::finish_look_up`].
     ///
-    /// This call reads nothing. **After a read ahead of the feed** showed that the record isn't at
+    /// This call asks nobody. **After a read ahead of the feed** showed that the record isn't at
     /// the Dispatch, the history record the app holds may be from before the move, so the record
     /// can't be told. Go through a [`HistoryRun::index_of`] the wanted records first, which reads
     /// the history record then, and the index where the device hasn't all of it.
@@ -129,15 +129,15 @@ impl App {
     ///
     /// As [`App::moved`].
     pub async fn look_up(&self, wanted: &[Wanted]) -> Result<LookUp, AppError> {
-        self.require_loaded()?;
-        let view = self.history_view();
+        let state = self.history_state().await?;
+        let view = self.history_view_of(&state);
         let mut index = Judge::new(&view);
         let mut places = BTreeMap::new();
         let mut files = Vec::new();
         let mut asked = Vec::with_capacity(wanted.len());
         for wanted in wanted {
             let (collection, key) = (&wanted.collection, &wanted.key);
-            let place = self.place_of(collection, &wanted.policy)?;
+            let place = Place::of(&self.protocols, &state, collection, &wanted.policy)?;
             let judged = index.judge(place.as_ref(), collection, key, wanted.dated_ms)?;
             let mut own = Vec::new();
             if let (Moved::Listed(names), Some(place)) = (&judged.moved, &place) {
@@ -156,7 +156,7 @@ impl App {
             });
         }
         Ok(LookUp {
-            identity: self.state.meta.identity,
+            identity: state.meta.identity,
             asked,
             files,
         })
@@ -170,13 +170,13 @@ impl App {
     ///
     /// As [`App::moved`].
     pub async fn finish_look_up(&self, read: LookUpRead) -> Result<Vec<Found>, AppError> {
-        self.require_loaded()?;
+        let state = self.history_state().await?;
         let LookUpRead {
             look_up,
             files,
             current,
         } = read;
-        let view = self.history_view();
+        let view = self.history_view_of(&state);
         let mut index = Judge::new(&view);
         // What the Homeserver didn't answer for is `None`.
         let opened: Vec<_> = look_up
@@ -184,7 +184,7 @@ impl App {
             .iter()
             .zip(files)
             .map(|((place, name), read)| match read {
-                Ok(bytes) => Some(self.open_history_file(place, name, bytes.as_deref())),
+                Ok(bytes) => Some(state.open_history_file(place, name, bytes.as_deref())),
                 Err(error) => is_refusal(&error).then_some(Opened::Gone),
             })
             .collect();
@@ -229,7 +229,9 @@ impl App {
         }
         Ok(found)
     }
+}
 
+impl AppState {
     /// The history file the Homeserver gave for `name`.
     pub(super) fn open_history_file(
         &self,

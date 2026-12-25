@@ -5,7 +5,7 @@ use pubky_dispatch_core::Error;
 use pubky_dispatch_core::history::{StoredKind, Unsealed};
 use pubky_dispatch_core::keys::ScopeKeys;
 
-use super::super::{App, AppState};
+use super::super::AppState;
 use super::{HistoryHomeserver, Place};
 use crate::error::TransportError;
 
@@ -111,7 +111,7 @@ pub(super) async fn current(
     }
 }
 
-impl App {
+impl AppState {
     /// What the Homeserver gave for the file `name` of `place`, read with `read`.
     pub(super) fn open_stored<T>(
         &self,
@@ -124,8 +124,8 @@ impl App {
         let Some(bytes) = bytes else {
             return Opened::Gone;
         };
-        let binding = place.binding(&self.state.meta.identity);
-        let file = match binding.open(kind, &self.state.scope_keys, name, bytes) {
+        let binding = place.binding(&self.meta.identity);
+        let file = match binding.open(kind, &self.scope_keys, name, bytes) {
             Ok(Unsealed::Json(json)) => read(&json),
             Ok(Unsealed::KeyNotHeld(epoch)) => return Opened::Closed(Closed::Key(epoch)),
             Err(error) => Err(error),
