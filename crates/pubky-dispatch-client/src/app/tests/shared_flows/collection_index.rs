@@ -25,7 +25,7 @@ pub(super) struct Counting {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Reads {
     pub(super) scans: u64,
-    index_scans: u64,
+    pub(super) index_scans: u64,
     divergence_scans: u64,
     pub(super) gets: u64,
     bytes: u64,

@@ -24,16 +24,25 @@ mod copies;
 mod idle;
 mod join;
 mod look_up;
+mod meanwhile;
+mod movable;
 mod moved;
+mod moving;
 mod stubs;
 
 const FOLDER: &str = "/priv/sample/history/";
 /// Can't tell, but asking again may.
 const MOVED_LATER: Moved = Moved::CantTell { later: true };
-const FOUND_LATER: Found = Found::CantTell { later: true };
+const FOUND_LATER: Found = Found::CantTell {
+    later: true,
+    values: Vec::new(),
+};
 /// Can't tell, and asking again doesn't help.
 const MOVED_LOST: Moved = Moved::CantTell { later: false };
-const FOUND_LOST: Found = Found::CantTell { later: false };
+const FOUND_LOST: Found = Found::CantTell {
+    later: false,
+    values: Vec::new(),
+};
 
 fn history() -> RecordTarget {
     let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
@@ -164,10 +173,22 @@ async fn move_record_after(
     files.push(file.clone());
     let root = put_index(s, app, &files);
     name_root(app, root).await;
-    s.protocol.has_history.store(false, SeqCst);
-    app.delete_record(&s.target(natural), vec![]).await.unwrap();
-    s.protocol.has_history.store(true, SeqCst);
+    delete_as_moved(s, app, natural).await;
     file
+}
+
+/// `app` deletes the record of `natural` as one that moved it: no other write may, where the
+/// protocol names a history. It holds the delete as one of a collection with a history.
+async fn delete_as_moved(s: &Setup, app: &mut App, natural: &str) {
+    let target = s.target(natural);
+    s.protocol.has_history.store(false, SeqCst);
+    app.delete_record(&target, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    let key = app.record_key(&target).unwrap();
+    let held = app.held_record(&key).await.unwrap().unwrap();
+    let mut tx = app.tx().unwrap();
+    app.put_held(&mut tx, &key, &held).await.unwrap();
+    app.commit(tx).await.unwrap();
 }
 
 /// The app after a restart of its process.
@@ -209,6 +230,10 @@ async fn look_up(s: &Setup, app: &App, natural: &[&str]) -> Vec<Found> {
     let look_up = app.look_up(&asked).await.unwrap();
     let read = look_up.read(s.w.homeserver.as_ref()).await;
     app.finish_look_up(read).await.unwrap()
+}
+
+async fn finish(s: &Setup, app: &mut App, run: &mut HistoryRun) -> usize {
+    finish_at(s.w.homeserver.as_ref(), app, run).await
 }
 
 /// Run `run` at `homeserver` until it has nothing left: how many tasks it had.
@@ -253,7 +278,7 @@ async fn failed_at(
 }
 
 async fn background(s: &Setup, app: &mut App) -> usize {
-    finish_at(s.w.homeserver.as_ref(), app, &mut HistoryRun::reading()).await
+    finish(s, app, &mut HistoryRun::reading()).await
 }
 
 /// Read the index of these records, as for somebody who waits: how many tasks it took.
@@ -282,12 +307,13 @@ fn put_closed(s: &Setup, app: &App, kind: StoredKind, json: &[u8]) -> [u8; 32] {
     stored.name
 }
 
-/// The Homeserver, but that its listings give other names.
+/// The Homeserver, but that its listings give other names, or that one file isn't answered for.
 struct Lists<'a> {
     homeserver: &'a TestHomeserver,
     /// The names, by how many listings came before and what the Homeserver has.
     names: fn(u64, Vec<String>) -> Vec<String>,
     listings: AtomicU64,
+    unanswered: Option<String>,
 }
 
 impl<'a> Lists<'a> {
@@ -296,6 +322,7 @@ impl<'a> Lists<'a> {
             homeserver: &s.w.homeserver,
             names,
             listings: AtomicU64::new(0),
+            unanswered: None,
         }
     }
 }
@@ -306,6 +333,9 @@ impl HomeserverReader for Lists<'_> {
         identity: [u8; 32],
         path: String,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        if self.unanswered.as_ref() == Some(&path) {
+            return Box::pin(async { Err(TransportError::Timeout) });
+        }
         self.homeserver.get(identity, path)
     }
 }
@@ -852,6 +882,45 @@ async fn test_history_collections_are_known_for_sub_scopes_only() {
     assert_eq!(known.into_iter().collect::<Vec<_>>(), ["sample.history"]);
 }
 
+/// After a provider loss a kept batch goes that writes a history record, whose root was made before
+/// the indexes are joined, also one of a sub-scope. One that writes another record that is
+/// permanent in every generation is signed again, as any other.
+#[tokio::test]
+async fn test_history_loss_drops_a_kept_history_record_alone() {
+    let fixed = Policy::new("sample-a", &["sample-a"]);
+    let items = Collection::with_sub_scopes("sample.items", fixed.clone());
+    let histories = Collection::with_sub_scopes("sample.history", fixed.clone().permanent(None));
+    let closed = Collection::new("sample.closed", fixed.permanent(None));
+    let whole = RecordTarget::new(histories.clone(), b"");
+    let shop = RecordTarget::new(histories.sub_scope("shop").unwrap(), b"");
+    let other = RecordTarget::new(closed.clone(), b"n");
+    for (target, stays) in [(whole, false), (shop, false), (other, true)] {
+        let s = with_history();
+        *s.protocol.collections.lock().unwrap() =
+            Some(vec![items.clone(), histories.clone(), closed.clone()]);
+        let mut phone = joined(&s, "phone").await;
+        s.w.dispatch.fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+        let pointer = HistoryPointer::new([1; 32]).to_json().unwrap();
+        let kept = phone.put_record(&target, &pointer, vec![]).await;
+        assert!(kept.unwrap_err().kept_batch().is_some());
+        lose_service(&s, 1);
+        follow_the_loss(&mut phone).await;
+        phone.receive(None).await.unwrap();
+        assert!(phone.kept_batches().await.unwrap().is_empty());
+        let key = phone.record_key(&target).unwrap();
+        let there = s.w.dispatch.record(&key).is_some();
+        let name = &target.collection.name;
+        assert_eq!(
+            there, stays,
+            "{name} {}",
+            target.collection.policy.read_scope
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_history_has_one_run_at_a_time() {
     let s = with_history();
@@ -978,6 +1047,7 @@ async fn test_history_answer_about_another_history_changes_nothing() {
     assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
     let answer = own.run(homeserver).await;
     phone.finish_history_task(&mut run, answer).await.unwrap();
+    assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
     for (member, now) in members.iter().zip([MOVED_LOST, MOVED_LATER]) {
         let answer = phone.moved(&member.name, &member.policy, &[2; 32], 0).await;
         assert_eq!(answer.unwrap(), now);
