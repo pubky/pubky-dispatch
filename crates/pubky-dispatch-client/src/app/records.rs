@@ -43,6 +43,7 @@ pub(super) mod previous;
 
 use std::collections::BTreeSet;
 
+pub(crate) use collection::CollectionPolicies;
 pub use collection::{Collection, PolicyFamily, RecordTarget};
 pub use inventory::CurrentCollection;
 
@@ -111,16 +112,17 @@ fn listc_key(id: &[u8; 32]) -> String {
 
 /// `list_due`: the listings of collections the app owes, one per protocol named: of that
 /// protocol's readable collections, owed by the feed item at (generation, `seq`), or, for
-/// `None`, outside the feed (a join, a restore, a certificate taken). One owed outside the
-/// feed is made before a read hands anything; one a feed item owes is made once its
-/// protocol is told through everything before that item, and that protocol is told
-/// nothing after the item meanwhile (`order` module). Each protocol once: the earliest
-/// position stands, and outside the feed comes before any.
+/// `None`, outside the feed (a join, a restore, a certificate taken, a load that finds new
+/// collections). One owed outside the feed is made before a read hands anything; one a feed
+/// item owes is made once its protocol is told through everything before that item, and that
+/// protocol is told nothing after the item meanwhile (`order` module). Each protocol once:
+/// the earliest position stands, and outside the feed comes before any.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ListDue {
     pub(crate) to: Vec<(String, Option<(u64, u64)>)>,
-    /// A page settling an upload must cover this transition, even when a protocol's
-    /// earlier handover remains outstanding.
+    /// A page settling a listing must cover this position, even when a protocol's earlier
+    /// handover remains outstanding: that of an `upload` transition, or of the checkpoint
+    /// after a gap in the chain, whichever is later.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) upload: Option<FeedPosition>,
 }
@@ -151,6 +153,18 @@ impl ListDue {
             .find(|(owed, _)| owed == name)
             .map(|(_, at)| *at)
     }
+
+    /// Owe protocol `name` a listing at the feed item `place`, or outside the feed for `None`.
+    /// One owed outside the feed already stands, and so does one from an item before `place`.
+    pub(crate) fn owe(&mut self, name: String, place: Option<(u64, u64)>) {
+        match (self.at(&name), place) {
+            (Some(None), _) | (Some(Some(_)), Some(_)) => {}
+            _ => {
+                self.to.retain(|(named, _)| *named != name);
+                self.to.push((name, place));
+            }
+        }
+    }
 }
 
 /// The listings owed as `tx` leaves them, or as the store holds them.
@@ -180,20 +194,7 @@ pub(crate) fn owe_listing(tx: &mut Tx, names: &[String]) -> Result<(), AppError>
 /// [`owe_listing`] of every collection of `protocols`, as an app new to all of them does.
 pub(crate) fn owe_first_listing(tx: &mut Tx, protocols: &ProtocolSet) -> Result<(), AppError> {
     owe_listing(tx, &protocols.names())?;
-    tx.put(key::COLLECTIONS, &protocols.collection_names())
-}
-
-/// [`owe_listing`], still covering the upload an earlier listing owed has to cover.
-pub(crate) async fn owe_listing_again(
-    reader: &super::state::Reader,
-    tx: &mut Tx,
-    names: &[String],
-) -> Result<(), AppError> {
-    let due = ListDue {
-        to: names.iter().map(|name| (name.clone(), None)).collect(),
-        upload: list_due_in(reader, tx).await?.upload,
-    };
-    put_list_due(tx, &due)
+    tx.put(key::COLLECTIONS, &protocols.collection_policies()?)
 }
 
 /// Keep the listings owed as `due` names them, in `tx`, each from its beginning
@@ -208,7 +209,7 @@ pub(crate) fn put_list_due(tx: &mut Tx, due: &ListDue) -> Result<(), AppError> {
 /// ([`App::receive`]): a listing that needs more goes on at the next read from the page
 /// it reached, and the read stops before any entry meanwhile (Dispatch spec 8.2, wire
 /// 7.4.4).
-pub const LISTING_PAGES_PER_READ: u32 = 4;
+pub const LISTING_PAGES_PER_READ: u32 = 8;
 
 /// What one call of [`App::list_collection`] took.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,13 +274,14 @@ pub(crate) struct ListProgress {
     /// The collection being listed, and the last key of its last page taken.
     at: Option<(String, String)>,
     /// The lowest `seq` any page taken was read at, `None` before the first: the listing
-    /// misses nothing written up to there.
+    /// misses nothing written up to there. 0 for one that began while the app held a record:
+    /// it only leaves out one deleted since, and tells nothing of the delete.
     #[serde(deserialize_with = "Option::deserialize")]
     since: Option<u64>,
 }
 
 impl ListProgress {
-    fn for_reader(saved: Option<Self>, cert: [u8; 32], generation: u64) -> Self {
+    fn for_reader(saved: Option<Self>, cert: [u8; 32], generation: u64, holds: bool) -> Self {
         saved
             .filter(|progress| progress.cert == cert && progress.generation == generation)
             .unwrap_or(Self {
@@ -287,7 +289,7 @@ impl ListProgress {
                 generation,
                 done: Vec::new(),
                 at: None,
-                since: None,
+                since: holds.then_some(0),
             })
     }
 
@@ -348,24 +350,15 @@ fn listing_scope(
     }) {
         return Ok(*id);
     }
-    let mut policies = Vec::new();
-    for member in members
+    let policies = members
         .iter()
         .filter(|member| member.name == collection.name)
-    {
-        let kind = match member.family {
-            PolicyFamily::Fixed => 0,
-            PolicyFamily::SubScopes => 1,
-            PolicyFamily::PermanentGenerations => 2,
-        };
-        policies.push((kind, member.policy.hash()?));
-    }
-    policies.sort_unstable();
-    policies.dedup();
+        .map(Collection::policies)
+        .collect::<Result<BTreeSet<_>, _>>()?;
     let mut bytes = id.to_vec();
-    for (kind, policy) in policies {
-        bytes.push(kind);
-        bytes.extend_from_slice(&policy);
+    for policies in policies {
+        bytes.push(policies.family as u8);
+        bytes.extend_from_slice(&policies.policy);
     }
     Ok(pubky_dispatch_core::enc::hash(&bytes))
 }
@@ -2712,6 +2705,7 @@ impl App {
                 self.reader().get(&key).await?,
                 self.state.cert.hash(),
                 self.state.meta.generation,
+                false,
             );
             let after = progress.after(&listing_scope(&id, collection, None)?)?;
             let mut pages = LISTING_PAGES_PER_READ;
@@ -2881,7 +2875,14 @@ impl App {
                     &mut checkpoint,
                 )?;
             }
-            progress.reached(&scope, next.as_ref(), page.seq);
+            // How far the page covers the feed: no further than the head signed with it, and
+            // nowhere for one of another generation.
+            let read_at = if page.head.generation == progress.generation {
+                upload_at.seq
+            } else {
+                0
+            };
+            progress.reached(&scope, next.as_ref(), read_at);
             checkpoint.put(progress_key, progress)?;
             self.append_listing_writes(&mut tx, checkpoint).await?;
             if !tx.is_empty() {
@@ -2894,11 +2895,26 @@ impl App {
         }
     }
 
+    /// How far the listing of the collections got (`list_at`), or a new one, which notes
+    /// whether the app holds a record as it begins ([`ListProgress::since`]).
+    async fn owed_listing_progress(&self) -> Result<ListProgress, AppError> {
+        let reader = self.reader();
+        let saved = reader.get(LIST_AT).await?;
+        let held = reader.scan::<bool>(COLLECTION_PREFIX).await?;
+        Ok(ListProgress::for_reader(
+            saved,
+            self.state.cert.hash(),
+            self.state.meta.generation,
+            held.into_iter().any(|(_, live)| live),
+        ))
+    }
+
     /// Whether a listing of the collections is owed (`list_due`): from joining or a restore,
-    /// a certificate taken that reads a collection the one before didn't, a `missed` item, a
-    /// gap in the chain before a checkpoint, or an `upload` transition past
-    /// [`super::MAX_RECORD_MARKS`], until a listing has run (Dispatch spec 8.2, 8.3, 12.1
-    /// step 3). While it is true, the app's copy of the shared
+    /// a certificate taken that reads a collection the one before didn't, a load whose
+    /// protocols register a collection, or policies of one, that they didn't before, a
+    /// `missed` item, a gap in the chain before a checkpoint, or an `upload` transition past
+    /// [`super::MAX_RECORD_MARKS`], until a listing has run (Dispatch spec 8.2, 8.3, 10.3,
+    /// 12.1 step 3). While it is true, the app's copy of the shared
     /// records may lack records the Dispatch holds: a record's absence from the copy decides
     /// nothing. Read-only; the app makes the listing itself, at its next read.
     ///
@@ -3016,11 +3032,7 @@ impl App {
         if all_wait {
             return Ok(Listing::WaitsForKey);
         }
-        let mut progress: ListProgress = ListProgress::for_reader(
-            self.reader().get(LIST_AT).await?,
-            self.state.cert.hash(),
-            self.state.meta.generation,
-        );
+        let mut progress = self.owed_listing_progress().await?;
         let before = *pages;
         for name in &listing {
             let collections = self.readable_collections(name);
@@ -3076,14 +3088,20 @@ impl App {
         }
         // One owed outside the feed that waits for a key while the read goes on for the
         // others takes its protocol's own position as its place, or that of a deny list gap
-        // owed before it in the same sequence, which waits for the listing: that protocol
-        // stays there, told nothing further, until the listing is made. The gap a provider
-        // loss leaves lies in the sequence it ended, and waits for no listing of this one.
+        // owed before it, which waits for the listing: that protocol stays there, told nothing
+        // further, until the listing is made. The gap a provider loss leaves lies in the
+        // sequence it ended, and waits for no listing of this one, unless it took in one the
+        // chain of this sequence left since, which does (Dispatch spec 8.3).
         let gap = self
             .reader()
             .get::<super::feed::OwedGap>(super::feed::DENY_GAP)
             .await?
             .map(|gap| (gap.generation, gap.seq));
+        let chain_gap = self
+            .state
+            .chain
+            .as_ref()
+            .is_some_and(|chain| chain.unlinked_through > 0);
         for (name, at) in &waiting {
             if at.is_none() {
                 let told = self.told(name);
@@ -3091,7 +3109,7 @@ impl App {
                 let place = gap
                     .filter(|gap| {
                         let gap = self.feed_order(gap.0, gap.1);
-                        gap.0 == order.0 && gap < order
+                        (gap.0 == order.0 || chain_gap) && gap < order
                     })
                     .or(Some(told));
                 for owed in &mut left.to {
@@ -3199,11 +3217,7 @@ impl App {
         pages: &mut u32,
         budget: Option<&super::CallBudget>,
     ) -> Result<bool, AppError> {
-        let mut progress: ListProgress = ListProgress::for_reader(
-            self.reader().get(LIST_AT).await?,
-            self.state.cert.hash(),
-            self.state.meta.generation,
-        );
+        let mut progress = self.owed_listing_progress().await?;
         let registered = self.protocols.collections();
         let has_collections = !registered.is_empty();
         let collections: Vec<Collection> = registered
@@ -3248,13 +3262,14 @@ impl App {
         Ok(true)
     }
 
-    /// Owe a listing to each protocol with a collection it didn't register when the app last ran,
-    /// as after an update of the app: the app passed that collection's writes in the feed as those
-    /// of one it doesn't know (Dispatch spec 10.3).
+    /// Owe a listing to each protocol with a collection, or policies of one, that it didn't
+    /// register when the app last ran, as after an update of the app: the app passed the writes
+    /// under them in the feed as those of a collection it doesn't know (Dispatch spec 10.3).
     pub(super) async fn owe_new_collections(&mut self) -> Result<(), AppError> {
         let reader = self.reader();
-        let before: BTreeSet<String> = reader.get(key::COLLECTIONS).await?.unwrap_or_default();
-        let registered = self.protocols.collection_names();
+        let before: BTreeSet<CollectionPolicies> =
+            reader.get(key::COLLECTIONS).await?.unwrap_or_default();
+        let registered = self.protocols.collection_policies()?;
         if registered == before {
             return Ok(());
         }
@@ -3262,15 +3277,13 @@ impl App {
         let mut due = list_due_in(&reader, &tx).await?;
         let new: BTreeSet<&str> = registered
             .difference(&before)
-            .filter_map(|collection| self.protocols.of_collection(collection))
+            .filter_map(|gained| self.protocols.of_collection(&gained.name))
             .map(|owner| owner.name.as_str())
             .collect();
-        for name in &new {
-            if due.at(name).is_none() {
-                due.to.push(((*name).to_owned(), None));
-            }
-        }
         if !new.is_empty() {
+            for name in new {
+                due.owe(name.to_owned(), None);
+            }
             put_list_due(&mut tx, &due)?;
         }
         tx.put(key::COLLECTIONS, &registered)?;
@@ -6474,8 +6487,10 @@ pub(crate) fn with_named(
     conditions
 }
 
-/// Remove the held records, their indexes and any unfinished listing (Dispatch spec 12.3).
+/// Remove the held records, their indexes, any unfinished listing and what the protocols
+/// registered (Dispatch spec 12.3).
 pub(super) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
+    tx.delete(key::COLLECTIONS)?;
     tx.delete(page_reader::READER_RENEWAL)?;
     inventory::clear_on_leave(tx)?;
     tx.delete_prefixes(&[

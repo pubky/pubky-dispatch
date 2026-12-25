@@ -35,7 +35,7 @@ use pubky_dispatch_core::scopes::{is_protocol_name, owns_root};
 use super::error::{AppError, Refusal};
 use super::events::CertificateRefusal;
 use super::protocol::{LocalWrite, OpaqueRule, Protocol, ReceivedMessage, WriteBase};
-use super::records::Collection;
+use super::records::{Collection, CollectionPolicies};
 
 /// The protocols an app runs, in the order the host registers them, each under its
 /// [`Protocol::name`]. [`super::App::join`], [`super::App::load`] and
@@ -367,9 +367,12 @@ impl ProtocolSet {
         self.history_of(collection, policy).is_some()
     }
 
-    /// The names of the registered collections.
-    pub(crate) fn collection_names(&self) -> BTreeSet<String> {
-        self.collections().into_iter().map(|c| c.name).collect()
+    /// The policies registered under each collection name.
+    pub(crate) fn collection_policies(&self) -> Result<BTreeSet<CollectionPolicies>, AppError> {
+        self.collections()
+            .iter()
+            .map(Collection::policies)
+            .collect()
     }
 
     /// The history the records of `collection` under `policy` belong to

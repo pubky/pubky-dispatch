@@ -71,7 +71,8 @@ impl Signer {
     ///
     /// # Errors
     ///
-    /// [`Refusal::NotSetUp`] before the first version; [`SignerError::NotNamed`],
+    /// [`Refusal::NotSetUp`] before the first version, also during a take-over that keeps none
+    /// yet, which [`Signer::resume_take_over`] goes on with or ends; [`SignerError::NotNamed`],
     /// [`Refusal::RecordsBehind`], [`Refusal::HandingOver`] and [`Refusal::TakingOver`], as
     /// the spec's "who may declare it" asks, also when the signer backup or the Homeserver's
     /// `identity.json` shows one of them; [`Refusal::FlowInProgress`] during a first

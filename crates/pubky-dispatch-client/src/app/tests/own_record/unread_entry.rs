@@ -1279,8 +1279,10 @@ async fn test_own_record_listing_beside_a_bad_key_leaves_it_to_the_feeds_end() {
     assert!(restored.listing_owed().await.unwrap());
     let went_on = |app: &App| app.state.unread_entry.unwrap().went_on;
     assert!(!went_on(&restored));
-    for _ in 0..2 {
-        restored.receive(None).await.unwrap();
+    let mut reads = 1;
+    while restored.receive(None).await.unwrap().more {
+        reads += 1;
+        assert!(reads < 8, "the feed ends");
     }
     assert!(!restored.listing_owed().await.unwrap());
     assert!(went_on(&restored));
