@@ -14,8 +14,8 @@
 //! next is in its [`Trying`], which goes along with the request.
 //!
 //! The reply grant of a first message goes to the own Dispatch before the counterparty's
-//! servers are asked anything, so it waits for none of their answers, and no later turn looks
-//! at it again. For everything else a turn asks the counterparty's servers first and the own
+//! servers are asked anything, so it waits for none of their answers, and the turns after it
+//! find it held. For everything else a turn asks the counterparty's servers first and the own
 //! Dispatch after that, so one that runs again repeats no request to the own Dispatch.
 //!
 //! A message a call sends by itself goes next in its counterparty's lane, before those of a

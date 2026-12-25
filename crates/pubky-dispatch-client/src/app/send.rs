@@ -10,7 +10,8 @@
 //! 1. **The reply grant** (`allow.put`, kept under `opq/` until answered, Dispatch spec 7) is
 //!    written at the first try, before anything is asked of the counterparty's servers: they may
 //!    give no answer, or refuse the app for as long as the counterparty doesn't admit it, and
-//!    with the grant the counterparty can write meanwhile.
+//!    with the grant the counterparty can write meanwhile. Until the envelope goes, each step
+//!    writes it again if it was removed since.
 //! 2. **The own `identity.json`** goes to the counterparty's Dispatch before the first append
 //!    there (Dispatch spec 6.1), and its directory is read (Dispatch spec 8.1).
 //! 3. **Sealing**: the signed plaintext is sealed to every recipient app the directory gives
@@ -1096,7 +1097,8 @@ pub(crate) struct OutboxItem {
     plaintext: Vec<u8>,
     notify: bool,
     invite_code: Option<String>,
-    /// The reply grant is owed.
+    /// The reply grant is still to be settled: until the envelope goes, each try writes one if it
+    /// is owed ([`App::write_owed_grant`]).
     grant_reply: bool,
     /// The envelope a request may have carried, which every retry sends again (Dispatch wire
     /// 7.4.3).
@@ -3672,8 +3674,9 @@ impl App {
     /// written only with no batch kept from an earlier call ahead of it: otherwise the call
     /// fails with [`Refusal::NotNow`] and the item is tried again once they are answered.
     /// A kept batch's settlement may close the delivery's holds, so the entry is never kept
-    /// behind one, decided before that settlement ([`App::settle_reply_grant`] sends one kept
-    /// batch first and reads the holds after it).
+    /// behind one, decided before that settlement ([`App::write_owed_grant`] sends one kept
+    /// batch first and reads the holds after it). Nor is it kept when it certainly wasn't
+    /// applied: the next try decides it anew, by the holds then.
     async fn grant_reply_if_owed(&mut self, pubky: &[u8; 32]) -> Result<(), AppError> {
         if !self.reply_grant_owed(pubky).await? {
             return Ok(());
@@ -3684,12 +3687,14 @@ impl App {
             )
             .into());
         }
-        self.submit_batch(OpBatch::new().op(OpKind::AllowPut {
+        let grant = OpBatch::new().op(OpKind::AllowPut {
             pubky: *pubky,
             reason: PeerReason::Reply,
-        }))
-        .await?;
-        Ok(())
+        });
+        match self.submit_batch(grant).await {
+            Ok(_) => Ok(()),
+            Err(error) => Err(self.forget_unapplied(error).await?),
+        }
     }
 
     /// The next step of a delivery (module docs), by what the app holds now: first the reply
@@ -3712,9 +3717,7 @@ impl App {
         trying: &mut Trying,
         item: &mut OutboxItem,
     ) -> Result<Tried, AppError> {
-        if item.grant_reply
-            && let Some(stopped) = self.settle_reply_grant(trying, item).await?
-        {
+        if let Some(stopped) = self.write_owed_grant(item, trying.by_deadline()).await? {
             return Ok(stopped);
         }
         let to = item.to;
@@ -3883,65 +3886,73 @@ impl App {
         Ok(None)
     }
 
-    /// Settle the reply grant a delivery still says it adds: write it if one is owed, and note
-    /// that this is done. It asks nothing of the recipient's servers, so the grant depends on no
-    /// answer of theirs (Dispatch spec 7). Returns what stops the try, or [`Tried::Again`] after
-    /// a write: the holds are read again then.
-    async fn settle_reply_grant(
+    /// Write the reply grant a delivery owes, if it owes one. It asks nothing of the recipient's
+    /// servers, so the grant depends on no answer of theirs (Dispatch spec 7). Each step asks
+    /// anew whether one is owed until the envelope goes, as the grant the app holds may be
+    /// removed while the recipient can't be reached. Returns what stops the try.
+    async fn write_owed_grant(
         &mut self,
-        trying: &mut Trying,
-        item: &mut OutboxItem,
+        item: &OutboxItem,
+        by_deadline: bool,
     ) -> Result<Option<Tried>, AppError> {
+        if !item.grant_reply || item.resend_queued {
+            return Ok(None);
+        }
         // A backup or a kept batch may carry an outstanding entry. Only this message's
         // signed content can authorize it, even on the first try after a restore.
         let plaintext = item.plaintext()?;
         let message = super::protocols::kept_message(plaintext.json()).ok_or_else(store_corrupt)?;
-        let owed = !item.resend_queued
-            && message.to != self.state.meta.identity
-            && self.protocols.adds_reply(&message, &plaintext)
-            && self.reply_grant_owed(&item.to).await?;
-        if owed {
-            // Nothing is sent to an identity seen equivocating, so nothing is granted for it
-            // either (Dispatch spec 4.3).
-            if let Err(error) = self.refuse_equivocated(&item.to).await {
-                return queued_or(error).map(Some);
-            }
-            if let Some(stopped) = self.judge_deadline(item, trying.by_deadline()).await? {
-                return Ok(Some(stopped));
-            }
-            if let Some(why) = &self.lanes.own_silent {
-                return Ok(Some(Tried::Queued(why.clone())));
-            }
-            // The reply grant is a write, and a write first sends a batch kept from an
-            // earlier call, whose settlement may commit local policy the holds read. So that
-            // batch goes first and the holds are read again after it: the entry goes by this
-            // one decision, with nothing kept settled after it.
-            let mut granted = Ok(());
-            if self.kept_ahead().await?.is_some() {
-                let resumed = self.resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None);
-                granted = match resumed.await {
-                    Err(error) if is_local(&error) => return Err(error),
-                    resumed => resumed.map(drop),
-                };
-                if self.delivery_waits(item).await? {
-                    return Ok(Some(Tried::Held));
-                }
-            }
-            if granted.is_ok() {
-                granted = self.grant_reply_if_owed(&item.to).await;
-            }
-            match granted {
-                Ok(()) => {}
+        if message.to == self.state.meta.identity
+            || !self.protocols.adds_reply(&message, &plaintext)
+            || !self.reply_grant_owed(&item.to).await?
+        {
+            return Ok(None);
+        }
+        // Nothing is sent to an identity seen equivocating, so nothing is granted for it
+        // either (Dispatch spec 4.3).
+        if let Err(error) = self.refuse_equivocated(&item.to).await {
+            return queued_or(error).map(Some);
+        }
+        if let Some(stopped) = self.judge_deadline(item, by_deadline).await? {
+            return Ok(Some(stopped));
+        }
+        if let Some(why) = &self.lanes.own_silent {
+            return Ok(Some(Tried::Queued(why.clone())));
+        }
+        // The reply grant is a write, and a write first sends a batch kept from an
+        // earlier call, whose settlement may commit local policy the holds read. So that
+        // batch goes first and the holds are read again after it: the entry goes by this
+        // one decision, with nothing kept settled after it.
+        let mut granted = Ok(());
+        if self.kept_ahead().await?.is_some() {
+            let resumed = self.resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None);
+            granted = match resumed.await {
                 Err(error) if is_local(&error) => return Err(error),
-                Err(error) => {
-                    self.note_own_silent(&error);
-                    return Ok(Some(Tried::Queued(diagnostic(&error))));
-                }
+                resumed => resumed.map(drop),
+            };
+            if self.delivery_waits(item).await? {
+                return Ok(Some(Tried::Held));
             }
         }
-        item.grant_reply = false;
-        self.save_item(item).await?;
-        Ok(owed.then_some(Tried::Again))
+        if granted.is_ok() {
+            granted = self.grant_reply_if_owed(&item.to).await;
+        }
+        match granted {
+            Ok(()) => Ok(self.delivery_waits(item).await?.then_some(Tried::Held)),
+            Err(error) if is_local(&error) => Err(error),
+            Err(error) => {
+                self.note_own_silent(&error);
+                let why = diagnostic(&error);
+                // The app isn't current: the message waits for a bounded time, as after the same
+                // refusal of its append (Dispatch spec 11).
+                Ok(Some(match error.code() {
+                    Some(ErrorCode::NotCurrent | ErrorCode::CertExpired) => {
+                        Tried::Undeliverable(why, UndeliverableReason::NotCurrent)
+                    }
+                    _ => Tried::Queued(why),
+                }))
+            }
+        }
     }
 
     /// A request of the try to the recipient's Dispatch failed. One that presented the
@@ -4052,6 +4063,7 @@ impl App {
             }
             item.envelope_sent = true;
             item.sealed = Some(sealed.clone());
+            item.grant_reply = false;
             self.save_item(item).await?;
         }
         // Persisting the possible send may also have used the remaining window.
