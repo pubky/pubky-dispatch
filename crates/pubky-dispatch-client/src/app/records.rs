@@ -117,8 +117,9 @@ fn listc_key(id: &[u8; 32]) -> String {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ListDue {
     pub(crate) to: Vec<(String, Option<(u64, u64)>)>,
-    /// A page settling an upload must cover this transition, even when a protocol's
-    /// earlier handover remains outstanding.
+    /// A page settling a listing must cover this position, even when a protocol's earlier
+    /// handover remains outstanding: that of an `upload` transition, or of the checkpoint
+    /// after a gap in the chain, whichever is later.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) upload: Option<FeedPosition>,
 }
@@ -171,19 +172,6 @@ pub(crate) fn owe_listing(tx: &mut Tx, names: &[String]) -> Result<(), AppError>
     let due = ListDue {
         to: names.iter().map(|name| (name.clone(), None)).collect(),
         upload: None,
-    };
-    put_list_due(tx, &due)
-}
-
-/// [`owe_listing`], still covering the upload an earlier listing owed has to cover.
-pub(crate) async fn owe_listing_again(
-    reader: &super::state::Reader,
-    tx: &mut Tx,
-    names: &[String],
-) -> Result<(), AppError> {
-    let due = ListDue {
-        to: names.iter().map(|name| (name.clone(), None)).collect(),
-        upload: list_due_in(reader, tx).await?.upload,
     };
     put_list_due(tx, &due)
 }
@@ -265,13 +253,14 @@ pub(crate) struct ListProgress {
     /// The collection being listed, and the last key of its last page taken.
     at: Option<(String, String)>,
     /// The lowest `seq` any page taken was read at, `None` before the first: the listing
-    /// misses nothing written up to there.
+    /// misses nothing written up to there. 0 for one that began while the app held a record:
+    /// it only leaves out one deleted since, and tells nothing of the delete.
     #[serde(deserialize_with = "Option::deserialize")]
     since: Option<u64>,
 }
 
 impl ListProgress {
-    fn for_reader(saved: Option<Self>, cert: [u8; 32], generation: u64) -> Self {
+    fn for_reader(saved: Option<Self>, cert: [u8; 32], generation: u64, holds: bool) -> Self {
         saved
             .filter(|progress| progress.cert == cert && progress.generation == generation)
             .unwrap_or(Self {
@@ -279,7 +268,7 @@ impl ListProgress {
                 generation,
                 done: Vec::new(),
                 at: None,
-                since: None,
+                since: holds.then_some(0),
             })
     }
 
@@ -2711,6 +2700,7 @@ impl App {
                 self.reader().get(&key).await?,
                 self.state.cert.hash(),
                 self.state.meta.generation,
+                false,
             );
             let after = progress.after(&listing_scope(&id, collection, None)?)?;
             let mut pages = LISTING_PAGES_PER_READ;
@@ -2880,7 +2870,14 @@ impl App {
                     &mut checkpoint,
                 )?;
             }
-            progress.reached(&scope, next.as_ref(), page.seq);
+            // How far the page covers the feed: no further than the head signed with it, and
+            // nowhere for one of another generation.
+            let read_at = if page.head.generation == progress.generation {
+                upload_at.seq
+            } else {
+                0
+            };
+            progress.reached(&scope, next.as_ref(), read_at);
             checkpoint.put(progress_key, progress)?;
             self.append_listing_writes(&mut tx, checkpoint).await?;
             if !tx.is_empty() {
@@ -2891,6 +2888,20 @@ impl App {
                 None => return Ok(Listed::Done(listed)),
             }
         }
+    }
+
+    /// How far the listing of the collections got (`list_at`), or a new one, which notes
+    /// whether the app holds a record as it begins ([`ListProgress::since`]).
+    async fn owed_listing_progress(&self) -> Result<ListProgress, AppError> {
+        let reader = self.reader();
+        let saved = reader.get(LIST_AT).await?;
+        let held = reader.scan::<bool>(COLLECTION_PREFIX).await?;
+        Ok(ListProgress::for_reader(
+            saved,
+            self.state.cert.hash(),
+            self.state.meta.generation,
+            held.into_iter().any(|(_, live)| live),
+        ))
     }
 
     /// Whether a listing of the collections is owed (`list_due`): from joining or a restore,
@@ -3015,11 +3026,7 @@ impl App {
         if all_wait {
             return Ok(Listing::WaitsForKey);
         }
-        let mut progress: ListProgress = ListProgress::for_reader(
-            self.reader().get(LIST_AT).await?,
-            self.state.cert.hash(),
-            self.state.meta.generation,
-        );
+        let mut progress = self.owed_listing_progress().await?;
         let before = *pages;
         for name in &listing {
             let collections = self.readable_collections(name);
@@ -3075,14 +3082,20 @@ impl App {
         }
         // One owed outside the feed that waits for a key while the read goes on for the
         // others takes its protocol's own position as its place, or that of a deny list gap
-        // owed before it in the same sequence, which waits for the listing: that protocol
-        // stays there, told nothing further, until the listing is made. The gap a provider
-        // loss leaves lies in the sequence it ended, and waits for no listing of this one.
+        // owed before it, which waits for the listing: that protocol stays there, told nothing
+        // further, until the listing is made. The gap a provider loss leaves lies in the
+        // sequence it ended, and waits for no listing of this one, unless it took in one the
+        // chain of this sequence left since, which does (Dispatch spec 8.3).
         let gap = self
             .reader()
             .get::<super::feed::OwedGap>(super::feed::DENY_GAP)
             .await?
             .map(|gap| (gap.generation, gap.seq));
+        let chain_gap = self
+            .state
+            .chain
+            .as_ref()
+            .is_some_and(|chain| chain.unlinked_through > 0);
         for (name, at) in &waiting {
             if at.is_none() {
                 let told = self.told(name);
@@ -3090,7 +3103,7 @@ impl App {
                 let place = gap
                     .filter(|gap| {
                         let gap = self.feed_order(gap.0, gap.1);
-                        gap.0 == order.0 && gap < order
+                        (gap.0 == order.0 || chain_gap) && gap < order
                     })
                     .or(Some(told));
                 for owed in &mut left.to {
@@ -3198,11 +3211,7 @@ impl App {
         pages: &mut u32,
         budget: Option<&super::CallBudget>,
     ) -> Result<bool, AppError> {
-        let mut progress: ListProgress = ListProgress::for_reader(
-            self.reader().get(LIST_AT).await?,
-            self.state.cert.hash(),
-            self.state.meta.generation,
-        );
+        let mut progress = self.owed_listing_progress().await?;
         let registered = self.protocols.collections();
         let has_collections = !registered.is_empty();
         let collections: Vec<Collection> = registered
