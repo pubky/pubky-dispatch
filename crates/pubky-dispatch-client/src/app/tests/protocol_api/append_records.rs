@@ -524,6 +524,10 @@ async fn test_append_records_message_that_was_held_is_sealed_when_it_goes() {
             after: 0,
         });
         setup.wallet.flush_message(id).await.unwrap();
+        let left = setup.wallet.outbox_record(id).await.unwrap();
+        let left = serde_json::to_value(left).unwrap();
+        assert_eq!(left["sealed"], json!(null));
+        assert_eq!(left["envelope_sent"], json!(false));
         remove_app(pair, &phone);
         pair.clock.advance_ms(DOC_CACHE_MS);
         let from = pair.router.log().len();
