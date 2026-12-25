@@ -1030,6 +1030,62 @@ async fn test_send_sender_not_current_is_queued_with_its_reason() {
     }
 }
 
+/// A recipient its Dispatch doesn't host may come back: the message stays queued as after `403
+/// not_admitted`, goes once it is hosted again, and otherwise the protocol is told in the end.
+#[tokio::test]
+async fn test_send_to_an_identity_not_hosted_is_queued_then_told_after_30_days() {
+    for comes_back in [true, false] {
+        let s = Setup::new();
+        let mut app = s.join("wallet").await;
+        let first = s.w.clock.now_ms();
+        let gone = |s: &Setup| {
+            let current = pubky_dispatch_core::http::not_hosted_current();
+            s.peer.fail_next("peers", ErrorCode::NotFound, current);
+        };
+        gone(&s);
+        let (msg_id, delivery) = app.send(s.note("one")).await.unwrap();
+        assert!(
+            matches!(
+                delivery,
+                Delivery::Queued {
+                    undeliverable_since_ms: Some(at),
+                    undeliverable_reason: Some(UndeliverableReason::NotHosted),
+                    ..
+                } if at == first
+            ),
+            "{delivery:?}"
+        );
+        app.take_events();
+        for _ in 2..crate::app::UNDELIVERABLE_TRIES {
+            s.w.clock
+                .advance_ms(crate::app::UNDELIVERABLE_TRY_SPACING_MS);
+            gone(&s);
+            let report = app.flush_outbox().await.unwrap();
+            assert_eq!(report.queued, vec![msg_id.clone()]);
+        }
+        s.w.clock
+            .advance_ms(crate::app::UNDELIVERABLE_TRY_SPACING_MS);
+        if comes_back {
+            let report = app.flush_outbox().await.unwrap();
+            assert_eq!(report.done, vec![msg_id.clone()], "{report:?}");
+            assert_eq!(s.peer.received(), vec![msg_id]);
+            continue;
+        }
+        gone(&s);
+        let report = app.flush_outbox().await.unwrap();
+        assert_eq!(report.undelivered, vec![msg_id.clone()], "{report:?}");
+        assert_eq!(app.delivery(&msg_id).await.unwrap(), None);
+        let events = app.take_events();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AppEvent::MessageUndelivered { msg_id: m, resend: false, .. } if *m == msg_id
+            )),
+            "{events:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_send_not_admitted_stays_queued_and_goes_once_admitted() {
     let s = Setup::new();
@@ -8983,6 +9039,31 @@ async fn test_receive_refused_about_the_caller_fails_and_keeps_the_batch() {
             .any(|e| matches!(e, AppEvent::KeptBatchesWaiting { .. })),
         "{:?}",
         report.events
+    );
+}
+
+/// A write that failed on the device keeps that error, also when its kept batch can't be read
+/// either.
+#[tokio::test]
+async fn test_batch_local_failure_stays_the_error_of_a_kept_batch_that_doesnt_read() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let mut tx = app.tx().unwrap();
+    let id = pubky_dispatch_core::enc::b64(&[7; 16]);
+    tx.put(&format!("opq/{id}"), &json!("not a batch")).unwrap();
+    app.commit(tx).await.unwrap();
+    let failed = AppError::Kept {
+        batch_id: [7; 16],
+        error: Box::new(AppError::Store(crate::error::StoreError::Full)),
+    };
+    let error = app.forget_unapplied(failed).await.unwrap();
+    assert_eq!(error.kept_batch(), Some([7; 16]));
+    assert!(
+        matches!(
+            error.unkept(),
+            AppError::Store(crate::error::StoreError::Full)
+        ),
+        "{error:?}"
     );
 }
 

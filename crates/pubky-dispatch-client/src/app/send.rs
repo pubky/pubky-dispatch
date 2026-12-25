@@ -47,9 +47,10 @@
 //! that acceptance; otherwise the deadline stays on `sent/<msg_id>` to bound re-sends.
 //!
 //! Only a refusal for good marks a message failed: the Retry column of Dispatch spec 6.4 says
-//! "No". `403 not_admitted` and `403 not_current` stay queued, as admission changes when the
-//! counterparty adds a kept peer or an invite, and a certificate renewal makes the app current
-//! again (Dispatch spec 7, Dispatch wire 3.8), and so does a refusal whose code the client
+//! "No". `403 not_admitted`, `403 not_current`, `403 cert_expired` and the `404` of an identity
+//! the service doesn't host stay queued, as admission changes when the counterparty adds a kept
+//! peer or an invite, a certificate renewal makes the app current again (Dispatch spec 7,
+//! Dispatch wire 3.8), and a lost account comes back, and so does a refusal whose code the client
 //! doesn't know (Dispatch wire 7.6), but only for [`UNDELIVERABLE_MS`] from the
 //! first such answer: once a try is answered so again past that time, at
 //! [`UNDELIVERABLE_TRIES`] tries spread over it, the message is deleted, plaintext and all,
@@ -980,14 +981,12 @@ pub enum Delivery {
         /// The last failure, without content: at most 512 bytes of its text, and `None`
         /// when the record didn't fit the store with it.
         last_error: Option<String>,
-        /// When a delivery was first answered `403 not_admitted` or `403 not_current`, or
-        /// refused with a code this client doesn't know, app
+        /// When a delivery was first refused in a way that may lift ([`UndeliverableReason`]), app
         /// clock: the start of the time the message stays queued so before it is given up
         /// ([`UNDELIVERABLE_MS`], Dispatch spec 11). `None` while no delivery of it was
         /// answered so.
         undeliverable_since_ms: Option<u64>,
-        /// Which of these the last such answer was. `None` while no delivery of it was
-        /// answered so.
+        /// Why the last such answer refused it. `None` while no delivery of it was answered so.
         undeliverable_reason: Option<UndeliverableReason>,
     },
     /// The recipient's inbox accepted it: delivery is complete.
@@ -1028,6 +1027,9 @@ pub enum UndeliverableReason {
     /// has expired, until a renewal makes it current again (Dispatch wire 3.8). Nothing about
     /// the recipient.
     NotCurrent,
+    /// `404` with `hosted: false`: the Dispatch the recipient's newest `identity.json` names
+    /// doesn't host it, until it does again or the recipient names another.
+    NotHosted,
     /// A refusal, a `4xx`, whose code this client doesn't know, as a later service may give
     /// one (Dispatch wire 7.6): an update of the app may know it. The text of
     /// [`Delivery::Queued`]'s last failure names the code and the status.
@@ -1065,7 +1067,7 @@ pub struct OutboxReport {
     pub failed: Vec<String>,
     /// The messages whose delivery was given up although known not delivered, or only a
     /// re-send of them, each told with [`AppEvent::MessageUndelivered`]: after
-    /// [`UNDELIVERABLE_MS`] of `403 not_admitted` or `403 not_current` (Dispatch spec 11),
+    /// [`UNDELIVERABLE_MS`] of refusals that may lift ([`UndeliverableReason`], Dispatch spec 11),
     /// a re-send past its replay deadline, or because a try's writes were too large for the
     /// store ([`StoreError::TooLarge`]).
     pub undelivered: Vec<String>,
@@ -1112,11 +1114,10 @@ pub(crate) struct OutboxItem {
     /// re-send counts its own from 0.
     tries: u64,
     queued_ms: u64,
-    /// The first `403 not_admitted` or `403 not_current` answer to a delivery, or refusal of
-    /// one with an unknown code, app clock.
+    /// The first refusal of a delivery that may lift ([`UndeliverableReason`]), app clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undeliverable_ms: Option<u64>,
-    /// Which of these the last such answer was.
+    /// Why the last such answer refused it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undeliverable_reason: Option<UndeliverableReason>,
     /// The last such answer counted, app clock.
@@ -1216,8 +1217,8 @@ impl OutboxItem {
 
     /// Count an answer at `now` that keeps the delivery queued for a bounded time, for
     /// `reason`: the first starts the wait, a later one counts once [`UNDELIVERABLE_TRY_SPACING_MS`]
-    /// passed since the last counted, and a clock gone back starts the wait over. The reason
-    /// is the last answer's.
+    /// passed since the last counted. A clock gone back starts the count over, and the wait goes
+    /// on from the earliest time it showed. The reason is the last answer's.
     fn count_undeliverable(&mut self, now: u64, reason: UndeliverableReason) {
         self.undeliverable_reason = Some(reason);
         match (self.undeliverable_ms, self.undeliverable_last_ms) {
@@ -1228,8 +1229,8 @@ impl OutboxItem {
                     self.undeliverable_tries = self.undeliverable_tries.saturating_add(1);
                 }
             }
-            _ => {
-                self.undeliverable_ms = Some(now);
+            (since, _) => {
+                self.undeliverable_ms = Some(since.map_or(now, |since| since.min(now)));
                 self.undeliverable_last_ms = Some(now);
                 self.undeliverable_tries = 1;
             }
@@ -1488,10 +1489,20 @@ enum Tried {
     Queued(String),
     /// Queued without a verified service time to judge its replay deadline by, which is no try.
     Untimed(String),
-    /// Queued after `403 not_admitted`, `403 not_current` or a refusal with an unknown code,
-    /// for a bounded time.
+    /// Queued for a bounded time after a refusal that may lift.
     Undeliverable(String, UndeliverableReason),
     Failed(String),
+}
+
+impl Tried {
+    /// The same without the read of the recipient's `identity.json` that a refusal needs to
+    /// count: the message stays queued as it was.
+    fn not_confirmed(self) -> Self {
+        match self {
+            Self::Undeliverable(why, _) => Self::Queued(why),
+            tried => tried,
+        }
+    }
 }
 
 /// Where a flush has a message to one recipient go: the first deliveries before the re-sends,
@@ -1548,9 +1559,9 @@ enum OwnIdentity {
 
 /// Why a try has the recipient's `identity.json` read again, whatever the age of the copy held.
 enum Reread {
-    /// What the service at this address answered puts it in doubt. If the newest copy names
-    /// another the message goes there, otherwise this is what the try came to.
-    Address(Inbox, Box<Tried>),
+    /// What this service answered at this generation puts it in doubt. If the newest copy names
+    /// another of either the message goes there, otherwise this is what the try came to.
+    Address(Inbox, u64, Box<Tried>),
     /// `409 stale_key` names an app the copy held doesn't list: its `current`.
     NewApp(Value),
 }
@@ -3257,8 +3268,8 @@ impl App {
         Ok(report)
     }
 
-    /// Whether the flushes leave a message out for now: it was refused as not admitted or not
-    /// current for longer than [`UNDELIVERABLE_QUICK_MS`], the last time less than
+    /// Whether the flushes leave a message out for now: it was refused, but not with an unknown
+    /// code, for longer than [`UNDELIVERABLE_QUICK_MS`], the last time less than
     /// [`UNDELIVERABLE_RETRY_MS`] ago, and nothing suggests another answer since. One past its
     /// replay deadline or its firm bound goes to its end.
     fn rests(&self, item: &OutboxItem) -> bool {
@@ -3271,7 +3282,7 @@ impl App {
                 .is_some_and(|since| !is_within(now, since, UNDELIVERABLE_QUICK_MS))
     }
 
-    /// Note that a message was refused as not admitted or not current at `now`.
+    /// Note that a message was refused at `now`, in a way that may lift.
     fn note_refused(&mut self, item: &OutboxItem, now: u64) {
         self.refused
             .retain(|_, (_, at)| is_within(now, *at, UNDELIVERABLE_RETRY_MS));
@@ -3502,8 +3513,8 @@ impl App {
         self.commit(tx).await
     }
 
-    /// Whether the delivery of `item`, just answered `403 not_admitted`, `403 not_current` or
-    /// a refusal with an unknown code, ends: after [`UNDELIVERABLE_MS`] of such answers at
+    /// Whether the delivery of `item`, just refused in a way that may lift
+    /// ([`UndeliverableReason`]), ends: after [`UNDELIVERABLE_MS`] of such answers at
     /// [`UNDELIVERABLE_TRIES`] spaced tries, or after [`UNDELIVERABLE_MAX_MS`] however few
     /// tries (Dispatch spec 11).
     fn undeliverable(&self, item: &OutboxItem) -> bool {
@@ -3750,10 +3761,15 @@ impl App {
         };
         match trying.reread.take() {
             None => {}
-            Some(Reread::Address(answered, tried)) => {
+            Some(Reread::Address(answered, generation, tried)) => {
                 self.peer_rereads.insert(to, self.now());
-                if *doc.inbox() == answered {
-                    return Ok(*tried);
+                if *doc.inbox() == answered && doc.generation() == generation {
+                    let was_read = self.lanes.just_read(&to, self.now()) == Some(false);
+                    return Ok(if was_read {
+                        *tried
+                    } else {
+                        tried.not_confirmed()
+                    });
                 }
             }
             Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
@@ -3974,7 +3990,9 @@ impl App {
     /// re-fetched after any failure; 12.6). If it names another key or Dispatch the message
     /// goes there. At most one such read per identity per [`super::SENDER_REREAD_MS`], kept in
     /// memory, so a Dispatch answering under keys no document names makes the app read no
-    /// more.
+    /// more. The same goes for one that says it doesn't host the recipient, which may be at
+    /// another one since: that counts as a refusal only once the read shows no other, so a
+    /// message that could arrive is never given up for it.
     async fn try_failed(
         &mut self,
         lane: &mut Lane,
@@ -3992,12 +4010,16 @@ impl App {
         trying.unreached |= no_answer(&error);
         let unverified = is_unverified(&error);
         let tried = queued_or(error)?;
-        if own || !unverified {
+        let gone = matches!(
+            tried,
+            Tried::Undeliverable(_, UndeliverableReason::NotHosted)
+        );
+        if own || !(unverified || gone) {
             return Ok(tried);
         }
-        trying.maybe_accepted |= item.envelope_sent;
+        trying.maybe_accepted |= unverified && item.envelope_sent;
         if !self.may_reread(&item.to) {
-            return Ok(tried);
+            return Ok(tried.not_confirmed());
         }
         self.read_again(lane, trying, item, tried).await
     }
@@ -4012,8 +4034,8 @@ impl App {
     }
 
     /// Read the recipient's `identity.json` again, once a lane: the service at the address held
-    /// is no longer its own. The try goes on at the address the newest copy names, or comes to
-    /// `tried` if that is the same.
+    /// is no longer its own. The try goes on at the address and generation the newest copy
+    /// names, or comes to `tried` if they are the same.
     async fn read_again(
         &mut self,
         lane: &mut Lane,
@@ -4023,10 +4045,11 @@ impl App {
     ) -> Result<Tried, AppError> {
         let held = identity::held_copy(&self.reader(), &item.to).await?;
         let Some((held, _)) = held.filter(|_| !lane.reread) else {
-            return Ok(tried);
+            return Ok(tried.not_confirmed());
         };
         lane.reread = true;
-        trying.reread = Some(Reread::Address(held.inbox().clone(), Box::new(tried)));
+        let (inbox, generation) = (held.inbox().clone(), held.generation());
+        trying.reread = Some(Reread::Address(inbox, generation, Box::new(tried)));
         Ok(Tried::Ask(self.ask_lane_doc(&item.to)))
     }
 
@@ -4500,11 +4523,13 @@ pub(super) fn is_local(error: &AppError) -> bool {
 
 /// A failed try: failed for good only when the Dispatch refused it for good, the Retry column
 /// of Dispatch spec 6.4 saying "No"; queued again for everything else (the network, `429`,
-/// `503`, a refusal of the app's rules that may lift). `403 not_admitted`, `403 not_current`
-/// and `403 cert_expired` stay queued for a bounded time (Dispatch spec 11): admission changes
-/// when the counterparty adds a kept peer or an invite (Dispatch spec 7), and a renewal makes a
-/// certificate current again, also one that expired (Dispatch wire 3.8). So does a refusal whose code this client doesn't know, which is final
-/// for no bytes (Dispatch wire 7.6). Before mapping a `403 not_admitted` to a request that
+/// `503`, a refusal of the app's rules that may lift). `403 not_admitted`, `403 not_current`,
+/// `403 cert_expired` and the `404` of an identity the service doesn't host stay queued for a
+/// bounded time (Dispatch spec 11): admission changes when the counterparty adds a kept peer or
+/// an invite (Dispatch spec 7), a renewal makes a certificate current again, also one that
+/// expired (Dispatch wire 3.8), and a lost account comes back or the counterparty moves. So does
+/// a refusal whose code this client doesn't know, which is final for no bytes (Dispatch wire
+/// 7.6). Before mapping a `403 not_admitted` to a request that
 /// presented the message's invite code, the try drops the code ([`code_refused`]).
 fn queued_or(error: AppError) -> Result<Tried, AppError> {
     match &error {
@@ -4523,6 +4548,10 @@ fn queued_or(error: AppError) -> Result<Tried, AppError> {
             diagnostic(&error),
             UndeliverableReason::NotCurrent,
         )),
+        AppError::Dispatch(answer) if answer.is_not_hosted() => Ok(Tried::Undeliverable(
+            diagnostic(&error),
+            UndeliverableReason::NotHosted,
+        )),
         AppError::Dispatch(ClientError::Dispatch { code, .. }) if code.retry() == Retry::No => {
             Ok(Tried::Failed(diagnostic(&error)))
         }
@@ -4539,8 +4568,8 @@ fn queued_or(error: AppError) -> Result<Tried, AppError> {
 /// presents a code needs a usable one even from an admitted sender (Dispatch spec 7,
 /// Redeeming), so later tries present none and rely on ordinary admission (Dispatch spec
 /// 11). Only a verified answer is a `ClientError::Dispatch`. Every other answer keeps the
-/// code: `503`, `410 moved`, `403 not_current`, a network failure and an answer that
-/// doesn't verify say nothing about it.
+/// code: `503`, `410 moved`, `404`, `403 not_current`, `403 cert_expired`, a network failure and
+/// an answer that doesn't verify say nothing about it.
 fn code_refused(presented: bool, error: &AppError) -> bool {
     presented
         && matches!(
@@ -4587,6 +4616,23 @@ mod tests {
                 Ok(Tried::Undeliverable(_, UndeliverableReason::NotCurrent))
             ));
         }
+        // The `404` of an identity the service doesn't host may lift, any other is for good.
+        let not_found = |current| {
+            queued_or(AppError::Dispatch(ClientError::Dispatch {
+                status: 404,
+                code: ErrorCode::NotFound,
+                message: String::new(),
+                current,
+                known_version: None,
+                retry_after: None,
+                head_present: false,
+            }))
+        };
+        assert!(matches!(
+            not_found(pubky_dispatch_core::http::not_hosted_current()),
+            Ok(Tried::Undeliverable(_, UndeliverableReason::NotHosted))
+        ));
+        assert!(matches!(not_found(Value::Null), Ok(Tried::Failed(_))));
         assert!(matches!(
             queued_or(dispatch(ErrorCode::Conflict)),
             Ok(Tried::Queued(_))
@@ -4771,6 +4817,22 @@ mod tests {
             failed: Some(("bad_request".into(), 1)),
             ..item
         }
+    }
+
+    /// Set back, the clock starts the count of the refusals over, and never moves the end of
+    /// the wait: the earliest first refusal it showed stands.
+    #[test]
+    fn test_outbox_refusals_with_the_clock_set_back_keep_the_first_time() {
+        let mut item = first_item();
+        let mut refuse = |now| {
+            item.count_undeliverable(now, UndeliverableReason::NotHosted);
+            (item.undeliverable_ms, item.undeliverable_tries)
+        };
+        let start = 100 * DAY_MS;
+        assert_eq!(refuse(start), (Some(start), 1));
+        assert_eq!(refuse(start + 20 * DAY_MS), (Some(start), 2));
+        assert_eq!(refuse(start + 20 * DAY_MS - 60_000), (Some(start), 1));
+        assert_eq!(refuse(start - DAY_MS), (Some(start - DAY_MS), 1));
     }
 
     /// Every row of the restore's table (`STATE.md`, "A restore decides on each message"):

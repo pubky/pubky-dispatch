@@ -960,6 +960,9 @@ impl App {
         let AppError::Kept { batch_id, error } = error else {
             return Ok(error);
         };
+        if super::send::is_local(&error) {
+            return Ok(AppError::Kept { batch_id, error });
+        }
         let kept: Option<PendingBatch> = self.reader().get(&pending_key(&batch_id)).await?;
         let limited = matches!(
             &*error,
@@ -969,7 +972,7 @@ impl App {
             })
         );
         let unapplied = kept.is_some_and(|kept| limited || kept.kept_ms.is_none());
-        if super::send::is_local(&error) || !unapplied {
+        if !unapplied {
             return Ok(AppError::Kept { batch_id, error });
         }
         let mut tx = self.tx()?;

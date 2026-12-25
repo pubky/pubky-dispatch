@@ -125,6 +125,7 @@ The core's `taken_over` and `backup_taken_over` take the creation of the account
 #### App and transport integration
 
 - An error answer whose code this version doesn't know is `ClientError::UnknownCode`, with its status, code and `retry_after`, no longer `ClientError::InvalidResponse` (Dispatch wire 7.6). Handle it by `retry()`, and log `code_text()`. A message refused with such a code stays queued for a bounded time with `UndeliverableReason::UnknownCode`, and `ClaimFetch::Refused` can carry such a code. The signer bindings report it as `ErrorAnswer` with its `code`, no longer `InvalidResponse`.
+- A message answered `404` with `hosted: false`, because the recipient's service doesn't host the recipient, is no longer `Delivery::Failed`. It stays `Delivery::Queued` for a bounded time, with the new `UndeliverableReason::NotHosted`, and ends with `AppEvent::MessageUndelivered` or `AppEvent::DeliveryUnknown`, like one answered `403 not_admitted`.
 - `MessageFields::to_json_with_body` is no longer public. Pass the body as a JSON object to `Message::new`, then call `Message::to_json` to encode the message. To sign exact bytes, pass the complete encoded message to `MessagePlaintext::sign_json`.
 
 - Read `AllowList::peers` for the result of `App::allow_list` or `DispatchClient::allow`. Each peer has a `kept` flag and an optional `reply` grant. The grant records the original app or invitation hash, its creation time and its last use when known.
