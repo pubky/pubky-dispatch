@@ -22,8 +22,10 @@ use crate::transport::BoxFuture;
 
 mod copies;
 mod idle;
+mod interrupted;
 mod join;
 mod look_up;
+mod lost;
 mod meanwhile;
 mod movable;
 mod moved;
@@ -307,11 +309,16 @@ fn put_closed(s: &Setup, app: &App, kind: StoredKind, json: &[u8]) -> [u8; 32] {
     stored.name
 }
 
+/// What a read of the Homeserver gives.
+type Answer = fn() -> Result<Option<Vec<u8>>, TransportError>;
+
 /// The Homeserver, but that its listings give other names, or that one file isn't answered for.
 struct Lists<'a> {
     homeserver: &'a TestHomeserver,
     /// The names, by how many listings came before and what the Homeserver has.
     names: fn(u64, Vec<String>) -> Vec<String>,
+    /// What a read gives of a file that isn't there.
+    absent: Answer,
     listings: AtomicU64,
     unanswered: Option<String>,
 }
@@ -321,6 +328,7 @@ impl<'a> Lists<'a> {
         Self {
             homeserver: &s.w.homeserver,
             names,
+            absent: || Ok(None),
             listings: AtomicU64::new(0),
             unanswered: None,
         }
@@ -336,7 +344,12 @@ impl HomeserverReader for Lists<'_> {
         if self.unanswered.as_ref() == Some(&path) {
             return Box::pin(async { Err(TransportError::Timeout) });
         }
-        self.homeserver.get(identity, path)
+        Box::pin(async move {
+            match self.homeserver.get(identity, path).await? {
+                Some(bytes) => Ok(Some(bytes)),
+                None => (self.absent)(),
+            }
+        })
     }
 }
 
