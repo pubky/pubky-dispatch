@@ -1572,11 +1572,14 @@ impl App {
         version: u64,
     ) -> Result<(), AppError> {
         self.peer_requests.directory_shown(pubky, version);
-        if let Some(held) = self.cached_directory(pubky).await?
+        if let Some(mut held) = self.cached_directory(pubky).await?
             && version > held.directory_version
         {
             self.peer_requests.ask_directory_anew(pubky);
-            self.keep_as_stale(pubky, held).await?;
+            held.stale = true;
+            let mut tx = self.tx()?;
+            keep_directory(&mut tx, pubky, &held)?;
+            self.commit(tx).await?;
         }
         Ok(())
     }
@@ -1584,22 +1587,23 @@ impl App {
     /// Read `pubky`'s directory again before the next send, also when an answer to an earlier
     /// read of it comes until then.
     pub(crate) async fn mark_directory_stale(&mut self, pubky: &[u8; 32]) -> Result<(), AppError> {
-        self.peer_requests.directory_learnt(pubky);
-        match self.cached_directory(pubky).await? {
-            Some(held) => self.keep_as_stale(pubky, held).await,
-            None => Ok(()),
-        }
+        let mut tx = self.tx()?;
+        self.mark_directory_stale_in(&mut tx, pubky).await?;
+        self.commit(tx).await
     }
 
-    async fn keep_as_stale(
+    /// [`App::mark_directory_stale`] in the commit of `tx`.
+    pub(super) async fn mark_directory_stale_in(
         &mut self,
+        tx: &mut Tx,
         pubky: &[u8; 32],
-        mut held: CachedDirectory,
     ) -> Result<(), AppError> {
-        held.stale = true;
-        let mut tx = self.tx()?;
-        keep_directory(&mut tx, pubky, &held)?;
-        self.commit(tx).await
+        self.peer_requests.directory_learnt(pubky);
+        if let Some(mut held) = self.cached_directory(pubky).await? {
+            held.stale = true;
+            keep_directory(tx, pubky, &held)?;
+        }
+        Ok(())
     }
 
     /// The apps of `pubky` a message of `kind` would go to now (Dispatch spec 8.1), reading

@@ -4129,11 +4129,16 @@ impl App {
         ) {
             // The refusal is final for these bytes (Dispatch wire 7.6).
             item.sealed = None;
-            self.save_item(item).await?;
             if trying.resealed == RESEALS {
                 // What this try learnt gave no seal the service takes, so the next one starts
-                // with a read of the directory.
-                self.mark_directory_stale(&item.to).await?;
+                // with a read of the directory. One commit for both: an app that ends here
+                // never seals again from the same copy.
+                let mut tx = self.tx()?;
+                tx.put(&out_key(&item.msg_id), &*item)?;
+                self.mark_directory_stale_in(&mut tx, &item.to).await?;
+                self.commit(tx).await?;
+            } else {
+                self.save_item(item).await?;
             }
         }
         match error {

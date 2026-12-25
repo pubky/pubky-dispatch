@@ -3223,6 +3223,72 @@ async fn stale_key_every_time(current: &serde_json::Value) {
     }
 }
 
+/// The app ends at each commit of a try whose every append is refused with `409 stale_key`:
+/// once the last refused envelope is gone, the next flush reads the directory before it seals.
+#[tokio::test]
+async fn test_flush_outbox_last_stale_key_cut_at_any_commit_reads_the_directory_first() {
+    use crate::store::{Fault as StoreFault, FaultStore};
+    let mut dropped = 0;
+    for n in 1.. {
+        let s = Setup::new(false);
+        let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+        let mut app = s.join_on("wallet", Arc::clone(&store)).await;
+        let (_, delivery) = app.send(note_to_bob(&s, "one")).await.unwrap();
+        assert!(
+            matches!(delivery, crate::app::Delivery::Accepted { .. }),
+            "{delivery:?}"
+        );
+        let msg_id = app.queue(note_to_bob(&s, "two")).await.unwrap();
+        let id = app.app_id();
+        drop(app);
+        for _ in 0..3 {
+            s.peer.fail_next("inbox", ErrorCode::StaleKey, json!(null));
+        }
+        let load = |store| {
+            let env =
+                s.w.signer
+                    .env_with(store, Arc::clone(&s.router) as Arc<dyn Transport>);
+            App::load(env, s.protocol.clone(), World::config(), id)
+        };
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&store),
+            StoreFault::StopAfter(n),
+        ));
+        let before = s.peer.routes().len();
+        let flushed = async {
+            let mut app = load(Arc::clone(&fault) as Arc<dyn StateStore>).await?;
+            app.flush_outbox().await
+        }
+        .await;
+        assert!(
+            flushed.is_ok() || fault.stopped(),
+            "commit {n}: {flushed:?}"
+        );
+        let routes = s.peer.routes().split_off(before);
+        let refused = routes.iter().filter(|r| *r == "POST inbox").count();
+
+        let mut app = load(store).await.unwrap();
+        let row: serde_json::Value = app
+            .reader()
+            .get(&format!("out/{msg_id}"))
+            .await
+            .unwrap()
+            .expect("the message stays queued");
+        if refused == 3 && row["sealed"].is_null() {
+            let before = s.peer.routes().len();
+            s.w.clock.advance_ms(60_000);
+            app.flush_outbox().await.unwrap();
+            let routes = s.peer.routes().split_off(before);
+            assert_eq!(routes, ["GET directory", "POST inbox"], "commit {n}");
+            dropped += 1;
+        }
+        if !fault.stopped() {
+            break;
+        }
+    }
+    assert!(dropped > 1, "dropped at {dropped} commits");
+}
+
 /// The stack a send runs on in `test_send_runs_on_a_small_stack`. A debug build of a send,
 /// with its service on the same thread, measured on macOS arm64 at 438 KiB (Rust
 /// 1.100.0), 486 KiB (1.91.1) and 502 KiB (1.98.1); before its futures were boxed where
