@@ -477,6 +477,14 @@ impl Places {
         }
     }
 
+    /// The last request of `mark` ended. Until the next one goes out nothing keeps its place.
+    pub(super) fn answered(&mut self, mark: &Arc<Mark>) {
+        if let Some(taken) = self.entry(mark) {
+            taken.place.can_go = taken.goes != Goes::AndStays;
+            taken.place.is_long = false;
+        }
+    }
+
     /// An answer ended what the turn of `mark` was for, or a part of it.
     pub(super) fn is_served(&mut self, mark: &Arc<Mark>) {
         if let Some(taken) = self.entry(mark) {
@@ -504,12 +512,7 @@ impl Places {
 impl App {
     /// Whom to start, first those the host sends to at once, and who gives way when.
     fn turns_now(&self) -> Turns {
-        self.turns_with(None)
-    }
-
-    /// The same, where the work `asking` is about to make a request that could give way.
-    fn turns_with(&self, asking: Option<Work>) -> Turns {
-        let (mut at_once, places, waiting) = self.line(asking);
+        let (mut at_once, places, waiting) = self.line();
         let mut turns = turns(LIMITS, &places, waiting, self.now());
         at_once.append(&mut turns.start);
         turns.start = at_once;
@@ -517,16 +520,10 @@ impl App {
     }
 
     /// Whom to start at once, the places taken then, and who waits for one.
-    fn line(&self, asking: Option<Work>) -> (Vec<Work>, Vec<Place>, Vec<Waiting>) {
+    fn line(&self) -> (Vec<Work>, Vec<Place>, Vec<Waiting>) {
         let now = self.now();
         let open = self.places.taken.iter().filter(|taken| taken.is_open(now));
-        let mut places: Vec<Place> = open
-            .map(|taken| {
-                let mut place = taken.place.clone();
-                place.can_go |= taken.goes != Goes::AndStays && asking == Some(place.turn.work);
-                place
-            })
-            .collect();
+        let mut places: Vec<Place> = open.map(|taken| taken.place.clone()).collect();
         let mut at_once = Vec::new();
         let is_open = |work| self.places.is_open(work, now);
         let mut waiting = Vec::new();
@@ -565,7 +562,7 @@ impl App {
     /// else ends it: [`READ_LIMIT_MS`] if the place is one for that, or can be as nobody waits for
     /// one, else until a first turn is over.
     pub(super) fn read_limit_ms(&mut self, mark: &Arc<Mark>) -> u64 {
-        let (_, places, waiting) = self.line(None);
+        let (_, places, waiting) = self.line();
         let now = self.now();
         let Some(own) = self.places.entry(mark) else {
             return 0;
@@ -596,7 +593,7 @@ impl App {
             return false;
         }
         let work = own.place.turn.work;
-        let turns = self.turns_with(Some(work));
+        let turns = self.turns_now();
         let mut going = turns.give_way.iter();
         let at = going.find(|(gone, at)| *gone == work && *at <= now);
         if let Some((_, at)) = at {
@@ -815,16 +812,21 @@ mod tests {
     }
 
     /// Whole reads, which nobody can end, get no more places than later work has for itself, also
-    /// while the others are free, and half as many at one server as this has. So new work gets
-    /// back what it lent after a first turn, whatever later work does.
+    /// while the others are free, and half as many at one server as this has. They count among
+    /// these, new work's too, so new work gets back what it lent after a first turn.
     #[test]
     fn test_turns_whole_reads_have_half() {
         let half = PEERS_ASKED_AT_ONCE / 2;
-        for server in [None, Some("one")] {
+        for (server, reads_later) in [
+            (None, true),
+            (None, false),
+            (Some("one"), true),
+            (Some("one"), false),
+        ] {
             let most = if server.is_some() { half / 2 } else { half };
             let mut phone = Phone::new(PEERS_ASKED_AT_ONCE);
             for n in 0..2 * half {
-                let mut read = turn(n, server, true);
+                let mut read = turn(n, server, reads_later);
                 read.is_long = true;
                 phone.comes(read);
             }
@@ -837,13 +839,12 @@ mod tests {
             }
             phone.starts();
             assert_eq!(phone.places.len(), PEERS_ASKED_AT_ONCE);
-            for n in 0..PEERS_ASKED_AT_ONCE - half {
+            for n in 0..half {
                 phone.comes(turn(2_000 + n, None, false));
             }
-            let last = work(2_000 + PEERS_ASKED_AT_ONCE - half - 1);
-            assert_eq!(phone.until_asked(last), TURN_MS);
+            assert_eq!(phone.until_asked(work(2_000 + half - 1)), TURN_MS);
             assert_eq!(phone.count(|turn| turn.is_long), most);
-            assert_eq!(phone.count(|turn| turn.later), half);
+            assert_eq!(phone.count(|turn| !turn.later && !turn.is_long), half);
         }
     }
 

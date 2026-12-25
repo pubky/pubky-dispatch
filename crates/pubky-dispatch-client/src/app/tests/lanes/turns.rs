@@ -168,7 +168,7 @@ async fn test_turns_silent_strangers_hold_up_no_contact() {
 
 /// A Homeserver that takes 9 seconds, while many others never answer: a first turn is too short
 /// for it, and the next read has all the time it needs, once its turn comes at one of the places
-/// for whole reads.
+/// for whole reads. After that it gives way too.
 #[tokio::test]
 async fn test_turns_slow_homeserver_gets_a_whole_read() {
     let (s, mut app, latent, _) = known_contacts(0).await;
@@ -220,6 +220,10 @@ async fn test_turns_slow_homeserver_gets_a_whole_read() {
     let bound_ms = TURN_MS + TICK_MS + whole_reads * (READ_LIMIT_MS + TICK_MS);
     assert!(took_ms <= bound_ms, "{took_ms} ms");
     assert_eq!(s.reads_of(&carol.pubky), 2);
+    // Its turn was over with the read, so its Dispatch wasn't asked until the next one.
+    let paths = carol.silent.paths.lock().unwrap();
+    let once: BTreeSet<&String> = paths.iter().collect();
+    assert_eq!(once.len(), paths.len(), "{paths:?}");
 }
 
 /// A Dispatch took the message, and its answer never came: the lane gives its place to others. The

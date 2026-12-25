@@ -523,6 +523,7 @@ impl App {
     async fn lane_step(&mut self, lane: &mut Lane, answer: LaneAnswer) -> Result<Step, AppError> {
         if !matches!(answer, LaneAnswer::Nothing) {
             lane.silent = None;
+            self.places.answered(&lane.mark);
         }
         if let LaneAnswer::Identity(answer) = &answer
             && let read = answer.identity()?
