@@ -251,7 +251,8 @@ async fn test_protocol_collection_member_listing_resumes_one_union_cursor() {
                 named("chat"),
             );
             let mut app = Box::pin(p.join()).await;
-            for n in 0..6 {
+            let budget = crate::app::LISTING_PAGES_PER_READ as usize;
+            for n in 0..budget + 2 {
                 let target =
                     RecordTarget::new(members[n % 2].clone(), format!("item{n}").as_bytes());
                 app.put_record(&target, b"{}", vec![]).await.unwrap();
@@ -276,22 +277,31 @@ async fn test_protocol_collection_member_listing_resumes_one_union_cursor() {
                 assert!(app.records_of("task_lists").await.unwrap().is_empty());
             }
             assert!(app.list_collections().await.unwrap());
-            assert_eq!(app.records_of("task_lists").await.unwrap().len(), 4);
+            assert_eq!(app.records_of("task_lists").await.unwrap().len(), budget);
             app = p.load(app.app_id()).await.unwrap();
             assert!(!app.list_collections().await.unwrap());
-            assert_eq!(app.records_of("task_lists").await.unwrap().len(), 6);
+            assert_eq!(
+                app.records_of("task_lists").await.unwrap().len(),
+                budget + 2
+            );
             assert_eq!(
                 p.w.dispatch.lock().shared.listings - before,
-                6 + u64::from(fail_commit)
+                budget as u64 + 2 + u64::from(fail_commit)
             );
             // A caller asking for one fixed policy still gets only that member.
             let mut tx = app.tx().unwrap();
             tx.delete_prefixes(&["rec/", "recc/"]).unwrap();
             app.commit(tx).await.unwrap();
             while app.list_collection(&members[0]).await.unwrap().more {}
-            assert_eq!(app.records_of("task_lists").await.unwrap().len(), 3);
+            assert_eq!(
+                app.records_of("task_lists").await.unwrap().len(),
+                budget / 2 + 1
+            );
             while app.list_collection(&members[1]).await.unwrap().more {}
-            assert_eq!(app.records_of("task_lists").await.unwrap().len(), 6);
+            assert_eq!(
+                app.records_of("task_lists").await.unwrap().len(),
+                budget + 2
+            );
         }
     }
 }
