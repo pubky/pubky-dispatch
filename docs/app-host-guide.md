@@ -375,15 +375,17 @@ Keep the local batch ID returned in `AppError::Kept`. Look it up with `kept_batc
 | `KeptBatchStatus::Kept` | The batch is still outstanding. `wire_batch_id` names its current bytes. An absent send stamp means those bytes are unsent. If the client reseals record writes after `409 stale_epoch`, the original ID shows the dropped batch. Track the new local ID if the replacement is kept. |
 | `KeptBatchStatus::Applied` | The client has committed the batch's outcome. Use its local effects and stop retrying. |
 | `KeptBatchStatus::Dropped` | The client has discarded this batch with its proposed local writes and queued messages. Read the reason before deciding on replacement work. |
-| `KeptBatchDrop::Refused` | A lasting refusal establishes non-application of the batch. Use the code to correct the request or abandon it. |
+| `KeptBatchDrop::Refused` | A lasting refusal establishes non-application of the batch. Use the code to correct the request or abandon it. With `quota_exceeded` a limit was full when the batch went again. Free room and build the write again if it is still wanted. |
 | `KeptBatchDrop::Unsent` | The client discarded the batch before sending. No remote operation from it ran. Consider a new intent only if it is still allowed. |
 | `KeptBatchDrop::Uncertain` | The earlier send may have succeeded. Examine current records, proofs and claims, and withhold automatic repetitions. |
 | `AppEvent::KeptBatchesWaiting` | A read could not send earlier batches yet (including rate-limit backoff), but could continue its feed work. Leave the queue in place, observe any retry interval and read again. |
 | `AppEvent::KeptBatchApplied` | The client established application of a saved batch and committed what it settles. Look up the original ID and use the result. |
 | `AppEvent::KeptBatchSignedAgain` | The client prepared bytes for the new generation under a new wire ID. The local tracking ID stays the same. Wait for settlement there. After loss, this does not establish what happened at the lost service. |
 | `AppEvent::KeptBatchDropped` | A saved batch expired, could not safely cross a loss or contained an unsent attempt that is now prohibited. Check the drop reason and reconcile any attached attempts. |
-| `AppEvent::BatchRefused` | A retry established a lasting refusal. The batch and its attached local work were discarded. Use the code and current state to decide whether a different write is appropriate. |
+| `AppEvent::BatchRefused` | A retry established a lasting refusal. The batch and its attached local work were discarded. Use the code and current state to decide whether a different write is appropriate. With `quota_exceeded` the same write can pass once there is room. |
 | `AppEvent::AttemptDropped` | A discarded batch contained this attempt. It will not be signed again. Check the batch's end and the claim. An unsent batch never started the attempt, while a previously sent one may have done so. |
+
+A write refused with `429 quota_exceeded` found a limit of the identity full, and `current.limit` names it. Nothing was kept or applied, and later writes go on. Let the user free room, such as by deleting records or removing list entries, then build the write again.
 
 `KeptAhead::kept_since_ms` uses a verified service time held at the first send. It can precede the send by about a day. Use elapsed time since that stamp as an upper bound on age. `answer_until_ms` marks the end of the answer window (30 days less an hour from the stamp). Unsent bytes have neither time. A bare store read error can prevent the client from telling whether its own batch is kept. Reopen or read the store before deciding to issue the work again.
 

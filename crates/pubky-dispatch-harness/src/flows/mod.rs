@@ -16,6 +16,7 @@ mod connect;
 mod enrollment;
 mod epochs;
 mod erasure;
+mod full_limits;
 mod grants;
 mod handover;
 mod installs;
@@ -64,6 +65,7 @@ pub use erasure::{
     erasure, erasure_answer_lost, erasure_enrolled_again, erasure_outcome,
     erasure_outcome_answer_lost, erasure_unavailable_before_authorization,
 };
+pub use full_limits::full_limits;
 pub use grants::{grant_paths_decline_refused, grant_paths_declined};
 pub use handover::{hand_over, hand_over_abort_late, hand_over_aborted, hand_over_take_over_late};
 pub use installs::{
@@ -402,6 +404,7 @@ pub const FLOWS: &[(&str, Flow)] = &[
     ("revocation, a counterparty held", |world| {
         Box::pin(revocation_held(world))
     }),
+    ("full limits", |world| Box::pin(full_limits(world))),
 ];
 
 /// Number the alerts a flow wrote into stored signer records by hand, as the signer would:

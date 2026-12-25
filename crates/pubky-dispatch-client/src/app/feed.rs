@@ -2390,7 +2390,8 @@ impl App {
                         .or(answer.unknown_refusal())
                     {
                         Some(code) => ClaimFetch::Refused(code.to_owned()),
-                        // `429`, `503`, an answer that doesn't verify: read again later.
+                        // `429 rate_limited`, `503`, an answer that doesn't verify: read again
+                        // later.
                         None => return Ok(Needs::Wait),
                     },
                     AppError::Transport(_) | AppError::InvalidData(_) => return Ok(Needs::Wait),
@@ -2653,16 +2654,11 @@ impl App {
                 self.effect_uncertain(&pending).await?;
                 return Ok(Sent::Uncertain);
             }
-            // A quota is stored and passed, and applied once there is room (Dispatch spec 8.2).
-            Err(error) if error.code() == Some(ErrorCode::QuotaExceeded) => {
-                self.drop_pending_effect().await?;
-                return Ok(Sent::Quota);
-            }
             Err(error) => {
                 let Some(code) = refused_for_good(&error) else {
-                    // It may pass unchanged later (`429`, `503`, the network, an answer that
-                    // doesn't verify): kept, and sent again, the same bytes, by the next
-                    // read (Dispatch wire 2.1).
+                    // It may pass unchanged later (`429 rate_limited`, `503`, the network, an
+                    // answer that doesn't verify): kept, and sent again, the same bytes, by the
+                    // next read (Dispatch wire 2.1).
                     return Err(error);
                 };
                 let sent = match (code, error) {
@@ -2671,7 +2667,8 @@ impl App {
                         AppError::Dispatch(ClientError::Dispatch { current, .. }),
                     ) => Sent::Conflict(current),
                     (ErrorCode::StaleEpoch, _) => Sent::StaleEpoch,
-                    (ErrorCode::TooLarge, _) => Sent::Quota,
+                    // Stored and passed, and applied once there is room (Dispatch spec 8.2).
+                    (ErrorCode::QuotaExceeded | ErrorCode::TooLarge, _) => Sent::Quota,
                     // The app isn't current, its certificate expired, or the batch names
                     // another generation: nothing it writes passes until that changes. The
                     // kept batch goes, and the entry is read again then.
