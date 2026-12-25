@@ -1697,11 +1697,7 @@ mod tests {
         let mut loss = app.loss_record().await.unwrap().unwrap();
         let read = |app: &App| {
             let chain = app.state.chain.as_ref().unwrap();
-            (
-                chain.verified_seq(),
-                chain.newest.clone(),
-                chain.read_through,
-            )
+            (chain.verified_seq(), chain.newest, chain.read_through)
         };
         let before = read(&app);
         app.loss_register(&mut loss).await.unwrap();
