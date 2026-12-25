@@ -422,7 +422,8 @@ pub enum LeaveReport {
     /// own `identity.json` may go on listing it until the user removes it in the signer, and
     /// another copy of the app may go on under the App ID. So it ends, while the app is still
     /// listed, for a paused one ([`App::pause`]), for one restored that hasn't registered its
-    /// own receive key yet, and for one whose leave the service refused (Dispatch spec 12.3).
+    /// own receive key yet, and for one whose leave the service refused or, holding no account
+    /// of the identity, couldn't take (Dispatch spec 12.3).
     EndedHere,
 }
 
@@ -910,6 +911,31 @@ struct RenewalChanges {
     duty_owners: BTreeMap<u64, Vec<String>>,
 }
 
+/// Held while a step changes the app's memory ahead of the store. Dropped before the step
+/// ended well, by an error or because the host dropped the call, it has the next call read
+/// the store again ([`App::reload`]).
+struct ReloadGuard(Option<Arc<AtomicBool>>);
+
+impl ReloadGuard {
+    fn done(mut self) {
+        self.0 = None;
+    }
+
+    fn finish<T>(self, app: &mut App, result: Result<T, AppError>) -> Result<T, AppError> {
+        app.reload |= result.is_err();
+        self.done();
+        result
+    }
+}
+
+impl Drop for ReloadGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.0 {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// One app of an identity, on top of the Dispatch.
 pub struct App {
     env: AppEnv,
@@ -921,6 +947,8 @@ pub struct App {
     client: DispatchClient,
     /// The next state-changing call must reload from the store.
     reload: bool,
+    /// A [`ReloadGuard`] was dropped: a reload is owed, as with `reload`.
+    interrupted: Arc<AtomicBool>,
     /// Whether this run resolved the base its next record builds on after a load (Dispatch
     /// spec 4.2, "The base after a load"; `STATE.md`, "The base after a load"): false after
     /// a load until an answer whose entry verifies, or has none, is taken, or the app went on
@@ -1411,6 +1439,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: true,
                 renewed_since_base: false,
                 own_key_checked: true,
@@ -1631,6 +1660,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: false,
                 renewed_since_base: false,
                 own_key_checked: false,
@@ -2995,9 +3025,10 @@ impl App {
                 return Err(Refusal::BackupNamingKey.into());
             }
             let same_installation = installation.is_some();
-            let naming_part = if same_installation {
-                let installed = old.get::<NamingKey>(key::NAMING).await?;
-                if installed.as_ref() != Some(&backup.naming) {
+            // A leave deletes the naming key with the others (Dispatch spec 12.3): over a store
+            // that holds none, the backup's is verified as on a fresh one.
+            let naming_part = if let Some(installed) = old.get::<NamingKey>(key::NAMING).await? {
+                if installed != backup.naming {
                     return Err(Refusal::BackupNamingKey.into());
                 }
                 old.get(key::NAMING_PART).await?.ok_or_else(corrupt)?
@@ -3653,6 +3684,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: true,
                 renewed_since_base: false,
                 own_key_checked: true,
@@ -5305,7 +5337,9 @@ impl App {
     ///   own receive key yet, with either mode, since it took nothing over from the copy in
     ///   use: neither the service nor the Homeserver is told;
     /// - with either mode, where the service refuses the leave of an app that
-    ///   `identity.json` still lists, as with an expired certificate.
+    ///   `identity.json` still lists, as with an expired certificate;
+    /// - with either mode, where the service holds no account of the identity, as after an
+    ///   erasure (Dispatch spec 12.7).
     ///
     /// An app that the own `identity.json` it holds lists no more has left already, paused or
     /// restored too: neither is told, and each mode goes on as after a leave the service took.
@@ -5352,9 +5386,17 @@ impl App {
             // (Dispatch spec 3.6). Nothing takes a leave back, so it looks each time, however
             // recently the app did.
             self.uncheck_own_key();
-            self.check_own_key().await?;
-            if !self.leave_at_service(two_step).await? {
-                return Ok(false);
+            let left = match self.check_own_key().await {
+                Ok(_) => self.leave_at_service(two_step).await,
+                Err(error) => Err(error),
+            };
+            match left {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                // Nobody to tell: the App ID ends with the account, or goes on with one the
+                // identity has again (Dispatch spec 12.7).
+                Err(error) if self.holds_no_account(&error) => return Ok(false),
+                Err(error) => return Err(error),
             }
         }
         self.release_put_backs_on_leave().await?;
@@ -5366,6 +5408,21 @@ impl App {
         self.commit(tx).await?;
         self.events.push(AppEvent::Left);
         Ok(true)
+    }
+
+    /// Whether a leave failed with `error` for want of an account: the service says with its
+    /// key that it doesn't host the identity, or the app knows the account erased, after which
+    /// the service may answer nothing it can check (Dispatch spec 12.7).
+    fn holds_no_account(&self, error: &AppError) -> bool {
+        let erased = self
+            .state
+            .gone
+            .is_some_and(|gone| gone.reason == provider::GoneReason::Erased);
+        match error.unkept() {
+            AppError::Dispatch(answer) => erased || answer.is_not_hosted(),
+            AppError::Transport(_) => erased,
+            _ => false,
+        }
     }
 
     /// How a leave whose keys are deleted ended.
@@ -5667,6 +5724,16 @@ impl App {
         budget.spent(self.now())
     }
 
+    /// Take before the first await or fallible call of a step that changes memory first.
+    fn guard_step(&self) -> ReloadGuard {
+        ReloadGuard(Some(Arc::clone(&self.interrupted)))
+    }
+
+    /// Whether the state in memory may be ahead of the store.
+    fn needs_reload(&self) -> bool {
+        self.reload || self.interrupted.load(Ordering::Relaxed)
+    }
+
     /// Refuse reads after a failed or interrupted save until the app reloads from the store.
     fn require_loaded(&self) -> Result<(), AppError> {
         if self.save_needs_reload {
@@ -5679,18 +5746,19 @@ impl App {
     }
 
     async fn reload_if_needed(&mut self) -> Result<(), AppError> {
-        if self.reload {
+        if self.needs_reload() {
             Box::pin(self.ready_local()).await?;
         }
         Ok(())
     }
 
-    /// Reload after a failed commit, and refuse calls the app's state forbids.
+    /// Reload after a failed or interrupted step before using local state.
     async fn ready_local(&mut self) -> Result<(), AppError> {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
-        let told = self.reload || !self.told_loaded;
-        if self.reload {
+        let reload = self.needs_reload();
+        let told = reload || !self.told_loaded;
+        if reload {
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
@@ -5705,6 +5773,7 @@ impl App {
             // queued: a replay that fails is made again by the next call.
             self.queue_unreported_duties().await?;
             self.reload = false;
+            self.interrupted.store(false, Ordering::Relaxed);
             self.save_needs_reload = false;
         }
         self.keep_read_decisions().await?;
