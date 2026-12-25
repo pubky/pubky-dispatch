@@ -11,6 +11,7 @@ mod flows;
 mod forget;
 mod held_cursor;
 mod held_reads;
+mod identity_beside_claim;
 mod kept_status;
 mod lanes;
 mod leave;

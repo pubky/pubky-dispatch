@@ -24,8 +24,9 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     AbortOutcome, AddOutcome, Alert, CertChange, IdentityKeyring, IdentitySecret, KeyError,
-    ReceivingApp, RecordsDiscarded, Refusal, SecretVault, Signer, SignerEnv, SignerError,
-    SignerStatus, UserConfirmed, VaultError, new_handover_key,
+    KeyRecoveryConfirmed, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal, SecretVault,
+    Signer, SignerEnv, SignerError, SignerStatus, UserAction, UserConfirmed, VaultError,
+    new_handover_key,
 };
 use serde_json::json;
 
@@ -4543,6 +4544,359 @@ async fn test_take_over_never_signs_at_the_version_of_the_one_it_replaces() {
     let first = new.identity_doc().unwrap().unwrap();
     assert_eq!(first.version(), s.handed.version() + 3);
     world.assert_no_version_sent_twice();
+}
+
+#[tokio::test]
+async fn test_take_over_never_signs_at_a_version_spent_two_take_overs_before() {
+    // The first take-over signed its delivery and couldn't send it. The old signer called it
+    // off, and the second one, from above, stopped before it signed. Then the service, the
+    // Homeserver and the old signer all go back to before the first hand-over, and the version
+    // it was built on is handed over again.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let old_records = snapshot(&world, &s.old_store);
+    let files = [IDENTITY_PATH, SIGNER_BACKUP_PATH].map(|path| {
+        let file = world.homeserver.file(path).unwrap();
+        (path, file)
+    });
+    s.hand_over().await.unwrap();
+    let (store, vault) = (Arc::new(MemoryStore::new()), empty_vault());
+    let one_time = one_time_vault();
+    let start = || {
+        let env = world.env(store.clone());
+        Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+    };
+    let ask = || asks_with(&s.target.keys, new_handover_key(one_time.as_ref()).unwrap());
+    let unreachable = |path: &str| DispatchFault::Unreachable {
+        path: path.into(),
+        after: 0,
+    };
+    world.dispatch.fail_next(unreachable("/identity"));
+    start().await.unwrap_err();
+    s.old.abort_hand_over(confirmed()).await.unwrap();
+    s.old.hand_over_to(&ask(), confirmed()).await.unwrap();
+    world.dispatch.fail_next(unreachable("/apps"));
+    start().await.unwrap_err();
+
+    drop(s.old);
+    replace(&world, &s.old_store, &old_records);
+    world.dispatch.set_back_to(&s.handed);
+    for (path, file) in files {
+        world.homeserver.set(path, file);
+    }
+    let mut old = Signer::open(world.env(s.old_store.clone()), world.keyring())
+        .await
+        .unwrap();
+    old.hand_over_to(&ask(), confirmed()).await.unwrap();
+
+    let (kept, sends) = (snapshot(&world, &store), puts(&world, "/identity"));
+    let stale = SignerError::Refused(Refusal::StaleHandOver);
+    for _ in 0..2 {
+        assert_eq!(start().await.err(), Some(stale.clone()));
+        assert_eq!(snapshot(&world, &store), kept);
+        assert_eq!(puts(&world, "/identity"), sends, "nothing signed or sent");
+    }
+
+    // The old signer calls it off, and the next hand-over is above every version signed here.
+    old.abort_hand_over(confirmed()).await.unwrap();
+    old.hand_over_to(&ask(), confirmed()).await.unwrap();
+    let new = start().await.unwrap();
+    let first = new.identity_doc().unwrap().unwrap();
+    assert_eq!(first.version(), s.handed.version() + 3);
+}
+
+#[tokio::test]
+async fn test_take_over_never_signs_twice_at_a_version_of_another_generation() {
+    // The take-over signed its first delivery at generation 2 and couldn't send it. The version
+    // handed over next is of generation 3, and its number is that of the first hand-over, or
+    // below it. Two bodies at one version are two, whatever their generations.
+    for below in [0, 1] {
+        let world = World::new();
+        let (mut old, old_store, target, service, router) = moved_to_generation_two(&world).await;
+        let handed = old.identity_doc().unwrap().unwrap();
+        let old_records = snapshot(&world, &old_store);
+        let (store, vault) = (Arc::new(MemoryStore::new()), empty_vault());
+        let one_time = one_time_vault();
+        let env = |store: &Arc<MemoryStore>| {
+            let mut env = world.env(store.clone());
+            env.transport = router.clone();
+            env
+        };
+        let start =
+            || Signer::receive_hand_over(env(&store), &target, one_time.clone(), vault.clone());
+        let ask = || asks_with(&target.keys, new_handover_key(one_time.as_ref()).unwrap());
+        old.hand_over_to(&ask(), confirmed()).await.unwrap();
+        service.fail_next(DispatchFault::Unreachable {
+            path: "/identity".into(),
+            after: 0,
+        });
+        start().await.unwrap_err();
+        let spent = handed.version() + 1;
+
+        drop(old);
+        let mut later = handed.body().clone();
+        later.version -= below;
+        later.generation = 3;
+        later.recovery_from = Some(2);
+        let later = IdentityDoc::sign(&world.key, later).unwrap();
+        let backup = backup_of(&world, &later);
+        replace(&world, &old_store, &old_records);
+        let prev = world.backup().identity_doc().hash();
+        hold_as_own(&world, &old_store, &later, Some(prev));
+        service.set_back_to(&later);
+        let published = serde_json::to_vec(later.signed()).unwrap();
+        world.homeserver.set(IDENTITY_PATH, published);
+        world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+        let mut old = Signer::open(env(&old_store), world.keyring())
+            .await
+            .unwrap();
+        old.hand_over_to(&ask(), confirmed()).await.unwrap();
+
+        let kept = snapshot(&world, &store);
+        let refused = start().await.err();
+        let stale = SignerError::Refused(Refusal::StaleHandOver);
+        assert_eq!(refused, Some(stale), "{below} below");
+        assert_eq!(snapshot(&world, &store), kept, "{below} below");
+
+        // Called off, which signs a version above, and handed over again.
+        old.abort_hand_over(confirmed()).await.unwrap();
+        old.hand_over_to(&ask(), confirmed()).await.unwrap();
+        let first = start().await.unwrap().identity_doc().unwrap().unwrap();
+        assert_eq!(first.generation(), 3);
+        assert_eq!(first.version(), later.version() + 3);
+        assert!(first.version() > spent);
+    }
+}
+
+/// The version that [`ended_with_a_version_spent`] left behind, and where.
+struct Spent {
+    /// The new install's store, which holds no more than that version's number.
+    store: Arc<MemoryStore>,
+    version: u64,
+    /// The old signer, opened again on records from before the first hand-over.
+    old: Signer,
+    target: ReceivingApp,
+}
+
+/// A take-over ended without winning, after it or the one it replaced signed a version that
+/// was never sent: the second of two, refused by check 3 before it signed, or, with
+/// `both_signed`, cancelled once it had. With `stopped`, the deletion of its records failed,
+/// and a resume finished it. The service, the Homeserver and the old signer then went back to
+/// before the first hand-over, so the next version anyone signs has a number spent already.
+async fn ended_with_a_version_spent(world: &World, both_signed: bool, stopped: bool) -> Spent {
+    let mut s = setup(world).await;
+    let old_records = snapshot(world, &s.old_store);
+    let files = [IDENTITY_PATH, SIGNER_BACKUP_PATH].map(|path| {
+        let file = world.homeserver.file(path).unwrap();
+        (path, file)
+    });
+    let store = FlakyStore::new(Arc::new(MemoryStore::new()));
+    let (vault, one_time) = (empty_vault(), one_time_vault());
+    for stopped_at in ["/identity", if both_signed { "/identity" } else { "/apps" }] {
+        let ask = asks_with(&s.target.keys, new_handover_key(one_time.as_ref()).unwrap());
+        s.old.hand_over_to(&ask, confirmed()).await.unwrap();
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: stopped_at.into(),
+            after: 0,
+        });
+        let env = world.env(store.clone());
+        Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+            .await
+            .unwrap_err();
+        s.old.abort_hand_over(confirmed()).await.unwrap();
+    }
+    if !both_signed {
+        world.dispatch.set_back_to(&s.handed);
+    }
+
+    let resume = || {
+        let env = world.env(store.clone());
+        Signer::resume_take_over(env, world.key.public(), one_time.clone(), vault.clone())
+    };
+    if stopped {
+        store.fail_after(Some(1));
+        let failed = SignerError::Store(StoreError::Unavailable);
+        assert_eq!(resume().await.unwrap_err(), failed);
+        store.fail_after(None);
+        assert!(holds_records(&store.inner).await);
+    }
+    let end = if both_signed {
+        Refusal::TakeOverCancelled
+    } else {
+        Refusal::StaleHandOver
+    };
+    assert_eq!(resume().await.unwrap_err(), SignerError::Refused(end));
+    assert!(!holds_records(&store.inner).await);
+    assert!(one_time.is_empty() && !vault_holds(&vault));
+
+    drop(s.old);
+    replace(world, &s.old_store, &old_records);
+    world.dispatch.set_back_to(&s.handed);
+    for (path, file) in files {
+        world.homeserver.set(path, file);
+    }
+    let old = Signer::open(world.env(s.old_store), world.keyring())
+        .await
+        .unwrap();
+    Spent {
+        store: store.inner.clone(),
+        version: s.handed.version() + if both_signed { 3 } else { 1 },
+        old,
+        target: s.target,
+    }
+}
+
+#[tokio::test]
+async fn test_take_over_never_signs_at_a_version_spent_by_one_that_ended() {
+    for (both_signed, stopped) in [(false, false), (false, true), (true, false), (true, true)] {
+        let label = format!("both signed {both_signed}, stopped {stopped}");
+        let world = World::new();
+        let mut s = ended_with_a_version_spent(&world, both_signed, stopped).await;
+        let (vault, one_time) = (empty_vault(), one_time_vault());
+        let start = || {
+            let env = world.env(s.store.clone());
+            Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+        };
+        let ask = || asks_with(&s.target.keys, new_handover_key(one_time.as_ref()).unwrap());
+
+        // Refused while its first delivery isn't above that version, with nothing changed. The
+        // old signer calls it off each time, which signs a version above, and hands over again.
+        let mut refused = 0;
+        let new = loop {
+            s.old.hand_over_to(&ask(), confirmed()).await.unwrap();
+            let (kept, sends) = (snapshot(&world, &s.store), puts(&world, "/identity"));
+            let error = match start().await {
+                Ok(new) => break new,
+                Err(error) => error,
+            };
+            let stale = SignerError::Refused(Refusal::StaleHandOver);
+            assert_eq!(error, stale, "{label}");
+            assert_eq!(snapshot(&world, &s.store), kept, "{label}");
+            assert_eq!(puts(&world, "/identity"), sends, "{label}");
+            refused += 1;
+            s.old.abort_hand_over(confirmed()).await.unwrap();
+        };
+        assert_eq!(refused, if both_signed { 2 } else { 1 }, "{label}");
+        let first = new.identity_doc().unwrap().unwrap();
+        assert_eq!(first.version(), s.version + 2, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn test_restore_new_signs_above_a_version_spent_by_a_take_over_that_ended() {
+    let world = World::new();
+    let s = ended_with_a_version_spent(&world, false, false).await;
+    let new = Signer::restore_new(world.env(s.store), world.keyring(), confirmed())
+        .await
+        .unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    let own = new.identity_doc().unwrap().unwrap();
+    assert_eq!(own.version(), s.version + 1);
+}
+
+#[tokio::test]
+async fn test_key_recovery_signs_above_a_version_spent_by_a_take_over_that_ended() {
+    // With no backup, the identity key alone goes on from the service's copy.
+    let world = World::new();
+    let s = ended_with_a_version_spent(&world, false, false).await;
+    let files = &world.homeserver.files;
+    files.lock().unwrap().remove(SIGNER_BACKUP_PATH);
+    let env = || world.env(s.store.clone());
+    let shown = Signer::survey_key_recovery_new(env(), world.keyring())
+        .await
+        .unwrap();
+    let key = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+    let before = world.sent_docs().len();
+    let new = Signer::restore_new(env(), world.keyring(), key)
+        .await
+        .unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    let own = &world.sent_docs()[before];
+    assert_eq!(own.body().signer, new.install_id());
+    assert_eq!(own.version(), s.version + 1);
+}
+
+#[tokio::test]
+async fn test_take_over_signing_signs_above_a_version_spent_by_a_take_over_that_ended() {
+    let world = World::new();
+    let s = ended_with_a_version_spent(&world, false, false).await;
+    let env = world.env(s.store);
+    let new = Signer::take_over_signing(env, world.keyring(), UserAction::started())
+        .await
+        .unwrap();
+    assert!(!new.records_replaced);
+    assert_eq!(new.signer.status(), SignerStatus::Signing);
+    let own = new.signer.identity_doc().unwrap().unwrap();
+    assert_eq!(own.version(), s.version + 1);
+}
+
+#[tokio::test]
+async fn test_restore_own_signs_above_a_version_spent_by_a_take_over_that_ended() {
+    let world = World::new();
+    let s = ended_with_a_version_spent(&world, false, false).await;
+    let (env, named) = (world.env(s.store), s.old.install_id());
+    let new = Signer::restore_own(env, world.keyring(), named, UserAction::started())
+        .await
+        .unwrap();
+    assert_eq!(new.signer.status(), SignerStatus::Signing);
+    let own = new.signer.identity_doc().unwrap().unwrap();
+    assert_eq!(own.version(), s.version + 1);
+}
+
+#[tokio::test]
+async fn test_provider_loss_with_key_signs_above_a_version_spent_by_a_take_over_that_ended() {
+    use pubky_dispatch_client::testing::{Router, ScriptedDispatch};
+
+    let origin = "https://recovery.example";
+    let world = World::new();
+    let s = ended_with_a_version_spent(&world, false, false).await;
+    let service =
+        ScriptedDispatch::unenrolled_at(&world.key, [0x5e; 32], Arc::clone(&world.clock), origin);
+    let router = Arc::new(Router::new());
+    router.add_dispatch(origin, &service);
+    let env = || {
+        let mut env = world.env(s.store.clone());
+        env.transport = router.clone();
+        env
+    };
+    let shown = Signer::survey_provider_loss_with_key(env(), world.keyring(), origin)
+        .await
+        .unwrap();
+    let key = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+    let new = Signer::declare_provider_loss_with_key(env(), world.keyring(), key)
+        .await
+        .unwrap();
+    assert_eq!(new.status(), SignerStatus::Signing);
+    let own = service.identity_doc().unwrap();
+    assert_eq!((own.generation(), own.version()), (2, s.version + 1));
+}
+
+#[tokio::test]
+async fn test_spent_version_that_does_not_read_never_holds_the_identity_key_back() {
+    // A hand-over is refused, since nothing says what this install signed. Whoever holds the
+    // identity key signs here all the same.
+    let world = World::new();
+    let mut s = ended_with_a_version_spent(&world, false, false).await;
+    let mut damaged = snapshot(&world, &s.store);
+    assert_eq!(damaged.len(), 1);
+    damaged[0].1 = b"{".to_vec();
+    replace(&world, &s.store, &damaged);
+    s.old
+        .hand_over_to(&asks(&s.target.keys), confirmed())
+        .await
+        .unwrap();
+    let refused = receive(world.env(s.store.clone()), &s.target, empty_vault()).await;
+    assert!(matches!(
+        refused.err(),
+        Some(SignerError::Records(RecordsFault::Damaged(_)))
+    ));
+    assert_eq!(snapshot(&world, &s.store), damaged);
+
+    let env = world.env(s.store);
+    let new = Signer::take_over_signing(env, world.keyring(), UserAction::started())
+        .await
+        .unwrap();
+    assert_eq!(new.signer.status(), SignerStatus::Signing);
 }
 
 #[tokio::test]

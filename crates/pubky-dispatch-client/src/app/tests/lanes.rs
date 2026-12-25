@@ -1202,6 +1202,58 @@ async fn test_lanes_owed_identity_stays_owed_until_it_is_answered() {
     }
 }
 
+/// The owed `identity.json` goes once more after a refusal for its time, as the request signed
+/// under the time that one named, so a second refusal is its answer.
+#[tokio::test]
+async fn test_lanes_owed_identity_refused_twice_for_its_time_goes_no_third_time() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    app.send(note_to(carol.pubky, "first")).await.unwrap();
+    s.remove_an_app(&mut app).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+    for _ in 0..2 {
+        carol.refuse_time(&s, "peers");
+    }
+    finish(&mut app, &work, ask).await;
+    assert_eq!(carol.asked("PUT peers"), 3);
+    assert!(app.work_due().is_empty());
+}
+
+/// A Dispatch that gave a message no answer isn't asked for the own `identity.json` that came to
+/// be owed since, while the lane stopped for the call that sent the message.
+#[tokio::test]
+async fn test_lanes_silent_dispatch_is_not_asked_for_the_identity_owed_meanwhile() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    app.send(note_to(carol.pubky, "first")).await.unwrap();
+    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+    app.flush_outbox_apart().await.unwrap();
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+    carol.dispatch.set_down(true);
+    let answer = ask.ask().await;
+    let stopped = app.peer_step(&work, Some(answer)).await.unwrap();
+    s.remove_an_app(&mut app).await;
+    app.flush_outbox_apart().await.unwrap();
+    let requests = s.router.log().len();
+    finish(
+        &mut app,
+        &work,
+        stopped.expect("the lane stops for the call"),
+    )
+    .await;
+    let log = s.router.log();
+    let asked = &log[requests..];
+    assert!(
+        !asked.iter().any(|line| line.contains("carol.example")),
+        "{asked:?}"
+    );
+    assert!(app.work_due().is_empty());
+}
+
 /// What the app told of the message `id`.
 fn told(app: &mut App, id: &str) -> Vec<AppEvent> {
     let mut events = app.take_events();

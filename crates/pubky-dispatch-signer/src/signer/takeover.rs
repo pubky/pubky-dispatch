@@ -32,7 +32,9 @@
 //!   ahead. The one-time key, the records and the flow are deleted, and the secret, never in
 //!   the vault, goes with the keyring. The records say first that the take-over ended, so that
 //!   [`Signer::resume_take_over`] finishes a deletion that was cut short, and answers the same.
-//!   A take-over that check 3 refused, before anything was sent, ends in the same way.
+//!   A take-over that check 3 refused, before anything was sent, ends in the same way. Only
+//!   the number of the highest version this install signed stays, so that nothing it signs
+//!   later, from another hand-over or with the identity key, has that number again.
 //! - Anything else decides nothing and deletes nothing: a refusal of the caller, a rate limit,
 //!   a server error, or a `409` whose copy is missing, older or doesn't verify. The delivery
 //!   is sent again. A refusal for good, a `400`, a `403` or a `409 conflict`, also raises
@@ -62,6 +64,7 @@
 use std::sync::Arc;
 
 use pubky_dispatch_client::ClientError;
+use pubky_dispatch_core::enc::random_bytes;
 use pubky_dispatch_core::http::{ErrorCode, IdentityDelivery};
 use pubky_dispatch_core::keys::{AppKeys, HandoverKey};
 use pubky_dispatch_core::records::{
@@ -135,7 +138,10 @@ impl Signer {
     /// [`Refusal::WrittenByLaterVersion`] for a hand-over a later version of the signer sealed;
     /// [`SignerError::InvalidData`] for one that fails check 1 or 2, or names another
     /// Dispatch; [`Refusal::StaleHandOver`] when check 3 fails, or, with nothing changed, when
-    /// the first delivery wouldn't be above the one that a take-over this one replaces signed;
+    /// this install signed a version at the first delivery's number or above it already, for a
+    /// take-over that this one replaces or that ended here. The old signer then calls the
+    /// hand-over off, which signs a version above, and hands over again: again while that one
+    /// is refused too;
     /// [`Refusal::TakeOverCancelled`] when the delivery lost; otherwise the Dispatch's, the
     /// store's or the vault's error, the take-over kept for [`Signer::resume_take_over`]. So
     /// does an error from the backup or the publication, once the take-over has won and ended;
@@ -154,25 +160,30 @@ impl Signer {
             .acquire(&state::signer_namespace(&identity))
             .await?;
         let app_id = app.cert.app_id();
-        // What a take-over this one replaces signed: that version stays spent.
-        let spent = match state::load(&store, &identity).await? {
+        let mut state = SignerState::new(identity, random_bytes()?);
+        // What a take-over that ended here signed, and below, one that this one replaces: that
+        // version stays spent.
+        state.signed_through = state::spent(&store).await?;
+        let mut replaced = None;
+        match state::load(&store, &identity).await? {
             Some((
-                _,
+                kept,
                 Some(Flow::TakingOver {
                     handover, delivery, ..
                 }),
             )) if !handover.is_sealed_to(&handover_key)
                 && won_and_stored(delivery.as_ref(), vault.as_ref(), &identity)?.is_none() =>
             {
-                delivery
+                state.signed_through = state.signed_through.max(kept.signed_through);
+                replaced = delivery
                     .map(|delivery| state::stored_identity(&delivery.doc, &identity))
-                    .transpose()?
+                    .transpose()?;
             }
-            Some((state, _)) if state.handed_over_to.is_none() => {
+            Some((kept, _)) if kept.handed_over_to.is_none() => {
                 return Err(Refusal::AlreadySetUp.into());
             }
-            _ => None,
-        };
+            _ => {}
+        }
         // A vault that holds another secret could never take this one: found before anything
         // is sent, not once the delivery has won.
         IdentityKeyring::vault_holds(vault.as_ref(), &identity)?;
@@ -192,10 +203,7 @@ impl Signer {
         let (limits, account_created) = {
             let records = stored.handover.open(&identity, &app_id, &handover_key)?;
             let handed = records.identity_doc();
-            if spent
-                .as_ref()
-                .is_some_and(|spent| !first_delivery_is_above(handed, spent))
-            {
+            if !first_delivery_unspent(&state, replaced.as_ref(), handed)? {
                 return Err(Refusal::StaleHandOver.into());
             }
             let inbox = handed.inbox();
@@ -206,10 +214,7 @@ impl Signer {
             }
             (*records.limits(), records.account_created())
         };
-        let install = pubky_dispatch_core::enc::random_bytes::<16>()?;
-        let mut state = SignerState::new(identity, install);
         state.taking_over = true;
-        state.signed_through = spent.map_or(0, |spent| spent.version());
         state.service = Some(Service {
             origin: app.origin.clone(),
             service_key: app.service_key,
@@ -293,7 +298,7 @@ impl Signer {
             if let Flow::TakingOver { handover, .. } = &flow {
                 delete_own_key(handover_vault.as_ref(), handover_key.as_ref(), handover)?;
             }
-            state::delete(&mut store, &identity).await?;
+            state::delete(&mut store, &state).await?;
             return Err(refusal.into());
         }
         let handover_key = handover_key.ok_or(SignerError::HandoverKey(KeyError::Missing))?;
@@ -409,7 +414,7 @@ impl Signer {
             let key = gate::taking_over_key(&self.keyring, &state, &self.store)?;
             IdentityDoc::sign(&key, body)?
         };
-        state.signed_through = doc.version();
+        state.signed_through = state.signed_through.max(doc.version());
         let Some(Flow::TakingOver {
             handover, app_id, ..
         }) = self.flow.clone()
@@ -573,7 +578,7 @@ impl Signer {
 
     /// End a take-over that check 3 refused, or that lost, where `install` signs: delete the
     /// one-time key, drop the received secret, never in the vault, and delete the records and
-    /// the flow, with the hand-over. The records say first that it ended ([`ended_unwon`]), so
+    /// the flow, with the hand-over, but for the version spent. The records say first that it ended ([`ended_unwon`]), so
     /// a stop or a failure on the way leaves the rest to [`Signer::resume_take_over`], which
     /// needs no key for it.
     async fn end_unwon(&mut self, install: [u8; 16]) -> Result<()> {
@@ -588,13 +593,22 @@ impl Signer {
     }
 }
 
-/// Whether the first delivery of a hand-over of `handed`, the next version, is above `spent`,
-/// a version this install signed for a take-over it replaces. An old signer that keeps to
-/// Dispatch wire 3.12 hands over again only from above it. From any other hand-over, this
-/// install would sign another document at a version it signed already (Dispatch spec 4.3).
-fn first_delivery_is_above(handed: &IdentityDoc, spent: &IdentityDoc) -> bool {
-    (handed.generation(), handed.version().saturating_add(1))
-        > (spent.generation(), spent.version())
+/// Whether this install, with the new records `state`, may sign the first delivery of a
+/// hand-over of `handed`, always the version after it (Dispatch wire 3.12). An old signer that
+/// keeps to it hands over again only from above every version signed here. From any other
+/// hand-over, such as one of an old signer whose records went back, this install would sign
+/// another document at a version it signed already (Dispatch spec 4.3). `replaced`, the first
+/// delivery that a take-over this one replaces signed, isn't followed by one of a lower
+/// generation either. Any other is known by its number alone, which is enough
+/// ([`state::spent`]).
+fn first_delivery_unspent(
+    state: &SignerState,
+    replaced: Option<&IdentityDoc>,
+    handed: &IdentityDoc,
+) -> Result<bool> {
+    let first = handed.version().saturating_add(1);
+    Ok(state.next_version(Some(handed))? == first
+        && replaced.is_none_or(|replaced| replaced.generation() <= handed.generation()))
 }
 
 /// The refusal that ended the take-over of `flow`, where the records `state` say that it ended
@@ -673,21 +687,26 @@ mod tests {
             body.recovery_from = (generation > 1).then(|| generation - 1);
             IdentityDoc::sign(&key, body).unwrap()
         };
-        let spent = at(2, 6);
-        for (generation, version, above) in [
-            (2, 4, false),
-            (2, 5, false),
-            (2, 6, true),
-            (2, 7, true),
-            (3, 2, true),
-            (1, 9, false),
+        let replaced = at(2, 6);
+        let mut state = SignerState::new(key.public(), [4; 16]);
+        assert!(first_delivery_unspent(&state, None, &at(1, 1)).unwrap());
+        state.signed_through = 6;
+        // With the delivery it replaces, and with only its number, as once that is deleted.
+        for (generation, version, above_replaced, above_number) in [
+            (2, 4, false, false),
+            (2, 5, false, false),
+            (2, 6, true, true),
+            (2, 7, true, true),
+            (3, 2, false, false),
+            (3, 5, false, false),
+            (3, 6, true, true),
+            (1, 9, false, true),
         ] {
             let handed = at(generation, version);
-            assert_eq!(
-                first_delivery_is_above(&handed, &spent),
-                above,
-                "version {version} of generation {generation}"
-            );
+            let label = format!("version {version} of generation {generation}");
+            let unspent = |replaced| first_delivery_unspent(&state, replaced, &handed).unwrap();
+            assert_eq!(unspent(Some(&replaced)), above_replaced, "{label}");
+            assert_eq!(unspent(None), above_number, "{label}");
         }
     }
 }

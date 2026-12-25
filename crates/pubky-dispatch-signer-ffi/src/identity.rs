@@ -180,6 +180,8 @@ mod tests {
         let (seed, pubky_id, _) = vector_identity();
         let secret = HostSecret::new(seed).unwrap();
         let refused = runtime::in_callback(|| {
+            // Boxed to keep the callback's stack small.
+            #[allow(unknown_lints, clippy::unnecessary_box_pin)]
             let mut call = Box::pin(secret.public_identity());
             let waker = std::task::Waker::noop();
             call.as_mut()

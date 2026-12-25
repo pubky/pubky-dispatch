@@ -14,7 +14,8 @@
 //! 3. **Sealing**: the signed plaintext is sealed to every recipient app the directory gives
 //!    (Dispatch spec 8.1). Right before the append the envelope is committed with the
 //!    `apps_version` it was sealed for, so one that a hold stops earlier is never kept: the next
-//!    try seals anew, for the apps the recipient has then. With the first, `envelope_sent`
+//!    try seals anew, for the apps the recipient has then, also where the outbox holds one that
+//!    was never sent. With the first, `envelope_sent`
 //!    and a replay deadline (`SENT_RETENTION_MS` less `CLOCK_TOLERANCE_MS` from the device
 //!    clock then, unless the item already carries one from a restore, [`App::queue_stored`],
 //!    or a re-send) commit together; a message never yet tried has no replay deadline. Every
@@ -1424,11 +1425,17 @@ impl SentStored {
             .is_some_and(|message| message.kind == self.kind && message.msg_id == self.msg_id)
     }
 
-    /// The re-sends' acceptance times, ascending.
-    fn resent_ascending(&self) -> Vec<u64> {
-        let mut times = self.resent.clone();
-        times.sort_unstable();
-        times
+    /// What the app tells of a kept message.
+    fn into_message(mut self) -> Result<SentMessage, AppError> {
+        self.resent.sort_unstable();
+        Ok(SentMessage {
+            to: self.to,
+            kind: self.kind,
+            msg_id: self.msg_id,
+            plaintext: MessagePlaintext::decode(&self.plaintext).map_err(|_| store_corrupt())?,
+            accepted_at_ms: self.first_ms,
+            resent_at_ms: self.resent,
+        })
     }
 }
 
@@ -2923,9 +2930,7 @@ impl App {
     ) -> Result<(), AppError> {
         let mut again = Vec::new();
         for (msg_id, sent) in self.reader().scan::<SentStored>(SENT_PREFIX).await? {
-            if msg_id != sent.msg_id || !sent.is_own(&self.state.meta, &self.state.cert) {
-                return Err(store_corrupt());
-            }
+            self.check_sent(&msg_id, &sent)?;
             let last = sent
                 .resent
                 .iter()
@@ -3001,6 +3006,29 @@ impl App {
         self.kept_delivery(msg_id).await
     }
 
+    /// Refuse a kept message that isn't this app's own of `msg_id`.
+    fn check_sent(&self, msg_id: &str, sent: &SentStored) -> Result<(), AppError> {
+        if msg_id != sent.msg_id || !sent.is_own(&self.state.meta, &self.state.cert) {
+            return Err(store_corrupt());
+        }
+        Ok(())
+    }
+
+    /// The signed plaintext and acceptance times kept for `msg_id` (Dispatch spec 11),
+    /// or `None` if no sent copy is kept. [`App::delivery`] gives the current status:
+    /// while a re-send is queued, this still gives the earlier acceptances.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a kept message that doesn't read.
+    pub async fn sent_message(&self, msg_id: &str) -> Result<Option<SentMessage>, AppError> {
+        let Some(sent) = self.reader().get::<SentStored>(&sent_key(msg_id)).await? else {
+            return Ok(None);
+        };
+        self.check_sent(msg_id, &sent)?;
+        sent.into_message().map(Some)
+    }
+
     /// The messages sent to `pubky` that its inbox accepted within `[from_ms, until_ms]`,
     /// first acceptances and re-sends, for the protocol's answer to a re-send request
     /// (Dispatch spec 11). Each carries every acceptance time the app kept
@@ -3017,22 +3045,12 @@ impl App {
     ) -> Result<Vec<SentMessage>, AppError> {
         let mut out = Vec::new();
         for (msg_id, sent) in self.reader().scan::<SentStored>(SENT_PREFIX).await? {
-            if msg_id != sent.msg_id || !sent.is_own(&self.state.meta, &self.state.cert) {
-                return Err(store_corrupt());
-            }
+            self.check_sent(&msg_id, &sent)?;
             let within = std::iter::once(sent.first_ms)
                 .chain(sent.resent.iter().copied())
                 .any(|at| at >= from_ms && at <= until_ms);
             if sent.to == *pubky && within {
-                out.push(SentMessage {
-                    to: sent.to,
-                    kind: sent.kind.clone(),
-                    msg_id: sent.msg_id.clone(),
-                    plaintext: MessagePlaintext::decode(&sent.plaintext)
-                        .map_err(|_| store_corrupt())?,
-                    accepted_at_ms: sent.first_ms,
-                    resent_at_ms: sent.resent_ascending(),
-                });
+                out.push(sent.into_message()?);
             }
         }
         Ok(out)
@@ -3702,8 +3720,12 @@ impl App {
             trying.at = Some(at);
             trying.own_identity = OwnIdentity::IfOlder;
         }
+        // One that was never sent isn't sent now either: the recipient may have removed an app
+        // since.
         if let Some(sealed) = &item.sealed
-            && (sealed.origin != doc.inbox().url || sealed.generation != doc.generation())
+            && (!item.envelope_sent
+                || sealed.origin != doc.inbox().url
+                || sealed.generation != doc.generation())
         {
             item.sealed = None;
         }
@@ -3932,7 +3954,7 @@ impl App {
         Ok(Tried::Ask(self.ask_lane_doc(&item.to)))
     }
 
-    /// Append the envelope `sealed` now, or without one the envelope kept, unless a hold or the
+    /// Append the envelope `sealed` now, or without one the envelope sent before, unless a hold or the
     /// replay deadline stops it. Boxed where it is made, as `App::try_item` says.
     fn append<'a>(
         &'a mut self,
@@ -3963,10 +3985,11 @@ impl App {
         // non-delivery nor outlive the duplicate window (Dispatch spec 11). An envelope that
         // was stopped before this goes nowhere: the recipient may have removed an app since.
         let new = sealed.is_some();
-        let Some(sealed) = sealed.or_else(|| item.sealed.clone()) else {
+        let sent = || item.sealed.clone().filter(|_| item.envelope_sent);
+        let Some(sealed) = sealed.or_else(sent) else {
             return Ok(Tried::Queued("not sealed".into()));
         };
-        if new || !item.envelope_sent {
+        if new {
             if item.replay_until_ms.is_none() {
                 item.replay_until_ms = Some(replay_deadline(self.now()));
             }
