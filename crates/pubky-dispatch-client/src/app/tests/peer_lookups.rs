@@ -1,17 +1,21 @@
-//! A counterparty's `identity.json`, its Dispatch's copy and its app records asked for without
-//! the app (`directory.rs`, `peer.rs`): the app stays free meanwhile, one request serves all
-//! who want the same, and an answer counts as of when its read began (Dispatch spec 4.3).
+//! A counterparty's `identity.json`, its Dispatch's copy, its directory and its app records
+//! asked for without the app (`directory.rs`, `peer.rs`): the app stays free meanwhile, one
+//! request serves all who want the same, and an answer counts as of when its read began
+//! (Dispatch spec 4.3).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures_util::FutureExt;
+use pubky_dispatch_core::http::ErrorCode;
 
 use super::protocol_api::{BOB_ORIGIN, Pair, config};
 use super::*;
 use crate::app::{
-    DOC_CACHE_MS, DispatchCopy, HomeserverCopy, HomeserverReader, IdentityLookup, Initiator, MayAct,
+    AppError, DOC_CACHE_MS, DispatchCopy, HomeserverCopy, HomeserverReader, IdentityLookup,
+    Initiator, MayAct, Refusal,
 };
 use crate::error::TransportError;
+use crate::testing::Fault;
 use crate::transport::{BoxFuture, Request, Response, Transport};
 
 const FILE: &str = "/pub/sample/file.json";
@@ -88,6 +92,8 @@ impl Lookups {
         let shop = Arc::new(MemoryStore::new());
         drop(pair.join_on(&pair.bob, "shop", protocol(), shop).await);
         let bob = pair.bob.identity().public();
+        // His Dispatch shows its directory to those it admits.
+        pair.bob.dispatch().admit_everyone(true);
         let servers = Arc::new(Silent {
             pair,
             own_fails: AtomicBool::new(false),
@@ -126,6 +132,11 @@ impl Lookups {
 
     /// Bob's `identity.json` in its next version, on his Homeserver.
     fn publish_next(&self) -> IdentityDoc {
+        self.publish_next_with(|_| ())
+    }
+
+    /// The same, with a change of its body.
+    fn publish_next_with(&self, change: impl FnOnce(&mut IdentityBody)) -> IdentityDoc {
         let bob = &self.pair().bob;
         let mut body = bob
             .homeserver()
@@ -134,6 +145,7 @@ impl Lookups {
             .body()
             .clone();
         body.version += 1;
+        change(&mut body);
         let next = IdentityDoc::sign(bob.identity().key(), body).unwrap();
         bob.homeserver().publish(&next).unwrap();
         next
@@ -144,10 +156,36 @@ impl Lookups {
     }
 
     fn dispatch_reads(&self) -> usize {
+        self.asked_of_bob("/identity")
+    }
+
+    fn directory_reads(&self) -> usize {
+        self.asked_of_bob("/directory")
+    }
+
+    fn asked_of_bob(&self, what: &str) -> usize {
         let log = self.pair().router.log();
         log.iter()
-            .filter(|r| r.contains(BOB_ORIGIN) && r.ends_with("/identity"))
+            .filter(|r| r.contains(BOB_ORIGIN) && r.ends_with(what))
             .count()
+    }
+
+    /// `app` reads another body of bob's `identity.json` at the version it holds.
+    async fn equivocate(&self, app: &mut App) {
+        let bob = &self.pair().bob;
+        let mut body = bob.body();
+        body.policy.connect_requests.push = !body.policy.connect_requests.push;
+        let other = IdentityDoc::sign(bob.identity().key(), body).unwrap();
+        bob.homeserver().publish(&other).unwrap();
+        assert!(app.identity_of(&self.bob, true).await.is_err());
+    }
+
+    /// The certificates `app` holds of bob's apps, by App ID and hash.
+    async fn certificates(&self, app: &App) -> Vec<([u8; 16], [u8; 32])> {
+        let held = app.peer_certificates(&self.bob).await.unwrap();
+        held.iter()
+            .map(|cert| (cert.app_id(), cert.hash()))
+            .collect()
     }
 }
 
@@ -362,10 +400,8 @@ async fn test_peer_lookups_file_is_no_answer_to_a_lookup() {
     let file = answer.file().unwrap();
     assert_eq!((file.began_ms, file.ended_ms), (began, began + 300));
     assert_eq!(file.bytes, Ok(Some(b"{}".to_vec())));
-    let refused = app.continue_identity_lookup(answer).await.unwrap_err();
-    assert!(matches!(
-        refused,
-        crate::app::AppError::Refused(crate::app::Refusal::Usage(_))
+    assert!(is_usage(
+        &app.continue_identity_lookup(answer).await.unwrap_err()
     ));
 }
 
@@ -454,18 +490,13 @@ async fn test_peer_lookups_refresh_joins_no_earlier_request() {
 async fn test_peer_lookups_own_identity_is_refused() {
     let (l, mut app) = Lookups::new().await;
     let own = l.pair().alice.identity().public();
-    let usage = |refused: crate::app::AppError| {
-        assert!(
-            matches!(
-                refused,
-                crate::app::AppError::Refused(crate::app::Refusal::Usage(_))
-            ),
-            "{refused:?}"
-        );
-    };
-    usage(app.begin_identity_lookup(&own, false).await.unwrap_err());
+    assert!(is_usage(
+        &app.begin_identity_lookup(&own, false).await.unwrap_err()
+    ));
     let answer = app.ask_identity(&own, None).ask().await;
-    usage(app.continue_identity_lookup(answer).await.unwrap_err());
+    assert!(is_usage(
+        &app.continue_identity_lookup(answer).await.unwrap_err()
+    ));
 }
 
 /// The Homeserver's answer the app got before it was closed isn't taken either.
@@ -484,4 +515,211 @@ async fn test_peer_lookups_homeserver_answer_of_an_earlier_load_is_not_taken() {
         .unwrap();
     assert_eq!(copy_of(&anew).homeserver, HomeserverCopy::Read);
     assert_eq!(l.homeserver_reads(), 2);
+}
+
+fn is_usage(refused: &AppError) -> bool {
+    matches!(refused, AppError::Refused(Refusal::Usage(_)))
+}
+
+/// Bob's directory is asked for once for all who want it, while the app stays free, and shows
+/// the certificates his `identity.json` lists. The next send goes by it.
+#[tokio::test]
+async fn test_peer_lookups_directory_brings_the_certificates() {
+    let (l, mut app) = Lookups::new().await;
+    let doc = app.identity_of(&l.bob, false).await.unwrap().doc;
+    assert!(l.certificates(&app).await.is_empty());
+    l.silence(false, true);
+    let one = app.ask_peer_directory(&l.bob).await.unwrap();
+    let two = app.ask_peer_directory(&l.bob).await.unwrap();
+    assert!(one == two);
+    let asked = tokio::spawn(one.ask());
+    app.receive(None).await.unwrap();
+    assert!(!asked.is_finished());
+    l.silence(false, false);
+    app.take_peer_directory(asked.await.unwrap()).await.unwrap();
+    app.take_peer_directory(two.ask().await).await.unwrap();
+
+    let shop = l.pair().bob.identity().app_keys("shop").app_id_bytes();
+    let listed = doc.listed_cert(&shop).unwrap();
+    assert_eq!(l.certificates(&app).await, [(shop, listed)]);
+    let certs = app.peer_certificates(&l.bob).await.unwrap();
+    assert_eq!(certs[0].scopes(), ["sample-a"]);
+    app.directory_of(&l.bob, None).await.unwrap();
+    assert_eq!(l.directory_reads(), 1);
+}
+
+/// A look-up anew shares no earlier read of the document, but a directory that is being read stays
+/// shared: it is asked for once.
+#[tokio::test]
+async fn test_peer_lookups_directory_stays_shared_beside_a_lookup_anew() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let one = app.ask_peer_directory(&l.bob).await.unwrap();
+    app.begin_identity_lookup(&l.bob, true).await.unwrap();
+    let two = app.ask_peer_directory(&l.bob).await.unwrap();
+    assert!(one == two);
+    app.take_peer_directory(one.ask().await).await.unwrap();
+    app.take_peer_directory(two.ask().await).await.unwrap();
+    assert_eq!(l.directory_reads(), 1);
+}
+
+/// A directory is asked for only of a counterparty the app holds a document of that counts.
+#[tokio::test]
+async fn test_peer_lookups_directory_needs_a_copy_of_the_document() {
+    let (l, mut app) = Lookups::new().await;
+    let not_now = |refused: AppError| {
+        let refusal = matches!(refused, AppError::Refused(Refusal::NotNow(_)));
+        assert!(refusal, "{refused:?}");
+    };
+    not_now(app.ask_peer_directory(&l.bob).await.unwrap_err());
+    let own = l.pair().alice.identity().public();
+    assert!(is_usage(&app.ask_peer_directory(&own).await.unwrap_err()));
+
+    app.identity_of(&l.bob, false).await.unwrap();
+    let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    l.equivocate(&mut app).await;
+    app.take_peer_directory(answer).await.unwrap();
+    assert_eq!(app.cached_directory(&l.bob).await.unwrap(), None);
+    not_now(app.ask_peer_directory(&l.bob).await.unwrap_err());
+    assert_eq!(l.directory_reads(), 1);
+}
+
+/// The directory held of an identity seen equivocating since shows no certificate: nothing of
+/// that identity counts.
+#[tokio::test]
+async fn test_peer_lookups_directory_of_an_equivocating_identity_shows_no_certificate() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    app.take_peer_directory(answer).await.unwrap();
+    assert_eq!(l.certificates(&app).await.len(), 1);
+    l.equivocate(&mut app).await;
+    assert!(app.cached_directory(&l.bob).await.unwrap().is_some());
+    assert!(l.certificates(&app).await.is_empty());
+}
+
+/// An app stopped while a directory was asked for takes no answer: nothing is written.
+#[tokio::test]
+async fn test_peer_lookups_directory_is_not_taken_by_a_stopped_app() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    app.raise_rollback("sample", "a rule").await.unwrap();
+    let before = super::feed_wait::snapshot(&app, &l.store);
+    let refused = app.take_peer_directory(answer).await;
+    assert_eq!(super::feed_wait::snapshot(&app, &l.store), before);
+    assert_eq!(refused.unwrap_err(), AppError::Refused(Refusal::Stopped));
+}
+
+/// A Dispatch that gives no directory leaves none held, and is asked again by the next call.
+#[tokio::test]
+async fn test_peer_lookups_directory_not_read_changes_nothing() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    for code in [ErrorCode::NotAdmitted, ErrorCode::Staged] {
+        l.pair().bob.dispatch().fail_next(Fault::Error {
+            path: "/directory".into(),
+            code,
+            current: serde_json::Value::Null,
+        });
+        let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+        app.take_peer_directory(answer).await.unwrap();
+        assert!(l.certificates(&app).await.is_empty(), "{code:?}");
+    }
+    let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    app.take_peer_directory(answer).await.unwrap();
+    assert_eq!(l.certificates(&app).await.len(), 1);
+    assert_eq!(l.directory_reads(), 3);
+}
+
+/// What bob's Dispatch answered counts for nothing once he moved to another one, nor for the app
+/// loaded since.
+#[tokio::test]
+async fn test_peer_lookups_directory_of_another_place_or_load_is_not_taken() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let ask = app.ask_peer_directory(&l.bob).await.unwrap();
+    let answer = ask.ask().await;
+    drop(app);
+    let mut app = l.load().await;
+    app.take_peer_directory(answer).await.unwrap();
+    assert!(l.certificates(&app).await.is_empty());
+
+    let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    l.publish_next_with(|body| body.inbox.url = "https://new.example".into());
+    app.identity_of(&l.bob, true).await.unwrap();
+    app.take_peer_directory(answer).await.unwrap();
+    assert!(l.certificates(&app).await.is_empty());
+}
+
+/// An app of bob's takes nothing from a directory of bob's that another app asked for, in its
+/// store either: it takes its own document only with all that depends on it.
+#[tokio::test]
+async fn test_peer_lookups_directory_of_the_own_identity_leaves_the_own_document() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let pair = l.pair();
+    let store = Arc::new(MemoryStore::new());
+    let mut phone = pair.join_on(&pair.bob, "phone", protocol(), store).await;
+    let version = phone.own_identity().version();
+    assert!(pair.bob.next_doc(|_| ()).unwrap().version() > version);
+    let answer = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    phone.take_peer_directory(answer).await.unwrap();
+    assert_eq!(phone.own_identity().version(), version);
+    let held = crate::app::identity::held_copy(&phone.reader(), &l.bob).await;
+    let (doc, _) = held.unwrap().unwrap();
+    assert_eq!(doc.version(), version);
+}
+
+/// Nor does it count once the app acts by another `identity.json` of its own than the one it
+/// asked under. A later ask is another request.
+#[tokio::test]
+async fn test_peer_lookups_directory_asked_under_an_earlier_own_document_is_not_taken() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let earlier = app.ask_peer_directory(&l.bob).await.unwrap();
+    let authority = app.authority();
+    l.pair().alice.next_doc(|_| ()).unwrap();
+    app.receive(None).await.unwrap();
+    app.receive(None).await.unwrap();
+    assert!(app.authority() != authority);
+    let later = app.ask_peer_directory(&l.bob).await.unwrap();
+    assert!(later != earlier);
+    app.take_peer_directory(earlier.ask().await).await.unwrap();
+    assert!(l.certificates(&app).await.is_empty());
+    app.take_peer_directory(later.ask().await).await.unwrap();
+    assert_eq!(l.certificates(&app).await.len(), 1);
+}
+
+/// The answer to a directory's ask is no answer to a lookup, nor the other way round.
+#[tokio::test]
+async fn test_peer_lookups_directory_is_no_answer_to_a_lookup() {
+    let (l, mut app) = Lookups::new().await;
+    let begun = app.begin_identity_lookup(&l.bob, false).await.unwrap();
+    let document = ask(&begun).await;
+    assert!(is_usage(
+        &app.take_peer_directory(document).await.unwrap_err()
+    ));
+    app.identity_of(&l.bob, false).await.unwrap();
+    let directory = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    assert!(directory.dispatch().is_none() && directory.file().is_none());
+    assert!(is_usage(
+        &app.continue_identity_lookup(directory).await.unwrap_err()
+    ));
+}
+
+/// A directory dropped while an ask for it is out is read again: the answer to that ask isn't
+/// kept, and a later ask is another request, whose answer is.
+#[tokio::test]
+async fn test_peer_lookups_directory_asked_for_before_it_was_dropped_is_not_kept() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let earlier = app.ask_peer_directory(&l.bob).await.unwrap();
+    app.forget_directory(&l.bob).await.unwrap();
+    let later = app.ask_peer_directory(&l.bob).await.unwrap();
+    assert!(later != earlier);
+    app.take_peer_directory(earlier.ask().await).await.unwrap();
+    assert!(l.certificates(&app).await.is_empty());
+    app.take_peer_directory(later.ask().await).await.unwrap();
+    assert_eq!(l.certificates(&app).await.len(), 1);
 }

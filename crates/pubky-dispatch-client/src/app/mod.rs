@@ -100,8 +100,8 @@ pub use feed::{FEED_PAGES_PER_READ, ReceiveReport, SENDER_REREAD_MS};
 pub use health::{ProviderHealth, RecoveryNotice};
 pub use held_cursor::HeldCursor;
 pub use history::{
-    Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, LookUp, LookUpRead,
-    Moved, Wanted,
+    FileFill, Finished, Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask,
+    LookUp, LookUpRead, Movable, Moved, Wanted,
 };
 pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS};
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};
@@ -425,7 +425,8 @@ pub enum LeaveReport {
     /// own `identity.json` may go on listing it until the user removes it in the signer, and
     /// another copy of the app may go on under the App ID. So it ends, while the app is still
     /// listed, for a paused one ([`App::pause`]), for one restored that hasn't registered its
-    /// own receive key yet, and for one whose leave the service refused (Dispatch spec 12.3).
+    /// own receive key yet, and for one whose leave the service refused or, holding no account
+    /// of the identity, couldn't take (Dispatch spec 12.3).
     EndedHere,
 }
 
@@ -839,6 +840,8 @@ pub(crate) struct AppState {
     withheld_indexes: history::WithheldIndexes,
     /// The copies that a history file doesn't account for. In memory only.
     compared_copies: history::ComparedCopies,
+    /// Where the app may lack a write that the feed showed only as a stub. In memory only.
+    stubs: history::Stubs,
     put_backs: put_back::Holds,
     pub(crate) retries: BTreeMap<u64, RetryEntry>,
     /// The counts of the store's retries at entries stored locally, by local ID.
@@ -913,6 +916,31 @@ struct RenewalChanges {
     duty_owners: BTreeMap<u64, Vec<String>>,
 }
 
+/// Held while a step changes the app's memory ahead of the store. Dropped before the step
+/// ended well, by an error or because the host dropped the call, it has the next call read
+/// the store again ([`App::reload`]).
+struct ReloadGuard(Option<Arc<AtomicBool>>);
+
+impl ReloadGuard {
+    fn done(mut self) {
+        self.0 = None;
+    }
+
+    fn finish<T>(self, app: &mut App, result: Result<T, AppError>) -> Result<T, AppError> {
+        app.reload |= result.is_err();
+        self.done();
+        result
+    }
+}
+
+impl Drop for ReloadGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.0 {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// One app of an identity, on top of the Dispatch.
 pub struct App {
     env: AppEnv,
@@ -924,6 +952,8 @@ pub struct App {
     client: DispatchClient,
     /// The next state-changing call must reload from the store.
     reload: bool,
+    /// A [`ReloadGuard`] was dropped: a reload is owed, as with `reload`.
+    interrupted: Arc<AtomicBool>,
     /// Whether this run resolved the base its next record builds on after a load (Dispatch
     /// spec 4.2, "The base after a load"; `STATE.md`, "The base after a load"): false after
     /// a load until an answer whose entry verifies, or has none, is taken, or the app went on
@@ -1010,6 +1040,14 @@ pub struct App {
     /// The run of the histories' background work under way ([`App::next_history_task`]), while
     /// the host has it. In memory only: a run that ended anywhere loses nothing.
     history_run: std::sync::Weak<()>,
+    /// What reads ahead of the feed didn't find. In memory only.
+    absences: history::Absences,
+    /// The histories somebody waits for. In memory only.
+    wanted_histories: history::WantedHistories,
+    /// The read scopes of the records held, for finding the histories. In memory only.
+    sub_scopes: history::SubScopes,
+    /// The indexes this app joined that no history record names yet, in memory only.
+    joined_roots: history::JoinedRoots,
     /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
     /// wait, both device clock, and the answer's code: no read sends the kept batches again in
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
@@ -1019,7 +1057,8 @@ pub struct App {
     /// provider loss's steps goes before it. In memory only.
     loss_upload_wait: Option<u64>,
     /// When an answer of each recipient's Dispatch that didn't verify last had its
-    /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
+    /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock; for the own
+    /// identity, when a newer version that a counterparty's Dispatch named wasn't found. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
     /// The messages whose last try was refused as not admitted or not current, each with its
@@ -1374,6 +1413,7 @@ impl App {
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
                 compared_copies: history::ComparedCopies::default(),
+                stubs: history::Stubs::default(),
                 put_backs: BTreeMap::new(),
                 retries: BTreeMap::new(),
                 stored_retries: BTreeMap::new(),
@@ -1416,6 +1456,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: true,
                 renewed_since_base: false,
                 own_key_checked: true,
@@ -1444,6 +1485,10 @@ impl App {
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
                 history_run: std::sync::Weak::new(),
+                absences: history::Absences::default(),
+                wanted_histories: history::WantedHistories::default(),
+                sub_scopes: history::SubScopes::default(),
+                joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -1637,6 +1682,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: false,
                 renewed_since_base: false,
                 own_key_checked: false,
@@ -1665,6 +1711,10 @@ impl App {
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
                 history_run: std::sync::Weak::new(),
+                absences: history::Absences::default(),
+                wanted_histories: history::WantedHistories::default(),
+                sub_scopes: history::SubScopes::default(),
+                joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -1762,6 +1812,8 @@ impl App {
         let (own_doc, _) = identity::held_copy(reader, &meta.identity)
             .await?
             .ok_or_else(missing)?;
+        let chain = ChainView::load(reader).await?;
+        let stubs = history::Stubs::at_start(chain.as_ref());
         let mut known_kids = BTreeMap::new();
         for (rest, known) in reader.scan::<KnownKid>("kid/").await? {
             let kid = pubky_dispatch_core::enc::unb64_array::<8>(&rest).map_err(|_| corrupt())?;
@@ -1793,13 +1845,14 @@ impl App {
             rotation: reader.get(key::ROTATION).await?.ok_or_else(missing)?,
             device: reader.get(key::DEVICE).await?.ok_or_else(missing)?,
             cursor: reader.get(key::CURSOR).await?.ok_or_else(missing)?,
-            chain: ChainView::load(reader).await?,
+            chain,
             held: reader.scan_numbered("held/").await?,
             deletions: deletion::load(reader).await?,
             deletion_receipts: deletion::load_receipts(reader).await?,
             open_indexes: history::OpenIndexes::default(),
             withheld_indexes: history::WithheldIndexes::default(),
             compared_copies: history::ComparedCopies::default(),
+            stubs,
             put_backs: put_back::load(reader).await?,
             retries: reader.scan_numbered("retry/").await?,
             stored_retries: reader.scan_numbered("sretry/").await?,
@@ -3002,9 +3055,10 @@ impl App {
                 return Err(Refusal::BackupNamingKey.into());
             }
             let same_installation = installation.is_some();
-            let naming_part = if same_installation {
-                let installed = old.get::<NamingKey>(key::NAMING).await?;
-                if installed.as_ref() != Some(&backup.naming) {
+            // A leave deletes the naming key with the others (Dispatch spec 12.3): over a store
+            // that holds none, the backup's is verified as on a fresh one.
+            let naming_part = if let Some(installed) = old.get::<NamingKey>(key::NAMING).await? {
+                if installed != backup.naming {
                     return Err(Refusal::BackupNamingKey.into());
                 }
                 old.get(key::NAMING_PART).await?.ok_or_else(corrupt)?
@@ -3060,6 +3114,7 @@ impl App {
             // The cursor moves made after the backup are lost with it: missing stubs aren't a
             // rollback until the service holds a cursor this app moved and it read after that.
             chain.restore = Some(RestorePending::Cursor);
+            let stubs = history::Stubs::at_start(Some(&chain));
             let mut known_kids = BTreeMap::new();
             for (kid, n) in &backup.known {
                 known_kids.insert(
@@ -3491,6 +3546,7 @@ impl App {
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
                 compared_copies: history::ComparedCopies::default(),
+                stubs,
                 put_backs,
                 retries: backup.waiting.feed_retries.iter().copied().collect(),
                 stored_retries: backup.waiting.retries.iter().copied().collect(),
@@ -3660,6 +3716,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: true,
                 renewed_since_base: false,
                 own_key_checked: true,
@@ -3688,6 +3745,10 @@ impl App {
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
                 history_run: std::sync::Weak::new(),
+                absences: history::Absences::default(),
+                wanted_histories: history::WantedHistories::default(),
+                sub_scopes: history::SubScopes::default(),
+                joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -3824,6 +3885,7 @@ impl App {
                 let kept: Vec<_> = send::KEPT_IN_PLACE
                     .into_iter()
                     .chain([put_back::RELEASED_PREFIX])
+                    .chain(history::KEPT_IN_PLACE)
                     .collect();
                 tx.delete_all_but(&kept)?;
                 if !same_installation {
@@ -5313,7 +5375,9 @@ impl App {
     ///   own receive key yet, with either mode, since it took nothing over from the copy in
     ///   use: neither the service nor the Homeserver is told;
     /// - with either mode, where the service refuses the leave of an app that
-    ///   `identity.json` still lists, as with an expired certificate.
+    ///   `identity.json` still lists, as with an expired certificate;
+    /// - with either mode, where the service holds no account of the identity, as after an
+    ///   erasure (Dispatch spec 12.7).
     ///
     /// An app that the own `identity.json` it holds lists no more has left already, paused or
     /// restored too: neither is told, and each mode goes on as after a leave the service took.
@@ -5360,9 +5424,17 @@ impl App {
             // (Dispatch spec 3.6). Nothing takes a leave back, so it looks each time, however
             // recently the app did.
             self.uncheck_own_key();
-            self.check_own_key().await?;
-            if !self.leave_at_service(two_step).await? {
-                return Ok(false);
+            let left = match self.check_own_key().await {
+                Ok(_) => self.leave_at_service(two_step).await,
+                Err(error) => Err(error),
+            };
+            match left {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                // Nobody to tell: the App ID ends with the account, or goes on with one the
+                // identity has again (Dispatch spec 12.7).
+                Err(error) if self.holds_no_account(&error) => return Ok(false),
+                Err(error) => return Err(error),
             }
         }
         self.release_put_backs_on_leave().await?;
@@ -5374,6 +5446,21 @@ impl App {
         self.commit(tx).await?;
         self.events.push(AppEvent::Left);
         Ok(true)
+    }
+
+    /// Whether a leave failed with `error` for want of an account: the service says with its
+    /// key that it doesn't host the identity, or the app knows the account erased, after which
+    /// the service may answer nothing it can check (Dispatch spec 12.7).
+    fn holds_no_account(&self, error: &AppError) -> bool {
+        let erased = self
+            .state
+            .gone
+            .is_some_and(|gone| gone.reason == provider::GoneReason::Erased);
+        match error.unkept() {
+            AppError::Dispatch(answer) => erased || answer.is_not_hosted(),
+            AppError::Transport(_) => erased,
+            _ => false,
+        }
     }
 
     /// How a leave whose keys are deleted ended.
@@ -5536,6 +5623,13 @@ impl App {
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
         self.state.open_indexes.clear();
+        self.state.withheld_indexes = history::WithheldIndexes::default();
+        self.state.compared_copies = history::ComparedCopies::default();
+        self.state.stubs = history::Stubs::default();
+        self.absences = history::Absences::default();
+        self.wanted_histories = history::WantedHistories::default();
+        self.sub_scopes = history::SubScopes::default();
+        self.joined_roots = history::JoinedRoots::default();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
     }
@@ -5623,6 +5717,8 @@ impl App {
         let save_needs_reload = std::mem::replace(&mut self.save_needs_reload, true);
         let duties = tx.take_reports();
         let renewal = tx.renewal.take();
+        // One of a write that fails does no harm there.
+        self.sub_scopes.note(std::mem::take(&mut tx.sub_scopes));
         // Box the list checks and store write so a nested receive step can save on a small stack.
         let result = Box::pin(async {
             if let Err(error) = self.retain_list_positions(&mut tx).await {
@@ -5676,6 +5772,16 @@ impl App {
         budget.spent(self.now())
     }
 
+    /// Take before the first await or fallible call of a step that changes memory first.
+    fn guard_step(&self) -> ReloadGuard {
+        ReloadGuard(Some(Arc::clone(&self.interrupted)))
+    }
+
+    /// Whether the state in memory may be ahead of the store.
+    fn needs_reload(&self) -> bool {
+        self.reload || self.interrupted.load(Ordering::Relaxed)
+    }
+
     /// Refuse reads after a failed or interrupted save until the app reloads from the store.
     fn require_loaded(&self) -> Result<(), AppError> {
         if self.save_needs_reload {
@@ -5688,18 +5794,19 @@ impl App {
     }
 
     async fn reload_if_needed(&mut self) -> Result<(), AppError> {
-        if self.reload {
+        if self.needs_reload() {
             Box::pin(self.ready_local()).await?;
         }
         Ok(())
     }
 
-    /// Reload after a failed commit, and refuse calls the app's state forbids.
+    /// Reload after a failed or interrupted step before using local state.
     async fn ready_local(&mut self) -> Result<(), AppError> {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
-        let told = self.reload || !self.told_loaded;
-        if self.reload {
+        let reload = self.needs_reload();
+        let told = reload || !self.told_loaded;
+        if reload {
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
@@ -5714,6 +5821,7 @@ impl App {
             // queued: a replay that fails is made again by the next call.
             self.queue_unreported_duties().await?;
             self.reload = false;
+            self.interrupted.store(false, Ordering::Relaxed);
             self.save_needs_reload = false;
         }
         self.keep_read_decisions().await?;

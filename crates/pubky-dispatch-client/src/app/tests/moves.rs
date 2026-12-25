@@ -270,7 +270,7 @@ pub(crate) fn publish_at(
 }
 
 /// The transition proof of the first chain item the app wrote at `dispatch`.
-fn first_proof(dispatch: &ScriptedDispatch) -> SignedDoc {
+pub(crate) fn first_proof(dispatch: &ScriptedDispatch) -> SignedDoc {
     dispatch
         .lock()
         .items
@@ -4035,7 +4035,7 @@ async fn two_page_upload() -> (World, Router, Arc<ScriptedDispatch>, App) {
     fill(&next, 3, 4);
     drop(app.allow_list().await.unwrap());
     let third = third_recovering(&w, &router, 3, 2);
-    third.lock().max_kept_peers = 1;
+    third.lock().ops_limits.max_kept_peers = 1;
     third.fail_next(Fault::Unanswered {
         path: "recovery/upload".into(),
         after: 1,
@@ -4156,7 +4156,7 @@ async fn test_capped_kept_peer_upload_retries_the_original_set_after_an_unknown_
     let key = next_key();
     let next =
         ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1).unwrap();
-    next.lock().max_kept_peers = 1;
+    next.lock().ops_limits.max_kept_peers = 1;
     router.add(NEXT, &next);
     publish_at(
         &w,
@@ -4485,7 +4485,7 @@ async fn test_large_signed_lists_resume_only_the_unanswered_page_after_restore()
     let third = third_recovering(&w, &router, 3, 2);
     {
         let mut service = third.lock();
-        service.max_kept_peers = 1;
+        service.ops_limits.max_kept_peers = 1;
     }
     // One raw page reaches the inactive bank, but the next page cannot be
     // stored. The last committed generation and its original duty survive.
@@ -4703,6 +4703,15 @@ async fn restore_owed_lists(layered: bool) {
         app.recovery_info().await.unwrap().unwrap().step,
         crate::app::RecoveryStep::Lists
     );
+    // Past the evidence upload no place in it is left: a backup takes no record with one.
+    let mut loss = app.loss_record().await.unwrap().unwrap();
+    for place in [Some([7; 32]), None] {
+        loss.evidence_sent = place;
+        let mut tx = app.tx().unwrap();
+        tx.put(crate::app::recovery::keys::LOSS, &loss).unwrap();
+        app.commit(tx).await.unwrap();
+        assert_eq!(app.backup().await.is_err(), place.is_some());
+    }
     let backup = if layered {
         app.backup_layered().await.unwrap()
     } else {
@@ -5253,7 +5262,7 @@ async fn test_loss_upload_is_limited_per_hour_and_the_kept_list_is_capped() {
     {
         let mut next = lost.next.lock();
         next.uploads_per_app_per_hour = 2;
-        next.max_kept_peers = 0;
+        next.ops_limits.max_kept_peers = 0;
     }
     let (_, events) = follow_loss(&lost, store as Arc<dyn StateStore>)
         .await
@@ -5756,7 +5765,7 @@ async fn test_erased_account_is_gone_once_the_identity_is_unpublished() {
 /// The signer erases alice's account at the Dispatch (Dispatch wire 7.4.16): from then on the
 /// Dispatch answers every call for her with the `404` of an identity it doesn't host, signed
 /// with its service key.
-async fn signer_erases(w: &World) {
+pub(super) async fn signer_erases(w: &World) {
     let signer = crate::client::DispatchClient::new(
         ORIGIN,
         w.alice.public(),
@@ -7098,6 +7107,38 @@ async fn test_restore_then_move_keeps_no_peer_the_backup_alone_keeps() {
         let held = next.lock();
         assert!(!held.shared.kept.contains(&carol), "kept again");
     }
+}
+
+#[tokio::test]
+async fn test_list_positions_drop_only_those_the_commit_reaches() {
+    use crate::app::{FeedPosition, list_settlement::order_key, state::key};
+
+    let w = World::new();
+    let mut app = lists_app(&w, &Router::of(&w)).await;
+    let mut cursor = app.state.cursor;
+    let first = order_key("kept", &[1; 32]);
+    let next = order_key("kept", &[2; 32]);
+    let mut tx = app.tx().unwrap();
+    for (key, seq) in [(&first, cursor.seq + 1), (&next, cursor.seq + 2)] {
+        tx.list_positions.insert(
+            key.clone(),
+            FeedPosition {
+                generation: cursor.generation,
+                seq,
+            },
+        );
+    }
+    app.commit(tx).await.unwrap();
+    assert!(app.reader().exists(&first).await.unwrap());
+
+    // The commit writes the new cursor before memory takes it (Dispatch spec 8.3).
+    cursor.seq += 1;
+    let mut tx = app.tx().unwrap();
+    tx.advanced_list_cursor = true;
+    tx.put(key::CURSOR, &cursor).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(!app.reader().exists(&first).await.unwrap());
+    assert!(app.reader().exists(&next).await.unwrap());
 }
 
 #[tokio::test]
@@ -10042,7 +10083,7 @@ pub(super) async fn writes_kept_during_a_freeze_reach_the_next_service() {
 }
 
 #[tokio::test]
-async fn test_loss_upload_over_cap_reports_refusal_after_reload() {
+async fn test_loss_upload_over_cap_arrives_completely() {
     Box::pin(loss_upload_with_records(40)).await;
 }
 
@@ -10136,7 +10177,7 @@ async fn loss_upload_with_records(count: usize) {
     let mut app = load().await.unwrap();
     app.refresh_identity().await.unwrap();
     let first = app.receive_known(None).await;
-    let first_done = app.recovery_info().await.unwrap().unwrap().steps_done;
+    let step = app.recovery_info().await.unwrap().unwrap().step;
     assert_eq!(
         app.shared_evidence().await.unwrap(),
         kept,
@@ -10150,32 +10191,38 @@ async fn loss_upload_with_records(count: usize) {
         kept,
         "reload preserves retained evidence"
     );
-    let sent = router
-        .log()
-        .iter()
-        .filter(|line| line.contains("/recovery/upload"))
-        .count();
+    // Two of these records fill a page, and none goes twice.
+    assert_eq!(upload_requests(&router), count.div_ceil(2));
+    let mut arrived = std::collections::BTreeSet::new();
+    for (body, _) in next.uploads() {
+        assert!(body.to_string().len() <= 1 << 20);
+        assert!(body["lost_identity"].is_object());
+        for record in body["records"].as_array().unwrap() {
+            assert!(arrived.insert(record["op"].to_string()));
+        }
+    }
+    assert_eq!(arrived.len(), count);
+    assert_eq!(next.lock().shared.records.len(), count);
+    assert!(next.lock().shared.divergent.is_empty());
+    assert!(step > crate::app::RecoveryStep::Upload, "{first:?}");
+    let told = |wanted: fn(&AppEvent) -> bool| {
+        let events = &first.as_ref().unwrap().events;
+        events.iter().filter(|event| wanted(event)).count()
+    };
     assert_eq!(
-        sent,
-        usize::from(!too_large),
-        "a local cap refusal sends nothing"
+        told(|event| matches!(event, AppEvent::EvidenceUploaded { .. })),
+        count.div_ceil(2)
     );
     assert_eq!(
-        next.lock().shared.records.len(),
-        if too_large { 0 } else { count }
+        told(|event| matches!(event, AppEvent::EvidenceRefused { .. })),
+        0
     );
-    assert!(
-        first_done,
-        "an upload refused for good must let recovery continue: {first:?}; retry: {second:?}"
-    );
-    let first = first.unwrap();
-    assert_eq!(
-        has(&first.events, |event| matches!(event,
-            AppEvent::EvidenceRefused { code } if code == "too_large"
-        )),
-        too_large
-    );
-    second.unwrap();
+    // A read takes 16 of the uploaded records again, and the later steps wait for the last.
+    let mut more = second.unwrap().more;
+    for _ in 0..count / crate::app::RECORD_REREADS_PER_READ {
+        more = more && app.receive_known(None).await.unwrap().more;
+    }
+    assert!(!more);
     assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
     assert_eq!(protocol.losses.lock().unwrap().len(), 1);
 }

@@ -15,7 +15,7 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::ops::{OpKind, Position};
 use pubky_dispatch_core::records::{
-    Freeze, FreezeBody, Inbox, ReceiveKeyBody, ReceiveKeyRecord, RemovedApp,
+    DAY_MS, Freeze, FreezeBody, Inbox, ReceiveKeyBody, ReceiveKeyRecord, RemovedApp,
 };
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Map, json};
@@ -1465,6 +1465,32 @@ async fn test_receive_says_more_only_past_the_kept_batch_budget() {
 }
 
 #[tokio::test]
+async fn test_receive_that_reads_the_whole_feed_rotates_with_other_work_left() {
+    // The read gets to the feed's end, and says `more` only for a kept batch past its budget: a
+    // due rotation goes. So it does with an entry held, whose sender wasn't asked yet.
+    for held in [false, true] {
+        let s = Setup::new(false);
+        let mut app = s.join("wallet").await;
+        s.note(app.app_id());
+        app.receive_known(None).await.unwrap();
+        s.w.clock.advance_ms(DAY_MS);
+        if held {
+            super::peers::Sender::new(&s.w, "carol").note(&s.w, app.app_id());
+        } else {
+            let freeze = s.freeze();
+            for n in 10..15u8 {
+                app.submit_batch(reply_grant([n; 32])).await.unwrap_err();
+            }
+            s.w.dispatch.unfreeze(&freeze).unwrap();
+        }
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(report.more, !held, "{:?}", report.events);
+        assert_eq!(report.senders_awaited, usize::from(held));
+        assert_eq!(app.receive_key_numbers(), [0, 1]);
+    }
+}
+
+#[tokio::test]
 async fn test_receive_with_kept_batches_whose_answers_are_lost_says_no_more() {
     // The read reports the batches waiting and no `more`, so the host doesn't read again at
     // once.
@@ -2522,7 +2548,8 @@ async fn test_flush_outbox_reads_no_recipient_it_wont_send_to() {
 /// Loaded again, the app looks at its own entry once before it asks for the four recipients of a
 /// flush, not once for each. When its Dispatch gives no answer it asks nobody, the messages stay
 /// queued untried, and the next flush begins with the own entry again. When the Dispatch shows
-/// nothing of the app, it asks them all the same.
+/// nothing of the app, it asks them all the same, and looks once more before its first write, a
+/// reply grant.
 #[tokio::test]
 async fn test_flush_outbox_looks_at_the_own_entry_once_before_its_lookups() {
     for silent in [true, false] {
@@ -2554,7 +2581,7 @@ async fn test_flush_outbox_looks_at_the_own_entry_once_before_its_lookups() {
         };
         let (requests, started) = (s.router.log().len(), s.w.clock.now_ms());
         app.flush_outbox().await.unwrap();
-        assert_eq!(looks(requests), 1);
+        assert_eq!(looks(requests), if silent { 1 } else { 2 });
         if silent {
             assert_eq!(s.sent_since(requests).len(), 1);
             assert_eq!(s.w.clock.now_ms() - started, 10_000);
@@ -3010,9 +3037,8 @@ async fn test_flush_outbox_asks_nothing_for_held_messages() {
 async fn test_flush_outbox_message_behind_its_kept_reply_grant_goes_without_a_read() {
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
-    s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
+    s.w.dispatch.fail_next(crate::testing::Fault::LoseAnswer {
         path: "/ops".into(),
-        after: 0,
     });
     let (msg_id, delivery) = app.send(note_to_bob(&s, "hello")).await.unwrap();
     assert!(
@@ -3170,9 +3196,20 @@ async fn test_flush_outbox_stale_key_skip_cut_before_the_drop_is_delivered_once(
 }
 
 /// A Dispatch answering `409 stale_key` to every append: each try sends a bounded number of
-/// appends, and the message stays queued.
+/// appends, with at most one directory read before each, and the message stays queued. No
+/// refused envelope goes again: the next try reads the directory before it seals.
 #[tokio::test]
 async fn test_flush_outbox_stale_key_every_time_is_bounded_per_try() {
+    stale_key_every_time(&json!(null)).await;
+    // Kids the service doesn't know, though the directory gives the same key again.
+    stale_key_every_time(&json!({
+        "receive_keys": [], "not_current": [], "added_apps": [], "apps_version": 1,
+        "unknown_kids": [pubky_dispatch_core::enc::b64(&[7; 8])],
+    }))
+    .await;
+}
+
+async fn stale_key_every_time(current: &serde_json::Value) {
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
     let (_, delivery) = app.send(note_to_bob(&s, "one")).await.unwrap();
@@ -3184,31 +3221,109 @@ async fn test_flush_outbox_stale_key_every_time_is_bounded_per_try() {
         s.peer.fail_next(
             "inbox",
             pubky_dispatch_core::http::ErrorCode::StaleKey,
-            json!(null),
+            current.clone(),
         );
     }
-    let appends = || {
-        s.peer
-            .routes()
-            .iter()
-            .filter(|route| *route == "POST inbox")
-            .count()
-    };
+    let sent = |route: &str| s.peer.routes().iter().filter(|r| *r == route).count();
+    let appends = || sent("POST inbox");
+    let reads = || sent("GET directory");
     let msg_id = app.queue(note_to_bob(&s, "two")).await.unwrap();
-    for _ in 0..3 {
-        let before = appends();
+    for round in 0..3 {
+        let (before, read_before) = (appends(), reads());
+        let asked = s.peer.routes().len();
         s.w.clock.advance_ms(60_000);
         app.flush_outbox().await.unwrap();
+        let routes = s.peer.routes().split_off(asked);
+        assert_eq!(
+            routes.first().map(String::as_str),
+            Some(if round == 0 {
+                "POST inbox"
+            } else {
+                "GET directory"
+            }),
+            "round {round}: {routes:?}"
+        );
         assert!(
             appends() - before <= 3,
             "{} appends in one try",
             appends() - before
+        );
+        assert!(
+            reads() - read_before <= 3,
+            "{} directory reads in one try",
+            reads() - read_before
         );
         assert!(matches!(
             app.delivery(&msg_id).await.unwrap(),
             Some(crate::app::Delivery::Queued { .. })
         ));
     }
+}
+
+/// The app ends at each commit of a try whose every append is refused with `409 stale_key`:
+/// once the last refused envelope is gone, the next flush reads the directory before it seals.
+#[tokio::test]
+async fn test_flush_outbox_last_stale_key_cut_at_any_commit_reads_the_directory_first() {
+    use crate::store::{Fault as StoreFault, FaultStore};
+    let mut dropped = 0;
+    for n in 1.. {
+        let s = Setup::new(false);
+        let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+        let mut app = s.join_on("wallet", Arc::clone(&store)).await;
+        let (_, delivery) = app.send(note_to_bob(&s, "one")).await.unwrap();
+        assert!(
+            matches!(delivery, crate::app::Delivery::Accepted { .. }),
+            "{delivery:?}"
+        );
+        let msg_id = app.queue(note_to_bob(&s, "two")).await.unwrap();
+        let id = app.app_id();
+        drop(app);
+        for _ in 0..3 {
+            s.peer.fail_next("inbox", ErrorCode::StaleKey, json!(null));
+        }
+        let load = |store| {
+            let env =
+                s.w.signer
+                    .env_with(store, Arc::clone(&s.router) as Arc<dyn Transport>);
+            App::load(env, s.protocol.clone(), World::config(), id)
+        };
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&store),
+            StoreFault::StopAfter(n),
+        ));
+        let before = s.peer.routes().len();
+        let flushed = async {
+            let mut app = load(Arc::clone(&fault) as Arc<dyn StateStore>).await?;
+            app.flush_outbox().await
+        }
+        .await;
+        assert!(
+            flushed.is_ok() || fault.stopped(),
+            "commit {n}: {flushed:?}"
+        );
+        let routes = s.peer.routes().split_off(before);
+        let refused = routes.iter().filter(|r| *r == "POST inbox").count();
+
+        let mut app = load(store).await.unwrap();
+        let row: serde_json::Value = app
+            .reader()
+            .get(&format!("out/{msg_id}"))
+            .await
+            .unwrap()
+            .expect("the message stays queued");
+        if refused == 3 && row["sealed"].is_null() {
+            let before = s.peer.routes().len();
+            s.w.clock.advance_ms(60_000);
+            app.flush_outbox().await.unwrap();
+            let routes = s.peer.routes().split_off(before);
+            assert_eq!(routes, ["GET directory", "POST inbox"], "commit {n}");
+            dropped += 1;
+        }
+        if !fault.stopped() {
+            break;
+        }
+    }
+    assert!(dropped > 1, "dropped at {dropped} commits");
 }
 
 /// The stack a send runs on in `test_send_runs_on_a_small_stack`. A debug build of a send,

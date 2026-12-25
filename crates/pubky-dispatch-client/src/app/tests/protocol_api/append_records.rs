@@ -421,6 +421,10 @@ async fn test_append_records_terminal_replay_decision_survives_a_clock_jump() {
                 .await
                 .unwrap();
             super::release_held(&mut restored, "sample").await;
+            // The delivery owes no reply grant: the answer to one would show the time past the
+            // deadline before the records are read.
+            let bob = setup.pair.bob.identity().public();
+            restored.invite(&bob).await.unwrap();
             let deadline = restored
                 .outbox_record(id)
                 .await
@@ -503,6 +507,36 @@ async fn test_append_records_hold_on_an_unavailable_read_and_an_unregistered_pol
                 .entries_from(&setup.pair.alice.identity().public()),
             0
         );
+    })
+    .await;
+}
+
+/// An envelope stopped before its append is never sent: the message is sealed again when it goes,
+/// for the apps its recipient has then, so none it removed meanwhile gets one.
+#[tokio::test]
+async fn test_append_records_message_that_was_held_is_sealed_when_it_goes() {
+    Box::pin(async {
+        let mut setup = Sending::new().await;
+        let (pair, id) = (&setup.pair, setup.signed.msg_id());
+        let phone = pair.join(&pair.bob, "phone", &setup.protocol).await;
+        pair.alice.dispatch().fail_next(Fault::Unreachable {
+            path: "/records/".into(),
+            after: 0,
+        });
+        setup.wallet.flush_message(id).await.unwrap();
+        let left = setup.wallet.outbox_record(id).await.unwrap();
+        let left = serde_json::to_value(left).unwrap();
+        assert_eq!(left["sealed"], json!(null));
+        assert_eq!(left["envelope_sent"], json!(false));
+        remove_app(pair, &phone);
+        pair.clock.advance_ms(DOC_CACHE_MS);
+        let from = pair.router.log().len();
+        let sent = setup.wallet.flush_message(id).await.unwrap();
+        assert!(matches!(sent, Some(Delivery::Accepted { .. })), "{sent:?}");
+        // No append was refused for the key of the app removed.
+        let mut once = setup.keys.clone();
+        once.push("append".into());
+        assert_eq!(requests(pair, from), once);
     })
     .await;
 }

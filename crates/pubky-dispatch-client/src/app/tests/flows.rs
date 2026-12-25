@@ -4635,7 +4635,7 @@ async fn test_app_backup_refuses_another_schema_or_bytes() {
 // Reading past held entries, duplicates on one page, effects refused for good
 
 /// A notice from alice's phone to `to`.
-fn notice(
+pub(super) fn notice(
     w: &World,
     phone: &App,
     to: [u8; 16],
@@ -7790,6 +7790,49 @@ async fn test_deny_list_change_by_a_writer_revoked_since_is_not_lost() {
 }
 
 #[tokio::test]
+async fn test_deny_list_change_by_a_writer_given_lists_manage_by_a_renewal_is_handed() {
+    // The reader holds the writer's earlier certificate, without `lists.manage`. The renewed
+    // app delivers its record before it changes the lists, and the feed shows that record
+    // (Dispatch wire 6.2, 7.5): the reader holds the certificate when the change comes, and
+    // hands the change over, with no gap.
+    let w = World::new();
+    let protocol = Arc::new(SampleProtocol::default());
+    let mut reader = join_with(
+        &w,
+        "reader",
+        &[Permission::ListsRead],
+        Arc::new(MemoryStore::new()),
+        Arc::clone(&protocol) as Arc<dyn Protocol>,
+    )
+    .await;
+    let mut manager = join_holding(&w, "manager", &[Permission::ListsRead]).await;
+    reader.receive_known(None).await.unwrap();
+    let held = reader.writer_certs_held(&manager.app_id()).await.unwrap();
+    assert!(!held.is_empty(), "the certificate before the renewal");
+    assert!(
+        !held
+            .iter()
+            .any(|cert| cert.has_permission(Permission::ListsManage))
+    );
+    renew_with(
+        &w,
+        &mut manager,
+        &[Permission::ListsRead, Permission::ListsManage],
+    )
+    .await;
+    protocol.deny_gaps.lock().unwrap().clear();
+    let x = [7; 32];
+    manager.deny(&x).await.unwrap();
+    reader.receive_known(None).await.unwrap();
+    assert_eq!(denies(&protocol), [(x, true)]);
+    manager.undeny(&x).await.unwrap();
+    reader.receive_known(None).await.unwrap();
+    assert_eq!(denies(&protocol), [(x, true), (x, false)]);
+    assert!(protocol.deny_gaps.lock().unwrap().is_empty());
+    assert!(!reader.lists_copy().await.unwrap().deny.contains(&x));
+}
+
+#[tokio::test]
 async fn test_deny_list_change_whose_writer_lookup_fails_is_not_lost() {
     // The one directory read for an unknown writer fails for now: the change isn't lost.
     let w = World::new();
@@ -10482,14 +10525,14 @@ async fn test_deny_list_gap_told_without_the_list_is_owed_again() {
     );
 }
 
-/// `app`, alice's app "reader", renewed with `permissions` and the renewal taken.
+/// `app`, one of alice's, renewed with `permissions` and the renewal taken.
 async fn renew_with(w: &World, app: &mut App, permissions: &[Permission]) {
     w.clock.advance_ms(1);
     let me = app.app_id();
     let old = app.cert().clone();
     let renewed = issue_cert(
         &w.alice,
-        &app_keys("reader"),
+        &app.state.keys,
         &AppSpec::new(&["sample-a"]).with_permissions(permissions),
         w.clock.now_ms() + 1000,
     )
@@ -10716,4 +10759,53 @@ async fn test_app_restore_signs_again_a_held_receive_key_record_that_doesnt_veri
     };
     let record = ReceiveKeyRecord::verify(record, &cert).unwrap();
     assert_eq!((record.n(), record.kid()), (original.n(), original.kid()));
+}
+
+/// How often `events` tell the message at `seq` received.
+fn times_told(events: &[AppEvent], seq: u64) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, AppEvent::MessageReceived { seq: s, .. } if *s == seq))
+        .count()
+}
+
+/// The commit of an applied effect reports its message itself, so that what fails after it,
+/// such as the checks of an own attempt's proof, can't take the report with it.
+#[tokio::test]
+async fn test_app_effect_commit_tells_the_message_received_once() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let (seq, _) = w.note(app.app_id(), "note");
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.receive_known(None).await.is_err());
+    assert_eq!(times_told(&app.take_events(), seq), 0);
+    let pending = app.state.pending_effect.clone().unwrap();
+    let batch = crate::client::Batch::from_body(pending.body.clone()).unwrap();
+    // The commit alone, with nothing run after it.
+    app.commit_effect(&pending, &batch, &[], None)
+        .await
+        .unwrap();
+    assert_eq!(times_told(&app.take_events(), seq), 1);
+    let report = app.receive_known(None).await.unwrap();
+    assert_eq!(times_told(&report.events, seq), 0);
+    assert_eq!(times_told(&app.take_events(), seq), 0);
+}
+
+#[tokio::test]
+async fn test_app_kept_effect_found_applied_tells_the_message_once() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let (seq, _) = w.note(app.app_id(), "note");
+    w.dispatch
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    assert!(app.receive_known(None).await.is_err());
+    let mut events = app.take_events();
+    for _ in 0..2 {
+        events.extend(app.receive_known(None).await.unwrap().events);
+        events.extend(app.take_events());
+    }
+    assert!(app.state.pending_effect.is_none());
+    assert_eq!(times_told(&events, seq), 1, "{events:?}");
+    assert_eq!(w.effects(), 1);
 }

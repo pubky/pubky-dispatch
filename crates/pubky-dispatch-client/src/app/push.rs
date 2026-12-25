@@ -589,13 +589,11 @@ impl App {
                 }
                 None => (None, None),
             };
+            let guard = self.guard_step();
             let result = self
                 .push_flow(relay, relay_url, device_token, replaces, prior)
                 .await;
-            if result.is_err() {
-                self.reload = true;
-            }
-            result
+            guard.finish(self, result)
         })
         .await
     }
@@ -628,6 +626,7 @@ impl App {
             let Some(replaces) = held.replacing.or(held.push_key) else {
                 return Err(Refusal::NotNow("no push key to replace".into()).into());
             };
+            let guard = self.guard_step();
             let result = self
                 .push_flow(
                     relay,
@@ -637,10 +636,7 @@ impl App {
                     None,
                 )
                 .await;
-            if result.is_err() {
-                self.reload = true;
-            }
-            result
+            guard.finish(self, result)
         })
         .await
     }
@@ -674,14 +670,12 @@ impl App {
             } else {
                 None
             };
+            let guard = self.guard_step();
             let result = self
                 .push_flow(relay, &held.relay_url, &held.device_token, replaces, prior)
                 .await
                 .map(Some);
-            if result.is_err() {
-                self.reload = true;
-            }
-            result
+            guard.finish(self, result)
         })
         .await
     }
@@ -723,6 +717,7 @@ impl App {
             };
             self.check_own_key().await?;
             let service = self.state.meta.service_key;
+            let guard = self.guard_step();
             let result = async {
                 if record.service_key != service {
                     let had_key = record.push_key.is_some();
@@ -831,10 +826,7 @@ impl App {
                 Ok(())
             }
             .await;
-            if result.is_err() {
-                self.reload = true;
-            }
-            result
+            guard.finish(self, result)
         })
         .await
     }

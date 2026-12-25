@@ -6,7 +6,7 @@
 //! [`PeerAnswer`]. Two kinds of values make them:
 //!
 //! - **A read** ([`PeerAsk`]) is of a counterparty's `identity.json`, from its Homeserver or
-//!   its Dispatch (Dispatch spec 4.3), or of another file on its Homeserver.
+//!   its Dispatch (Dispatch spec 4.3), of its directory, or of another file on its Homeserver.
 //! - **A step** ([`StepAsk`]) goes on with work of the app: a sender's check, which reads the
 //!   sender's `identity.json`, or a counterparty's lane, which sends the messages queued for it
 //!   (`lane.rs`).
@@ -17,7 +17,8 @@
 //! counterparty from being asked again. Nothing of a request is stored.
 //!
 //! **Who is asked, and when.** An action on a counterparty's public app records asks for that
-//! counterparty ([`App::begin_identity_lookup`], [`App::ask_file`]). For the app's own work,
+//! counterparty ([`App::begin_identity_lookup`], [`App::ask_file`]), and so does a protocol
+//! that is to know its apps ([`App::ask_peer_directory`]). For the app's own work,
 //! [`App::work_due`] lists the counterparties with something to do, [`App::peer_step`] gives
 //! the ask for one and takes its answer, [`drive_peers`] does both for all of them. A lane is
 //! due once a call of the host asked to send. A sender is due once a read of the feed can't
@@ -27,7 +28,7 @@
 //! ([`ReceiveReport::page_kept`]). An answer that brings none does nothing: the next read that
 //! meets the entry notes its sender again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::ops::Bound;
 use std::pin::pin;
@@ -44,7 +45,7 @@ use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::IdentityDoc;
 
 use super::admission::observations::verified_row;
-use super::directory::{DispatchAnswer, HomeserverCopy};
+use super::directory::{AskedDirectory, DispatchAnswer, HomeserverCopy};
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
 use super::lane::{Lane, LaneAnswer, LaneRequest};
@@ -59,11 +60,12 @@ use crate::transport::BoxFuture;
 
 type SharedRead = Shared<BoxFuture<'static, PeerRead>>;
 
-/// A read from a counterparty's server ([`App::begin_identity_lookup`], [`App::ask_file`]):
-/// owned, `Send` and `'static`, so the app stays free for other calls while [`PeerAsk::ask`]
-/// waits for a server that doesn't answer. It holds the host's reader and whom to ask, and no
-/// secret. Dropping it changes nothing: the app asks again when the answer is still wanted. A
-/// clone is the same request.
+/// A read from a counterparty's server ([`App::begin_identity_lookup`],
+/// [`App::ask_peer_directory`], [`App::ask_file`]): owned, `Send` and `'static`, so the app
+/// stays free for other calls while [`PeerAsk::ask`] waits for a server that doesn't answer. It
+/// holds the host's reader and whom to ask. One of a directory, which the app signs, also holds
+/// its signing key, as the app does, and never shows it. Dropping it changes nothing: the app
+/// asks again when the answer is still wanted. A clone is the same request.
 #[derive(Clone)]
 pub struct PeerAsk {
     read: SharedRead,
@@ -116,9 +118,10 @@ impl PartialEq for PeerAsk {
 
 impl Eq for PeerAsk {}
 
-/// What a [`PeerAsk`] came to, for the app to take ([`App::continue_identity_lookup`]): a
-/// document verified with its identity's key, which still goes through the version floor and
-/// the equivocation check there, a file as it was served, or that it couldn't be read.
+/// What a [`PeerAsk`] came to, for the app to take ([`App::continue_identity_lookup`],
+/// [`App::take_peer_directory`]): a document or a directory verified with its identity's key,
+/// which still goes through the version floor and the equivocation check there, a file as it
+/// was served, or that it couldn't be read.
 pub struct PeerAnswer {
     pub(super) read: PeerRead,
     /// As in the [`PeerAsk`].
@@ -154,7 +157,19 @@ impl PeerAnswer {
     pub(super) fn identity(&self) -> Result<&IdentityRead, AppError> {
         match &self.read {
             PeerRead::Identity(read) => Ok(read),
-            _ => Err(Refusal::Usage("the answer is to another ask".into()).into()),
+            _ => Err(another_ask()),
+        }
+    }
+
+    /// The directory, for an ask of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Usage`] for the answer to another ask.
+    pub(super) fn directory(&self) -> Result<&AskedDirectory, AppError> {
+        match &self.read {
+            PeerRead::Directory(asked) => Ok(asked),
+            _ => Err(another_ask()),
         }
     }
 }
@@ -165,11 +180,16 @@ impl std::fmt::Debug for PeerAnswer {
     }
 }
 
+fn another_ask() -> AppError {
+    Refusal::Usage("the answer is to another ask".into()).into()
+}
+
 /// The answer to one request.
 #[derive(Clone)]
 pub(super) enum PeerRead {
     Identity(Box<IdentityRead>),
     Dispatch(DispatchAnswer),
+    Directory(Box<AskedDirectory>),
     File(FileRead),
 }
 
@@ -181,6 +201,9 @@ pub(super) enum Asked {
     /// The copy of it at the Dispatch with this address and service key, for this version of
     /// the document.
     Dispatch(String, [u8; 32], u64),
+    /// The directory there, under the same, asked for under this authority of the app
+    /// ([`App::authority`]).
+    Directory(String, [u8; 32], u64, [[u8; 32]; 2]),
     /// Another file on its Homeserver.
     File(String),
 }
@@ -194,6 +217,15 @@ struct OpenAsk {
     polled_ms: Arc<OnceLock<u64>>,
     /// It may have to end before a server that is only slow answers ([`IdentityRead::cut`]).
     is_short: bool,
+}
+
+/// A read of a directory that is out.
+struct OpenDirectory {
+    of: [u8; 32],
+    mark: Weak<()>,
+    /// The newest version of that directory another answer showed since: one older than that isn't
+    /// kept.
+    shown: u64,
 }
 
 /// One read of a file on a counterparty's Homeserver ([`App::ask_file`]), as served: nothing
@@ -345,6 +377,9 @@ pub(super) struct PeerRequests {
     met: BTreeMap<u64, u64>,
     /// The last request of each kind made of each counterparty.
     open: HashMap<([u8; 32], Asked), OpenAsk>,
+    /// The reads of counterparties' directories that are out, as long as the app learnt nothing
+    /// else of that directory.
+    directory_reads: Vec<OpenDirectory>,
     /// Marks the requests this app value made.
     pub(super) load: Arc<()>,
     /// How each counterparty's last read ended, for as long as its copy counts, or a sender
@@ -486,6 +521,50 @@ impl WaitEnd {
 }
 
 impl PeerRequests {
+    /// `pubky`'s directory is asked for. Returns the mark of that read.
+    pub(super) fn directory_read(&mut self, pubky: &[u8; 32]) -> Arc<()> {
+        let mark = Arc::new(());
+        let reads = &mut self.directory_reads;
+        reads.retain(|read| read.mark.strong_count() > 0);
+        reads.push(OpenDirectory {
+            of: *pubky,
+            mark: Arc::downgrade(&mark),
+            shown: 0,
+        });
+        mark
+    }
+
+    /// Whether the directory at `version`, which the read `mark` stands for brought, is the newest
+    /// the app knows of: it learnt nothing else of that directory since the read was asked for,
+    /// and no answer showed a newer one.
+    pub(super) fn shows_newest(&self, mark: &Arc<()>, version: u64) -> bool {
+        let mut reads = self.directory_reads.iter();
+        reads.any(|read| {
+            std::ptr::eq(read.mark.as_ptr(), Arc::as_ptr(mark)) && version >= read.shown
+        })
+    }
+
+    /// An answer showed `pubky`'s directory at `version`.
+    pub(super) fn directory_shown(&mut self, pubky: &[u8; 32], version: u64) {
+        let reads = self.directory_reads.iter_mut();
+        for read in reads.filter(|read| read.of == *pubky) {
+            read.shown = read.shown.max(version);
+        }
+    }
+
+    /// The app learnt of `pubky`'s directory: what a read that is still out brings may be older,
+    /// whatever its version.
+    pub(super) fn directory_learnt(&mut self, pubky: &[u8; 32]) {
+        self.directory_reads.retain(|read| read.of != *pubky);
+        self.ask_directory_anew(pubky);
+    }
+
+    /// Share no request for `pubky`'s directory that is out with a later ask.
+    pub(super) fn ask_directory_anew(&mut self, pubky: &[u8; 32]) {
+        let open = &mut self.open;
+        open.retain(|(of, asked), _| of != pubky || !matches!(asked, Asked::Directory(..)));
+    }
+
     /// The entry at `seq` is met on the feed for the first time.
     pub(super) fn entry_met(&mut self, seq: u64) {
         self.met.insert(seq, self.reads);
@@ -752,10 +831,9 @@ impl std::fmt::Debug for PeerTurn {
 }
 
 impl PeerTurn {
-    /// Take the answers that came, and give what to ask next. No work is begun twice in a
-    /// turn, so it ends whatever its steps leave due: that waits for the next turn. That a
-    /// request's time runs only from its first poll ends the turn too, as none of those it gave
-    /// can be late yet.
+    /// Take the answers that came, and give what to ask next. Each step takes its work off the
+    /// list, for a request or for good, so the turn ends once none is left to begin. A request's
+    /// time runs only from its first poll, so none of those the turn gave can be late yet.
     ///
     /// # Errors
     ///
@@ -766,12 +844,10 @@ impl PeerTurn {
             let next = app.peer_step(&work, Some(answer)).await?;
             asks.extend(next.map(|ask| (work, ask)));
         }
-        // Some need no request any more and leave their places to others: each step takes its
-        // work off the list, for a request or for good.
-        let mut begun = HashSet::new();
+        // Some need no request any more and leave their places to others.
         loop {
             let mut due = app.work_due();
-            due.retain(|work| self.part.takes(work) && begun.insert((work.kind, work.contact)));
+            due.retain(|work| self.part.takes(work));
             if due.is_empty() {
                 return Ok(asks);
             }
@@ -902,10 +978,13 @@ impl App {
     }
 
     /// Share no request for `pubky`'s `identity.json` that began before now, at its Homeserver
-    /// or its Dispatch, with a later ask. Those who hold one still get its answer.
+    /// or its Dispatch, with a later ask. Those who hold one still get its answer. The
+    /// request for another file stays shared, and so does the one for the directory, which is
+    /// asked for under the version of the document held.
     pub(super) fn ask_identity_anew(&mut self, pubky: &[u8; 32]) {
         let open = &mut self.peer_requests.open;
-        open.retain(|(of, asked), _| of != pubky || matches!(asked, Asked::File(_)));
+        let other = |asked: &Asked| matches!(asked, Asked::File(_) | Asked::Directory(..));
+        open.retain(|(of, asked), _| of != pubky || other(asked));
     }
 
     /// The request for `asked` of `pubky`: the one under way, or else `request`, a new one.
@@ -1240,7 +1319,7 @@ impl App {
     /// has one held on the feed or stored locally. Nothing after a call that failed: the
     /// entries it took out in memory alone are there again once the state is loaded.
     pub(super) fn forget_unawaited(&mut self) {
-        if self.reload {
+        if self.needs_reload() {
             return;
         }
         let now = self.now();

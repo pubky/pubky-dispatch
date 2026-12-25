@@ -4,6 +4,7 @@ use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ident::{NamingKey, Policy, collection_id};
 use pubky_dispatch_core::ops::RecordPut;
 use pubky_dispatch_core::records::AppCert;
+use pubky_dispatch_core::scopes::split;
 use serde::{Deserialize, Serialize};
 
 use super::{App, AppError, Refusal};
@@ -137,6 +138,17 @@ impl Collection {
     /// As [`Collection::sub_scope_policy`].
     pub fn sub_scope(&self, sub: &str) -> Result<Collection, AppError> {
         Ok(Collection::new(&self.name, self.sub_scope_policy(sub)?))
+    }
+
+    /// The collection of those of its records whose read scope is `scope`: this one, or that of a
+    /// sub-scope.
+    pub(crate) fn at_scope(&self, scope: &str) -> Option<Collection> {
+        if self.policy.read_scope == scope {
+            return Some(self.clone());
+        }
+        let (name, sub) = split(scope)?;
+        let sub = sub.filter(|_| name == self.policy.read_scope)?;
+        self.sub_scope(sub).ok()
     }
 
     /// Which member of the family `policy` is: `Some(None)` for the fixed policy,

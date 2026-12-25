@@ -5,13 +5,17 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
 use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::records::DAY_MS;
+use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Map, json};
 
 use super::feed_wait::{Setup, received};
 use super::peers::{Sender, drive};
-use super::shared_flows::{items, value};
+use super::shared_flows::{items, list_renewal, value};
 use super::*;
-use crate::app::{OutgoingMessage, RecordTarget, WaitingCall, WaitingCalls, Woken};
+use crate::app::{
+    AppEvent, OpBatch, OutgoingMessage, RecordTarget, WaitingCall, WaitingCalls, Woken,
+};
 use crate::error::TransportError;
 use crate::testing::DISPATCH_ORIGIN;
 use crate::transport::{BoxFuture, Request, Response, Transport};
@@ -280,4 +284,135 @@ async fn test_receive_until_called_judges_a_sender_who_answers_between_two_reads
     }
     assert_eq!(handed(&s), [&notes[..], &[strange]].concat());
     assert!(app.cursor().seq >= notes[3]);
+}
+
+/// An app with one scope more than [`joined`]'s, whose rotation is due once a day has passed.
+async fn joined_with_a_scope_to_lose(s: &Setup) -> App {
+    let app = AppSpec::new(&["sample-a", "sample-c"]).with_permissions(&Permission::ALL);
+    let request = s.w.signer.approve(&app_keys("wallet"), &app).unwrap();
+    let env = s.w.signer.env_with(
+        Arc::new(MemoryStore::new()),
+        Arc::clone(&s.router) as Arc<dyn Transport>,
+    );
+    let mut app = App::join(env, s.protocol.clone(), World::config(), request)
+        .await
+        .unwrap();
+    s.note(app.app_id());
+    app.receive_and_look_up(None).await.unwrap();
+    s.w.clock.advance_ms(DAY_MS);
+    app
+}
+
+/// The signer renews the app's certificate without the scope to lose, in the feed after
+/// everything sent so far.
+fn reduce(s: &Setup, app: &App) -> [u8; 32] {
+    let left = AppSpec::new(&["sample-a"]).with_permissions(&Permission::ALL);
+    let renewed = issue_cert(&s.w.alice, &app_keys("wallet"), &left, s.w.clock.now_ms()).unwrap();
+    s.w.dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: app.app_id(),
+            cert: renewed.signed().clone(),
+        })
+        .unwrap();
+    s.w.next_doc(|body| list_renewal(body, app.cert(), &renewed, None));
+    renewed.hash()
+}
+
+fn rotated(events: &[AppEvent]) -> Vec<u64> {
+    let keys = events.iter().filter_map(|event| match event {
+        AppEvent::Rotated { n } => Some(*n),
+        _ => None,
+    });
+    keys.collect()
+}
+
+#[tokio::test]
+async fn test_receive_cut_short_puts_no_receive_key_before_an_unread_reduction() {
+    // The rotation is due, and behind the messages the feed holds the app's certificate with a
+    // scope less: until the app's record carries it, the Dispatch refuses a new key (Dispatch
+    // wire 6.2). A read that a call or its time limit cuts before that puts none, and the read
+    // that gets there does.
+    for by_a_call in [true, false] {
+        let s = Setup::new(false);
+        let mut app = joined_with_a_scope_to_lose(&s).await;
+        for _ in 0..2 {
+            s.note(app.app_id());
+        }
+        let renewed = reduce(&s, &app);
+        let calls = WaitingCalls::default();
+        let waiting = by_a_call.then(|| calls.add());
+        let budget = app.config.call_budget_ms;
+        if !by_a_call {
+            app.config.page_size = 1;
+            app.config.call_budget_ms = 0;
+        }
+
+        let cut = app.receive_until_called(&calls).await.unwrap();
+        assert!(cut.more, "{:?}", cut.events);
+        assert_ne!(app.cert().hash(), renewed);
+        assert_eq!(app.receive_key_numbers(), [0]);
+
+        drop(waiting);
+        app.config.call_budget_ms = budget;
+        let read = app.receive_until_called(&calls).await.unwrap();
+        assert!(!read.more, "{:?}", read.events);
+        assert_eq!(app.cert().hash(), renewed);
+        assert_eq!(rotated(&read.events), [1]);
+    }
+}
+
+#[tokio::test]
+async fn test_receive_until_called_rotates_at_the_feeds_end_while_calls_keep_coming() {
+    // A call waits at every read: the due rotation goes with the one that gets to the feed's
+    // end, once, and not before.
+    let s = Setup::new(false);
+    let mut app = joined_with_a_scope_to_lose(&s).await;
+    for _ in 0..3 {
+        s.note(app.app_id());
+    }
+    let calls = WaitingCalls::default();
+    let _waiting = calls.add();
+    let mut reads = 0;
+    loop {
+        reads += 1;
+        assert!(reads < 20, "the reads never end");
+        let report = app.receive_until_called(&calls).await.unwrap();
+        if !report.more {
+            assert_eq!(rotated(&report.events), [1]);
+            break;
+        }
+        assert!(rotated(&report.events).is_empty(), "{:?}", report.events);
+    }
+    assert!(reads > 1);
+}
+
+#[tokio::test]
+async fn test_receive_takes_a_reduction_and_rotates_though_more_is_left() {
+    // The read that takes the certificate with a scope less rotates at once, though a call cuts
+    // it before the items behind: senders have no key of the app's until then (Dispatch spec
+    // 3.6).
+    let s = Setup::new(false);
+    let mut phone = s.join("phone").await;
+    let mut app = joined_with_a_scope_to_lose(&s).await;
+    let renewed = reduce(&s, &app);
+    for n in 0..4u8 {
+        let grant = OpKind::AllowPut {
+            pubky: [n + 10; 32],
+            reason: PeerReason::Reply,
+        };
+        phone.submit_batch(OpBatch::new().op(grant)).await.unwrap();
+    }
+    let calls = WaitingCalls::default();
+    let _waiting = calls.add();
+    let mut reads = 0;
+    let report = loop {
+        reads += 1;
+        assert!(reads < 20, "the certificate is never taken");
+        let report = app.receive_until_called(&calls).await.unwrap();
+        if app.cert().hash() == renewed {
+            break report;
+        }
+    };
+    assert!(report.more, "{:?}", report.events);
+    assert_eq!(rotated(&report.events), [1]);
 }

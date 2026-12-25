@@ -10,10 +10,13 @@
 //! A turn reads the store again, and what it finds missing there decides the next request.
 //! Nothing learned before the request counts any more, so a message withdrawn, held or
 //! replaced meanwhile isn't sent. Nor does a refusal of a request made under what has changed
-//! since: what it was for is asked anew ([`Called`]). A turn asks the counterparty's servers
-//! for everything first and the own Dispatch after that, so one that runs again repeats no
-//! request to the own Dispatch. What a try keeps from one turn to the next is in its
-//! [`Trying`], which goes along with the request.
+//! since: what it was for is asked anew ([`Called`]). What a try keeps from one turn to the
+//! next is in its [`Trying`], which goes along with the request.
+//!
+//! The reply grant of a first message goes to the own Dispatch before the counterparty's
+//! servers are asked anything, so it waits for none of their answers, and the turns after it
+//! find it held. For everything else a turn asks the counterparty's servers first and the own
+//! Dispatch after that, so one that runs again repeats no request to the own Dispatch.
 //!
 //! A message a call sends by itself goes next in its counterparty's lane, before those of a
 //! flush, which may be hundreds after a restore. The lane stops for a moment after it, so the
@@ -155,12 +158,17 @@ pub(super) enum Came {
 impl Came {
     /// Whether the answer shows what stays true at that Dispatch whatever changed since the
     /// request went: that the inbox accepted the message, or which own `identity.json` the
-    /// Dispatch holds, which may be another one signed at the same version.
+    /// Dispatch holds, which may be another one signed at the same version. That it gave no
+    /// answer at all does too.
     fn shows_by_itself(&self) -> bool {
+        let unanswered = |error| matches!(error, Some(&ClientError::Transport(_)));
         match self {
-            Self::HandedOver(handed) => handed.shows_own(),
-            Self::Appended(result) => result.is_ok(),
-            Self::Directory(_) | Self::Corrected(_) => false,
+            Self::HandedOver(handed) => {
+                handed.shows_own() || unanswered(handed.result.as_ref().err())
+            }
+            Self::Directory(read) => unanswered(read.result.as_ref().err()),
+            Self::Appended(result) => result.as_ref().map_or_else(no_answer, |_| true),
+            Self::Corrected(_) => false,
         }
     }
 }
@@ -190,7 +198,7 @@ pub(super) struct Lane {
     /// message.
     pub(super) silent: Option<String>,
     /// Its `identity.json` was read again after an answer that puts the copy held in doubt, or
-    /// its directory after one that isn't of that copy: once a lane.
+    /// its directory after one that isn't of that copy or wasn't kept: once a lane.
     pub(super) reread: bool,
 }
 
@@ -416,8 +424,8 @@ impl Lanes {
         self.due.get(to).is_some_and(|due| due.identity)
     }
 
-    /// `to`'s Dispatch answered to the own `identity.json`, the request failed, or there is none
-    /// to make: it is asked once.
+    /// `to`'s Dispatch answered to the own `identity.json`, or the request failed: it is asked
+    /// once.
     fn identity_answered(&mut self, to: &[u8; 32]) {
         if let Some(due) = self.due.get_mut(to) {
             due.identity = false;
@@ -645,8 +653,9 @@ impl App {
     /// acts by the same document and certificate. Once any of it changed, a refusal says nothing
     /// about the message as it would go now: nothing of it is taken, and the lane asks anew for
     /// what it still needs. Only what an answer from the Dispatch still named shows by itself
-    /// counts then too ([`Came::shows_by_itself`]). An append whose answer doesn't count may
-    /// have been accepted.
+    /// counts then too ([`Came::shows_by_itself`]), and the counterparty's own document in a
+    /// directory ([`App::see_identity_alone`]). An append whose answer doesn't count may have
+    /// been accepted.
     ///
     /// # Errors
     ///
@@ -657,12 +666,17 @@ impl App {
             authority,
             came,
         } = called;
-        let counts = self.is_at(&lane.to, &at).await?
-            && (came.shows_by_itself()
-                || authority == self.authority() && !self.has_equivocated(&lane.to).await?);
+        let counts = if came.shows_by_itself() {
+            self.is_at(&lane.to, &at).await?
+        } else {
+            self.still_stands(&lane.to, &at, &authority).await?
+        };
         if !counts {
             if let (Came::Appended(_), Some(trying)) = (&came, &mut lane.trying) {
                 trying.answer_lost();
+            }
+            if let Came::Directory(read) = &came {
+                self.see_identity_alone(&lane.to, read).await?;
             }
             return Ok(());
         }
@@ -677,7 +691,7 @@ impl App {
             Came::Directory(read) => {
                 let directory = self.take_directory_read(&lane.to, *read).await?;
                 if let Some(trying) = &mut lane.trying {
-                    trying.directory = Some(Box::new(directory));
+                    trying.directory_came(directory);
                 }
             }
             Came::Appended(result) => {
@@ -688,6 +702,20 @@ impl App {
             Came::Corrected(corrected) => lane.corrected = Some(corrected),
         }
         Ok(())
+    }
+
+    /// Whether what a request to `to`'s Dispatch was made under still stands: `to`'s document
+    /// names that Dispatch, `to` wasn't seen equivocating (Dispatch spec 4.3), and the app acts
+    /// by the same document and certificate.
+    pub(super) async fn still_stands(
+        &self,
+        to: &[u8; 32],
+        at: &Address,
+        authority: &[[u8; 32]; 2],
+    ) -> Result<bool, AppError> {
+        Ok(*authority == self.authority()
+            && self.is_at(to, at).await?
+            && !self.has_equivocated(to).await?)
     }
 
     /// The copy of `to`'s `identity.json` its lane goes by: the one held while it is fresh, or
@@ -775,20 +803,13 @@ impl App {
     }
 
     /// The delivery of the own `identity.json` that `lane` still owes once its messages went. It
-    /// is due until its answer is taken, so a request the host drops is made again; when there
-    /// is none to make, the next message to the counterparty brings it.
+    /// is due until its answer is taken, so a request the host drops is made again. When there is
+    /// none to make the lane ends, and the next message to the counterparty brings it.
     async fn hand_over_owed(&mut self, lane: &mut Lane) -> Result<Step, AppError> {
-        if !self.lanes.owes_identity(&lane.to) {
+        if !self.lanes.owes_identity(&lane.to) || lane.silent.is_some() {
             return Ok(Step::Over);
         }
-        let step = match lane.silent {
-            None => self.ask_owed(lane).await,
-            Some(_) => Ok(Step::Over),
-        };
-        if matches!(step, Ok(Step::Over) | Err(_)) {
-            self.lanes.identity_answered(&lane.to);
-        }
-        step
+        self.ask_owed(lane).await
     }
 
     async fn ask_owed(&mut self, lane: &mut Lane) -> Result<Step, AppError> {

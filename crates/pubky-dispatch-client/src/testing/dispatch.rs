@@ -456,8 +456,8 @@ pub(crate) struct Inner {
     /// kept peers and deny entries an upload adds up to (Dispatch wire 9.2): the wire's defaults
     /// unless a test sets them.
     pub(crate) uploads_per_app_per_hour: u32,
-    pub(crate) max_kept_peers: u64,
-    pub(crate) max_reply_peers: u64,
+    /// The per-kind limits and the storage quota of a batch's operations (Dispatch wire 9.3).
+    pub(crate) ops_limits: pubky_dispatch_core::ops::Limits,
     /// The uploads each app made in the hour of the Dispatch's clock: the hour and the count.
     upload_counts: BTreeMap<[u8; 16], (u64, u32)>,
     /// The `directory_version`: it moves whenever the directory changes.
@@ -508,14 +508,6 @@ pub(crate) struct Inner {
 }
 
 impl Inner {
-    fn admission_limits(&self) -> pubky_dispatch_core::ops::Limits {
-        pubky_dispatch_core::ops::Limits {
-            max_kept_peers: self.max_kept_peers,
-            max_reply_peers: self.max_reply_peers,
-            ..Default::default()
-        }
-    }
-
     fn fresh(
         identity: IdentityKey,
         service: SigningKey,
@@ -584,8 +576,7 @@ impl Inner {
             open_admission: false,
             admission_staged: false,
             uploads_per_app_per_hour: 60,
-            max_kept_peers: 100_000,
-            max_reply_peers: 100_000,
+            ops_limits: pubky_dispatch_core::ops::Limits::default(),
             upload_counts: BTreeMap::new(),
             directory_version: 0,
             origin: DISPATCH_ORIGIN.to_owned(),
@@ -1840,6 +1831,13 @@ impl ScriptedDispatch {
     /// lagging (Dispatch wire 7.4.4). The Dispatch refuses no append for it.
     pub fn set_inbox_quota(&self, quota_bytes: u64) {
         self.lock().enroll_limits.quota_bytes = quota_bytes;
+    }
+
+    /// Set the per-kind limits and the storage quota of a batch's operations (Dispatch wire
+    /// 9.2, 9.3), the core's defaults unless set. What the account holds past a lowered limit
+    /// stays.
+    pub fn set_ops_limits(&self, limits: pubky_dispatch_core::ops::Limits) {
+        self.lock().ops_limits = limits;
     }
 
     /// Set `uploads_per_app_per_hour` (Dispatch wire 9.2): the recovery uploads the Dispatch
@@ -3374,7 +3372,7 @@ impl Inner {
         self.shared.merge_upload(
             &checked,
             upload.lists.as_ref(),
-            self.max_kept_peers,
+            &self.ops_limits,
             pubky_dispatch_core::ops::Position {
                 generation: self.tip.generation,
                 seq,

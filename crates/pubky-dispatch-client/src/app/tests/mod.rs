@@ -6,6 +6,7 @@ mod awaiting_key;
 mod claim_evidence;
 mod claim_list;
 mod consumed;
+mod evidence_pages;
 mod feed_wait;
 mod flows;
 mod forget;

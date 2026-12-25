@@ -25,7 +25,7 @@ use super::{Signer, SignerEnv, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
 use crate::key::IdentityKeyring;
-use crate::state::{self, Flow, SignerState};
+use crate::state::{self, Flow};
 
 /// The host's word that the user's own action started this: they restored the app or signed in
 /// to the identity in it, its records there no longer read or verify or are behind, or they
@@ -120,7 +120,9 @@ impl Signer {
     /// - a take-over received from another signer that has won, [`Refusal::FlowInProgress`]:
     ///   [`Signer::resume_take_over`], with the signer closed;
     /// - a first setup not finished, [`Refusal::FlowInProgress`]: [`Signer::resume`], or
-    ///   [`Signer::create`] where its records don't read or verify, which says how to go on.
+    ///   [`Signer::create`] at another service or where its records don't read or verify, which
+    ///   says how to go on. Where the Homeserver shows that the identity was set up meanwhile,
+    ///   this call goes on over it.
     ///
     /// A take-over that hasn't won doesn't hold this call back, since it may have lost the
     /// one-time key it needs ([`crate::HandoverKeyVault`]): it goes once this install signs, and
@@ -188,11 +190,15 @@ impl Signer {
         let usable = Stored::read(&store, &identity).await? == Stored::Usable;
         let (mut signer, first) = if usable {
             let mut signer = Self::open_owned(env, keyring, store).await?;
+            // A first setup is left to its own calls, unless the identity was set up meanwhile, by
+            // another install or by this one before these records were put back: then there is
+            // something to restore.
+            signer.hold_where_set_up_elsewhere().await?;
             signer.check_no_other_operation()?;
             let first = Box::pin(signer.go_on_or_restore(own)).await;
             (signer, first)
         } else {
-            let mut signer = Self::restore_target(env, keyring, store)?;
+            let mut signer = Self::restore_target(env, keyring, store).await?;
             let first = Box::pin(signer.restore_or_recover(own)).await;
             (signer, first)
         };
@@ -250,7 +256,8 @@ impl Signer {
 
     /// Refuse records that hold an operation only its own calls continue or end, as a restore
     /// in place refuses them ([`check_local_restore`]): an erasure, a hand-over in either
-    /// direction, or a first enrollment not answered yet. Every other flow is a restore's, a
+    /// direction, or a first enrollment not answered yet and not held
+    /// ([`Signer::hold_where_set_up_elsewhere`]). Every other flow is a restore's, a
     /// recovery's, or a version this install signed, which these calls finish.
     fn check_no_other_operation(&self) -> Result<()> {
         let other = matches!(
@@ -340,7 +347,7 @@ impl Signer {
         let (fresh, replaced) = (stored != Stored::Usable, stored == Stored::Replaced);
         if fresh {
             // Also after a refused recovery deleted the records made for it.
-            self.state = SignerState::new(identity, random_bytes()?);
+            self.state = state::fresh(&self.store, identity, random_bytes()?).await?;
             self.flow = None;
             self.unsure = false;
         }

@@ -796,7 +796,7 @@ impl Signer {
                 None => Err(Refusal::AlreadySetUp.into()),
             };
         }
-        let mut signer = Self::restore_target(env, keyring, store)?;
+        let mut signer = Self::restore_target(env, keyring, store).await?;
         let asked = key.as_ref().and_then(KeyRecoveryConfirmed::asked);
         match (
             signer
@@ -875,7 +875,7 @@ impl Signer {
             }
             (local, _) => local?,
         };
-        let mut signer = Self::restore_target(env, keyring, store)?;
+        let mut signer = Self::restore_target(env, keyring, store).await?;
         if signer.repair_signed_step(&mut local, None).await? {
             return Ok(signer);
         }
@@ -1114,18 +1114,20 @@ impl Signer {
         state.check_stored_copies()
     }
 
-    pub(super) fn restore_target(
+    /// A signer with new records for the identity ([`state::fresh`]), over a store that holds
+    /// none, or records the caller replaces. Nothing is written.
+    pub(super) async fn restore_target(
         env: SignerEnv,
         keyring: IdentityKeyring,
         store: OwnedStoreHandle,
     ) -> Result<Self> {
         let identity = keyring.public_key();
-        let install = random_bytes()?;
+        let state = state::fresh(&store, identity, random_bytes()?).await?;
         Ok(Self {
             store,
             env,
             keyring,
-            state: SignerState::new(identity, install),
+            state,
             flow: None,
             unsure: false,
             restores_next: false,
@@ -1155,7 +1157,8 @@ impl Signer {
     /// # Errors
     ///
     /// [`Refusal::Erased`] once the account is erased; [`Refusal::FlowInProgress`] while a
-    /// flow is in progress; [`Refusal::HandingOver`] or
+    /// flow is in progress, a first setup included unless the Homeserver shows the identity set
+    /// up elsewhere (Dispatch account binding 3); [`Refusal::HandingOver`] or
     /// [`Refusal::TakingOver`] while a hand-over is in progress, which the abort or the
     /// take-over ends; [`Refusal::NoBackup`] when the
     /// Homeserver holds none; [`Refusal::UnreadableBackup`] for one that doesn't open or
@@ -1183,6 +1186,7 @@ impl Signer {
         if let (Some(key), Some(Flow::KeyRecover { .. })) = (&key, &self.flow) {
             return Box::pin(self.restore_or_key_recovery(key.clone(), None)).await;
         }
+        self.hold_where_set_up_elsewhere().await?;
         check_local_restore(&self.state, self.flow_blocks_restore())?;
         let local = RestoreLocal::intact(self.state.clone())?;
         let asked = key.as_ref().and_then(KeyRecoveryConfirmed::asked);

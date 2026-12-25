@@ -7,13 +7,18 @@
 //! ([`App::flush_outbox`]), in the counterparty's lane (`lane.rs`). Every step commits before
 //! the next one acts on the network:
 //!
-//! 1. **The own `identity.json`** goes to the counterparty's Dispatch before the first append
+//! 1. **The reply grant** (`allow.put`, kept under `opq/` until answered, Dispatch spec 7) is
+//!    written at the first try, before anything is asked of the counterparty's servers: they may
+//!    give no answer, or refuse the app for as long as the counterparty doesn't admit it, and
+//!    with the grant the counterparty can write meanwhile. Until the envelope goes, each step
+//!    writes it again if it was removed since.
+//! 2. **The own `identity.json`** goes to the counterparty's Dispatch before the first append
 //!    there (Dispatch spec 6.1), and its directory is read (Dispatch spec 8.1).
-//! 2. **The reply grant** (`allow.put`, kept under `opq/` until answered, Dispatch spec
-//!    7) is written before the message is sent.
 //! 3. **Sealing**: the signed plaintext is sealed to every recipient app the directory gives
-//!    (Dispatch spec 8.1), and the envelope is committed with the `apps_version` it was sealed
-//!    for before it is sent. Immediately before the first transport append, `envelope_sent`
+//!    (Dispatch spec 8.1). Right before the append the envelope is committed with the
+//!    `apps_version` it was sealed for, so one that a hold stops earlier is never kept: the next
+//!    try seals anew, for the apps the recipient has then, also where the outbox holds one that
+//!    was never sent. With the first, `envelope_sent`
 //!    and a replay deadline (`SENT_RETENTION_MS` less `CLOCK_TOLERANCE_MS` from the device
 //!    clock then, unless the item already carries one from a restore, [`App::queue_stored`],
 //!    or a re-send) commit together; a message never yet tried has no replay deadline. Every
@@ -130,7 +135,7 @@ fn is_within(now: u64, from: u64, span: u64) -> bool {
 }
 
 /// How many times one delivery seals again after `409 stale_key` before it waits for the
-/// next flush.
+/// next flush, which reads the directory before it seals.
 const RESEALS: usize = 2;
 
 const OUT_PREFIX: &str = "out/";
@@ -1020,8 +1025,9 @@ pub enum UndeliverableReason {
     /// it was answered so presents the code no more: later tries go by ordinary admission
     /// (Dispatch spec 11).
     NotAdmitted,
-    /// `403 not_current`: the sender's own certificate isn't current, until a renewal makes
-    /// it current again (Dispatch wire 3.8). Nothing about the recipient.
+    /// `403 not_current` or `403 cert_expired`: the sender's own certificate isn't current or
+    /// has expired, until a renewal makes it current again (Dispatch wire 3.8). Nothing about
+    /// the recipient.
     NotCurrent,
     /// A refusal, a `4xx`, whose code this client doesn't know, as a later service may give
     /// one (Dispatch wire 7.6): an update of the app may know it. The text of
@@ -1043,8 +1049,8 @@ pub struct OutboxDelivery {
     /// The host or its protocol holds it back now, so a try would send nothing.
     pub waits: bool,
     /// The recipient's servers gave no answer the message could go by in the last try: they
-    /// can't be reached, the app itself was offline, or its directory named a newer
-    /// `identity.json` at each read.
+    /// can't be reached, the app itself was offline, or each read of its directory was out of
+    /// date when it came, as one that names a newer `identity.json`.
     pub unreached: bool,
 }
 
@@ -1070,7 +1076,7 @@ pub struct OutboxReport {
     pub unknown: Vec<String>,
 }
 
-/// The envelope sealed for one try, and where.
+/// An envelope, and where it goes.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct Sealed {
     envelope: pubky_dispatch_core::envelope::SealedEnvelope,
@@ -1092,8 +1098,11 @@ pub(crate) struct OutboxItem {
     plaintext: Vec<u8>,
     notify: bool,
     invite_code: Option<String>,
-    /// The reply grant is owed.
+    /// The reply grant is still to be settled: until the envelope goes, each try writes one if it
+    /// is owed ([`App::write_owed_grant`]).
     grant_reply: bool,
+    /// The envelope a request may have carried, which every retry sends again (Dispatch wire
+    /// 7.4.3).
     sealed: Option<Sealed>,
     /// Refused for good: why, without content, and when, app clock. It is forgotten after
     /// the retention of sent messages.
@@ -1421,11 +1430,17 @@ impl SentStored {
             .is_some_and(|message| message.kind == self.kind && message.msg_id == self.msg_id)
     }
 
-    /// The re-sends' acceptance times, ascending.
-    fn resent_ascending(&self) -> Vec<u64> {
-        let mut times = self.resent.clone();
-        times.sort_unstable();
-        times
+    /// What the app tells of a kept message.
+    fn into_message(mut self) -> Result<SentMessage, AppError> {
+        self.resent.sort_unstable();
+        Ok(SentMessage {
+            to: self.to,
+            kind: self.kind,
+            msg_id: self.msg_id,
+            plaintext: MessagePlaintext::decode(&self.plaintext).map_err(|_| store_corrupt())?,
+            accepted_at_ms: self.first_ms,
+            resent_at_ms: self.resent,
+        })
     }
 }
 
@@ -1513,7 +1528,9 @@ pub(super) struct Trying {
     /// Whether that version went there.
     own_identity: OwnIdentity,
     /// The directory read for the next seal, until it is used.
-    pub(super) directory: Option<Box<CachedDirectory>>,
+    directory: Option<Box<CachedDirectory>>,
+    /// The directory was read, but it was out of date when it came, and no other is held.
+    unkept: bool,
     /// The times the message was sealed again after `409 stale_key`.
     resealed: usize,
     /// What waits for the recipient's `identity.json` to be read again.
@@ -1554,6 +1571,7 @@ impl Trying {
             at: None,
             own_identity: OwnIdentity::IfOlder,
             directory: None,
+            unkept: false,
             resealed: 0,
             reread: None,
             unreached: false,
@@ -1569,6 +1587,13 @@ impl Trying {
     /// or an append of this try may have been accepted (Dispatch spec 11).
     fn by_deadline(&self) -> bool {
         !self.sets_deadline || self.maybe_accepted
+    }
+
+    /// The recipient's directory was read. `directory` is the one to send by, `None` when it is to
+    /// be read again ([`App::take_directory_read`]).
+    pub(super) fn directory_came(&mut self, directory: Option<CachedDirectory>) {
+        self.unkept = directory.is_none();
+        self.directory = directory.map(Box::new);
     }
 
     /// The recipient's Dispatch answered to the own `identity.json`.
@@ -2359,13 +2384,54 @@ impl App {
         protocol: &str,
         msg_id: &str,
     ) -> Result<bool, AppError> {
+        self.withdraw_one(protocol, msg_id, |_| true).await
+    }
+
+    /// Give up the message `msg_id` as [`App::withdraw_message`] does, but only one this store
+    /// never sent: one whose give-up is told as [`AppEvent::MessageUndelivered`] with
+    /// `resend: false`, as this one is (Dispatch spec 11). It is for a message something newer
+    /// took the place of. `false`, changing nothing, also for a message being sent, one tried
+    /// without an answer, one a restore put back, one queued again from its stored plaintext,
+    /// and a re-send: each keeps its delivery.
+    ///
+    /// Another installation restored from this store's backup can have sent the message
+    /// meanwhile, which this one learns only at its next read or registration (Dispatch spec
+    /// 3.6). So a newer message must be right for a recipient that has the old one too.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::withdraw_message`].
+    pub async fn withdraw_unsent_message(
+        &mut self,
+        protocol: &str,
+        msg_id: &str,
+    ) -> Result<bool, AppError> {
+        self.withdraw_one(protocol, msg_id, |item| {
+            matches!(
+                item.give_up_duty(),
+                Duty::MessageUndelivered { resend: false, .. }
+            )
+        })
+        .await
+    }
+
+    /// Give up the message `msg_id` of the protocol `protocol` if `takes` says so of its
+    /// record, as [`App::withdraw_message`] says.
+    async fn withdraw_one(
+        &mut self,
+        protocol: &str,
+        msg_id: &str,
+        takes: fn(&OutboxItem) -> bool,
+    ) -> Result<bool, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             if self.owned_owed(protocol, msg_id).await?.is_none() {
                 return Ok(false);
             }
-            let withdrawn = self.withdraw_where(|item| item.msg_id == msg_id).await?;
+            let withdrawn = self
+                .withdraw_where(|item| item.msg_id == msg_id && takes(item))
+                .await?;
             Ok(!withdrawn.is_empty())
         })
         .await
@@ -2947,9 +3013,7 @@ impl App {
     ) -> Result<(), AppError> {
         let mut again = Vec::new();
         for (msg_id, sent) in self.reader().scan::<SentStored>(SENT_PREFIX).await? {
-            if msg_id != sent.msg_id || !sent.is_own(&self.state.meta, &self.state.cert) {
-                return Err(store_corrupt());
-            }
+            self.check_sent(&msg_id, &sent)?;
             let last = sent
                 .resent
                 .iter()
@@ -3025,6 +3089,29 @@ impl App {
         self.kept_delivery(msg_id).await
     }
 
+    /// Refuse a kept message that isn't this app's own of `msg_id`.
+    fn check_sent(&self, msg_id: &str, sent: &SentStored) -> Result<(), AppError> {
+        if msg_id != sent.msg_id || !sent.is_own(&self.state.meta, &self.state.cert) {
+            return Err(store_corrupt());
+        }
+        Ok(())
+    }
+
+    /// The signed plaintext and acceptance times kept for `msg_id` (Dispatch spec 11),
+    /// or `None` if no sent copy is kept. [`App::delivery`] gives the current status:
+    /// while a re-send is queued, this still gives the earlier acceptances.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a kept message that doesn't read.
+    pub async fn sent_message(&self, msg_id: &str) -> Result<Option<SentMessage>, AppError> {
+        let Some(sent) = self.reader().get::<SentStored>(&sent_key(msg_id)).await? else {
+            return Ok(None);
+        };
+        self.check_sent(msg_id, &sent)?;
+        sent.into_message().map(Some)
+    }
+
     /// The messages sent to `pubky` that its inbox accepted within `[from_ms, until_ms]`,
     /// first acceptances and re-sends, for the protocol's answer to a re-send request
     /// (Dispatch spec 11). Each carries every acceptance time the app kept
@@ -3041,22 +3128,12 @@ impl App {
     ) -> Result<Vec<SentMessage>, AppError> {
         let mut out = Vec::new();
         for (msg_id, sent) in self.reader().scan::<SentStored>(SENT_PREFIX).await? {
-            if msg_id != sent.msg_id || !sent.is_own(&self.state.meta, &self.state.cert) {
-                return Err(store_corrupt());
-            }
+            self.check_sent(&msg_id, &sent)?;
             let within = std::iter::once(sent.first_ms)
                 .chain(sent.resent.iter().copied())
                 .any(|at| at >= from_ms && at <= until_ms);
             if sent.to == *pubky && within {
-                out.push(SentMessage {
-                    to: sent.to,
-                    kind: sent.kind.clone(),
-                    msg_id: sent.msg_id.clone(),
-                    plaintext: MessagePlaintext::decode(&sent.plaintext)
-                        .map_err(|_| store_corrupt())?,
-                    accepted_at_ms: sent.first_ms,
-                    resent_at_ms: sent.resent_ascending(),
-                });
+                out.push(sent.into_message()?);
             }
         }
         Ok(out)
@@ -3077,13 +3154,14 @@ impl App {
     /// [`App::flush_outbox_apart`]. What it is already sending apart from the app goes with that,
     /// and is still queued when the call returns.
     ///
-    /// - A try reads the recipient's `identity.json` from its Homeserver, unless the copy held
-    ///   is at most 10 minutes old, delivers the own one if the recipient's Dispatch lacks it,
-    ///   and reads the directory. Then it reads the service time for the message's replay
-    ///   deadline, writes the reply grant it owes, and appends the envelope. Each request has
-    ///   its own deadline ([`crate::transport::HttpConfig`]), and is made again at most once
-    ///   after a verified timestamp correction. Before that the app checks whether the delivery
-    ///   is held.
+    /// - A try first writes the reply grant the message owes. Then it reads the recipient's
+    ///   `identity.json` from its Homeserver, unless the copy held is at most 10 minutes old,
+    ///   delivers the own one if the recipient's Dispatch lacks it, reads the directory and
+    ///   appends the envelope. Before the reply grant, and before the append, it reads the
+    ///   service time for the message's replay deadline, if it has one. Each request has its own
+    ///   deadline ([`crate::transport::HttpConfig`]), and is made again at most once after a
+    ///   verified timestamp correction. Before all that the app checks whether the delivery is
+    ///   held.
     /// - A server that gives no answer to a request every message to its account needs isn't
     ///   asked for it again in the call.
     /// - A held message ([`App::hold_queued`]) makes no request for its delivery, nor does one
@@ -3633,8 +3711,9 @@ impl App {
     /// written only with no batch kept from an earlier call ahead of it: otherwise the call
     /// fails with [`Refusal::NotNow`] and the item is tried again once they are answered.
     /// A kept batch's settlement may close the delivery's holds, so the entry is never kept
-    /// behind one, decided before that settlement ([`App::try_item`] sends one kept batch
-    /// first and reads the holds after it).
+    /// behind one, decided before that settlement ([`App::write_owed_grant`] sends one kept
+    /// batch first and reads the holds after it). Nor is it kept when it certainly wasn't
+    /// applied: the next try decides it anew, by the holds then.
     async fn grant_reply_if_owed(&mut self, pubky: &[u8; 32]) -> Result<(), AppError> {
         if !self.reply_grant_owed(pubky).await? {
             return Ok(());
@@ -3645,16 +3724,18 @@ impl App {
             )
             .into());
         }
-        self.submit_batch(OpBatch::new().op(OpKind::AllowPut {
+        let grant = OpBatch::new().op(OpKind::AllowPut {
             pubky: *pubky,
             reason: PeerReason::Reply,
-        }))
-        .await?;
-        Ok(())
+        });
+        match self.submit_batch(grant).await {
+            Ok(_) => Ok(()),
+            Err(error) => Err(self.forget_unapplied(error).await?),
+        }
     }
 
-    /// The next step of a delivery (module docs), by what the app holds now: first what it
-    /// needs of the recipient's servers, one request at a time, then the reply grant, the seal
+    /// The next step of a delivery (module docs), by what the app holds now: first the reply
+    /// grant, then what it needs of the recipient's servers, one request at a time, then the seal
     /// and the append.
     fn deliver<'a>(
         &'a mut self,
@@ -3673,6 +3754,9 @@ impl App {
         trying: &mut Trying,
         item: &mut OutboxItem,
     ) -> Result<Tried, AppError> {
+        if let Some(stopped) = self.write_owed_grant(item, trying.by_deadline()).await? {
+            return Ok(stopped);
+        }
         let to = item.to;
         let own = to == self.state.meta.identity;
         if own && let Some(why) = &self.lanes.own_silent {
@@ -3701,18 +3785,16 @@ impl App {
             }
             Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
         }
-        // The directory just read isn't of the copy held now, which it may have brought itself:
-        // it is read again, once a lane. A recipient that names a newer document at each read
-        // would keep the app reading, so its messages wait for the next flush.
-        if trying
-            .directory
-            .as_ref()
-            .is_some_and(|read| !read.is_under(&doc))
-        {
+        // The directory just read isn't of the copy held now, which it may have brought itself, or
+        // it was out of date already when it came: it is read again, once a lane. A recipient that
+        // names a newer document at each read would keep the app reading, so its messages wait for
+        // the next flush.
+        let read = trying.directory.as_ref();
+        if std::mem::take(&mut trying.unkept) || read.is_some_and(|read| !read.is_under(&doc)) {
             trying.directory = None;
             if std::mem::replace(&mut lane.reread, true) {
-                let why = "Dispatch spec 8.1: the recipient's directory names a newer identity.json \
-                           at each read";
+                let why = "Dispatch spec 8.1: each read of the recipient's directory was out of \
+                           date when it came";
                 lane.silent = Some(why.to_owned());
                 trying.unreached = true;
                 return Ok(Tried::Queued(why.to_owned()));
@@ -3728,8 +3810,12 @@ impl App {
         if !own && !self.lane_fits_at(lane, &doc) {
             return Ok(Tried::GivesBack);
         }
+        // One that was never sent isn't sent now either: the recipient may have removed an app
+        // since.
         if let Some(sealed) = &item.sealed
-            && (sealed.origin != doc.inbox().url || sealed.generation != doc.generation())
+            && (!item.envelope_sent
+                || sealed.origin != doc.inbox().url
+                || sealed.generation != doc.generation())
         {
             item.sealed = None;
         }
@@ -3783,15 +3869,17 @@ impl App {
                 }
             }
         }
-        if let Some(stopped) = self.prepare_append(item, trying.by_deadline()).await? {
+        if let Some(stopped) = self.judge_deadline(item, trying.by_deadline()).await? {
             return Ok(stopped);
         }
-        if let Some((routes, apps_version)) = routed
-            && let Err(error) = self.seal(item, &doc, &routes, apps_version).await
-        {
-            return queued_or(error);
-        }
-        self.append(lane, trying, item, &doc).await
+        let sealed = match routed {
+            Some((routes, apps_version)) => match seal(item, &doc, &routes, apps_version) {
+                Ok(sealed) => Some(sealed),
+                Err(error) => return queued_or(error),
+            },
+            None => None,
+        };
+        self.append(lane, trying, item, &doc, sealed).await
     }
 
     /// Note that the own Dispatch gave no answer, if `error` says so.
@@ -3801,87 +3889,108 @@ impl App {
         }
     }
 
-    /// What a delivery needs of the own Dispatch before its envelope goes: the service time its
-    /// replay deadline is judged by, and the reply grant it owes. Returns what stops the try.
-    async fn prepare_append(
+    /// Whether the replay deadline of `item` still lets it go, by a service time read for it if
+    /// none was verified lately. Returns what stops the try.
+    async fn judge_deadline(
         &mut self,
-        item: &mut OutboxItem,
-        enforce_deadline: bool,
+        item: &OutboxItem,
+        by_deadline: bool,
     ) -> Result<Option<Tried>, AppError> {
         // A delivery with a replay deadline, one whose envelope may already have been sent,
         // one a restore put back, one `queue_stored` queued, or a re-send, goes only by it,
         // judged at the later of the device clock and a service time verified lately
         // (Dispatch spec 11). Without one, delivery waits rather than trusting the device clock
         // alone (Dispatch spec 10.1).
-        if enforce_deadline && let Some(deadline) = item.replay_until_ms {
-            if !self.is_fresh(self.time_fresh_at.as_ref())
-                && let Some(why) = &self.lanes.own_silent
-            {
-                return Ok(Some(Tried::Untimed(why.clone())));
-            }
-            let sampled = self.fresh_service_time().await;
-            if matches!(&sampled, Err(error) if is_local(error)) {
-                return sampled.map(|()| None);
-            }
-            // A refusal shows a time too.
-            if self.kept_window_now() > deadline {
-                return Ok(Some(Tried::Withdraw));
-            }
-            if let Err(error) = sampled {
-                self.note_own_silent(&error);
-                return Ok(Some(Tried::Untimed(diagnostic(&error))));
-            }
+        let Some(deadline) = item.replay_until_ms.filter(|_| by_deadline) else {
+            return Ok(None);
+        };
+        if !self.is_fresh(self.time_fresh_at.as_ref())
+            && let Some(why) = &self.lanes.own_silent
+        {
+            return Ok(Some(Tried::Untimed(why.clone())));
         }
-        if !item.grant_reply {
+        let sampled = self.fresh_service_time().await;
+        if matches!(&sampled, Err(error) if is_local(error)) {
+            return sampled.map(|()| None);
+        }
+        // A refusal shows a time too.
+        if self.kept_window_now() > deadline {
+            return Ok(Some(Tried::Withdraw));
+        }
+        if let Err(error) = sampled {
+            self.note_own_silent(&error);
+            return Ok(Some(Tried::Untimed(diagnostic(&error))));
+        }
+        Ok(None)
+    }
+
+    /// Write the reply grant a delivery owes, if it owes one. It asks nothing of the recipient's
+    /// servers, so the grant depends on no answer of theirs (Dispatch spec 7). Each step asks
+    /// anew whether one is owed until the envelope goes, as the grant the app holds may be
+    /// removed while the recipient can't be reached. Returns what stops the try.
+    async fn write_owed_grant(
+        &mut self,
+        item: &OutboxItem,
+        by_deadline: bool,
+    ) -> Result<Option<Tried>, AppError> {
+        if !item.grant_reply || item.resend_queued {
             return Ok(None);
         }
         // A backup or a kept batch may carry an outstanding entry. Only this message's
         // signed content can authorize it, even on the first try after a restore.
         let plaintext = item.plaintext()?;
         let message = super::protocols::kept_message(plaintext.json()).ok_or_else(store_corrupt)?;
-        item.grant_reply = !item.resend_queued
-            && message.to != self.state.meta.identity
-            && self.protocols.adds_reply(&message, &plaintext);
+        if message.to == self.state.meta.identity
+            || !self.protocols.adds_reply(&message, &plaintext)
+            || !self.reply_grant_owed(&item.to).await?
+        {
+            return Ok(None);
+        }
+        // Nothing is sent to an identity seen equivocating, so nothing is granted for it
+        // either (Dispatch spec 4.3).
+        if let Err(error) = self.refuse_equivocated(&item.to).await {
+            return queued_or(error).map(Some);
+        }
+        if let Some(stopped) = self.judge_deadline(item, by_deadline).await? {
+            return Ok(Some(stopped));
+        }
+        if let Some(why) = &self.lanes.own_silent {
+            return Ok(Some(Tried::Queued(why.clone())));
+        }
         // The reply grant is a write, and a write first sends a batch kept from an
         // earlier call, whose settlement may commit local policy the holds read. So that
-        // batch goes first and the holds are read again after it: the entry and the
-        // delivery go by this one decision, with nothing kept settled after it.
-        let mut settled = Ok(());
-        let owed = item.grant_reply && self.reply_grant_owed(&item.to).await?;
-        if owed {
-            if let Some(why) = &self.lanes.own_silent {
-                return Ok(Some(Tried::Queued(why.clone())));
-            }
-            if self.kept_ahead().await?.is_some() {
-                settled = self
-                    .resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None)
-                    .await
-                    .map(drop);
-                if matches!(&settled, Err(error) if is_local(error)) {
-                    return settled.map(|()| None);
-                }
-                if self.delivery_waits(item).await? {
-                    return Ok(Some(Tried::Held));
-                }
-            }
-        }
-        if item.grant_reply {
-            let granted = match settled {
-                Ok(()) => self.grant_reply_if_owed(&item.to).await,
-                Err(error) => Err(error),
-            };
-            match granted {
-                Ok(()) => item.grant_reply = false,
+        // batch goes first and the holds are read again after it: the entry goes by this
+        // one decision, with nothing kept settled after it.
+        let mut granted = Ok(());
+        if self.kept_ahead().await?.is_some() {
+            let resumed = self.resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None);
+            granted = match resumed.await {
                 Err(error) if is_local(&error) => return Err(error),
-                Err(error) => {
-                    self.note_own_silent(&error);
-                    return Ok(Some(Tried::Queued(diagnostic(&error))));
-                }
+                resumed => resumed.map(drop),
+            };
+            if self.delivery_waits(item).await? {
+                return Ok(Some(Tried::Held));
             }
         }
-        self.save_item(item).await?;
-        let waits = owed && self.delivery_waits(item).await?;
-        Ok(waits.then_some(Tried::Held))
+        if granted.is_ok() {
+            granted = self.grant_reply_if_owed(&item.to).await;
+        }
+        match granted {
+            Ok(()) => Ok(self.delivery_waits(item).await?.then_some(Tried::Held)),
+            Err(error) if is_local(&error) => Err(error),
+            Err(error) => {
+                self.note_own_silent(&error);
+                let why = diagnostic(&error);
+                // The app isn't current: the message waits for a bounded time, as after the same
+                // refusal of its append (Dispatch spec 11).
+                Ok(Some(match error.code() {
+                    Some(ErrorCode::NotCurrent | ErrorCode::CertExpired) => {
+                        Tried::Undeliverable(why, UndeliverableReason::NotCurrent)
+                    }
+                    _ => Tried::Queued(why),
+                }))
+            }
+        }
     }
 
     /// A request of the try to the recipient's Dispatch failed. One that presented the
@@ -3917,13 +4026,19 @@ impl App {
             return Ok(tried);
         }
         trying.maybe_accepted |= item.envelope_sent;
-        let now = self.now();
-        self.peer_rereads
-            .retain(|_, at| *at <= now && now - *at < super::SENDER_REREAD_MS);
-        if self.peer_rereads.contains_key(&item.to) {
+        if !self.may_reread(&item.to) {
             return Ok(tried);
         }
         self.read_again(lane, trying, item, tried).await
+    }
+
+    /// Whether what a counterparty's Dispatch answered may have the `identity.json` of `pubky`
+    /// read again: not within [`super::SENDER_REREAD_MS`] of the last such read.
+    pub(super) fn may_reread(&mut self, pubky: &[u8; 32]) -> bool {
+        let now = self.now();
+        self.peer_rereads
+            .retain(|_, at| *at <= now && now - *at < super::SENDER_REREAD_MS);
+        !self.peer_rereads.contains_key(pubky)
     }
 
     /// Read the recipient's `identity.json` again, once a lane: the service at the address held
@@ -3945,17 +4060,18 @@ impl App {
         Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask))
     }
 
-    /// Append the envelope sealed, unless a hold or the replay deadline stops it. Boxed where
-    /// it is made, as `App::try_item` says.
+    /// Append the envelope `sealed` now, or without one the envelope sent before, unless a hold or the
+    /// replay deadline stops it. Boxed where it is made, as `App::try_item` says.
     fn append<'a>(
         &'a mut self,
         lane: &'a mut Lane,
         trying: &'a mut Trying,
         item: &'a mut OutboxItem,
         doc: &'a IdentityDoc,
+        sealed: Option<Sealed>,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<Tried, AppError>> + Send + 'a>>
     {
-        Box::pin(self.append_inner(lane, trying, item, doc))
+        Box::pin(self.append_inner(lane, trying, item, doc, sealed))
     }
 
     async fn append_inner(
@@ -3964,22 +4080,28 @@ impl App {
         trying: &mut Trying,
         item: &mut OutboxItem,
         doc: &IdentityDoc,
+        sealed: Option<Sealed>,
     ) -> Result<Tried, AppError> {
-        let Some(sealed) = item.sealed.clone() else {
-            return Ok(Tried::Queued("not sealed".into()));
-        };
         if let Some(stopped) = self.before_append(trying, item).await? {
             return Ok(stopped);
         }
-        // Commit possible delivery and its replay deadline (anchored at this first
-        // possible send unless the item already carries one) immediately before the
-        // first transport call, so a crash or lost answer can neither be reported as
-        // definite non-delivery nor outlive the duplicate window (Dispatch spec 11).
-        if !item.envelope_sent {
+        // Commit the envelope, possible delivery and its replay deadline (anchored at this
+        // first possible send unless the item already carries one) immediately before the
+        // transport call, so a crash or lost answer can neither be reported as definite
+        // non-delivery nor outlive the duplicate window (Dispatch spec 11). An envelope that
+        // was stopped before this goes nowhere: the recipient may have removed an app since.
+        let new = sealed.is_some();
+        let sent = || item.sealed.clone().filter(|_| item.envelope_sent);
+        let Some(sealed) = sealed.or_else(sent) else {
+            return Ok(Tried::Queued("not sealed".into()));
+        };
+        if new {
             if item.replay_until_ms.is_none() {
                 item.replay_until_ms = Some(replay_deadline(self.now()));
             }
             item.envelope_sent = true;
+            item.sealed = Some(sealed.clone());
+            item.grant_reply = false;
             self.save_item(item).await?;
         }
         // Persisting the possible send may also have used the remaining window.
@@ -4063,6 +4185,27 @@ impl App {
         error: AppError,
     ) -> Result<Tried, AppError> {
         let own = item.to == self.state.meta.identity;
+        if matches!(
+            &error,
+            AppError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::StaleKey,
+                ..
+            })
+        ) {
+            // The refusal is final for these bytes (Dispatch wire 7.6).
+            item.sealed = None;
+            if trying.resealed == RESEALS {
+                // What this try learnt gave no seal the service takes, so the next one starts
+                // with a read of the directory. One commit for both: an app that ends here
+                // never seals again from the same copy.
+                let mut tx = self.tx()?;
+                tx.put(&out_key(&item.msg_id), &*item)?;
+                self.mark_directory_stale_in(&mut tx, &item.to).await?;
+                self.commit(tx).await?;
+            } else {
+                self.save_item(item).await?;
+            }
+        }
         match error {
             AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::StaleKey,
@@ -4070,8 +4213,6 @@ impl App {
                 ..
             }) if trying.resealed < RESEALS => {
                 trying.resealed = trying.resealed.saturating_add(1);
-                item.sealed = None;
-                self.save_item(item).await?;
                 let doc = match identity::held_copy(&self.reader(), &item.to).await? {
                     Some((doc, _)) if !own => doc,
                     _ => self.state.own_doc.clone(),
@@ -4202,7 +4343,7 @@ impl App {
         });
         let Some(now) = advanced else {
             return decision.or_else(|| {
-                Some(Tried::Queued(
+                Some(Tried::Untimed(
                     "a fresh service clock sample is needed".into(),
                 ))
             });
@@ -4302,35 +4443,6 @@ impl App {
         [self.state.own_doc.hash(), self.state.cert.hash()]
     }
 
-    /// Seal the item's signed plaintext to the recipient apps `routes` of `doc`'s identity,
-    /// chosen at `apps_version`, and commit the envelope before it is sent. Boxed where it is
-    /// made, as `App::try_item` says.
-    fn seal<'a>(
-        &'a mut self,
-        item: &'a mut OutboxItem,
-        doc: &'a IdentityDoc,
-        routes: &'a [Route],
-        apps_version: u64,
-    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<(), AppError>> + Send + 'a>>
-    {
-        Box::pin(async move {
-            let recipients: Vec<_> = routes.iter().map(|route| route.recipient).collect();
-            let envelope = pubky_dispatch_core::envelope::seal_retained(
-                &item.to,
-                &recipients,
-                &item.plaintext()?.encode(),
-                item.notify,
-            )?;
-            item.sealed = Some(Sealed {
-                envelope,
-                apps_version,
-                origin: doc.inbox().url.clone(),
-                generation: doc.generation(),
-            });
-            self.save_item(item).await
-        })
-    }
-
     /// An append the counterparty's inbox accepted, its acceptance committed: what its
     /// answer shows about the directory and the own `identity.json` there.
     async fn after_accepted(
@@ -4338,11 +4450,8 @@ impl App {
         to: &[u8; 32],
         answer: &AppendAnswer,
     ) -> Result<(), AppError> {
-        if let Some(cached) = self.cached_directory(to).await?
-            && answer.directory_version > cached.directory_version
-        {
-            self.mark_directory_stale(to).await?;
-        }
+        self.see_directory_version(to, answer.directory_version)
+            .await?;
         // Delivered again whenever the Dispatch shows an older version (Dispatch spec 6.1), once
         // the messages to it went; a failure leaves it to the next send.
         if self.owes_identity(to).await? {
@@ -4350,6 +4459,29 @@ impl App {
         }
         Ok(())
     }
+}
+
+/// Seal the item's signed plaintext to the recipient apps `routes` of `doc`'s identity, chosen
+/// at `apps_version`.
+fn seal(
+    item: &OutboxItem,
+    doc: &IdentityDoc,
+    routes: &[Route],
+    apps_version: u64,
+) -> Result<Sealed, AppError> {
+    let recipients: Vec<_> = routes.iter().map(|route| route.recipient).collect();
+    let envelope = pubky_dispatch_core::envelope::seal_retained(
+        &item.to,
+        &recipients,
+        &item.plaintext()?.encode(),
+        item.notify,
+    )?;
+    Ok(Sealed {
+        envelope,
+        apps_version,
+        origin: doc.inbox().url.clone(),
+        generation: doc.generation(),
+    })
 }
 
 /// The try goes on with the answer to `request`, if it can be made.
@@ -4400,10 +4532,10 @@ pub(super) fn is_local(error: &AppError) -> bool {
 
 /// A failed try: failed for good only when the Dispatch refused it for good, the Retry column
 /// of Dispatch spec 6.4 saying "No"; queued again for everything else (the network, `429`,
-/// `503`, a refusal of the app's rules that may lift). `403 not_admitted` and `403
-/// not_current` stay queued for a bounded time: admission changes when the counterparty adds
-/// a kept peer or an invite (Dispatch spec 7), and a renewal makes a certificate current again
-/// (Dispatch wire 3.8). So does a refusal whose code this client doesn't know, which is final
+/// `503`, a refusal of the app's rules that may lift). `403 not_admitted`, `403 not_current`
+/// and `403 cert_expired` stay queued for a bounded time (Dispatch spec 11): admission changes
+/// when the counterparty adds a kept peer or an invite (Dispatch spec 7), and a renewal makes a
+/// certificate current again, also one that expired (Dispatch wire 3.8). So does a refusal whose code this client doesn't know, which is final
 /// for no bytes (Dispatch wire 7.6). Before mapping a `403 not_admitted` to a request that
 /// presented the message's invite code, the try drops the code ([`code_refused`]).
 fn queued_or(error: AppError) -> Result<Tried, AppError> {
@@ -4417,7 +4549,7 @@ fn queued_or(error: AppError) -> Result<Tried, AppError> {
             UndeliverableReason::NotAdmitted,
         )),
         AppError::Dispatch(ClientError::Dispatch {
-            code: ErrorCode::NotCurrent,
+            code: ErrorCode::NotCurrent | ErrorCode::CertExpired,
             ..
         }) => Ok(Tried::Undeliverable(
             diagnostic(&error),
@@ -4481,10 +4613,12 @@ mod tests {
             queued_or(dispatch(ErrorCode::NotAdmitted)),
             Ok(Tried::Undeliverable(_, UndeliverableReason::NotAdmitted))
         ));
-        assert!(matches!(
-            queued_or(dispatch(ErrorCode::NotCurrent)),
-            Ok(Tried::Undeliverable(_, UndeliverableReason::NotCurrent))
-        ));
+        for code in [ErrorCode::NotCurrent, ErrorCode::CertExpired] {
+            assert!(matches!(
+                queued_or(dispatch(code)),
+                Ok(Tried::Undeliverable(_, UndeliverableReason::NotCurrent))
+            ));
+        }
         assert!(matches!(
             queued_or(dispatch(ErrorCode::Conflict)),
             Ok(Tried::Queued(_))

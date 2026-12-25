@@ -1,7 +1,10 @@
 //! Where a record is, by the index on the device ([`App::moved`]).
 
+use super::moving::put_value;
 use super::*;
+use crate::app::order::{Told, told_key};
 use crate::app::records::{LIST_DUE, LISTING_PAGES_PER_READ, owe_listing};
+use crate::app::state::{Cursor, key};
 use crate::app::{FeedPosition, ReceiveContext};
 
 #[tokio::test]
@@ -55,11 +58,7 @@ async fn test_history_index_answers_from_the_device_once_read() {
     );
     assert_eq!(moved(&s, &tablet, "c").await, Moved::NotListed);
     // A restart keeps it.
-    let me = tablet.app_id();
-    drop(tablet);
-    let tablet = App::load(s.env(), s.protocol.clone(), World::config(), me)
-        .await
-        .unwrap();
+    let tablet = restarted(&s, tablet).await;
     assert_eq!(moved(&s, &tablet, "c").await, Moved::NotListed);
 }
 
@@ -206,6 +205,250 @@ async fn test_history_goes_by_where_a_delete_that_waits_for_its_key_was_read() {
     );
 }
 
+/// The same for a record the app never held, which a read by its key or a listing didn't find.
+/// What tells again is the feed, or the read of the history record that the run before a look-up
+/// makes: where the history record is as it was, where there is none, and where it changed.
+#[tokio::test]
+async fn test_history_of_a_record_found_absent_goes_by_the_history_record_since() {
+    let mut cases = Vec::new();
+    for listed in [false, true] {
+        for by_feed in [false, true] {
+            cases.extend(["none", "same", "changed"].map(|record| (listed, by_feed, record)));
+        }
+    }
+    for (listed, by_feed, record) in cases {
+        let case = format!("listed {listed}, by feed {by_feed}, {record}");
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let mut before = Moved::NoHistory;
+        if record != "none" {
+            let file = put_file(&s, &phone, &[("a", &["1"])]);
+            let root = put_index(&s, &phone, &[file]);
+            name_root(&mut phone, root).await;
+            before = Moved::NotListed;
+        }
+        tablet.receive(None).await.unwrap();
+        background(&s, &mut tablet).await;
+        assert_eq!(moved(&s, &tablet, "b").await, before, "{case}");
+        let target = s.target("b");
+        let mut after = before;
+        let live = phone.put_record(&target, &value(&["2"]), vec![]).await;
+        live.unwrap();
+        if record == "changed" {
+            after = Moved::Listed(vec![move_record(&s, &mut phone, "b", &["2"]).await]);
+        }
+        // The Dispatch has forgotten it.
+        let key = phone.record_key(&target).unwrap();
+        s.w.dispatch.drop_record(&key).unwrap();
+        if listed {
+            tablet.list_collection(&items()).await.unwrap();
+        } else {
+            tablet.read_record_fresh(&target).await.unwrap();
+        }
+        assert!(tablet.shared_record(&key).await.unwrap().is_none());
+        assert_eq!(moved(&s, &tablet, "b").await, MOVED_LATER, "{case}");
+        assert_eq!(look_up(&s, &tablet, &["b"]).await, [FOUND_LATER], "{case}");
+        if by_feed {
+            tablet.receive(None).await.unwrap();
+        }
+        let tasks = if record == "changed" { 2 } else { 0 };
+        assert_eq!(index_of(&s, &mut tablet, &["b"]).await, tasks, "{case}");
+        assert_eq!(moved(&s, &tablet, "b").await, after, "{case}");
+        let found = look_up(&s, &tablet, &["b"]).await;
+        let expected = match after {
+            Moved::NoHistory => Found::NoHistory,
+            Moved::NotListed => Found::NotListed,
+            _ => Found::Values(vec![value(&["2"])]),
+        };
+        assert_eq!(found, [expected], "{case}");
+    }
+}
+
+/// The app may know of an earlier delete of the record, which came back and moved since. A
+/// listing ahead of the feed that hasn't got it says that the history record may be older.
+#[tokio::test]
+async fn test_history_of_a_record_found_gone_again_goes_by_the_later_time() {
+    for by_feed in [true, false] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let target = s.target("a");
+        let key = phone.record_key(&target).unwrap();
+        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        live.unwrap();
+        s.protocol.has_history.store(false, SeqCst);
+        phone.delete_record(&target, vec![]).await.unwrap();
+        s.protocol.has_history.store(true, SeqCst);
+        tablet.read_record_fresh(&target).await.unwrap();
+        tablet.receive(None).await.unwrap();
+        let held = tablet.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(held.content, RecordContent::Deleted);
+        assert_eq!(moved(&s, &tablet, "a").await, Moved::NoHistory);
+        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        live.unwrap();
+        let file = move_record(&s, &mut phone, "a", &["1"]).await;
+        s.w.dispatch.drop_record(&key).unwrap();
+        tablet.list_collection(&items()).await.unwrap();
+        assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER);
+        assert_eq!(look_up(&s, &tablet, &["a"]).await, [FOUND_LATER]);
+        if by_feed {
+            tablet.receive(None).await.unwrap();
+        }
+        index_of(&s, &mut tablet, &["a"]).await;
+        assert_eq!(moved(&s, &tablet, "a").await, Moved::Listed(vec![file]));
+    }
+}
+
+/// A record that a read ahead of the feed shows live may have moved and come back since the app last
+/// heard of the history record, also where the Dispatch has forgotten its delete.
+#[tokio::test]
+async fn test_history_of_a_record_back_ahead_of_the_feed_cant_tell() {
+    for (forgotten, by_feed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("forgotten {forgotten}, by feed {by_feed}");
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let target = s.target("b");
+        let key = phone.record_key(&target).unwrap();
+        put_value(&s, &mut phone, "b", &value(&["1"])).await;
+        tablet.receive(None).await.unwrap();
+        let file = move_record(&s, &mut phone, "b", &["1"]).await;
+        if forgotten {
+            s.w.dispatch.drop_record(&key).unwrap();
+            phone.read_record_fresh(&target).await.unwrap();
+        }
+        put_value(&s, &mut phone, "b", &value(&["1", "2"])).await;
+        tablet.read_record_fresh(&target).await.unwrap();
+        // It names the delete, or none that the app could know of: then it goes by itself.
+        let over = tablet.held_record(&key).await.unwrap().unwrap();
+        let is_itself = over.written_over().seq == s.w.dispatch.seq();
+        assert_eq!(is_itself, forgotten, "{case}");
+        let held = tablet.shared_record(&key).await.unwrap().unwrap();
+        let shown = value(&["1", "2"]);
+        assert_eq!(held.content.value(), Some(&shown[..]), "{case}");
+        assert!(!held.deleted, "{case}");
+        assert_eq!(moved(&s, &tablet, "b").await, MOVED_LATER, "{case}");
+        if by_feed {
+            tablet.receive(None).await.unwrap();
+        }
+        index_of(&s, &mut tablet, &["b"]).await;
+        let listed = Moved::Listed(vec![file]);
+        assert_eq!(moved(&s, &tablet, "b").await, listed, "{case}");
+    }
+}
+
+/// A write goes over the one whose version it names, with none in between. So one that the app
+/// makes or reads ahead of the feed takes nothing from what it can tell, as long as the feed has
+/// brought the one before.
+#[tokio::test]
+async fn test_history_of_a_live_record_goes_by_what_its_write_is_over() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    put_value(&s, &mut phone, "b", &value(&["1"])).await;
+    phone.receive(None).await.unwrap();
+    tablet.receive(None).await.unwrap();
+    for (items, expected) in [
+        (&["1", "2"][..], Moved::NoHistory),
+        (&["1", "2", "3"], MOVED_LATER),
+    ] {
+        put_value(&s, &mut phone, "b", &value(items)).await;
+        tablet.read_record_fresh(&s.target("b")).await.unwrap();
+        assert_eq!(moved(&s, &phone, "b").await, expected, "{items:?}");
+        assert_eq!(moved(&s, &tablet, "b").await, expected, "{items:?}");
+    }
+    phone.receive(None).await.unwrap();
+    assert_eq!(moved(&s, &phone, "b").await, Moved::NoHistory);
+}
+
+/// A record that a recovery upload brings back wasn't at the new service before, whatever its
+/// write went over at the lost one.
+#[tokio::test]
+async fn test_history_of_a_record_uploaded_ahead_of_the_feed_cant_tell() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    put_value(&s, &mut tablet, "b", &value(&["1"])).await;
+    put_value(&s, &mut tablet, "b", &value(&["1", "2"])).await;
+    lose_service(&s, 1);
+    follow_the_loss(&mut phone).await;
+    background(&s, &mut phone).await;
+    assert_eq!(moved(&s, &phone, "b").await, Moved::NoHistory);
+    follow_the_loss(&mut tablet).await;
+    phone.read_record_fresh(&s.target("b")).await.unwrap();
+    let key = phone.record_key(&s.target("b")).unwrap();
+    assert!(!phone.shared_record(&key).await.unwrap().unwrap().deleted);
+    assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER);
+    phone.receive(None).await.unwrap();
+    assert_eq!(moved(&s, &phone, "b").await, Moved::NoHistory);
+}
+
+/// An answer from before one that the app has taken doesn't take that one's position back.
+#[tokio::test]
+async fn test_history_absence_keeps_the_later_position() {
+    let s = with_history();
+    let mut app = joined(&s, "phone").await;
+    let key = app.record_key(&s.target("a")).unwrap();
+    let (generation, seq) = (s.w.dispatch.generation(), s.w.dispatch.seq());
+    let at = |ahead| FeedPosition {
+        generation,
+        seq: seq + ahead,
+    };
+    for (ahead, latest) in [(2, 2), (1, 2), (3, 3)] {
+        app.note_absence(key, at(ahead));
+        assert_eq!(app.absences.of_key(&key), Some(at(latest)));
+    }
+    for (ahead, latest) in [(5, 5), (4, 5), (6, 6)] {
+        app.note_listing("sample.items", at(ahead));
+        let found = app.absences.of(&app.state, "sample.items", &key);
+        assert_eq!(found, Some(at(latest)));
+    }
+}
+
+/// How far the app knows the history record is what the device keeps: the position in memory is
+/// ahead of it after a read that failed, and isn't there yet after a restart.
+#[tokio::test]
+async fn test_history_goes_by_the_position_on_the_device() {
+    for restarts in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let target = s.target("a");
+        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        live.unwrap();
+        tablet.receive(None).await.unwrap();
+        let file = move_record(&s, &mut phone, "a", &["1"]).await;
+        tablet.read_record_fresh(&target).await.unwrap();
+        assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER);
+        let (generation, seq) = (s.w.dispatch.generation(), s.w.dispatch.seq());
+        if restarts {
+            // The cursor is ahead of what the protocol has been told.
+            let (_, told) = tablet.told("sample");
+            let told = Told {
+                generation,
+                seq: told,
+            };
+            let cursor = Cursor {
+                seq,
+                ..tablet.state.cursor
+            };
+            let mut tx = tablet.tx().unwrap();
+            tx.put(&told_key("sample"), &told).unwrap();
+            tx.put(key::CURSOR, &cursor).unwrap();
+            tablet.commit(tx).await.unwrap();
+            tablet = restarted(&s, tablet).await;
+        } else {
+            tablet.state.cursor.seq = seq;
+            tablet.told.insert("sample".into(), (generation, seq));
+        }
+        assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER, "{restarts}");
+        assert_eq!(look_up(&s, &tablet, &["a"]).await, [FOUND_LATER]);
+        assert_eq!(index_of(&s, &mut tablet, &["a"]).await, 2);
+        assert_eq!(moved(&s, &tablet, "a").await, Moved::Listed(vec![file]));
+    }
+}
+
 /// A message is judged after every write that comes before it in the feed, the delete of a record
 /// and the history record included.
 #[tokio::test]
@@ -261,7 +504,7 @@ async fn test_history_record_is_listed_after_the_records_of_its_history() {
     // The last of them in a listing, whose first call ends before it.
     let last = names
         .iter()
-        .max_by_key(|natural| phone.record_key(&s.target(natural)).unwrap())
+        .max_by_key(|natural| b64(&phone.record_key(&s.target(natural)).unwrap()))
         .unwrap();
     let mut tablet = s.join("tablet").await;
     s.w.dispatch.lock().max_page_bytes = 1;
@@ -304,11 +547,7 @@ async fn test_history_without_access_to_the_folder_has_nothing_to_wait_for() {
         finish_at(&refuses, &mut phone, &mut HistoryRun::reading()).await;
         assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST, "{lost}");
         assert_eq!(look_up(&s, &phone, &["a"]).await, [FOUND_LOST], "{lost}");
-        let me = phone.app_id();
-        drop(phone);
-        let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), me)
-            .await
-            .unwrap();
+        let mut phone = restarted(&s, phone).await;
         assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER, "{lost}");
         finish_at(&refuses, &mut phone, &mut HistoryRun::reading()).await;
         assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST, "{lost}");
@@ -328,7 +567,7 @@ async fn test_history_without_access_to_the_folder_has_nothing_to_wait_for() {
 }
 
 /// The history record names another root while the first one is read, and that one is gone. It
-/// says nothing of the other.
+/// says nothing of the other, which the same run reads.
 #[tokio::test]
 async fn test_history_root_named_while_an_earlier_one_was_read_may_be_read_later() {
     let s = with_history();
@@ -346,7 +585,6 @@ async fn test_history_root_named_while_an_earlier_one_was_read_may_be_read_later
     phone.finish_history_task(&mut run, answer).await.unwrap();
     assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
     finish_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
-    background(&s, &mut phone).await;
     let listed = Moved::Listed(vec![first.name]);
     assert_eq!(moved(&s, &phone, "a").await, listed);
 }
@@ -371,7 +609,7 @@ async fn test_history_index_of_a_later_version_may_be_read_later() {
 }
 
 /// Where the Homeserver answers and hasn't a root or page, or has other bytes for it, that part is
-/// lost, unless a later run finds it there again.
+/// lost, unless a run for somebody who waits finds it there again.
 #[tokio::test]
 async fn test_history_index_that_is_lost_has_nothing_to_wait_for() {
     for kind in [StoredKind::Root, StoredKind::Page] {
@@ -398,7 +636,7 @@ async fn test_history_index_that_is_lost_has_nothing_to_wait_for() {
             assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST, "{kind:?}");
             assert_eq!(moved(&s, &phone, "b").await, MOVED_LOST, "{kind:?}");
             s.w.homeserver.put(identity, &path, kept);
-            background(&s, &mut phone).await;
+            assert_eq!(index_of(&s, &mut phone, &["a"]).await, 2);
             assert_eq!(
                 moved(&s, &phone, "a").await,
                 Moved::Listed(vec![file.name]),
@@ -442,6 +680,27 @@ async fn test_history_after_a_lost_part_goes_by_the_records_date() {
             [Found::Values(vec![value(&["1"])]), found.clone(), found]
         );
     }
+}
+
+/// The same where the app read only the earlier root, whose page isn't there any more.
+#[tokio::test]
+async fn test_history_keeps_the_time_of_a_lost_part_of_an_index_it_never_had() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let first = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index_after_a_loss(&s, &phone, &[first], Some(5_000));
+    for page in pages_there(&s) {
+        spoil(&s, StoredKind::Page, &unb64_array(&page).unwrap(), None);
+    }
+    name_root(&mut phone, root).await;
+    background(&s, &mut phone).await;
+    assert_eq!(moved_of(&s, &phone, "b", 5_000).await, MOVED_LOST);
+    let second = put_file(&s, &phone, &[("c", &["1"])]);
+    let root = put_index(&s, &phone, &[second]);
+    name_root(&mut phone, root).await;
+    background(&s, &mut phone).await;
+    assert_eq!(moved_of(&s, &phone, "b", 5_000).await, Moved::NotListed);
+    assert_eq!(moved_of(&s, &phone, "b", 4_999).await, MOVED_LOST);
 }
 
 /// A root without the time of a loss that an earlier one had doesn't take it back, on the device

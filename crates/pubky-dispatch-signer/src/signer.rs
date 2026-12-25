@@ -281,6 +281,10 @@ impl Signer {
     /// identity was lost before its first version was delivered, that goes on with the account
     /// it left (Dispatch account binding 3).
     ///
+    /// Where this install's first setup hasn't finished at another service, such as at a wrong
+    /// address or one that is gone, the user chose `origin` in its place: the setup goes on
+    /// there, and the enrollment it may have sent to the other one is sent no more.
+    ///
     /// Records of a first set-up that don't read or verify are replaced where there is surely
     /// nothing to restore: what still reads of them shows no more than that set-up, and the
     /// Homeserver holds no `identity.json` and no signer backup. Whoever holds the key goes on
@@ -288,7 +292,8 @@ impl Signer {
     ///
     /// # Errors
     ///
-    /// [`Refusal::AlreadySetUp`] when the store holds signer records for this identity;
+    /// [`Refusal::AlreadySetUp`] when the store holds signer records for this identity, those
+    /// of a first setup at `origin` or one that found an account included;
     /// [`SignerError::InvalidData`] for an origin that isn't a Dispatch origin; or a key,
     /// store, Homeserver or random generator failure. Over records that don't read or verify,
     /// nothing is written, and each has its way on:
@@ -315,9 +320,10 @@ impl Signer {
             .acquire(&state::signer_namespace(&identity))
             .await?;
         let set_up = state::set_up(&store, &identity).await;
-        let mut signer = Self::restore_target(env, keyring, store)?;
+        let mut signer = Self::restore_target(env, keyring, store).await?;
         match set_up {
             Ok(false) => {}
+            Ok(true) if signer.leaves_a_first_setup(origin).await? => {}
             Ok(true) => return Err(Refusal::AlreadySetUp.into()),
             Err(error) if signer.only_a_first_set_up(&error).await? => {}
             Err(error) => return Err(error),
@@ -333,6 +339,20 @@ impl Signer {
         Ok(signer)
     }
 
+    /// Whether the records this store holds are a first setup at another service than `origin`,
+    /// which the user leaves for the one they chose now: it found no account and signed no
+    /// version, and they show no alarm or removal (Dispatch account binding 3).
+    async fn leaves_a_first_setup(&self, origin: &str) -> Result<bool> {
+        let records = state::read(&self.store, &self.state.identity).await?;
+        let elsewhere = matches!(&records.flow,
+            Ok(Some(Flow::Enroll { origin: chosen, .. })) if chosen != origin);
+        let held = matches!(&records.state,
+            Ok(Some(state)) if state.alerts.contains(&Alert::FirstEnrollmentHeld));
+        // This signer's own records are new ones, which show only the version spent.
+        let first = records.show_only_a_first_set_up(self.state.signed_through);
+        Ok(elsewhere && !held && first)
+    }
+
     /// Whether a new set-up may replace the records this store holds, which don't read or
     /// verify as `damage` says: nothing shows more than a first set-up, neither what still
     /// reads of them nor the Homeserver. `false` for any other error, such as a read the store
@@ -346,7 +366,8 @@ impl Signer {
             return Ok(false);
         }
         let records = state::read(&self.store, &self.state.identity).await?;
-        Ok(records.show_only_a_first_set_up() && !self.shown_at_homeserver().await?)
+        let first = records.show_only_a_first_set_up(self.state.signed_through);
+        Ok(first && !self.shown_at_homeserver().await?)
     }
 
     /// The signer whose records the store holds for the identity `keyring` holds the key of.
@@ -1457,13 +1478,7 @@ impl Signer {
         change: impl FnOnce(&mut IdentityBody),
         check: SizeCheck,
     ) -> Result<IdentityBody> {
-        let version = base
-            .version()
-            .max(state.signed_through)
-            .checked_add(1)
-            .ok_or(SignerError::Records(RecordsFault::Invariant(
-                "the version can't go higher",
-            )))?;
+        let version = state.next_version(Some(base))?;
         let mut body = base.next_base()?;
         body.version = version;
         body.signer = state.install;
@@ -1917,6 +1932,32 @@ impl Signer {
         self.commit(state, self.flow.clone()).await
     }
 
+    /// Hold a first setup in progress where the Homeserver shows the identity set up by another
+    /// install, whatever the service this one chose answers: that one can be gone, or never have
+    /// been a Dispatch (Dispatch account binding 3). Returns whether one is held. A read that
+    /// fails, or a file that doesn't read, shows nothing.
+    pub(super) async fn hold_where_set_up_elsewhere(&mut self) -> Result<bool> {
+        if !matches!(self.flow, Some(Flow::Enroll { .. })) {
+            return Ok(false);
+        }
+        if !self.first_enrollment_held() {
+            if !matches!(self.shown_at_homeserver().await, Ok(true)) {
+                return Ok(false);
+            }
+            self.keep_first_enrollment_held().await?;
+        }
+        Ok(true)
+    }
+
+    /// The outcome of a first setup whose service gave `failed` for an answer: it is tried
+    /// again, unless the identity was set up elsewhere ([`Signer::hold_where_set_up_elsewhere`]).
+    async fn first_setup_failed(&mut self, failed: SignerError) -> Result<()> {
+        if self.hold_where_set_up_elsewhere().await? {
+            return Err(Refusal::FirstEnrollmentHeld.into());
+        }
+        Err(failed)
+    }
+
     /// [`Signer::keep_first_enrollment_held`], and refuse the call that found it.
     async fn hold_first_enrollment(&mut self) -> Result<()> {
         self.keep_first_enrollment_held().await?;
@@ -1944,18 +1985,22 @@ impl Signer {
         }
         let original = self.pending_first_creation(origin)?;
         let old_key = observed_key(&original)?;
-        let sent = Box::pin(self.enroll(&original, old_key)).await;
-        let Err(SignerError::Dispatch(error)) = &sent else {
-            return sent;
+        let error = match Box::pin(self.enroll(&original, old_key)).await {
+            Err(SignerError::Dispatch(error)) => error,
+            sent => return sent,
         };
         let unchecked = matches!(error, ClientError::BadServiceSignature { .. });
-        if !unchecked && !answers_binding(error, "expired") && !answers_binding(error, "changed") {
-            return sent;
+        if !unchecked && !answers_binding(&error, "expired") && !answers_binding(&error, "changed")
+        {
+            return self.first_setup_failed(error.into()).await;
         }
-        let found = self.discover_account(origin).await?;
+        let found = match self.discover_account(origin).await {
+            Ok(found) => found,
+            Err(failed) => return self.first_setup_failed(failed).await,
+        };
         let key = found.body().service_key;
         if unchecked && key == old_key {
-            return sent;
+            return self.first_setup_failed(error.into()).await;
         }
         if found.body().association == AccountAssociation::Absent
             && !self.set_up_at_homeserver().await?
@@ -2068,7 +2113,10 @@ impl Signer {
         nonce: [u8; 16],
         policy: IdentityPolicy,
     ) -> Result<()> {
-        let found = self.discover_account(origin).await?;
+        let found = match self.discover_account(origin).await {
+            Ok(found) => found,
+            Err(failed) => return self.first_setup_failed(failed).await,
+        };
         if found.body().association == AccountAssociation::Absent {
             // The first version's backup would replace the one there.
             if self.set_up_at_homeserver().await? {
@@ -2583,12 +2631,7 @@ impl Signer {
                         state.admission_owed = true;
                     }
                 }
-                _ => {
-                    state.admission_owed = false;
-                    state
-                        .alerts
-                        .retain(|alert| *alert != Alert::AdmissionNotEnded);
-                }
+                _ => state.admission_settled(),
             }
         }
         // What the service answered for a revocation holds only while it shows it: an answer
@@ -3062,6 +3105,12 @@ impl Signer {
         let recovered = state.recovering;
         if recovered {
             Self::recovered_in(&mut state, &delivered);
+        } else if self.gives_lists_manage(&delivered)? {
+            // After a provider loss, senders wait for an app that kept the lost lists to upload
+            // them, and it may be gone for good. The app this version gives `lists.manage`
+            // manages the lists from now on. Where no wait is staged, publication's `GET /apps`
+            // settles it (Dispatch spec 12.6 step 2).
+            state.admission_owed = true;
         }
         // Where a restore's owed version is settled by a win (Dispatch wire 3.13; a refusal for
         // good settles it in `own_version_lost`): a version naming this install that isn't the
@@ -3475,13 +3524,10 @@ impl Signer {
             delivered_at: None,
         });
         state.signed_through = state.signed_through.max(version);
-        state.backup_owed = false;
-        state.owes_own_version = false;
         state.publish_after_backup = false;
         state.handover_outcome = false;
         state.handover_conflict = None;
-        state.managed_by = Some(signer);
-        state.alert(Alert::ManagedByOtherInstall { install: signer });
+        Self::managed_in(&mut state, signer);
         // An erasure in progress ends without erasing, in the same commit (Dispatch spec 12.7).
         self.end_erasure_in(&mut state)?;
         self.commit(state, None).await?;
@@ -3533,9 +3579,11 @@ impl Signer {
     /// Mark `state` managed by `install`, with its alert. Another install's backup is never
     /// written over.
     fn managed_in(state: &mut crate::state::SignerState, install: [u8; 16]) {
-        // An install managed by another owes nothing: no backup, and no version of its own.
+        // An install managed by another owes nothing: no backup, no version of its own, and no
+        // end of a staged admission.
         state.backup_owed = false;
         state.owes_own_version = false;
+        state.admission_settled();
         state.managed_by = Some(install);
         state.alert(Alert::ManagedByOtherInstall { install });
     }
