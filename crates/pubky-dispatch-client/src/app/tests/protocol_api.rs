@@ -2939,8 +2939,8 @@ async fn test_peer_reason_limits_are_independent_and_refusals_leave_prior_rows()
     {
         let service = p.bob.dispatch();
         let mut inner = service.lock();
-        inner.max_kept_peers = 1;
-        inner.max_reply_peers = 1;
+        inner.ops_limits.max_kept_peers = 1;
+        inner.ops_limits.max_reply_peers = 1;
     }
     shop.keep_peer(&alice).await.unwrap();
     shop.invite(&carol).await.unwrap();

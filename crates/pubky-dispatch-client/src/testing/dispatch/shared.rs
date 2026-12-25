@@ -8,14 +8,14 @@ use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::admission::{PeerEntry, ReplyGrant, ReplyOrigin};
 use pubky_dispatch_core::chain::{ItemType, ProofState, TransitionProof, item_hash};
 use pubky_dispatch_core::claims::{
-    Claim, ClaimFields, ClaimLimits, ClaimTally, EntryContext, MAX_CLAIM_AGE_MS, apply_entry,
+    Claim, ClaimFields, ClaimTally, EntryContext, MAX_CLAIM_AGE_MS, apply_entry,
 };
 use pubky_dispatch_core::enc::{b64, pubky_id, unb64_array, zbase32_encode};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::ops::{
-    ConditionState, InviteCodePut, MAX_INVITE_USES, Position, RecordPut, RecordVersion, Refusal,
-    SignedOp, StateAfter, check_invite_code_put, proof_state,
+    ConditionState, InviteCodePut, List, Position, Quota, RecordPut, RecordVersion, Refusal,
+    SignedOp, StateAfter, check_invite_code_put, check_quota, proof_state,
 };
 use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::recovery::{
@@ -67,6 +67,9 @@ pub struct HeldRecord {
     /// The uploaded version the first write here built on, with its operation's hash
     /// (Dispatch wire 10.3 `upload_base`).
     pub upload_base: Option<UploadBase>,
+    /// What its current value counts against the storage quota, 0 for a delete (Dispatch wire
+    /// 9.1).
+    pub value_bytes: u64,
 }
 
 impl HeldRecord {
@@ -377,6 +380,7 @@ impl Shared {
         cx: &OpContext<'_>,
         generation: u64,
         seq: u64,
+        written: &mut BTreeMap<[u8; 32], u64>,
     ) -> Result<ProofState, Refusal> {
         let OpKind::RecordPut(put) = &op.body().kind else {
             return Err(Refusal::bad_request(
@@ -385,6 +389,24 @@ impl Shared {
         };
         put.check_address()?;
         let held = self.records.get(&put.key);
+        let new_bytes = put_bytes(put);
+        let stored = self
+            .records
+            .iter()
+            .filter(|(key, _)| !written.contains_key(*key))
+            .map(|(_, held)| held.value_bytes)
+            .chain(written.values().copied());
+        check_quota(
+            &Quota::Record {
+                live_keys: count(stored.clone().filter(|bytes| *bytes > 0).count()),
+                stored_bytes: stored.sum(),
+                key_live: self.record_live(&put.key),
+                current_bytes: held.map_or(0, |held| held.value_bytes),
+                new_bytes,
+            },
+            &cx.limits,
+        )?;
+        written.insert(put.key, new_bytes);
         let divergent = self.divergent.contains_key(&put.key);
         let view = held.map(|h| record_view(h, cx.apps, true, divergent));
         check_record_put(
@@ -474,6 +496,7 @@ impl Shared {
                 proved_parent: None,
                 parent_copy: None,
                 upload_base,
+                value_bytes: put_bytes(put),
             },
         );
         Ok(())
@@ -639,7 +662,7 @@ impl Shared {
         &mut self,
         checked: &CheckedUpload,
         lists: Option<&UploadLists>,
-        max_kept_peers: u64,
+        limits: &pubky_dispatch_core::ops::Limits,
         position: Position,
         now: u64,
         changes: &mut UploadChanges,
@@ -729,6 +752,7 @@ impl Shared {
                     version: selected.uploaded.version.version,
                     ..RecordState::after(&selected.put, 0, 0)
                 };
+                let value_bytes = put_bytes(&selected.put);
                 self.records.insert(
                     key,
                     HeldRecord {
@@ -743,6 +767,7 @@ impl Shared {
                         proved_parent: comparison.parent,
                         parent_copy: parent_copy.filter(|_| !selected.uploaded.version.exact),
                         upload_base: None,
+                        value_bytes,
                     },
                 );
                 changes.record(key);
@@ -769,7 +794,7 @@ impl Shared {
                 checked.settled.get(&key),
                 entries,
                 now,
-                ClaimLimits::default().max_attempts_per_claim,
+                limits.claims.max_attempts_per_claim,
             );
             if merge.changed
                 && let Some(claim) = &merge.claim
@@ -780,7 +805,7 @@ impl Shared {
         }
         if let Some(lists) = lists {
             for (list, entries, max) in [
-                (&mut self.kept, &lists.kept, max_kept_peers),
+                (&mut self.kept, &lists.kept, limits.max_kept_peers),
                 (&mut self.deny, &lists.deny, u64::MAX),
             ] {
                 // Kept peers past their limit are dropped; deny entries never are (Dispatch wire
@@ -799,7 +824,7 @@ impl Shared {
         Ok(())
     }
 
-    /// A claim entry (Dispatch wire 6.8), by [`apply_entry`] with the default limits.
+    /// A claim entry (Dispatch wire 6.8), by [`apply_entry`].
     pub(super) fn claim(
         &mut self,
         fields: &ClaimFields,
@@ -812,7 +837,7 @@ impl Shared {
             now: cx.now,
             can_read: cx.may_read_claims(),
             is_current: cx.is_current,
-            limits: ClaimLimits::default(),
+            limits: cx.limits.claims,
             tally: ClaimTally::count(self.claims.values(), &writer),
         };
         let claim = apply_entry(self.claims.get(&entry.claim_key), &entry, &entry_cx)?;
@@ -845,11 +870,16 @@ impl Shared {
         put: &InviteCodePut,
         cx: &OpContext<'_>,
     ) -> Result<ProofState, Refusal> {
-        check_invite_code_put(
-            put,
-            MAX_INVITE_USES,
-            self.invites.contains_key(&put.code_hash),
+        let held = self.invites.contains_key(&put.code_hash);
+        let live = |code: &&Invite| code.uses < code.max_uses && cx.now < code.expires_at;
+        check_quota(
+            &Quota::InviteCode {
+                live: count(self.invites.values().filter(live).count()),
+                held,
+            },
+            &cx.limits,
         )?;
+        check_invite_code_put(put, cx.limits.max_invite_uses, held)?;
         self.invites.insert(
             put.code_hash,
             Invite {
@@ -945,16 +975,20 @@ impl Shared {
     /// `deny.put` and `deny.delete` (Dispatch wire 6.2); a denial ends the connect request.
     /// A `deny.put` or `deny.delete`. A new entry past the deny limit is `429
     /// quota_exceeded` (`deny`), as at the service; a delete always passes (Dispatch wire 9.3).
-    pub(super) fn deny(&mut self, pubky: &[u8; 32], denied: bool) -> Result<ProofState, Refusal> {
+    pub(super) fn deny(
+        &mut self,
+        pubky: &[u8; 32],
+        denied: bool,
+        cx: &OpContext<'_>,
+    ) -> Result<ProofState, Refusal> {
         if denied {
-            use pubky_dispatch_core::ops::{List, Quota, check_quota};
             check_quota(
                 &Quota::List {
                     list: List::Deny,
-                    entries: u64::try_from(self.deny.len()).unwrap_or(u64::MAX),
+                    entries: count(self.deny.len()),
                     present: self.deny.contains(pubky),
                 },
-                &pubky_dispatch_core::ops::Limits::default(),
+                &cx.limits,
             )?;
             self.deny.insert(*pubky);
             self.connect.retain(|(p, _)| p != pubky);
@@ -985,15 +1019,14 @@ impl Shared {
         reason: PeerReason,
         limits: &pubky_dispatch_core::ops::Limits,
     ) -> Result<(), Refusal> {
-        use pubky_dispatch_core::ops::{List, Quota, check_quota};
-        let (list, count) = match reason {
+        let (list, entries) = match reason {
             PeerReason::Kept => (List::KeptPeers, self.kept.len()),
             PeerReason::Reply => (List::ReplyPeers, self.reply_grants.len()),
         };
         check_quota(
             &Quota::List {
                 list,
-                entries: u64::try_from(count).unwrap_or(u64::MAX),
+                entries: count(entries),
                 present: self.allowed(pubky, reason),
             },
             limits,
@@ -1003,6 +1036,21 @@ impl Shared {
     /// Whether the deny list holds the Pubky ID.
     pub(super) fn denied(&self, pubky: &[u8; 32]) -> bool {
         self.deny.contains(pubky)
+    }
+}
+
+/// A number of things as the quota rules count them.
+fn count(things: usize) -> u64 {
+    u64::try_from(things).unwrap_or(u64::MAX)
+}
+
+/// What a `record.put` counts against the storage quota: its sealed value, a delete nothing
+/// (Dispatch wire 9.1).
+fn put_bytes(put: &RecordPut) -> u64 {
+    if put.value_sealed.looks_like_delete() {
+        0
+    } else {
+        count(put.value_sealed.ct.len())
     }
 }
 

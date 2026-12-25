@@ -199,17 +199,20 @@ The flows send every call the service serves, each at both Dispatches. What they
 
 Not this crate's to cover: refusals, limits, rates, quotas and retention, which the
 service's own tests hold, but for the push flow's `400` for more handles than one relay
-host takes (Dispatch wire 8.1), on which the flow's end with the app rests; and a faulty or
-hostile Dispatch, which stays on the scripted Dispatch. Around the service, the flows don't
+host takes (Dispatch wire 8.1), on which the flow's end with the app rests, and for the
+`full limits` flow, which holds what an app's writes do after `429 quota_exceeded` (Dispatch
+spec 6.4), at every limit a batch meets but the claims of all apps together and the deny
+list, whose limit is fixed; and a faulty or hostile Dispatch, which stays on the scripted
+Dispatch. Around the service, the flows don't
 touch TLS, the listener, the proxy's client-address header, the client's HTTPS
 transport, the time source (trusted time comes from the test clock), name resolution
 (every relay host resolves to one public address), key generation (accounts take keys
 from fixed seeds), or more than one instance on a database. Of a service's limits, a
-world carries only the inbox quota, the app limit and the hourly limit of recovery
-uploads to the scripted Dispatch (`World::add_dispatch_with`): a flow that leaned on another
-would compare a service so set with a scripted Dispatch at its defaults. `src/check.rs`
-says what of an answer the harness verifies itself and what it leaves to the client and
-the signer.
+world carries only the inbox quota, the app limit, the hourly limit of recovery uploads
+and the limits a batch is checked against to the scripted Dispatch
+(`World::add_dispatch_with`): a flow that leaned on another would compare a service so set
+with a scripted Dispatch at its defaults. `src/check.rs` says what of an answer the harness
+verifies itself and what it leaves to the client and the signer.
 
 ## Adding a flow
 

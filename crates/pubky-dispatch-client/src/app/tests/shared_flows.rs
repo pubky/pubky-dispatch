@@ -33,6 +33,7 @@ use crate::testing::{Fault, PeerDispatch, Router};
 use crate::transport::Transport;
 
 pub(super) mod collection_index;
+mod full_limits;
 mod histories;
 mod kept_copies;
 mod seen_marks;
