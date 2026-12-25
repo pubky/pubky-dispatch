@@ -168,7 +168,7 @@ async fn test_turns_silent_strangers_hold_up_no_contact() {
 
 /// A Homeserver that takes 9 seconds, while many others never answer: a first turn is too short
 /// for it, and the next read has all the time it needs, once its turn comes at one of the places
-/// for whole reads. After that it gives way too.
+/// for whole reads.
 #[tokio::test]
 async fn test_turns_slow_homeserver_gets_a_whole_read() {
     let (s, mut app, latent, _) = known_contacts(0).await;
@@ -220,7 +220,25 @@ async fn test_turns_slow_homeserver_gets_a_whole_read() {
     let bound_ms = TURN_MS + TICK_MS + whole_reads * (READ_LIMIT_MS + TICK_MS);
     assert!(took_ms <= bound_ms, "{took_ms} ms");
     assert_eq!(s.reads_of(&carol.pubky), 2);
-    // Its turn was over with the read, so its Dispatch wasn't asked until the next one.
+}
+
+/// A whole read takes longer than a turn, while new work waits: the turn is over with it, so the
+/// recipient's Dispatch isn't asked for something that is given up at once, but in the next one.
+#[tokio::test]
+async fn test_turns_whole_read_ends_a_turn_that_others_wait_for() {
+    let (s, mut app, latent, silent) = known_contacts(4 * PEERS_ASKED_AT_ONCE).await;
+    let carol = Contact::new(&s, "carol");
+    latent.slow_ms.lock().unwrap().insert(carol.pubky, 9_000);
+    carol.silent.slow_ms.store(TICK_MS, Ordering::SeqCst);
+    let id = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_message_apart(&id[0]).await.unwrap();
+    for contact in &silent {
+        contact.silence(&latent, "inbox");
+    }
+    queue_to(&s, &mut app, &to(&silent)).await;
+    app.flush_outbox_apart().await.unwrap();
+    drive_until(&s, &mut app, || carol.dispatch.received() == id).await;
+    assert_eq!(s.reads_of(&carol.pubky), 1);
     let paths = carol.silent.paths.lock().unwrap();
     let once: BTreeSet<&String> = paths.iter().collect();
     assert_eq!(once.len(), paths.len(), "{paths:?}");
