@@ -5687,6 +5687,44 @@ async fn test_outbox_first_send_commits_its_replay_deadline_before_transport() {
     assert_eq!(unknown(&wallet.take_events(), &msg_id), 1);
 }
 
+/// An envelope that the outbox holds and nothing sent yet, as an earlier release kept one of a
+/// stopped try, goes as it is, committed as possibly sent before that.
+#[tokio::test]
+async fn test_outbox_envelope_kept_unsent_goes_and_counts_as_possibly_sent() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let alice = p.alice.identity().public();
+    shop.invite(&alice).await.unwrap();
+    let lost = || Fault::LoseAnswer {
+        path: "inbox".into(),
+    };
+    p.bob.dispatch().fail_next(lost());
+    let (msg_id, _) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
+    let key = format!("out/{msg_id}");
+    let sent: Value = wallet.reader().get(&key).await.unwrap().unwrap();
+    let mut unsent = sent.clone();
+    let row = unsent.as_object_mut().unwrap();
+    row.insert("envelope_sent".into(), json!(false));
+    row.remove("replay_until_ms").unwrap();
+    let mut tx = wallet.tx().unwrap();
+    tx.put(&key, &unsent).unwrap();
+    wallet.commit(tx).await.unwrap();
+    p.bob.dispatch().fail_next(lost());
+    wallet.flush_message(&msg_id).await.unwrap();
+    let again: Value = wallet.reader().get(&key).await.unwrap().unwrap();
+    for member in ["sealed", "envelope_sent", "replay_until_ms"] {
+        assert_eq!(again[member], sent[member], "{member}");
+    }
+    let delivery = wallet.flush_message(&msg_id).await.unwrap();
+    assert!(
+        matches!(delivery, Some(Delivery::Accepted { .. })),
+        "{delivery:?}"
+    );
+    assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
+}
+
 /// If a lost-answer first send is accepted as a fresh entry on a later retry, the sent copy
 /// retains the first attempt's replay deadline rather than extending re-sends from the
 /// retry's acceptance time.

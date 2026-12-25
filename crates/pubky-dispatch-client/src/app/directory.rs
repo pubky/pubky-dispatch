@@ -1829,8 +1829,15 @@ impl App {
                 .await);
         }
         let version = current.get("version").and_then(Value::as_u64);
-        if version.is_some_and(|v| v > self.state.own_doc.version()) {
+        let me = self.state.meta.identity;
+        let newer = |app: &Self| version.is_some_and(|v| v > app.state.own_doc.version());
+        // The answer shows no newer document, so a read that brought none isn't made again for
+        // each such answer: a counterparty would decide how often the app reads.
+        if newer(self) && self.may_reread(&me) {
             self.refresh_identity().await?;
+            if newer(self) {
+                self.peer_rereads.insert(me, self.now());
+            }
         }
         self.note_known_version(pubky, version).await
     }
