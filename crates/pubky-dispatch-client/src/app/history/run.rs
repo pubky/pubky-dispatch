@@ -14,7 +14,7 @@ use pubky_dispatch_core::history::{IndexPage, IndexRoot, MAX_STORED_LEN, StoredK
 use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::shared::ApplicationRef;
 
-use super::super::records::{Collection, PolicyFamily};
+use super::super::records::{Collection, Fetched, PolicyFamily, WriteRead};
 use super::super::send::is_local;
 use super::super::{App, AppError, SharedRecord};
 use super::files::{Closed, FileRead, Opened, READS_AT_ONCE, Unusable, current, read_all};
@@ -57,7 +57,7 @@ pub struct HistoryRun {
 #[derive(Default)]
 pub(super) struct At {
     /// The Dispatch's write of the history record at the last step.
-    over: Option<ApplicationRef>,
+    pub(super) over: Option<ApplicationRef>,
     /// Whether a run that moves records only reads at the Homeserver, since that refused the app
     /// something in this folder before.
     pub(super) only_reads: Option<bool>,
@@ -357,6 +357,17 @@ struct Unread {
     gone: Vec<[u8; 32]>,
     /// Why the app can't read one that is there.
     closed: Option<Closed>,
+}
+
+/// What a read of the history record says of the write that is at the Dispatch now
+/// ([`App::read_history_record`]).
+enum Current {
+    /// The app holds it, or there is no record.
+    Held,
+    /// The app doesn't take it.
+    NotTaken,
+    /// Nothing: the answer is from before what the app has seen, for one.
+    Unsaid,
 }
 
 /// What a step of a run came to.
@@ -806,44 +817,75 @@ impl App {
         Ok(if changed { Step::Again } else { Step::Done })
     }
 
-    /// Read the history record from the Dispatch: whether there is something else to go on from
-    /// than what was `asked` for. The app may have taken another write since it asked.
+    /// Read the history record from the Dispatch, and what the app holds of the write that is there
+    /// now. An answer that says nothing of the record now is no reason to remove a part of an
+    /// index, nor to take one for lost.
+    ///
+    /// # Errors
+    ///
+    /// A failed call, which one to a Dispatch that doesn't host the identity is too.
+    async fn read_history_record(&mut self, place: &Place) -> Result<Current, AppError> {
+        self.ready_local().await?;
+        self.refuse_when_stopped()?;
+        let target = &place.target;
+        let natural_key = Some(target.natural_key.as_slice());
+        let read = self.fetch_record(&place.key, &target.collection, natural_key);
+        let read = read.await?;
+        let (standing, _) = standing(&self.history_view(), place)?;
+        Ok(match read {
+            Fetched::NotHosted(error) => return Err(AppError::Dispatch(*error)),
+            Fetched::Absent(_) | Fetched::Read(WriteRead::Taken | WriteRead::Equal) => {
+                match standing {
+                    // The answer is from before the write that the app saw and didn't take.
+                    Standing::Unknown(_) => Current::Unsaid,
+                    _ => Current::Held,
+                }
+            }
+            Fetched::Read(read) if read.says_of_now() => Current::NotTaken,
+            Fetched::Read(_) => Current::Unsaid,
+        })
+    }
+
+    /// Read the history record again after a part of the index that was `asked` for is missing:
+    /// `None` where nothing else is there to go on from. The app may have taken another write
+    /// since it asked.
     async fn read_record_again(
         &mut self,
         place: &Place,
         asked: Option<&Wants>,
-    ) -> Result<Step, AppError> {
-        self.read_record(&place.target).await?;
+    ) -> Result<Option<Step>, AppError> {
+        let current = self.read_history_record(place).await?;
         let (standing, _) = standing(&self.history_view(), place)?;
-        let same = standing.wants().as_ref() == asked;
-        Ok(if same { Step::Done } else { Step::Again })
+        if standing.wants().as_ref() != asked {
+            return Ok(Some(Step::Again));
+        }
+        Ok(matches!(current, Current::Unsaid).then_some(Step::Done))
     }
 
     /// Read the history record from the Dispatch before a step that another write of it changes:
     /// `None` where the app holds the current one, as before. There is nothing to go on from yet in
-    /// one that the app can't take.
+    /// one that the app can't take, or without an answer about it.
     pub(super) async fn another_write(&mut self, place: &Place) -> Result<Option<Step>, AppError> {
         let before = self.history_base(place).await?;
-        self.read_record(&place.target).await?;
+        let current = self.read_history_record(place).await?;
         if matches!(self.changed_since(place, &before).await?, Step::Again) {
             return Ok(Some(Step::Again));
         }
-        let (standing, _) = standing(&self.history_view(), place)?;
-        Ok(matches!(standing, Standing::Unknown(_)).then_some(Step::Done))
+        Ok((!matches!(current, Current::Held)).then_some(Step::Done))
     }
 
     /// Read the history record of which the app didn't take a write ([`Standing::Unknown`]). It
     /// isn't asked for again in every run, unless what kept the app from taking it may pass: the
-    /// directory of the identity's apps couldn't be read.
+    /// directory of the identity's apps couldn't be read, or the Dispatch said nothing of it.
     async fn read_unknown(&mut self, place: &Place) -> Result<Step, AppError> {
         // The read may bring another certificate of this app.
         let answer = self.unusable(None);
-        self.read_record(&place.target).await?;
+        let current = self.read_history_record(place).await?;
         let (standing, _) = standing(&self.history_view(), place)?;
         if !matches!(standing, Standing::Unknown(_)) {
             return Ok(Step::Again);
         }
-        if self.directory_failed_ms.is_none() {
+        if self.directory_failed_ms.is_none() && !matches!(current, Current::Unsaid) {
             self.note_withheld(place, standing.wants().as_ref(), answer, Rests::All);
         }
         Ok(Step::Done)
@@ -934,14 +976,15 @@ impl App {
                     // Another app's index may have taken the place of the one just read.
                     let asked = run.at.asked.clone();
                     match self.read_record_again(&place, asked.as_ref()).await? {
-                        Step::Done if unread.closed.is_some() => {
+                        None if unread.closed.is_some() => {
                             let answer = unusable(unread.closed);
                             self.note_withheld(&place, asked.as_ref(), answer, Rests::All);
                             run.leave();
                         }
-                        Step::Done => self.miss(&place, unread.gone, &mut run.at)?,
+                        None => self.miss(&place, unread.gone, &mut run.at)?,
+                        Some(Step::Done) => run.leave(),
                         // The next step goes by that one.
-                        _ => {}
+                        Some(_) => {}
                     }
                 }
             }

@@ -189,11 +189,17 @@ impl KeptIndex {
         self.files.iter().take(self.own).any(|own| own == file)
     }
 
-    /// Whether the index the history record names lists the record at `key` in `file`, so that
-    /// every app finds it there.
+    /// Whether the index the history record names lists the record at `key` in `file`.
     pub(super) fn lists(&self, file: &[u8; 32], key: &[u8; 32]) -> bool {
-        self.listed(key)
-            .any(|listed| !listed.earlier && self.files.get(listed.file) == Some(file))
+        self.listed_in(key).contains(file)
+    }
+
+    /// The files the index the history record names lists the record at `key` in, where every app
+    /// finds it.
+    pub(super) fn listed_in(&self, key: &[u8; 32]) -> Vec<[u8; 32]> {
+        let own = self.listed(key).filter(|listed| !listed.earlier);
+        let files = own.filter_map(|listed| self.files.get(listed.file));
+        files.copied().collect()
     }
 
     /// The names of the files that may hold the record at `key`, the index's own first.

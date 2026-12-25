@@ -64,7 +64,7 @@ impl App {
         let compared = &self.state.compared_copies.kept;
         let mut files = BTreeSet::new();
         for record in self.kept_deleted(place, index, known).await? {
-            let mut listed = index.files_of(&record.key);
+            let mut listed = index.listed_in(&record.key);
             listed.retain(|file| !compared.has(&self.state, place, file, &record));
             files.extend(listed);
         }
@@ -112,7 +112,7 @@ impl App {
                 };
                 if !is_kept
                     || record.divergent
-                    || index.files_of(&record.key).is_empty()
+                    || index.listed_in(&record.key).is_empty()
                     || !self.belongs_to(place, &record.collection, &record.policy)
                 {
                     continue;
@@ -139,7 +139,7 @@ impl App {
             return Ok(());
         };
         for record in self.kept_deleted(place, &index, known).await? {
-            for name in index.files_of(&record.key) {
+            for name in index.listed_in(&record.key) {
                 let unread = match files.get(&name) {
                     // It wasn't read this time.
                     None => continue,

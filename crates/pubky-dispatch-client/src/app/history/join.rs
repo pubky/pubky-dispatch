@@ -8,14 +8,14 @@ use pubky_dispatch_core::history::{
     HistoryPointer, Index, IndexPage, IndexRoot, IndexUpdate, ListedFile, Stored, StoredKind,
 };
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::ops::{OpKind, RecordVersion, SignedOp};
+use pubky_dispatch_core::ops::{OpKind, SignedOp};
 use pubky_dispatch_core::sealed::RecordValue;
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::RecordAnswer;
 use super::super::{App, AppError, Refusal};
 use super::files::{Closed, Opened, READS_AT_ONCE, current, read_all};
-use super::index::{Rests, Wants, pointer};
+use super::index::{Rests, Standing, Wants, pointer, standing};
 use super::lost::find_unlisted;
 use super::run::{At, HistoryBase, Outcome, Reads, Step, Work, read_missing, unread};
 use super::{HistoryHomeserver, Place};
@@ -156,12 +156,7 @@ impl App {
         let over = self.history_base(place).await?;
         // An app that may not write the history record leaves the joining to one that may, if the
         // identity has one. Without a history record it looks for a root first.
-        let policy = &place.target.collection.policy;
-        let held = self.held_record(&place.key).await?;
-        let version = held.map_or(RecordVersion::NONE, |held| {
-            held.base(&place.key, &self.state).0
-        });
-        let may_write = policy.allows_write(version, false, &self.state.cert);
+        let may_write = self.may_name_index(place).await?;
         if over.is_some() && !may_write {
             self.note_withheld(place, at.asked.as_ref(), self.unusable(None), Rests::All);
             return Ok(Step::Done);
@@ -337,6 +332,18 @@ impl App {
         }
     }
 
+    /// Whether the app may name an index it wrote. Other calls of it may have come in since: it
+    /// goes on in a later run where one leaves it unable to write now, or to say how the history
+    /// stands.
+    pub(super) async fn may_write_index(&self, place: &Place) -> Result<bool, AppError> {
+        let (standing, _) = standing(&self.history_view(), place)?;
+        let is_known = !matches!(
+            standing,
+            Standing::Left | Standing::Unreadable | Standing::Unknown(_)
+        );
+        Ok(is_known && self.can_seal(place) && self.may_write_now().await?)
+    }
+
     /// Whether the app has the key of the current data epoch: without it, it can write neither a
     /// history file, nor an index, nor the history record.
     pub(super) fn can_seal(&self, place: &Place) -> bool {
@@ -487,6 +494,9 @@ impl App {
     ) -> Result<Step, AppError> {
         if self.history_base(place).await? != base {
             return Ok(Step::Again);
+        }
+        if !self.may_write_index(place).await? {
+            return Ok(Step::Done);
         }
         let value = match base.as_ref().and_then(|(record, _)| pointer(record)) {
             Some(pointer) => pointer.with_index(name),

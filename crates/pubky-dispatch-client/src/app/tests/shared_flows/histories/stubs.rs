@@ -2,6 +2,7 @@
 //! the app didn't take.
 
 use super::idle::assert_moving_rests;
+use super::meanwhile::{answers_from, at_the_dispatch, not_hosted};
 use super::moving::{RECORDS, live_at_dispatch, move_all, paths, put_value, with_finished_records};
 use super::*;
 use crate::app::feed::{Owed, OwedCall};
@@ -314,11 +315,21 @@ async fn test_history_record_not_taken_from_a_first_listing_is_read_again() {
     assert_eq!(moved(&s, &phone, "b").await, Moved::Listed(vec![file.name]));
 }
 
-/// The Dispatch shows the history record with the certificate of another app, and the directory,
-/// which has the right one, doesn't answer. The app doesn't go by an earlier history record
-/// either. The background work asks for the record once more. For somebody who waits it is asked
-/// for again. After a provider loss it doesn't count any more, and the background work joins the
-/// indexes.
+/// The directory answers without the apps it has, `times` times.
+fn directory_without_apps(s: &Setup, times: usize) {
+    for _ in 0..times {
+        s.w.dispatch.fail_next(Fault::Replace {
+            path: "/directory".into(),
+            member: "apps".into(),
+            value: json!([]),
+        });
+    }
+}
+
+/// The Dispatch shows the history record with the certificate of another app, and the directory
+/// answers without the right one. The app doesn't go by an earlier history record either. The
+/// background work asks for the record once more. For somebody who waits it is asked for again.
+/// After a provider loss it doesn't count any more, and the background work joins the indexes.
 #[tokio::test]
 async fn test_history_record_that_cant_be_taken_is_asked_for_once() {
     for (earlier, lost) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -339,8 +350,7 @@ async fn test_history_record_that_cant_be_taken_is_asked_for_once() {
         let key = shown_with_another_cert(&s, &mut phone, &files, true).await;
         let before = held_version(&phone, &key).await;
         assert_eq!(before.is_some(), earlier);
-        no_directory(&s, 0);
-        no_directory(&s, 0);
+        directory_without_apps(&s, 2);
         phone.read_record(&history()).await.unwrap();
         assert_eq!(held_version(&phone, &key).await, before, "{case}");
         background(&s, &mut phone).await;
@@ -353,6 +363,43 @@ async fn test_history_record_that_cant_be_taken_is_asked_for_once() {
         } else {
             index_of(&s, &mut phone, &["b"]).await;
         }
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, "b").await, listed, "{case}");
+    }
+}
+
+/// An answer that says nothing of the history record, or a directory that doesn't answer, isn't why
+/// the app can't take the record: the next background work asks for it again.
+#[tokio::test]
+async fn test_history_record_not_taken_is_read_again_after_no_answer() {
+    for case in ["not hosted", "no record", "earlier record", "no directory"] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        if case == "earlier record" {
+            let file = put_file(&s, &phone, &[("a", &["1"])]);
+            let root = put_index(&s, &phone, &[file]);
+            name_root(&mut phone, root).await;
+        }
+        let before = at_the_dispatch(&s, &phone);
+        let file = put_file(&s, &phone, &[("b", &["1"])]);
+        let files = std::slice::from_ref(&file);
+        shown_with_another_cert(&s, &mut phone, files, true).await;
+        directory_without_apps(&s, 1);
+        phone.read_record(&history()).await.unwrap();
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{case}");
+        let mut put_back = None;
+        match case {
+            "not hosted" => not_hosted(&s),
+            "no directory" => no_directory(&s, 0),
+            _ => put_back = Some(answers_from(&s, &phone, before)),
+        }
+        let task = phone.next_history_task(&mut HistoryRun::reading()).await;
+        assert!(!matches!(task, Ok(Some(_))), "{case}");
+        if let Some(put_back) = put_back {
+            put_back();
+        }
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{case}");
+        background(&s, &mut phone).await;
         let listed = Moved::Listed(vec![file.name]);
         assert_eq!(moved(&s, &phone, "b").await, listed, "{case}");
     }
@@ -535,8 +582,7 @@ async fn test_history_moves_nothing_beside_a_record_it_cant_take() {
         let file = put_file(&s, &phone, &[("b", &["1"])]);
         let files = std::slice::from_ref(&file);
         Box::pin(shown_with_another_cert(&s, &mut phone, files, true)).await;
-        no_directory(&s, 0);
-        no_directory(&s, 0);
+        directory_without_apps(&s, 2);
         if seen {
             phone.read_record(&history()).await.unwrap();
         }
