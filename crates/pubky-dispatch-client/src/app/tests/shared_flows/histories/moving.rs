@@ -3,6 +3,8 @@
 
 use std::collections::BTreeSet;
 
+use pubky_dispatch_core::http::{NoticeReason, RecoveryNotice};
+
 use super::movable::movable;
 use super::*;
 use crate::app::records::{SeenMark, seen_key};
@@ -283,6 +285,89 @@ async fn test_history_leaves_a_record_with_something_open_about_it() {
         assert!(live_at_dispatch(&s, &phone, "r0"), "{case:?}");
         assert_eq!(moved(&s, &phone, "r0").await, Moved::NotListed, "{case:?}");
         assert!(!live_at_dispatch(&s, &phone, "r1"), "{case:?}");
+    }
+}
+
+/// While a write may still be answered, the app asks for nothing and moves nothing. The record it
+/// was of then waits anew.
+#[tokio::test]
+async fn test_history_moves_nothing_behind_an_unanswered_batch() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    s.w.dispatch.fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    let written = phone.put_record(&s.target("r0"), &big("r0"), vec![]).await;
+    assert!(written.unwrap_err().kept_batch().is_some());
+    assert!(movable(&s, &phone).await.is_empty());
+    assert_eq!(move_all(&s, &mut phone).await, 0);
+    phone.receive(None).await.unwrap();
+    assert_eq!(movable(&s, &phone).await, RECORDS[1..]);
+    move_all(&s, &mut phone).await;
+    assert!(live_at_dispatch(&s, &phone, "r0"));
+    assert_eq!(moved(&s, &phone, "r0").await, Moved::NotListed);
+    assert!(!live_at_dispatch(&s, &phone, "r1"));
+}
+
+/// While the service has the app recover first, there is nothing to judge, and a run asks for
+/// nothing. Once the app has followed its provider, the records move.
+#[tokio::test]
+async fn test_history_moves_nothing_while_the_app_may_not_write() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    let notice = RecoveryNotice {
+        generation: 1,
+        reason: NoticeReason::Behind,
+        permanent: false,
+    };
+    s.w.dispatch.fail_next(Fault::Error {
+        path: "/feed".into(),
+        code: ErrorCode::RecoveryRequired,
+        current: notice.to_current(),
+    });
+    assert!(phone.receive(None).await.unwrap().stopped);
+    assert!(movable(&s, &phone).await.is_empty());
+    assert_eq!(move_all(&s, &mut phone).await, 0);
+    assert!(live_at_dispatch(&s, &phone, "r0"));
+    phone.follow_provider().await.unwrap();
+    assert_eq!(movable(&s, &phone).await, RECORDS);
+    move_all(&s, &mut phone).await;
+    assert!(!live_at_dispatch(&s, &phone, "r0"));
+}
+
+/// From now on the Dispatch refuses a write that needs more storage, until deletes make room.
+fn fill_storage(s: &Setup) {
+    let mut dispatch = s.w.dispatch.lock();
+    let values = dispatch.shared.records.values();
+    let stored = values.map(|record| record.value_bytes).sum();
+    dispatch.ops_limits.record_quota_bytes = stored;
+}
+
+/// An account at its storage quota gets room from a move: the history record goes with the first
+/// deletes. Also where that batch didn't get through at once.
+#[tokio::test]
+async fn test_history_move_makes_room_at_the_storage_quota() {
+    for cut_off in [false, true] {
+        let (s, mut phone) = Box::pin(with_finished_records()).await;
+        fill_storage(&s);
+        let (target, more) = (s.target("more"), big("more"));
+        let refused = phone.put_record(&target, &more, vec![]).await;
+        assert_eq!(refused.unwrap_err().code(), Some(ErrorCode::QuotaExceeded));
+        assert!(phone.kept_batches().await.unwrap().is_empty());
+        if cut_off {
+            s.w.dispatch.fail_next(Fault::Unreachable {
+                path: "/ops".into(),
+                after: 0,
+            });
+            let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+            let (_, error) = failed_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
+            assert!(error.kept_batch().is_some());
+            assert!(RECORDS.iter().all(|r| live_at_dispatch(&s, &phone, r)));
+            phone.receive(None).await.unwrap();
+        }
+        move_all(&s, &mut phone).await;
+        phone.put_record(&target, &more, vec![]).await.unwrap();
+        let filed = BTreeSet::from_iter(RECORDS[..8].iter().copied());
+        assert_eq!(found_in_files(&s, "new").await, filed, "{cut_off}");
     }
 }
 

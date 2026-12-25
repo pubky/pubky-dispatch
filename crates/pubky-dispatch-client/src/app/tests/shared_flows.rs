@@ -176,15 +176,10 @@ impl Protocol for ItemsProtocol {
             let seen = cx.record_seen(&key).unwrap().unwrap();
             assert_eq!(held.content.value(), Some(seen.as_slice()));
             assert!(!held.flagged && !held.not_taken && !held.divergent);
-            if self
-                .qualify_items
-                .load(std::sync::atomic::Ordering::Relaxed)
-            {
-                assert!(matches!(
-                    cx.put_record(&target, &value(&["n1", "first"]), vec![]),
-                    Err(AppError::Refused(Refusal::Usage(_)))
-                ));
-            }
+            assert!(matches!(
+                cx.put_record(&target, &value(&["n1", "first"]), vec![]),
+                Err(AppError::Refused(Refusal::Usage(_)))
+            ));
             let condition = cx.record_condition(&key).unwrap();
             assert!(cx.write_held_record(&[0; 32], None, vec![]).is_err());
             cx.write_held_record(
