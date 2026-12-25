@@ -1,10 +1,9 @@
 # Pubky Dispatch test vectors
 
 Test vectors for the Pubky Dispatch's wire format in `spec/wire-format.md`. Every file is computed from fixed
-keys and fixed randomness, by the reference prototype's own code, shared separately, or, for the cases
-"How the files were generated" lists, by `pubky-dispatch-core`, so any implementation of the Dispatch, a signer
-or an app can check its encodings, signatures, derivations, envelopes and state rules against them byte for
-byte.
+keys, fixed randomness and declared inputs, and `pubky-dispatch-core` rebuilds them all, so any implementation
+of the Dispatch, a signer or an app can check its encodings, signatures, derivations, envelopes and state rules
+against them byte for byte.
 
 The files use a sample protocol, `tasks`, described in the spec's Section 1, whose names the Dispatch treats as opaque: the scopes, message kinds, collections and app record member in them are those of `tasks`. This set depends on no other.
 
@@ -150,9 +149,9 @@ Each case replaces the named part in the accepted export. `entry_proof` replaces
 One inherited example needs a later vector change because correcting it changes published values: the invitation URI names Bob, while Alice's wallet registers the code hash and the HTTP example presents the code to Alice.
 
 ## How the files were generated
-A reference prototype, shared separately, generated every file but the cases `pubky-dispatch-core` adds (below). The core's vector tests read every file and check the published bytes and expected verdicts. The coverage table below identifies the values the core writes. The rebuild test checks which carriers it can reproduce with their published values blanked. The signer's, the client's and the service's tests check their own parts against the same files.
+The writer in the core's vector tests rebuilds all twelve files and compares them with the published ones. The core's vector tests read every file and check the published bytes and expected verdicts. The coverage table below identifies the values the core writes. The rebuild test checks which carriers it can reproduce with their published values blanked. The signer's, the client's and the service's tests check their own parts against the same files.
 
-`pubky-dispatch-core`, the Dispatch's core crate in this repository, added these cases, each built from the fixed keys and the files' own values, with the seeds of this README where it seals:
+`pubky-dispatch-core`, the Dispatch's core crate in this repository, added these cases to the first set, each built from the fixed keys and the files' own values, with the seeds of this README where it seals:
 - `export.json` `claim_rejections`: the `failed` entry signed by the executor under its own certificate, naming the wallet as its writer, and the claim marked `rebuilt` on an account without a provider loss;
 - `documents.json` `approval.rejections` (the part through data epoch 3) and `identity_rejections` (the two `connect_requests` cases);
 - `identifiers.json` covers the create and delete scope tags alone and together, with and without permanence (wire 1.5). `operations.json` `record_scopes` uses the wallet and executor grants to exercise create, update and delete authority. The nonce and batch ID use the seeds `operations/record-scopes/<name>/nonce` and `operations/record-scopes/<name>/batch` (wire 6.2).

@@ -789,6 +789,14 @@ mod tests {
         .await?;
         world.advance_ms(STEP_MS);
         manager.deny(&bob.public()).await?;
+        // An app loaded again reads the lists for the gap, whose answer is gone.
+        wallet = App::load(
+            world.app_env(store.clone()),
+            protocols.clone(),
+            AppConfig::default(),
+            wallet.app_id(),
+        )
+        .await?;
         store.fail_put_once(b"lc/lists_at");
         if !matches!(
             wallet.receive_and_look_up(None).await,
