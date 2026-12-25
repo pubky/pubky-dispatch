@@ -74,6 +74,8 @@ async fn test_history_lost_part_is_listed_again_from_the_folder() {
         let now = phone.highest_service_time().unwrap();
         if case == Case::Everything {
             assert_eq!(moved_of(&s, &phone, "a", now).await, MOVED_LOST);
+            // Nothing is listed again before a file begins another index.
+            assert_eq!(repair(&s, &mut phone).await, 0);
             continue;
         }
         let gone = case == Case::PageAndFile;
