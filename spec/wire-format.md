@@ -113,6 +113,7 @@ Vectors: `encoding.json` `lp` and `u64_be`.
 | Collection ID | `C = derive("pubky-dispatch/v1/collection-id", identity, naming_key, collection name)`. The inputs are the raw 32-byte public identity, the raw 32-byte naming key and the exact canonical UTF-8 name bytes, in that order. Each input has its own `u32_be` length prefix (1.4) |
 | Record blind | `record_blind(C, natural key) = derive("pubky-dispatch/v1/record-blind", naming_key, C, natural key bytes)`. Use the raw naming key and collection ID |
 | Record key | `K = derive("pubky-dispatch/v1/record", C, record_blind(C, natural key), policy hash)`. All three inputs are raw 32-byte values. Every signed `record.put` carries the record blind as `id_inputs.blinded_key` (6.2) |
+| History file binding | `derive("pubky-dispatch/v1/history-file", history record key, kind)`, `kind` being `file`, `page` or `root` in ASCII; it stands in the place of the record key in the AAD of a history file (3.14) |
 | Chain item hash | `hash(lp("pubky-dispatch/v1/item", item type, signed document bytes))` (6.6) |
 | Chain hash | `hash(lp("pubky-dispatch/v1/chain", previous chain hash, chain envelope bytes))` (6.6) |
 | Invite code hash | `hash(code bytes)`, the code decoded from base64url (1.7) |
@@ -1129,6 +1130,65 @@ The signer's records, backed up in the form of a hand-over addressed to the iden
 - **Declaring a provider loss with the key alone** (spec 12.6, 12.8), on the user's confirmation of the survey, from whatever the store holds but records another version of the app wrote, which it refuses: the install reads the Homeserver's `identity.json`, the backup if it opens, and the copies in its store's records, state and flow, wherever they still verify, the backup a delivery in flight sealed and the App IDs a declared recovery's enrollment names included; then `GET /apps` (7.4.12) at every service those copies name, and at every service the copies read there name in turn (at most 32), where an `account` association (7.4.18) shows it serves the account, and at the service picked. An answer from a named service that fails counts as none; at the service picked, discovery must answer, and a transport failure there is returned for a retry. It builds on the copy of the highest generation, then version, a service's first among equals, refused as above when it carries a member the install doesn't read. It takes the records as a recovery with the key alone does, from that copy, every backup that opens and its own records, a `listed_cert` (7.4.12) from the answer of the service that holds that copy, or, where none read holds it, of the first that answered, adding as revoked a listed app any service it read shows revoked or departed, distrusted from the earliest of a picked time, its revocation and its departure; for an app the copy removes, an earlier picked time than its `removed` entry's replaces that time in every version it signs. The App IDs revoked for good that the copy neither lists nor removes are kept as far as a move's enrollment carrying the copy can name them within seven eighths of its cap (7.1), so the identity's later versions fit. The survey binds the identity, the service picked, the key and the association and creation its discovery showed, the copy built on, each app's fate and time, the earlier times, the revoked App IDs, the earlier certificates dropped, and the backup found. At the declaration the install reads everything again and acts on the survey confirmed, with the certificates and answers the new reads add: a source that shows less, or nothing, changes nothing; a copy above the one confirmed, a revocation or an earlier time it didn't show, or another key, association or creation at the service picked refuses the declaration before anything is written. It commits the records with the recovery's state (spec 12.6 step 1) and the enrollment (3.7) at the service picked, selected from that discovery and naming every App ID revoked for good the copy doesn't list, then delivers as a declared provider loss: the next generation after the copy's, or after one a declared recovery may have started, or one the records saw a version of their own at, if higher, `recovery_from` the one before, `signer` its own install's ID by the same rule, `version` above every version any copy or the survey showed and every one its records spent (`records_behind` included, and the version after one handed over), with `prev` `null`. An enrollment answer naming another key than the discovery is refused, and the recovery declared again. It writes the backup once that delivery has won where the copy names another install, names a certificate it doesn't hold, or there is none, and before it otherwise. With no copy anywhere, the first document is the provider loss's first-document shape (3.3): `recovery_from` is the seconds of the time, the later of the device's clock and the picked service's `observed_at` (7.4.18), that one counted at most a day ahead of the device's, `generation` one more, and `version` above that time in milliseconds times 1,000, plus a random part below 1,000.
 - The `account_created` implementation and regeneration of the shared plaintext fixtures are pending as in 3.12.
 - Vectors: `envelopes.json` `signer_backup` (alice's backup in one part, with fixed randomness, at its `path`), `keys.json` (each identity's backup key) and `signatures.json` (its label).
+
+### 3.14 History files
+
+The files of a history at the Homeserver and the value of its history record (spec 10.4). A history's folder is the protocol's. Below it, each file has a kind and a name:
+
+| Kind | Path | Holds |
+|---|---|---|
+| `file` | `file/<name>` | moved records |
+| `page` | `page/<name>` | a list of history files |
+| `root` | `root/<name>` | the list of pages |
+
+- **Name:** `hash()` of the exact bytes stored (1.5), as `b64(32)`. A reader hashes what it read and refuses other bytes.
+- **Stored bytes:** the JSON of a Sealed value (6.2), without unknown members: a reader refuses a file with one. `scope` is the read scope of the history record's policy, sealed at the writer's current data epoch. In the AAD the place of the record key is taken by `derive("pubky-dispatch/v1/history-file", K, kind)`, `K` being the history record's key (32 raw bytes) and `kind` the ASCII bytes of the kind. So a file opens only as its own kind, in its own history, of its own identity. The padding and limits are those of a record's value. An empty plaintext is refused.
+- **Reading:** at most 350,571 bytes: 349,547 characters for the largest `ct` in base64url and 1,024 for the rest. A longer file is refused unread.
+- Files aren't sealed again when the data epoch changes. An approval gives an app the keys of every epoch so far (spec 3.5).
+
+**History record** (a shared record value):
+
+| Field | Type | Req | Constraints |
+|---|---|---|---|
+| `v` | int | yes | 1 |
+| `index` | `b64(32)` | yes | the name of the current root |
+
+**File:**
+
+| Field | Type | Req | Constraints |
+|---|---|---|---|
+| `v` | int | yes | 1 |
+| `records` | array | yes | at least one, ascending by the bytes of `key`, no key twice |
+| `records[].collection` | string | yes | the collection's name |
+| `records[].key` | `b64(32)` | yes | the record's key at the service |
+| `records[].value` | object | yes | the record's value as it was there, every member kept |
+
+**Page:**
+
+| Field | Type | Req | Constraints |
+|---|---|---|---|
+| `v` | int | yes | 1 |
+| `files` | array | yes | at least one, no name twice |
+| `files[].name` | `b64(32)` | yes | the history file's name |
+| `files[].keys` | `b64` | yes | the first 12 bytes of each of its keys, in the file's order, joined: a multiple of 12 bytes, at least 12 |
+
+**Root:**
+
+| Field | Type | Req | Constraints |
+|---|---|---|---|
+| `v` | int | yes | 1 |
+| `pages` | array | yes | `b64(32)` each, at least one, none twice |
+| `lost_before` | time | no | set once a part of the index was lost, and then kept by every later root |
+
+- A `v` other than 1 can't be read. An app never writes in place of a root or history record with a later `v`, nor of one sealed under a scope key it lacks.
+- A reader skips a record whose `collection` it doesn't know, and takes the rest of the file.
+- In the history record, a file, a page and a root, a reader ignores members it doesn't know. It keeps them when it writes a page, a root or the history record again.
+- Each plaintext is at most 262,140 bytes of JSON, as a record's value (6.2). A record that doesn't fit into a file alone stays at the service.
+- **Adding a file:** its entry goes into the root's last page if it fits there, giving a new page in that one's place, otherwise into a new page at the end.
+- A key whose first 12 bytes match while the file doesn't have the key isn't in that file.
+- **A key no file lists:** without `lost_before`, its record isn't in the history. With it, that holds only where the date the protocol gives the record is `lost_before` or later. A record dated before it can't be told: the lost part may have listed it.
+
+Vectors: `history.json`.
 
 ## 4. The binary envelope
 
@@ -3424,5 +3484,6 @@ The prototype fixes every other detail above. These it leaves open, so this docu
 | A39 | How long a frozen service answers the public read with its freeze | while frozen, and after a move at least `record_max_age` counted from the last export call it answered, plus a day; the reader follows a freeze once | the prototype deletes a frozen account only when the signer erases it (7.4.16, `directory::public_identity`); `inbox_identity` |
 | A40 | A full connect request list | refused with `429 quota_exceeded` `connect_requests`, checked before the deny list; `GET /connect` reports `max_pending` and `full` | `connect::post_connect`, `get_connect`, `ConnectList` |
 | A41 | The cap on an invite code's uses | `max_invite_uses` 100 | the same |
+| A42 | History files | named by the hash of their bytes, so that a file can't be replaced; three folders by kind, so that a listing after a provider loss reads the names of roots only; 12 bytes of each key in a page, since two of a million keys share them with a chance of about 1 in 10^17 and the file has the whole key | none |
 
 The vector files follow these choices wherever the prototype has a value to compute.

@@ -1,0 +1,237 @@
+{
+  "accepted": [
+    {
+      "json": "{\"v\":1,\"index\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"more\":1}",
+      "name": "a history record with a member the reader does not know",
+      "reads": "record"
+    },
+    {
+      "json": "{\"v\":1,\"records\":[{\"collection\":\"later\",\"key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"value\":{\"v\":1}},{\"collection\":\"closed_tasks\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"value\":{}}]}",
+      "name": "a history file with a record of a collection the reader does not know",
+      "reads": "file"
+    },
+    {
+      "json": "{\"v\":1,\"files\":[{\"name\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"keys\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",\"more\":1}],\"other\":{\"a\":[]}}",
+      "name": "an index page with members the reader does not know",
+      "reads": "page"
+    },
+    {
+      "json": "{\"v\":1,\"pages\":[\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\"],\"more\":1}",
+      "name": "an index root with a member the reader does not know",
+      "reads": "root"
+    },
+    {
+      "json": "{\"v\":1,\"pages\":[\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\"],\"lost_before\":\"2026-01-01T00:00:30.123Z\"}",
+      "name": "an index root after a part of the index was lost",
+      "reads": "root"
+    }
+  ],
+  "data_epoch": 2,
+  "description": "A history (wire 3.14) of alice: the files, index page and index root the Homeserver holds, each sealed for its kind and named by the hash of its bytes, and the value of the history record that names the root. The scope key is alice's scope_key(2, \"tasks\") from keys.json. The file holds two records of the collection closed_tasks of the sample protocol tasks, with their values byte for byte.",
+  "folder": "/priv/tasks/v1/history/",
+  "history_record": {
+    "collection": "task_history",
+    "key": "kzVESiv8O5bqIK50D3ohaZYb6HP3F52OZxulResv54Y",
+    "natural_key": "closed_tasks",
+    "value": "{\"v\":1,\"index\":\"_q0VFZeWGcAdboAE-49VpV_D6KOjW3oJqLVL0Bbj-Yk\"}"
+  },
+  "look_up": {
+    "cases": [
+      {
+        "answer": "listed",
+        "dated": "2026-01-01T00:00:30.123Z",
+        "files": [
+          "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+        ],
+        "key": "ERERERERERERERERERERERERERERERERERERERERERE",
+        "name": "a key one file lists"
+      },
+      {
+        "answer": "listed",
+        "dated": "2026-01-01T00:00:30.123Z",
+        "files": [
+          "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE",
+          "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+        ],
+        "key": "EhISEhISEhISEhISEhISEhISEhISEhISEhISEhISEhI",
+        "name": "a key two files list"
+      },
+      {
+        "answer": "listed",
+        "dated": "2026-01-01T00:00:30.122Z",
+        "files": [
+          "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI"
+        ],
+        "key": "ExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExM",
+        "name": "a key one file lists, dated before the loss"
+      },
+      {
+        "answer": "listed",
+        "dated": "2026-01-01T00:00:30.123Z",
+        "files": [
+          "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
+        ],
+        "key": "ERERERERERERERERVVVVVVVVVVVVVVVVVVVVVVVVVVU",
+        "name": "a key that shares its first 12 bytes with a listed one"
+      },
+      {
+        "answer": "not listed",
+        "dated": "2026-01-01T00:00:30.123Z",
+        "files": [],
+        "key": "FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ",
+        "name": "a key no file lists, dated at the time of the loss"
+      },
+      {
+        "answer": "can't tell",
+        "dated": "2026-01-01T00:00:30.122Z",
+        "files": [],
+        "key": "FBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQ",
+        "name": "a key no file lists, dated a millisecond before it"
+      }
+    ],
+    "page": "{\"v\":1,\"files\":[{\"name\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"keys\":\"EREREREREREREREREhISEhISEhISEhIS\"},{\"name\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"keys\":\"EhISEhISEhISEhISExMTExMTExMTExMT\"}]}",
+    "root": "{\"v\":1,\"pages\":[\"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM\"],\"lost_before\":\"2026-01-01T00:00:30.123Z\"}"
+  },
+  "records": [
+    {
+      "collection": "closed_tasks",
+      "key": "jbCJoXHtGfi83M2EuwWxhYtG_igE1vyvrGtPIKedcM4",
+      "natural_key": "feed the cat",
+      "value": "{\"v\": 1, \"status\": \"done\"}"
+    },
+    {
+      "collection": "closed_tasks",
+      "key": "8YODrhteF5Vhm_dhYu4gPP2gk_ZJFozqCSr4PSz2C7s",
+      "natural_key": "water the plants",
+      "value": "{\"status\":\"done\",\"task\":\"Water the plants\",\"v\":1}"
+    }
+  ],
+  "rejections": [
+    {
+      "json": "{\"v\":2,\"index\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\"}",
+      "name": "a history record of a later version",
+      "reads": "record",
+      "rule": "v"
+    },
+    {
+      "json": "{\"v\":1}",
+      "name": "a history record without a root",
+      "reads": "record",
+      "rule": "index"
+    },
+    {
+      "json": "{\"v\":2,\"records\":[{\"collection\":\"closed_tasks\",\"key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"value\":{}}]}",
+      "name": "a history file of a later version",
+      "reads": "file",
+      "rule": "v"
+    },
+    {
+      "json": "{\"v\":1,\"records\":[]}",
+      "name": "a history file without a record",
+      "reads": "file",
+      "rule": "one record at least"
+    },
+    {
+      "json": "{\"v\":1,\"records\":[{\"collection\":\"closed_tasks\",\"key\":\"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI\",\"value\":{}},{\"collection\":\"closed_tasks\",\"key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"value\":{}}]}",
+      "name": "a history file whose records descend",
+      "reads": "file",
+      "rule": "ascending by key"
+    },
+    {
+      "json": "{\"v\":1,\"records\":[{\"collection\":\"closed_tasks\",\"key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"value\":{}},{\"collection\":\"closed_tasks\",\"key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"value\":{}}]}",
+      "name": "a history file with a record twice",
+      "reads": "file",
+      "rule": "each key once"
+    },
+    {
+      "json": "{\"v\":1,\"records\":[{\"collection\":\"closed_tasks\",\"key\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"value\":[]}]}",
+      "name": "a history file whose value is not an object",
+      "reads": "file",
+      "rule": "an object"
+    },
+    {
+      "json": "{\"v\":1,\"files\":[]}",
+      "name": "an index page without a file",
+      "reads": "page",
+      "rule": "one file at least"
+    },
+    {
+      "json": "{\"v\":1,\"files\":[{\"name\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"keys\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"},{\"name\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"keys\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}",
+      "name": "an index page with a file twice",
+      "reads": "page",
+      "rule": "each file once"
+    },
+    {
+      "json": "{\"v\":1,\"files\":[{\"name\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"keys\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}",
+      "name": "an index page with a cut key",
+      "reads": "page",
+      "rule": "12 bytes a key"
+    },
+    {
+      "json": "{\"v\":1,\"files\":[{\"name\":\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"keys\":\"\"}]}",
+      "name": "an index page with a file without a key",
+      "reads": "page",
+      "rule": "one key at least"
+    },
+    {
+      "json": "{\"v\":2,\"pages\":[\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\"]}",
+      "name": "an index root of a later version",
+      "reads": "root",
+      "rule": "v"
+    },
+    {
+      "json": "{\"v\":1,\"pages\":[]}",
+      "name": "an index root without a page",
+      "reads": "root",
+      "rule": "one page at least"
+    },
+    {
+      "json": "{\"v\":1,\"pages\":[\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\",\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\"]}",
+      "name": "an index root with a page twice",
+      "reads": "root",
+      "rule": "each page once"
+    },
+    {
+      "json": "{\"v\":1,\"pages\":[\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE\"],\"lost_before\":\"soon\"}",
+      "name": "an index root whose loss has no time",
+      "reads": "root",
+      "rule": "a time"
+    }
+  ],
+  "scope": "tasks",
+  "stored": [
+    {
+      "aad_hex": "000000187075626b792d64697370617463682f76312f7365616c656400000020cae868928268b49f0add7b766b25f7901ae63832a8e12282ff800a5db948de42000000057461736b7300000020ccec3d7c954f6f2483d00b444e024858b4a52f9cf474f67fe4433f937fbb5fa0",
+      "json": "{\"v\":1,\"records\":[{\"collection\":\"closed_tasks\",\"key\":\"jbCJoXHtGfi83M2EuwWxhYtG_igE1vyvrGtPIKedcM4\",\"value\":{\"v\": 1, \"status\": \"done\"}},{\"collection\":\"closed_tasks\",\"key\":\"8YODrhteF5Vhm_dhYu4gPP2gk_ZJFozqCSr4PSz2C7s\",\"value\":{\"status\":\"done\",\"task\":\"Water the plants\",\"v\":1}}]}",
+      "kind": "file",
+      "name": "KJ4cPqSR5M9q-xPPPrcxUQ8pYXbrQ1z5zE0cU8-3FtE",
+      "nonce_hex": "3974e959121cc6145f704ae17a2f2584ff441280d3ccc22f",
+      "nonce_seed_label": "history/file/nonce",
+      "path": "/priv/tasks/v1/history/file/KJ4cPqSR5M9q-xPPPrcxUQ8pYXbrQ1z5zE0cU8-3FtE",
+      "slot_hex": "ccec3d7c954f6f2483d00b444e024858b4a52f9cf474f67fe4433f937fbb5fa0",
+      "stored": "{\"data_epoch\":2,\"scope\":\"tasks\",\"nonce\":\"OXTpWRIcxhRfcErhei8lhP9EEoDTzMIv\",\"ct\":\"WwybCCHAosOvxCv74_DqE_WSLkzisD6K08Tzq-Nk_64H-Doxhvyq6YU40cl--Rnv_dRvbHCsDNIUuVzP722IpbyVtkbPgaF5M-f0rL9JNcqHrC1_URfqjUS8SmDDyYDDJKtk5J4yL_25zw16ZNoudZUJLBS-W1vsFDeDhoaU5_zQmSt9n3BQlE-tydNlYNfe3Nu86K1zYn2d8c3I8DPXRzXQ0dax2Glhto2Q8eaJA43VI4bxQk2TQ9A2WC1J3rHunKT_9gD5W_wSZR9xktkE7VoZ2xpdy_FHnNgCdFIuVP2euwH0yUh_A_8Ok2_3QITRj1lvtUC923WsnV7eC1yCXbI_oHqDu9NGiKax3DFxXwIYWiU9I6pMjGQmOCT2iyjJASrol67F-dxuwHGtosMcVm3lmzgWG85Q1e93Kf967fdE-yiU0Jceh0yT1JaMPSDySRDWuFK9irRkFPsrxjYldyhvM43cIitgN9id8mJVKtvVp2ckdufS9hEMclh8Nr7yc-O6ldTvWtaTL5OkHOKPIxwankt3QJQpp_kgiVIlKVJHzJ08gewx3jEMiOd2s6xZzuHwoZOv_2r6DrJYYxaGRmRO_TxswOAkk5GPZIjBHq7x26wcml3MnZtAAWIvpYJ8JGHSM4aUeeldNUYUe158rEKSQBWnwwAy5-QTmGWx1DFzAJF3xKh1XsoK8cxezxk4\"}"
+    },
+    {
+      "aad_hex": "000000187075626b792d64697370617463682f76312f7365616c656400000020cae868928268b49f0add7b766b25f7901ae63832a8e12282ff800a5db948de42000000057461736b73000000207b672692cdb8fe99d47139c038b0e122afd90b66a5481cba9dd389123c8494d9",
+      "json": "{\"v\":1,\"files\":[{\"name\":\"KJ4cPqSR5M9q-xPPPrcxUQ8pYXbrQ1z5zE0cU8-3FtE\",\"keys\":\"jbCJoXHtGfi83M2E8YODrhteF5Vhm_dh\"}]}",
+      "kind": "page",
+      "name": "01GgGtK1IJOnt8LLfnnUKEG4VxMhLZCruznwpDYkUVQ",
+      "nonce_hex": "2bb722c0464f77e52c7c7dde16e040c9e3aa1516924fac30",
+      "nonce_seed_label": "history/page/nonce",
+      "path": "/priv/tasks/v1/history/page/01GgGtK1IJOnt8LLfnnUKEG4VxMhLZCruznwpDYkUVQ",
+      "slot_hex": "7b672692cdb8fe99d47139c038b0e122afd90b66a5481cba9dd389123c8494d9",
+      "stored": "{\"data_epoch\":2,\"scope\":\"tasks\",\"nonce\":\"K7ciwEZPd-UsfH3eFuBAyeOqFRaST6ww\",\"ct\":\"yJrc7Wpl_6rg53Z9mAwv3E4g0jqRQKrBnD7-M6YKWrdawUbivGnFn0LRMKR6UGiZ_132MGil1LQk_VY9vhX1y4RCQCtB3aIaDebaRq9JVQb4By__1kDO1h8aNgXVl02c-fc0TPxBdo4UqqhPl8Jv6J8zpcjgiSLs5LPQKTT_JxluTtydxwpe3aW3s0DrhovVJcOoacgMJQmnmCoNQdNBRWQ0EomrrQJ79L1a62tWMl1MFrqcHZXRCmN_qE1CFTaDhvIABfWzxYEZjdW5_Jge0wOLN8oMpmIJEAfniH06RHLw7wXt-lSvuJ4nn7Oku_USkO6_oqLdWpfss6FoK1PHEwpVv24oZKcSMIF3qBs6s7dO5NDlPDiDaUx92XK30mGW1Pm5tXa0q993MdCfEGfaGubz8RTi3Wkr3z_itxacmQXQo4na5Vt82MMa-TCoKoB3KjogU6N4FHZRWRUcOwXHwMC1BrTUh2fCrO1f7FUlnAa4T0MrbNx33yEGumpX9q18U6bryZu4wKJQskZO5cjWu9gBnM10OUfiT6HKu7h3rDQ6Ft9OHhUNCfVDFlUnhvwS_Nh2NcKJai99XpgpygVPOAMXGvhU38NDKatr3v_QSGBfxtusxSmLHL6J-p5Gz1XcVM4teSHkvV2GjGh0yTxi5glRQdHS3omR5rS9CFO4V4Hfhleg3fA-qx2hvUMpv7qC\"}"
+    },
+    {
+      "aad_hex": "000000187075626b792d64697370617463682f76312f7365616c656400000020cae868928268b49f0add7b766b25f7901ae63832a8e12282ff800a5db948de42000000057461736b7300000020869acb9bda7e5b112c562f4dd7f179dbb3d994c89d96ff229df146ff3923cbf1",
+      "json": "{\"v\":1,\"pages\":[\"01GgGtK1IJOnt8LLfnnUKEG4VxMhLZCruznwpDYkUVQ\"]}",
+      "kind": "root",
+      "name": "_q0VFZeWGcAdboAE-49VpV_D6KOjW3oJqLVL0Bbj-Yk",
+      "nonce_hex": "f53ba938ee1d2ed13112c0d6536752e63820b77cdd09861f",
+      "nonce_seed_label": "history/root/nonce",
+      "path": "/priv/tasks/v1/history/root/_q0VFZeWGcAdboAE-49VpV_D6KOjW3oJqLVL0Bbj-Yk",
+      "slot_hex": "869acb9bda7e5b112c562f4dd7f179dbb3d994c89d96ff229df146ff3923cbf1",
+      "stored": "{\"data_epoch\":2,\"scope\":\"tasks\",\"nonce\":\"9TupOO4dLtExEsDWU2dS5jggt3zdCYYf\",\"ct\":\"5iQTNVbQSy7cYO2hDlazntad1IULxtuUw9a3O5jw9rlDd-O1n2RPoAcxnWWxRuO9VvpTykjFF9i5QDca5KqS5WD-jlL5Bwq1JiMtR0wtoRzNQeICvstSXKihMGJ_0U7APcMLfPwluw3SLWmX8JFSFo2O9CJ5E_qBT6-saCNNRqb7cHBbx3N6PbL_yf8PAML-pJji72tBKhg673nc2I13TN-FrQT6N2hTsufCQOy7SsI-EvccmSYEcHwQxBdq4LNrd0sGpdUoy1Mi9q4af6FzV8d7XauaUIT5T5dKIcYnwedEEQMl62K9-FdgG2l8PSe5vHHJeCx5Q0Ns_4t0BJWndyNxqdo5soMxTdy-V__pTP2LDtYYPU9Z2r6JCokcUtSPPKz8Z_qjKaS16Njgt62hmZAfw2GtisGixw-IQXnBAgpVKLouq53_zkGzZOxZnPhwwA2LYeu-rILjGAMMXp2JXAJT-4BqE-MyCc3jh3vY29ukmqMbxTOqog59pGMj6aWEbLEkuOZ3oCyZoATH4IXoccGnr2mtbk2L3Yt3UzNJ6tDDACWByaKQPN0gSI-7m4u5332xforcWHDOxCsXYRmRDR8mFoRduhA8Mg3Sr0Y6Al0vLdASrHRbwsexMg1213nxHh_Tpv3zj_ZY18Jf8_5DtatDFzh_zMzEQil1qFYc7Iy5h6m68rmpZImWbhuxWV8j\"}"
+    }
+  ]
+}
