@@ -56,6 +56,7 @@ use pubky_dispatch_core::ops::{
     Condition, IdInputs, OpKind, RecordPut, RecordVersion, SignedOp, check_permanent,
 };
 use pubky_dispatch_core::records::{AppCert, AppRecord, IdentityDoc, Standing};
+use pubky_dispatch_core::scopes::parent;
 use pubky_dispatch_core::sealed::{RecordValue, SealedValue};
 use pubky_dispatch_core::shared::{ApplicationRef, WriteVersion, date_write};
 use pubky_dispatch_core::sig::SignedDoc;
@@ -1853,6 +1854,10 @@ impl App {
         tx.put(&record_key_of(key), held)?;
         let index = collection_prefix(&self.collection_id(&held.collection));
         tx.put(&format!("{index}{}", b64(key)), &held.live())?;
+        let scope = &held.policy.read_scope;
+        if parent(scope).is_some() {
+            tx.sub_scopes.push((held.collection.clone(), scope.clone()));
+        }
         if held.needs_care(&self.protocols) {
             self.set_care(key, &held.collection, true, tx).await?;
         }
@@ -1976,6 +1981,25 @@ impl App {
             }
         }
         Ok(out)
+    }
+
+    /// The read scopes of the records the app holds of `collection`, as the device has them: no
+    /// record is verified for it.
+    pub(super) async fn read_scopes_of(
+        &self,
+        collection: &str,
+    ) -> Result<BTreeSet<String>, AppError> {
+        let reader = self.reader();
+        let index = collection_prefix(&self.collection_id(collection));
+        let mut scopes = BTreeSet::new();
+        for (rest, live) in reader.scan::<bool>(&index).await? {
+            let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
+            let held: Option<HeldRecord> = reader.get(&record_key_of(&key)).await?;
+            let held = held.ok_or_else(store_corrupt)?;
+            held.check_index(collection, live)?;
+            scopes.insert(held.policy.read_scope);
+        }
+        Ok(scopes)
     }
 
     /// The records the app holds of `collection` that need care: those the protocol can't go

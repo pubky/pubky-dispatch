@@ -794,6 +794,8 @@ pub(crate) struct Tx {
     pub(super) list_positions: BTreeMap<String, super::FeedPosition>,
     /// This commit can retire per-key observations the local feed cursor has reached.
     pub(super) advanced_list_cursor: bool,
+    /// The collection and read scope of each record written with a sub-scope.
+    pub(super) sub_scopes: Vec<(String, String)>,
 }
 
 impl Tx {
@@ -806,6 +808,7 @@ impl Tx {
             local: Vec::new(),
             list_positions: BTreeMap::new(),
             advanced_list_cursor: false,
+            sub_scopes: Vec::new(),
         }
     }
 

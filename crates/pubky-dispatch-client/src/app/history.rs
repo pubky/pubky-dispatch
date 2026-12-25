@@ -26,7 +26,7 @@ pub(super) use index::{KEPT_IN_PLACE, OpenIndexes, WithheldIndexes, clear_on_lea
 pub(super) use join::JoinedRoots;
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
-pub(super) use run::WantedHistories;
+pub(super) use run::{SubScopes, WantedHistories};
 pub(super) use stubs::Stubs;
 
 use pubky_dispatch_core::history::Binding;

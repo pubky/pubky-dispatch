@@ -140,6 +140,23 @@ impl WantedHistories {
     }
 }
 
+/// The read scopes of the records the app holds, by collection, for each collection whose records
+/// were gone through. A write adds its own ([`App::commit`]), so no run goes through them again. One
+/// that no record has any more may stay: its history has nothing to do. In memory only.
+#[derive(Clone, Debug, Default)]
+pub(in crate::app) struct SubScopes(BTreeMap<String, BTreeSet<String>>);
+
+impl SubScopes {
+    /// Take the collection and read scope of each record of a commit.
+    pub(in crate::app) fn note(&mut self, written: Vec<(String, String)>) {
+        for (collection, scope) in written {
+            if let Some(scopes) = self.0.get_mut(&collection) {
+                scopes.insert(scope);
+            }
+        }
+    }
+}
+
 /// One thing to do at the identity's Homeserver ([`HistoryTask::run`]).
 pub struct HistoryTask {
     identity: [u8; 32],
@@ -392,7 +409,7 @@ impl App {
     /// the records that belong to it count too. One that the protocol can't have is `failed` and
     /// left out.
     async fn history_places(
-        &self,
+        &mut self,
         failed: &mut Option<AppError>,
     ) -> Result<VecDeque<Place>, AppError> {
         let mut scopes: BTreeSet<String> = self
@@ -409,8 +426,12 @@ impl App {
             if collection.family == PolicyFamily::SubScopes
                 && (lost || histories.contains(&collection.name))
             {
-                let records = self.records_of(&collection.name).await?;
-                scopes.extend(records.into_iter().map(|record| record.policy.read_scope));
+                let held = match self.sub_scopes.0.get(&collection.name) {
+                    Some(held) => held.clone(),
+                    None => self.read_scopes_of(&collection.name).await?,
+                };
+                scopes.extend(held.iter().cloned());
+                self.sub_scopes.0.insert(collection.name.clone(), held);
             }
         }
         let mut members = Vec::new();

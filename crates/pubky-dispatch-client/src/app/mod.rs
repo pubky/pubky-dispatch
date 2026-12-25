@@ -1013,6 +1013,8 @@ pub struct App {
     absences: history::Absences,
     /// The histories somebody waits for. In memory only.
     wanted_histories: history::WantedHistories,
+    /// The read scopes of the records held, for finding the histories. In memory only.
+    sub_scopes: history::SubScopes,
     /// The indexes this app joined that no history record names yet, in memory only.
     joined_roots: history::JoinedRoots,
     /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
@@ -1450,6 +1452,7 @@ impl App {
                 history_run: std::sync::Weak::new(),
                 absences: history::Absences::default(),
                 wanted_histories: history::WantedHistories::default(),
+                sub_scopes: history::SubScopes::default(),
                 joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
@@ -1673,6 +1676,7 @@ impl App {
                 history_run: std::sync::Weak::new(),
                 absences: history::Absences::default(),
                 wanted_histories: history::WantedHistories::default(),
+                sub_scopes: history::SubScopes::default(),
                 joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
@@ -3703,6 +3707,7 @@ impl App {
                 history_run: std::sync::Weak::new(),
                 absences: history::Absences::default(),
                 wanted_histories: history::WantedHistories::default(),
+                sub_scopes: history::SubScopes::default(),
                 joined_roots: history::JoinedRoots::default(),
                 kept_wait: None,
                 loss_upload_wait: None,
@@ -5556,6 +5561,7 @@ impl App {
         self.state.stubs = history::Stubs::default();
         self.absences = history::Absences::default();
         self.wanted_histories = history::WantedHistories::default();
+        self.sub_scopes = history::SubScopes::default();
         self.joined_roots = history::JoinedRoots::default();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
@@ -5644,6 +5650,8 @@ impl App {
         let save_needs_reload = std::mem::replace(&mut self.save_needs_reload, true);
         let duties = tx.take_reports();
         let renewal = tx.renewal.take();
+        // One of a write that fails does no harm there.
+        self.sub_scopes.note(std::mem::take(&mut tx.sub_scopes));
         // Box the list checks and store write so a nested receive step can save on a small stack.
         let result = Box::pin(async {
             if let Err(error) = self.retain_list_positions(&mut tx).await {
