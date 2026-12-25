@@ -2038,6 +2038,25 @@ async fn test_role_first_setup_at_a_gone_service_goes_on_where_the_identity_was_
 }
 
 #[tokio::test]
+async fn test_role_first_setup_without_its_key_tells_so() {
+    // The vault gives no key, so the service was asked nothing. The first setup tells that,
+    // and is held only once it was asked, though another install set the identity up meanwhile
+    // (Dispatch account binding 3).
+    let world = World::new();
+    let (store, env) = stopped_at_a_gone_service(&world, false).await;
+    drop(world.enrolled().await);
+    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+    let records = snapshot(&world, &store);
+    let secret = world.vault.0.lock().unwrap().take();
+    let failed = signer.resume().await.unwrap_err();
+    assert_eq!(failed, SignerError::Key(KeyError::Missing));
+    assert_eq!(snapshot(&world, &store), records);
+    *world.vault.0.lock().unwrap() = secret;
+    let held = Refusal::FirstEnrollmentHeld.into();
+    assert_eq!(signer.resume().await.unwrap_err(), held);
+}
+
+#[tokio::test]
 async fn test_role_first_setup_at_a_gone_service_waits_where_nothing_is_set_up() {
     // Nothing shows the identity set up, so there is nothing to restore: the first setup stays
     // as it is, and these calls leave it to its own.
@@ -2060,15 +2079,19 @@ async fn test_role_first_setup_at_a_gone_service_waits_where_nothing_is_set_up()
 async fn test_restore_in_place_of_a_first_setup_at_a_gone_service() {
     // The signer is open, and nothing asked it to go on since another install set the identity
     // up elsewhere: the restore the user confirms finds that itself, and refuses only where
-    // nothing is set up (Dispatch account binding 3, spec 12.8).
+    // nothing is set up. So does the survey of a recovery with the key alone, which writes
+    // nothing (Dispatch account binding 3, spec 12.8).
     for signed in [false, true] {
         for set_up in [false, true] {
             let label = format!("signed {signed}, set up {set_up}");
             let world = World::new();
             let (store, env) = stopped_at_a_gone_service(&world, signed).await;
             let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+            let records = snapshot(&world, &store);
             if !set_up {
-                let records = snapshot(&world, &store);
+                let refused = signer.survey_key_recovery().await;
+                let in_progress = Refusal::FlowInProgress.into();
+                assert_eq!(refused.unwrap_err(), in_progress, "{label}");
                 let refused = signer.restore(UserConfirmed::shown_and_confirmed()).await;
                 assert_eq!(
                     refused.unwrap_err(),
@@ -2078,7 +2101,11 @@ async fn test_restore_in_place_of_a_first_setup_at_a_gone_service() {
                 assert_eq!(snapshot(&world, &store), records, "{label}");
                 continue;
             }
-            drop(world.enrolled().await);
+            let (other, _) = world.enrolled().await;
+            let shown = signer.survey_key_recovery().await.expect(&label);
+            assert_eq!(shown.signer, other.install_id(), "{label}");
+            assert_eq!(snapshot(&world, &store), records, "{label}");
+            drop(other);
             let restored = signer.restore(UserConfirmed::shown_and_confirmed()).await;
             restored.expect(&label);
             assert_eq!(signer.alerts(), [], "{label}");

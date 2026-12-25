@@ -1934,25 +1934,29 @@ impl Signer {
 
     /// Hold a first setup in progress where the Homeserver shows the identity set up by another
     /// install, whatever the service this one chose answers: that one can be gone, or never have
-    /// been a Dispatch (Dispatch account binding 3). Returns whether one is held. A read that
-    /// fails, or a file that doesn't read, shows nothing.
+    /// been a Dispatch (Dispatch account binding 3). Returns whether one is held.
     pub(super) async fn hold_where_set_up_elsewhere(&mut self) -> Result<bool> {
-        if !matches!(self.flow, Some(Flow::Enroll { .. })) {
-            return Ok(false);
-        }
-        if !self.first_enrollment_held() {
-            if !matches!(self.shown_at_homeserver().await, Ok(true)) {
-                return Ok(false);
-            }
+        let overtaken = self.first_setup_overtaken().await;
+        if overtaken && !self.first_enrollment_held() {
             self.keep_first_enrollment_held().await?;
         }
-        Ok(true)
+        Ok(overtaken)
+    }
+
+    /// Whether a first setup is in progress and held, or would be
+    /// ([`Signer::hold_where_set_up_elsewhere`]), with nothing written. A read that fails, or
+    /// a file that doesn't read, shows nothing.
+    async fn first_setup_overtaken(&self) -> bool {
+        matches!(self.flow, Some(Flow::Enroll { .. }))
+            && (self.first_enrollment_held()
+                || matches!(self.shown_at_homeserver().await, Ok(true)))
     }
 
     /// The outcome of a first setup whose service gave `failed` for an answer: it is tried
     /// again, unless the identity was set up elsewhere ([`Signer::hold_where_set_up_elsewhere`]).
+    /// A failure of this install's own key or store is no answer, and is told.
     async fn first_setup_failed(&mut self, failed: SignerError) -> Result<()> {
-        if self.hold_where_set_up_elsewhere().await? {
+        if matches!(failed, SignerError::Dispatch(_)) && self.hold_where_set_up_elsewhere().await? {
             return Err(Refusal::FirstEnrollmentHeld.into());
         }
         Err(failed)
@@ -3549,8 +3553,10 @@ impl Signer {
         }
         let mut state = self.state.clone();
         state.generation_seen = state.generation_seen.max(generation);
-        // A backup owed would hold the older records: the one there is newer.
+        // A backup owed would hold the older records: the one there is newer. The end of a
+        // staged admission is the newer copy's to send.
         state.backup_owed = false;
+        state.admission_settled();
         state.records_behind = Some(version);
         state.signed_through = state.signed_through.max(version);
         state.alert(Alert::RecordsBehind {

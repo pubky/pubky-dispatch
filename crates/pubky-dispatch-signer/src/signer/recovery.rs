@@ -971,6 +971,7 @@ impl Signer {
     /// service with no recovery sends nothing and owes nothing more, and an install that no
     /// longer signs stops there.
     pub(super) async fn end_owed_admission(&mut self) -> Result<()> {
+        self.check_named()?;
         let staged = |read: &super::DispatchRead| {
             read.answer
                 .recovery

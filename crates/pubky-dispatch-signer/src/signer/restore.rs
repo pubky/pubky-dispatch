@@ -469,6 +469,7 @@ pub(super) fn restored_alerts(state: &SignerState) -> Vec<Alert> {
                     | Alert::RenewalsStopped { .. }
                     | Alert::LapsingWithOpenAttempts { .. }
                     | Alert::RenewalRefused { .. }
+                    | Alert::AdmissionNotEnded
                     | Alert::TakeOverRefused
                     | Alert::KeyNotInstalled
             )

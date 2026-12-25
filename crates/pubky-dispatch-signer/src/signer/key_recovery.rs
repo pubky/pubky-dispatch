@@ -494,8 +494,10 @@ impl Signer {
     /// [`SignerError::Alarm`] while an alarm is held; the Dispatch's or the Homeserver's error.
     pub async fn survey_key_recovery(&mut self) -> Result<KeyRecoverySurvey> {
         self.refresh().await?;
-        let recovering = matches!(self.flow, Some(Flow::KeyRecover { .. }));
-        check_local_restore(&self.state, !recovering && self.flow_blocks_restore())?;
+        // Over a first setup overtaken elsewhere, as [`Signer::restore`] goes.
+        let goes_over = matches!(self.flow, Some(Flow::KeyRecover { .. }))
+            || self.first_setup_overtaken().await;
+        check_local_restore(&self.state, !goes_over && self.flow_blocks_restore())?;
         self.survey_held_records().await
     }
 
