@@ -9042,6 +9042,31 @@ async fn test_receive_refused_about_the_caller_fails_and_keeps_the_batch() {
     );
 }
 
+/// A write that failed on the device keeps that error, also when its kept batch can't be read
+/// either.
+#[tokio::test]
+async fn test_batch_local_failure_stays_the_error_of_a_kept_batch_that_doesnt_read() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let mut tx = app.tx().unwrap();
+    let id = pubky_dispatch_core::enc::b64(&[7; 16]);
+    tx.put(&format!("opq/{id}"), &json!("not a batch")).unwrap();
+    app.commit(tx).await.unwrap();
+    let failed = AppError::Kept {
+        batch_id: [7; 16],
+        error: Box::new(AppError::Store(crate::error::StoreError::Full)),
+    };
+    let error = app.forget_unapplied(failed).await.unwrap();
+    assert_eq!(error.kept_batch(), Some([7; 16]));
+    assert!(
+        matches!(
+            error.unkept(),
+            AppError::Store(crate::error::StoreError::Full)
+        ),
+        "{error:?}"
+    );
+}
+
 /// A kept batch whose record doesn't read fails every read, as it fails every write:
 /// corruption doesn't pass silently.
 #[tokio::test]
