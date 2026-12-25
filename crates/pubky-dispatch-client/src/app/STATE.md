@@ -386,8 +386,9 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   kept-only original intent's origin without changing that batch; an existing reconstructed
   copy is never promoted by a later queue. The inventory scans every retained producer,
   not the latest message-status index, and uses dispatch's hold and protocol decisions.
-- **A call checks the retained copies it is about.** One about a message looks up its `out/`,
-  `sent/` and `opq/` copies by `msg_id`; one about what the app still has to send checks every
+- **A call checks the retained copies it is about.** `App::sent_message` checks just the
+  `sent/` copy at `msg_id`. A call about delivery checks the message's `out/`, `sent/` and
+  `opq/` copies. A call about what the app still has to send checks every
   `out/` and `opq/` copy, each with its `sent/` copy. A re-send after a provider loss checks
   every `sent/` copy, and the other copies of the messages it sends again, before it queues
   the first. Each copy's signature is checked, and

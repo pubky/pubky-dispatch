@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use super::*;
 use crate::app::records::{HeldRecord, LIST_DUE, collection_prefix, previous, record_key_of};
 use crate::app::state::SCAN_PAGE;
-use crate::app::uploaded::divergent_key;
+use crate::app::uploaded::{DIVERGENT_PREFIX, divergent_key};
 use crate::error::StoreError;
 use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, WriteBatch};
 
@@ -16,6 +16,7 @@ pub(super) struct Counting {
     inner: MemoryStore,
     scans: AtomicU64,
     index_scans: AtomicU64,
+    divergence_scans: AtomicU64,
     gets: AtomicU64,
     bytes: AtomicU64,
 }
@@ -25,6 +26,7 @@ pub(super) struct Counting {
 pub(super) struct Reads {
     pub(super) scans: u64,
     index_scans: u64,
+    divergence_scans: u64,
     pub(super) gets: u64,
     bytes: u64,
 }
@@ -35,6 +37,7 @@ impl Counting {
         Reads {
             scans: self.scans.swap(0, SeqCst),
             index_scans: self.index_scans.swap(0, SeqCst),
+            divergence_scans: self.divergence_scans.swap(0, SeqCst),
             gets: self.gets.swap(0, SeqCst),
             bytes: self.bytes.swap(0, SeqCst),
         }
@@ -63,6 +66,8 @@ impl StateStore for Counting {
         self.scans.fetch_add(1, SeqCst);
         if prefix.starts_with(b"recc/") {
             self.index_scans.fetch_add(1, SeqCst);
+        } else if prefix == DIVERGENT_PREFIX.as_bytes() {
+            self.divergence_scans.fetch_add(1, SeqCst);
         }
         let page = self.inner.scan(ns, prefix, after, limit)?;
         page.iter().for_each(|(_, value)| self.count(value));
@@ -176,21 +181,59 @@ async fn test_collection_index_reads_one_collection_whatever_the_others_hold() {
     assert_eq!(keys_of(&app, &read).await, keys);
     let alone = store.take();
     let others = fill(&mut app, &other, 20, 4096).await;
-    // The marks of the others' divergent uploads aren't read either.
+    store.take();
+    assert_eq!(keys_of(&app, &read).await, keys);
+    assert_eq!(store.take(), alone);
+    // The scan sees the other collection's marks too, but none apply here.
     let mut tx = app.tx().unwrap();
     for key in &others {
         tx.put(&divergent_key(key), &()).unwrap();
     }
     app.commit(tx).await.unwrap();
     store.take();
-    assert_eq!(keys_of(&app, &read).await, keys);
-    assert_eq!(store.take(), alone);
+    let records = app.records_of(&read.name).await.unwrap();
+    assert!(records.iter().all(|record| !record.divergent));
+    assert_eq!(store.take().gets, alone.gets);
     assert_eq!(keys_of(&app, &other).await, others);
     assert!(store.take().bytes > alone.bytes);
     // Every record of the index is a record held, and the reverse.
     let rows = app.reader().scan_raw("recc/").await.unwrap().len();
     assert_eq!(rows, app.reader().scan_raw("rec/").await.unwrap().len());
     assert!(app.records_of("sample.unknown").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_records_of_scans_divergence_once_for_several_records() {
+    let s = Setup::new();
+    let store = Arc::new(Counting::default());
+    let mut app = wallet_on(&s, store.clone(), vec![items()]).await;
+    fill(&mut app, &items(), 1, 0).await;
+    store.take();
+    assert_eq!(app.records_of(&items().name).await.unwrap().len(), 1);
+    let reads = store.take();
+    assert_eq!((reads.gets, reads.divergence_scans), (2, 0));
+
+    let keys = fill(&mut app, &items(), 3, 0).await;
+    for (count, scans) in [(1, 0), (2, 1)] {
+        let mut tx = app.tx().unwrap();
+        app.note_divergent(&keys[count], true, &mut tx)
+            .await
+            .unwrap();
+        app.commit(tx).await.unwrap();
+        store.take();
+        let care = app.records_needing_care(&items().name).await.unwrap();
+        let reads = store.take();
+        assert_eq!(care.len(), count);
+        assert!(care.iter().all(|record| record.divergent));
+        assert_eq!((reads.gets, reads.divergence_scans), (3, scans));
+    }
+    let records = app.records_of(&items().name).await.unwrap();
+    let reads = store.take();
+    assert_eq!((reads.gets, reads.divergence_scans), (3, 1));
+    assert_eq!(records.len(), 3);
+    for record in records {
+        assert_eq!(record.divergent, record.key != keys[0]);
+    }
 }
 
 #[tokio::test]

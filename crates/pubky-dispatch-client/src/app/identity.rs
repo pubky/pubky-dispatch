@@ -13,19 +13,25 @@
 //!
 //! [`App::refresh_identity`] reads the own copy from the Homeserver and says whether the read
 //! confirmed the copy held, which an attempt needs within the last 60 seconds (Dispatch spec
-//! 12.6).
+//! 12.6). [`App::read_claim_and_identity`] makes that read beside the read of the attempt's
+//! claim.
 //!
 //! The Homeserver is read through [`HomeserverReader`], one method, so tests can fake it.
 //! The Pubky implementation (a `PublicStorage` read of
 //! `/pub/pubky-dispatch/v1/identity.json`) belongs to the host's Pubky integration and isn't
 //! part of this crate yet.
 
+use std::pin::pin;
+use std::sync::Arc;
+
+use futures_util::future::{Either, select};
 use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc, VersionOrder};
 use pubky_dispatch_core::sig::SignedDoc;
 
-use super::App;
 use super::error::{Alarm, AppError, Refusal};
 use super::state::{CachedDoc, Floor, Reader, SourceReads, Tx, key};
+use super::{App, ClaimRead};
+use crate::clock::Clock;
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
 
@@ -92,6 +98,13 @@ pub(crate) struct Confirmed {
     pub(crate) start: crate::clock::ClockSample,
 }
 
+/// What the Homeserver answered to one read of the own `identity.json`, not yet taken.
+struct OwnIdentityAnswer {
+    /// When the request began.
+    start: crate::clock::ClockSample,
+    read: Result<Option<IdentityDoc>, AppError>,
+}
+
 impl App {
     /// Read the own `identity.json` from the Homeserver and take it if newer (Dispatch spec
     /// 4.3): the app calls this when the Homeserver's event stream names the document, after
@@ -118,42 +131,99 @@ impl App {
             if self.state.gone.is_some() {
                 return Err(Refusal::Gone.into());
             }
-            let identity = self.state.meta.identity;
-            let start = self.clock.sample();
-            let read = read_homeserver(self.env.homeserver.as_ref(), &identity).await;
-            self.now();
-            let doc = match read {
-                Ok(Some(doc)) => doc,
-                Ok(None) => return Ok(IdentityRefresh::Missing),
-                Err(AppError::Transport(_)) => return Ok(IdentityRefresh::Unavailable),
-                Err(error) => return Err(error),
-            };
-            // The read's own time: taking the copy may commit and fetch keys first, and the
-            // confirmation is only as fresh as the read (Dispatch spec 12.6).
-            let served = doc.version();
-            let newer = self.take_own_copy(doc).await?;
-            let held = self.state.own_doc.version();
-            if served != held {
-                return Ok(IdentityRefresh::Older { served });
-            }
-            if self.clock.elapsed(&start).is_none() {
-                return Ok(IdentityRefresh::ClockMovedBack { newer });
-            }
-            let confirmed_at = start.at_ms;
-            self.identity_confirmed = Some(Confirmed {
-                version: held,
-                start,
-            });
-            Ok(if newer {
-                IdentityRefresh::Newer {
-                    version: held,
-                    confirmed_at,
-                }
-            } else {
-                IdentityRefresh::Current { confirmed_at }
-            })
+            let answer = self.ask_own_identity().await;
+            self.take_own_identity(answer).await
         })
         .await
+    }
+
+    /// Read a claim ([`App::read_claim`]) and the own `identity.json` from the Homeserver
+    /// ([`App::refresh_identity`]) at the same time: the two reads an app makes before the
+    /// batch of an attempt go to different servers, and neither needs the other's answer
+    /// (Dispatch spec 4.3, 10.2, 12.6).
+    ///
+    /// The claim's answer is taken first, whichever comes first. The result of the identity's
+    /// read stands beside the claim, so the caller judges the claim before it acts on what
+    /// that read found: a claim that is settled says so also while the Homeserver doesn't
+    /// answer. An alarm in it has stopped the app, as one from [`App::refresh_identity`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::read_claim`]. The call then returns without waiting for the Homeserver, and
+    /// takes nothing of its answer.
+    pub async fn read_claim_and_identity(
+        &mut self,
+        claim_key: &[u8; 32],
+    ) -> Result<(Option<ClaimRead>, Result<IdentityRefresh, AppError>), AppError> {
+        Box::pin(async move {
+            // The claim can wait for the store before it checks whether the app is
+            // stopped. Check here too, before either server is asked (Dispatch spec 10.1).
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            let (claim, answer) = {
+                let identity = pin!(self.ask_own_identity());
+                let claim = pin!(self.read_claim(claim_key));
+                match select(claim, identity).await {
+                    Either::Left((claim, identity)) => (claim?, identity.await),
+                    Either::Right((answer, claim)) => (claim.await?, answer),
+                }
+            };
+            Ok((claim, self.take_own_identity(answer).await))
+        })
+        .await
+    }
+
+    /// Ask the Homeserver for the own `identity.json`. The request holds nothing of the app
+    /// and changes nothing in it: [`App::take_own_identity`] judges the answer.
+    fn ask_own_identity(&self) -> impl Future<Output = OwnIdentityAnswer> + Send + use<> {
+        let homeserver = Arc::clone(&self.env.homeserver);
+        let identity = self.state.meta.identity;
+        let clock = Arc::clone(&self.clock);
+        async move {
+            let start = clock.sample();
+            let read = read_homeserver(homeserver.as_ref(), &identity).await;
+            // A clock that moved back during the read is noticed here, before it catches up.
+            clock.now_ms();
+            OwnIdentityAnswer { start, read }
+        }
+    }
+
+    /// Take what [`App::ask_own_identity`] got: every check of the copy, and the confirmation.
+    async fn take_own_identity(
+        &mut self,
+        answer: OwnIdentityAnswer,
+    ) -> Result<IdentityRefresh, AppError> {
+        let OwnIdentityAnswer { start, read } = answer;
+        let doc = match read {
+            Ok(Some(doc)) => doc,
+            Ok(None) => return Ok(IdentityRefresh::Missing),
+            Err(AppError::Transport(_)) => return Ok(IdentityRefresh::Unavailable),
+            Err(error) => return Err(error),
+        };
+        // The read's own time: taking the copy may commit and fetch keys first, and the
+        // confirmation is only as fresh as the read (Dispatch spec 12.6).
+        let served = doc.version();
+        let newer = self.take_own_copy(doc).await?;
+        let held = self.state.own_doc.version();
+        if served != held {
+            return Ok(IdentityRefresh::Older { served });
+        }
+        if self.clock.elapsed(&start).is_none() {
+            return Ok(IdentityRefresh::ClockMovedBack { newer });
+        }
+        let confirmed_at = start.at_ms;
+        self.identity_confirmed = Some(Confirmed {
+            version: held,
+            start,
+        });
+        Ok(if newer {
+            IdentityRefresh::Newer {
+                version: held,
+                confirmed_at,
+            }
+        } else {
+            IdentityRefresh::Current { confirmed_at }
+        })
     }
 
     /// When a Homeserver read last confirmed the own `identity.json` the app holds now, on
@@ -189,7 +259,9 @@ pub trait HomeserverReader: Send + Sync {
     ///
     /// The app may have several reads of different identities under way at the same time
     /// ([`super::App::flush_outbox`]), and a host may run some beside the app's other calls
-    /// ([`super::PeerAsk`]).
+    /// ([`super::PeerAsk`]). The app itself reads its own identity's beside a call to its
+    /// Dispatch ([`super::App::read_claim_and_identity`]), and drops the read when that call
+    /// fails.
     ///
     /// # Errors
     ///
@@ -368,7 +440,6 @@ mod tests {
     use pubky_dispatch_core::records::{
         IdentityBody, IdentityPolicy, Inbox, ListedApp, RemovedApp,
     };
-    use std::sync::Arc;
 
     fn doc(version: u64, change: impl Fn(&mut IdentityBody)) -> IdentityDoc {
         let key = IdentityKey::from_secret([1; 32]);

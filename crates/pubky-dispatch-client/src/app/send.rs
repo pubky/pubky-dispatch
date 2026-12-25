@@ -1420,11 +1420,17 @@ impl SentStored {
             .is_some_and(|message| message.kind == self.kind && message.msg_id == self.msg_id)
     }
 
-    /// The re-sends' acceptance times, ascending.
-    fn resent_ascending(&self) -> Vec<u64> {
-        let mut times = self.resent.clone();
-        times.sort_unstable();
-        times
+    /// What the app tells of a kept message.
+    fn into_message(mut self) -> Result<SentMessage, AppError> {
+        self.resent.sort_unstable();
+        Ok(SentMessage {
+            to: self.to,
+            kind: self.kind,
+            msg_id: self.msg_id,
+            plaintext: MessagePlaintext::decode(&self.plaintext).map_err(|_| store_corrupt())?,
+            accepted_at_ms: self.first_ms,
+            resent_at_ms: self.resent,
+        })
     }
 }
 
@@ -2919,9 +2925,7 @@ impl App {
     ) -> Result<(), AppError> {
         let mut again = Vec::new();
         for (msg_id, sent) in self.reader().scan::<SentStored>(SENT_PREFIX).await? {
-            if msg_id != sent.msg_id || !sent.is_own(&self.state.meta, &self.state.cert) {
-                return Err(store_corrupt());
-            }
+            self.check_sent(&msg_id, &sent)?;
             let last = sent
                 .resent
                 .iter()
@@ -2997,6 +3001,29 @@ impl App {
         self.kept_delivery(msg_id).await
     }
 
+    /// Refuse a kept message that isn't this app's own of `msg_id`.
+    fn check_sent(&self, msg_id: &str, sent: &SentStored) -> Result<(), AppError> {
+        if msg_id != sent.msg_id || !sent.is_own(&self.state.meta, &self.state.cert) {
+            return Err(store_corrupt());
+        }
+        Ok(())
+    }
+
+    /// The signed plaintext and acceptance times kept for `msg_id` (Dispatch spec 11),
+    /// or `None` if no sent copy is kept. [`App::delivery`] gives the current status:
+    /// while a re-send is queued, this still gives the earlier acceptances.
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or a kept message that doesn't read.
+    pub async fn sent_message(&self, msg_id: &str) -> Result<Option<SentMessage>, AppError> {
+        let Some(sent) = self.reader().get::<SentStored>(&sent_key(msg_id)).await? else {
+            return Ok(None);
+        };
+        self.check_sent(msg_id, &sent)?;
+        sent.into_message().map(Some)
+    }
+
     /// The messages sent to `pubky` that its inbox accepted within `[from_ms, until_ms]`,
     /// first acceptances and re-sends, for the protocol's answer to a re-send request
     /// (Dispatch spec 11). Each carries every acceptance time the app kept
@@ -3013,22 +3040,12 @@ impl App {
     ) -> Result<Vec<SentMessage>, AppError> {
         let mut out = Vec::new();
         for (msg_id, sent) in self.reader().scan::<SentStored>(SENT_PREFIX).await? {
-            if msg_id != sent.msg_id || !sent.is_own(&self.state.meta, &self.state.cert) {
-                return Err(store_corrupt());
-            }
+            self.check_sent(&msg_id, &sent)?;
             let within = std::iter::once(sent.first_ms)
                 .chain(sent.resent.iter().copied())
                 .any(|at| at >= from_ms && at <= until_ms);
             if sent.to == *pubky && within {
-                out.push(SentMessage {
-                    to: sent.to,
-                    kind: sent.kind.clone(),
-                    msg_id: sent.msg_id.clone(),
-                    plaintext: MessagePlaintext::decode(&sent.plaintext)
-                        .map_err(|_| store_corrupt())?,
-                    accepted_at_ms: sent.first_ms,
-                    resent_at_ms: sent.resent_ascending(),
-                });
+                out.push(sent.into_message()?);
             }
         }
         Ok(out)

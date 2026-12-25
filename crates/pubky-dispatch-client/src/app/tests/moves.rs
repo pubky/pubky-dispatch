@@ -7101,6 +7101,38 @@ async fn test_restore_then_move_keeps_no_peer_the_backup_alone_keeps() {
 }
 
 #[tokio::test]
+async fn test_list_positions_drop_only_those_the_commit_reaches() {
+    use crate::app::{FeedPosition, list_settlement::order_key, state::key};
+
+    let w = World::new();
+    let mut app = lists_app(&w, &Router::of(&w)).await;
+    let mut cursor = app.state.cursor;
+    let first = order_key("kept", &[1; 32]);
+    let next = order_key("kept", &[2; 32]);
+    let mut tx = app.tx().unwrap();
+    for (key, seq) in [(&first, cursor.seq + 1), (&next, cursor.seq + 2)] {
+        tx.list_positions.insert(
+            key.clone(),
+            FeedPosition {
+                generation: cursor.generation,
+                seq,
+            },
+        );
+    }
+    app.commit(tx).await.unwrap();
+    assert!(app.reader().exists(&first).await.unwrap());
+
+    // The commit writes the new cursor before memory takes it (Dispatch spec 8.3).
+    cursor.seq += 1;
+    let mut tx = app.tx().unwrap();
+    tx.advanced_list_cursor = true;
+    tx.put(key::CURSOR, &cursor).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(!app.reader().exists(&first).await.unwrap());
+    assert!(app.reader().exists(&next).await.unwrap());
+}
+
+#[tokio::test]
 async fn test_list_position_cleanup_runs_in_bounded_commits_across_a_restart() {
     // More kept positions than one commit removes, all behind the cursor: each commit that
     // advances the cursor removes at most the bound, the next one goes on, and a restart in
