@@ -173,8 +173,9 @@ impl SignerEnvironment {
     /// records, and `RefusalKind::WrittenByLaterVersion` that a later one wrote the backup or
     /// `identity.json`: nothing is changed, and the user updates the app.
     /// `RefusalKind::FlowInProgress` and `RefusalKind::HandingOver` mean that the records hold
-    /// a hand-over, a take-over or a first setup, which its own call ends first. Those calls,
-    /// and the rest:
+    /// a hand-over, a take-over that has won or a first setup, which its own call ends first. A
+    /// take-over that hasn't won is replaced once this install signs, and stays as it is
+    /// otherwise. Those calls, and the rest:
     /// [signer host guide, 2.13](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#213-backup-and-restore).
     pub async fn restore_own(
         &self,

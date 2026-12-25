@@ -285,6 +285,30 @@
       "request": "UdlbbLhlNV0leDm8E1gbAEA1Uyn9SggXv-euvHXbIEs",
       "v": 1
     },
+    "claim": {
+      "description": "Wire 3.10: the companion claim that delivers approval. plaintext_b64 is the approval's JSON followed by the 64-byte signature of alice's identity key over signed_prefix || SHA-256(secret) || the approval's JSON, with the secret of auth_request.",
+      "plaintext_b64": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwcm92YWwiLCJyZXF1ZXN0IjoiVWRsYmJMaGxOVjBsZURtOEUxZ2JBRUExVXluOVNnZ1h2LWV1dkhYYklFcyIsImNlcnQiOnsiYm9keSI6ImV5SjJJam94TENKcmFXNWtJam9pY0hWaWEza3RaR2x6Y0dGMFkyZ3VZWEJ3WDJObGNuUWlMQ0pwWkdWdWRHbDBlU0k2SWpOdGQyZDBjbmR1Y0c0MGFqWnVjemQ0Y0RWbmMycDRlakY1Y0hGamNXSXhhV1J2TVdaNWVqbHZlV1ptTlhGclpUVXpZbmtpTENKaGNIQmZhV1FpT2lJeGRXazJOMmQ0TmpnemFUUnVhRFZvYldkaWVYZHJjbXRuWXlJc0luTnBaMjVwYm1kZmEyVjVJam9pVUVOU1VUQTFiMEpJYmkxM2FWODJkamRDTVV4bWRtTjVTalkxWkRCcU1IWTBWMlp3TlZCMmNtMWlVU0lzSW1KMWJtUnNaVjlyWlhraU9pSndTemROV2paMmRrSmZlamRTTlZaeU9YUmZhak0wWDFObGFqUXpNbWxhTkVWak1WOXlTRmR4WDJjd0lpd2ljMk52Y0dWeklqcGJJblJoYzJ0eklpd2lkR0Z6YTNOZmNHVnZjR3hsSWl3aWRHRnphM05mY0dWdmNHeGxYMkZrYldsdUlsMHNJbkJsY20xcGMzTnBiMjV6SWpwYkltTnNZV2x0Y3k1eVpXRmtJaXdpWTJ4aGFXMXpMbmR5YVhSbElpd2liR2x6ZEhNdWNtVmhaQ0lzSW14cGMzUnpMbTFoYm1GblpTSXNJbkpsY0d4NUxtRmtaQ0pkTENKcGMzTjFaV1JmWVhRaU9pSXlNREkxTFRFeUxUQXhWREF3T2pBd09qQXdMakF3TUZvaUxDSmxlSEJwY21WelgyRjBJam9pTWpBeU5pMHhNaTB3TVZRd01Eb3dNRG93TUM0d01EQmFJbjAiLCJzaWciOiJaWlhlbWUtUWdWak5MV1o5VVQwT3hoNnpOVUtQdERrVFJqNGl4U2wxRHppS1UwbVdGMC13SmdBRy1kalhfUHFScW9ZaVdrU1gzUUdwcU9QclN3YjNCdyJ9LCJpZGVudGl0eSI6eyJib2R5IjoiZXlKMklqb3hMQ0pyYVc1a0lqb2ljSFZpYTNrdFpHbHpjR0YwWTJndWFXUmxiblJwZEhraUxDSnBaR1Z1ZEdsMGVTSTZJak50ZDJkMGNuZHVjRzQwYWpadWN6ZDRjRFZuYzJwNGVqRjVjSEZqY1dJeGFXUnZNV1o1ZWpsdmVXWm1OWEZyWlRVellua2lMQ0oyWlhKemFXOXVJam96TENKblpXNWxjbUYwYVc5dUlqb3hMQ0p6YVdkdVpYSWlPaUpxYlZOZk1tSTVMVUpvUjBWV1NUZHFabTFMVTFWbklpd2lhVzVpYjNnaU9uc2lkWEpzSWpvaWFIUjBjSE02THk5cGJtSnZlQzVsZUdGdGNHeGxJaXdpYzJWeWRtbGpaVjlyWlhraU9pSkJYMHMwTjFKTWNtcElRa0pLY1RKVk9WRndXVWRCYWt4RFFVbFlTazFwWXpGWWMyTnRWa1p4VUVKakluMHNJbkJ2YkdsamVTSTZleUpoWkcxcGMzTnBiMjRpT2lKd1pXVnlYMnhwYzNRaUxDSmpiMjV1WldOMFgzSmxjWFZsYzNSeklqcDdJbVZ1WVdKc1pXUWlPbVpoYkhObExDSnRZWGhmY0dWdVpHbHVaeUk2TlRBc0luQjFjMmdpT21aaGJITmxmWDBzSW1Gd2NITWlPbHQ3SW1Gd2NGOXBaQ0k2SWpGMWFUWTNaM2cyT0ROcE5HNW9OV2h0WjJKNWQydHlhMmRqSWl3aVkyVnlkQ0k2SW5saWJITnVaM3BOTkV4aVNFMUpNV2hTVmw5cUxXcHhlSEl6TUZFMFZYcEdWamRYV0hCdFdETlRjbXNpZlN4N0ltRndjRjlwWkNJNkluZHhkR2Q2YTNremFHUjVjamMyYVRGdmFqbHRhamd4YUc5aklpd2lZMlZ5ZENJNklrWlpjR2RLY1hWRVVuVlZhRFJsY0V4dmRISlhiR0ZEU2tWVmVXeFlWUzFuVVY4M1pYSndaM1pTYnpnaWZTeDdJbUZ3Y0Y5cFpDSTZJbmRvZDNGbE16VjFZVGxtT0dSeFptTTBhR2xtWW10MU5YUjNJaXdpWTJWeWRDSTZJaTFxVFRGVFFtUnpPV0YwVFZGcWNrdFBWM0ZxTFVrd01qTkVjamhTVm1WR1kzUjZNa2MzVm5OWFRIY2lmVjBzSW5KbGJXOTJaV1FpT2x0N0ltRndjRjlwWkNJNkltbDBkR2xtTVhsME9XaDZkM1IxZEhjMWNXMWtOV1IwYW5ONUlpd2laR2x6ZEhKMWMzUmZabkp2YlNJNklqSXdNalV0TVRJdE1UVlVNREE2TURBNk1EQXVNREF3V2lKOVhTd2laR0YwWVY5bGNHOWphQ0k2TWl3aWNtVmpiM1psY25sZlpuSnZiU0k2Ym5Wc2JIMCIsInNpZyI6IkZYMFFZenppNVJJUlJJTE5wM1FwdEFLdjJDbmVESkFvMm5jd0pyNzVIc0w4UlJrQmhubncxSFpub1Q3QVhFcV9PWk1xRk94aG9OckoySTNQR1FIN0FnIn0sImJ1bmRsZXMiOlt7ImJ1bmRsZSI6eyJlbnZlbG9wZSI6IlVFUkpNUUVCQUFIbE1RSmJwbVd0Z0ZqUVRlWmdjdlpwVWhUZGwzNFd2S2w2elY3WEpwZDI4dlczcFViVlFZNVg1VmltT1p0SFlOeWM1WVRlcjZYMGF3QTBYNTdscWlLYWtTYkx2b2lWdDNQWEZQRHBHN3laRTBTOTJiN3paRVQtWnBKcmh1SlpyZDNPbm4zS1hIcDZhUHFoQ3YyNE0zUHlIYnNQVGtReUtOZjFRUEN5UTZ3QTB1VmJQUGJYV0RBT3VFTU5kTzUwZkVrWk1NM0gyRmNKanFMNm40NU53N3FIY0hBTVlKOHBUV0JNVm1MTU0xTnp1QkJBZzFQMDlEZ3hQSmx6TjZTUkl2RGZYUmVURllFMWJScnJCNmM2YlNNeDlnSGdadWFXOGtGTUltbnFEWTJ5dnNoWm5OSGZXZnBjdWZySTh4Z1hfS1pZdWtDS1ZXSU1CeFBGSlNJUUNpc2JSY0tMS1lhWjBMWV9KR1NubWpIanhqVjJmZU1pelVaMWg2cmJPQnBfTXQ3TjYwN2xVTHJ3QXBaZVJxZEctc0hoZ0RMYTV0UXFBclFxQzVTYUU3enlCWDZ5ZThubTFtZVljOEdOeXJOZV9GQUNnNDZDdDFBSTFBYjdIR3I2Z2hCcG1uS296RDN5MVRYX3psR1M5QlNKSGlfOUg3cTBaMzJWSzBkdjJfTDM1QUdCMjZCbGlBSUFhWFVMZ3VhY2pjUVpQYWM2VkQ5UmREMGFST1ZRdlAxQ1pnM3FjRnZudkRaZ3BveHdDMVpET2lkYnVXeVBiQV9wLTFHYkI1ZGlZeFpFaHNtRi1KUnNxWlBjTkZhTmpFcjVjVE15cU9CTklRc0RlSlBGRHpucHNTR29ieEdpT04zUjFscWRPamNpTWpOQTlVVWNpVVlkN19xNmZpUkllSXhhYjBUdTl1QlFmRG1GdE1UcDRhU082dGZ6TXY2M2psY2E4TGdRaTBEZ3hkUnZJRnVPV3F6bWEwYXVocDl0UU9GWkcxRVkteHBMRUIxWGxzTl8tbmI0bldXTEI1eU0xdk51YWtTcFVPa3lBUXl1NGxvckNXN2RzOWRpSFlJdlR2RkVrT3JWZUtiZmU1U3JLS0FMOGNfWk9wMXN6bVRKaWRxUldjNUN2TWdQWXBQa05aWkxObThac3k3ZHhpdndpcy1weG5YaDVoNkFMWDgyenJycld4WnRqRDY5dnlRSFNjRVItY3JmQlJwc3A1eGZTMnhCZTZva1QwYnh2aF93dEhRSGt3SXY1QnlIYzFBb3FseG1vS3RwNGQ3MHdxbmRrN05NTkVPdkxjblI2c2dkYUVlVmhKaW5UUjhoT21RV1J2R0JITGdadWZIRncyejBvb242d051OHhxVlQ1ZWw1UHNOcEJ5ejhXclZvOEcyc3ZZUmdJTURCMWhhdzR2b3VzOUlQWVNpWXRUR21OR0ZienJ5Z1ZkbDlFaExQWHYyS2NDaklZeFg5dU81TjBNM09taHVRdUVWRkQ3TVRhWWRidGtIQjVuZXBZTXFmMFlmSFBFYUIxLWhuNGwzendtTFA0T01Talp5OTNYNXNlNFNPLU9IMmR3cGRzZkdvN0UzZGFRYXVLd0pqTXJPVjhkOUtFMFV5V3VncFJYNi1pUGhqRnhDZDBkT1RTa3lNeENrVm1OOS13LXlRYXNSRHMxS3pZVHlFM2JxYU91c01ZUnh3X3Z1QjQ5TnZtczV5SFI0MEhEbS1KeVBDODNRcTk4b20tUzRtVHBrdTMyaWJwVHY0eW1tRm4yQTc3eTRaWmZvVUM4X3ctWmRUNFNVZFF6UGdSU25Ba3ciLCJzaWciOiIybTZ3X1g3RFhlNWN4dVEzQzB0V3p1Y2l2RGJQZDF4ZDBrNUgzcFAxczUxRWczTXR6RV9RVUpVbjBIMlRlYk96bDhwR0hMdnJDVEsyeDk3RElPNERDZyJ9LCJmaXJzdF9lcG9jaCI6MSwibGFzdF9lcG9jaCI6Mn1dffCBS1R09-hGL23UYYS9DJf0eVEg47CO2xdgnf8vwZPXViiMsOv3UlxqLF0YrjVwWoy2ZZf_2F4eXnDeqfcDvgg",
+      "rejections": [
+        {
+          "name": "signed for another auth secret",
+          "rule": "the signature covers the hash of the link's secret, so a claim for one link fails for another (wire 3.10)",
+          "secret_seed_label": "auth/another-secret",
+          "sig": "JB5gHmCf_oFF6SasQO2zTnHEa_3rNZpZltr09JuDM3C0UMUdiyms1giI0o3PmoeyfevISPXCZz_LhfWgpoGoBg"
+        },
+        {
+          "name": "the secret's BLAKE3 hash in place of its SHA-256",
+          "rule": "the companion claim hashes the secret with SHA-256; the request's secret_hash is BLAKE3 (wire 3.9, 3.10)",
+          "sig": "1ACMWavau66pQKNHzw8Qkd5c9iG4vE_uD_4p8U3d0O_vlh7ashfwDQjFQwcbwP8VgkTknormj2F7InIN7tHbAg"
+        },
+        {
+          "name": "signed with another identity's key",
+          "rule": "the claim is signed by the identity the approval names (wire 3.10)",
+          "sig": "S0-c6gq1r26EETktW40nPmT15Zz9vLW8aBEwIeIEn_ru6JIrbrJ06XSG7914x5KuUV34JJ2mO06Xw6XsnvkMAw"
+        }
+      ],
+      "secret_sha256_hex": "013436737c05a8d6ec58be13664d188559619f246b565a11a513f5e52099834e",
+      "signed_prefix": "x-pubky-dispatch-claim|pubky-dispatch.v1.approval|"
+    },
     "description": "Wire 3.10: the wallet's approval, the companion claim of its grant approval: the hash of its app request, its certificate, alice's identity.json version 3 listing it, and its full key bundle (data epochs 1 and 2 and the naming key), one part sealed with fixed randomness (seeds approval/cek, approval/nonce, approval/ikm-e) to its bundle key and signed by alice's identity key. It holds no key in the clear.",
     "keyed_scopes": [
       "tasks",
@@ -978,8 +1002,88 @@
       },
       "signer": "alice identity key",
       "version": 6
+    },
+    {
+      "body": "{\"v\":1,\"kind\":\"pubky-dispatch.app_request\",\"app_id\":\"wqtgzky3hdyr76i1oj9mj81hoc\",\"signing_key\":\"oNhCqxbOHNl_2YFoPJJe2YR8UcLSIfztSblgO8phLdw\",\"bundle_key\":\"UdnhtMZMGbljcAUlBA3VLb0KI22hG2PEXb28RwtQMEk\",\"scopes\":[\"tasks\",\"tasks_share\"],\"client_id\":\"phone.example\",\"client_key\":\"vONI4aT7LHUNWxJdIHGRx_doOJHLvr-5WJbXd8X7y4w\",\"caps\":\"/pub/pubky-dispatch/v1/apps/wqtgzky3hdyr76i1oj9mj81hoc.json:rw\",\"secret_hash\":\"TC-H1mDqtp33tVW-8U1aNPTYRi0_9HmI4MEd7Rl93lo\",\"handover_key\":\"XbqFsN8DE9Y-8vXeHvBQ949nNwIlJw6u1uLHo1BWH0s\"}",
+      "compact": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX3JlcXVlc3QiLCJhcHBfaWQiOiJ3cXRnemt5M2hkeXI3Nmkxb2o5bWo4MWhvYyIsInNpZ25pbmdfa2V5Ijoib05oQ3F4Yk9ITmxfMllGb1BKSmUyWVI4VWNMU0lmenRTYmxnTzhwaExkdyIsImJ1bmRsZV9rZXkiOiJVZG5odE1aTUdibGpjQVVsQkEzVkxiMEtJMjJoRzJQRVhiMjhSd3RRTUVrIiwic2NvcGVzIjpbInRhc2tzIiwidGFza3Nfc2hhcmUiXSwiY2xpZW50X2lkIjoicGhvbmUuZXhhbXBsZSIsImNsaWVudF9rZXkiOiJ2T05JNGFUN0xIVU5XeEpkSUhHUnhfZG9PSkhMdnItNVdKYlhkOFg3eTR3IiwiY2FwcyI6Ii9wdWIvcHVia3ktZGlzcGF0Y2gvdjEvYXBwcy93cXRnemt5M2hkeXI3Nmkxb2o5bWo4MWhvYy5qc29uOnJ3Iiwic2VjcmV0X2hhc2giOiJUQy1IMW1EcXRwMzN0VlctOFUxYU5QVFlSaTBfOUhtSTRNRWQ3Umw5M2xvIiwiaGFuZG92ZXJfa2V5IjoiWGJxRnNOOERFOVktOHZYZUh2QlE5NDluTndJbEp3NnUxdUxIbzFCV0gwcyJ9.Oj8CDAT0F8_V5tumyImu0iyFVOfdhcbCVC1cz9ymomw6uOMGRpHHHWiN7j3ba45ftM_6lVdeghxyfXeAXSX6BA",
+      "doc_bytes_hex": "000002017b2276223a312c226b696e64223a227075626b792d64697370617463682e6170705f72657175657374222c226170705f6964223a22777174677a6b793368647972373669316f6a396d6a3831686f63222c227369676e696e675f6b6579223a226f4e68437178624f484e6c5f3259466f504a4a653259523855634c5349667a7453626c674f3870684c6477222c2262756e646c655f6b6579223a2255646e68744d5a4d47626c6a6341556c424133564c62304b493232684732504558623238527774514d456b222c2273636f706573223a5b227461736b73222c227461736b735f7368617265225d2c22636c69656e745f6964223a2270686f6e652e6578616d706c65222c22636c69656e745f6b6579223a22764f4e49346154374c48554e57784a6449484752785f646f4f4a484c76722d35574a625864385837793477222c2263617073223a222f7075622f7075626b792d64697370617463682f76312f617070732f777174677a6b793368647972373669316f6a396d6a3831686f632e6a736f6e3a7277222c227365637265745f68617368223a2254432d48316d4471747033337456572d385531614e5054595269305f39486d49344d456437526c39336c6f222c2268616e646f7665725f6b6579223a2258627146734e38444539592d38765865487642513934396e4e77496c4a77367531754c486f314257483073227d000000403a3f020c04f417cfd5e6dba6c889aed22c8554e7dd85c6c2542d5ccfdca6a26c3ab8e3064691c71d688dee3ddb6b8e5fb4cffa95575e821c727d77805d25fa04",
+      "doc_hash": "QhpUjWF-9Ba2oe8DkqeetIm6HqAumhDTmJ1two7_hL8",
+      "label": "pubky-dispatch/v1/app-request",
+      "name": "phone app request, asking for a hand-over",
+      "signed": {
+        "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX3JlcXVlc3QiLCJhcHBfaWQiOiJ3cXRnemt5M2hkeXI3Nmkxb2o5bWo4MWhvYyIsInNpZ25pbmdfa2V5Ijoib05oQ3F4Yk9ITmxfMllGb1BKSmUyWVI4VWNMU0lmenRTYmxnTzhwaExkdyIsImJ1bmRsZV9rZXkiOiJVZG5odE1aTUdibGpjQVVsQkEzVkxiMEtJMjJoRzJQRVhiMjhSd3RRTUVrIiwic2NvcGVzIjpbInRhc2tzIiwidGFza3Nfc2hhcmUiXSwiY2xpZW50X2lkIjoicGhvbmUuZXhhbXBsZSIsImNsaWVudF9rZXkiOiJ2T05JNGFUN0xIVU5XeEpkSUhHUnhfZG9PSkhMdnItNVdKYlhkOFg3eTR3IiwiY2FwcyI6Ii9wdWIvcHVia3ktZGlzcGF0Y2gvdjEvYXBwcy93cXRnemt5M2hkeXI3Nmkxb2o5bWo4MWhvYy5qc29uOnJ3Iiwic2VjcmV0X2hhc2giOiJUQy1IMW1EcXRwMzN0VlctOFUxYU5QVFlSaTBfOUhtSTRNRWQ3Umw5M2xvIiwiaGFuZG92ZXJfa2V5IjoiWGJxRnNOOERFOVktOHZYZUh2QlE5NDluTndJbEp3NnUxdUxIbzFCV0gwcyJ9",
+        "sig": "Oj8CDAT0F8_V5tumyImu0iyFVOfdhcbCVC1cz9ymomw6uOMGRpHHHWiN7j3ba45ftM_6lVdeghxyfXeAXSX6BA"
+      },
+      "signer": "phone app"
     }
   ],
+  "handover_request": {
+    "app": "phone",
+    "auth_request": {
+      "caps": "/pub/pubky-dispatch/v1/apps/wqtgzky3hdyr76i1oj9mj81hoc.json:rw",
+      "client_id": "phone.example",
+      "client_key": "vONI4aT7LHUNWxJdIHGRx_doOJHLvr-5WJbXd8X7y4w",
+      "client_seed_label": "handover-request/client",
+      "secret": "mRB2liONe7mjp05SqGGddMx7ATnmB5cvfga-4xKzNqQ",
+      "secret_seed_label": "handover-request/secret"
+    },
+    "description": "Wire 3.9, 3.10.1, 3.12: the request with which the signer in alice's phone app asks for her identity (documents, 'phone app request, asking for a hand-over'), with the auth request it binds. Its last member, handover_key, is the public half of the one-time key envelopes.json's signer_handover is sealed to. link holds the parameters that carry it in a link: a reader builds the signed body again from them and the auth request.",
+    "handover_key": "XbqFsN8DE9Y-8vXeHvBQ949nNwIlJw6u1uLHo1BWH0s",
+    "handover_key_secret_hex": "a0f40d37f979b013fe3444d1312d7eee2e3c3cbdad52d92eb894d28170cfff7a",
+    "handover_key_seed_label": "handover-request/one-time-key",
+    "link": {
+      "x-pubky-dispatch-handover-key": "XbqFsN8DE9Y-8vXeHvBQ949nNwIlJw6u1uLHo1BWH0s",
+      "x-pubky-dispatch-request": "oNhCqxbOHNl_2YFoPJJe2YR8UcLSIfztSblgO8phLdw.UdnhtMZMGbljcAUlBA3VLb0KI22hG2PEXb28RwtQMEk.Oj8CDAT0F8_V5tumyImu0iyFVOfdhcbCVC1cz9ymomw6uOMGRpHHHWiN7j3ba45ftM_6lVdeghxyfXeAXSX6BA.tasks.tasks_share"
+    },
+    "link_rejections": [
+      {
+        "handover_key_seed_label": "handover-request/another-one-time-key",
+        "link": {
+          "x-pubky-dispatch-handover-key": "dSET6CgMmPbaLZxBzTiGaZ5pRWbxRF3v5EteB8beZCg",
+          "x-pubky-dispatch-request": "oNhCqxbOHNl_2YFoPJJe2YR8UcLSIfztSblgO8phLdw.UdnhtMZMGbljcAUlBA3VLb0KI22hG2PEXb28RwtQMEk.Oj8CDAT0F8_V5tumyImu0iyFVOfdhcbCVC1cz9ymomw6uOMGRpHHHWiN7j3ba45ftM_6lVdeghxyfXeAXSX6BA.tasks.tasks_share"
+        },
+        "name": "another handover_key",
+        "rule": "the request signs its handover_key, so a link that names another one doesn't verify (wire 3.10.1)"
+      },
+      {
+        "link": {
+          "x-pubky-dispatch-request": "oNhCqxbOHNl_2YFoPJJe2YR8UcLSIfztSblgO8phLdw.UdnhtMZMGbljcAUlBA3VLb0KI22hG2PEXb28RwtQMEk.Oj8CDAT0F8_V5tumyImu0iyFVOfdhcbCVC1cz9ymomw6uOMGRpHHHWiN7j3ba45ftM_6lVdeghxyfXeAXSX6BA.tasks.tasks_share"
+        },
+        "name": "the handover_key left out",
+        "rule": "the body built again lacks a member the app signed (wire 3.10.1)"
+      },
+      {
+        "link": {
+          "x-pubky-dispatch-handover-key": "XbqFsN8DE9Y-8vXeHvBQ949nNwIlJw6u1uLHo1BWH0s",
+          "x-pubky-dispatch-request": "oNhCqxbOHNl_2YFoPJJe2YR8UcLSIfztSblgO8phLdw.UdnhtMZMGbljcAUlBA3VLb0KI22hG2PEXb28RwtQMEk.iRpKm78MMbVH2RGCL8B2KEecJxL6_X9Fk9mn-K2nLcFABnO5bSBUG5FiLtAu7bI01aNsTYmvXDUvd_4tXPNsDQ.tasks.tasks_share"
+        },
+        "name": "a handover_key added to a request that names none",
+        "rule": "the body built again has a member the app never signed (wire 3.10.1)"
+      }
+    ],
+    "rejections": [
+      {
+        "body": "{\"v\":1,\"kind\":\"pubky-dispatch.app_request\",\"app_id\":\"wqtgzky3hdyr76i1oj9mj81hoc\",\"signing_key\":\"oNhCqxbOHNl_2YFoPJJe2YR8UcLSIfztSblgO8phLdw\",\"bundle_key\":\"UdnhtMZMGbljcAUlBA3VLb0KI22hG2PEXb28RwtQMEk\",\"scopes\":[\"tasks\",\"tasks_share\"],\"client_id\":\"phone.example\",\"client_key\":\"vONI4aT7LHUNWxJdIHGRx_doOJHLvr-5WJbXd8X7y4w\",\"caps\":\"/pub/pubky-dispatch/v1/apps/wqtgzky3hdyr76i1oj9mj81hoc.json:rw\",\"secret_hash\":\"TC-H1mDqtp33tVW-8U1aNPTYRi0_9HmI4MEd7Rl93lo\",\"handover_key\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}",
+        "error": "handover_key is an X25519 key of low order",
+        "name": "a handover_key of low order",
+        "rule": "a hand-over sealed to a key of low order could be opened by anyone (wire 3.9 step 1)",
+        "signed": {
+          "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX3JlcXVlc3QiLCJhcHBfaWQiOiJ3cXRnemt5M2hkeXI3Nmkxb2o5bWo4MWhvYyIsInNpZ25pbmdfa2V5Ijoib05oQ3F4Yk9ITmxfMllGb1BKSmUyWVI4VWNMU0lmenRTYmxnTzhwaExkdyIsImJ1bmRsZV9rZXkiOiJVZG5odE1aTUdibGpjQVVsQkEzVkxiMEtJMjJoRzJQRVhiMjhSd3RRTUVrIiwic2NvcGVzIjpbInRhc2tzIiwidGFza3Nfc2hhcmUiXSwiY2xpZW50X2lkIjoicGhvbmUuZXhhbXBsZSIsImNsaWVudF9rZXkiOiJ2T05JNGFUN0xIVU5XeEpkSUhHUnhfZG9PSkhMdnItNVdKYlhkOFg3eTR3IiwiY2FwcyI6Ii9wdWIvcHVia3ktZGlzcGF0Y2gvdjEvYXBwcy93cXRnemt5M2hkeXI3Nmkxb2o5bWo4MWhvYy5qc29uOnJ3Iiwic2VjcmV0X2hhc2giOiJUQy1IMW1EcXRwMzN0VlctOFUxYU5QVFlSaTBfOUhtSTRNRWQ3Umw5M2xvIiwiaGFuZG92ZXJfa2V5IjoiQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQSJ9",
+          "sig": "pFz4KtqfltfORXiu6PjH-h5l1O8CSNRfY38w54bgTwJq3QJPyHH8BGITtCMRQWEilmigZSQqPDyVsQU_Ks5_Bg"
+        }
+      },
+      {
+        "body": "{\"v\":1,\"kind\":\"pubky-dispatch.app_request\",\"app_id\":\"wqtgzky3hdyr76i1oj9mj81hoc\",\"signing_key\":\"oNhCqxbOHNl_2YFoPJJe2YR8UcLSIfztSblgO8phLdw\",\"bundle_key\":\"UdnhtMZMGbljcAUlBA3VLb0KI22hG2PEXb28RwtQMEk\",\"scopes\":[\"tasks\",\"tasks_share\"],\"client_id\":\"phone.example\",\"client_key\":\"vONI4aT7LHUNWxJdIHGRx_doOJHLvr-5WJbXd8X7y4w\",\"caps\":\"/pub/pubky-dispatch/v1/apps/wqtgzky3hdyr76i1oj9mj81hoc.json:rw\",\"secret_hash\":\"TC-H1mDqtp33tVW-8U1aNPTYRi0_9HmI4MEd7Rl93lo\",\"handover_key\":\"UdnhtMZMGbljcAUlBA3VLb0KI22hG2PEXb28RwtQMEk\"}",
+        "error": "handover_key is the bundle_key",
+        "name": "the bundle key as handover_key",
+        "rule": "the one-time key is another key than the bundle key, whose secret an app backup holds (wire 3.9 step 1)",
+        "signed": {
+          "body": "eyJ2IjoxLCJraW5kIjoicHVia3ktZGlzcGF0Y2guYXBwX3JlcXVlc3QiLCJhcHBfaWQiOiJ3cXRnemt5M2hkeXI3Nmkxb2o5bWo4MWhvYyIsInNpZ25pbmdfa2V5Ijoib05oQ3F4Yk9ITmxfMllGb1BKSmUyWVI4VWNMU0lmenRTYmxnTzhwaExkdyIsImJ1bmRsZV9rZXkiOiJVZG5odE1aTUdibGpjQVVsQkEzVkxiMEtJMjJoRzJQRVhiMjhSd3RRTUVrIiwic2NvcGVzIjpbInRhc2tzIiwidGFza3Nfc2hhcmUiXSwiY2xpZW50X2lkIjoicGhvbmUuZXhhbXBsZSIsImNsaWVudF9rZXkiOiJ2T05JNGFUN0xIVU5XeEpkSUhHUnhfZG9PSkhMdnItNVdKYlhkOFg3eTR3IiwiY2FwcyI6Ii9wdWIvcHVia3ktZGlzcGF0Y2gvdjEvYXBwcy93cXRnemt5M2hkeXI3Nmkxb2o5bWo4MWhvYy5qc29uOnJ3Iiwic2VjcmV0X2hhc2giOiJUQy1IMW1EcXRwMzN0VlctOFUxYU5QVFlSaTBfOUhtSTRNRWQ3Umw5M2xvIiwiaGFuZG92ZXJfa2V5IjoiVWRuaHRNWk1HYmxqY0FVbEJBM1ZMYjBLSTIyaEcyUEVYYjI4Und0UU1FayJ9",
+          "sig": "DOClboBOt-v55JrcOphLZ6qyttusRdBCJipTpmCCloI6BYHcUjndm6Q3ZzqGI1ep1SympK035aXDR8e7iBLWBw"
+        }
+      }
+    ]
+  },
   "identity_rejections": {
     "cases": [
       {

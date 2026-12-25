@@ -11,7 +11,8 @@
 //! the identity-key formats of Dispatch wire 2.3, the approval's companion claim (Dispatch wire
 //! 3.10) and Pubky's own formats for the same key, and its public API offers no signing of
 //! bytes a caller supplies (Dispatch wire 2.1). The secret leaves the vault for one reason only,
-//! named by an [`ExportReason`]: sealed in a hand-over to another signer (Dispatch wire 3.12).
+//! named by an [`ExportReason`]: sealed in a hand-over to another signer's one-time key
+//! (Dispatch wire 3.12).
 //! The signer's own backup (Dispatch wire 3.13) holds no secret.
 //!
 //! # For hosts
@@ -37,16 +38,17 @@
 use std::sync::Arc;
 
 use pubky_dispatch_core::enc::{kid, pubky_id};
-use pubky_dispatch_core::keys::IdentityKey;
+use pubky_dispatch_core::keys::{HandoverKey, IdentityKey};
 use pubky_dispatch_core::labels;
 use pubky_dispatch_core::records::{
-    AppCert, IdentityDoc, Limits, RemovedApp, SignerBackup, SignerHandover, SignerRecords,
-    StoredPart,
+    AppCert, AppRequest, IdentityDoc, Limits, RemovedApp, SignerBackup, SignerHandover,
+    SignerRecords, StoredPart,
 };
 use pubky_dispatch_core::signing::{Signs, SignsRequests};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::SignerError;
+use crate::handover_key::HandoverKeyVault;
 use crate::signer::gate::GatePassed;
 
 /// The identity's 32-byte Ed25519 secret, its seed (Dispatch spec 13.3). Zeroized on drop, and
@@ -139,27 +141,28 @@ pub trait SecretVault: Send + Sync {
 #[error("vault: {0}")]
 pub struct VaultError(pub String);
 
-/// A failure of the identity key.
+/// A failure of a key the host keeps in a vault: the identity key ([`SignerError::Key`]) or
+/// the one-time key of a take-over ([`SignerError::HandoverKey`]).
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KeyError {
     /// The host's vault failed.
     #[error(transparent)]
     Vault(#[from] VaultError),
-    /// The vault holds no identity secret.
-    #[error("identity key: the vault holds none")]
+    /// The vault holds no secret.
+    #[error("the vault holds none")]
     Missing,
-    /// The vault already holds an identity secret, so a new one isn't stored over it.
-    #[error("identity key: the vault already holds one")]
+    /// The vault already holds a secret, so a new one isn't stored over it.
+    #[error("the vault already holds one")]
     Occupied,
-    /// The secret isn't the identity's: its public key isn't the one expected.
-    #[error("identity key: the secret isn't this identity's")]
+    /// The secret isn't the one expected: another identity's, or another take-over's.
+    #[error("the secret isn't the one expected")]
     Mismatch,
     /// A secret that isn't 32 bytes.
-    #[error("identity key: a secret that isn't 32 bytes")]
+    #[error("a secret that isn't 32 bytes")]
     Malformed,
     /// The secure random generator failed.
-    #[error("identity key: {0}")]
+    #[error("{0}")]
     Crypto(String),
 }
 
@@ -167,7 +170,8 @@ pub enum KeyError {
 /// the signer's backup holds no secret (Dispatch wire 3.13).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportReason {
-    /// Sealed in a hand-over to the app with this App ID, the new signer (Dispatch wire 3.12).
+    /// Sealed in a hand-over to the one-time key that the app with this App ID, the new
+    /// signer, asked for it with (Dispatch wire 3.12).
     HandOver {
         /// The new signer's App ID.
         to_app: [u8; 16],
@@ -183,15 +187,32 @@ pub enum ExportReason {
 /// The received form is a new signer's while it takes over (Dispatch wire 3.12): the secret it
 /// opened from the hand-over, held in memory until its first delivery has won and the secret
 /// is put in the vault, read back and checked. It is made in one place only,
-/// by opening the hand-over a committed take-over flow holds with the app's bundle secret, at
-/// the take-over's start and on each resume; there is no public way to make one, nor one from
-/// raw bytes. It isn't `Clone`, its `Debug` shows only the identity, it is never serialized,
-/// and the secret is zeroized when it goes. It signs through the gate like the vault form, and
-/// the gate lets it sign only the take-over's own steps.
+/// by opening the hand-over a committed take-over flow holds with the take-over's one-time
+/// key, at the take-over's start and on each resume; there is no public way to make one, nor
+/// one from raw bytes. It isn't `Clone`, its `Debug` shows only the identity, it is never
+/// serialized, and the secret is zeroized when it goes. It signs through the gate like the
+/// vault form, and the gate lets it sign only the take-over's own steps.
 pub struct IdentityKeyring {
     vault: Arc<dyn SecretVault>,
     public: [u8; 32],
-    held: Option<IdentitySecret>,
+    held: Option<Received>,
+}
+
+/// The identity secret opened from a hand-over, and the one-time key that opened it, which the
+/// take-over deletes from its vault when it ends.
+struct Received {
+    secret: IdentitySecret,
+    handover_key: HandoverKey,
+    handover_vault: Arc<dyn HandoverKeyVault>,
+}
+
+impl Received {
+    /// Delete the one-time key: the hand-over it opens has done its work, or never will.
+    fn forget_handover_key(&self) -> Result<(), SignerError> {
+        self.handover_vault
+            .delete(&self.handover_key)
+            .map_err(|error| SignerError::HandoverKey(error.into()))
+    }
 }
 
 impl std::fmt::Debug for IdentityKeyring {
@@ -216,11 +237,12 @@ impl IdentityKeyring {
         })
     }
 
-    /// The received form: the identity secret opened from `handover`, the hand-over a
-    /// committed take-over flow holds, with the bundle secret of the app `app_id` (checks 1
-    /// and 2 of Dispatch wire 3.12), held until [`IdentityKeyring::install_held`]; and the
-    /// records it carries. Nothing is written to `vault` here. Its one caller is the
-    /// take-over, at its start and on each resume, with the flow's own hand-over.
+    /// The received form: the identity secret opened from `handover`, the hand-over for the
+    /// app `app_id` that a committed take-over flow holds, with the one-time key
+    /// `handover_key` (checks 1 and 2 of Dispatch wire 3.12), held until
+    /// [`IdentityKeyring::install_held`]; and the records it carries. Nothing is written to
+    /// `vault` or `handover_vault` here. Its one caller is the take-over, at its start and on
+    /// each resume, with the flow's own hand-over.
     ///
     /// # Errors
     ///
@@ -230,31 +252,37 @@ impl IdentityKeyring {
         handover: &SignerHandover,
         identity: &[u8; 32],
         app_id: &[u8; 16],
-        bundle_secret: &[u8; 32],
+        handover_key: HandoverKey,
+        handover_vault: Arc<dyn HandoverKeyVault>,
     ) -> Result<(Self, SignerRecords), pubky_dispatch_core::Error> {
-        let records = handover.open(identity, app_id, bundle_secret)?;
+        let records = handover.open(identity, app_id, &handover_key)?;
         let key = records.key();
         let secret = zeroize::Zeroizing::new(key.secret_bytes());
         let keyring = Self {
             vault,
             public: key.public(),
-            held: Some(IdentitySecret::from_bytes(*secret)),
+            held: Some(Received {
+                secret: IdentitySecret::from_bytes(*secret),
+                handover_key,
+                handover_vault,
+            }),
         };
         Ok((keyring, records))
     }
 
-    /// Check that `vault` could take the secret of `identity`: it holds none, or that one.
+    /// Whether `vault` holds the secret of `identity`; `false` when it holds none, and could
+    /// take it.
     ///
     /// # Errors
     ///
     /// [`KeyError::Occupied`] when it holds another secret, or the vault's error.
-    pub(crate) fn vault_takes(
+    pub(crate) fn vault_holds(
         vault: &dyn SecretVault,
         identity: &[u8; 32],
-    ) -> Result<(), KeyError> {
+    ) -> Result<bool, KeyError> {
         match vault.load()? {
             Some(held) if held.key().public() != *identity => Err(KeyError::Occupied),
-            _ => Ok(()),
+            held => Ok(held.is_some()),
         }
     }
 
@@ -263,24 +291,35 @@ impl IdentityKeyring {
         self.held.is_some()
     }
 
-    /// Drop the received secret, zeroized, as when the take-over was refused or lost. Nothing
-    /// for the vault form.
-    pub(crate) fn forget_held(&mut self) {
-        self.held = None;
-    }
-
-    /// Put the received secret in the vault, once the new signer's delivery has won (Dispatch
-    /// wire 3.12): add it, read it back and check it is the identity's, and only then drop the
-    /// held copy. The vault form from then on. Nothing for the vault form.
+    /// Delete the one-time key, then drop the received secret, zeroized, as when the take-over
+    /// was refused or lost. Nothing for the vault form.
     ///
     /// # Errors
     ///
-    /// As [`IdentityKeyring::install`]; the held copy stays.
-    pub(crate) fn install_held(&mut self) -> Result<(), KeyError> {
+    /// [`SignerError::HandoverKey`] with its vault's error; the held copies stay.
+    pub(crate) fn forget_held(&mut self) -> Result<(), SignerError> {
+        if let Some(held) = &self.held {
+            held.forget_handover_key()?;
+        }
+        self.held = None;
+        Ok(())
+    }
+
+    /// Put the received secret in the vault, once the new signer's delivery has won (Dispatch
+    /// wire 3.12): add it, read it back and check it is the identity's, and only then delete
+    /// the one-time key and drop the held copies. The vault form from then on. Nothing for the
+    /// vault form.
+    ///
+    /// # Errors
+    ///
+    /// [`SignerError::Key`] as [`IdentityKeyring::install`], [`SignerError::HandoverKey`] when
+    /// the one-time key can't be deleted; the held copies stay.
+    pub(crate) fn install_held(&mut self) -> Result<(), SignerError> {
         let Some(held) = &self.held else {
             return Ok(());
         };
-        Self::install(Arc::clone(&self.vault), &self.public, held)?;
+        Self::install(Arc::clone(&self.vault), &self.public, &held.secret)?;
+        held.forget_handover_key()?;
         self.held = None;
         Ok(())
     }
@@ -371,7 +410,7 @@ impl IdentityKeyring {
     /// The secret, checked against this identity.
     fn load(&self) -> Result<IdentitySecret, KeyError> {
         if let Some(held) = &self.held {
-            return Ok(held.clone());
+            return Ok(held.secret.clone());
         }
         let secret = self.vault.load()?.ok_or(KeyError::Missing)?;
         if secret.key().public() != self.public {
@@ -600,16 +639,16 @@ impl SigningKey {
         SignerBackup::seal(&self.key, &records)
     }
 
-    /// Seal the hand-over of the identity to `new_signer`, the certificate of a current app,
-    /// holding `doc`, the newest version the Dispatch accepted from this signer, and these
-    /// records ([`ExportReason::HandOver`], Dispatch wire 3.12, Dispatch spec 12.8). The identity
-    /// secret goes into it, sealed to the app's certified bundle key: the one place it leaves
-    /// the vault. Only on the user's confirmation.
+    /// Seal the hand-over of the identity that `request`, a current app's, asks for, holding
+    /// `doc`, the newest version the Dispatch accepted from this signer, and these records
+    /// ([`ExportReason::HandOver`], Dispatch wire 3.12, Dispatch spec 12.8). The identity
+    /// secret goes into it, sealed to the one-time key the request names: the one place it
+    /// leaves the vault. Only on the user's confirmation.
     ///
     /// # Errors
     ///
     /// The core's error for records that don't build or seal, or a `doc` that doesn't list
-    /// `new_signer` as current.
+    /// the request's app with its keys.
     #[expect(
         clippy::too_many_arguments,
         reason = "the hand-over's records, field by field"
@@ -622,7 +661,7 @@ impl SigningKey {
         issued: &[AppCert],
         limits: Limits,
         parts: &[StoredPart],
-        new_signer: &AppCert,
+        request: &AppRequest,
         _confirmed: &crate::signer::UserConfirmed,
     ) -> Result<SignerHandover, pubky_dispatch_core::Error> {
         let records = SignerRecords::new(
@@ -635,7 +674,7 @@ impl SigningKey {
             parts,
             None,
         )?;
-        SignerHandover::seal(&self.key, new_signer, &records)
+        SignerHandover::seal(&self.key, request, &records)
     }
 }
 
@@ -694,6 +733,7 @@ pub(crate) mod tests {
     }
 
     use super::*;
+    use crate::handover_key::tests::MemoryHandoverVault;
     use std::sync::Mutex;
 
     #[derive(Default)]
@@ -764,21 +804,42 @@ pub(crate) mod tests {
 
     /// The received form holding `secret`, over an empty vault, as a take-over makes it.
     pub(crate) fn received_keyring(secret: [u8; 32]) -> IdentityKeyring {
+        received_with(secret, MemoryHandoverVault::holding(&handover_key()))
+    }
+
+    /// The one-time key of [`received_keyring`].
+    fn handover_key() -> HandoverKey {
+        HandoverKey::from_secret([6; 32])
+    }
+
+    fn received_with(secret: [u8; 32], handover_vault: MemoryHandoverVault) -> IdentityKeyring {
         IdentityKeyring {
             vault: Arc::new(MemoryVault::default()),
             public: public_of(secret),
-            held: Some(IdentitySecret::from_bytes(secret)),
+            held: Some(Received {
+                secret: IdentitySecret::from_bytes(secret),
+                handover_key: handover_key(),
+                handover_vault: Arc::new(handover_vault),
+            }),
         }
+    }
+
+    /// Whether the received form's one-time key is still in its vault.
+    fn holds_handover_key(keyring: &IdentityKeyring) -> bool {
+        let held = keyring.held.as_ref().unwrap();
+        held.handover_vault.load().unwrap().is_some()
     }
 
     #[test]
     fn test_key_received_form_goes_to_the_vault_only_on_install() {
         let mut keyring = received_keyring([3; 32]);
+        let handover_vault = Arc::clone(&keyring.held.as_ref().unwrap().handover_vault);
         assert!(keyring.is_received());
         assert!(keyring.vault.load().unwrap().is_none());
         keyring.backup_public().unwrap();
         keyring.install_held().unwrap();
         assert!(!keyring.is_received());
+        assert!(handover_vault.load().unwrap().is_none());
         assert_eq!(keyring.vault.load().unwrap().unwrap().as_bytes(), &[3; 32]);
         // Read from the vault from now on.
         keyring.destroy().unwrap();
@@ -790,9 +851,31 @@ pub(crate) mod tests {
     fn test_key_received_form_kept_when_the_vault_fails() {
         let mut keyring = received_keyring([3; 32]);
         keyring.vault = MemoryVault::holding([5; 32]);
-        assert_eq!(keyring.install_held().unwrap_err(), KeyError::Occupied);
+        assert_eq!(
+            keyring.install_held().unwrap_err(),
+            SignerError::Key(KeyError::Occupied)
+        );
         assert!(keyring.is_received());
-        keyring.forget_held();
+        assert!(holds_handover_key(&keyring), "needed to try again");
+        let handover_vault = Arc::clone(&keyring.held.as_ref().unwrap().handover_vault);
+        keyring.forget_held().unwrap();
+        assert!(!keyring.is_received());
+        assert!(handover_vault.load().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_key_received_form_kept_while_the_one_time_key_cannot_be_deleted() {
+        let mut keyring = received_with([3; 32], MemoryHandoverVault::failing());
+        let locked = SignerError::HandoverKey(VaultError("locked".into()).into());
+        assert_eq!(keyring.install_held().unwrap_err(), locked);
+        assert!(keyring.is_received());
+        assert_eq!(keyring.forget_held().unwrap_err(), locked);
+        assert!(keyring.is_received());
+        // The identity key is in its vault already, and a second try takes it as stored.
+        assert_eq!(keyring.vault.load().unwrap().unwrap().as_bytes(), &[3; 32]);
+        keyring.held.as_mut().unwrap().handover_vault =
+            Arc::new(MemoryHandoverVault::holding(&handover_key()));
+        keyring.install_held().unwrap();
         assert!(!keyring.is_received());
     }
 
