@@ -439,6 +439,10 @@ impl ServiceTransport {
 }
 
 impl Transport for ServiceTransport {
+    fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(self.carry(request, None))
     }

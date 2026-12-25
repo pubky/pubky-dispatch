@@ -737,6 +737,10 @@ impl Rewrite {
 }
 
 impl Transport for Rewrite {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.target.sleep(ms)
+    }
+
     fn send(&self, mut request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         (self.edit)(&mut request);
         self.target.send(request)
@@ -807,6 +811,10 @@ async fn test_one_key_earlier_answer_replayed_is_refused() {
         kept: Arc<Mutex<Option<Response>>>,
     }
     impl Transport for Replay {
+        fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+
         fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
             Box::pin(async move {
                 if let Some(old) = self.kept.lock().unwrap().clone() {

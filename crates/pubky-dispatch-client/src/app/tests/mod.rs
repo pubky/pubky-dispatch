@@ -533,13 +533,13 @@ impl World {
 impl App {
     /// What `pubky`'s Homeserver gives now, for [`App::take_identity`] to take later.
     pub(super) async fn identity_read(&mut self, pubky: &[u8; 32]) -> super::peer::IdentityRead {
-        let answer = self.ask_identity(pubky).ask().await;
+        let answer = self.ask_identity(pubky, None).ask().await;
         answer.identity().unwrap().clone()
     }
 
     /// Hold a fresh copy of `pubky`'s document, so a read of the feed judges its messages.
     pub(crate) async fn know(&mut self, pubky: &[u8; 32]) {
-        let answer = self.ask_identity(pubky).ask().await;
+        let answer = self.ask_identity(pubky, None).ask().await;
         self.take_identity(answer.identity().unwrap())
             .await
             .unwrap();
@@ -553,7 +553,7 @@ impl App {
     ) -> Result<super::ReceiveReport, super::AppError> {
         let bob = identity("bob").public();
         if self.read_is_due(&bob).await.unwrap_or(false) {
-            let answer = self.ask_identity(&bob).ask().await;
+            let answer = self.ask_identity(&bob, None).ask().await;
             let _ = self.take_identity(answer.identity().unwrap()).await;
         }
         self.receive(wait).await

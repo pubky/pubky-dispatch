@@ -55,7 +55,7 @@ impl Sender {
         sender
     }
 
-    fn pubky(&self) -> [u8; 32] {
+    pub(super) fn pubky(&self) -> [u8; 32] {
         self.key.public()
     }
 
@@ -968,49 +968,6 @@ async fn test_peers_many_senders_are_asked_few_at_a_time() {
     );
 }
 
-/// More senders than may be asked at once couldn't be read at the last try, and are silent
-/// now: they have places of their own, so another's message is judged without waiting for
-/// them.
-#[tokio::test]
-async fn test_peers_silent_senders_take_no_place_of_another() {
-    let s = Setup::new(false);
-    let (mut app, latent) = latent_app(&s).await;
-    let me = app.app_id();
-    let away: Vec<Sender> = (0..40)
-        .map(|n| Sender::new(&s.w, &format!("away {n}")))
-        .collect();
-    for sender in &away {
-        sender.note(&s.w, me);
-    }
-    assert_eq!(app.receive(None).await.unwrap().senders_awaited, 40);
-    s.w.homeserver.set_down(true);
-    drive(&mut app).await;
-    s.w.homeserver.set_down(false);
-    assert!(app.work_due().is_empty(), "not before the next read");
-
-    // They stay apart for as long as they are awaited, however long ago they failed.
-    s.w.clock.advance_ms(DOC_CACHE_MS);
-    *latent.silent.lock().unwrap() = away.iter().map(Sender::pubky).collect();
-    let carol = Sender::new(&s.w, "carol");
-    let seq = carol.note(&s.w, me);
-    assert_eq!(app.receive(None).await.unwrap().senders_awaited, 41);
-    let due = app.work_due();
-    assert_eq!(due.len(), PEERS_ASKED_AT_ONCE + 1);
-    let mut others = due.iter().filter(|work| !work.unreached());
-    assert_eq!(others.next().unwrap().contact(), carol.pubky());
-
-    let app = &tokio::sync::Mutex::new(app);
-    let mut driving = Box::pin(drive_peers(|turn| async move {
-        turn.run(&mut *app.lock().await).await
-    }));
-    for _ in 0..50 {
-        poll_pending(&mut driving);
-    }
-    let report = app.lock().await.receive(None).await.unwrap();
-    assert_eq!(received(&report.events), [seq]);
-    assert_eq!(report.senders_awaited, 40);
-}
-
 /// More senders than may be asked at once need no request, as after a load with fresh copies of
 /// their documents. They leave their places to the others, who don't wait for the one who is
 /// asked and doesn't answer.
@@ -1045,10 +1002,10 @@ async fn test_peers_senders_who_need_no_request_leave_their_places() {
     assert_eq!(app.lock().await.senders_awaited(), 1);
 }
 
-/// Contacts written to and senders each have places of their own, and a message the host sends by
-/// itself needs none.
+/// Contacts written to and senders share the places, contacts before people the app knows nothing
+/// of, and a message the host sends at once needs none.
 #[tokio::test]
-async fn test_peers_contacts_and_senders_have_their_own_places() {
+async fn test_peers_contacts_and_senders_share_the_places() {
     let s = Setup::new(false);
     let (mut app, _) = latent_app(&s).await;
     let me = app.app_id();
@@ -1058,21 +1015,28 @@ async fn test_peers_contacts_and_senders_have_their_own_places() {
         to.push(Sender::new(&s.w, &format!("contact {n}")).pubky());
     }
     assert_eq!(app.receive(None).await.unwrap().senders_awaited, 40);
-    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE);
-    let ids = queue_to(&s, &mut app, &to).await;
+    assert_eq!(app.work_due().len(), 40);
+    queue_to(&s, &mut app, &to).await;
     app.flush_outbox_apart().await.unwrap();
-    assert_eq!(app.work_due().len(), 2 * PEERS_ASKED_AT_ONCE);
+    let due = app.work_due();
+    assert_eq!(due.len(), PEERS_ASKED_AT_ONCE);
+    let contacts = due.iter().filter(|work| to.contains(&work.contact()));
+    assert_eq!(contacts.count(), to.len());
     let mut asks = Vec::new();
-    for work in app.work_due() {
+    for work in due {
         asks.push(app.peer_step(&work, None).await.unwrap().expect("an ask"));
     }
     assert!(app.work_due().is_empty());
-    for id in &ids {
-        app.flush_message_apart(id).await.unwrap();
-    }
-    assert_eq!(app.work_due().len(), 40 - PEERS_ASKED_AT_ONCE);
+    let carol = Sender::new(&s.w, "carol").pubky();
+    let ids = queue_to(&s, &mut app, &[carol]).await;
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    assert!(app.work_due().is_empty());
+    app.flush_message_at_once(&ids[0]).await.unwrap();
+    assert_eq!(app.work_due()[0].contact(), carol);
     asks.pop();
-    assert_eq!(app.work_due().len(), 41 - PEERS_ASKED_AT_ONCE);
+    assert_eq!(app.work_due().len(), 1, "it counts");
+    asks.pop();
+    assert_eq!(app.work_due().len(), 2);
 }
 
 /// One call that reads twice tells the events of both reads, each once, and ends where the

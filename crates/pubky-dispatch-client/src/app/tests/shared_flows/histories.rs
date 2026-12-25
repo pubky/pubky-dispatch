@@ -203,8 +203,9 @@ impl HomeserverReader for Lists<'_> {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        self.homeserver.get(identity, path)
+        self.homeserver.get(identity, path, limit_ms)
     }
 }
 
@@ -266,10 +267,11 @@ impl HomeserverReader for Refuses<'_> {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         Box::pin(async move {
             self.answer(false)?;
-            self.homeserver.get(identity, path).await
+            self.homeserver.get(identity, path, limit_ms).await
         })
     }
 }

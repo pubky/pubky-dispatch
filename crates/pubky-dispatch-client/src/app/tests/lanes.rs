@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::future::{Either, FutureExt, select};
@@ -28,6 +28,8 @@ use crate::testing::DISPATCH_ORIGIN as ORIGIN;
 use crate::testing::{Fault, PeerDispatch};
 use crate::transport::{BoxFuture, Request, Response, Transport};
 
+mod turns;
+
 /// The requests of a first message to a contact, in the order its lane makes them: its
 /// `identity.json`, the delivery of the own one, its directory, and the message.
 const FIRST_MESSAGE: [&str; 4] = ["identity.json", "peers", "directory", "inbox"];
@@ -46,22 +48,75 @@ struct Contact {
 /// them, while one is set.
 struct Silent {
     inner: Arc<dyn Transport>,
+    clock: Arc<crate::clock::TestClock>,
     route: Mutex<Option<&'static str>>,
     fails: Mutex<Option<&'static str>>,
+    /// It takes the requests it leaves unanswered.
+    takes: AtomicBool,
+    /// How long after a request its answer comes, by the clock.
+    slow_ms: AtomicU64,
+    /// When a request without an answer ends, by the clock, and how many did.
+    limit_ms: AtomicU64,
+    timed_out: AtomicUsize,
+    /// Whose requests under way are counted together, if they are.
+    counted: Mutex<Option<Arc<Latent>>>,
+    /// The paths asked, in order.
+    paths: Mutex<Vec<String>>,
+}
+
+impl Silent {
+    fn new(inner: Arc<dyn Transport>, clock: &Arc<crate::clock::TestClock>) -> Self {
+        Self {
+            inner,
+            clock: Arc::clone(clock),
+            route: Mutex::default(),
+            fails: Mutex::default(),
+            takes: AtomicBool::default(),
+            slow_ms: AtomicU64::default(),
+            limit_ms: AtomicU64::new(u64::MAX),
+            timed_out: AtomicUsize::default(),
+            counted: Mutex::default(),
+            paths: Mutex::default(),
+        }
+    }
 }
 
 impl Transport for Silent {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let path = request.path_and_query.split('?').next().unwrap_or_default();
             let route = path.rsplit('/').next().unwrap_or_default().to_owned();
-            while *self.route.lock().unwrap() == Some(route.as_str()) {
+            self.paths.lock().unwrap().push(path.to_owned());
+            let counted = self.counted.lock().unwrap().clone();
+            let _under_way = counted.as_deref().map(Latent::one_under_way);
+            let began_ms = self.clock.now_ms();
+            let took_ms = || self.clock.now_ms() - began_ms;
+            let mut request = Some(request);
+            let mut answer = None;
+            if self.takes.load(Ordering::SeqCst) {
+                answer = Some(self.inner.send(request.take().unwrap()).await);
+            }
+            while *self.route.lock().unwrap() == Some(route.as_str())
+                || took_ms() < self.slow_ms.load(Ordering::SeqCst)
+            {
+                if took_ms() >= self.limit_ms.load(Ordering::SeqCst) {
+                    self.timed_out.fetch_add(1, Ordering::SeqCst);
+                    return Err(TransportError::Timeout);
+                }
                 tokio::task::yield_now().await;
             }
             if *self.fails.lock().unwrap() == Some(route.as_str()) {
                 return Err(TransportError::Timeout);
             }
-            self.inner.send(request).await
+            match (answer, request) {
+                (Some(answer), _) => answer,
+                (None, Some(request)) => self.inner.send(request).await,
+                (None, None) => unreachable!("it was sent, so there is an answer"),
+            }
         })
     }
 }
@@ -72,7 +127,8 @@ impl Contact {
         let key = identity(name);
         let pubky = key.public();
         let clock = Arc::clone(&s.w.clock);
-        let dispatch = PeerDispatch::new(key, origin, clock, Arc::clone(&s.w.homeserver));
+        let homeserver = Arc::clone(&s.w.homeserver);
+        let dispatch = PeerDispatch::new(key, origin, clock, homeserver);
         dispatch
             .add_app(
                 "shop",
@@ -81,11 +137,7 @@ impl Contact {
                 false,
             )
             .unwrap();
-        let silent = Arc::new(Silent {
-            inner: dispatch.transport(),
-            route: Mutex::default(),
-            fails: Mutex::default(),
-        });
+        let silent = Arc::new(Silent::new(dispatch.transport(), &s.w.clock));
         s.router
             .add(origin, Arc::clone(&silent) as Arc<dyn Transport>);
         Self {
@@ -203,7 +255,7 @@ async fn test_lanes_silent_contacts_hold_up_nobody_else() {
     for part in FIRST_MESSAGE {
         let s = Setup::new(false);
         let (mut app, latent) = latent_app(&s).await;
-        let silent: Vec<Contact> = (0..47)
+        let silent: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE + 15)
             .map(|n| Contact::new(&s, &format!("silent-{n}")))
             .collect();
         let mut ids = Vec::new();
@@ -223,7 +275,7 @@ async fn test_lanes_silent_contacts_hold_up_nobody_else() {
             let bob = s.w.bob.public();
             let mut app = shared.lock().await;
             let id = app.queue(note_to_bob(&s, "apart")).await.unwrap();
-            app.flush_message_apart(&id).await.unwrap();
+            app.flush_message_at_once(&id).await.unwrap();
             assert_eq!(app.work_due().len(), 1);
             drop(app);
             // Whichever of the two takes it up.
@@ -436,20 +488,37 @@ async fn test_lanes_call_waits_for_its_own_message_alone() {
     }
 }
 
-/// The contact of a message a call sends by itself needs no free place, but takes one: a flush
-/// has that many fewer contacts asked meanwhile.
+/// The contact of a message a call sends at once needs no free place, but takes one: a flush has
+/// that many fewer contacts asked meanwhile. One of a message sent by itself waits for its turn.
 #[tokio::test]
-async fn test_lanes_contact_of_a_message_sent_by_itself_takes_a_place() {
+async fn test_lanes_contact_of_a_message_sent_at_once_takes_a_place() {
     let s = Setup::new(false);
     let (mut app, _) = latent_app(&s).await;
     let to: Vec<_> = (0..PEERS_ASKED_AT_ONCE + 2)
         .map(|n| Contact::new(&s, &format!("contact-{n}")).pubky)
         .collect();
     let ids = queue_to(&s, &mut app, &to).await;
-    app.flush_message_apart(&ids[0]).await.unwrap();
-    let _open = lane_after(&mut app, &to[0], 0).await;
-    app.flush_outbox_apart().await.unwrap();
-    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE - 1);
+    app.flush_message_at_once(&ids[0]).await.unwrap();
+    let mut open = vec![lane_after(&mut app, &to[0], 0).await];
+    for id in &ids[1..] {
+        app.flush_message_apart(id).await.unwrap();
+    }
+    for contact in &to[1..PEERS_ASKED_AT_ONCE] {
+        open.push(lane_after(&mut app, contact, 0).await);
+    }
+    assert!(app.work_due().is_empty());
+
+    let last = PEERS_ASKED_AT_ONCE + 1;
+    app.flush_message_at_once(&ids[last]).await.unwrap();
+    let due = app.work_due();
+    assert_eq!(
+        due.iter().map(PeerWork::contact).collect::<Vec<_>>(),
+        [to[last]]
+    );
+    open.push(lane_after(&mut app, &to[last], 0).await);
+    open.pop();
+    open.pop();
+    assert_eq!(app.work_due().len(), 1);
 }
 
 /// While a lane works through what a flush noted, a message sent by itself goes right after the
@@ -593,6 +662,10 @@ struct Restless {
 }
 
 impl Transport for Restless {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.dispatch.transport().sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let left = self.left.load(Ordering::SeqCst);
         if request.path_and_query.ends_with("/directory") && left > 0 {
@@ -962,7 +1035,7 @@ async fn test_lanes_step_without_a_request_takes_its_contact_off_the_list() {
     for case in ["taken back", "held", "too old", "equivocating", "identity"] {
         let s = Setup::new(false);
         let (mut app, _) = latent_app(&s).await;
-        let contacts: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE + 2)
+        let contacts: Vec<Contact> = (0..=PEERS_ASKED_AT_ONCE)
             .map(|n| Contact::new(&s, &format!("contact-{n}")))
             .collect();
         let to: Vec<[u8; 32]> = contacts.iter().map(|contact| contact.pubky).collect();
@@ -986,11 +1059,9 @@ async fn test_lanes_step_without_a_request_takes_its_contact_off_the_list() {
             let due = app.work_due();
             due.iter().map(PeerWork::contact).collect()
         };
-        let stays = *to.iter().max().unwrap();
-        assert!(
-            !listed(&app).contains(&stays),
-            "{case}: it has no place yet"
-        );
+        let before = listed(&app);
+        let mut waiting = to.iter().filter(|to| !before.contains(*to));
+        let stays = *waiting.next().expect("one has no place yet");
         for (n, (to, id)) in to.iter().zip(&first).enumerate() {
             if *to == stays {
                 continue;
@@ -2002,6 +2073,10 @@ struct SlowFor {
 }
 
 impl Transport for SlowFor {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        Box::pin(Arc::clone(&self.clock).sleep(ms))
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let left = self.left.load(Ordering::SeqCst);
@@ -2054,8 +2129,8 @@ async fn test_lanes_late_answer_counts_for_nothing_while_the_message_is_out_agai
     }
 }
 
-/// Late requests take no place from the others: one more contact than there are places waits
-/// until they are late, and is listed then. One nobody replaced still counts.
+/// Late requests take no place from the others: those they were made for are listed again, in
+/// their order, before one who waited meanwhile. One nobody replaced still counts.
 #[tokio::test]
 async fn test_lanes_late_request_nobody_replaced_counts() {
     let s = Setup::new(false);
@@ -2080,10 +2155,13 @@ async fn test_lanes_late_request_nobody_replaced_counts() {
     app.flush_outbox_apart().await.unwrap();
     assert!(app.work_due().is_empty(), "every place is taken");
     s.w.clock.advance_ms(1_001);
+    let due = app.work_due();
+    assert_eq!(due.iter().map(PeerWork::contact).collect::<Vec<_>>(), to);
+    app.put_off(&late.remove(0).0);
     let (work, ask) = lane_after(&mut app, &waiting.pubky, 0).await;
     finish(&mut app, &work, ask).await;
     assert_eq!(waiting.dispatch.received(), id);
-    for ((work, late), (contact, id)) in late.into_iter().zip(asked.iter().zip(&ids)) {
+    for ((work, late), (contact, id)) in late.into_iter().zip(asked.iter().zip(&ids).skip(1)) {
         let answer = late.await;
         assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
         assert_eq!(contact.dispatch.received(), std::slice::from_ref(id));

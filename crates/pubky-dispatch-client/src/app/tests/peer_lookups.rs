@@ -39,8 +39,9 @@ impl HomeserverReader for BobsHomeserver {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        let answer = self.0.pair.bob.homeserver().get(identity, path);
+        let answer = self.0.pair.bob.homeserver().get(identity, path, limit_ms);
         let silent = &self.0;
         Box::pin(async move {
             if identity == silent.pair.bob.identity().public() {
@@ -54,6 +55,10 @@ impl HomeserverReader for BobsHomeserver {
 struct BobsDispatch(Arc<Silent>);
 
 impl Transport for BobsDispatch {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.0.pair.router.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let answer = self.0.pair.router.send(request.clone());
         Box::pin(async move {
@@ -459,7 +464,7 @@ async fn test_peer_lookups_own_identity_is_refused() {
         );
     };
     usage(app.begin_identity_lookup(&own, false).await.unwrap_err());
-    let answer = app.ask_identity(&own).ask().await;
+    let answer = app.ask_identity(&own, None).ask().await;
     usage(app.continue_identity_lookup(answer).await.unwrap_err());
 }
 

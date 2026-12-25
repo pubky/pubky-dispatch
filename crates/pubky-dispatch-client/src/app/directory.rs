@@ -564,7 +564,7 @@ impl App {
         if self.just_looked_up(pubky, self.now()) == Some(true) {
             return None;
         }
-        let answer = self.ask_identity(pubky).ask().await;
+        let answer = self.ask_identity(pubky, None).ask().await;
         let read = answer.identity().ok()?;
         let Some(copy) = read.copy.clone() else {
             self.read_brought_none(read);
@@ -610,6 +610,10 @@ impl App {
     /// whatever the app did since: the copy as a send would take it now, from the time its read
     /// began, so it replaces no newer one and lowers no floor (Dispatch spec 4.3).
     pub(super) async fn take_identity(&mut self, read: &IdentityRead) -> Result<(), AppError> {
+        // Whoever's turn it was in goes on in the next one.
+        if read.cut {
+            return Ok(());
+        }
         // No copy is taken of an identity seen equivocating since, nor ever of the own one
         // here, whose copies have checks of their own.
         if let Some(copy) = &read.copy
@@ -802,7 +806,7 @@ impl App {
         }
         Ok(IdentityLookup {
             identity: None,
-            ask: Some(self.ask_identity(pubky)),
+            ask: Some(self.ask_identity(pubky, None)),
         })
     }
 
@@ -1178,7 +1182,7 @@ impl App {
         let asks = Arc::clone(&client);
         let start = async move { asks.start_directory(invite_code.as_deref()).await };
         Ok(
-            self.lane_request(at, false, start, move |started| async move {
+            self.lane_request(at, false, false, start, move |started| async move {
                 let result = match started {
                     Ok(call) => client.finish_directory(call).await,
                     Err(error) => Err(error),
@@ -1739,7 +1743,7 @@ impl App {
             asks.start_put_peers(&signed, invite_code).await
         };
         Ok(
-            self.lane_request(at, false, start, move |started| async move {
+            self.lane_request(at, false, false, start, move |started| async move {
                 let result = match started {
                     Ok(call) => client.finish_put_peers(call).await,
                     Err(error) => Err(error),

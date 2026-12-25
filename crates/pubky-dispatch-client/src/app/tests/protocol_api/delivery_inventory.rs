@@ -501,6 +501,10 @@ struct UnavailableAfterAppend {
 }
 
 impl Transport for UnavailableAfterAppend {
+    fn sleep(&self, ms: u64) -> crate::transport::BoxFuture<'static, ()> {
+        self.router.sleep(ms)
+    }
+
     fn send(
         &self,
         request: crate::transport::Request,

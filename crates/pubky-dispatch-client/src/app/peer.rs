@@ -43,10 +43,12 @@ use futures_util::{FutureExt, StreamExt};
 use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::IdentityDoc;
 
+use super::admission::observations::verified_row;
 use super::directory::{DispatchAnswer, HomeserverCopy};
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
 use super::lane::{Lane, LaneAnswer, LaneRequest};
+use super::turns::{Ended, Goes, Mark, READ_LIMIT_MS, TURN_MS, Turn, Waiting, Work};
 use super::{
     App, AppError, AppEvent, PARKED_RETRIES_PER_READ, ReceiveReport, Refusal, ServiceTimeSample,
     identity,
@@ -56,11 +58,6 @@ use crate::error::TransportError;
 use crate::transport::BoxFuture;
 
 type SharedRead = Shared<BoxFuture<'static, PeerRead>>;
-
-/// How many counterparties [`App::work_due`] lets be asked at the same time, for each kind of
-/// work. Those whose last request failed have as many places of their own, so they never take
-/// the others'.
-pub const PEERS_ASKED_AT_ONCE: usize = 32;
 
 /// A read from a counterparty's server ([`App::begin_identity_lookup`], [`App::ask_file`]):
 /// owned, `Send` and `'static`, so the app stays free for other calls while [`PeerAsk::ask`]
@@ -195,6 +192,8 @@ struct OpenAsk {
     began_ms: u64,
     /// When it was first polled, app clock: nothing is asked before.
     polled_ms: Arc<OnceLock<u64>>,
+    /// It may have to end before a server that is only slow answers ([`IdentityRead::cut`]).
+    is_short: bool,
 }
 
 /// One read of a file on a counterparty's Homeserver ([`App::ask_file`]), as served: nothing
@@ -217,6 +216,9 @@ pub(super) struct IdentityRead {
     pub(super) began: ReadBegan,
     /// `None` when it couldn't be read or there is none.
     pub(super) copy: Option<IdentityDoc>,
+    /// It had to end with the turn it was made in, before a server that is only slow could have
+    /// answered: nothing is known of its document.
+    pub(super) cut: bool,
 }
 
 /// The place of a read of a counterparty's `identity.json` among all of them.
@@ -240,8 +242,8 @@ pub struct StepAsk {
 }
 
 enum StepKind {
-    /// A read of an `identity.json`, for a sender's check.
-    Sender(PeerAsk),
+    /// A read of an `identity.json`, for a sender's check, with its place.
+    Sender(PeerAsk, Arc<Mark>),
     /// The next request of a lane, which goes along with it.
     Lane(Box<Lane>, LaneRequest),
 }
@@ -260,11 +262,13 @@ impl StepAsk {
         }
     }
 
-    /// Make the request, which takes as long as the host's reader or transport allows. Two
-    /// asks for the same `identity.json` read it once, and both get the answer.
+    /// Make the request, which takes as long as the host's reader or transport allows. It ends
+    /// sooner, by itself, once others wait and the counterparty's turn is over: the next
+    /// [`App::peer_step`] then puts what is left back in the line. Two asks for the same
+    /// `identity.json` read it once, and both get the answer.
     pub async fn ask(self) -> StepAnswer {
         let kind = match self.kind {
-            StepKind::Sender(read) => Stepped::Sender(Box::new(read.ask().await)),
+            StepKind::Sender(read, mark) => Stepped::Sender(Box::new(read.ask().await), mark),
             StepKind::Lane(lane, request) => Stepped::Lane(lane, request.answer().await),
         };
         StepAnswer { kind }
@@ -279,7 +283,7 @@ pub struct StepAnswer {
 }
 
 enum Stepped {
-    Sender(Box<PeerAnswer>),
+    Sender(Box<PeerAnswer>, Arc<Mark>),
     Lane(Box<Lane>, LaneAnswer),
 }
 
@@ -297,8 +301,8 @@ pub struct PeerWork {
     unreached: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum WorkKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum WorkKind {
     Sender,
     Lane,
 }
@@ -317,8 +321,7 @@ impl PeerWork {
         self.contact
     }
 
-    /// Whether the last request to them failed. A host that limits its requests gives these
-    /// places of their own, so they never hold up the others.
+    /// Whether the last request to them failed.
     #[must_use]
     pub fn unreached(&self) -> bool {
         self.unreached
@@ -409,6 +412,13 @@ struct AwaitedSender {
     /// `None` where one wasn't, so any fresh copy helps, also the one held.
     unlisted: Option<Unlisted>,
     due: Due,
+    /// Its number in the line, once it is due.
+    came: u64,
+    /// Whether the look-up is later work ([`super::turns`]): from the start for somebody the app
+    /// doesn't keep as a peer, and gave no reply grant.
+    later: bool,
+    /// How long its next turn is.
+    turn_ms: u64,
 }
 
 /// When a sender is to be asked for.
@@ -644,6 +654,37 @@ impl PeerRequests {
             now.saturating_sub(read.began.at_ms) < super::DOC_CACHE_MS
                 || (read.end != ReadEnd::Taken && awaited.contains_key(pubky))
         });
+    }
+
+    /// The senders to be asked now that aren't being asked already.
+    pub(super) fn waiting(&self) -> impl Iterator<Item = Waiting> {
+        let is_asked = |pubky: &[u8; 32]| {
+            let open = self.open.get(&(*pubky, Asked::Identity));
+            open.is_some_and(|ask| ask.read.upgrade().is_some())
+        };
+        let awaited = self.awaited.iter();
+        let due = awaited.filter(move |(pubky, sender)| sender.due == Due::Now && !is_asked(pubky));
+        due.map(|(pubky, sender)| Waiting {
+            turn: self.look_up_turn(pubky, sender),
+            came: sender.came,
+        })
+    }
+
+    /// What the look-up of `sender` goes by. Its server isn't known: it is the host that finds
+    /// somebody's Homeserver.
+    fn look_up_turn(&self, pubky: &[u8; 32], sender: &AwaitedSender) -> Turn {
+        Turn {
+            work: (WorkKind::Sender, *pubky),
+            server: None,
+            later: sender.later || self.failed_last(pubky),
+            turn_ms: sender.turn_ms,
+        }
+    }
+
+    /// Whether the last read of `pubky`'s document failed.
+    fn failed_last(&self, pubky: &[u8; 32]) -> bool {
+        let last = self.ended.get(pubky);
+        last.is_some_and(|read| read.end == ReadEnd::Failed)
     }
 
     /// Whether `pubky` is a sender to be asked now, or being asked.
@@ -892,23 +933,26 @@ impl App {
                 read: weak,
                 began_ms,
                 polled_ms,
+                is_short: false,
             };
             open.insert((*pubky, asked), ask);
         }
         PeerAsk::new(read)
     }
 
-    /// The read of `pubky`'s `identity.json` from its Homeserver.
-    pub(super) fn ask_identity(&mut self, pubky: &[u8; 32]) -> PeerAsk {
+    /// The read of `pubky`'s `identity.json` from its Homeserver, which ends after `limit_ms`.
+    pub(super) fn ask_identity(&mut self, pubky: &[u8; 32], limit_ms: Option<u64>) -> PeerAsk {
         let homeserver = Arc::clone(&self.env.homeserver);
         let clock = Arc::clone(&self.env.clock);
         let load = Arc::downgrade(&self.peer_requests.load);
         self.peer_requests.reads += 1;
         let number = self.peer_requests.reads;
         let of = *pubky;
+        let is_short = limit_ms.is_some_and(|limit_ms| limit_ms < READ_LIMIT_MS);
         let request = async move {
             let at_ms = clock.now_ms();
-            let read = identity::read_homeserver(homeserver.as_ref(), &of).await;
+            let read = identity::read_homeserver(homeserver.as_ref(), &of, limit_ms).await;
+            let timed_out = matches!(read, Err(AppError::Transport(TransportError::Timeout)));
             PeerRead::Identity(Box::new(IdentityRead {
                 pubky: of,
                 began: ReadBegan {
@@ -917,9 +961,21 @@ impl App {
                     at_ms,
                 },
                 copy: read.ok().flatten(),
+                cut: is_short && timed_out,
             }))
         };
-        self.share_ask(pubky, Asked::Identity, Box::pin(request))
+        // Whoever isn't in a turn doesn't share a read that ends with one.
+        if limit_ms.is_none() {
+            let open = &mut self.peer_requests.open;
+            open.retain(|(of, asked), ask| {
+                of != pubky || *asked != Asked::Identity || !ask.is_short
+            });
+        }
+        let ask = self.share_ask(pubky, Asked::Identity, Box::pin(request));
+        if let Some(open) = self.peer_requests.open.get_mut(&(*pubky, Asked::Identity)) {
+            open.is_short |= is_short;
+        }
+        ask
     }
 
     /// The read of the file at `path` on `pubky`'s Homeserver, such as an app record (Dispatch
@@ -931,7 +987,7 @@ impl App {
         let (of, asked) = (*pubky, Asked::File(path.clone()));
         let request = async move {
             let began_ms = clock.now_ms();
-            let bytes = homeserver.get(of, path).await;
+            let bytes = homeserver.get(of, path, None).await;
             PeerRead::File(FileRead {
                 began_ms,
                 ended_ms: clock.now_ms(),
@@ -950,59 +1006,28 @@ impl App {
     /// app that is stopped. The host takes them up with [`App::peer_step`], one by one and
     /// independent of each other, or has [`drive_peers`] do it.
     ///
-    /// Anyone who may write to the user can do so under many identities, so no more senders
-    /// are listed than makes [`PEERS_ASKED_AT_ONCE`] with those being asked, and as many of
-    /// those whose last request failed. The recipients of the messages a flush sends have the
-    /// same places of their own. One the host sends a message to by itself
-    /// ([`App::flush_message_apart`]) is listed at once. The rest are listed as answers are
-    /// taken: the host looks again after each.
+    /// No more are listed than makes [`PEERS_ASKED_AT_ONCE`] with those being asked, at most
+    /// half of them at one Dispatch, but for a recipient the host sends to at once
+    /// ([`App::flush_message_at_once`]). The rest wait for their turn: the host looks again after
+    /// each answer. While somebody waits, whoever is asked longer than their turn lasts gives way,
+    /// so a crowd of servers that never answer holds nobody up for long. This call decides who,
+    /// so a host that has work due calls it, also when it starts nothing now.
+    ///
+    /// [`PEERS_ASKED_AT_ONCE`]: super::PEERS_ASKED_AT_ONCE
     #[must_use]
     pub fn work_due(&self) -> Vec<PeerWork> {
         if self.refuse_when_stopped().is_err() {
             return Vec::new();
         }
-        let requests = &self.peer_requests;
-        let work = |pubky: &[u8; 32]| PeerWork {
-            kind: WorkKind::Sender,
-            contact: *pubky,
-            unreached: requests
-                .ended
-                .get(pubky)
-                .is_some_and(|read| read.end == ReadEnd::Failed),
-        };
-        let open = requests.open.iter();
-        let asked: BTreeMap<_, _> = open
-            .filter(|((pubky, asked), ask)| {
-                *asked == Asked::Identity && requests.is_due(pubky) && ask.read.upgrade().is_some()
-            })
-            .map(|((pubky, _), _)| (*pubky, work(pubky)))
-            .collect();
-        let places = |unreached| {
-            let taken = asked.values().filter(|work| work.unreached == unreached);
-            PEERS_ASKED_AT_ONCE.saturating_sub(taken.count())
-        };
-        let (mut others, mut unreached) = (places(false), places(true));
-        let due = requests.awaited.iter();
-        let senders = due
-            .filter(|(pubky, sender)| sender.due == Due::Now && !asked.contains_key(*pubky))
-            .map(|(pubky, _)| work(pubky))
-            .filter(|work| {
-                let places = if work.unreached {
-                    &mut unreached
-                } else {
-                    &mut others
-                };
-                let free = *places > 0;
-                *places = places.saturating_sub(1);
-                free
-            });
-        let lanes = self.lanes.to_open(self.now()).into_iter();
-        let lanes = lanes.map(|(contact, unreached)| PeerWork {
-            kind: WorkKind::Lane,
+        let work = |(kind, contact): Work| PeerWork {
+            kind,
             contact,
-            unreached,
-        });
-        senders.chain(lanes).collect()
+            unreached: match kind {
+                WorkKind::Sender => self.peer_requests.failed_last(&contact),
+                WorkKind::Lane => self.lanes.unreached(&contact),
+            },
+        };
+        self.next_turns().into_iter().map(work).collect()
     }
 
     /// One step of `work`: with no `answer`, what to ask for it, and with the answer to that,
@@ -1038,8 +1063,13 @@ impl App {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         match answer.map(|answer| answer.kind) {
-            Some(Stepped::Sender(answer)) => {
-                self.take_identity(answer.identity()?).await?;
+            Some(Stepped::Sender(answer, mark)) => {
+                let read = answer.identity()?;
+                if read.cut {
+                    let last = self.places.ended(&mark, self.now());
+                    self.sender_gave_way(&work.contact, last);
+                }
+                self.take_identity(read).await?;
                 Ok(None)
             }
             Some(Stepped::Lane(lane, answer)) => self.lane_turn(lane, answer).await,
@@ -1059,7 +1089,10 @@ impl App {
     /// list it again at once.
     pub fn put_off(&mut self, work: &PeerWork) {
         match work.kind {
-            WorkKind::Lane => self.lanes.close(&work.contact),
+            WorkKind::Lane => {
+                self.lanes.close(&work.contact);
+                self.places.leave((WorkKind::Lane, work.contact));
+            }
             WorkKind::Sender => {
                 if let Some(sender) = self.peer_requests.awaited.get_mut(&work.contact)
                     && sender.due == Due::Now
@@ -1139,6 +1172,10 @@ impl App {
             contact: to,
             unreached: false,
         };
+        if self.places.is_open((WorkKind::Lane, to), self.now()) {
+            return Ok(());
+        }
+        self.lanes.stays(&to);
         let mut next = self.peer_step(&work, None).await?;
         while let Some(ask) = next
             && self.lanes.messages().any(|id| id == msg_id)
@@ -1244,12 +1281,18 @@ impl App {
         let Some(sender) = sender.filter(|sender| sender.due == Due::Now) else {
             return Ok(None);
         };
+        let turn = requests.look_up_turn(pubky, sender);
         if !self.has_equivocated(pubky).await? {
             let fresh = self.fresh_sender_doc(pubky).await?;
             let fresh = fresh.map(|doc| doc.version());
             let helped = fresh.is_some_and(|version| requests.helps(pubky, sender, version));
             if !helped && self.just_looked_up(pubky, self.now()) != Some(true) {
-                let kind = StepKind::Sender(self.ask_identity(pubky));
+                if !self.may_start(turn.work) {
+                    return Ok(None);
+                }
+                let mark = self.places.take(turn, Goes::InTurn, self.now());
+                let limit_ms = self.read_limit_ms(&mark);
+                let kind = StepKind::Sender(self.ask_identity(pubky, Some(limit_ms)), mark);
                 return Ok(Some(StepAsk { kind }));
             }
             self.sender_read(pubky, fresh);
@@ -1258,6 +1301,17 @@ impl App {
             sender.due = Due::No;
         }
         Ok(None)
+    }
+
+    /// The look-up of `pubky` had to end with its turn, `last`. A sender still awaited is due
+    /// again: behind those that wait and for a longer turn, unless it was cut short.
+    fn sender_gave_way(&mut self, pubky: &[u8; 32], last: Ended) {
+        let came = self.lanes.comes();
+        let sender = self.peer_requests.awaited.get_mut(pubky);
+        if let Some(sender) = sender.filter(|_| last != Ended::CutShort) {
+            (sender.came, sender.later) = (came, true);
+            sender.turn_ms = sender.turn_ms.saturating_mul(2);
+        }
     }
 
     /// The entries stored locally at `ids` still wait for their senders: note those senders for
@@ -1287,6 +1341,16 @@ impl App {
         Ok(())
     }
 
+    /// Whether the app keeps `pubky` as a peer, or gave them a reply grant (Dispatch spec 7). A
+    /// restored row nothing verified since doesn't count (Dispatch spec 12.4).
+    pub(super) async fn knows(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
+        let reader = self.reader();
+        Ok(
+            verified_row(&reader, true, pubky).await?
+                || verified_row(&reader, false, pubky).await?,
+        )
+    }
+
     /// Note that an entry waits for `pubky`'s document (Dispatch spec 8.2): one with no fresh
     /// copy is asked for at once, and one whose fresh copy doesn't list the entry's certificate
     /// (`unlisted`, that copy's version) at most once per [`SENDER_REREAD_MS`].
@@ -1312,13 +1376,22 @@ impl App {
         };
         let asked = self.peer_requests.reads;
         let unlisted = unlisted.map(|version| Unlisted { version, asked });
-        let new = AwaitedSender {
-            unlisted,
-            due: Due::No,
+        if !self.peer_requests.awaited.contains_key(pubky) {
+            let new = AwaitedSender {
+                unlisted,
+                due: Due::No,
+                came: 0,
+                later: !self.knows(pubky).await?,
+                turn_ms: TURN_MS,
+            };
+            self.peer_requests.awaited.insert(*pubky, new);
+        }
+        let came = self.lanes.comes();
+        let Some(sender) = self.peer_requests.awaited.get_mut(pubky) else {
+            return Ok(());
         };
-        let sender = self.peer_requests.awaited.entry(*pubky).or_insert(new);
-        if due {
-            sender.due = Due::Now;
+        if due && sender.due != Due::Now {
+            (sender.due, sender.came) = (Due::Now, came);
         }
         // Another entry may still wait for any fresh copy, as after a load.
         sender.unlisted = unlisted.and(sender.unlisted);
@@ -1353,6 +1426,9 @@ impl App {
                 let sender = AwaitedSender {
                     unlisted: None,
                     due: Due::Now,
+                    came: self.lanes.comes(),
+                    later: !self.knows(&pubky).await?,
+                    turn_ms: TURN_MS,
                 };
                 self.peer_requests.awaited.insert(pubky, sender);
             }

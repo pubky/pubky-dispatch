@@ -181,7 +181,7 @@ impl App {
         let clock = Arc::clone(&self.clock);
         async move {
             let start = clock.sample();
-            let read = read_homeserver(homeserver.as_ref(), &identity).await;
+            let read = read_homeserver(homeserver.as_ref(), &identity, None).await;
             // A clock that moved back during the read is noticed here, before it catches up.
             clock.now_ms();
             OwnIdentityAnswer { start, read }
@@ -263,6 +263,11 @@ pub trait HomeserverReader: Send + Sync {
     /// Dispatch ([`super::App::read_claim_and_identity`]), and drops the read when that call
     /// fails.
     ///
+    /// With `limit_ms` the read has to end by itself after so many milliseconds, as
+    /// [`TransportError::Timeout`], whether the app still waits for it or not. Many people's
+    /// Homeservers may be silent at the same time, and until a read ends, another person's has to
+    /// wait for its turn ([`super::App::work_due`]). Without it the read has the host's own limit.
+    ///
     /// # Errors
     ///
     /// A [`TransportError`] when the Homeserver can't be read now.
@@ -270,6 +275,7 @@ pub trait HomeserverReader: Send + Sync {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>>;
 }
 
@@ -415,8 +421,10 @@ pub(crate) async fn held_copy(
 pub(crate) async fn read_homeserver(
     homeserver: &dyn HomeserverReader,
     identity: &[u8; 32],
+    limit_ms: Option<u64>,
 ) -> Result<Option<IdentityDoc>, AppError> {
-    let Some(bytes) = homeserver.get(*identity, IDENTITY_PATH.to_owned()).await? else {
+    let bytes = homeserver.get(*identity, IDENTITY_PATH.to_owned(), limit_ms);
+    let Some(bytes) = bytes.await? else {
         return Ok(None);
     };
     let signed: SignedDoc = pubky_dispatch_core::json::parse_json(&bytes)?;

@@ -85,6 +85,7 @@ use super::identity;
 use super::lane::{Came, Corrected, Lane, LaneRequest, Step, no_answer};
 use super::peer::Part;
 use super::state::key;
+use super::turns::Goes;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use crate::client::answers::AppendAnswer;
 use crate::error::{ClientError, StoreError};
@@ -1466,6 +1467,10 @@ enum Tried {
     Ask(LaneRequest),
     /// Nothing yet: it goes on at once.
     Again,
+    /// Nothing yet: [`Step::GivesWay`].
+    GivesWay,
+    /// Nothing yet: [`Step::GivesBack`].
+    GivesBack,
     /// The current hold decision stopped the remaining delivery work, without an answer.
     Held,
     Withdraw,
@@ -2752,28 +2757,47 @@ impl App {
     }
 
     /// [`App::flush_message`] that asks nobody anything: it notes that `msg_id` is to be sent,
-    /// and [`super::drive_peers`] sends it, at once whatever is being sent to others. If a
-    /// message to the same recipient is being sent it goes right after that one, before all
-    /// others due there. A message the host holds isn't noted. One its protocol holds back is:
+    /// and [`super::drive_peers`] sends it once the recipient's turn comes
+    /// ([`App::work_due`]). It goes before all others due to the same recipient, but for one
+    /// being sent already. A message the host holds isn't noted. One its protocol holds back is:
     /// the protocol is asked again right before the message would go. One past its replay
     /// deadline is given up right away. Nothing happens for a message whose delivery the outbox
     /// doesn't owe.
+    ///
+    /// For what the user does with one person, and waits for, there is
+    /// [`App::flush_message_at_once`].
     ///
     /// # Errors
     ///
     /// [`Refusal::Stopped`] or [`Refusal::Left`]; a store failure.
     pub async fn flush_message_apart(&mut self, msg_id: &str) -> Result<(), AppError> {
+        self.flush_message_as(msg_id, Goes::InTurn).await
+    }
+
+    /// [`App::flush_message_apart`] for what the user does with one person: the recipient is
+    /// listed at once, however many others are being asked. Each such recipient is one more
+    /// request at the same time, so a host never uses it for what the app does by itself, which
+    /// may be hundreds of messages.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::flush_message_apart`].
+    pub async fn flush_message_at_once(&mut self, msg_id: &str) -> Result<(), AppError> {
+        self.flush_message_as(msg_id, Goes::AtOnce).await
+    }
+
+    async fn flush_message_as(&mut self, msg_id: &str, goes: Goes) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            self.note_message(msg_id).await.map(drop)
+            self.note_message(msg_id, goes).await.map(drop)
         })
         .await
     }
 
     /// Send the queued message `msg_id` while the app waits.
     async fn send_queued(&mut self, msg_id: &str) -> Result<(), AppError> {
-        match self.note_message(msg_id).await? {
+        match self.note_message(msg_id, Goes::AtOnce).await? {
             // Boxed where it is made, as `App::try_item` says.
             Some(to) => Box::pin(self.drive_message(to, msg_id)).await,
             None => Ok(()),
@@ -2782,7 +2806,11 @@ impl App {
 
     /// Note that `msg_id` is to be sent now. Returns its recipient, `None` when it isn't tried:
     /// the outbox owes no delivery of it, it is held, or it is too old, which ends it here.
-    async fn note_message(&mut self, msg_id: &str) -> Result<Option<[u8; 32]>, AppError> {
+    async fn note_message(
+        &mut self,
+        msg_id: &str,
+        goes: Goes,
+    ) -> Result<Option<[u8; 32]>, AppError> {
         let item = self.read_row(msg_id, &[]).await?;
         let Some(item) = item.filter(OutboxItem::delivery_pending) else {
             return Ok(None);
@@ -2797,7 +2825,7 @@ impl App {
             return Ok(None);
         }
         self.lanes.asked_to_send();
-        self.lanes.send_now(item.to, msg_id, item.unreached);
+        self.lanes.send_now(item.to, msg_id, item.unreached, goes);
         Ok(Some(item.to))
     }
 
@@ -3042,12 +3070,12 @@ impl App {
     /// own `identity.json` owed, and forget sent messages past their retention, and the ends
     /// of kept batches past theirs ([`super::App::kept_batch`]).
     ///
-    /// Every recipient is sent to at the same time, up to [`super::PEERS_ASKED_AT_ONCE`] of
-    /// those that answered last and as many of those that didn't, and the messages to one go in
-    /// the order they were queued. The call holds the app until the last of them ended, so for
-    /// as long as the slowest of their servers takes. A host that uses the app for anything
-    /// else meanwhile calls [`App::flush_outbox_apart`]. What it is already sending apart from
-    /// the app goes with that, and is still queued when the call returns.
+    /// Every recipient is sent to at the same time, up to [`super::PEERS_ASKED_AT_ONCE`] of them
+    /// ([`App::work_due`]), and the messages to one go in the order they were queued. The call
+    /// holds the app until the last of them ended, so for as long as the slowest of their servers
+    /// takes. A host that uses the app for anything else meanwhile calls
+    /// [`App::flush_outbox_apart`]. What it is already sending apart from the app goes with that,
+    /// and is still queued when the call returns.
     ///
     /// - A try reads the recipient's `identity.json` from its Homeserver, unless the copy held
     ///   is at most 10 minutes old, delivers the own one if the recipient's Dispatch lacks it,
@@ -3340,6 +3368,7 @@ impl App {
             (Some(error), ..) => self.try_failed(lane, trying, &mut item, error).await?,
             (_, Some(error), _) => self.append_failed(lane, trying, &mut item, error).await?,
             _ if held => Tried::Held,
+            _ if self.turn_is_over(&lane.mark) => return Ok(Step::GivesWay),
             (.., Some(corrected)) => self.ask_corrected(trying, &item, corrected).await?,
             _ => self.deliver(lane, trying, &mut item).await?,
         };
@@ -3352,6 +3381,8 @@ impl App {
         match tried {
             Tried::Ask(request) => return Ok(Step::Ask(request)),
             Tried::Again => return Ok(Step::Again),
+            Tried::GivesWay => return Ok(Step::GivesWay),
+            Tried::GivesBack => return Ok(Step::GivesBack),
             Tried::Held => {}
             Tried::Withdraw => ends = true,
             Tried::Accepted(answer) => return self.accepted(trying, item, &answer).await,
@@ -3592,14 +3623,10 @@ impl App {
     /// holds none and no kept peer (Dispatch spec 7), and its certificate has `reply.add`. A row
     /// a restore brought back that nothing verified since doesn't count (Dispatch spec 12.4).
     pub(super) async fn reply_grant_owed(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
-        use super::admission::observations::verified_row;
         if !self.state.cert.has_permission(Permission::ReplyAdd) {
             return Ok(false);
         }
-        let reader = self.reader();
-        // A restored row nothing verified since doesn't count as held (Dispatch spec 12.4).
-        Ok(!verified_row(&reader, false, pubky).await?
-            && !verified_row(&reader, true, pubky).await?)
+        Ok(!self.knows(pubky).await?)
     }
 
     /// The reply grant for `pubky`, unless it isn't owed ([`App::reply_grant_owed`]). It is
@@ -3661,7 +3688,7 @@ impl App {
             self.lanes.just_read(&to, self.now()) == Some(true) && self.read_is_due(&to).await?;
         let doc = match self.lane_doc(&to).await {
             Ok(Some(doc)) => doc,
-            Ok(None) => return Ok(Tried::Ask(self.ask_lane_doc(&to))),
+            Ok(None) => return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask)),
             Err(error) => return queued_or(error),
         };
         match trying.reread.take() {
@@ -3697,6 +3724,9 @@ impl App {
         if trying.at.as_ref() != Some(&at) {
             trying.at = Some(at);
             trying.own_identity = OwnIdentity::IfOlder;
+        }
+        if !own && !self.lane_fits_at(lane, &doc) {
+            return Ok(Tried::GivesBack);
         }
         if let Some(sealed) = &item.sealed
             && (sealed.origin != doc.inbox().url || sealed.generation != doc.generation())
@@ -3912,7 +3942,7 @@ impl App {
         };
         lane.reread = true;
         trying.reread = Some(Reread::Address(held.inbox().clone(), Box::new(tried)));
-        Ok(Tried::Ask(self.ask_lane_doc(&item.to)))
+        Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask))
     }
 
     /// Append the envelope sealed, unless a hold or the replay deadline stops it. Boxed where
@@ -3973,9 +4003,11 @@ impl App {
                 };
                 Came::Appended(result.map_err(Into::into))
             };
+            let redeems = item.invite_code.is_some();
             return Ok(Tried::Ask(self.lane_request(
                 Address::of(doc),
                 true,
+                redeems,
                 start,
                 finish,
             )));
@@ -4047,7 +4079,7 @@ impl App {
                 if !own && !lane.reread && names_unlisted_app(&item.to, &doc, &current) {
                     lane.reread = true;
                     trying.reread = Some(Reread::NewApp(current));
-                    return Ok(Tried::Ask(self.ask_lane_doc(&item.to)));
+                    return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask));
                 }
                 self.take_stale_key(&item.to, &doc, &current).await?;
                 Ok(Tried::Again)

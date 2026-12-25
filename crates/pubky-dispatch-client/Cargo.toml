@@ -23,7 +23,7 @@ approval-inbox = [
 http = [
     "dep:reqwest", "dep:tokio", "dep:url", "dep:hyper", "dep:hyper-util",
     "dep:http-body-util", "dep:bytes", "dep:tokio-rustls", "dep:webpki-roots",
-    "tokio?/net", "tokio?/time", "tokio?/io-util", "tokio?/macros",
+    "tokio?/net", "tokio?/time", "tokio?/io-util", "tokio?/macros", "tokio?/sync",
 ]
 # Runs each `StateStore` call through `tokio::task::spawn_blocking`, so a slow host store never
 # blocks the async executor.

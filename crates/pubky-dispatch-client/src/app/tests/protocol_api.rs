@@ -1516,6 +1516,10 @@ impl FailingWith {
 }
 
 impl Transport for FailingWith {
+    fn sleep(&self, ms: u64) -> crate::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: crate::transport::Request,
@@ -6418,6 +6422,10 @@ impl AfterRequest {
 }
 
 impl Transport for AfterRequest {
+    fn sleep(&self, ms: u64) -> crate::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(
         &self,
         request: crate::transport::Request,
@@ -6495,6 +6503,10 @@ async fn test_backup_replay_deadline_is_checked_before_timestamp_retry() {
         elapsed: Mutex<Option<u64>>,
     }
     impl Transport for Answering {
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            Box::pin(Arc::clone(&self.clock).sleep(ms))
+        }
+
         fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
             Box::pin(async move {
                 let append = request.method == "POST" && request.path_and_query.contains("/inbox");

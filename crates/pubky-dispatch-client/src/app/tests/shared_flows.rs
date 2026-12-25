@@ -9899,6 +9899,10 @@ struct SlowDown {
 }
 
 impl Transport for SlowDown {
+    fn sleep(&self, ms: u64) -> crate::transport::BoxFuture<'static, ()> {
+        Box::pin(Arc::clone(&self.clock).sleep(ms))
+    }
+
     fn send(
         &self,
         _: crate::transport::Request,

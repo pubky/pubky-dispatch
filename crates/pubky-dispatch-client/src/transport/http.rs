@@ -13,6 +13,8 @@
 
 #[path = "http_first_send.rs"]
 mod first_send;
+#[path = "http_names.rs"]
+mod names;
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -21,7 +23,9 @@ use std::time::Duration;
 use pubky_dispatch_core::net::{UrlUse, check_addresses, check_url};
 use reqwest::header::{HeaderName, HeaderValue};
 
+use self::names::Names;
 use super::{BoxFuture, Header, Request, Response, TimeoutClass, Transport, TransportError};
+use crate::app::TURN_MS;
 
 /// The settings of an [`HttpTransport`].
 ///
@@ -92,21 +96,35 @@ impl reqwest::dns::Resolve for PublicOnly {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let host = name.as_str().to_owned();
         Box::pin(async move {
-            let found: Vec<SocketAddr> =
-                tokio::net::lookup_host((host.as_str(), 0)).await?.collect();
-            let ips: Vec<IpAddr> = found.iter().map(SocketAddr::ip).collect();
-            check_addresses(&ips).map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
-                Box::new(NotPublic(error.to_string()))
-            })?;
-            let addrs: reqwest::dns::Addrs = Box::new(found.into_iter());
-            Ok(addrs)
+            let found = tokio::net::lookup_host((host.as_str(), 0)).await?;
+            public(found.collect())
         })
     }
 }
 
+/// The same for other people's servers, whose names are looked up on threads of their own.
+impl reqwest::dns::Resolve for Names {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let (names, host) = (self.clone(), name.as_str().to_owned());
+        Box::pin(async move { public(names.look_up(&host).await?) })
+    }
+}
+
+/// The addresses found for a host, if all are public.
+fn public(
+    found: Vec<SocketAddr>,
+) -> Result<reqwest::dns::Addrs, Box<dyn std::error::Error + Send + Sync>> {
+    let ips: Vec<IpAddr> = found.iter().map(SocketAddr::ip).collect();
+    check_addresses(&ips).map_err(|error| NotPublic(error.to_string()))?;
+    Ok(Box::new(found.into_iter()))
+}
+
 /// The HTTPS transport.
 pub struct HttpTransport {
+    /// For the own Dispatch.
     client: reqwest::Client,
+    /// For other people's ([`peers_builder`]).
+    peers: reqwest::Client,
     first_send_tls: Arc<tokio_rustls::rustls::ClientConfig>,
     connect_timeout: Duration,
     /// The origin policy; `None` only for the loopback test constructor.
@@ -166,6 +184,13 @@ fn builder(config: &HttpConfig) -> reqwest::ClientBuilder {
         .tcp_nodelay(true)
 }
 
+/// The client for other people's servers, of which there may be hundreds in a short time. A phone
+/// may give an app only 256 files, so a connection to one of them closes once it wasn't used for
+/// as long as a turn there lasts.
+fn peers_builder(config: &HttpConfig) -> reqwest::ClientBuilder {
+    builder(config).pool_idle_timeout(Duration::from_millis(TURN_MS))
+}
+
 fn built(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, TransportError> {
     builder
         .build()
@@ -178,6 +203,9 @@ impl HttpTransport {
     /// resolver that refuses any address that isn't public, and redirects aren't followed.
     /// Proxies from the environment aren't used.
     ///
+    /// The names of other people's Dispatches are looked up on at most 128 threads of their own,
+    /// and connections there close after two seconds without use.
+    ///
     /// # Errors
     ///
     /// [`TransportError::Other`] if the HTTP client can't be built.
@@ -187,8 +215,14 @@ impl HttpTransport {
                 .https_only(true)
                 .dns_resolver(Arc::new(PublicOnly)),
         )?;
+        let peers = built(
+            peers_builder(&config)
+                .https_only(true)
+                .dns_resolver(Arc::new(Names::of_system())),
+        )?;
         Ok(Self {
             client,
+            peers,
             origin_use: Some(UrlUse::DispatchOrigin {
                 extra_ports: config.extra_ports.clone(),
             }),
@@ -214,6 +248,7 @@ impl HttpTransport {
     ) -> Result<Self, TransportError> {
         Ok(Self {
             client: built(builder(&config))?,
+            peers: built(peers_builder(&config))?,
             origin_use: None,
             max_response_bytes: config.max_response_bytes,
             connect_timeout: Duration::from_millis(config.connect_timeout_ms),
@@ -250,7 +285,12 @@ impl HttpTransport {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|_| TransportError::InvalidRequest("the method".into()))?;
         let timeout = call_timeout(&request, self.request_timeout, self.long_timeout);
-        let mut call = self.client.request(method, url).timeout(timeout);
+        let client = if request.is_to_another() {
+            &self.peers
+        } else {
+            &self.client
+        };
+        let mut call = client.request(method, url).timeout(timeout);
         for Header { name, value } in &request.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| TransportError::InvalidRequest("a header name".into()))?;
@@ -405,6 +445,10 @@ impl Transport for HttpTransport {
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(self.call(request, None))
+    }
+
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        Box::pin(async move { tokio::time::sleep(Duration::from_millis(ms)).await })
     }
 
     fn limit_ms(&self, class: TimeoutClass) -> Option<u64> {
@@ -688,6 +732,83 @@ mod tests {
             .await
             .unwrap_err();
         assert!(!matches!(error, TransportError::Refused(_)), "{error:?}");
+    }
+
+    /// A request of one identity to the account of the one whose key has the byte `account`; its
+    /// own has 1.
+    fn asks_account(origin: &str, account: u8) -> Request {
+        let id = |byte| pubky_dispatch_core::enc::pubky_id(&[byte; 32]);
+        let identity = pubky_dispatch_core::http::header::IDENTITY;
+        Request {
+            path_and_query: format!("/v1/{}/directory", id(account)),
+            headers: vec![Header::new(identity, &id(1))],
+            ..request(origin)
+        }
+    }
+
+    /// A server that answers one request on each connection. Returns its port, and for each
+    /// connection when the client closed it.
+    async fn answers() -> (u16, tokio::sync::mpsc::UnboundedReceiver<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (closed, closes) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let closed = closed.clone();
+                tokio::spawn(async move {
+                    let mut read = [0; 8192];
+                    let _ = socket.read(&mut read).await;
+                    let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                    socket.write_all(answer).await.unwrap();
+                    while !matches!(socket.read(&mut read).await, Ok(0) | Err(_)) {}
+                    let _ = closed.send(());
+                });
+            }
+        });
+        (port, closes)
+    }
+
+    /// Another person's server is looked up on the threads for those, the own Dispatch isn't, and
+    /// what they find has to be public there too.
+    #[tokio::test]
+    async fn test_http_names_of_others_are_looked_up_apart() {
+        let config = HttpConfig::default();
+        let peers = peers_builder(&config).dns_resolver(Arc::new(Names::by(|_| {
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
+        })));
+        let mut transport =
+            HttpTransport::without_address_checks_for_loopback_tests(config).unwrap();
+        transport.peers = built(peers).unwrap();
+        let origin = "http://dispatch.invalid:1";
+        for (account, found) in [(2, true), (1, false)] {
+            let answer = transport.send(asks_account(origin, account)).await;
+            let refused = matches!(answer.unwrap_err(), TransportError::Refused(_));
+            assert_eq!(refused, found, "{account}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_unused_connections_to_others_close() {
+        let transport =
+            HttpTransport::without_address_checks_for_loopback_tests(HttpConfig::default())
+                .unwrap();
+        let closes = |account| {
+            let transport = &transport;
+            async move {
+                let (port, mut closes) = answers().await;
+                let origin = format!("http://127.0.0.1:{port}");
+                transport
+                    .send(asks_account(&origin, account))
+                    .await
+                    .unwrap();
+                let limit = Duration::from_millis(3 * TURN_MS);
+                tokio::time::timeout(limit, closes.recv()).await.is_ok()
+            }
+        };
+        let (own, other) = tokio::join!(closes(1), closes(2));
+        assert_eq!((own, other), (false, true));
     }
 
     fn call(timeout: TimeoutClass, body: usize) -> Request {

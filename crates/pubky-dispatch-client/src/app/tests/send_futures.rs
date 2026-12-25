@@ -73,6 +73,7 @@ fn futures_are_send(
 fn peer_futures_are_send(app: &mut App, work: &PeerWork, ask: StepAsk, answer: StepAnswer) {
     assert_send(&app.flush_outbox_apart());
     assert_send(&app.flush_message_apart(""));
+    assert_send(&app.flush_message_at_once(""));
     assert_send(&app.peer_step(work, Some(answer)));
     assert_send(&ask.ask());
 }
