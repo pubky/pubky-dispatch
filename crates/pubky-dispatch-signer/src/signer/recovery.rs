@@ -18,7 +18,8 @@
 //!    place takes too, whatever version the service holds; writes its backup before, and
 //!    publishes it after, as every version;
 //! 4. completes there every revocation that version still lists the app of, a removal with
-//!    its own rotation, as at any service;
+//!    its own rotation, as at any service, and removes every other app it lists that the
+//!    service shows revoked, such as one an older copy it was built on still lists;
 //! 5. when none of the apps it lists holds `lists.manage`, ends the staged admission the
 //!    recovery started (`POST /recovery/admission`), since no upload could, and reads
 //!    `GET /apps` back to see it ended. An app whose certificate this install doesn't hold
@@ -851,10 +852,11 @@ impl Signer {
         }
     }
 
-    /// Complete at the new service every revocation the recovery's version still lists the
-    /// app of (the module's doc, step 4). One that fails stays pending with its alert, and is
-    /// completed as any pending revocation is: the recovery itself is done. Only what ends the
-    /// call is the error ([`Signer::ends_the_call`]).
+    /// Remove at the new service every app the recovery's version still lists that is being
+    /// revoked, or that the service shows revoked (the module's doc, step 4). A revocation that
+    /// fails stays pending with its alert, and either is completed as any removal due is: the
+    /// recovery itself is done. Only what ends the call is the error
+    /// ([`Signer::ends_the_call`]).
     pub(super) async fn complete_listed_revocations(&mut self) -> Result<()> {
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
         let pending: Vec<[u8; 16]> = self
@@ -864,9 +866,6 @@ impl Signer {
             .map(|r| r.app_id)
             .filter(|app| newest.listed_cert(app).is_some())
             .collect();
-        if pending.is_empty() {
-            return Ok(());
-        }
         self.conflict_judged = false;
         match self.complete_removals().await {
             Ok(_) => return Ok(()),
