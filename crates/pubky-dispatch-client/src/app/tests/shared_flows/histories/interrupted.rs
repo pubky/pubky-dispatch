@@ -268,33 +268,9 @@ async fn test_history_names_no_index_over_one_it_heard_of() {
     }
 }
 
-/// Another app's first move finds the index a stopped app left, and joins it. When the stopped app
-/// comes back it hasn't heard of that, and removes nothing the other one named.
-#[tokio::test]
-async fn test_history_removes_no_index_another_app_named_meanwhile() {
-    let (s, mut phone) = with_finished_records().await;
-    let mut tablet = joined(&s, "tablet").await;
-    tablet.list_collection(&items()).await.unwrap();
-    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
-    let (stopped, _) = run_until(&s, &mut phone, &mut run, Stop::Answers(1)).await;
-    assert!(stopped);
-    drop(run);
-    let mut run = HistoryRun::moving(finished_since(&s, &tablet, 0).await);
-    let (stopped, _) = run_until(&s, &mut tablet, &mut run, Stop::Unsent(1)).await;
-    assert!(stopped);
-    let key = phone.record_key(&history()).unwrap();
-    assert!(s.w.dispatch.record(&key).is_some());
-    let mut phone = restarted(&s, phone).await;
-    move_all(&s, &mut phone).await;
-    let mut other = joined(&s, "after").await;
-    assert_eq!(found_by(&s, &mut other, &RECORDS, big).await.len(), 8);
-    // No part of the index was lost, so a record it doesn't list never moved.
-    assert_eq!(moved(&s, &other, "z").await, Moved::NotListed);
-}
-
-/// An app that stopped before its first index was named goes on to remove that index, while another
-/// app that found it at any point of its own first move joins it. The index that is named then has
-/// all its parts.
+/// An app that stopped before its first index was named goes on to remove that index, at any point
+/// of another app's first move, which joins it. The index that is named then has all its parts, and
+/// nothing counts as lost.
 #[tokio::test]
 async fn test_history_joins_an_index_that_its_app_removes() {
     for ahead in 0.. {
@@ -307,30 +283,20 @@ async fn test_history_joins_an_index_that_its_app_removes() {
         drop(run);
         let left = paths(&s, StoredKind::Root);
         assert_eq!(left.len(), 1);
-        let homeserver = s.w.homeserver.as_ref();
-        let mut joins = HistoryRun::moving(finished_since(&s, &tablet, 0).await);
-        for _ in 0..ahead {
-            if let Some(task) = tablet.next_history_task(&mut joins).await.unwrap() {
-                let answer = task.run(homeserver).await;
-                let taken = tablet.finish_history_task(&mut joins, answer);
-                taken.await.unwrap();
-            }
-        }
-        let key = phone.record_key(&history()).unwrap();
-        if s.w.dispatch.record(&key).is_some() {
-            assert!(
-                ahead > 3,
-                "the other app had the index read, and wrote its own"
-            );
-            break;
-        }
         // The app that stopped finds no history record, and is about to remove its index.
         let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
-        let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
-        Box::pin(finish(&s, &mut tablet, &mut joins)).await;
-        let answer = task.run(homeserver).await;
+        let removal = phone.next_history_task(&mut run).await.unwrap().unwrap();
+        let mut joins = HistoryRun::moving(finished_since(&s, &tablet, 0).await);
+        let stop = Stop::Answers(ahead);
+        let (goes_on, answer) = Box::pin(run_until(&s, &mut tablet, &mut joins, stop)).await;
+        let removed = removal.run(s.w.homeserver.as_ref()).await;
         assert!(!paths(&s, StoredKind::Root).contains(&left[0]), "{ahead}");
-        phone.finish_history_task(&mut run, answer).await.unwrap();
+        if let Some(answer) = answer {
+            let taken = tablet.finish_history_task(&mut joins, answer);
+            taken.await.unwrap();
+        }
+        Box::pin(finish(&s, &mut tablet, &mut joins)).await;
+        phone.finish_history_task(&mut run, removed).await.unwrap();
         found_in_files(&s, "during").await;
         finish(&s, &mut phone, &mut run).await;
         for app in [&mut tablet, &mut phone] {
@@ -341,6 +307,11 @@ async fn test_history_joins_an_index_that_its_app_removes() {
         assert_eq!(found_in_files(&s, "after").await.len(), 8, "{ahead}");
         assert_eq!(paths(&s, StoredKind::Root).len(), 1, "{ahead}");
         assert_eq!(paths(&s, StoredKind::Page).len(), 1, "{ahead}");
+        assert_eq!(moved(&s, &tablet, "z").await, Moved::NotListed, "{ahead}");
+        if !goes_on {
+            break;
+        }
+        assert!(ahead < 14, "the run doesn't end");
     }
 }
 
@@ -445,8 +416,9 @@ async fn test_history_moves_on_over_a_provider_loss_at_any_step() {
     }
 }
 
-/// The history record of a joined index goes without a delete, so the next provider could take it.
-/// It isn't sent there: the lost one may have known of another index, which is joined first.
+/// The history record of a joined index is in a batch without an answer when the provider is lost.
+/// The next one doesn't get it: the lost one may have known of another index, which is joined
+/// first.
 #[tokio::test]
 async fn test_history_joined_index_isnt_named_at_the_next_provider() {
     let (s, mut phone) = with_finished_records().await;
