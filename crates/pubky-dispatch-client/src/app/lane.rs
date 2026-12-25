@@ -388,11 +388,11 @@ impl App {
             return Ok(None);
         }
         let time = self.lanes.time.take();
-        if self.time_fresh_at.is_none() && self.is_fresh(time.as_ref()) {
-            self.time_fresh_at = time;
-        }
+        let time = time.filter(|time| self.is_fresh(Some(time)));
+        self.time_fresh_at.clone_from(&time);
         let step = Box::pin(self.lane_step(&mut lane, answer)).await;
-        self.lanes.time = self.time_fresh_at.clone();
+        // A call the step made may have dropped it, and what is out was judged by it.
+        self.lanes.time = self.time_fresh_at.clone().or(time);
         if let Ok(Some(request)) = step {
             let (request, out) = request.timed(&self.env.clock);
             if let Some(open) = self.lanes.entry(&lane) {

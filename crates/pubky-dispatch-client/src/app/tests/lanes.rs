@@ -1407,6 +1407,35 @@ async fn test_lanes_service_time_is_of_the_service_followed_now() {
     }
 }
 
+/// A message out to a contact is judged by the service time its step verified, also after a step
+/// to another one read the app's own `identity.json` in between: refused for its timestamp, it
+/// goes once more in the same flush.
+#[tokio::test]
+async fn test_lanes_service_time_outlasts_the_step_to_another_contact() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let [carol, dave] = ["carol", "dave"].map(|name| Contact::new(&s, name));
+    let ids = queue_to(&s, &mut app, &[carol.pubky, dave.pubky]).await;
+    let limited = ErrorCode::RateLimited;
+    carol.dispatch.fail_next("inbox", limited, json!(null));
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    drive(&mut app).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+    carol.refuse_time(&s, "inbox");
+    let answer = ask.ask().await;
+    let newer = json!({ "version": app.own_identity().version() + 1 });
+    let stale = ErrorCode::StaleIdentity;
+    dave.dispatch.fail_next("peers", stale, newer);
+    let own = s.w.alice.public();
+    let reads = s.reads_of(&own);
+    lane_after(&mut app, &dave.pubky, 2).await;
+    assert_eq!(s.reads_of(&own), reads + 1);
+    let next = app.peer_step(&work, Some(answer)).await.unwrap();
+    finish(&mut app, &work, next.expect("the message once more")).await;
+    assert_eq!(carol.dispatch.received(), ids[..1]);
+}
+
 /// An app that has to look at its own entry again, as after a leave that got no answer, does so
 /// before the lane's next request, however lately the lane saw it checked.
 #[tokio::test]
