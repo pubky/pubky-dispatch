@@ -7790,6 +7790,49 @@ async fn test_deny_list_change_by_a_writer_revoked_since_is_not_lost() {
 }
 
 #[tokio::test]
+async fn test_deny_list_change_by_a_writer_given_lists_manage_by_a_renewal_is_handed() {
+    // The reader holds the writer's earlier certificate, without `lists.manage`. The renewed
+    // app delivers its record before it changes the lists, and the feed shows that record
+    // (Dispatch wire 6.2, 7.5): the reader holds the certificate when the change comes, and
+    // hands the change over, with no gap.
+    let w = World::new();
+    let protocol = Arc::new(SampleProtocol::default());
+    let mut reader = join_with(
+        &w,
+        "reader",
+        &[Permission::ListsRead],
+        Arc::new(MemoryStore::new()),
+        Arc::clone(&protocol) as Arc<dyn Protocol>,
+    )
+    .await;
+    let mut manager = join_holding(&w, "manager", &[Permission::ListsRead]).await;
+    reader.receive_known(None).await.unwrap();
+    let held = reader.writer_certs_held(&manager.app_id()).await.unwrap();
+    assert!(!held.is_empty(), "the certificate before the renewal");
+    assert!(
+        !held
+            .iter()
+            .any(|cert| cert.has_permission(Permission::ListsManage))
+    );
+    renew_with(
+        &w,
+        &mut manager,
+        &[Permission::ListsRead, Permission::ListsManage],
+    )
+    .await;
+    protocol.deny_gaps.lock().unwrap().clear();
+    let x = [7; 32];
+    manager.deny(&x).await.unwrap();
+    reader.receive_known(None).await.unwrap();
+    assert_eq!(denies(&protocol), [(x, true)]);
+    manager.undeny(&x).await.unwrap();
+    reader.receive_known(None).await.unwrap();
+    assert_eq!(denies(&protocol), [(x, true), (x, false)]);
+    assert!(protocol.deny_gaps.lock().unwrap().is_empty());
+    assert!(!reader.lists_copy().await.unwrap().deny.contains(&x));
+}
+
+#[tokio::test]
 async fn test_deny_list_change_whose_writer_lookup_fails_is_not_lost() {
     // The one directory read for an unknown writer fails for now: the change isn't lost.
     let w = World::new();
@@ -10482,14 +10525,14 @@ async fn test_deny_list_gap_told_without_the_list_is_owed_again() {
     );
 }
 
-/// `app`, alice's app "reader", renewed with `permissions` and the renewal taken.
+/// `app`, one of alice's, renewed with `permissions` and the renewal taken.
 async fn renew_with(w: &World, app: &mut App, permissions: &[Permission]) {
     w.clock.advance_ms(1);
     let me = app.app_id();
     let old = app.cert().clone();
     let renewed = issue_cert(
         &w.alice,
-        &app_keys("reader"),
+        &app.state.keys,
         &AppSpec::new(&["sample-a"]).with_permissions(permissions),
         w.clock.now_ms() + 1000,
     )
