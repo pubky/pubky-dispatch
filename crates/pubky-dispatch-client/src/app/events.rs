@@ -860,9 +860,9 @@ pub enum AppEvent {
         wire_batch_id: [u8; 16],
     },
     /// A read sends the batches kept from earlier calls before it reads the feed, and one
-    /// couldn't be sent now: the network failed, the Dispatch answered `429`, `503` or `410
-    /// moved` (a frozen account takes no write and still serves its feed), or the answer
-    /// didn't verify; or a `429` earlier asked the app to wait, and its `retry_after` hasn't
+    /// couldn't be sent now: the network failed, the Dispatch answered `429 rate_limited`,
+    /// `503` or `410 moved` (a frozen account takes no write and still serves its feed), or
+    /// the answer didn't verify; or a `429` earlier asked the app to wait, and its `retry_after` hasn't
     /// passed, so nothing was sent; or the Dispatch refused it with a code this client doesn't
     /// know (Dispatch wire 7.6). The read went on to the feed; the batches stay kept, the
     /// same bytes, and go again first at the next read or write (Dispatch wire 6.4 step 5). A
@@ -1231,8 +1231,10 @@ pub enum AppEvent {
     },
     /// A batch kept from an earlier call was sent again and refused for good: it was not
     /// applied, and the app no longer keeps it, nor the local writes and outbox messages it
-    /// carried (Dispatch spec 6.4, Dispatch wire 6.4). A duty event, in the commit that drops
-    /// the batch and writes its end ([`super::App::kept_batch`]).
+    /// carried (Dispatch spec 6.4, Dispatch wire 6.4). A full limit (`quota_exceeded`) is such
+    /// a refusal: a protocol whose write must still land keeps that itself and builds it again
+    /// once there is room. A duty event, in the commit that drops the batch and writes its end
+    /// ([`super::App::kept_batch`]).
     #[non_exhaustive]
     BatchRefused {
         /// The duty event's ID.

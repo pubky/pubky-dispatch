@@ -593,8 +593,7 @@ impl Inner {
         fresh.origin = self.origin.clone();
         fresh.enroll_limits = self.enroll_limits;
         fresh.uploads_per_app_per_hour = self.uploads_per_app_per_hour;
-        fresh.max_kept_peers = self.max_kept_peers;
-        fresh.max_reply_peers = self.max_reply_peers;
+        fresh.ops_limits = self.ops_limits;
         fresh.retention = self.retention;
         fresh.feed_limit = self.feed_limit;
         fresh.max_page_bytes = self.max_page_bytes;
@@ -657,8 +656,7 @@ impl Inner {
         // The upload limits are the service's configuration, and its upload counts are kept
         // by account and app, which a recovery in place doesn't forget (Dispatch wire 9.4).
         fresh.uploads_per_app_per_hour = self.uploads_per_app_per_hour;
-        fresh.max_kept_peers = self.max_kept_peers;
-        fresh.max_reply_peers = self.max_reply_peers;
+        fresh.ops_limits = self.ops_limits;
         fresh.upload_counts = std::mem::take(&mut self.upload_counts);
         // The directory's versions are the account's, not the generation's: they go on
         // counting, as at the service, so a sender's copy from before the loss never

@@ -11,21 +11,28 @@
 //! No call here waits for the Homeserver while it holds the app: each task and each look-up runs
 //! on the host's own handles, and its answer comes back in a call of its own.
 
+mod absences;
 mod copies;
 mod files;
 mod index;
 mod join;
 mod look_up;
 mod run;
+mod stubs;
 
+pub(super) use absences::Absences;
 pub(super) use copies::ComparedCopies;
-pub(super) use index::{OpenIndexes, WithheldIndexes, clear_on_leave, judge};
+pub(super) use index::{KEPT_IN_PLACE, OpenIndexes, WithheldIndexes, clear_on_leave, judge};
+pub(super) use join::JoinedRoots;
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
+pub(super) use run::{SubScopes, WantedHistories};
+pub(super) use stubs::Stubs;
 
 use pubky_dispatch_core::history::Binding;
 use pubky_dispatch_core::ident::Policy;
 
+use super::protocols::is_permanent_in_every_generation;
 use super::{
     AppError, AppState, Collection, HomeserverReader, HomeserverWriter, ProtocolSet, RecordTarget,
     Refusal,
@@ -36,8 +43,9 @@ use crate::transport::BoxFuture;
 /// One history of a protocol ([`super::Protocol::history_of`]).
 #[derive(Clone, Debug)]
 pub struct History {
-    /// The history record: its collection, one the protocol registers, whose policy is permanent
-    /// and has the read and write scopes of the records that move, and its natural key.
+    /// The history record: its collection, one the protocol registers beside that of the records
+    /// that move, whose policy is permanent and has their read and write scopes, and its natural
+    /// key.
     pub record: RecordTarget,
     /// The folder of its files at the identity's Homeserver, with its closing slash. No other
     /// history has the same one.
@@ -92,8 +100,8 @@ pub enum Moved {
         /// Homeserver didn't answer: the next [`HistoryRun`] or [`App::receive`] may. `false`
         /// where this app has nothing to wait for: the part of the history that may have the
         /// record is lost at the Homeserver, the Homeserver gives this app no access to the
-        /// folder, or this app can't join the indexes after a provider loss. The answer still
-        /// changes once another own app writes the index.
+        /// folder, this app can't join the indexes after a provider loss, or it has left. The
+        /// answer still changes once another own app writes the index.
         ///
         /// [`App::receive`]: super::App::receive
         later: bool,
@@ -101,7 +109,7 @@ pub enum Moved {
 }
 
 /// A history of this identity, as the app finds it.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Place {
     /// The history record.
     target: RecordTarget,
@@ -128,20 +136,29 @@ impl Place {
         let Collection {
             name, policy: own, ..
         } = &record.collection;
-        let permanent = own.permanent.is_some_and(|p| p.generation.is_none());
         // The files are sealed for the readers of the history record, who have to be those of the
         // records in them.
         let same_scopes =
             own.read_scope == policy.read_scope && own.write_scopes == policy.write_scopes;
-        let registered = protocols.of_collection(collection).is_some_and(|owner| {
-            let collections = owner.protocol.collections();
-            collections.iter().any(|c| c.name == *name && c.admits(own))
-        });
-        if !permanent || !same_scopes || !registered || !folder.ends_with('/') {
+        let owner = protocols.of_collection(collection);
+        let collections = owner.map(|owner| owner.protocol.collections());
+        let collections = collections.unwrap_or_default();
+        let registered = collections.iter().any(|c| c.name == *name && c.admits(own));
+        // One that can hold history records, its own or another's, has no history.
+        let holds_history_records = collections
+            .iter()
+            .any(|c| c.name == collection && is_permanent_in_every_generation(&c.policy));
+        if holds_history_records
+            || !is_permanent_in_every_generation(own)
+            || !same_scopes
+            || !registered
+            || !folder.ends_with('/')
+        {
             return Err(Refusal::Usage(
-                "Dispatch spec 10.4: a history record is in a collection of its protocol, \
+                "Dispatch spec 10.4: a history record is in another collection of its protocol, \
                  permanent in every generation, with the read and write scopes of the records \
-                 that move, and its folder ends with a slash"
+                 that move, whose own collection has no such policy, and its folder ends with a \
+                 slash"
                     .into(),
             )
             .into());

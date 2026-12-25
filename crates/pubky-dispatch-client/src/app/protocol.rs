@@ -1481,7 +1481,15 @@ pub trait Protocol: Send + Sync {
 
     /// The history the records of `collection` under `policy` belong to (Dispatch spec 10.4),
     /// asked with a history record's own collection and policy too. `None`, the default, for
-    /// records without one. Always the same answer for the same input. With a history:
+    /// records without one. Always the same answer for the same input.
+    ///
+    /// A collection name with a policy that is permanent in every generation, as that of history
+    /// records is, has no history itself, under any of its policies: a listing reads such
+    /// collections last, so that their history records aren't older than the records they tell of.
+    /// [`super::ProtocolSet::new`] refuses a protocol that says otherwise. Where it does so for a
+    /// certain sub-scope alone, that history is refused, as [`super::Refusal::Usage`] too.
+    ///
+    /// With a history:
     /// - a record's delete, or its absence at the Dispatch, leaves the app its last copy, which
     ///   reads as [`super::SharedRecord::deleted`] and names nobody, whichever app deleted it;
     /// - a local delete is refused as [`super::Refusal::Usage`];

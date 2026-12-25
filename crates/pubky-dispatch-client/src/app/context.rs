@@ -42,14 +42,15 @@ use pubky_dispatch_core::records::AppCert;
 use super::admission::{LISTS_AT, SenderDisposition, deny_key, flag_key};
 use super::claims::{ClaimOp, ClaimRead, KeptClaim, ObligationDeadline, claim_key_of};
 use super::error::Refusal;
-use super::order::Positions;
+use super::history::Absences;
+use super::order::{Positions, Told, told_key};
 use super::protocol::{LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use super::protocols::{ProtocolSet, qualified_key, unqualify};
 use super::records::{
     Collection, HeldRecord, RecordTarget, SeenMark, SharedRecord, record_key_of, record_put,
     seen_key,
 };
-use super::state::{PROTOCOL_PREFIX, decode};
+use super::state::{Cursor, PROTOCOL_PREFIX, decode, key};
 use super::{AppError, AppState, FeedPosition};
 use crate::store::{KeyValue, StateStore, Write};
 
@@ -121,8 +122,11 @@ pub struct ReceiveContext<'a> {
     pending_app: &'a [Write],
     /// See [`ReceiveContext::held_cursor`].
     held_cursor: Option<u64>,
-    /// How far each protocol has been told, `None` for as far as the cursor.
+    /// How far each protocol has been told in the read under way. `None` outside a read's receive
+    /// step, where the store says it ([`ReceiveContext::told_of`]).
     told: Option<&'a Positions>,
+    /// What reads ahead of the feed didn't find. `None` in a read, whose steps go by the feed.
+    absences: Option<&'a Absences>,
     writes: ContextWrites,
 }
 
@@ -212,6 +216,22 @@ fn scan(
     cut: usize,
 ) -> Result<Vec<KeyValue>, AppError> {
     let mut out = Vec::new();
+    scan_each(store, ns, prefix, |key, value| {
+        if let Some(rest) = key.get(cut..) {
+            out.push((rest.to_vec(), value));
+        }
+    })?;
+    Ok(out)
+}
+
+/// Give `each` every committed key under `prefix` with its value, one page of the store in
+/// memory at a time.
+fn scan_each(
+    store: &dyn StateStore,
+    ns: &str,
+    prefix: &[u8],
+    mut each: impl FnMut(&[u8], Vec<u8>),
+) -> Result<(), AppError> {
     let mut after: Option<Vec<u8>> = None;
     loop {
         let page = store
@@ -219,13 +239,11 @@ fn scan(
             .map_err(store_error)?;
         let more = page.len() >= usize::try_from(SCAN_PAGE).unwrap_or(usize::MAX);
         for (key, value) in page {
-            if let Some(rest) = key.get(cut..) {
-                out.push((rest.to_vec(), value));
-            }
+            each(&key, value);
             after = Some(key);
         }
         if !more {
-            return Ok(out);
+            return Ok(());
         }
     }
 }
@@ -473,6 +491,7 @@ impl<'a> ReceiveContext<'a> {
             pending_app,
             held_cursor: None,
             told: None,
+            absences: None,
             writes: ContextWrites::default(),
         }
     }
@@ -705,16 +724,46 @@ impl<'a> ReceiveContext<'a> {
         self.protocols
     }
 
+    /// This context with what reads ahead of the feed didn't find.
+    pub(super) fn with_absences(mut self, absences: &'a Absences) -> Self {
+        self.absences = Some(absences);
+        self
+    }
+
+    /// Where a read ahead of the feed found that the Dispatch has no record at `key` of
+    /// `collection`, of which the app holds nothing.
+    pub(super) fn found_absent(&self, collection: &str, key: &[u8; 32]) -> Option<FeedPosition> {
+        self.absences
+            .and_then(|absences| absences.of(self.state, collection, key))
+    }
+
+    /// Where a read of `key` alone found that, as [`ReceiveContext::found_absent`].
+    pub(super) fn key_found_absent(&self, key: &[u8; 32]) -> Option<FeedPosition> {
+        self.absences.and_then(|absences| absences.of_key(key))
+    }
+
     /// How far the protocol that gives `collection` has been told of the feed: every write of
-    /// its records up to there is in what this context reads.
-    pub(super) fn told_of(&self, collection: &str) -> FeedPosition {
+    /// its records up to there is in what this context reads. Outside a receive step only the
+    /// committed position says it: the one in memory is ahead of the records in the store after
+    /// a read that failed, and isn't there yet after a restart.
+    pub(super) fn told_of(&self, collection: &str) -> Result<FeedPosition, AppError> {
         let owner = self.protocols.of_collection(collection);
-        let cursor = self.state.cursor;
-        let told = owner
-            .zip(self.told)
-            .and_then(|(owner, told)| told.get(&owner.name).copied());
-        let (generation, seq) = told.unwrap_or((cursor.generation, cursor.seq));
-        FeedPosition { generation, seq }
+        let (generation, seq) = if let Some(told) = self.told {
+            let told = owner.and_then(|owner| told.get(&owner.name).copied());
+            told.unwrap_or((self.state.cursor.generation, self.state.cursor.seq))
+        } else {
+            let told = match owner {
+                Some(owner) => self.committed::<Told>(&told_key(&owner.name))?,
+                None => None,
+            };
+            match told {
+                Some(told) => (told.generation, told.seq),
+                None => self
+                    .committed::<Cursor>(key::CURSOR)?
+                    .map_or((0, 0), |cursor| (cursor.generation, cursor.seq)),
+            }
+        };
+        Ok(FeedPosition { generation, seq })
     }
 
     /// An app key's committed value, decoded.
@@ -728,6 +777,16 @@ impl<'a> ReceiveContext<'a> {
     /// The app's committed keys under `prefix`, the rest of each after it, with their values.
     pub(super) fn committed_under(&self, prefix: &str) -> Result<Vec<KeyValue>, AppError> {
         scan(self.store, self.ns, prefix.as_bytes(), prefix.len())
+    }
+
+    /// The app's committed keys under `prefix`, the rest of each after it, without keeping their
+    /// values in memory.
+    pub(super) fn committed_keys_under(&self, prefix: &str) -> Result<Vec<Vec<u8>>, AppError> {
+        let mut keys = Vec::new();
+        scan_each(self.store, self.ns, prefix.as_bytes(), |key, _| {
+            keys.extend(key.get(prefix.len()..).map(<[u8]>::to_vec));
+        })?;
+        Ok(keys)
     }
 
     /// The protocol's mark of what the app has seen in record `key`, its high water.

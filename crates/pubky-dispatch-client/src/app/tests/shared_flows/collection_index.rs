@@ -12,7 +12,7 @@ use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, WriteBat
 
 /// A store that counts its reads and the value bytes they return.
 #[derive(Default)]
-struct Counting {
+pub(super) struct Counting {
     inner: MemoryStore,
     scans: AtomicU64,
     index_scans: AtomicU64,
@@ -23,17 +23,17 @@ struct Counting {
 
 /// What a [`Counting`] store served.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Reads {
-    scans: u64,
+pub(super) struct Reads {
+    pub(super) scans: u64,
     index_scans: u64,
     divergence_scans: u64,
-    gets: u64,
+    pub(super) gets: u64,
     bytes: u64,
 }
 
 impl Counting {
     /// What was read since the last call.
-    fn take(&self) -> Reads {
+    pub(super) fn take(&self) -> Reads {
         Reads {
             scans: self.scans.swap(0, SeqCst),
             index_scans: self.index_scans.swap(0, SeqCst),
@@ -98,7 +98,11 @@ fn many(n: usize) -> Collection {
 }
 
 /// An app on `store` whose protocol has `collections`.
-async fn wallet_on(s: &Setup, store: Arc<dyn StateStore>, collections: Vec<Collection>) -> App {
+pub(super) async fn wallet_on(
+    s: &Setup,
+    store: Arc<dyn StateStore>,
+    collections: Vec<Collection>,
+) -> App {
     *s.protocol.collections.lock().unwrap() = Some(collections);
     Box::pin(App::join(
         s.env_on(store),
@@ -122,7 +126,12 @@ async fn load_on(s: &Setup, store: Arc<dyn StateStore>, app_id: [u8; 16]) -> App
 }
 
 /// Write `count` records of `pad` more bytes in `collection`, their keys in store order.
-async fn fill(app: &mut App, collection: &Collection, count: usize, pad: usize) -> Vec<[u8; 32]> {
+pub(super) async fn fill(
+    app: &mut App,
+    collection: &Collection,
+    count: usize,
+    pad: usize,
+) -> Vec<[u8; 32]> {
     let value = json!({ "items": ["a"], "pad": "x".repeat(pad) }).to_string();
     let mut keys = Vec::new();
     for n in 0..count {
