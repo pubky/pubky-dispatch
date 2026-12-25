@@ -930,42 +930,126 @@ async fn test_history_whose_index_the_app_opened_isnt_none_without_a_root() {
     assert_eq!(background(&s, &mut phone).await, 0);
 }
 
-/// Where the root that the history record names has no room for the others' files, the joined
-/// index gets a root of its own.
+/// Put `json` with one more member, which this version doesn't know.
+fn put_noted(s: &Setup, app: &App, kind: StoredKind, json: Vec<u8>, note: &str) -> [u8; 32] {
+    let mut json: Value = serde_json::from_slice(&json).unwrap();
+    json["note"] = json!(note);
+    put_stored(s, app, kind, json.to_string().as_bytes())
+}
+
+/// The members this version doesn't know stay in the joined index, whether the app has a root to
+/// go on from or not. Two pages with other values of one are kept apart.
+#[tokio::test]
+async fn test_history_joined_index_keeps_the_members_the_app_doesnt_know() {
+    for (current, second) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("{current} {second}");
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let put_noted_index = |natural: &str, note: &str| {
+            let file = put_file(&s, &phone, &[(natural, &["1"])]);
+            let update = Index::with_files(None, [&file], None).unwrap().unwrap();
+            let page = update.pages[0].to_json().unwrap();
+            let page = put_noted(&s, &phone, StoredKind::Page, page, note);
+            let root = update.root(&[page]).unwrap().to_json().unwrap();
+            put_noted(&s, &phone, StoredKind::Root, root, "root");
+            file
+        };
+        let mut files = vec![put_noted_index("a", "first")];
+        let mut notes = vec!["first"];
+        if second {
+            files.push(put_noted_index("b", "second"));
+            notes.push("second");
+        }
+        if current {
+            let plain = put_file(&s, &phone, &[("c", &["1"])]);
+            let root = put_index(&s, &phone, std::slice::from_ref(&plain));
+            files.push(plain);
+            name_root(&mut phone, root).await;
+        }
+        lose_service(&s, 1);
+        follow_the_loss(&mut phone).await;
+        background(&s, &mut phone).await;
+        let root = named_root(&phone).await;
+        let root = stored_json(&s, &phone, StoredKind::Root, &root);
+        assert_eq!(root["note"], "root", "{case}");
+        let mut kept = Vec::new();
+        for page in root["pages"].as_array().unwrap() {
+            let page = unb64_array(page.as_str().unwrap()).unwrap();
+            let page = stored_json(&s, &phone, StoredKind::Page, &page);
+            kept.extend(page["note"].as_str().map(str::to_owned));
+        }
+        kept.sort_unstable();
+        assert_eq!(kept, notes, "{case}");
+        for (natural, file) in ["a", "b", "c"]
+            .iter()
+            .filter(|n| second || **n != "b")
+            .zip(&files)
+        {
+            let listed = Moved::Listed(vec![file.name]);
+            assert_eq!(moved(&s, &phone, natural).await, listed, "{case}");
+        }
+        assert_eq!(background(&s, &mut phone).await, 0, "{case}");
+    }
+}
+
+/// A file with `keys` records, the first of them the one of `natural`, in an index entry alone.
+fn entry_of(s: &Setup, app: &App, natural: &str, keys: u32) -> ListedFile {
+    let key = app.record_key(&s.target(natural)).unwrap();
+    let others = (1..keys).map(|number| {
+        let mut other = [key[0]; 32];
+        other[1..5].copy_from_slice(&number.to_be_bytes());
+        other
+    });
+    let keys: Vec<_> = [key].into_iter().chain(others).collect();
+    ListedFile::new(key, &keys).unwrap()
+}
+
+/// The history record names a root that has no room for another page, for a member the app doesn't
+/// know. The joined index gets a root of its own where its pages, filled anew, are no more. That
+/// one has the member too. Where they are more, the indexes stay as they are.
 #[tokio::test]
 async fn test_history_joins_into_another_root_where_the_current_one_is_full() {
-    let s = with_history();
-    let mut phone = joined(&s, "phone").await;
-    // Two files with more keys than one page holds.
-    let files = ["a", "b"].map(|natural| {
-        let key = phone.record_key(&s.target(natural)).unwrap();
-        let others = (0..9_000_u32).map(|number| {
-            let mut other = [key[0]; 32];
-            other[1..5].copy_from_slice(&number.to_be_bytes());
-            other
+    for has_room in [true, false] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let entry = |natural, keys| entry_of(&s, &phone, natural, keys);
+        // The file of the other index fits into no page beside those of the second page here.
+        let pages = match has_room {
+            true => vec![vec![entry("a", 1)], vec![entry("c", 300), entry("d", 300)]],
+            false => vec![vec![entry("a", 9_000)]],
+        };
+        let others = match has_room {
+            true => vec![entry("b", 16_000), entry("e", 1), entry("f", 1)],
+            false => vec![entry("b", 9_000)],
+        };
+        let names = pages.iter().map(|files| {
+            let update = Index::with_files(None, files, None).unwrap().unwrap();
+            let page = update.pages[0].to_json().unwrap();
+            put_stored(&s, &phone, StoredKind::Page, &page)
         });
-        let keys: Vec<_> = [key].into_iter().chain(others).collect();
-        ListedFile::new(key, &keys).unwrap()
-    });
-    let update = Index::with_files(None, &files[..1], None).unwrap().unwrap();
-    let page = update.pages[0].to_json().unwrap();
-    let page = put_stored(&s, &phone, StoredKind::Page, &page);
-    let root = update.root(&[page]).unwrap().to_json().unwrap();
-    let mut full: Value = serde_json::from_slice(&root).unwrap();
-    full["note"] = json!("");
-    let room = 262_140 - full.to_string().len();
-    full["note"] = json!("x".repeat(room));
-    let full = put_stored(&s, &phone, StoredKind::Root, full.to_string().as_bytes());
-    name_root(&mut phone, full).await;
-    put_index(&s, &phone, &files[1..]);
-    lose_service(&s, 1);
-    follow_the_loss(&mut phone).await;
-    background(&s, &mut phone).await;
-    for (natural, file) in ["a", "b"].iter().zip(&files) {
-        let listed = Moved::Listed(vec![file.name]);
-        assert_eq!(moved(&s, &phone, natural).await, listed);
+        let root = IndexRoot::new(names.collect()).unwrap();
+        let root = root.to_json().unwrap();
+        let room = 262_140 - root.len() - r#","note":"""#.len();
+        let note = "x".repeat(room);
+        let full = put_noted(&s, &phone, StoredKind::Root, root, &note);
+        name_root(&mut phone, full).await;
+        put_index(&s, &phone, &others);
+        lose_service(&s, 1);
+        follow_the_loss(&mut phone).await;
+        background(&s, &mut phone).await;
+        let root = named_root(&phone).await;
+        assert_eq!(root != full, has_room);
+        let root = stored_json(&s, &phone, StoredKind::Root, &root);
+        assert!(root["note"] == note.as_str());
+        for (natural, file) in [("a", &pages[0][0]), ("b", &others[0])] {
+            let expected = match has_room {
+                true => Moved::Listed(vec![file.name]),
+                false => MOVED_LOST,
+            };
+            assert_eq!(moved(&s, &phone, natural).await, expected);
+        }
+        assert_eq!(background(&s, &mut phone).await, 0);
     }
-    assert_eq!(background(&s, &mut phone).await, 0);
 }
 
 /// The Dispatch can answer with an earlier write than the one the app refuses. Nothing goes over

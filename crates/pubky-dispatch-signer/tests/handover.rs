@@ -4899,6 +4899,181 @@ async fn test_spent_version_that_does_not_read_never_holds_the_identity_key_back
     assert_eq!(new.signer.status(), SignerStatus::Signing);
 }
 
+/// An install that handed the identity over once an abort it had signed lost.
+struct PastAnAbort {
+    store: Arc<MemoryStore>,
+    /// The version of that abort, which the new signer never saw: its own is just below.
+    abort: u64,
+    new: Signer,
+    target: ReceivingApp,
+}
+
+/// The old signer signs an abort that doesn't arrive, and the new signer's take-over wins. The
+/// old one then finds the proof, and deletes its key and its records. With `stopped`, the
+/// store fails once it says that they go: the records are left, and the key is gone.
+async fn handed_over_past_an_abort(world: &World, stopped: bool) -> PastAnAbort {
+    let mut s = setup(world).await;
+    s.hand_over().await.unwrap();
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    s.old.abort_hand_over(confirmed()).await.unwrap_err();
+    let abort = world.sent_docs().last().unwrap().version();
+    let env = world.env(Arc::new(MemoryStore::new()));
+    let new = receive(env, &s.target, empty_vault()).await.unwrap();
+    let first = new.identity_doc().unwrap().unwrap();
+    assert_eq!(first.version() + 1, abort);
+
+    drop(s.old);
+    let store = Arc::new(Failing {
+        inner: s.old_store.clone(),
+        left: Mutex::new(stopped.then_some(1)),
+    });
+    let mut old = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    let ended = if stopped {
+        SignerError::Store(StoreError::Unavailable)
+    } else {
+        SignerError::HandedOver {
+            install: new.install_id(),
+        }
+    };
+    assert_eq!(old.resume().await.unwrap_err(), ended);
+    assert!(!vault_holds(&world.vault));
+    assert_eq!(holds_records(&s.old_store).await, stopped);
+    PastAnAbort {
+        store: s.old_store,
+        abort,
+        new,
+        target: s.target,
+    }
+}
+
+/// The new signer hands the identity back to the install that signed the abort. Its first
+/// delivery would have that abort's number: it is refused with nothing changed, and accepted
+/// from above once the new signer called it off.
+async fn handed_back(world: &World, s: &mut PastAnAbort) {
+    let ask = asks(&s.target.keys);
+    s.new.hand_over_to(&ask, confirmed()).await.unwrap();
+    let kept = snapshot(world, &s.store);
+    let start = || receive(world.env(s.store.clone()), &s.target, world.vault.clone());
+    let stale = SignerError::Refused(Refusal::StaleHandOver);
+    assert_eq!(start().await.err(), Some(stale));
+    assert_eq!(snapshot(world, &s.store), kept);
+
+    s.new.abort_hand_over(confirmed()).await.unwrap();
+    s.new.hand_over_to(&ask, confirmed()).await.unwrap();
+    let back = start().await.unwrap();
+    assert_eq!(back.status(), SignerStatus::Signing);
+    let first = back.identity_doc().unwrap().unwrap();
+    assert_eq!(first.version(), s.abort + 2);
+    world.assert_no_version_sent_twice();
+}
+
+#[tokio::test]
+async fn test_hand_over_back_never_signs_at_the_version_of_an_abort_that_lost() {
+    let world = World::new();
+    let mut s = handed_over_past_an_abort(&world, false).await;
+    handed_back(&world, &mut s).await;
+}
+
+#[tokio::test]
+async fn test_restore_after_a_hand_over_signs_above_an_abort_that_lost() {
+    // The new signer is lost, and the identity key comes back to the install that signed the
+    // abort.
+    for take_over in [false, true] {
+        let world = World::new();
+        let s = handed_over_past_an_abort(&world, false).await;
+        drop(s.new);
+        *world.vault.0.lock().unwrap() = Some(SECRET);
+        let (env, keyring) = (world.env(s.store), world.keyring());
+        let back = if take_over {
+            Signer::take_over_signing(env, keyring, UserAction::started())
+                .await
+                .unwrap()
+                .signer
+        } else {
+            Signer::restore_new(env, keyring, confirmed())
+                .await
+                .unwrap()
+        };
+        assert_eq!(back.status(), SignerStatus::Signing);
+        let own = back.identity_doc().unwrap().unwrap();
+        assert_eq!(own.version(), s.abort + 1, "take over {take_over}");
+        world.assert_no_version_sent_twice();
+    }
+}
+
+#[tokio::test]
+async fn test_records_of_a_hand_over_waiting_for_deletion_keep_their_versions_spent() {
+    // The old install stopped before its records went. They count as none, so every way back
+    // starts new ones in their place, above what they signed.
+    let world = World::new();
+    let mut s = handed_over_past_an_abort(&world, true).await;
+    handed_back(&world, &mut s).await;
+
+    let world = World::new();
+    let s = handed_over_past_an_abort(&world, true).await;
+    *world.vault.0.lock().unwrap() = Some(SECRET);
+    let left = snapshot(&world, &s.store);
+    let env = world.env(s.store.clone());
+    let restored = Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap();
+    let own = restored.identity_doc().unwrap().unwrap();
+    assert_eq!(own.version(), s.abort + 1);
+    world.assert_no_version_sent_twice();
+
+    drop(restored);
+    replace(&world, &s.store, &left);
+    let env = world.env(s.store.clone());
+    let set_up = Signer::create(env, world.keyring(), DISPATCH_ORIGIN).await;
+    drop(set_up.unwrap());
+    let records = snapshot(&world, &s.store);
+    let (_, state) = records.iter().find(|(key, _)| key == b"state").unwrap();
+    let state: serde_json::Value = serde_json::from_slice(state).unwrap();
+    assert_eq!(state["signed_through"], s.abort);
+}
+
+#[tokio::test]
+async fn test_hand_over_never_lowers_a_version_spent_before() {
+    // The store keeps a higher version from before, or one that doesn't read, while this
+    // install signs and hands the identity over. Neither gives way to what it signed, and
+    // whoever holds the identity key signs here again.
+    for (row, above) in [("40", Some(41)), ("{", None)] {
+        let world = World::new();
+        let mut s = setup(&world).await;
+        let mut records = snapshot(&world, &s.old_store);
+        records.push((b"spent".to_vec(), row.as_bytes().to_vec()));
+        drop(s.old);
+        replace(&world, &s.old_store, &records);
+        s.old = Signer::open(world.env(s.old_store.clone()), world.keyring())
+            .await
+            .unwrap();
+        s.hand_over().await.unwrap();
+        let env = world.env(Arc::new(MemoryStore::new()));
+        let new = receive(env, &s.target, empty_vault()).await.unwrap();
+        let install = new.install_id();
+        let ended = SignerError::HandedOver { install };
+        assert_eq!(s.old.resume().await.unwrap_err(), ended);
+        let kept = vec![(b"spent".to_vec(), row.as_bytes().to_vec())];
+        assert_eq!(snapshot(&world, &s.old_store), kept, "row {row}");
+
+        drop(s.old);
+        *world.vault.0.lock().unwrap() = Some(SECRET);
+        let env = world.env(s.old_store.clone());
+        let back = Signer::restore_new(env, world.keyring(), confirmed())
+            .await
+            .unwrap();
+        assert_eq!(back.status(), SignerStatus::Signing);
+        let own = back.identity_doc().unwrap().unwrap();
+        let first = new.identity_doc().unwrap().unwrap();
+        assert_eq!(own.version(), above.unwrap_or(first.version() + 1), "{row}");
+    }
+}
+
 #[tokio::test]
 async fn test_take_over_that_ended_leaves_the_key_of_a_new_request() {
     // It ended with its one-time key still there, and the user asked again before the end was

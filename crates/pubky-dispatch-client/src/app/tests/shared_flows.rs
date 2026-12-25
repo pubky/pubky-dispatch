@@ -83,6 +83,9 @@ pub(crate) struct ItemsProtocol {
     only_sub_histories: std::sync::atomic::AtomicBool,
     /// The collection of the history record, in place of `sample.history`.
     history_record: std::sync::Mutex<Option<Collection>>,
+    /// The collections with a history, each with that of its history records, where not all have
+    /// theirs in the same one. `name:sub` for the records of one sub-scope alone.
+    histories: std::sync::Mutex<Vec<(&'static str, &'static str)>>,
     /// Whether a value other than the one seen goes back on it: for a write that builds on what
     /// is held (`true`), or for one that doesn't.
     fixed_where_held: std::sync::Mutex<Option<bool>>,
@@ -312,10 +315,18 @@ impl Protocol for ItemsProtocol {
         {
             return None;
         }
+        let histories = self.histories.lock().unwrap();
+        let member = sub_scope.map(|sub| format!("{collection}:{sub}"));
+        let named = histories
+            .iter()
+            .find(|(name, _)| *name == collection || member.as_deref() == Some(*name));
+        if !histories.is_empty() && named.is_none() {
+            return None;
+        }
         let own = |policy: &Policy| {
             let scopes: Vec<_> = policy.write_scopes.iter().map(String::as_str).collect();
             let policy = Policy::new(&policy.read_scope, &scopes).permanent(None);
-            Collection::new("sample.history", policy)
+            Collection::new(named.map_or("sample.history", |named| named.1), policy)
         };
         let collections = self.collections.lock().unwrap();
         let named = collections.iter().flatten();
@@ -925,34 +936,36 @@ async fn test_send_refused_for_good_is_failed_at_the_refusal_not_the_queueing() 
     ));
 }
 
-/// `403 not_current` is about the sender's own certificate, not the recipient: the queued
-/// delivery says so, apart from `403 not_admitted`.
+/// `403 not_current` and `403 cert_expired` are about the sender's own certificate, not the
+/// recipient: the message stays queued, says so, apart from `403 not_admitted`, and goes
+/// once a renewal makes the certificate current again (Dispatch spec 11).
 #[tokio::test]
 async fn test_send_sender_not_current_is_queued_with_its_reason() {
-    let s = Setup::new();
-    let mut app = s.join("wallet").await;
-    let first = s.w.clock.now_ms();
-    s.peer
-        .fail_next("inbox", ErrorCode::NotCurrent, json!(null));
-    let (msg_id, delivery) = app.send(s.note("one")).await.unwrap();
-    assert!(
-        matches!(
-            delivery,
-            Delivery::Queued {
-                undeliverable_since_ms: Some(at),
-                undeliverable_reason: Some(UndeliverableReason::NotCurrent),
-                ..
-            } if at == first
-        ),
-        "{delivery:?}"
-    );
-    // Accepted once the certificate is current again: the reason goes with the wait.
-    let report = app.flush_outbox().await.unwrap();
-    assert_eq!(report.done, vec![msg_id.clone()]);
-    assert!(matches!(
-        app.delivery(&msg_id).await.unwrap(),
-        Some(Delivery::Accepted { .. })
-    ));
+    for code in [ErrorCode::NotCurrent, ErrorCode::CertExpired] {
+        let s = Setup::new();
+        let mut app = s.join("wallet").await;
+        let first = s.w.clock.now_ms();
+        s.peer.fail_next("inbox", code, json!(null));
+        let (msg_id, delivery) = app.send(s.note("one")).await.unwrap();
+        assert!(
+            matches!(
+                delivery,
+                Delivery::Queued {
+                    undeliverable_since_ms: Some(at),
+                    undeliverable_reason: Some(UndeliverableReason::NotCurrent),
+                    ..
+                } if at == first
+            ),
+            "{delivery:?}"
+        );
+        // Accepted once the certificate is current again: the reason goes with the wait.
+        let report = app.flush_outbox().await.unwrap();
+        assert_eq!(report.done, vec![msg_id.clone()]);
+        assert!(matches!(
+            app.delivery(&msg_id).await.unwrap(),
+            Some(Delivery::Accepted { .. })
+        ));
+    }
 }
 
 #[tokio::test]

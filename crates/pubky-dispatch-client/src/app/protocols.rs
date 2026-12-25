@@ -22,7 +22,7 @@
 //! app qualifies every write where it enters, so one protocol's writes, a
 //! `DeletePrefix` of everything included, never reach another's state.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pubky_dispatch_core::ident::Policy;
@@ -35,7 +35,7 @@ use pubky_dispatch_core::scopes::{is_protocol_name, owns_root};
 use super::error::{AppError, Refusal};
 use super::events::CertificateRefusal;
 use super::protocol::{LocalWrite, OpaqueRule, Protocol, ReceivedMessage, WriteBase};
-use super::records::{Collection, CollectionPolicies};
+use super::records::{Collection, CollectionPolicies, PolicyFamily};
 
 /// The protocols an app runs, in the order the host registers them, each under its
 /// [`Protocol::name`]. [`super::App::join`], [`super::App::load`] and
@@ -393,6 +393,51 @@ impl ProtocolSet {
             .collect()
     }
 
+    /// Put `collections` in the order to list them: one that history records lie in after every one
+    /// whose records they tell of, however they are registered (Dispatch spec 10.4). One name can
+    /// have both, records that move and the history records of another collection. Only two that
+    /// hold each other's history records have no such order.
+    pub(crate) fn sort_for_listing(&self, collections: &mut [Collection]) {
+        let histories = self.history_collections();
+        let moving: BTreeSet<_> = self
+            .collections()
+            .into_iter()
+            .filter(may_have_a_history)
+            .map(|c| c.name)
+            .collect();
+        // Among those with both, each comes after the ones before it: a round for each step.
+        let mut places: BTreeMap<String, usize> = BTreeMap::new();
+        for _ in 0..collections.len() {
+            for collection in collections.iter() {
+                let next = places.get(&collection.name).map_or(1, |place| place + 1);
+                for history in self.histories_of(collection) {
+                    let place = places.entry(history).or_default();
+                    *place = next.max(*place);
+                }
+            }
+        }
+        // One with history records alone comes last, whatever the protocol says of `any`.
+        collections.sort_by_cached_key(|c| {
+            let tells = histories.contains(&c.name);
+            let only_tells = tells && !moving.contains(&c.name);
+            (tells, only_tells, places.get(&c.name).copied())
+        });
+    }
+
+    /// The names of the other collections that the history records of `collection`'s records lie
+    /// in. A protocol may name the histories of sub-scopes only, so it is asked for one too, by a
+    /// name that stands for any.
+    fn histories_of(&self, collection: &Collection) -> impl Iterator<Item = String> {
+        let sub_scope = collection.sub_scope_policy("any").ok();
+        let policies = [Some(collection.policy.clone()), sub_scope];
+        policies
+            .into_iter()
+            .flatten()
+            .filter_map(|policy| self.history_of(&collection.name, &policy))
+            .map(|history| history.record.collection.name)
+            .filter(|name| *name != collection.name)
+    }
+
     /// Refuse a local delete in a collection whose protocol forbids it, or whose records leave
     /// the Dispatch only through their history (Dispatch spec 10.3, 10.4).
     pub(crate) fn check_delete(&self, collection: &Collection) -> Result<(), Refusal> {
@@ -416,6 +461,11 @@ impl ProtocolSet {
         self.of_collection(collection)
             .is_some_and(|r| r.protocol.delete_forbidden(collection))
     }
+}
+
+/// Whether records of `collection` can move to a history: ordinary ones (Dispatch spec 10.4).
+fn may_have_a_history(collection: &Collection) -> bool {
+    collection.policy.permanent.is_none() && collection.family != PolicyFamily::PermanentGenerations
 }
 
 /// Whether records under `policy` are permanent whatever the generation, as history records are

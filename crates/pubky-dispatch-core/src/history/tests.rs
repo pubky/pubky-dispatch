@@ -300,6 +300,65 @@ fn test_history_keeps_members_it_does_not_know() {
     assert!(root.contains("\"more\":4"), "{root}");
 }
 
+/// Joining keeps them too: those of every root, and a page's on a page of its own. Of one that two
+/// give different values, the index that is added to counts, then the first.
+#[test]
+fn test_history_joined_index_keeps_members_it_does_not_know() {
+    let page = |files: &[ListedFile], more: &str| {
+        let json = String::from_utf8(page_of(files)).unwrap();
+        let json = json.replacen('{', &format!("{{{more}"), 1);
+        IndexPage::read(json.as_bytes()).unwrap()
+    };
+    let root = |n, more: &str| {
+        let json = format!("{{{more}\"v\":1,\"pages\":[\"{}\"]}}", b64(&key(n)));
+        IndexRoot::read(json.as_bytes()).unwrap()
+    };
+    let [one, two, three] = [1, 2, 3].map(|n| listed(n, 2));
+    let pages = [
+        page(&[one.clone(), two.clone()], "\"note\":2,"),
+        page(std::slice::from_ref(&one), "\"note\":1,"),
+        page(std::slice::from_ref(&three), ""),
+        page(std::slice::from_ref(&two), ""),
+    ];
+    let roots = [
+        root(1, "\"a\":1,"),
+        root(2, "\"a\":2,\"b\":2,"),
+        root(3, ""),
+    ];
+    let texts = |update: &IndexUpdate| {
+        let names: Vec<_> = (0..update.pages.len()).map(|n| [n as u8; 32]).collect();
+        let root = update.root(&names).unwrap().to_json().unwrap();
+        let pages = update.pages.iter().map(|page| page.to_json().unwrap());
+        let texts = pages
+            .chain([root])
+            .map(|json| String::from_utf8(json).unwrap());
+        texts.collect::<Vec<_>>()
+    };
+    let joined = |index: Option<&Index>| Index::joined(index, &roots, &pages, None).unwrap();
+
+    let new = joined(None).unwrap();
+    // The page that had one file more keeps that one, and the plain page takes the rest.
+    let files: Vec<_> = new.pages.iter().map(|page| page.files().to_vec()).collect();
+    assert_eq!(files, [vec![one], vec![two], vec![three.clone()]]);
+    let [first, second, third, root_text] = &texts(&new)[..] else {
+        panic!("three pages and a root");
+    };
+    assert!(first.contains("\"note\":1") && second.contains("\"note\":2"));
+    assert!(!third.contains("note"));
+    assert!(root_text.contains("\"a\":1") && root_text.contains("\"b\":2"));
+
+    let index = Index::new(root(4, "\"a\":0,"), vec![page(&[three], "")]).unwrap();
+    let more = joined(Some(&index)).unwrap();
+    assert_eq!((&more.kept[..], more.pages.len()), (&[key(4)][..], 2));
+    let texts = texts(&more);
+    assert!(texts[2].contains("\"a\":0") && texts[2].contains("\"b\":2"));
+    // An index that has all of it stays as it is.
+    let root = more.root(&[key(5), key(6)]).unwrap();
+    let whole = [index.pages().to_vec(), more.pages].concat();
+    let whole = Index::new(root, whole).unwrap();
+    assert_eq!(joined(Some(&whole)), None);
+}
+
 /// An object with a member name serde_json keeps for itself (Dispatch wire 1.1) is taken neither
 /// into a file nor out of any document of a history, at any depth.
 #[test]

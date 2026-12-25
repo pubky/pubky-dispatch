@@ -16,9 +16,10 @@ use super::protocol_api::{BOB_ORIGIN, Pair, config};
 use super::shared_flows::{ItemsProtocol, ids, items, value};
 use super::*;
 use crate::app::{
-    Alarm, AppError, AppEvent, ClaimFetch, ClaimOp, Collection, DOC_CACHE_MS, Delivery,
-    DispatchCopy, HomeserverCopy, Initiator, LocalView, MAX_CLAIM_READS, MayAct, Need,
-    ObligationDeadline, OpBatch, ParkReason, PeerIdentity, ReceiveContext, RecordTarget, Refusal,
+    Alarm, AppError, AppEvent, ClaimFetch, ClaimOp, Collection, DOC_CACHE_MS, DeferCustody,
+    Delivery, DispatchCopy, FeedPosition, HomeserverCopy, Initiator, LocalView, MAX_CLAIM_READS,
+    MayAct, Need, ObligationDeadline, OpBatch, ParkReason, PeerIdentity, ReceiveContext,
+    RecordTarget, Refusal,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
@@ -33,6 +34,8 @@ const OBLIGATION: &[u8] = b"sample obligation";
 /// What [`ReadsProtocol`]'s receive step does with a note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
+    /// Store the note until a later read.
+    Defer,
     /// Read the obligation's claim from the Dispatch, then settle its open attempt with the
     /// note as evidence.
     Settle,
@@ -45,6 +48,9 @@ enum Mode {
 /// What one call of the receive step saw.
 #[derive(Clone, Debug)]
 struct Seen {
+    position: FeedPosition,
+    parked: bool,
+    generation: u64,
     /// The claim as the Dispatch gave it, if read.
     fetched: Option<ClaimFetch>,
 }
@@ -145,9 +151,16 @@ impl Protocol for ReadsProtocol {
         let claim_key = cx.blind(OBLIGATION);
         let fetched = cx.dispatch_claim(&claim_key).cloned();
         self.seen.lock().unwrap().push(Seen {
+            position: message.position(),
+            parked: message.parked,
+            generation: cx.generation(),
             fetched: fetched.clone(),
         });
         match mode {
+            Mode::Defer => Outcome::Defer {
+                reason: "waiting for a receipt",
+                custody: DeferCustody::Immediate,
+            },
             Mode::Settle => {
                 if fetched.is_none() {
                     if let Some(change) = self.before_read.lock().unwrap().take() {
@@ -278,6 +291,61 @@ fn claim_gets(w: &World) -> usize {
         .iter()
         .filter(|op| matches!(op.body().kind, OpKind::Claim(_)))
         .count()
+}
+
+#[tokio::test]
+async fn test_receive_context_generation_matches_the_cursor() {
+    let w = World::new();
+    let protocol = ReadsProtocol::new(Mode::Settle);
+    let mut app = join(&w, protocol.clone(), "wallet").await;
+    w.note(app.app_id(), "receipt");
+    app.receive_known(None).await.unwrap();
+    let seen = protocol.seen();
+    assert_eq!(seen.len(), 2);
+    for step in seen {
+        assert_eq!(step.generation, app.cursor().generation);
+    }
+}
+
+#[tokio::test]
+async fn test_receive_context_generation_of_a_parked_entry_after_a_loss() {
+    let w = World::new();
+    let router = moves::Router::of(&w);
+    let protocol = ReadsProtocol::new(Mode::Defer);
+    let mut app = moves::join_on(
+        &w,
+        &router,
+        w.store.clone(),
+        protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let phone = w.other_app("phone", &Permission::ALL);
+    let (seq, _) = w.note(app.app_id(), "receipt");
+    app.receive_known(None).await.unwrap();
+    assert!(app.stored_at(seq).is_some());
+
+    let next = claim_evidence::lose(&w, &router, &phone);
+    claim_evidence::follow(&mut app).await;
+    assert_eq!(app.cursor().generation, 2);
+    let attempt = ClaimOp::attempt(app.blind(OBLIGATION), 0, ATTEMPT, 3600, None);
+    next.app_op(&phone, attempt.kind()).unwrap();
+    *protocol.mode.lock().unwrap() = Mode::Settle;
+    let before = protocol.seen().len();
+    app.receive_known(None).await.unwrap();
+
+    let seen = protocol.seen().split_off(before);
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    for step in &seen {
+        assert!(step.parked);
+        assert_eq!(step.position, FeedPosition { generation: 1, seq });
+        assert_eq!(step.generation, app.cursor().generation);
+    }
+    assert!(seen[0].fetched.is_none());
+    let Some(ClaimFetch::Read(read)) = &seen[1].fetched else {
+        panic!("read: {seen:?}")
+    };
+    assert_eq!(&read.entries[0].entry, attempt.entry());
 }
 
 #[tokio::test]

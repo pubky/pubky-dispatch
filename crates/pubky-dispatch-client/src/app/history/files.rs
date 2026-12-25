@@ -5,7 +5,7 @@ use pubky_dispatch_core::Error;
 use pubky_dispatch_core::history::{StoredKind, Unsealed};
 use pubky_dispatch_core::keys::ScopeKeys;
 
-use super::super::AppState;
+use super::super::{App, AppState};
 use super::{HistoryHomeserver, Place};
 use crate::error::TransportError;
 
@@ -58,10 +58,10 @@ pub(super) struct Unusable {
 }
 
 impl Unusable {
-    /// What this app got now.
-    pub(super) fn new(state: &AppState, closed: Option<Closed>) -> Self {
+    /// What this app got under `certificate`.
+    pub(super) fn new(certificate: [u8; 32], closed: Option<Closed>) -> Self {
         Self {
-            certificate: state.cert.hash(),
+            certificate,
             closed,
         }
     }
@@ -108,6 +108,13 @@ pub(super) async fn current(
         Err(TransportError::Other(
             "the identity names another Homeserver now".into(),
         ))
+    }
+}
+
+impl App {
+    /// What this app got now.
+    pub(super) fn unusable(&self, closed: Option<Closed>) -> Unusable {
+        Unusable::new(self.state.cert.hash(), closed)
     }
 }
 

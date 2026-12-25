@@ -129,7 +129,7 @@ impl App {
         });
         let may_write = policy.allows_write(version, false, &self.state.cert);
         if over.is_some() && !may_write {
-            self.note_withheld(place, at.asked.as_ref(), None);
+            self.note_withheld(place, at.asked.as_ref(), self.unusable(None));
             return Ok(Step::Done);
         }
         // Nothing is asked for or uploaded for a history record that can't be written now.
@@ -158,7 +158,7 @@ impl App {
                         current = refused;
                     }
                     Opened::Closed(why) => {
-                        self.note_withheld(place, at.asked.as_ref(), Some(why));
+                        self.note_withheld(place, at.asked.as_ref(), self.unusable(Some(why)));
                         return Ok(Step::Done);
                     }
                     Opened::Gone => return Ok(Step::Done),
@@ -181,7 +181,7 @@ impl App {
         // The app has no root to write another from, though it can't go by the history record or
         // has read an index before, or it may not write one.
         if roots.is_empty() || !may_write {
-            self.note_withheld(place, at.asked.as_ref(), None);
+            self.note_withheld(place, at.asked.as_ref(), self.unusable(None));
             return Ok(Step::Done);
         }
         if let Some(work) = self.unread(place, &roots, at)? {
@@ -199,7 +199,6 @@ impl App {
             }
             lost_before = lost_before.max(root.lost_before());
         }
-        let files = || kept.values().flat_map(IndexPage::files);
         let mut update = None;
         // An app that wrote a root and then found another history record than the one to replace
         // removes that root, with its pages. So the joined index has pages and a root of its own,
@@ -208,11 +207,16 @@ impl App {
         let own = self.joined_roots.get(place, &over);
         let mut stay: Vec<_> = own.into_iter().chain(current).collect();
         stay.retain(|name| roots.contains(name));
+        // Those that stay come first, so their members count before another's of the same name.
+        let all = || {
+            let names = stay.iter().chain(&roots);
+            names.filter_map(|name| at.roots.get(name))
+        };
         for (name, root) in stay.iter().filter_map(|name| at.roots.get_key_value(name)) {
             let pages = root.pages().iter().filter_map(|page| kept.get(page));
             let index = Index::new(root.clone(), pages.cloned().collect())?;
-            match Index::with_files(Some(&index), files(), lost_before) {
-                // It names everything already.
+            match Index::joined(Some(&index), all(), kept.values(), lost_before) {
+                // It has everything already.
                 Ok(None) => {
                     let step = self.name_index(place, over, *name, root).await?;
                     // As after the write of a new index.
@@ -224,9 +228,9 @@ impl App {
                 Err(_) => {}
             }
         }
-        let joined = || Index::with_files(None, files(), lost_before).ok().flatten();
-        let Some(update) = update.or_else(joined) else {
-            self.note_withheld(place, at.asked.as_ref(), None);
+        let joined = || Index::joined(None, all(), kept.values(), lost_before);
+        let Some(update) = update.or_else(|| joined().ok().flatten()) else {
+            self.note_withheld(place, at.asked.as_ref(), self.unusable(None));
             return Ok(Step::Done);
         };
         let new = self.seal_index(place, over, &update)?;

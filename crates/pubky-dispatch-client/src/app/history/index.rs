@@ -28,7 +28,7 @@ use super::super::{
     App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, Unopened,
 };
 use super::absences::later;
-use super::files::{Closed, Unusable};
+use super::files::Unusable;
 use super::{Moved, Place};
 
 /// `hist/<K>`: the root of the history whose record is `K`, and after which loss there was none.
@@ -617,18 +617,12 @@ impl App {
     }
 
     /// Note that the Homeserver answered for what `place` was asked for, and that the app can't go
-    /// by it: `closed` where a file is there and the app can't read it. The history record may
-    /// want something else by now, which this says nothing of.
-    pub(super) fn note_withheld(
-        &mut self,
-        place: &Place,
-        asked: Option<&Wants>,
-        closed: Option<Closed>,
-    ) {
+    /// by it. The history record may want something else by now, and the app may have another
+    /// certificate than it asked under, of which this says nothing.
+    pub(super) fn note_withheld(&mut self, place: &Place, asked: Option<&Wants>, answer: Unusable) {
         let Some(wants) = asked.cloned() else {
             return;
         };
-        let answer = Unusable::new(&self.state, closed);
         let withheld = Withheld { wants, answer };
         self.state.withheld_indexes.0.insert(place.key, withheld);
         self.wanted_histories.answered(place);
