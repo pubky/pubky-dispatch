@@ -7,7 +7,7 @@
 //! identity's state, and is taken by whoever has the turn.
 
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::HashMap,
     ops::{Deref, DerefMut},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -87,10 +87,11 @@ struct Place {
 
 impl Drop for Place {
     fn drop(&mut self) {
-        if let Entry::Occupied(mut queue) = self.turns.queues().entry(self.identity.clone()) {
-            queue.get_mut().requests -= 1;
-            if queue.get().requests == 0 {
-                queue.remove();
+        let mut queues = self.turns.queues();
+        if let Some(queue) = queues.get_mut(&self.identity) {
+            queue.requests -= 1;
+            if queue.requests == 0 {
+                queues.remove(&self.identity);
             }
         }
     }
@@ -289,8 +290,6 @@ mod tests {
                 (error, from.elapsed())
             })
         };
-        tokio::time::sleep(Duration::from_millis(3_000)).await;
-        // The turn passes on, to a lock another process holds by then.
         let elsewhere = tokio::spawn({
             let options = db.options().clone();
             async move {
@@ -303,7 +302,9 @@ mod tests {
                 session
             }
         });
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_millis(3_000)).await;
+        // One request waits for the turn, the other session for the advisory lock.
+        db.until_waiting(2).await;
         drop(held);
         let (error, waited) = waiting.await.expect("task");
         assert!(matches!(error, Some(StoreError::LockTimeout)), "{error:?}");

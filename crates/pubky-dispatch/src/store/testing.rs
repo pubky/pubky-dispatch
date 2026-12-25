@@ -6,7 +6,8 @@
 //! `PUBKY_DISPATCH_REQUIRE_DB` is set, as CI sets it: then a missing database fails the test.
 //!
 //! A test database is dropped by [`TestDatabase::drop_database`], or, when a test panics or
-//! forgets to, when the [`TestDatabase`] is dropped. Each name carries its creation time
+//! forgets to, when the [`TestDatabase`] is dropped. Neither waits more than 10 seconds: a
+//! database not dropped by then is left for the sweep. Each name carries its creation time
 //! (`dispatch_test_<unix seconds>_<random>`), and the first database a test process creates
 //! sweeps away the ones left from earlier runs: older than [`STALE_AFTER_SECS`] with no
 //! connection, so a parallel run's databases are never touched.
@@ -64,6 +65,9 @@ pub const HOLDING_ENV: &str = "PUBKY_DISPATCH_TEST_DATABASES";
 /// whose databases are made on more than one thread could otherwise wait on a slot while
 /// it holds another.
 const HOLDING_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(120);
+
+// A harness close can drop two databases in turn within its 30-second wait.
+const DROP_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The pool settings of a test database's store: a small pool, so a test holds few of the
 /// server's connections. A test that needs more passes its own to [`test_database_with`].
@@ -182,10 +186,10 @@ fn server_busy(error: &StoreError) -> bool {
     )
 }
 
-/// Run one creation step or drop, trying it again while the server is busy
-/// ([`server_busy`]): at most [`BUSY_TRIES`] times, waiting 50 ms and doubling up to
-/// [`BUSY_WAIT_MAX`].
-async fn while_busy<T, F, Fut>(mut step: F) -> Result<T, StoreError>
+/// Run one setup step or drop, trying it again while the server is busy (too many connections,
+/// or an object in use), a limited number of times, waiting 50 ms at first and doubling the
+/// wait up to two seconds.
+pub async fn while_busy<T, F, Fut>(mut step: F) -> Result<T, StoreError>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T, StoreError>>,
@@ -211,10 +215,35 @@ pub struct TestDatabase {
     name: String,
     options: PgConnectOptions,
     store: Store,
-    /// Set once [`TestDatabase::drop_database`] has dropped it.
+    /// Set once [`TestDatabase::drop_database`] has dropped it or left it for the sweep.
     dropped: bool,
     /// The slot of the test that made it, shared with its other databases ([`MAX_HOLDING`]).
     _holding: std::sync::Arc<HoldingSlot>,
+}
+
+/// Close the pool with `close` and drop the database `name`, for at most [`DROP_WAIT_MAX`].
+async fn drop_within_limit(
+    admin: &PgConnectOptions,
+    name: &str,
+    close: impl Future<Output = ()>,
+) -> Result<Result<(), StoreError>, tokio::time::error::Elapsed> {
+    let statement = format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)");
+    tokio::time::timeout(DROP_WAIT_MAX, async {
+        close.await;
+        // A forced drop tells the other sessions to end and waits a few seconds for them. A
+        // loaded server can take longer to end them, and answers that the database is in use.
+        while_busy(|| async {
+            let mut conn = PgConnection::connect_with(admin)
+                .await
+                .map_err(StoreError::Database)?;
+            conn.execute(statement.as_str())
+                .await
+                .map_err(StoreError::Database)?;
+            Ok(())
+        })
+        .await
+    })
+    .await
 }
 
 impl Drop for TestDatabase {
@@ -230,12 +259,8 @@ impl Drop for TestDatabase {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            runtime.block_on(async {
-                let mut conn = PgConnection::connect_with(&admin).await?;
-                conn.execute(format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)").as_str())
-                    .await?;
-                Ok::<(), sqlx::Error>(())
-            })?;
+            // No wait for the pool: the test's runtime may have stopped.
+            runtime.block_on(drop_within_limit(&admin, &name, std::future::ready(())))??;
             Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
         })
         .join();
@@ -538,19 +563,12 @@ impl TestDatabase {
         super::snapshot::queued(&self.store.reading, id)
     }
 
-    /// Close the store and drop the database.
+    /// Close the store and drop the database, leaving it for the sweep on timeout.
     pub async fn drop_database(mut self) -> Result<(), StoreError> {
-        self.store.close().await;
-        let statement = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
-        // A forced drop tells the other sessions to end and waits a few seconds for them. A
-        // loaded server can take longer to end them, and answers that the database is in use.
-        while_busy(|| async {
-            let mut conn = self.admin().await?;
-            conn.execute(statement.as_str())
-                .await
-                .map_err(StoreError::Database)
-        })
-        .await?;
+        match drop_within_limit(&self.admin, &self.name, self.store.close()).await {
+            Ok(result) => result?,
+            Err(_) => eprintln!("leaving test database {} for sweep_stale", self.name),
+        }
         self.dropped = true;
         Ok(())
     }
@@ -742,6 +760,18 @@ mod tests {
         assert_eq!(runs, BUSY_TRIES as usize);
         // 50 ms doubling to 2 s between the tries: under 20 s in all.
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_testing_drop_bounds_the_pool_close() {
+        let started = tokio::time::Instant::now();
+        let admin = PgConnectOptions::new();
+        let cleanup = drop_within_limit(&admin, "test", std::future::pending());
+        let result = tokio::time::timeout(DROP_WAIT_MAX * 2, cleanup)
+            .await
+            .expect("cleanup waited for the pool past its limit");
+        assert!(result.is_err());
+        assert!(started.elapsed() >= DROP_WAIT_MAX);
     }
 
     #[tokio::test]

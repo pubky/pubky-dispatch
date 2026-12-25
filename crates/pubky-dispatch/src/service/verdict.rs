@@ -468,6 +468,7 @@ mod tests {
                 account.model.activation = activation;
                 account.model.state = state;
                 account.model.count.version = 5;
+                account.model.count.tag = [4; 16];
                 accounts.push(Some(account));
             }
         }
@@ -514,11 +515,23 @@ mod tests {
             put(3, None),
             put(4, Some(3)),
         ];
+        let mut healthy_at_state = false;
         for account in &accounts {
             for (mark, model_mark) in &marks {
-                for stub_at_mark in [None, Some([7; 32]), Some([9; 32])] {
-                    for tag_at_mark in [None, Some([4; 16]), Some([6; 16])] {
-                        for erasure_at_ms in [None, Some(200)] {
+                let at_state = mark
+                    .mark()
+                    .is_some_and(|mark| mark.head() == STATE && mark.state_version == 5);
+                for erasure_at_ms in [None, Some(200)] {
+                    assert_eq!(
+                        retirement_generation(account.as_ref(), mark, erasure_at_ms),
+                        account::retirement_generation(
+                            account.as_ref().map(|account| &account.model),
+                            model_mark,
+                            erasure_at_ms
+                        )
+                    );
+                    for stub_at_mark in [None, Some([7; 32]), Some([9; 32])] {
+                        for tag_at_mark in [None, Some([4; 16]), Some([6; 16])] {
                             for retired in [&[][..], &[2], &[3]] {
                                 let judgement = judge(&Inputs {
                                     account: account.as_ref(),
@@ -538,6 +551,8 @@ mod tests {
                                     retired,
                                 });
                                 assert_eq!(judgement.decision, model, "{account:?} {mark:?}");
+                                healthy_at_state |=
+                                    at_state && judgement.decision.verdict == Verdict::Healthy;
                                 for class in &classes {
                                     assert_eq!(
                                         answer(&judgement, class, CURRENT).route,
@@ -548,16 +563,9 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(
-                    retirement_generation(account.as_ref(), mark, Some(200)),
-                    account::retirement_generation(
-                        account.as_ref().map(|account| &account.model),
-                        model_mark,
-                        Some(200)
-                    )
-                );
             }
         }
+        assert!(healthy_at_state);
     }
 
     #[test]
