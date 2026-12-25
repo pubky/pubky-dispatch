@@ -189,6 +189,13 @@ impl App {
             && self.state.gone.is_none()
     }
 
+    /// The app looks at its own directory entry again before its next write, and before it asks
+    /// anybody else for something: what its lanes know of the last look ends too.
+    pub(super) fn uncheck_own_key(&mut self) {
+        self.own_key_checked = false;
+        self.lanes.own_entry_unchecked();
+    }
+
     /// Judge the app's key in `own`, the first answer with its own entry since the load, also
     /// when that verifies beside a record that doesn't. One that doesn't verify shows no key:
     /// the feed and a conflict still show it.

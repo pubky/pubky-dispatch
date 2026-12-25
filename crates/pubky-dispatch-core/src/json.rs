@@ -1,10 +1,11 @@
 //! Strict JSON (Dispatch wire 1.1).
 //!
 //! Every Dispatch document is one UTF-8 JSON value without a byte order mark, with no
-//! duplicate member names at any depth (compared after unescaping), no lone surrogates, and
-//! every number an integer from 0 to 2^53 - 1 written without sign, fraction or exponent.
-//! The number rule runs on the whole document when it is parsed, before any field is read,
-//! and skips only the opaque members the document names by path.
+//! duplicate member names at any depth (compared after unescaping), no lone surrogates, no
+//! reserved member name, and every number an integer from 0 to 2^53 - 1 written without sign,
+//! fraction or exponent. The rules on reserved names and numbers run on the whole document
+//! when it is parsed, before any field is read, and skip only the opaque members the document
+//! names by path.
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -16,11 +17,16 @@ use crate::error::{Error, Result, invalid};
 /// exactly (Dispatch wire 1.1).
 pub const MAX_INT: u64 = (1 << 53) - 1;
 
+/// How a reserved member name starts (Dispatch wire 1.1). `serde_json` keeps these names for
+/// itself: depending on its features, it reads the text under one as JSON of its own, which
+/// the strict check would have seen as a string.
+const RESERVED_NAMES: &str = "$serde_json::private::";
+
 /// A member of a message body that a protocol names as opaque (Dispatch wire 1.1).
 ///
-/// An opaque member, and everything below it, may hold any JSON number; the Dispatch and its
-/// readers never read it as a number. The Dispatch names no opaque member of message bodies
-/// itself: each protocol names its own (Dispatch spec 1).
+/// An opaque member, and everything below it, may hold any JSON number and the reserved
+/// member names; the Dispatch and its readers never read it as a number. The Dispatch names
+/// no opaque member of message bodies itself: each protocol names its own (Dispatch spec 1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OpaqueMember<'a> {
     /// The message `kind` the rule applies to, or `None` for every kind.
@@ -153,8 +159,8 @@ pub fn check_json(bytes: &[u8]) -> Result<()> {
 /// # Errors
 ///
 /// [`Error::Invalid`] naming the rule that failed: a byte order mark, anything after the
-/// value but whitespace, a duplicate member name, a lone surrogate, or a number outside the
-/// opaque members that isn't an integer from 0 to 2^53 - 1.
+/// value but whitespace, a duplicate member name, a lone surrogate, or, outside the opaque
+/// members, a reserved member name or a number that isn't an integer from 0 to 2^53 - 1.
 pub fn check_json_as(bytes: &[u8], doc: Doc<'_>) -> Result<()> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return invalid("Dispatch wire 1.1: JSON with a byte order mark");
@@ -267,26 +273,26 @@ impl<'a> Node<'a> {
     }
 }
 
-/// What checking one value found: numbers under a condition not decided yet (the condition
-/// and why the number isn't an integer), and the value's text when its object keeps it to
-/// decide a condition.
+/// What checking one value found: what only an opaque member may hold, under a condition not
+/// decided yet (the condition and the rule it breaks), and the value's text when its object
+/// keeps it to decide a condition.
 #[derive(Default)]
 struct Outcome<'a> {
     pending: Vec<(&'a str, String)>,
     text: Option<String>,
 }
 
-/// The strict checker: no duplicate names at any depth, and every number a wire integer
-/// outside the opaque members.
+/// The strict checker: no duplicate names at any depth, and outside the opaque members no
+/// reserved name and every number a wire integer.
 struct Strict<'a> {
     node: Node<'a>,
     capture: bool,
 }
 
 impl<'a> Strict<'a> {
-    /// A number that isn't a wire integer: refused where checked, noted under a condition,
-    /// accepted where opaque.
-    fn number<E: de::Error>(&self, why: &str) -> std::result::Result<Outcome<'a>, E> {
+    /// What only an opaque member may hold, a number that isn't a wire integer or a reserved
+    /// name: refused where checked, noted under a condition, accepted where opaque.
+    fn only_opaque<E: de::Error>(&self, why: &str) -> std::result::Result<Outcome<'a>, E> {
         match self.node {
             Node::Opaque => Ok(Outcome::default()),
             Node::KindSpecific(member) => Ok(Outcome {
@@ -321,18 +327,18 @@ impl<'de, 'a> Visitor<'de> for Strict<'a> {
     // with a fraction or an exponent, or one beyond u64, as f64.
     fn visit_i64<E: de::Error>(self, value: i64) -> std::result::Result<Outcome<'a>, E> {
         if value < 0 {
-            return self.number("Dispatch wire 1.1: a negative integer");
+            return self.only_opaque("Dispatch wire 1.1: a negative integer");
         }
         Ok(Outcome::default())
     }
     fn visit_u64<E: de::Error>(self, value: u64) -> std::result::Result<Outcome<'a>, E> {
         if value > MAX_INT {
-            return self.number("Dispatch wire 1.1: an integer above 2^53 - 1");
+            return self.only_opaque("Dispatch wire 1.1: an integer above 2^53 - 1");
         }
         Ok(Outcome::default())
     }
     fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<Outcome<'a>, E> {
-        self.number("Dispatch wire 1.1: a number with a fraction or an exponent")
+        self.only_opaque("Dispatch wire 1.1: a number with a fraction or an exponent")
     }
     fn visit_str<E>(self, value: &str) -> std::result::Result<Outcome<'a>, E> {
         Ok(Outcome {
@@ -372,6 +378,10 @@ impl<'de, 'a> Visitor<'de> for Strict<'a> {
                 return Err(de::Error::custom(
                     "Dispatch wire 1.1: a duplicate member name",
                 ));
+            }
+            if key.starts_with(RESERVED_NAMES) {
+                let found = self.only_opaque("Dispatch wire 1.1: a reserved member name")?;
+                pending.extend(found.pending);
             }
             let capture = matches!(self.node, Node::Top(Doc::Message(_))) && key == "kind";
             let outcome = map.next_value_seed(Strict {
@@ -449,6 +459,33 @@ mod tests {
         assert!(check_json_as(other, Doc::Message(RULES)).is_err());
         let later = br#"{"body":{"proof":{"n":1.5}},"kind":"sample.proof"}"#;
         assert!(check_json_as(later, Doc::Message(RULES)).is_ok());
+    }
+
+    #[test]
+    fn test_strict_json_refuses_reserved_member_names_outside_opaque_members() {
+        for name in ["RawValue", "Number", ""] {
+            let object = format!(r#"{{"b":1,"$serde_json::private::{name}":"1"}}"#);
+            for bad in [object.clone(), format!(r#"{{"a":[{object}]}}"#)] {
+                assert!(check_json(bad.as_bytes()).is_err(), "{bad}");
+                assert!(parse_json::<serde_json::Value>(bad.as_bytes()).is_err());
+            }
+            let message = |kind: &str, member: &str| {
+                format!(r#"{{"body":{{"{member}":{object}}},"kind":"{kind}"}}"#)
+            };
+            for (kind, member, ok) in [
+                ("x.y", "metadata", true),
+                ("sample.proof", "proof", true),
+                ("x.y", "proof", false),
+                ("x.y", "note", false),
+            ] {
+                let json = message(kind, member);
+                let checked = check_json_as(json.as_bytes(), Doc::Message(RULES));
+                assert_eq!(checked.is_ok(), ok, "{json}");
+            }
+        }
+        // Compared after unescaping, and only as the start of a name.
+        assert!(check_json(br#"{"\u0024serde_json::private::RawValue":"1"}"#).is_err());
+        assert!(check_json(br#"{"$serde_json":"1","a":"$serde_json::private::RawValue"}"#).is_ok());
     }
 
     #[test]
