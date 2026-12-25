@@ -1101,6 +1101,14 @@ impl HeldRecord {
         follow.delete.as_ref()
     }
 
+    /// The version of the delete the app keeps its copy over, where the service proved it.
+    fn proved_delete(&self) -> Option<RecordVersion> {
+        let delete = self.followed_delete()?;
+        let follow = self.follow.as_ref()?;
+        let proved = delete.state == DeleteState::Taken && follow.version.authenticated;
+        proved.then_some(follow.version.version)
+    }
+
     /// Whether the app can't tell yet what the record is, for want of a key: its copy isn't
     /// open, or the write in the copy's place may be a delete (Dispatch spec 3.5, 8.2).
     fn waits_for_key(&self, protocols: &super::ProtocolSet) -> bool {
@@ -2147,16 +2155,22 @@ impl App {
     pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
         let key = copy.key;
         let collection = Collection::new(&copy.collection, copy.policy.clone());
+        let held = self.held_record(&key).await?;
         let mut tx = self.tx()?;
-        self.end_record_lifetime(key, &collection, copy.version, &mut tx)?;
+        // The protocol hears of the end of a lifetime as at any other delete: of a collection that
+        // has them, by the delete that ended it, if the service proved one.
+        let deleted = held.as_ref().and_then(HeldRecord::proved_delete);
+        let owner = self.protocols.of_collection(&copy.collection);
+        let has_lifetimes =
+            owner.is_some_and(|owner| owner.protocol.mark_ends_at_delete(&copy.collection));
+        match deleted.filter(|_| has_lifetimes) {
+            Some(version) => self.end_record_lifetime(key, &collection, version, &mut tx)?,
+            None => tx.delete(&seen_key(&key))?,
+        }
         self.set_care(&key, &copy.collection, false, &mut tx)
             .await?;
         // Without its row, only this says that a listing before showed a record that is gone.
-        if let Some(gone) = self
-            .held_record(&key)
-            .await?
-            .and_then(|held| held.gone_at())
-        {
+        if let Some(gone) = held.and_then(|held| held.gone_at()) {
             let id = collection.id(&self.identity(), &self.state.naming);
             let absent = inventory::Member::Absent;
             self.observe_member(&id, &key, gone, absent, &mut tx)

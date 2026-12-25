@@ -272,3 +272,34 @@ async fn test_history_index_with_a_file_in_two_pages_lists_all_its_keys() {
         assert_eq!(moved(&s, &phone, natural).await, listed);
     }
 }
+
+/// The protocol hears of the end of a record's lifetime only for a collection that has them, and
+/// only by a delete that the service proved: with that delete's version, not the copy's.
+#[tokio::test]
+async fn test_history_ends_a_lifetime_only_by_the_delete_that_ended_it() {
+    for (has_lifetimes, forgotten) in [(true, false), (true, true), (false, false)] {
+        let case = format!("{has_lifetimes} {forgotten}");
+        let s = with_history();
+        s.protocol.end_mark_at_delete.store(has_lifetimes, SeqCst);
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let target = s.target("a");
+        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        live.unwrap();
+        tablet.receive(None).await.unwrap();
+        move_record(&s, &mut phone, "a", &["1"]).await;
+        let key = tablet.record_key(&target).unwrap();
+        if forgotten {
+            s.w.dispatch.drop_record(&key).unwrap();
+        }
+        tablet.read_record_fresh(&target).await.unwrap();
+        let version = tablet.shared_record(&key).await.unwrap().unwrap().version;
+        index_of(&s, &mut tablet, &["a"]).await;
+        background(&s, &mut tablet).await;
+        assert_eq!(copy(&s, &tablet).await, None, "{case}");
+        assert_eq!(tablet.record_seen(&key).await.unwrap(), None, "{case}");
+        let told = tablet.protocol_get("sample", &key).await.unwrap();
+        assert_eq!(told.is_some(), has_lifetimes && !forgotten, "{case}");
+        assert_ne!(told, Some(lifetime_version(version)), "{case}");
+    }
+}
