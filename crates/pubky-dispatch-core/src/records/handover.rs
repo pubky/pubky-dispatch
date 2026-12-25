@@ -2,9 +2,9 @@
 //!
 //! Both carry the signer's records, [`SignerRecords`]: the newest `identity.json` a service
 //! accepted, the App IDs revoked for good, the certificates that document references, the
-//! Dispatch's limits and the key bundle parts stored for its apps. A hand-over also carries the
-//! identity key; a backup doesn't, since only a holder of the key opens it. Their JSON is split
-//! into 1 to 128 parts, each sealed in its own envelope:
+//! Dispatch's limits, the key bundle parts stored for its apps and the client IDs their requests
+//! named. A hand-over also carries the identity key; a backup doesn't, since only a holder of
+//! the key opens it. Their JSON is split into 1 to 128 parts, each sealed in its own envelope:
 //!
 //! - a hand-over to the one-time key the new signer's app request names, signed over
 //!   `lp(label, identity, the new signer's App ID, u32_be(n), envelope_1, ..., envelope_n)`;
@@ -23,6 +23,7 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize as _, Zeroizing};
 
+use super::app_request::is_client_id;
 use super::{AppCert, AppRequest, IdentityBody, IdentityDoc, Limits, RemovedApp, StoredPart, fmt};
 use crate::enc::{b64, kid, serde_b64, unb64, unb64_array, zbase32_encode};
 use crate::envelope::{self, MAX_FRAMED_JSON_LEN, Recipient};
@@ -44,6 +45,17 @@ pub const MAX_HANDOVER_ENVELOPES: usize = 128;
 /// The most `bundle_parts` entries (Dispatch wire 3.12).
 pub const MAX_BUNDLE_PARTS: usize = 2048;
 
+/// The client ID of the auth request a listed app was approved with, as the signer keeps it and
+/// a hand-over or a backup lists it (`clients`, Dispatch wire 3.12).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AppClient {
+    /// The app.
+    #[serde(with = "fmt::app_id")]
+    pub app_id: [u8; 16],
+    /// The client ID (`cid`) its newest approved request named.
+    pub client_id: String,
+}
+
 /// The signer's records (Dispatch wire 3.12, 3.13): the plaintext of a hand-over and of a
 /// backup.
 ///
@@ -60,6 +72,7 @@ pub struct SignerRecords {
     certs: Vec<AppCert>,
     limits: Limits,
     bundle_parts: Vec<StoredPart>,
+    clients: Vec<AppClient>,
     prev: Option<[u8; 32]>,
     pending_distrust: Vec<RemovedApp>,
 }
@@ -90,6 +103,7 @@ struct RecordsIn {
     certs: Vec<SignedDoc>,
     limits: Limits,
     bundle_parts: Vec<StoredPart>,
+    clients: Vec<AppClient>,
     #[serde(default)]
     pending_distrust: Vec<RemovedApp>,
 }
@@ -131,6 +145,7 @@ struct RecordsOut<'a> {
     certs: Vec<&'a SignedDoc>,
     limits: &'a Limits,
     bundle_parts: &'a [StoredPart],
+    clients: &'a [AppClient],
     #[serde(skip_serializing_if = "Option::is_none")]
     prev: Option<String>,
     #[serde(skip_serializing_if = "<[RemovedApp]>::is_empty")]
@@ -202,11 +217,22 @@ impl SignerRecords {
             revoked_apps: as_set(revoked_apps),
             limits,
             bundle_parts,
+            clients: Vec::new(),
             prev,
             identity_doc,
             account_created,
             pending_distrust: Vec::new(),
         })
+    }
+
+    /// The records with `known`: for each app `identity_doc` lists, the client ID of the auth
+    /// request it was approved with (Dispatch wire 3.12 `clients`). Every other entry is left
+    /// out, and so is one whose client ID hasn't a client ID's length; each App ID is kept once,
+    /// ascending by text.
+    #[must_use]
+    pub fn with_clients(mut self, known: &[AppClient]) -> Self {
+        self.clients = listed_clients(&self.identity_doc, known);
+        self
     }
 
     /// The records with `picked`: for each App ID of `revoked_apps` that `identity_doc` still
@@ -225,7 +251,7 @@ impl SignerRecords {
     /// for the identity, every certificate it lists in `apps` and `renewed` is among `certs`,
     /// and each of `certs` verifies for the identity (2). A certificate it doesn't reference
     /// is dropped; so are `bundle_parts` entries for an app or a certificate it doesn't
-    /// list, and repeated ones.
+    /// list, `clients` entries for an app it doesn't list, and repeated ones of either.
     ///
     /// # Errors
     ///
@@ -291,6 +317,7 @@ impl SignerRecords {
             .map(|text| crate::enc::app_id_decode(text))
             .collect::<Result<Vec<_>>>()?;
         let bundle_parts = listed_parts(&identity_doc, &wire.bundle_parts, false)?;
+        let clients = listed_clients(&identity_doc, &wire.clients);
         let revoked_apps = as_set(&revoked_apps);
         let pending_distrust =
             pending_distrust(&identity_doc, &revoked_apps, &wire.pending_distrust);
@@ -302,6 +329,7 @@ impl SignerRecords {
             certs,
             limits: wire.limits,
             bundle_parts,
+            clients,
             prev,
             pending_distrust,
         })
@@ -350,6 +378,7 @@ impl SignerRecords {
             certs: self.certs.iter().map(AppCert::signed).collect(),
             limits: &self.limits,
             bundle_parts: &self.bundle_parts,
+            clients: &self.clients,
             prev: prev.map(|hash| b64(&hash)),
             pending_distrust: &self.pending_distrust,
         };
@@ -394,6 +423,12 @@ impl SignerRecords {
     /// The receiver counts these ranges as stored for that certificate (Dispatch wire 3.5).
     pub fn bundle_parts(&self) -> &[StoredPart] {
         &self.bundle_parts
+    }
+
+    /// The client IDs the listed apps were approved with, ascending by App ID text. An app
+    /// without one here is one whose client ID isn't known.
+    pub fn clients(&self) -> &[AppClient] {
+        &self.clients
     }
 
     /// A backup's `prev`: the document hash of the version `identity_doc` builds on.
@@ -515,6 +550,24 @@ fn listed_parts(doc: &IdentityDoc, parts: &[StoredPart], strict: bool) -> Result
         }
     }
     Ok(kept)
+}
+
+/// The entries of `clients` for an app `doc` lists, with a client ID's length, each App ID once,
+/// ascending by its text. One left out is an app whose client ID isn't known, which changes no
+/// decision (Dispatch wire 3.12 `clients`).
+fn listed_clients(doc: &IdentityDoc, clients: &[AppClient]) -> Vec<AppClient> {
+    let mut kept: Vec<AppClient> = Vec::new();
+    for client in clients {
+        let listed = doc.listed_cert(&client.app_id).is_some();
+        if listed
+            && is_client_id(&client.client_id)
+            && !kept.iter().any(|k| k.app_id == client.app_id)
+        {
+            kept.push(client.clone());
+        }
+    }
+    kept.sort_by_cached_key(|client| zbase32_encode(&client.app_id));
+    kept
 }
 
 /// App IDs as a set, ascending by their text (Dispatch wire 3.7, 3.12).
@@ -1271,7 +1324,9 @@ mod tests {
     use crate::records::fixtures::{
         app, cert, cert_body_for, handover_key, handover_request, identity, other_app,
     };
-    use crate::records::{IdentityPolicy, Inbox, ListedApp, RemovedApp, RenewedCert};
+    use crate::records::{
+        IdentityPolicy, Inbox, ListedApp, MAX_CLIENT_ID_LEN, RemovedApp, RenewedCert,
+    };
 
     fn certs() -> (AppCert, AppCert) {
         let mine = cert(&["scope-a"]);
@@ -1300,6 +1355,13 @@ mod tests {
         IdentityDoc::sign(&identity(), body).unwrap()
     }
 
+    fn client(cert: &AppCert, client_id: &str) -> AppClient {
+        AppClient {
+            app_id: cert.app_id(),
+            client_id: client_id.into(),
+        }
+    }
+
     fn records(prev: Option<[u8; 32]>) -> SignerRecords {
         let (mine, other) = certs();
         let d = doc(3, &[&mine, &other]);
@@ -1324,6 +1386,7 @@ mod tests {
             prev,
         )
         .unwrap()
+        .with_clients(&[client(&certs().0, "app.example")])
     }
 
     #[test]
@@ -1373,7 +1436,7 @@ mod tests {
 
     #[test]
     fn test_signer_records_of_a_later_version_are_told_from_unreadable_ones() {
-        let later: [&dyn Fn(&mut Value); 8] = [
+        let later: [&dyn Fn(&mut Value); 9] = [
             &|v| v["v"] = 2.into(),
             // `v` comes before every other member, whatever a later version made of them.
             &|v| *v = serde_json::json!({ "v": 3, "kind": 1, "identity_secret": [2] }),
@@ -1381,6 +1444,7 @@ mod tests {
             &|v| v["later_member"] = Value::Null,
             &|v| v["limits"]["later_member"] = 1.into(),
             &|v| v["bundle_parts"][0]["later_member"] = 1.into(),
+            &|v| v["clients"][0]["later_member"] = 1.into(),
             &|v| v["certs"][0]["later_member"] = 1.into(),
             &|v| {
                 let json = doc(3, &[&certs().0]).body().to_json().unwrap();
@@ -1613,6 +1677,51 @@ mod tests {
         );
         let read = SignerRecords::parse(&older, &identity().public()).unwrap();
         assert!(read.pending_distrust().is_empty());
+    }
+
+    #[test]
+    fn test_handover_records_carry_the_client_ids_of_listed_apps() {
+        // One for each listed app, ascending by App ID text; an entry for another app, a
+        // repeated one and one without a client ID's length count for nothing, for a writer and
+        // a reader alike (Dispatch wire 3.12 `clients`).
+        let (mine, other) = certs();
+        let unlisted = AppClient {
+            app_id: [1; 16],
+            client_id: "removed.example".into(),
+        };
+        let longest = "\u{1}".repeat(MAX_CLIENT_ID_LEN);
+        let given = [
+            client(&other, ""),
+            client(&other, &format!("{longest}x")),
+            client(&other, &longest),
+            unlisted,
+            client(&mine, "tasks.example"),
+            client(&mine, "another.example"),
+        ];
+        let mut expected = vec![client(&other, &longest), client(&mine, "tasks.example")];
+        expected.sort_by_key(|client| zbase32_encode(&client.app_id));
+        let r = records(Some([4; 32])).with_clients(&given);
+        assert_eq!(r.clients(), expected);
+        for backup in [false, true] {
+            let read = read_edited(backup, &|v| {
+                v["clients"] = serde_json::to_value(&given).unwrap();
+            });
+            assert_eq!(read.unwrap().clients(), expected, "{backup}");
+            // The member is always there, also with nothing to say.
+            let none = read_edited(backup, &|v| v["clients"] = Value::Array(Vec::new()));
+            let none = none.unwrap();
+            assert!(none.clients().is_empty(), "{backup}");
+            let json = none.to_json().unwrap();
+            let text = std::str::from_utf8(&json).unwrap();
+            assert!(text.contains(r#","clients":[]"#), "{backup}");
+            let missing = read_edited(backup, &|v| {
+                v.as_object_mut().unwrap().remove("clients");
+            });
+            assert!(matches!(missing, Err(Error::Invalid(_))), "{backup}");
+        }
+        // The entry's size the bound counts (Dispatch wire 3.12).
+        let largest = serde_json::to_vec(&client(&other, &longest)).unwrap();
+        assert_eq!(largest.len(), 1_572);
     }
 
     #[test]

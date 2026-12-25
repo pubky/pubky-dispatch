@@ -42,9 +42,9 @@ pub use account::{
 pub use app_record::{AppRecord, AppRecordBody, RECORD_KIND, RecordOrder, RecordView};
 pub use app_request::{
     APP_REQUEST_KIND, AppRequest, AppRequestBody, AppRequestRefused, AppRequestStep, Approve,
-    AuthRequest, IDENTITY_PATH, MAX_CAPS, MAX_GRANT_PATH, PathAccess, SIGNER_BACKUP_PATH,
-    SignerView, app_backup_path, app_record_path, check_app_request, check_caps, check_grant_path,
-    path_covers,
+    AuthRequest, IDENTITY_PATH, MAX_CAPS, MAX_CLIENT_ID_LEN, MAX_GRANT_PATH, PathAccess,
+    SIGNER_BACKUP_PATH, SignerView, app_backup_path, app_record_path, check_app_request,
+    check_caps, check_grant_path, path_covers,
 };
 pub use approval::{
     APPROVAL_CLAIM_TYPE, APPROVAL_KIND, Approval, ApprovalClaim, ApprovedApp, CLAIM_PARAMETER,
@@ -65,7 +65,7 @@ pub use enroll::{
 pub use export_transfer::{EXPORT_TRANSFER_KIND, ExportTransfer, ExportTransferBody};
 pub use freeze::{DiscardAnswer, FREEZE_KIND, Freeze, FreezeBody, Unfreeze, UnfreezeAt};
 pub use handover::{
-    BACKUP_KIND, DeliveryKind, HANDOVER_KIND, MAX_BUNDLE_PARTS, MAX_HANDOVER_ENVELOPES,
+    AppClient, BACKUP_KIND, DeliveryKind, HANDOVER_KIND, MAX_BUNDLE_PARTS, MAX_HANDOVER_ENVELOPES,
     RestoreStart, SignerBackup, SignerHandover, SignerRecords, TakeOver, abort_body,
     backup_handover_conflict, backup_taken_over, check_handover_copies, check_restore_copies,
     revoked_after, succeeded, take_over_body, taken_over,

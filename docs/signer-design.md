@@ -140,6 +140,7 @@ pub trait Protocol: Send + Sync {
 | certificates the newest document references (listed and `renewed`) | renewals, owed closings, hand-over and backup contents | 3.2, wire 3.12 |
 | tombstones: every App ID revoked or seen departing, kept for good | refusing approvals; `revoked_apps` in every enrollment | 12.2, wire 3.7 |
 | stored key bundle parts per app: range and certificate hash | where a rotation's catch-up starts, `bundle_parts` | wire 3.5 |
+| client ID of each listed app's newest approved request, where known | a host finds the App IDs of one client, `clients` | wire 3.12 |
 | the last backup: its signed bytes, the version it holds and its `prev` | sign once; rewriting after key bundle parts | wire 3.13 |
 | `managed_by`: another install's ID, when a newer document names it | refuse every signing call, offer take-over. Beside `taking_over`: the take-over ended without winning, and only its deletion is left (`receive_hand_over`, section 5) | 4.3, wire 3.12 |
 | settings: certificate lifetime, `record_max_age`, policy | | 3.2, 4.3 |

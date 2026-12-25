@@ -1752,6 +1752,7 @@ impl Signer {
         // The install the records came from published its versions (Dispatch wire 3.12, 3.13).
         state.ever_published = true;
         state.bundle_parts = view.bundle_parts.clone();
+        state.clients = view.clients.clone();
         state.cleanup = cleanup;
         tombstones.sort_unstable();
         tombstones.dedup();

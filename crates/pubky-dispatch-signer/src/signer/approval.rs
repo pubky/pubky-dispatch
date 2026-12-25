@@ -572,6 +572,7 @@ impl Signer {
         let mut state = self.state.clone();
         state.signed_through = doc.version();
         state.certs.push(cert.signed().clone());
+        state.note_client(cert.app_id(), &body.client_id);
         state.claims.retain(|held| held.request != pending.request);
         state.claims.push(pending);
         self.commit(state, Some(flow)).await?;

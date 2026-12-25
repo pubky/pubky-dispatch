@@ -426,6 +426,38 @@ async fn test_hand_over_target_expired_by_the_dispatchs_time_is_refused() {
 }
 
 #[tokio::test]
+async fn test_take_over_keeps_the_client_ids() {
+    // The hand-over carries the client ID each listed app was approved with, and the new
+    // signer's own backup carries them on (Dispatch wire 3.12, 3.13).
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let other = App::with_keys(
+        AppKeys::from_secrets([5; 32], [6; 32]),
+        &["notes"],
+        None,
+        [10; 32],
+    );
+    let other = other.as_client("tasks.example", [10; 32]);
+    world.approve(&mut s.old, &other).await;
+    s.hand_over().await.unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let new = receive(world.env(store), &s.target, empty_vault())
+        .await
+        .unwrap();
+    let apps = new.apps().unwrap();
+    let shown: Vec<Option<&str>> = apps.iter().map(|app| app.client_id.as_deref()).collect();
+    assert_eq!(shown, [Some("app.example"), Some("tasks.example")]);
+    let mut backed_up: Vec<String> = world
+        .backup()
+        .clients()
+        .iter()
+        .map(|client| client.client_id.clone())
+        .collect();
+    backed_up.sort_unstable();
+    assert_eq!(backed_up, ["app.example", "tasks.example"]);
+}
+
+#[tokio::test]
 async fn test_take_over_lost_to_an_abort_deletes_what_was_received() {
     // The new signer signed its first delivery, but couldn't send it; the abort won first. Its
     // retry is answered with the abort, a verified copy past it: the take-over is cancelled.

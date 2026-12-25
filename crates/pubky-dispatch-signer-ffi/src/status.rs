@@ -29,6 +29,11 @@ pub struct AppSummaryView {
     /// The listed certificate, if this install holds it: `None` for a removed app, and for a
     /// listed one in a version adopted from another install (Dispatch spec 3.2).
     pub cert: Option<AppCertView>,
+    /// The client ID of the newest auth request the app was approved with (Dispatch wire 3.12).
+    /// The apps of one client are all those with the same one. `None` for a removed app, and for
+    /// a listed one whose client ID this install doesn't hold, as after a recovery with nothing
+    /// but the identity key: not known, never another client's.
+    pub client_id: Option<String>,
     /// Whether a renewal of the app is open: an earlier certificate of it is in `renewed`
     /// with no `until` yet, and still counts. Once `until` is set, the earlier certificate
     /// counts only for messages accepted more than 5 minutes before it (Dispatch wire 3.3,
@@ -57,6 +62,7 @@ impl From<AppSummary> for AppSummaryView {
             standing: app.standing.into(),
             listed_cert: app.listed_cert.map(Vec::from),
             cert: app.cert.map(Into::into),
+            client_id: app.client_id,
             renewal_open: app.renewal_open,
             protocols: app.protocols,
             unowned_scopes: app.unowned_scopes,
@@ -781,6 +787,7 @@ mod tests {
                 ];
                 let view = AppSummaryView::from(app.clone());
                 assert_eq!(view.app_id, app_id);
+                assert_eq!(view.client_id.as_deref(), Some("app.example"));
                 assert_eq!(
                     view.standing,
                     AppStandingView::Revoking { at_dispatch: true }
@@ -813,12 +820,14 @@ mod tests {
 
                 app.standing = AppStanding::Listed;
                 app.cert = None;
+                app.client_id = None;
                 app.protocols = None;
                 app.unowned_scopes = None;
                 let missing = AppSummaryView::from(app.clone());
                 assert_eq!(missing.standing, AppStandingView::Listed);
                 assert_eq!(missing.listed_cert, Some(hash));
                 assert!(missing.cert.is_none());
+                assert_eq!(missing.client_id, None);
                 assert!(missing.protocols.is_none());
                 assert!(missing.unowned_scopes.is_none());
 
