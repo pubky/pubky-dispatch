@@ -310,8 +310,12 @@ mod tests {
         let body = ProofBody::new(stub, b64(&[6; 32]), &state);
         let proof = TransitionProof::sign(&key, &[4; 32], body).unwrap();
 
-        let claim = b64(&[5; 32]);
-        let mut evidence = evidence(&[("other", true, 400_000), (claim.as_str(), true, 700_000)]);
+        // The claim of the view fills its page, so nothing else goes there by its size alone.
+        let (other, claim) = (b64(&[6; 32]), b64(&[5; 32]));
+        let mut evidence = evidence(&[
+            (other.as_str(), true, 400_000),
+            (claim.as_str(), true, 790_000),
+        ]);
         evidence.proof(proof.signed().clone());
         let pages = pages(evidence, None);
         assert_eq!(numbers(&pages), [[0], [1]]);

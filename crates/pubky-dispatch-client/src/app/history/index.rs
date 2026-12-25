@@ -19,15 +19,14 @@ use pubky_dispatch_core::shared::ApplicationRef;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use super::super::feed::received_order;
 use super::super::records::{LIST_DUE, ListDue, store_corrupt, uncertain_write};
 use super::super::state::{Tx, decode};
 use super::super::uploaded::record_reread_key;
 use super::super::{
     App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, Unopened,
 };
-use super::absences::later;
 use super::files::Unusable;
+use super::moving::NOTE_PREFIX;
 use super::{Moved, Place};
 
 /// `hist/<K>`: the root of the history whose record is `K`, and after which loss there was none.
@@ -35,11 +34,11 @@ const INDEX_PREFIX: &str = "hist/";
 /// `histp/<K>/<page>`: an index page the app opened, by its name.
 const PAGE_PREFIX: &str = "histp/";
 
-/// What a restore in place leaves of every index: the device has opened these files, and no
-/// backup knows of them.
-pub(in crate::app) const KEPT_IN_PLACE: [&str; 2] = [INDEX_PREFIX, PAGE_PREFIX];
+/// What a restore in place leaves of every history: what the device has opened of the index, and
+/// what it wrote for a move. No backup knows of either.
+pub(in crate::app) const KEPT_IN_PLACE: [&str; 3] = [INDEX_PREFIX, PAGE_PREFIX, NOTE_PREFIX];
 
-/// Remove what the app keeps of every index (Dispatch spec 12.3).
+/// Remove what the app keeps of every history (Dispatch spec 12.3).
 pub(in crate::app) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
     tx.delete_prefixes(&KEPT_IN_PLACE)
 }
@@ -125,14 +124,26 @@ impl Standing {
 /// A current index as the device has it.
 pub(super) struct KeptIndex {
     /// The name of its root.
-    name: [u8; 32],
+    pub(super) name: [u8; 32],
     /// The root, with the latest [`IndexRow::lost_before`].
-    root: IndexRoot,
+    pub(super) root: IndexRoot,
     /// The names of the index's files, then of those of earlier roots that it doesn't name.
     files: Vec<[u8; 32]>,
-    /// The first bytes of each record's key, with the place in `files` of a file that lists it,
-    /// in this order: finding a record doesn't go through all of them.
-    keys: Vec<([u8; KEY_PREFIX_LEN], usize)>,
+    /// How many of `files` are the index's own.
+    own: usize,
+    /// Which file lists which record, in this order: finding a record doesn't go through all of
+    /// them.
+    keys: Vec<ListedKey>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct ListedKey {
+    /// The first bytes of the record's key.
+    prefix: [u8; KEY_PREFIX_LEN],
+    /// The place of the file in [`KeptIndex::files`].
+    file: usize,
+    /// Whether only an earlier root lists the record there.
+    earlier: bool,
 }
 
 impl KeptIndex {
@@ -144,29 +155,66 @@ impl KeptIndex {
         lost_before: Option<u64>,
     ) -> Self {
         let mut files = Vec::new();
+        let mut places = BTreeMap::new();
         let mut keys = Vec::new();
-        for file in unite(index.files().chain(others)) {
-            keys.extend(file.keys().iter().map(|key| (*key, files.len())));
-            files.push(file.name);
+        let mut take = |listed: &ListedFile, earlier| {
+            let file = *places.entry(listed.name).or_insert_with(|| {
+                files.push(listed.name);
+                files.len() - 1
+            });
+            keys.extend(listed.keys().iter().map(|prefix| ListedKey {
+                prefix: *prefix,
+                file,
+                earlier,
+            }));
+            file + 1
+        };
+        let own = index.files().map(|file| take(file, false)).max();
+        for file in others {
+            take(file, true);
         }
         keys.sort_unstable();
-        keys.dedup();
+        keys.dedup_by_key(|key| (key.prefix, key.file));
         Self {
             name,
             root: index.root().clone().with_lost_before(lost_before),
             files,
+            own: own.unwrap_or_default(),
             keys,
         }
     }
 
+    /// Whether the index the history record names has the history file.
+    pub(super) fn has_file(&self, file: &[u8; 32]) -> bool {
+        self.files.iter().take(self.own).any(|own| own == file)
+    }
+
+    /// Whether the index the history record names lists the record at `key` in `file`.
+    pub(super) fn lists(&self, file: &[u8; 32], key: &[u8; 32]) -> bool {
+        self.listed_in(key).contains(file)
+    }
+
+    /// The files the index the history record names lists the record at `key` in, where every app
+    /// finds it.
+    pub(super) fn listed_in(&self, key: &[u8; 32]) -> Vec<[u8; 32]> {
+        let own = self.listed(key).filter(|listed| !listed.earlier);
+        let files = own.filter_map(|listed| self.files.get(listed.file));
+        files.copied().collect()
+    }
+
     /// The names of the files that may hold the record at `key`, the index's own first.
     pub(super) fn files_of(&self, key: &[u8; 32]) -> Vec<[u8; 32]> {
-        let prefix = key_prefix(key);
-        let first = self.keys.partition_point(|(key, _)| *key < prefix);
-        let listed = self.keys.iter().skip(first);
-        let listed = listed.take_while(|(key, _)| *key == prefix);
-        let files = listed.filter_map(|(_, file)| self.files.get(*file));
+        let files = self
+            .listed(key)
+            .filter_map(|listed| self.files.get(listed.file));
         files.copied().collect()
+    }
+
+    fn listed(&self, key: &[u8; 32]) -> impl Iterator<Item = &ListedKey> {
+        let prefix = key_prefix(key);
+        let first = self.keys.partition_point(|listed| listed.prefix < prefix);
+        let listed = self.keys.iter().skip(first);
+        listed.take_while(move |listed| listed.prefix == prefix)
     }
 }
 
@@ -201,10 +249,19 @@ impl OpenIndexes {
     }
 }
 
-/// The histories, by their record's key, whose index the Homeserver answered for and didn't give
-/// this app. In memory only, so a restart asks again.
+/// What the Homeserver answered for and didn't give this app, by the history record's key. In
+/// memory only, so a restart asks again.
 #[derive(Clone, Debug, Default)]
-pub(in crate::app) struct WithheldIndexes(BTreeMap<[u8; 32], Withheld>);
+pub(in crate::app) struct WithheldIndexes {
+    /// The histories whose index it didn't give.
+    indexes: BTreeMap<[u8; 32], Withheld>,
+    /// The histories in whose folder it refused the app something. The app writes and removes
+    /// nothing there while that lasts.
+    refused: BTreeMap<[u8; 32], Unusable>,
+    /// The files the app noted and can't read yet, by their names instead. It writes no other for
+    /// their history while that lasts.
+    closed_notes: BTreeMap<[u8; 32], Unusable>,
+}
 
 /// An answer without the index. Background work doesn't ask the same again: nothing else would
 /// come of it.
@@ -212,16 +269,41 @@ pub(in crate::app) struct WithheldIndexes(BTreeMap<[u8; 32], Withheld>);
 struct Withheld {
     /// What was asked for.
     wants: Wants,
-    /// Why nothing came of it: `closed` is `None` also where this app can't join the roots.
+    /// Why nothing came of it: `closed` is `None` also where a root or a page is lost there, or
+    /// where this app can't join the roots.
     answer: Unusable,
+    rests: Rests,
+}
+
+/// Which runs have nothing to do for a history after an answer without its index, until something
+/// else is wanted or the answer lasts no more ([`Unusable::lasts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rests {
+    /// Those that move no record. One that does goes on without the part of the index that is
+    /// lost.
+    Reading,
+    /// All but one whose records fill a history file: nothing is left of the index, and that file
+    /// begins another one.
+    UntilAFile,
+    /// All.
+    All,
 }
 
 impl WithheldIndexes {
     /// The answer to what `place` wants now, while it is one.
     fn get(&self, state: &AppState, place: &Place, wants: &Wants) -> Option<&Withheld> {
-        let withheld = self.0.get(&place.key);
+        let withheld = self.indexes.get(&place.key);
         withheld.filter(|held| held.wants == *wants && held.answer.lasts(state, place))
     }
+}
+
+/// What a run asks for at a history: what is `missing` to say where its records are, or, where
+/// that is nothing as there is no history record, every root, before the first records move.
+fn asked_for(state: &AppState, missing: Option<&Wants>) -> Wants {
+    missing.cloned().unwrap_or_else(|| Wants::Every {
+        over: None,
+        lost: state.own_doc.body().recovery_from,
+    })
 }
 
 impl std::fmt::Debug for OpenIndexes {
@@ -239,7 +321,7 @@ pub(super) fn pointer(record: &SharedRecord) -> Option<HistoryPointer> {
 
 /// Whether what the app holds of the history record is the Dispatch's one current write of it,
 /// and nothing puts it in doubt.
-fn is_trusted(record: &SharedRecord) -> bool {
+pub(super) fn is_trusted(record: &SharedRecord) -> bool {
     !(record.doubtful
         || record.flagged
         || record.not_taken
@@ -354,10 +436,10 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
     let lost = cx.state().own_doc.body().recovery_from;
     let unknown =
         unknown_write(cx, place)?.filter(|at| lost.is_none_or(|lost| at.generation > lost));
+    if let Some(at) = unknown {
+        return Ok(Standing::Unknown(at));
+    }
     let Some(record) = cx.record(&place.target)? else {
-        if let Some(at) = unknown {
-            return Ok(Standing::Unknown(at));
-        }
         let unsure = lost.is_some() && index_row(cx, place)?.none_after != lost;
         return Ok(if unsure || knows_an_index(cx, place)? {
             Standing::Unjoined { over: None, lost }
@@ -374,9 +456,6 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
         let over = held.map(|held| held.base_application());
         return Ok(Standing::Unjoined { over, lost });
     };
-    if let Some(at) = unknown {
-        return Ok(Standing::Unknown(at));
-    }
     let name = pointer.index;
     if let Some(open) = cx.state().open_indexes.get(&place.key, &name) {
         return Ok(Standing::Whole(open));
@@ -416,43 +495,35 @@ fn unknown_write(cx: &ReceiveContext<'_>, place: &Place) -> Result<Option<FeedPo
     Ok((!is_earlier).then_some(at))
 }
 
-/// Where the app saw that the Dispatch has the record at `key` of `collection` no more, or that it
-/// has none: the later of what the app holds of it and of what a read or a listing ahead of the
-/// feed didn't find. A row of a record gone already doesn't take the later ones. Of one that the
-/// app never held, the feed up to where it was read says so. `None` for a record the Dispatch has
-/// as far as the app knows, which a listing of its collection showed.
-pub(super) fn gone_at(
+/// Whether the history record as the app knows it, up to `known` ([`known_through`]), says of the
+/// record at `key` of `collection` whether it moved, and where to. A record that moves is deleted
+/// after the history record names its file, so the app knows of every move once `known` is as late
+/// as the last place in the feed where the Dispatch may not have had the record. No place is later
+/// than all of these:
+/// - what the feed told, as a stub there may be a delete;
+/// - for a record that isn't at the Dispatch, where the app saw that last: in what it holds of it,
+///   or by a read or a listing ahead of the feed that didn't find it;
+/// - for one that is, the write that its current one goes over.
+pub(super) fn covers(
     cx: &ReceiveContext<'_>,
+    known: Option<FeedPosition>,
     collection: &str,
     key: &[u8; 32],
-) -> Result<Option<FeedPosition>, AppError> {
-    let absent = cx.found_absent(collection, key);
-    let Some(held) = cx.held(key, None)? else {
-        let told = cx.told_of(collection)?;
-        return Ok(Some(
-            absent.map_or(told, |absent| later(cx.state(), absent, told)),
-        ));
+) -> Result<bool, AppError> {
+    let away = match cx.held(key, None)? {
+        Some(held) if held.gone_at().is_none() => [Some(held.written_over()), None],
+        held => [
+            held.map(|held| held.observed()),
+            cx.found_absent(collection, key),
+        ],
     };
-    let gone = held.gone_at();
-    Ok(gone.map(|gone| absent.map_or(gone, |absent| later(cx.state(), absent, gone))))
-}
-
-/// Whether the history record as the app knows it, up to `known` ([`known_through`]), says of a
-/// record found gone at `gone` where it went: found gone later, it may have moved in between, to
-/// a file that only a later index names.
-pub(super) fn covers(
-    state: &AppState,
-    known: Option<FeedPosition>,
-    gone: Option<FeedPosition>,
-) -> bool {
-    gone.is_none_or(|gone| {
-        known.is_some_and(|known| {
-            matches!(
-                received_order(state, gone, known),
-                Some(Ordering::Less | Ordering::Equal)
-            )
+    let told = cx.told_of(collection)?;
+    Ok(known.is_some_and(|known| {
+        away.into_iter().flatten().chain([told]).all(|at| {
+            let order = cx.received_order(at, known);
+            matches!(order, Some(Ordering::Less | Ordering::Equal))
         })
-    })
+    }))
 }
 
 /// What the index on the device says of a record.
@@ -500,7 +571,6 @@ impl<'a> Judge<'a> {
         collection: &str,
         key: &[u8; 32],
     ) -> Result<bool, AppError> {
-        let gone = gone_at(self.cx, collection, key)?;
         let (standing, known) = self.history(place)?;
         let known = *known;
         let telling = matches!(
@@ -508,8 +578,7 @@ impl<'a> Judge<'a> {
             Standing::None | Standing::Behind(_) | Standing::Whole(_)
         );
         let is_unknown = matches!(standing, Standing::Unknown(_));
-        let state = self.cx.state();
-        Ok(is_unknown || telling && known.is_some() && !covers(state, known, gone))
+        Ok(is_unknown || telling && known.is_some() && !covers(self.cx, known, collection, key)?)
     }
 
     /// The history of `place` as the app knows it, looked at once.
@@ -535,9 +604,8 @@ impl<'a> Judge<'a> {
             return Ok(Judged { moved, lost });
         };
         let state = self.cx.state();
-        let gone = gone_at(self.cx, collection, key)?;
         let known = self.history(place)?.1;
-        let is_known = covers(state, known, gone);
+        let is_known = covers(self.cx, known, collection, key)?;
         let (standing, _) = self.history(place)?;
         let moved = match standing {
             Standing::Left => Moved::CantTell { later: false },
@@ -584,8 +652,9 @@ impl App {
     ///   version, or [`SharedRecord`] has a doubt about it;
     /// - the history record the app holds may be older than what it knows of the record: it owes a
     ///   listing of its collections or another read of the history record, or a read or listing
-    ///   ahead of the feed showed that the record isn't at the Dispatch ([`App::look_up`]), or the
-    ///   feed showed a write only as a stub, and the app hasn't read on to the one in its place;
+    ///   ahead of the feed showed that the record isn't at the Dispatch ([`App::look_up`]), or that
+    ///   it is there again, or the feed showed a write only as a stub, and the app hasn't read on to
+    ///   the one in its place;
     /// - the app didn't take a write of the history record that it could check once it has more,
     ///   such as the certificate of the app that made it;
     /// - the app hasn't read the current index, as one whose certificate has no access to the
@@ -614,27 +683,62 @@ impl App {
         judge(&self.history_view(), collection, policy, key, dated_ms)
     }
 
-    /// Note that the Homeserver answered for what `place` was asked for, and that the app can't go
-    /// by it. The history record may want something else by now, and the app may have another
-    /// certificate than it asked under, of which this says nothing.
-    pub(super) fn note_withheld(&mut self, place: &Place, asked: Option<&Wants>, answer: Unusable) {
-        let Some(wants) = asked.cloned() else {
-            return;
+    /// Note that nothing came of what was `asked` for `place` ([`Standing::wants`]), and which runs
+    /// have nothing to do then. The history record may want something else by now, and the app may
+    /// have another certificate than it asked under, of which this says nothing.
+    pub(super) fn note_withheld(
+        &mut self,
+        place: &Place,
+        asked: Option<&Wants>,
+        answer: Unusable,
+        rests: Rests,
+    ) {
+        let withheld = Withheld {
+            wants: asked_for(&self.state, asked),
+            answer,
+            rests,
         };
-        let withheld = Withheld { wants, answer };
-        self.state.withheld_indexes.0.insert(place.key, withheld);
+        let indexes = &mut self.state.withheld_indexes.indexes;
+        indexes.insert(place.key, withheld);
         self.wanted_histories.answered(place);
     }
 
-    /// Whether asking for what `place` wants would bring the answer it had again.
-    pub(super) fn is_withheld(&self, place: &Place, wants: &Wants) -> bool {
+    /// The runs that have nothing to do at `place`, where asking for what it wants would bring the
+    /// answer it had again.
+    pub(super) fn withheld(&self, place: &Place, wants: Option<&Wants>) -> Option<Rests> {
+        let wants = asked_for(&self.state, wants);
         let withheld = &self.state.withheld_indexes;
-        withheld.get(&self.state, place, wants).is_some()
+        let held = withheld.get(&self.state, place, &wants)?;
+        Some(held.rests)
+    }
+
+    /// Note that the Homeserver refused the app something in the folder of `place`.
+    pub(super) fn note_refused_folder(&mut self, place: &Place, answer: Unusable) {
+        let refused = &mut self.state.withheld_indexes.refused;
+        refused.insert(place.key, answer);
+    }
+
+    /// Whether the Homeserver would refuse the app again what moving records of `place` needs.
+    pub(super) fn is_refused_folder(&self, place: &Place) -> bool {
+        let refused = self.state.withheld_indexes.refused.get(&place.key);
+        refused.is_some_and(|answer| answer.lasts(&self.state, place))
+    }
+
+    /// Note that the app can't read `file`, which it noted, yet.
+    pub(super) fn note_closed(&mut self, file: [u8; 32], answer: Unusable) {
+        let closed = &mut self.state.withheld_indexes.closed_notes;
+        closed.insert(file, answer);
+    }
+
+    /// Whether the app still can't read `file`, which it noted for `place`.
+    pub(super) fn is_note_closed(&self, place: &Place, file: &[u8; 32]) -> bool {
+        let closed = self.state.withheld_indexes.closed_notes.get(file);
+        closed.is_some_and(|answer| answer.lasts(&self.state, place))
     }
 
     /// Note that the app has what says where the records of `place` are.
     pub(super) fn note_given(&mut self, place: &Place) {
-        self.state.withheld_indexes.0.remove(&place.key);
+        self.state.withheld_indexes.indexes.remove(&place.key);
         self.wanted_histories.remove(place);
     }
 
@@ -652,6 +756,18 @@ impl App {
             &[],
         )
         .with_absences(&self.absences)
+    }
+
+    /// The newest root whose every page the device has, with its name.
+    pub(super) fn kept_root(
+        &self,
+        place: &Place,
+    ) -> Result<Option<([u8; 32], IndexRoot)>, AppError> {
+        let Some(root) = index_row(&self.history_view(), place)?.root else {
+            return Ok(None);
+        };
+        let read = IndexRoot::read(root.json.as_bytes()).map_err(|_| store_corrupt())?;
+        Ok(Some((root.name, read)))
     }
 
     /// The names of `place`'s pages the device keeps.

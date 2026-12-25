@@ -17,6 +17,8 @@ mod files;
 mod index;
 mod join;
 mod look_up;
+mod lost;
+mod moving;
 mod run;
 mod stubs;
 
@@ -25,6 +27,7 @@ pub(super) use copies::ComparedCopies;
 pub(super) use index::{KEPT_IN_PLACE, OpenIndexes, WithheldIndexes, clear_on_leave, judge};
 pub(super) use join::JoinedRoots;
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
+pub use moving::{FileFill, Finished, Movable};
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
 pub(super) use run::{SubScopes, WantedHistories};
 pub(super) use stubs::Stubs;
@@ -59,7 +62,12 @@ pub struct History {
 /// Its reads, writes and listings give [`TransportError::Refused`] only where the Homeserver says
 /// that the session's grant doesn't cover the folder (`403`): the app takes it that asking again
 /// doesn't help ([`Moved::CantTell`]). What passes is another error: a session to open again
-/// (`401`), too many requests (`429`), a full Homeserver (`507`).
+/// (`401`), too many requests (`429`), a full Homeserver (`507`). A write gives
+/// [`TransportError::TooLarge`] where the Homeserver takes no file of that size (`413`).
+///
+/// A refusal lasts until the app takes a renewed certificate or is loaded again. Where the host
+/// only opens another session, records move once the app is loaded again; until then they stay at
+/// the Dispatch.
 pub trait HistoryHomeserver: HomeserverReader + HomeserverWriter {
     /// The names of all files directly in `folder` of `identity`, each the last part of its path,
     /// from every page of the listing. A folder that isn't there is an empty list.
