@@ -542,6 +542,14 @@ impl<'a> ReceiveContext<'a> {
         self.held_cursor
     }
 
+    /// The generation of the service the app follows now, as [`super::App::cursor`]: the one
+    /// that answered what this step fetched ([`ReceiveContext::dispatch_claim`]). An entry
+    /// parked before a provider loss keeps the generation of its own position, which is the
+    /// lost service's (Dispatch spec 12.6).
+    pub fn generation(&self) -> u64 {
+        self.state.cursor.generation
+    }
+
     /// Whether the app is in reconcile mode: after a restore, or with continuity unverified
     /// (Dispatch spec 8.3, 12.4), as [`super::App::reconcile_mode`].
     pub fn reconcile_mode(&self) -> bool {
