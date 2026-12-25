@@ -3159,7 +3159,8 @@ async fn test_flush_outbox_stale_key_skip_cut_before_the_drop_is_delivered_once(
 }
 
 /// A Dispatch answering `409 stale_key` to every append: each try sends a bounded number of
-/// appends, with at most one directory read before each, and the message stays queued.
+/// appends, with at most one directory read before each, and the message stays queued. No
+/// refused envelope goes again: the next try reads the directory before it seals.
 #[tokio::test]
 async fn test_flush_outbox_stale_key_every_time_is_bounded_per_try() {
     stale_key_every_time(&json!(null)).await;
@@ -3190,10 +3191,21 @@ async fn stale_key_every_time(current: &serde_json::Value) {
     let appends = || sent("POST inbox");
     let reads = || sent("GET directory");
     let msg_id = app.queue(note_to_bob(&s, "two")).await.unwrap();
-    for _ in 0..3 {
+    for round in 0..3 {
         let (before, read_before) = (appends(), reads());
+        let asked = s.peer.routes().len();
         s.w.clock.advance_ms(60_000);
         app.flush_outbox().await.unwrap();
+        let routes = s.peer.routes().split_off(asked);
+        assert_eq!(
+            routes.first().map(String::as_str),
+            Some(if round == 0 {
+                "POST inbox"
+            } else {
+                "GET directory"
+            }),
+            "round {round}: {routes:?}"
+        );
         assert!(
             appends() - before <= 3,
             "{} appends in one try",

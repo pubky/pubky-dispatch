@@ -131,7 +131,7 @@ fn is_within(now: u64, from: u64, span: u64) -> bool {
 }
 
 /// How many times one delivery seals again after `409 stale_key` before it waits for the
-/// next flush.
+/// next flush, which reads the directory before it seals.
 const RESEALS: usize = 2;
 
 const OUT_PREFIX: &str = "out/";
@@ -4120,6 +4120,22 @@ impl App {
         error: AppError,
     ) -> Result<Tried, AppError> {
         let own = item.to == self.state.meta.identity;
+        if matches!(
+            &error,
+            AppError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::StaleKey,
+                ..
+            })
+        ) {
+            // The refusal is final for these bytes (Dispatch wire 7.6).
+            item.sealed = None;
+            self.save_item(item).await?;
+            if trying.resealed == RESEALS {
+                // What this try learnt gave no seal the service takes, so the next one starts
+                // with a read of the directory.
+                self.mark_directory_stale(&item.to).await?;
+            }
+        }
         match error {
             AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::StaleKey,
@@ -4127,8 +4143,6 @@ impl App {
                 ..
             }) if trying.resealed < RESEALS => {
                 trying.resealed = trying.resealed.saturating_add(1);
-                item.sealed = None;
-                self.save_item(item).await?;
                 let doc = match identity::held_copy(&self.reader(), &item.to).await? {
                     Some((doc, _)) if !own => doc,
                     _ => self.state.own_doc.clone(),
