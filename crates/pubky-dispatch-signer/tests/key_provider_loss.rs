@@ -22,9 +22,10 @@ use pubky_dispatch_core::records::{
 };
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
-    Alert, AlertOccurrence, AppFate, BackupFound, KeyRecoveryConfirmed, KeyRecoveryKind,
-    KeyRecoveryStop, KeyRecoverySurvey, ReceivingApp, Refusal, Signer, SignerEnv, SignerError,
-    SignerStatus, UserAction, UserConfirmed,
+    AddOutcome, Alert, AlertOccurrence, AppFate, BackupFound, IdentitySecret, KeyError,
+    KeyRecoveryConfirmed, KeyRecoveryKind, KeyRecoveryStop, KeyRecoverySurvey, ReceivingApp,
+    Refusal, SecretVault, Signer, SignerEnv, SignerError, SignerStatus, UserAction, UserConfirmed,
+    VaultError,
 };
 
 const NEW_ORIGIN: &str = "https://recovery.example";
@@ -235,7 +236,7 @@ async fn test_key_provider_loss_old_signer_mid_hand_over_at_a_dead_service() {
     let world = World::new();
     let (mut old, store) = world.enrolled().await;
     let (app, _) = joined(&world, &mut old, 41).await;
-    old.hand_over_to(app.keys.app_id_bytes(), confirmed())
+    old.hand_over_to(&asks(&app.keys), confirmed())
         .await
         .unwrap();
     assert!(matches!(old.status(), SignerStatus::HandingOver { .. }));
@@ -261,17 +262,47 @@ async fn test_key_provider_loss_old_signer_mid_hand_over_at_a_dead_service() {
     signs_at(&world, &service, &mut signer, 1).await;
 }
 
-#[tokio::test]
-async fn test_key_provider_loss_receiving_install_mid_take_over_at_a_dead_service() {
-    // The receiving install stored the take-over and the service died before its first
-    // delivery: its vault is empty. With the user's own copy of the key in the vault, the
-    // key-only declaration drops the take-over and recovers on that store.
-    let world = World::new();
+/// An empty vault that stores nothing, as while the device is locked.
+struct LockedVault;
+
+impl SecretVault for LockedVault {
+    fn load(&self) -> Result<Option<IdentitySecret>, VaultError> {
+        Ok(None)
+    }
+    fn add(&self, _: &IdentitySecret) -> Result<AddOutcome, VaultError> {
+        Err(VaultError("locked".into()))
+    }
+    fn delete(&self, _: &IdentitySecret) -> Result<(), VaultError> {
+        Err(VaultError("locked".into()))
+    }
+}
+
+fn unreachable(path: &str) -> DispatchFault {
+    DispatchFault::Unreachable {
+        path: path.into(),
+        after: 0,
+    }
+}
+
+/// The answer to an `identity.json` the service took is lost.
+fn taken_unanswered() -> DispatchFault {
+    DispatchFault::LoseAnswer {
+        path: "/identity".into(),
+    }
+}
+
+/// A take-over that `fault`, or else a vault that stores nothing, stops: the app taking over,
+/// the version handed over, and the receiving install's store.
+async fn stopped_take_over(
+    world: &World,
+    fault: Option<DispatchFault>,
+) -> (App, IdentityDoc, Arc<MemoryStore>) {
     let (mut old, _) = world.enrolled().await;
-    let (app, cert) = joined(&world, &mut old, 42).await;
-    old.hand_over_to(app.keys.app_id_bytes(), confirmed())
+    let (app, cert) = joined(world, &mut old, 42).await;
+    old.hand_over_to(&asks(&app.keys), confirmed())
         .await
         .unwrap();
+    let handed = old.identity_doc().unwrap().unwrap();
     drop(old);
     let target = ReceivingApp {
         keys: app.keys.clone(),
@@ -280,16 +311,129 @@ async fn test_key_provider_loss_receiving_install_mid_take_over_at_a_dead_servic
         service_key: world.dispatch.service_key(),
     };
     let store = Arc::new(MemoryStore::new());
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    let empty = Arc::new(Vault(Mutex::new(None)));
-    Signer::receive_hand_over(world.env(store.clone()), &target, empty)
+    if let Some(fault) = fault {
+        world.dispatch.fail_next(fault);
+    }
+    let env = world.env(store.clone());
+    Signer::receive_hand_over(env, &target, one_time_vault(), Arc::new(LockedVault))
         .await
         .unwrap_err();
+    (app, handed, store)
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_receiving_install_mid_take_over_at_a_dead_service() {
+    // The service died before the receiving install's first delivery was signed, before it was
+    // sent, or after refusing or taking it. The install's vault is empty, and its one-time key
+    // is gone. With the user's own copy of the key in the vault, the key-only declaration drops
+    // the take-over, its alerts included, and recovers on that store, above the version the
+    // take-over signed.
+    let refused = DispatchFault::Error {
+        path: "/identity".into(),
+        code: ErrorCode::BadRequest,
+        current: serde_json::Value::Null,
+    };
+    for (stopped, fault, signed, alert) in [
+        ("saved", Some(unreachable("/apps")), 0, None),
+        ("signed", Some(unreachable("/identity")), 1, None),
+        ("refused", Some(refused), 1, Some(Alert::TakeOverRefused)),
+        ("taken", Some(taken_unanswered()), 1, None),
+        ("won", None, 1, Some(Alert::KeyNotInstalled)),
+    ] {
+        let world = World::new();
+        let (app, handed, store) = stopped_take_over(&world, fault).await;
+        let opened = Signer::open(world.env(store.clone()), world.keyring())
+            .await
+            .unwrap();
+        assert_eq!(opened.status(), SignerStatus::TakingOver, "{stopped}");
+        assert_eq!(opened.alerts(), alert.as_slice(), "{stopped}");
+        drop(opened);
+
+        let identity = world.key.public();
+        let records = || {
+            store
+                .scan(&signer_namespace(&identity), b"", None, 10)
+                .unwrap()
+        };
+        let before = records();
+        let (service, router) = picked_service(&world);
+        let gone = Arc::new(OneTimeVault::default());
+        let env = env_on(&world, &store, &router);
+        assert_eq!(
+            Signer::resume_take_over(env, identity, gone, Arc::new(LockedVault))
+                .await
+                .unwrap_err(),
+            SignerError::HandoverKey(KeyError::Missing),
+            "{stopped}"
+        );
+        // Until the declaration is committed, the take-over stays as it is.
+        let shown = survey(&world, &store, &router).await.unwrap();
+        let declare = || {
+            Signer::declare_provider_loss_with_key(
+                env_on(&world, &store, &router),
+                world.keyring(),
+                KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
+            )
+        };
+        *world.homeserver.down.lock().unwrap() = true;
+        let failed = declare().await.unwrap_err();
+        assert!(matches!(failed, SignerError::Homeserver(_)), "{failed:?}");
+        *world.homeserver.down.lock().unwrap() = false;
+        assert_eq!(records(), before, "{stopped}");
+
+        let mut signer = declare().await.unwrap();
+        let doc = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(doc.version(), handed.version() + signed + 1, "{stopped}");
+        assert!(doc.listed_cert(&app.keys.app_id_bytes()).is_some());
+        assert_eq!(signer.alerts(), [], "{stopped}");
+        signs_at(&world, &service, &mut signer, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_signs_above_a_take_over_whose_state_does_not_read() {
+    // The state holds the highest version this install signed. Where it doesn't read, the
+    // take-over's delivery still shows its version, which the lost service may have taken.
+    for (stopped, fault) in [
+        ("signed", unreachable("/identity")),
+        ("taken", taken_unanswered()),
+    ] {
+        let world = World::new();
+        let (app, handed, store) = stopped_take_over(&world, Some(fault)).await;
+        let signed = world.sent_docs().pop().unwrap();
+        assert_eq!(signed.version(), handed.version() + 1, "{stopped}");
+        let records = unreadable_state(&snapshot(&world, &store));
+        replace(&world, &store, &records);
+
+        let (service, router) = picked_service(&world);
+        let mut signer = lost_with_key(&world, &store, &router, &[]).await.unwrap();
+        let doc = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(doc.version(), signed.version() + 1, "{stopped}");
+        assert!(doc.listed_cert(&app.keys.app_id_bytes()).is_some());
+        signs_at(&world, &service, &mut signer, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_over_a_take_over_that_ended() {
+    // The service lost its copy, which ended the take-over, and then died. The one-time key
+    // couldn't be deleted, so the records wait to be: the declaration replaces them.
+    let world = World::new();
+    let (app, handed, store) = stopped_take_over(&world, Some(unreachable("/apps"))).await;
+    world.dispatch.lose_identity();
+    let one_time = one_time_vault();
+    *one_time.failing_deletes.lock().unwrap() = true;
+    let env = world.env(store.clone());
+    let locked =
+        Signer::resume_take_over(env, world.key.public(), one_time, Arc::new(LockedVault)).await;
+    let locked = locked.unwrap_err();
+    assert!(matches!(locked, SignerError::HandoverKey(_)), "{locked:?}");
+
     let (service, router) = picked_service(&world);
     let mut signer = lost_with_key(&world, &store, &router, &[]).await.unwrap();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(doc.version(), handed.version() + 1);
+    assert!(doc.listed_cert(&app.keys.app_id_bytes()).is_some());
     signs_at(&world, &service, &mut signer, 1).await;
 }
 
@@ -298,7 +442,7 @@ async fn test_receiving_install_resumes_with_its_sealed_key_when_the_service_ret
     let world = World::new();
     let (mut old, _) = world.enrolled().await;
     let (app, cert) = joined(&world, &mut old, 42).await;
-    old.hand_over_to(app.keys.app_id_bytes(), confirmed())
+    old.hand_over_to(&asks(&app.keys), confirmed())
         .await
         .unwrap();
     drop(old);
@@ -314,9 +458,14 @@ async fn test_receiving_install_resumes_with_its_sealed_key_when_the_service_ret
         after: 0,
     });
     let empty = Arc::new(Vault(Mutex::new(None)));
-    Signer::receive_hand_over(world.env(store.clone()), &target, empty.clone())
-        .await
-        .unwrap_err();
+    Signer::receive_hand_over(
+        world.env(store.clone()),
+        &target,
+        one_time_vault(),
+        empty.clone(),
+    )
+    .await
+    .unwrap_err();
     let (_, router) = picked_service(&world);
     let identity = target.cert.identity();
     let remaining = || {
@@ -329,7 +478,7 @@ async fn test_receiving_install_resumes_with_its_sealed_key_when_the_service_ret
     let error = Signer::resume_take_over(
         env_on(&world, &store, &router),
         identity,
-        &target.keys,
+        one_time_vault(),
         empty.clone(),
     )
     .await
@@ -342,7 +491,7 @@ async fn test_receiving_install_resumes_with_its_sealed_key_when_the_service_ret
     ));
 
     let mut signer =
-        Signer::resume_take_over(world.env(store), identity, &target.keys, empty.clone())
+        Signer::resume_take_over(world.env(store), identity, one_time_vault(), empty.clone())
             .await
             .unwrap();
     assert_eq!(

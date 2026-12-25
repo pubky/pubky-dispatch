@@ -277,14 +277,37 @@ impl Asking {
             .map(|path| format!("{path}:rw"))
             .collect::<Vec<_>>()
             .join(",");
+        let scopes = scopes.iter().map(|scope| (*scope).to_owned()).collect();
+        Self::signed(keys, scopes, caps, secret, None)
+    }
+
+    /// The app that asks to take its identity over as the new signer, the hand-over sealed to
+    /// the one-time `handover_key` (Dispatch wire 3.9, 3.12).
+    ///
+    /// # Errors
+    ///
+    /// When the request doesn't sign.
+    pub fn for_hand_over(keys: AppKeys, handover_key: [u8; 32]) -> Result<Self, HarnessError> {
+        let caps = format!("{}:rw", app_record_path(&keys.app_id_bytes()));
+        let scopes = vec![NOTES.to_owned()];
+        Self::signed(keys, scopes, caps, [10; 32], Some(handover_key))
+    }
+
+    fn signed(
+        keys: AppKeys,
+        scopes: Vec<String>,
+        caps: String,
+        secret: [u8; 32],
+        handover_key: Option<[u8; 32]>,
+    ) -> Result<Self, HarnessError> {
         let auth = AuthRequest {
             client_id: "app.example".into(),
             client_key: [8; 32],
             caps,
             secret,
         };
-        let scopes = scopes.iter().map(|scope| (*scope).to_owned()).collect();
-        let body = AppRequestBody::new(&keys, scopes, &auth);
+        let mut body = AppRequestBody::new(&keys, scopes, &auth);
+        body.handover_key = handover_key;
         let request = AppRequest::sign(&keys, body)
             .map_err(|error| HarnessError::Setup(error.to_string()))?;
         Ok(Self {
