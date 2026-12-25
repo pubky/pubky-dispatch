@@ -1,7 +1,8 @@
 //! The index of a history: which file holds which record, in pages the root names (Dispatch
 //! wire 3.14).
 
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::document;
 use super::text::{Members, Others, bytes32, elements, string, with_others};
@@ -75,6 +76,43 @@ impl ListedFile {
     pub fn keys(&self) -> &[[u8; KEY_PREFIX_LEN]] {
         &self.keys
     }
+
+    /// Whether it lists every key that `other`, an entry of the same file, does.
+    pub fn has_keys_of(&self, other: &Self) -> bool {
+        self.keys == other.keys || other.keys.iter().all(|key| self.keys.contains(key))
+    }
+
+    /// Take the keys that `other`, an entry of the same file, lists besides. A file's records are
+    /// in the order of their keys.
+    fn take_keys(&mut self, other: &Self) {
+        if !self.has_keys_of(other) {
+            self.keys.extend(&other.keys);
+            self.keys.sort_unstable();
+            self.keys.dedup();
+        }
+    }
+}
+
+/// These entries with each file once, where it first is, with the keys of all its entries. A
+/// file's name is the hash of its bytes, so entries that differ are a writer's fault. A key that
+/// one of them lists counts all the same.
+pub fn unite<'a>(files: impl IntoIterator<Item = &'a ListedFile>) -> Vec<ListedFile> {
+    let mut united: Vec<ListedFile> = Vec::new();
+    let mut places = BTreeMap::new();
+    for file in files {
+        match places.entry(file.name) {
+            Entry::Vacant(place) => {
+                place.insert(united.len());
+                united.push(file.clone());
+            }
+            Entry::Occupied(place) => {
+                if let Some(known) = united.get_mut(*place.get()) {
+                    known.take_keys(file);
+                }
+            }
+        }
+    }
+    united
 }
 
 /// An index page (Dispatch wire 3.14): `{"v":1,"files":[{"name":"...","keys":"..."}, ...]}`.
@@ -126,15 +164,25 @@ impl IndexPage {
         Ok(page)
     }
 
-    /// Add `file`. `false`, with nothing added, when the page has no room for it: its JSON would
-    /// pass the 262,140 bytes of a sealed value (Dispatch wire 6.2).
+    /// Add `file`, or its keys where the page names it. `false`, with nothing added, when the page
+    /// has no room for it: its JSON would pass the 262,140 bytes of a sealed value (Dispatch wire
+    /// 6.2).
     fn add(&mut self, file: &ListedFile) -> Result<bool> {
-        self.files.push(file.clone());
-        let fits = self.json().len() <= MAX_JSON_LEN;
-        if !fits {
-            self.files.pop();
+        let known = self.files.iter_mut().find(|known| known.name == file.name);
+        let before = known.as_deref().cloned();
+        match known {
+            Some(known) => known.take_keys(file),
+            None => self.files.push(file.clone()),
         }
-        Ok(fits)
+        if self.json().len() <= MAX_JSON_LEN {
+            return Ok(true);
+        }
+        let known = self.files.iter_mut().find(|known| known.name == file.name);
+        match known.zip(before) {
+            Some((known, before)) => *known = before,
+            None => _ = self.files.pop(),
+        }
+        Ok(false)
     }
 
     fn check(&self) -> Result<()> {
@@ -362,9 +410,10 @@ impl Index {
     }
 
     /// The index of `index`'s files and `files`, `None` for no index yet: `index`'s last page
-    /// takes them while they fit, then new pages do. Every other page stays as it is stored. Its
-    /// root has the later of `index`'s [`IndexRoot::lost_before`] and `lost_before`. `None` when
-    /// `index` has all of this already.
+    /// takes them while they fit, then new pages do. Every other page stays as it is stored, so a
+    /// key that its entry of a file leaves out comes in one more entry of that file. Its root has
+    /// the later of `index`'s [`IndexRoot::lost_before`] and `lost_before`. `None` when `index` has
+    /// all of this already.
     ///
     /// # Errors
     ///
@@ -375,10 +424,8 @@ impl Index {
         files: impl IntoIterator<Item = &'a ListedFile>,
         lost_before: Option<u64>,
     ) -> Result<Option<IndexUpdate>> {
-        let mut named: BTreeSet<_> = index
-            .into_iter()
-            .flat_map(|index| index.files().map(|file| file.name))
-            .collect();
+        let named = unite(index.into_iter().flat_map(Self::files));
+        let named: BTreeMap<_, _> = named.iter().map(|file| (file.name, file)).collect();
         let mut kept = index.map_or_else(Vec::new, |index| index.root.pages.clone());
         // The page being filled, and its name while it is as stored.
         let mut stored = kept.pop();
@@ -386,17 +433,20 @@ impl Index {
             .and_then(|index| index.pages.last().cloned())
             .unwrap_or_default();
         let mut pages = Vec::new();
-        for file in files {
-            if !named.insert(file.name) {
-                continue;
+        for mut file in unite(files) {
+            if let Some(known) = named.get(&file.name) {
+                file.keys.retain(|key| !known.keys.contains(key));
+                if file.keys.is_empty() {
+                    continue;
+                }
             }
-            if !page.add(file)? {
+            if !page.add(&file)? {
                 match stored {
                     Some(name) => kept.push(name),
                     None => pages.push(page),
                 }
                 page = IndexPage::default();
-                if !page.add(file)? {
+                if !page.add(&file)? {
                     return invalid(
                         "Dispatch wire 3.14: a file names more records than a page holds",
                     );

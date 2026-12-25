@@ -2119,7 +2119,8 @@ impl App {
                     read.tx.pending_local(),
                     read.tx.pending_writes(),
                 )
-                .on_page(read.held_cursor.filter(|_| entry.stored.is_none()));
+                .on_page(read.held_cursor)
+                .told(&self.told);
                 let outcome = protocol.receive(&message, &mut cx);
                 (outcome, cx.into_writes())
             };

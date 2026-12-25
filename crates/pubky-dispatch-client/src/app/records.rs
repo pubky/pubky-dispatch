@@ -966,6 +966,27 @@ impl HeldRecord {
         }
     }
 
+    /// Which write the next one goes over ([`HeldRecord::base_write`]).
+    pub(super) fn base_application(&self) -> ApplicationRef {
+        self.base_write().1
+    }
+
+    /// Where the app saw the record as it holds it.
+    pub(super) fn observed(&self) -> FeedPosition {
+        self.observed
+    }
+
+    /// Where the app saw that the Dispatch holds the record no more: its delete, one the app can't
+    /// open yet included, or an answer without it. `None` while it holds the record as far as the
+    /// app knows.
+    pub(super) fn gone_at(&self) -> Option<FeedPosition> {
+        let deleted = match &self.follow {
+            Some(followed) => followed.deleted,
+            None => !self.holds_copy(),
+        };
+        (self.gone || deleted).then_some(self.observed)
+    }
+
     /// Reconcile the next write's base with a covering observation (Dispatch spec 10.3).
     /// The held operation, its content and the protocol's seen mark stay separate.
     fn reconcile_base(&mut self, at: FeedPosition, current: Option<(FollowedWrite, Option<u64>)>) {
@@ -2121,6 +2142,21 @@ impl App {
         tx.delete(&seen_key(&key))
     }
 
+    /// Let the copy kept over a delete go ([`SharedRecord::deleted`]): from now on the app is as
+    /// one that joined after the record moved (Dispatch spec 10.4).
+    pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
+        let key = copy.key;
+        let collection = Collection::new(&copy.collection, copy.policy.clone());
+        let mut tx = self.tx()?;
+        self.end_record_lifetime(key, &collection, copy.version, &mut tx)?;
+        self.set_care(&key, &copy.collection, false, &mut tx)
+            .await?;
+        let index = collection_prefix(&self.collection_id(&copy.collection));
+        tx.delete(&format!("{index}{}", b64(&key)))?;
+        tx.delete(&record_key_of(&key))?;
+        self.commit(tx).await
+    }
+
     // ---------------------------------------------------------------------------------
     // Reads from the Dispatch
 
@@ -3189,15 +3225,28 @@ impl App {
         Ok(())
     }
 
-    /// The collections of protocol `name` the app's certificate reads.
+    /// The collections of protocol `name` the app's certificate reads, in the order to list
+    /// them.
     fn readable_collections(&self, name: &str) -> Vec<Collection> {
-        self.protocols
+        let collections = self
+            .protocols
             .get(name)
             .map(|protocol| protocol.collections())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        self.to_list(collections)
+    }
+
+    /// Those of `collections` the app's certificate reads, the history records last: one listed
+    /// before the records of its history could be from before a move that took a record out of
+    /// their listing (Dispatch spec 10.4).
+    fn to_list(&self, collections: Vec<Collection>) -> Vec<Collection> {
+        let histories = self.protocols.history_collections();
+        let mut readable: Vec<_> = collections
             .into_iter()
             .filter(|c| c.readable_by(&self.state.cert))
-            .collect()
+            .collect();
+        readable.sort_by_key(|c| histories.contains(&c.name));
+        readable
     }
 
     /// The calls kept for protocols (`owed/`), in feed order, each with the protocols it
@@ -3249,10 +3298,7 @@ impl App {
         let mut progress = self.owed_listing_progress().await?;
         let registered = self.protocols.collections();
         let has_collections = !registered.is_empty();
-        let collections: Vec<Collection> = registered
-            .into_iter()
-            .filter(|c| c.readable_by(&self.state.cert))
-            .collect();
+        let collections = self.to_list(registered);
         let before = *pages;
         for collection in &collections {
             let id = collection.id(&self.state.meta.identity, &self.state.naming);
@@ -4716,14 +4762,23 @@ impl App {
     }
 
     async fn kept_certs(&self, app_id: &[u8; 16]) -> Result<Vec<AppCert>, AppError> {
-        let prefix = format!(
+        self.certs_under(&format!(
             "{CERT_PREFIX}{}/",
             pubky_dispatch_core::enc::zbase32_encode(app_id)
-        );
+        ))
+        .await
+    }
+
+    /// The certificates of every own app whose records the app checked.
+    pub(super) async fn own_certs(&self) -> Result<Vec<AppCert>, AppError> {
+        self.certs_under(CERT_PREFIX).await
+    }
+
+    async fn certs_under(&self, prefix: &str) -> Result<Vec<AppCert>, AppError> {
         let identity = self.state.meta.identity;
         Ok(self
             .reader()
-            .scan::<SignedDoc>(&prefix)
+            .scan::<SignedDoc>(prefix)
             .await?
             .into_iter()
             .filter_map(|(_, signed)| AppCert::verify(&signed, &identity).ok())
@@ -5538,6 +5593,9 @@ impl App {
         Some(held.map_or(now, |held| held.max(now)))
     }
 
+    /// Whether an answer at `at` that leaves out the record `held` says anything of it: it isn't
+    /// older than what the app knows of the record, and the certificate has the record's read
+    /// scope. The service leaves out what the app may not read (Dispatch wire 7.4.9).
     fn covers_record_base(&self, held: &HeldRecord, at: FeedPosition) -> bool {
         let (_, selected, _) = held.base_write();
         at.generation == self.state.meta.generation
@@ -5603,14 +5661,11 @@ impl App {
             can_report_absence && held.as_ref().is_none_or(|h| self.covers_record_base(h, at));
         if let Some(mut held) = held.filter(|_| current) {
             self.check_absent(&held, at.generation).await?;
-            // One whose read scope the certificate no longer holds is left out of a listing
-            // too (Dispatch wire 7.4.9): that says nothing of it.
-            // Of a copy kept already it says nothing new either: a listing leaves a deleted
-            // record out whether the service still has the delete or not, and the app may know
-            // the version that its next write goes over.
+            // Of a copy kept already this says nothing new: a listing leaves a deleted record
+            // out whether the service still has the delete or not, and the app may know the
+            // version that its next write goes over.
             let moved = held.holds_copy()
                 && self.protocols.has_history(&held.collection, &held.policy)
-                && self.state.cert.holds_scope(&held.policy.read_scope)
                 && !held.kept_over_delete(&self.protocols);
             if (from == MissingFrom::Key || moved) && (!held.gone || held.observed != at) {
                 if moved {
@@ -6589,7 +6644,7 @@ pub(super) fn check_record_address(
     None
 }
 
-fn store_corrupt() -> AppError {
+pub(super) fn store_corrupt() -> AppError {
     AppError::Store(crate::error::StoreError::Corrupt)
 }
 

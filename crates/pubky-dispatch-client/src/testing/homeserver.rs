@@ -7,7 +7,7 @@ use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc};
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::ScriptError;
-use crate::app::{HomeserverReader, HomeserverWriter};
+use crate::app::{HistoryHomeserver, HomeserverReader, HomeserverWriter};
 use crate::clock::TestClock;
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
@@ -30,11 +30,15 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct TestHomeserver {
     files: Mutex<Files>,
     down: Mutex<bool>,
+    /// Whether every identity names another Homeserver now.
+    left: Mutex<bool>,
     reads: Mutex<HashMap<([u8; 32], String), u64>>,
     writes: Mutex<HashMap<([u8; 32], String), u64>>,
     /// How many of the next writes fail, and whether each failure is a lost answer: the
     /// file written, the writer told it failed.
     failing_writes: Mutex<(u32, bool)>,
+    /// Whether a write is answered and its file isn't there after.
+    dropping_writes: Mutex<bool>,
     slow_reads: Mutex<SlowReads>,
 }
 
@@ -86,6 +90,25 @@ impl TestHomeserver {
             .unwrap_or(0)
     }
 
+    /// How many times `path` on `identity`'s Homeserver was read, reached or not.
+    pub fn reads(&self, identity: &[u8; 32], path: &str) -> u64 {
+        lock(&self.reads)
+            .get(&(*identity, path.to_owned()))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The paths of `identity`'s files below `folder`, in their order.
+    pub fn paths(&self, identity: &[u8; 32], folder: &str) -> Vec<String> {
+        let mut paths: Vec<_> = lock(&self.files)
+            .keys()
+            .filter(|(of, path)| of == identity && path.starts_with(folder))
+            .map(|(_, path)| path.clone())
+            .collect();
+        paths.sort();
+        paths
+    }
+
     /// How many times `path` on `identity`'s Homeserver was written to through
     /// [`HomeserverWriter`], reached or not.
     pub fn writes(&self, identity: &[u8; 32], path: &str) -> u64 {
@@ -101,6 +124,11 @@ impl TestHomeserver {
         *lock(&self.failing_writes) = (count, lose_answer);
     }
 
+    /// Answer each write through [`HomeserverWriter`] and keep nothing of it, or keep it again.
+    pub fn drop_writes(&self, drop: bool) {
+        *lock(&self.dropping_writes) = drop;
+    }
+
     /// Make each read from `identity`'s Homeserver take `ms` on `clock`, which it moves on
     /// before answering.
     pub fn slow_reads(&self, identity: [u8; 32], clock: Arc<TestClock>, ms: u64) {
@@ -110,6 +138,12 @@ impl TestHomeserver {
     /// Take every Homeserver down, or bring them back.
     pub fn set_down(&self, down: bool) {
         *lock(&self.down) = down;
+    }
+
+    /// Let every identity name another Homeserver, or this one again. What was opened here goes
+    /// on answering.
+    pub fn set_left(&self, left: bool) {
+        *lock(&self.left) = left;
     }
 }
 
@@ -180,10 +214,42 @@ impl HomeserverWriter for TestHomeserver {
                     Err(TransportError::Timeout)
                 }
                 None => {
-                    self.put(identity, &path, bytes);
+                    if !*lock(&self.dropping_writes) {
+                        self.put(identity, &path, bytes);
+                    }
                     Ok(())
                 }
             }
+        };
+        Box::pin(async move { answer })
+    }
+}
+
+impl HistoryHomeserver for TestHomeserver {
+    fn list(
+        &self,
+        identity: [u8; 32],
+        folder: String,
+    ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
+        let answer = if *lock(&self.down) {
+            Err(TransportError::Connect("down".into()))
+        } else {
+            Ok(self
+                .paths(&identity, &folder)
+                .iter()
+                .filter_map(|path| path.strip_prefix(&folder))
+                .filter(|name| !name.contains('/'))
+                .map(ToOwned::to_owned)
+                .collect())
+        };
+        Box::pin(async move { answer })
+    }
+
+    fn is_current(&self, _identity: [u8; 32]) -> BoxFuture<'_, Result<bool, TransportError>> {
+        let answer = if *lock(&self.down) {
+            Err(TransportError::Connect("down".into()))
+        } else {
+            Ok(!*lock(&self.left))
         };
         Box::pin(async move { answer })
     }
