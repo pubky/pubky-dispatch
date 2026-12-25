@@ -224,7 +224,8 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   blind. The stored blind lets a reader build the next write after a listing, including
   on a restored app (Dispatch wire 1.5, 6.2).
 - **A restore is one commit:** the namespace cleared (in place, all of it but the delivery
-  state, "A restore decides on each message" below), the app's restored state and each
+  state, the ends of put-back holds and what the device keeps of the histories, "A restore
+  decides on each message" below), the app's restored state and each
   registered protocol's backup layer under its `p/<name>/`, all checked before it, so a
   failure leaves none of them. A layer of a protocol not registered refuses the restore,
   and a newly registered protocol without a layer is handed none, as every protocol is
@@ -273,8 +274,12 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   message, so a record that stands costs the commit nothing and no acceptance, refusal or
   give-up is undone, by this restore or the next. It leaves `hist/`, `histp/` and `histn/`
   too (`history::KEPT_IN_PLACE`): the device opened or wrote those files, and no backup names
-  them. A fresh restore, onto an empty store or another installation's, wipes them too and
-  holds nothing of any message: the first row.
+  them. One of these rows that doesn't read as the app reads it is deleted in the same commit
+  (`history::unreadable_rows`), and the app reads the index again from the Homeserver: left
+  there, it would fail every look at its history. A restore of the backup restored last looks for
+  such rows too, so it repairs the store instead of finding nothing to do. A fresh restore, onto
+  an empty store or another installation's, wipes all of this too and holds nothing of any
+  message: the first row.
 
   | The store holds \ the backup carries | nothing | owed a first delivery | owed a re-send | refused for good |
   |---|---|---|---|---|
@@ -326,10 +331,10 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   the same way, so no later restore undoes or repeats either; an `out/`, `sent/` or `sentt/` record that doesn't read, sits under
   another message's key or disagrees with its message's outbox record is deleted; an
   `outgone/` mark whose time doesn't read is written again. A store deletes by prefix, so
-  the wipe that leaves those five prefixes is every other prefix spelled out, about 200 KiB
-  of deletes (`Tx::delete_all_but`). Every restore pays them, a fresh one deleting the five
-  as well, so a backup that passes its own check fits in place when the store adds nothing;
-  what the store adds (its holds, a restore hold per newly held message, the
+  the wipe that leaves the eight prefixes, these four, `holdend/`, `hist/`, `histp/` and
+  `histn/`, is every other prefix spelled out, about 235 KiB of deletes (`Tx::delete_all_but`).
+  Every restore pays them, a fresh one deleting the eight as well, so a backup that passes its
+  own check fits in place when the store adds nothing; what the store adds (its holds, a restore hold per newly held message, the
   `MessagesHeldAtRestore` duty events naming them, its duty events and owed
   calls) must fit the commit beside the backup (`Refusal::CarriedTooLarge`).
 - **A give-up says "undelivered" only when no request can have carried the message:** an
@@ -813,7 +818,7 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 
 | Key | Holds | Sensitive |
 |---|---|---|
-| `out/<msg_id>` | a message whose delivery is owed or was refused for good, deleted in the commit that records its acceptance or gives it up; queued alone, with the answer of the batch that carried it, or again from its stored signed plaintext (`App::queue_stored`, with a replay deadline): its signed plaintext, signed once, the envelope sealed for one try with its `apps_version` and retained content key (checked against its key commitment and exact signed plaintext before use), the invite code its tries present, if any, cleared with the undeliverable mark once a request that presented it is answered `403 not_admitted` (Dispatch spec 11), whether it still owes the reply grant, the last failure's text cut to 512 bytes at a character boundary (and left out of a record the store refuses for its size with it: a failure's text never decides whether the message stays queued), whether it is a re-send, its `envelope_sent` flag and optional `replay_until_ms` (absent on an untried message queued by this store, committed from the device clock right before the first transport append unless already set by a restore, `App::queue_stored`, or a re-send, cleared when an item with no earlier deadline is accepted in the try that first sent it with every earlier append a verified refusal (`401 stale_timestamp`, `409 stale_key`, `409 identity_needed`), and enforced on every later try; an item with `envelope_sent` set and no `replay_until_ms` is refused as corrupt), when it was refused for good, and when a delivery was first and last answered `403 not_admitted` or `403 not_current`, which of the two the last answer was (`UndeliverableReason`), with the answers counted at least 7.5 days apart; a failed one goes after the sent-message retention; an undeliverable one when a try is answered so again 30 days after that first answer and 5 answers were counted, or at the first flush 45 days after it in any case; how many tries of it ended (a try cut short counts none), and whether its recipient's servers gave no answer in the last one (`unreached`, absent when they did): those have places of their own in the next flush (`lane.rs`) | yes |
+| `out/<msg_id>` | a message whose delivery is owed or was refused for good, deleted in the commit that records its acceptance or gives it up; queued alone, with the answer of the batch that carried it, or again from its stored signed plaintext (`App::queue_stored`, with a replay deadline): its signed plaintext, signed once, the envelope sealed for one try with its `apps_version` and retained content key (checked against its key commitment and exact signed plaintext before use), the invite code its tries present, if any, cleared with the undeliverable mark once a request that presented it is answered `403 not_admitted` (Dispatch spec 11), whether it still owes the reply grant, the last failure's text cut to 512 bytes at a character boundary (and left out of a record the store refuses for its size with it: a failure's text never decides whether the message stays queued), whether it is a re-send, its `envelope_sent` flag and optional `replay_until_ms` (absent on an untried message queued by this store, committed from the device clock right before the first transport append unless already set by a restore, `App::queue_stored`, or a re-send, cleared when an item with no earlier deadline is accepted in the try that first sent it with every earlier append a verified refusal (`401 stale_timestamp`, `409 stale_key`, `409 identity_needed`), and enforced on every later try; an item with `envelope_sent` set and no `replay_until_ms` is refused as corrupt), when it was refused for good, and when a delivery was first and last refused in a way that may lift, why the last answer refused it (`UndeliverableReason`), with the answers counted at least 7.5 days apart; a failed one goes after the sent-message retention; an undeliverable one when a try is answered so again 30 days after that first answer and 5 answers were counted, or at the first flush 45 days after it in any case; how many tries of it ended (a try cut short counts none), and whether its recipient's servers gave no answer in the last one (`unreached`, absent when they did): those have places of their own in the next flush (`lane.rs`) | yes |
 | `sent/<msg_id>` | a message the recipient's inbox accepted, written in the commit that records the acceptance and deletes `out/<msg_id>`, kept 30 days from its first acceptance for re-sends, with the replay deadline of the outbox item it came from unless an item with no earlier deadline was accepted in the try that first sent it with every earlier append a verified refusal (`401 stale_timestamp`, `409 stale_key`, `409 identity_needed`), the earliest of those it was accepted from: a re-send queued from it goes only by that deadline, and is given up past it | yes |
 | `outgone/<msg_id>` | a message whose delivery the app gave up, in the commit that gives it up and keeps its give-up duty event, or that a restore left out: `App::queue_stored` and both explicit and provider-loss re-sends refuse it (`WontDeliver::GivenUp` for the public re-send) until the time it holds, 30 days on, and while an outbox item or sent copy still holds its plaintext; removed when pruning after that time once both copies are gone. | |
 | `outhold/<pubky>` | a counterparty whose messages the host holds (`App::hold_queued`), until `App::release_queued`: no delivery of a message to it is tried, a first one or a re-send, those a kept batch puts in the outbox once it settles included; a held message's replay deadline still runs. Carried by a backup; a restore in place also keeps the store's own; deleted on a leave. `App::withdraw_queued` gives those messages up instead, with `outgone/` marks, removing every retained queued copy and its delivery index in the same commit | |
@@ -871,7 +876,8 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 Deleting the keys on a leave also removes `clpage/`, `clwrite/`, `hist/`, `histp/`, `histn/`, `rec/`, `recc/`, `rcare/`, `hw/`, `recname/`, `out/`, `sent/`,
 `sentt/`, `invite/`, `opq/` and `opqm/`, and the ends of kept batches and their indexes (`kb/`,
 `kbt/`, `kbm/`, `kba/`): a left app flushes no outbox, so nothing would prune them after. A restore replaces the namespace, these keys included, but
-for the `out/` records and `hw/` marks its backup carries, and sets `list_due`. `rec/`, `clent/` and `claim/` hold the evidence of the shared state that
+for the `out/` records and `hw/` marks its backup carries, and sets `list_due`. In place it leaves `out/`,
+`sent/`, `sentt/`, `hist/`, `histp/` and `histn/` as they are, but for the rows of them that don't read. `rec/`, `clent/` and `claim/` hold the evidence of the shared state that
 uploads carry (`App::shared_evidence`).
 
 ## What the app owes its protocol: restores and provider changes

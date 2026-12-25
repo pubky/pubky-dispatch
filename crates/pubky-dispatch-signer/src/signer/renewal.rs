@@ -294,6 +294,9 @@ impl Signer {
         drop(key);
         let mut state = self.state.clone();
         state.certs.push(new.signed().clone());
+        if let Some(answering) = answering {
+            state.note_client(app_id, &answering.auth.client_id);
+        }
         if let Some(claim) = claim {
             state.claims.retain(|held| held.request != claim.request);
             state.claims.push(claim);

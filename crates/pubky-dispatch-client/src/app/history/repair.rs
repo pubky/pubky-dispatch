@@ -1,0 +1,34 @@
+//! The rows of a history that a restore in place can't leave as they are (Dispatch spec 12.4).
+
+use super::super::AppError;
+use super::super::state::Reader;
+use super::index::{INDEX_PREFIX, PAGE_PREFIX, is_index_row, is_page_row};
+use super::moving::{NOTE_PREFIX, is_note_row};
+
+/// Whether a row reads, by its key after the prefix and its value.
+type Reads = fn(&str, &[u8]) -> bool;
+
+/// The keys of those rows a restore in place leaves of every history ([`super::KEPT_IN_PLACE`])
+/// that don't read as the app reads them. One of them fails every look at its history and every
+/// step of moving records. The restore deletes them, and the app reads the index again from the
+/// Homeserver.
+///
+/// What such a row alone knew is lost with it. Where it named a file that no root at the
+/// Homeserver names, or was the last sign that records had moved after the Dispatch and the
+/// Homeserver lost the others, the app takes those records for ones that never moved.
+pub(in crate::app) async fn unreadable_rows(reader: &Reader) -> Result<Vec<String>, AppError> {
+    let kinds: [(&str, Reads); 3] = [
+        (INDEX_PREFIX, is_index_row),
+        (PAGE_PREFIX, is_page_row),
+        (NOTE_PREFIX, is_note_row),
+    ];
+    let mut unreadable = Vec::new();
+    for (prefix, reads) in kinds {
+        for (rest, value) in reader.scan_raw(prefix).await? {
+            if !reads(&rest, &value) {
+                unreadable.push(format!("{prefix}{rest}"));
+            }
+        }
+    }
+    Ok(unreadable)
+}

@@ -846,6 +846,7 @@ async fn test_receive_sends_kept_batches_again_oldest_first_within_its_budget() 
 /// waits for a flush, and its recipient is asked for nothing before.
 #[tokio::test]
 async fn test_send_kept_batches_sends_no_message() {
+    use crate::app::KeptBatchesLeft;
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
     let bob = s.w.bob.public();
@@ -863,7 +864,10 @@ async fn test_send_kept_batches_sends_no_message() {
     s.w.dispatch.unfreeze(&freeze).unwrap();
     let (reads, requests) = (s.reads_of(&bob), s.router.log().len());
     for sent in [KEPT_RESENDS_PER_READ, 5] {
-        app.send_kept_batches().await.unwrap();
+        let left = app.send_kept_batches().await.unwrap();
+        let more = sent < 5;
+        assert_eq!(left == KeptBatchesLeft::More, more, "{left:?}");
+        assert_eq!(left == KeptBatchesLeft::Nothing, !more, "{left:?}");
         let all: Vec<[u8; 32]> = (10..15).map(|n| [n; 32]).collect();
         assert_eq!(allow_puts(&s.w)[granted..], all[..sent]);
         assert_eq!(app.kept_batches().await.unwrap().len(), 5 - sent);
@@ -889,7 +893,7 @@ async fn test_send_kept_batches_sends_no_message() {
 /// message, which the call doesn't look at. A stopped app sends none.
 #[tokio::test]
 async fn test_send_kept_batches_keeps_one_that_gets_no_answer() {
-    use crate::app::Refusal;
+    use crate::app::{KeptBatchesLeft, Refusal};
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
     let lost = s.lose_answers();
@@ -897,7 +901,8 @@ async fn test_send_kept_batches_keeps_one_that_gets_no_answer() {
     let mut tx = app.tx().unwrap();
     tx.put("sent/unread", &json!({})).unwrap();
     app.commit(tx).await.unwrap();
-    app.send_kept_batches().await.unwrap();
+    let left = app.send_kept_batches().await.unwrap();
+    assert_eq!(left, KeptBatchesLeft::Unsent);
     assert_eq!(app.kept_batches().await.unwrap().len(), 1);
     lost.found();
     app.raise_rollback("sample", "older copy").await.unwrap();

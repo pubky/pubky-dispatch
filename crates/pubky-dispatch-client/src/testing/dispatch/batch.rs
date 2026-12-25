@@ -425,8 +425,13 @@ impl Inner {
     }
 
     /// An own app's first call (Dispatch wire 7.2): the batch's first `app.put` naming the
-    /// caller, whose record verifies and whose signing key gives the caller's App ID.
+    /// caller, whose record verifies and whose signing key gives the caller's App ID. None from
+    /// an app an enrollment named, although a provider loss's document may list it (Dispatch
+    /// wire 3.3).
     fn first_call(&self, app: [u8; 16], signed: &[SignedDoc]) -> Result<AppCert, Fail> {
+        if self.kept_app_ids.contains(&app) {
+            return Err(not_current("the account keeps the App ID for good").into());
+        }
         let record = signed
             .iter()
             .filter_map(|doc| SignedOp::peek(doc).ok())

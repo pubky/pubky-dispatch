@@ -362,6 +362,7 @@ async fn old_signer_answering(erasure: Option<Response>) -> OldSigner {
     state.certs = serde_json::from_value(records["certs"].clone()).unwrap();
     state.bundle_parts =
         serde_json::from_value::<Vec<StoredPart>>(records["bundle_parts"].clone()).unwrap();
+    state.clients = serde_json::from_value(records["clients"].clone()).unwrap();
     state.listed_at = v3.body().apps.iter().map(|a| (a.app_id, 0)).collect();
     state.epoch_through = v3.data_epoch();
 
@@ -512,6 +513,7 @@ async fn old_signer_at(origin: &str) -> OldSigner {
             prev,
         )
         .unwrap()
+        .with_clients(&state.clients)
     };
     let plaintext = records(None).to_json().unwrap().to_vec();
     let backup = SignerBackup::seal(&key, &records(Some(v1.hash()))).unwrap();

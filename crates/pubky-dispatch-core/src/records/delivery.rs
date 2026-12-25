@@ -23,7 +23,8 @@ pub struct AccountView<'a> {
     /// where none starts in place (Dispatch wire 3.3, 3.7).
     pub enrollment_key: Option<[u8; 32]>,
     /// The App IDs the service revoked or saw depart, and those enrollments named, kept for
-    /// good.
+    /// good; at the start of a provider loss without those only enrollments named (Dispatch
+    /// wire 3.3).
     pub kept_app_ids: &'a [[u8; 16]],
     /// The kept proofs: each generation that some current record's or live claim's entry's
     /// kept proof names, with the key that verifies those proofs.
@@ -62,11 +63,11 @@ impl KeptProofs<'_> {
 pub enum GenerationChange {
     /// At a staged account: the move to this service.
     Staged,
-    /// In place, without `recovery_from` naming the ending generation: a service key
-    /// rotation. The sequence and chain continue under the new key.
+    /// In place at the next generation, with the `recovery_from` of the version held: a
+    /// service key rotation. The sequence and chain continue under the new key.
     KeyRotation,
-    /// In place, with `recovery_from` naming the ending generation: a provider loss at the
-    /// same service. The account starts afresh.
+    /// In place at any higher generation, with `recovery_from` that generation less one: a
+    /// provider loss at the same service. The account starts afresh.
     ProviderLoss,
 }
 
@@ -166,16 +167,19 @@ pub fn check_delivery(
         return Ok(Delivery::Retry);
     }
     let (held_body, held_generation) = (held.body(), held.generation());
-    // In place, the next generation naming the key an enrollment here answers (Dispatch wire
+    // In place, a later generation naming the key an enrollment here answers (Dispatch wire
     // 3.3).
-    let next_in_place = !account.staged
-        && Some(body.generation) == held_generation.checked_add(1)
+    let in_place = !account.staged
+        && body.generation > held_generation
         && body.inbox.url == account.origin
         && Some(body.inbox.service_key) == account.enrollment_key;
+    let starts_loss = body.generation > held_generation
+        && body.recovery_from.and_then(|lost| lost.checked_add(1)) == Some(body.generation);
     // A provider loss in place may follow a loss of the very versions it builds on, so its
-    // `prev` isn't compared: a higher version than the one held is enough, the identity's
-    // signature, the enrollment's key and the generation step bounding it (wire 3.3).
-    let recovers = next_in_place && body.recovery_from == Some(held_generation);
+    // `prev` isn't compared, and the generation it declares lost may be above the one held: a
+    // higher version at a higher generation is enough, the identity's signature and the
+    // enrollment's key bounding it (wire 3.3).
+    let recovers = in_place && starts_loss;
     if prev != Some(&held.hash()) && !recovers {
         return Err(DeliveryRefusal::StaleIdentity(
             "Dispatch wire 3.3: prev isn't the newest version held",
@@ -194,8 +198,6 @@ pub fn check_delivery(
             "Dispatch wire 3.3: a later version of a generation names its service key",
         ));
     }
-    let starts_loss = body.generation > held_generation
-        && body.recovery_from.and_then(|lost| lost.checked_add(1)) == Some(body.generation);
     if body.recovery_from != held_body.recovery_from && !starts_loss {
         return Err(DeliveryRefusal::BadRequest(
             "Dispatch wire 3.3: recovery_from changes only at the start of a provider loss",
@@ -205,10 +207,10 @@ pub fn check_delivery(
         None
     } else if account.staged {
         Some(GenerationChange::Staged)
-    } else if next_in_place {
-        if recovers {
-            Some(GenerationChange::ProviderLoss)
-        } else if body.inbox.service_key == held_body.inbox.service_key {
+    } else if recovers {
+        Some(GenerationChange::ProviderLoss)
+    } else if in_place && Some(body.generation) == held_generation.checked_add(1) {
+        if body.inbox.service_key == held_body.inbox.service_key {
             // Without a loss, a service key change: its key differs from the ending
             // generation's (Dispatch wire 3.3).
             return Err(DeliveryRefusal::BadRequest(
@@ -530,6 +532,57 @@ mod tests {
             check_delivery(&account(Some(&v1)), &sign(skip), Some(&v1.hash())),
             Err(DeliveryRefusal::BadRequest(_))
         ));
+    }
+
+    #[test]
+    fn test_delivery_provider_loss_in_place_at_any_higher_generation() {
+        // A provider loss in place may declare a generation lost that this service never
+        // served, whatever `prev` it names; a service key change is at the next generation
+        // exactly (Dispatch wire 3.3).
+        let held = sign(body(2));
+        let at = account(Some(&held));
+        let start = |version, generation, recovery_from| {
+            let mut start = body(version);
+            start.generation = generation;
+            start.recovery_from = recovery_from;
+            start.inbox.service_key = [9; 32];
+            start
+        };
+        for generation in [2, 3, 7] {
+            let start = sign(start(3, generation, Some(generation - 1)));
+            for prev in [None, Some([1; 32]), Some(held.hash())] {
+                assert_eq!(
+                    check_delivery(&at, &start, prev.as_ref()),
+                    Ok(Delivery::New(Some(GenerationChange::ProviderLoss))),
+                    "{generation}"
+                );
+            }
+        }
+        // Not a higher version, or not a higher generation.
+        for stale in [
+            start(2, 3, Some(2)),
+            start(1, 3, Some(2)),
+            start(3, 1, None),
+        ] {
+            assert!(matches!(
+                check_delivery(&at, &sign(stale), None),
+                Err(DeliveryRefusal::StaleIdentity(_))
+            ));
+        }
+        // `recovery_from` isn't the generation less one, or the document names another key.
+        let mut other_key = start(3, 3, Some(2));
+        other_key.inbox.service_key = [5; 32];
+        for wrong in [start(3, 3, Some(1)), start(3, 3, None), other_key] {
+            let wrong = sign(wrong);
+            assert!(matches!(
+                check_delivery(&at, &wrong, Some(&held.hash())),
+                Err(DeliveryRefusal::BadRequest(_))
+            ));
+            assert!(matches!(
+                check_delivery(&at, &wrong, None),
+                Err(DeliveryRefusal::StaleIdentity(_))
+            ));
+        }
     }
 
     #[test]

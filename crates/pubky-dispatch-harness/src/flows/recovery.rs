@@ -12,6 +12,10 @@
 //! chain. What an upload merges is in [`super::upload`].
 
 #[cfg(test)]
+mod excluded;
+#[cfg(test)]
+mod higher;
+#[cfg(test)]
 mod key_change;
 #[cfg(test)]
 mod member;

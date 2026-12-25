@@ -13,7 +13,7 @@ use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
-    AppRecord, AppRecordBody, IdentityBody, IdentityDoc, IdentityPolicy, Inbox,
+    AppRecord, AppRecordBody, IDENTITY_PATH, IdentityBody, IdentityDoc, IdentityPolicy, Inbox,
 };
 use serde_json::{Map, json};
 
@@ -37,15 +37,15 @@ mod turns;
 
 /// The requests of a first message to a contact, in the order its lane makes them: its
 /// `identity.json`, the delivery of the own one, its directory, and the message.
-const FIRST_MESSAGE: [&str; 4] = ["identity.json", "peers", "directory", "inbox"];
+pub(super) const FIRST_MESSAGE: [&str; 4] = ["identity.json", "peers", "directory", "inbox"];
 
 /// How many of them are answered before the message itself leaves.
 const APPEND: usize = 3;
 
 /// Another person with a Dispatch of their own.
-struct Contact {
-    pubky: [u8; 32],
-    dispatch: Arc<PeerDispatch>,
+pub(super) struct Contact {
+    pub(super) pubky: [u8; 32],
+    pub(super) dispatch: Arc<PeerDispatch>,
     silent: Arc<Silent>,
 }
 
@@ -155,12 +155,12 @@ impl Contact {
         }
     }
 
-    fn new(s: &Setup, name: &str) -> Self {
+    pub(super) fn new(s: &Setup, name: &str) -> Self {
         Self::at(s, name, &format!("https://{name}.example"))
     }
 
     /// Leave the requests for `part` of [`FIRST_MESSAGE`] unanswered from now on.
-    fn silence(&self, latent: &Latent, part: &'static str) {
+    pub(super) fn silence(&self, latent: &Latent, part: &'static str) {
         if part == FIRST_MESSAGE[0] {
             latent.silent.lock().unwrap().insert(self.pubky);
         }
@@ -168,7 +168,7 @@ impl Contact {
     }
 
     /// Answer everything again.
-    fn answer(&self, latent: &Latent) {
+    pub(super) fn answer(&self, latent: &Latent) {
         latent.silent.lock().unwrap().remove(&self.pubky);
         *self.silent.route.lock().unwrap() = None;
     }
@@ -214,7 +214,7 @@ async fn renew(s: &Setup, app: &mut App) {
     assert_eq!(app.cert().hash(), renewed.hash());
 }
 
-async fn latent_app(s: &Setup) -> (App, Arc<Latent>) {
+pub(super) async fn latent_app(s: &Setup) -> (App, Arc<Latent>) {
     s.join_latent(Arc::new(MemoryStore::new())).await
 }
 
@@ -631,6 +631,83 @@ async fn test_lanes_contact_that_moved_meanwhile_is_asked_at_its_new_dispatch() 
         assert!(old.dispatch.received().is_empty());
         assert_eq!(old.asked("PUT peers"), 1);
         assert_eq!(old.asked("GET directory"), answered - 1);
+    }
+}
+
+/// A Dispatch that says it doesn't host the contact has the contact's `identity.json` read
+/// again: a message for one that moved goes to the new address in the same lane.
+#[tokio::test]
+async fn test_lanes_contact_no_longer_hosted_is_looked_up_again() {
+    for (answered, part) in FIRST_MESSAGE.into_iter().enumerate().skip(1) {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let old = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[old.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &old.pubky, answered).await;
+        let gone = pubky_dispatch_core::http::not_hosted_current();
+        old.dispatch.fail_next(part, ErrorCode::NotFound, gone);
+        let new = Contact::at(&s, "carol", "https://new.example");
+        finish(&mut app, &work, ask).await;
+        assert_eq!(new.dispatch.received(), ids, "{part}");
+        assert!(old.dispatch.received().is_empty(), "{part}");
+        assert_eq!(old.dispatch.routes().len(), answered, "{part}");
+        assert!(app.outbox_delivery(&ids[0]).await.unwrap().is_none());
+    }
+}
+
+/// The `404` of a Dispatch that doesn't host the contact counts only with a read of the
+/// contact's `identity.json` after it that shows no change. At what would be the last refusal
+/// of a message, the contact is there again under the next generation, the read failed, or
+/// another message had it made just before: none of them ends the message.
+#[tokio::test]
+async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again() {
+    for case in ["next generation", "read failed", "read just before"] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let gone = || {
+            let gone = pubky_dispatch_core::http::not_hosted_current();
+            carol.dispatch.fail_next("peers", ErrorCode::NotFound, gone);
+        };
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        for _ in 1..crate::app::UNDELIVERABLE_TRIES {
+            gone();
+            assert_eq!(app.flush_outbox().await.unwrap().queued, ids, "{case}");
+            s.w.clock
+                .advance_ms(crate::app::UNDELIVERABLE_TRY_SPACING_MS);
+        }
+        if case == "read just before" {
+            let other = queue_to(&s, &mut app, &[carol.pubky]).await;
+            gone();
+            app.flush_message(&other[0]).await.unwrap();
+            assert!(app.withdraw_message("sample", &other[0]).await.unwrap());
+        }
+        app.flush_message_apart(&ids[0]).await.unwrap();
+        let answered = usize::from(case != "read just before");
+        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        gone();
+        let published = s.w.homeserver.file(carol.pubky, IDENTITY_PATH).unwrap();
+        match case {
+            "next generation" => carol.next_doc(|body| body.generation += 1),
+            "read failed" => s.w.homeserver.remove(carol.pubky, IDENTITY_PATH),
+            _ => {}
+        }
+        finish(&mut app, &work, ask).await;
+        if case == "next generation" {
+            assert_eq!(carol.dispatch.received(), ids);
+            continue;
+        }
+        let delivery = app.delivery(&ids[0]).await.unwrap();
+        assert!(
+            matches!(delivery, Some(Delivery::Queued { .. })),
+            "{case}: {delivery:?}"
+        );
+        // The next refusal counts, as the read after it shows no change.
+        s.w.homeserver.put(carol.pubky, IDENTITY_PATH, published);
+        s.w.clock.advance_ms(SENDER_REREAD_MS);
+        gone();
+        assert_eq!(app.flush_outbox().await.unwrap().undelivered, ids, "{case}");
     }
 }
 

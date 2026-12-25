@@ -21,7 +21,7 @@ type Failure = Box<dyn std::error::Error>;
 /// binding 2.2).
 const AWAY_MS: u64 = 10 * 60_000;
 
-fn confirmed() -> UserConfirmed {
+pub(super) fn confirmed() -> UserConfirmed {
     UserConfirmed::shown_and_confirmed()
 }
 
@@ -30,7 +30,10 @@ fn stopped(stop: KeyRecoveryStop) -> SignerError {
 }
 
 /// Alice's signer at [`ORIGIN`], on a store of its own, which is returned too.
-async fn set_up(world: &World, alice: &TestIdentity) -> Result<(Signer, SignerEnv), Failure> {
+pub(super) async fn set_up(
+    world: &World,
+    alice: &TestIdentity,
+) -> Result<(Signer, SignerEnv), Failure> {
     let env = world.signer_env(alice, Arc::new(MemoryStore::new()))?;
     let mut signer = Signer::create(env.clone(), world.keyring(alice)?, ORIGIN).await?;
     Box::pin(signer.resume()).await?;
@@ -40,7 +43,7 @@ async fn set_up(world: &World, alice: &TestIdentity) -> Result<(Signer, SignerEn
 
 /// `signer` signs for alice at `origin`: its version is published, and the next one is
 /// delivered there.
-async fn signs_at(
+pub(super) async fn signs_at(
     world: &World,
     alice: &TestIdentity,
     signer: &mut Signer,

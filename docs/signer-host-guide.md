@@ -245,7 +245,7 @@ Through the Kotlin and Swift bindings, with the errors of 2.5's binding note; ea
 
 | The case | How the host learns of it | What the user needs to know | What to do | What not to do |
 |---|---|---|---|---|
-| The Dispatch shows an app revoked or departed that this signer didn't ask for | `Alert::RemovedAtDispatch` (`left` true when it left by itself) | the app, and that it is gone for good | the user checks it was meant to go; `run_due` removes it in the next version | do not re-approve that App ID |
+| The Dispatch shows an app revoked or departed that this signer didn't ask for | `Alert::RemovedAtDispatch` (`left` true when it left by itself) | the app, and that it is gone for good | the user checks it was meant to go; `run_due`, or the call that declares a provider loss, removes it in the next version | do not re-approve that App ID |
 | An app that left is still listed | `apps()` shows `AppStanding::Listed` with the alert above | "leaving" | let `run_due` complete the removal | do not offer renew for it |
 | The Dispatch reported a removal time before a version that lists the app | `Alert::RemovalTimeBounded` (`reported`, `distrust_from`) | that the service's time was bounded; the service may be faulty | nothing, or declare a provider loss if it repeats | do not hide it |
 | A restored recovery's version was published without an earlier removal time the records hold | `Alert::EarlierRemovalNotPublished` (`distrust_from`, `published`) | the app, and that the public copy distrusts it only from `published`, not from `distrust_from` | purge a removed app to make room; the next version that fits carries the earlier time | do not hide it |
@@ -515,6 +515,7 @@ The [Rust signer example](../crates/pubky-dispatch-signer/examples/approve_app.r
 - [ ] Calls `Signer::apps()` and lists each `AppSummary` with its current standing.
 - [ ] Shows the standing: `AppStanding::Listed`, `AppStanding::Revoking` (with "no longer served" when `at_dispatch` is true), `AppStanding::Removed`.
 - [ ] Detail: the certificate's scopes, Dispatch permissions, `issued_at` and `expires_at`; whether a renewal is open; the protocols that own its scopes and any scope none owns; `distrust_from`; the automatic renewals no record took up; the alerts that name it (`AppSummary::alerts`).
+- [ ] Finds the App IDs of one client, such as those an earlier installation of the same app left behind, by the same `AppSummary::client_id`; `None` on a listed app means that its client isn't known here, as after a recovery without the backup, so the host treats such an app as not known and never as another client's.
 - [ ] For a listed app whose `cert` is `None` (a version adopted from another install), shows its scopes as unknown here.
 - [ ] Offers renew, reduce and revoke on a listed app only; offers `Signer::purge_removed` on a removed one; handles `Refusal::NotRemoved`.
 - [ ] Read-only while the status isn't `SignerStatus::Signing`, but for revoke on a listed app, which stays offered at `SignerStatus::Alarm` (the app is revoked at the Dispatch, its version waits for the alarm) and at `SignerStatus::Recovering` (kept for the new service with `Alert::RevocationPending`).

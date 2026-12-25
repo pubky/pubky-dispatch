@@ -2911,6 +2911,7 @@ impl Signer {
             &issued,
             limits,
             &state.bundle_parts,
+            &state.clients,
             prev,
             &picked,
         )?)

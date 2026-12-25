@@ -5027,6 +5027,14 @@ async fn test_app_call_futures_are_boxed_at_the_boundary() {
     assert!(queue <= 512, "queue: {queue} bytes");
 }
 
+/// A debug build gives each move of an app held by value a slot of its whole size in the
+/// caller's frame. A caller with several apps has hundreds of them.
+#[test]
+fn test_app_held_by_value_is_small() {
+    let app = std::mem::size_of::<App>();
+    assert!(app <= 3 * 1024, "App: {app} bytes");
+}
+
 #[tokio::test]
 async fn test_scripted_feed_visibility_by_kind_and_currency() {
     // Dispatch wire 7.5: for each kind of chain item, readers shown it in full and readers

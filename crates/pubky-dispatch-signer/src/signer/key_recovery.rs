@@ -59,9 +59,9 @@ use pubky_dispatch_client::store::OwnedStoreHandle;
 use pubky_dispatch_core::enc::{hash, lp, random_bytes, u64be};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{
-    AccountAssociation, AccountObservation, AppCert, AppRecord, CLOCK_TOLERANCE_MS, Enrollment,
-    EnrollmentAnswer, EnrollmentBody, IDENTITY_PATH, IdentityDoc, IdentityPolicy, Limits,
-    ListedApp, RemovedApp, SIGNER_BACKUP_PATH, app_record_path,
+    AccountAssociation, AccountObservation, AppCert, AppClient, AppRecord, CLOCK_TOLERANCE_MS,
+    Enrollment, EnrollmentAnswer, EnrollmentBody, IDENTITY_PATH, IdentityDoc, IdentityPolicy,
+    Limits, ListedApp, RemovedApp, SIGNER_BACKUP_PATH, app_record_path,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -352,6 +352,8 @@ struct Fates {
     /// For apps the copy removes, the earlier times picked than its `removed` entries'.
     earlier: Vec<RemovedApp>,
     certs: Vec<AppCert>,
+    /// The client IDs known of the listed apps.
+    clients: Vec<AppClient>,
     not_found: Vec<[u8; 16]>,
 }
 
@@ -401,6 +403,7 @@ impl Fates {
             certs: self.certs.clone(),
             limits,
             bundle_parts: Vec::new(),
+            clients: self.clients.clone(),
             prev: None,
             pending_distrust: self.picked.clone(),
         }
@@ -1441,6 +1444,7 @@ impl Signer {
                 .collect(),
             picked,
             certs,
+            clients: known_clients(copy, backed_up, kept),
             not_found,
         })
     }
@@ -1495,6 +1499,29 @@ impl Signer {
         }
         Ok(held)
     }
+}
+
+/// The client IDs known of the apps `copy` lists (Dispatch wire 3.12 `clients`): from the backup
+/// `backed_up`, then from the records `kept`. No copy and no service shows one, so an app that
+/// neither names has none.
+fn known_clients(
+    copy: &IdentityDoc,
+    backed_up: Option<&BackupView>,
+    kept: &SignerState,
+) -> Vec<AppClient> {
+    let mut known: Vec<AppClient> = Vec::new();
+    for client in backed_up
+        .iter()
+        .flat_map(|view| &view.clients)
+        .chain(&kept.clients)
+    {
+        if copy.listed_cert(&client.app_id).is_some()
+            && !known.iter().any(|k| k.app_id == client.app_id)
+        {
+            known.push(client.clone());
+        }
+    }
+    known
 }
 
 /// The certificate `answer` shows for the app `listed` (Dispatch wire 7.4.12 `listed_cert`),
@@ -2522,8 +2549,8 @@ fn copies_of(local: &RestoreLocal) -> Vec<IdentityDoc> {
 
 /// The records a recovery with the key alone starts from over the unusable ones `local`: the
 /// new ones `state` ([`state::fresh`]), with the versions and epochs `local` spent and, from a
-/// state that still reads, its revocations, earlier times picked, owed deletions and the
-/// certificates that verify, which bind it as this install's own records would.
+/// state that still reads, its revocations, earlier times picked, owed deletions, client IDs and
+/// the certificates that verify, which bind it as this install's own records would.
 fn fresh_records(mut state: SignerState, local: &RestoreLocal) -> SignerState {
     let identity = state.identity;
     state.signed_through = state.signed_through.max(local.signed_through.unwrap_or(0));
@@ -2537,6 +2564,7 @@ fn fresh_records(mut state: SignerState, local: &RestoreLocal) -> SignerState {
         state.revoking.clone_from(&kept.revoking);
         state.cleanup.clone_from(&kept.cleanup);
         state.earlier_distrust.clone_from(&kept.earlier_distrust);
+        state.clients.clone_from(&kept.clients);
         state.certs = kept
             .certs
             .iter()

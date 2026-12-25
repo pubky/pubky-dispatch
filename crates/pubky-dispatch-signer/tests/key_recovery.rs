@@ -480,7 +480,8 @@ async fn test_key_recovery_with_the_backup_missing_corrupt_or_rolled_back() {
 #[tokio::test]
 async fn test_key_recovery_over_unusable_records_with_no_backup() {
     // The local flow doesn't decode and the backup is gone: both confirmations together
-    // recover with the key alone, and the version the readable state spent stays spent.
+    // recover with the key alone. The version the readable state spent stays spent, and the
+    // client ID it holds for the app stays known.
     let world = World::new();
     let (mut first, memory) = world.enrolled().await;
     joined(&world, &mut first, 3).await;
@@ -509,6 +510,8 @@ async fn test_key_recovery_over_unusable_records_with_no_backup() {
     .unwrap();
     let doc = signer.identity_doc().unwrap().unwrap();
     assert!(doc.version() > spent);
+    let apps = signer.apps().unwrap();
+    assert_eq!(apps[0].client_id.as_deref(), Some("app.example"));
     signs_on(&world, &mut signer).await;
 }
 
