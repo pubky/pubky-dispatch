@@ -13,17 +13,15 @@
 
 #[path = "http_first_send.rs"]
 mod first_send;
-#[path = "http_names.rs"]
-mod names;
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
 use pubky_dispatch_core::net::{UrlUse, check_addresses, check_url};
 use reqwest::header::{HeaderName, HeaderValue};
+use tokio::sync::Semaphore;
 
-use self::names::Names;
 use super::{BoxFuture, Header, Request, Response, TimeoutClass, Transport, TransportError};
 use crate::app::TURN_MS;
 
@@ -102,11 +100,27 @@ impl reqwest::dns::Resolve for PublicOnly {
     }
 }
 
-/// The same for other people's servers, whose names are looked up on threads of their own.
-impl reqwest::dns::Resolve for Names {
+/// How many names of other people's servers are looked up at the same time: Android answers at most
+/// 256 look-ups of one app at once and fails the others, and the rest of the app needs some too.
+const NAMES_AT_ONCE: usize = 128;
+
+/// The same for other people's servers. The system's look-up can't be stopped: one that gets no
+/// answer keeps its thread for as long as the system tries, whoever still waits for it. The app's
+/// store uses the same threads, so only so many are for names.
+struct PublicPeers(Arc<Semaphore>);
+
+impl reqwest::dns::Resolve for PublicPeers {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let (names, host) = (self.clone(), name.as_str().to_owned());
-        Box::pin(async move { public(names.look_up(&host).await?) })
+        let (names, host) = (Arc::clone(&self.0), name.as_str().to_owned());
+        Box::pin(async move {
+            let one = names.acquire_owned().await?;
+            let look_up = move || {
+                let found = (host.as_str(), 0).to_socket_addrs().map(Vec::from_iter);
+                drop(one);
+                found
+            };
+            public(tokio::task::spawn_blocking(look_up).await??)
+        })
     }
 }
 
@@ -203,8 +217,8 @@ impl HttpTransport {
     /// resolver that refuses any address that isn't public, and redirects aren't followed.
     /// Proxies from the environment aren't used.
     ///
-    /// The names of other people's Dispatches are looked up on at most 128 threads of their own,
-    /// and connections there close after two seconds without use.
+    /// At most 128 names of other people's Dispatches are looked up at the same time, and
+    /// connections there close after two seconds without use.
     ///
     /// # Errors
     ///
@@ -218,7 +232,9 @@ impl HttpTransport {
         let peers = built(
             peers_builder(&config)
                 .https_only(true)
-                .dns_resolver(Arc::new(Names::of_system())),
+                .dns_resolver(Arc::new(PublicPeers(Arc::new(Semaphore::new(
+                    NAMES_AT_ONCE,
+                ))))),
         )?;
         Ok(Self {
             client,
@@ -770,23 +786,27 @@ mod tests {
         (port, closes)
     }
 
-    /// Another person's server is looked up on the threads for those, the own Dispatch isn't, and
-    /// what they find has to be public there too.
+    /// The names of other people's servers wait for one of the places for those, the own Dispatch's
+    /// doesn't, and what is found has to be public there too.
     #[tokio::test]
-    async fn test_http_names_of_others_are_looked_up_apart() {
+    async fn test_http_names_of_others_have_a_limit() {
         let config = HttpConfig::default();
-        let peers = peers_builder(&config).dns_resolver(Arc::new(Names::by(|_| {
-            Ok(vec![SocketAddr::from(([127, 0, 0, 1], 0))])
-        })));
+        let names = Arc::new(Semaphore::new(1));
+        let resolver = Arc::new(PublicPeers(Arc::clone(&names)));
+        let peers = peers_builder(&config).dns_resolver(resolver);
         let mut transport =
             HttpTransport::without_address_checks_for_loopback_tests(config).unwrap();
         transport.peers = built(peers).unwrap();
-        let origin = "http://dispatch.invalid:1";
-        for (account, found) in [(2, true), (1, false)] {
-            let answer = transport.send(asks_account(origin, account)).await;
-            let refused = matches!(answer.unwrap_err(), TransportError::Refused(_));
-            assert_eq!(refused, found, "{account}");
-        }
+        let held = names.acquire().await.unwrap();
+        let origin = "http://localhost:1";
+        let own = transport.send(asks_account(origin, 1)).await.unwrap_err();
+        assert!(!matches!(own, TransportError::Refused(_)), "{own:?}");
+        let mut other = transport.send(asks_account(origin, 2));
+        let short = Duration::from_millis(200);
+        assert!(tokio::time::timeout(short, &mut other).await.is_err());
+        drop(held);
+        let other = other.await.unwrap_err();
+        assert!(matches!(other, TransportError::Refused(_)), "{other:?}");
     }
 
     #[tokio::test]
