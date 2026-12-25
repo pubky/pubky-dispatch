@@ -26,6 +26,7 @@ mod interrupted;
 mod join;
 mod look_up;
 mod lost;
+mod meanwhile;
 mod movable;
 mod moved;
 mod moving;

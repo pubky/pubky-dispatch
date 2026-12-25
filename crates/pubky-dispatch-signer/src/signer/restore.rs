@@ -1157,7 +1157,8 @@ impl Signer {
     /// # Errors
     ///
     /// [`Refusal::Erased`] once the account is erased; [`Refusal::FlowInProgress`] while a
-    /// flow is in progress; [`Refusal::HandingOver`] or
+    /// flow is in progress, a first setup included unless the Homeserver shows the identity set
+    /// up elsewhere (Dispatch account binding 3); [`Refusal::HandingOver`] or
     /// [`Refusal::TakingOver`] while a hand-over is in progress, which the abort or the
     /// take-over ends; [`Refusal::NoBackup`] when the
     /// Homeserver holds none; [`Refusal::UnreadableBackup`] for one that doesn't open or
@@ -1185,6 +1186,7 @@ impl Signer {
         if let (Some(key), Some(Flow::KeyRecover { .. })) = (&key, &self.flow) {
             return Box::pin(self.restore_or_key_recovery(key.clone(), None)).await;
         }
+        self.hold_where_set_up_elsewhere().await?;
         check_local_restore(&self.state, self.flow_blocks_restore())?;
         let local = RestoreLocal::intact(self.state.clone())?;
         let asked = key.as_ref().and_then(KeyRecoveryConfirmed::asked);

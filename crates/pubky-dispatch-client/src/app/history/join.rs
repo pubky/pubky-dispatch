@@ -17,7 +17,7 @@ use super::super::{App, AppError, Refusal};
 use super::files::{Closed, Opened, READS_AT_ONCE, current, read_all};
 use super::index::{Rests, Wants, pointer};
 use super::lost::find_unlisted;
-use super::run::{At, HistoryBase, Outcome, Step, Work, read_missing, unread};
+use super::run::{At, HistoryBase, Outcome, Reads, Step, Work, read_missing, unread};
 use super::{HistoryHomeserver, Place};
 use crate::error::TransportError;
 
@@ -300,10 +300,7 @@ impl App {
             let index = Index::new(root.clone(), pages.cloned().collect())?;
             if index.has_all(&all, &files, lost_before) {
                 let asked = at.asked.as_ref();
-                let step = self.name_index(place, over, *name, root, asked).await?;
-                // As after the write of a new index.
-                at.list_anew();
-                return Ok(step);
+                return self.name_index(place, over, *name, root, asked).await;
             }
         }
         let Ok(update) = Index::joined(&all, &files, lost_before) else {
@@ -420,7 +417,7 @@ impl App {
             .max(self.kept_lost_before(place)?);
         let files = kept.values().flat_map(IndexPage::files).chain(more);
         if let Some(update) = Index::with_files(index.as_ref(), files, lost_before)? {
-            if let Some(work) = read_missing(StoredKind::Page, at.unseen(&update.kept), at) {
+            if let Some(work) = read_missing(Reads::Pages, at.unseen(&update.kept), at) {
                 return Ok(Plan::Read(work));
             }
             let new = self.seal_index(place, base, &update)?;

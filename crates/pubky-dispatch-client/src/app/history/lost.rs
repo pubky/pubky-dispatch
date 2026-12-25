@@ -13,7 +13,7 @@ use pubky_dispatch_core::history::{
 use super::super::{App, AppError};
 use super::Place;
 use super::files::{Closed, Opened};
-use super::run::{At, Work, read_missing};
+use super::run::{At, FilesFor, Reads, Work, read_missing};
 
 /// What a run knows of an index the Homeserver lost a part of.
 #[derive(Default)]
@@ -82,7 +82,7 @@ pub(super) fn find_unlisted(kept: &BTreeMap<[u8; 32], IndexPage>, at: &At) -> Op
         return Some(Work::List(StoredKind::Page));
     };
     let missing = pages.iter().filter(|page| !kept.contains_key(*page));
-    if let Some(work) = read_missing(StoredKind::Page, missing, at) {
+    if let Some(work) = read_missing(Reads::Pages, missing, at) {
         return Some(work);
     }
     let Some(files) = at.listed.get(&StoredKind::File) else {
@@ -94,7 +94,7 @@ pub(super) fn find_unlisted(kept: &BTreeMap<[u8; 32], IndexPage>, at: &At) -> Op
         .chain(at.lost.unlisted.keys())
         .collect();
     let missing = files.iter().filter(|file| !known.contains(file));
-    read_missing(StoredKind::File, missing, at)
+    read_missing(Reads::Files(FilesFor::Unlisted), missing, at)
 }
 
 impl App {

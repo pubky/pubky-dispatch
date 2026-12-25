@@ -56,6 +56,8 @@ pub struct HistoryRun {
 /// What a run knows of the history it is at.
 #[derive(Default)]
 pub(super) struct At {
+    /// The Dispatch's write of the history record at the last step.
+    over: Option<ApplicationRef>,
     /// Whether a run that moves records only reads at the Homeserver, since that refused the app
     /// something in this folder before.
     pub(super) only_reads: Option<bool>,
@@ -85,8 +87,9 @@ pub(super) struct At {
 }
 
 impl At {
-    /// Start the listing anew: the folder is listed again, and each root is read again. What was
-    /// lost is looked for again.
+    /// Forget what the run found in the folder: it is listed again, each root is read again, and
+    /// what was lost is looked for again. Another write of the history record comes with another
+    /// index, whose app removes the root it replaced. This run's own writes change the folder too.
     pub(super) fn list_anew(&mut self) {
         self.listed.clear();
         self.roots.clear();
@@ -254,10 +257,39 @@ pub(super) enum Work {
     List(StoredKind),
     /// Delete the files at these paths, in this order.
     Remove(Vec<String>),
-    /// Read these files of one kind.
-    Read(StoredKind, Vec<[u8; 32]>),
+    /// Read these files.
+    Read(Reads, Vec<[u8; 32]>),
     /// Write these files, in this order, and read them back.
     Write(Box<NewIndex>),
+}
+
+/// What a read is of and for: its answer goes to what asked for it.
+#[derive(Clone, Copy)]
+pub(super) enum Reads {
+    Roots,
+    Pages,
+    Files(FilesFor),
+}
+
+/// What history files are read for.
+#[derive(Clone, Copy)]
+pub(super) enum FilesFor {
+    /// The records the app holds something of that the index lists in them.
+    Listed,
+    /// The file the app noted before it wrote it, which no index lists.
+    Noted,
+    /// Files that no page lists, after a part of the index was lost.
+    Unlisted,
+}
+
+impl Reads {
+    fn kind(self) -> StoredKind {
+        match self {
+            Self::Roots => StoredKind::Root,
+            Self::Pages => StoredKind::Page,
+            Self::Files(_) => StoredKind::File,
+        }
+    }
 }
 
 /// The history record as the app holds it, and the Dispatch's write of it that the next one goes
@@ -275,7 +307,7 @@ pub(super) enum Outcome {
     /// The names in the folder of a kind at the identity's current Homeserver.
     Listed(StoredKind, Vec<String>),
     /// What each file read gave.
-    Read(StoredKind, Vec<([u8; 32], FileRead)>),
+    Read(Reads, Vec<([u8; 32], FileRead)>),
     /// The identity's current Homeserver gives back what was written.
     Written(Box<NewIndex>),
     /// The Homeserver takes no history file as large as the one to write.
@@ -298,13 +330,13 @@ impl HistoryTask {
         let outcome = match work {
             Work::List(kind) => list(homeserver, identity, &place, kind).await,
             Work::Remove(paths) => remove(homeserver, identity, paths).await,
-            Work::Read(kind, names) => {
+            Work::Read(reads, names) => {
                 let paths = names
                     .iter()
-                    .map(|name| kind.path(&place.folder, name))
+                    .map(|name| reads.kind().path(&place.folder, name))
                     .collect();
                 let files = read_all(homeserver, identity, paths).await;
-                let read = Outcome::Read(kind, names.into_iter().zip(files).collect());
+                let read = Outcome::Read(reads, names.into_iter().zip(files).collect());
                 // Asked last: what was read is at the Homeserver the user has now, or says nothing.
                 current(homeserver, identity).await.map(|()| read)
             }
@@ -657,6 +689,12 @@ impl App {
         let refused = || self.is_refused_folder(place);
         let only_reads = *run.at.only_reads.get_or_insert_with(refused);
         let (at, finished) = (&mut run.at, run.finished.as_deref());
+        // Another app may have written the history record since the last step.
+        let held = self.held_record(&place.key).await?;
+        let over = held.map(|held| held.base_application());
+        if std::mem::replace(&mut at.over, over) != over {
+            at.list_anew();
+        }
         if at.moving.to_name() {
             return self.name_written(place, at).await;
         }
@@ -839,7 +877,7 @@ impl App {
                     run.leave();
                 }
             },
-            Outcome::Read(kind, files) => {
+            Outcome::Read(reads, files) => {
                 let reading = run.finished.is_none() || run.at.only_reads == Some(true);
                 let mut opened = Vec::with_capacity(files.len());
                 let mut failed = None;
@@ -852,7 +890,11 @@ impl App {
                         }
                         // A history file the app can't have accounts for no copy. An app that
                         // moves records can't take it for one that isn't there.
-                        Err(error) if reading && kind == StoredKind::File && is_refusal(&error) => {
+                        Err(error)
+                            if reading
+                                && matches!(reads, Reads::Files(_))
+                                && is_refusal(&error) =>
+                        {
                             opened.push((name, None));
                         }
                         // One that passes says that the others may come yet, too.
@@ -863,23 +905,27 @@ impl App {
                         }
                     }
                 }
-                let unread = if kind == StoredKind::File {
+                let unread = if let Reads::Files(wanted) = reads {
                     let files = opened.into_iter().map(|(name, bytes)| {
                         let file = self.open_history_file(&place, &name, bytes.as_deref());
                         (name, file)
                     });
                     let files = files.collect();
-                    if run.at.listed.contains_key(&kind) {
-                        run.at.lost.take_unlisted(files);
-                    } else {
-                        let (certificate, moving) = (asked.certificate, &mut run.at.moving);
-                        self.take_history_files(&place, certificate, &files, moving)
-                            .await?;
-                        self.let_copies_go(&place, certificate, &files).await?;
+                    let (certificate, moving) = (asked.certificate, &mut run.at.moving);
+                    match wanted {
+                        FilesFor::Listed => {
+                            self.take_history_files(&place, certificate, &files, moving)
+                                .await?;
+                            self.let_copies_go(&place, certificate, &files).await?;
+                        }
+                        FilesFor::Noted => {
+                            self.take_noted(&place, certificate, files, moving).await?;
+                        }
+                        FilesFor::Unlisted => run.at.lost.take_unlisted(files),
                     }
                     Unread::default()
                 } else {
-                    self.take_index_files(&place, kind, opened, &mut run.at)
+                    self.take_index_files(&place, reads.kind(), opened, &mut run.at)
                         .await?
                 };
                 if let Some(error) = failed {
@@ -894,18 +940,15 @@ impl App {
                             run.leave();
                         }
                         Step::Done => self.miss(&place, unread.gone, &mut run.at)?,
-                        _ => {
-                            run.at = At {
-                                listed_again: run.at.listed_again,
-                                ..At::default()
-                            }
-                        }
+                        // The next step goes by that one.
+                        _ => {}
                     }
                 }
             }
             Outcome::Written(new) => {
                 let names = new.pages.iter().map(|(page, _)| page.name);
                 run.at.seen.extend(names);
+                run.at.list_anew();
                 // The device keeps an index that a move wrote once the history record names it: the
                 // app removes one that none comes to name.
                 if let Err(new) = run.at.moving.written(new) {
@@ -921,9 +964,6 @@ impl App {
                     if matches!(step, Step::Done) {
                         run.leave();
                     }
-                    // Another app may have written the history record, and its root since the
-                    // listing.
-                    run.at.list_anew();
                 }
             }
             Outcome::TooLarge => {
@@ -1007,7 +1047,7 @@ pub(super) fn unread(
     have: impl Fn(&[u8; 32]) -> bool,
 ) -> Option<Work> {
     let missing = roots.iter().filter(|root| !at.roots.contains_key(*root));
-    if let Some(work) = read_missing(StoredKind::Root, missing, at) {
+    if let Some(work) = read_missing(Reads::Roots, missing, at) {
         return Some(work);
     }
     let pages: BTreeSet<_> = roots
@@ -1016,12 +1056,12 @@ pub(super) fn unread(
         .flat_map(IndexRoot::pages)
         .filter(|page| !have(page))
         .collect();
-    read_missing(StoredKind::Page, pages, at)
+    read_missing(Reads::Pages, pages, at)
 }
 
 /// Read the first [`READS_AT_ONCE`] of `names` that aren't gone or lost, `None` for none.
 pub(super) fn read_missing<'a>(
-    kind: StoredKind,
+    reads: Reads,
     names: impl IntoIterator<Item = &'a [u8; 32]>,
     at: &At,
 ) -> Option<Work> {
@@ -1031,5 +1071,5 @@ pub(super) fn read_missing<'a>(
         .take(READS_AT_ONCE)
         .copied()
         .collect();
-    (!names.is_empty()).then_some(Work::Read(kind, names))
+    (!names.is_empty()).then_some(Work::Read(reads, names))
 }
