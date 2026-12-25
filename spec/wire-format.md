@@ -1142,7 +1142,7 @@ The files of a history at the Homeserver and the value of its history record (sp
 | `root` | `root/<name>` | the list of pages |
 
 - **Name:** `hash()` of the exact bytes stored (1.5), as `b64(32)`. A reader hashes what it read and refuses other bytes.
-- **Stored bytes:** the JSON of a Sealed value (6.2). `scope` is the read scope of the history record's policy, sealed at the writer's current data epoch. In the AAD the place of the record key is taken by `derive("pubky-dispatch/v1/history-file", K, kind)`, `K` being the history record's key (32 raw bytes) and `kind` the ASCII bytes of the kind. So a file opens only as its own kind, in its own history, of its own identity. The padding and limits are those of a record's value. An empty plaintext is refused.
+- **Stored bytes:** the JSON of a Sealed value (6.2), without unknown members: a reader refuses a file with one. `scope` is the read scope of the history record's policy, sealed at the writer's current data epoch. In the AAD the place of the record key is taken by `derive("pubky-dispatch/v1/history-file", K, kind)`, `K` being the history record's key (32 raw bytes) and `kind` the ASCII bytes of the kind. So a file opens only as its own kind, in its own history, of its own identity. The padding and limits are those of a record's value. An empty plaintext is refused.
 - **Reading:** at most 350,571 bytes: 349,547 characters for the largest `ct` in base64url and 1,024 for the rest. A longer file is refused unread.
 - Files aren't sealed again when the data epoch changes. An approval gives an app the keys of every epoch so far (spec 3.5).
 
@@ -1182,7 +1182,7 @@ The files of a history at the Homeserver and the value of its history record (sp
 
 - A `v` other than 1 can't be read. An app never writes in place of a root or history record with a later `v`, nor of one sealed under a scope key it lacks.
 - A reader skips a record whose `collection` it doesn't know, and takes the rest of the file.
-- A reader ignores members it doesn't know, and keeps them when it writes a page, a root or the history record again.
+- In the history record, a file, a page and a root, a reader ignores members it doesn't know. It keeps them when it writes a page, a root or the history record again.
 - Each plaintext is at most 262,140 bytes of JSON, as a record's value (6.2). A record that doesn't fit into a file alone stays at the service.
 - **Adding a file:** its entry goes into the root's last page if it fits there, giving a new page in that one's place, otherwise into a new page at the end.
 - A key whose first 12 bytes match while the file doesn't have the key isn't in that file.
