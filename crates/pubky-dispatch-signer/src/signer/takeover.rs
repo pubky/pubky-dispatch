@@ -135,7 +135,8 @@ impl Signer {
     /// [`Refusal::WrittenByLaterVersion`] for a hand-over a later version of the signer sealed;
     /// [`SignerError::InvalidData`] for one that fails check 1 or 2, or names another
     /// Dispatch; [`Refusal::StaleHandOver`] when check 3 fails, or, with nothing changed, when
-    /// the first delivery wouldn't be above the one that a take-over this one replaces signed;
+    /// the first delivery wouldn't be above the one that a take-over this one replaces signed,
+    /// or one that this had replaced itself;
     /// [`Refusal::TakeOverCancelled`] when the delivery lost; otherwise the Dispatch's, the
     /// store's or the vault's error, the take-over kept for [`Signer::resume_take_over`]. So
     /// does an error from the backup or the publication, once the take-over has won and ended;
@@ -154,24 +155,28 @@ impl Signer {
             .acquire(&state::signer_namespace(&identity))
             .await?;
         let app_id = app.cert.app_id();
-        // What a take-over this one replaces signed: that version stays spent.
+        // What a take-over this one replaces signed, or one before it: that version stays spent.
         let spent = match state::load(&store, &identity).await? {
             Some((
-                _,
+                state,
                 Some(Flow::TakingOver {
                     handover, delivery, ..
                 }),
             )) if !handover.is_sealed_to(&handover_key)
                 && won_and_stored(delivery.as_ref(), vault.as_ref(), &identity)?.is_none() =>
             {
-                delivery
-                    .map(|delivery| state::stored_identity(&delivery.doc, &identity))
-                    .transpose()?
+                match delivery {
+                    Some(delivery) => Spent::by(&state::stored_identity(&delivery.doc, &identity)?),
+                    None => Spent {
+                        generation: None,
+                        version: state.signed_through,
+                    },
+                }
             }
             Some((state, _)) if state.handed_over_to.is_none() => {
                 return Err(Refusal::AlreadySetUp.into());
             }
-            _ => None,
+            _ => Spent::default(),
         };
         // A vault that holds another secret could never take this one: found before anything
         // is sent, not once the delivery has won.
@@ -192,10 +197,7 @@ impl Signer {
         let (limits, account_created) = {
             let records = stored.handover.open(&identity, &app_id, &handover_key)?;
             let handed = records.identity_doc();
-            if spent
-                .as_ref()
-                .is_some_and(|spent| !first_delivery_is_above(handed, spent))
-            {
+            if !spent.is_below_first_delivery(handed) {
                 return Err(Refusal::StaleHandOver.into());
             }
             let inbox = handed.inbox();
@@ -209,7 +211,7 @@ impl Signer {
         let install = pubky_dispatch_core::enc::random_bytes::<16>()?;
         let mut state = SignerState::new(identity, install);
         state.taking_over = true;
-        state.signed_through = spent.map_or(0, |spent| spent.version());
+        state.signed_through = spent.version;
         state.service = Some(Service {
             origin: app.origin.clone(),
             service_key: app.service_key,
@@ -588,13 +590,37 @@ impl Signer {
     }
 }
 
-/// Whether the first delivery of a hand-over of `handed`, the next version, is above `spent`,
-/// a version this install signed for a take-over it replaces. An old signer that keeps to
-/// Dispatch wire 3.12 hands over again only from above it. From any other hand-over, this
-/// install would sign another document at a version it signed already (Dispatch spec 4.3).
-fn first_delivery_is_above(handed: &IdentityDoc, spent: &IdentityDoc) -> bool {
-    (handed.generation(), handed.version().saturating_add(1))
-        > (spent.generation(), spent.version())
+/// The newest version this install signed for a take-over that a new one replaces, or for one
+/// that this replaced itself. Version 0 where it signed none.
+#[derive(Default)]
+struct Spent {
+    /// Its generation, where the take-over replaced holds the version it signed. The records
+    /// of one that signed nothing yet keep only the number of an earlier one's
+    /// ([`SignerState::signed_through`]).
+    generation: Option<u64>,
+    version: u64,
+}
+
+impl Spent {
+    /// By the signed version `doc`.
+    fn by(doc: &IdentityDoc) -> Self {
+        Self {
+            generation: Some(doc.generation()),
+            version: doc.version(),
+        }
+    }
+
+    /// Whether the first delivery of a hand-over of `handed`, the next version, is above this
+    /// one. An old signer that keeps to Dispatch wire 3.12 hands over again only from above it.
+    /// From any other hand-over, this install would sign another document at a version it
+    /// signed already (Dispatch spec 4.3). Without a generation the version alone decides.
+    fn is_below_first_delivery(&self, handed: &IdentityDoc) -> bool {
+        let first = handed.version().saturating_add(1);
+        match self.generation {
+            Some(generation) => (generation, self.version) < (handed.generation(), first),
+            None => self.version < first,
+        }
+    }
 }
 
 /// The refusal that ended the take-over of `flow`, where the records `state` say that it ended
@@ -673,21 +699,29 @@ mod tests {
             body.recovery_from = (generation > 1).then(|| generation - 1);
             IdentityDoc::sign(&key, body).unwrap()
         };
-        let spent = at(2, 6);
-        for (generation, version, above) in [
-            (2, 4, false),
-            (2, 5, false),
-            (2, 6, true),
-            (2, 7, true),
-            (3, 2, true),
-            (1, 9, false),
+        let signed = Spent::by(&at(2, 6));
+        // Kept by the records of a later take-over that signed nothing: the number alone.
+        let kept = Spent {
+            generation: None,
+            version: 6,
+        };
+        for (generation, version, above_signed, above_kept) in [
+            (2, 4, false, false),
+            (2, 5, false, false),
+            (2, 6, true, true),
+            (2, 7, true, true),
+            (3, 2, true, false),
+            (1, 9, false, true),
         ] {
             let handed = at(generation, version);
+            let label = format!("version {version} of generation {generation}");
             assert_eq!(
-                first_delivery_is_above(&handed, &spent),
-                above,
-                "version {version} of generation {generation}"
+                signed.is_below_first_delivery(&handed),
+                above_signed,
+                "{label}"
             );
+            assert_eq!(kept.is_below_first_delivery(&handed), above_kept, "{label}");
         }
+        assert!(Spent::default().is_below_first_delivery(&at(1, 1)));
     }
 }

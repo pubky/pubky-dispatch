@@ -4546,6 +4546,65 @@ async fn test_take_over_never_signs_at_the_version_of_the_one_it_replaces() {
 }
 
 #[tokio::test]
+async fn test_take_over_never_signs_at_a_version_spent_two_take_overs_before() {
+    // The first take-over signed its delivery and couldn't send it. The old signer called it
+    // off, and the second one, from above, stopped before it signed. Then the service, the
+    // Homeserver and the old signer all go back to before the first hand-over, and the version
+    // it was built on is handed over again.
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let old_records = snapshot(&world, &s.old_store);
+    let files = [IDENTITY_PATH, SIGNER_BACKUP_PATH].map(|path| {
+        let file = world.homeserver.file(path).unwrap();
+        (path, file)
+    });
+    s.hand_over().await.unwrap();
+    let (store, vault) = (Arc::new(MemoryStore::new()), empty_vault());
+    let one_time = one_time_vault();
+    let start = || {
+        let env = world.env(store.clone());
+        Signer::receive_hand_over(env, &s.target, one_time.clone(), vault.clone())
+    };
+    let ask = || asks_with(&s.target.keys, new_handover_key(one_time.as_ref()).unwrap());
+    let unreachable = |path: &str| DispatchFault::Unreachable {
+        path: path.into(),
+        after: 0,
+    };
+    world.dispatch.fail_next(unreachable("/identity"));
+    start().await.unwrap_err();
+    s.old.abort_hand_over(confirmed()).await.unwrap();
+    s.old.hand_over_to(&ask(), confirmed()).await.unwrap();
+    world.dispatch.fail_next(unreachable("/apps"));
+    start().await.unwrap_err();
+
+    drop(s.old);
+    replace(&world, &s.old_store, &old_records);
+    world.dispatch.set_back_to(&s.handed);
+    for (path, file) in files {
+        world.homeserver.set(path, file);
+    }
+    let mut old = Signer::open(world.env(s.old_store.clone()), world.keyring())
+        .await
+        .unwrap();
+    old.hand_over_to(&ask(), confirmed()).await.unwrap();
+
+    let (kept, sends) = (snapshot(&world, &store), puts(&world, "/identity"));
+    let stale = SignerError::Refused(Refusal::StaleHandOver);
+    for _ in 0..2 {
+        assert_eq!(start().await.err(), Some(stale.clone()));
+        assert_eq!(snapshot(&world, &store), kept);
+        assert_eq!(puts(&world, "/identity"), sends, "nothing signed or sent");
+    }
+
+    // The old signer calls it off, and the next hand-over is above every version signed here.
+    old.abort_hand_over(confirmed()).await.unwrap();
+    old.hand_over_to(&ask(), confirmed()).await.unwrap();
+    let new = start().await.unwrap();
+    let first = new.identity_doc().unwrap().unwrap();
+    assert_eq!(first.version(), s.handed.version() + 3);
+}
+
+#[tokio::test]
 async fn test_take_over_that_ended_leaves_the_key_of_a_new_request() {
     // It ended with its one-time key still there, and the user asked again before the end was
     // finished: finishing it deletes the records, and not the key of the new request.
