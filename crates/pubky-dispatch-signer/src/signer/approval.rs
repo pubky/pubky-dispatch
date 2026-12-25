@@ -532,11 +532,12 @@ impl Signer {
         // The certificate is stamped with the device clock: it must agree with the Dispatch's
         // time, from the read that checked its copy, against the device clock when that
         // answer came, not after the backup and Homeserver reads since (Dispatch spec 10.1).
-        let (device_ms, dispatch_time) = match read {
-            Some(read) => (read.device_ms, read.answer.server_time),
-            None => (now, self.dispatch_apps_at().await?.1),
+        let read = match read {
+            Some(read) => read,
+            None => self.dispatch_at_mark().await?,
         };
-        clock_agrees(device_ms, dispatch_time)?;
+        clock_agrees(read.device_ms, read.answer.server_time)?;
+        let staged = read.answer.recovery.is_some_and(|r| r.admission_staged);
         let expires = now.saturating_add(self.state.cert_lifetime_ms);
         let protocols = self.env.protocols.clone();
         let has_keys = |scope: &str| protocols.has_keys(scope);
@@ -574,6 +575,10 @@ impl Signer {
         state.certs.push(cert.signed().clone());
         state.claims.retain(|held| held.request != pending.request);
         state.claims.push(pending);
+        // After a provider loss, senders wait for an app that kept the lost lists to upload them,
+        // and it may be gone for good. This one never had them, so it uploads none, and manages
+        // the lists from now on (Dispatch spec 12.6 step 2).
+        state.admission_owed |= staged && cert.has_permission(Permission::ListsManage);
         self.commit(state, Some(flow)).await?;
         self.resume().await?;
         self.claim_of(&review.request.hash())

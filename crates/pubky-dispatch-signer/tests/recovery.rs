@@ -152,6 +152,28 @@ async fn test_provider_loss_leaves_admission_staged_for_an_app_that_manages_list
 }
 
 #[tokio::test]
+async fn test_provider_loss_ends_staged_admission_once_it_approves_another_list_manager() {
+    // The app that managed the lists never comes back, as on a lost phone, and only its upload
+    // ended the wait. An app approved at the new generation has no lists of the lost one to
+    // upload, so its approval ends the wait once it manages the lists itself (Dispatch spec
+    // 12.6 step 2).
+    let world = World::new();
+    let protocols = Protocols::new(vec![Arc::new(NotesGiving(vec![Permission::ListsManage]))]);
+    let (mut signer, service, _) = lost_with_an_app(&world, protocols.unwrap()).await;
+    signer
+        .declare_provider_loss(NEW_ORIGIN, confirmed())
+        .await
+        .unwrap();
+    for (seed, scope, waits) in [(5, "notes_sync", true), (7, "notes", false)] {
+        let keys = AppKeys::from_secrets([seed; 32], [seed + 1; 32]);
+        let app = App::with_keys(keys, &[scope], None, [seed; 32]);
+        let review = signer.review(&app.request, &app.auth).unwrap();
+        signer.approve(review).await.unwrap();
+        assert_eq!(service.admission_staged(), waits, "{scope}");
+    }
+}
+
+#[tokio::test]
 async fn test_provider_loss_keeps_admission_staged_only_for_a_peer_list_manager() {
     for permission in [
         Permission::ListsRead,

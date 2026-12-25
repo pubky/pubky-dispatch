@@ -22,7 +22,8 @@
 //! 5. when none of the apps it lists holds `lists.manage`, ends the staged admission the
 //!    recovery started (`POST /recovery/admission`), since no upload could, and reads
 //!    `GET /apps` back to see it ended. An app whose certificate this install doesn't hold
-//!    may hold it, so then the wait stays, for the user to end
+//!    may hold it, so then the wait stays, until one of them uploads its lists, another app
+//!    that holds it is approved, the last one is removed, or the user ends it
 //!    ([`Signer::end_staged_admission`]).
 //!
 //! Each step is resumed after a failure or a crash, the enrollment and the version sent again

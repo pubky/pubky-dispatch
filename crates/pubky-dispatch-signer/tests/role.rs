@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use common::*;
 use pubky_dispatch_client::clock::Clock as _;
 use pubky_dispatch_client::store::{MemoryStore, StateStore, WriteBatch};
-use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router};
+use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router, ScriptedDispatch};
 use pubky_dispatch_client::transport::MockTransport;
 use pubky_dispatch_client::{ClientError, StoreError, TransportError};
 use pubky_dispatch_core::chain::{ChainTip, SignedHead};
@@ -1796,7 +1796,8 @@ async fn test_role_leaves_an_operation_to_its_own_calls() {
     // first setup: both calls refuse the records as a restore in place does, and send, delete
     // and change nothing. Once the operation's own call ended it, the same call goes on, also
     // on records put back from a copy taken before this install ended the operation and signed
-    // on. Two of those end no more in place: a separate, empty store needs nothing of them
+    // on. Two of those end no more in place: a separate, empty store needs nothing of them. Such
+    // records of a first setup hold nothing back: the Homeserver shows the identity set up
     // (Dispatch spec 12.8).
     for operation in [
         Operation::Erasure,
@@ -1824,6 +1825,11 @@ async fn test_role_leaves_an_operation_to_its_own_calls() {
                 (_, refused) => *refused == Refusal::FlowInProgress.into(),
             };
             assert!(expected, "{label}: {refused:?}");
+            if operation == Operation::FirstSetup && ended {
+                let mut restored = call.on(world, store).await.expect(&label);
+                signs_on(world, &mut restored.signer).await;
+                continue;
+            }
             let outside = || {
                 (
                     world.transport.requests().len(),
@@ -1959,6 +1965,134 @@ async fn test_role_delivers_a_first_version_its_install_never_did() {
         assert_eq!((next.version(), next.generation()), (2, 1), "{call:?}");
         assert_eq!(signer.alerts(), [], "{call:?}");
         signs_on(&world, &mut signer).await;
+    }
+}
+
+/// A service that is gone, or that never was one.
+const GONE_ORIGIN: &str = "https://gone.example";
+
+/// A first setup that stopped at [`GONE_ORIGIN`], with its creation `signed` and sent there or
+/// before anything was signed. The other env reaches only [`DISPATCH_ORIGIN`].
+async fn stopped_at_a_gone_service(world: &World, signed: bool) -> (Arc<MemoryStore>, SignerEnv) {
+    let (store, router) = (empty(), Arc::new(Router::new()));
+    router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
+    let mut env = world.env(store.clone());
+    env.transport = router.clone();
+    if signed {
+        let clock = world.clock.clone();
+        let gone = ScriptedDispatch::unenrolled_at(&world.key, [5; 32], clock, GONE_ORIGIN);
+        gone.fail_next(Fault::Unanswered {
+            path: "/enroll".into(),
+            after: 0,
+        });
+        router.add_dispatch(GONE_ORIGIN, &gone);
+    }
+    let mut signer = Signer::create(env.clone(), world.keyring(), GONE_ORIGIN)
+        .await
+        .unwrap();
+    signer.resume().await.unwrap_err();
+    router.remove(GONE_ORIGIN);
+    assert_eq!(signer.status(), SignerStatus::Enrolling);
+    assert_eq!(signer.first_enrollment_origin(), Ok(Some(GONE_ORIGIN)));
+    (store, env)
+}
+
+#[tokio::test]
+async fn test_role_first_setup_at_a_gone_service_goes_on_where_the_identity_was_set_up() {
+    // Another install set the identity up at another service meanwhile, which only the
+    // Homeserver shows. The first setup says so, and both calls restore from there, whether or
+    // not it was asked first (Dispatch account binding 3, spec 12.8).
+    for signed in [false, true] {
+        for asked in [false, true] {
+            for own in [false, true] {
+                let label = format!("signed {signed}, asked {asked}, own {own}");
+                let world = World::new();
+                let (store, env) = stopped_at_a_gone_service(&world, signed).await;
+                let (other, _) = world.enrolled().await;
+                let other = other.install_id();
+                if asked {
+                    let opened = Signer::open(env.clone(), world.keyring()).await;
+                    let mut signer = opened.unwrap();
+                    let held = Refusal::FirstEnrollmentHeld.into();
+                    assert_eq!(signer.resume().await.unwrap_err(), held, "{label}");
+                }
+                let refused = Call::Own(OTHER).with(&world, env.clone()).await;
+                assert_eq!(refused.unwrap_err(), not_named(other), "{label}");
+                let call = if own {
+                    Call::Own(other)
+                } else {
+                    Call::TakeOver
+                };
+                let mut restored = call.with(&world, env).await.expect(&label);
+                assert_eq!(restored.cut_off, Vec::<[u8; 16]>::new(), "{label}");
+                assert_eq!(restored.signer.alerts(), [], "{label}");
+                signs_on(&world, &mut restored.signer).await;
+                drop(restored);
+                let reopened = Signer::open(world.env(store), world.keyring()).await;
+                assert_eq!(reopened.unwrap().status(), SignerStatus::Signing, "{label}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_first_setup_at_a_gone_service_waits_where_nothing_is_set_up() {
+    // Nothing shows the identity set up, so there is nothing to restore: the first setup stays
+    // as it is, and these calls leave it to its own.
+    for signed in [false, true] {
+        let world = World::new();
+        let (store, env) = stopped_at_a_gone_service(&world, signed).await;
+        let records = snapshot(&world, &store);
+        for call in [Call::Own(OTHER), Call::TakeOver] {
+            let refused = call.with(&world, env.clone()).await.unwrap_err();
+            assert_eq!(refused, Refusal::FlowInProgress.into(), "{call:?}");
+        }
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        let waits = signer.resume().await.unwrap_err();
+        assert!(matches!(waits, SignerError::Dispatch(_)), "{waits:?}");
+        assert_eq!(snapshot(&world, &store), records);
+    }
+}
+
+#[tokio::test]
+async fn test_create_at_another_service_goes_on_with_a_first_setup() {
+    // The address was wrong, or the service is gone: the user picks another one, and the first
+    // setup goes on there (Dispatch account binding 3).
+    for signed in [false, true] {
+        let world = World::new();
+        let (store, env) = stopped_at_a_gone_service(&world, signed).await;
+        let again = Signer::create(env.clone(), world.keyring(), GONE_ORIGIN).await;
+        assert_eq!(again.unwrap_err(), Refusal::AlreadySetUp.into());
+        let created = Signer::create(env, world.keyring(), DISPATCH_ORIGIN).await;
+        let mut signer = created.unwrap();
+        signer.resume().await.unwrap();
+        signs_on(&world, &mut signer).await;
+        drop(signer);
+        // Once it signed a version, only its records say where it is.
+        let env = world.env(store);
+        let refused = Signer::create(env, world.keyring(), GONE_ORIGIN).await;
+        assert_eq!(refused.unwrap_err(), Refusal::AlreadySetUp.into());
+    }
+}
+
+#[tokio::test]
+async fn test_create_at_another_service_never_over_an_account_that_was_found() {
+    // The first setup found the identity set up: another service doesn't start it anew.
+    for files in [false, true] {
+        let world = World::new();
+        drop(world.enrolled().await);
+        let store = empty();
+        let env = || world.env(store.clone());
+        let created = Signer::create(env(), world.keyring(), DISPATCH_ORIGIN).await;
+        created.unwrap().resume().await.unwrap_err();
+        if !files {
+            remove(&world, IDENTITY_PATH);
+            remove(&world, SIGNER_BACKUP_PATH);
+        }
+        let records = snapshot(&world, &store);
+        let refused = Signer::create(env(), world.keyring(), GONE_ORIGIN).await;
+        assert_eq!(refused.unwrap_err(), Refusal::AlreadySetUp.into());
+        assert_eq!(snapshot(&world, &store), records);
     }
 }
 

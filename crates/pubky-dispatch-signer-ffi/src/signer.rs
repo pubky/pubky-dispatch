@@ -533,8 +533,9 @@ impl SignerEnvironment {
     /// discovery (Dispatch spec 4.3, account binding 2-3). Nothing is sent to the service, and the
     /// Homeserver is read only over records that don't read or verify. Records of a
     /// first set-up that don't read or verify are replaced where they show nothing more and
-    /// the Homeserver holds no `identity.json` and no signer backup. Otherwise nothing is
-    /// written (Dispatch spec 12.8), and the error says how to go on:
+    /// the Homeserver holds no `identity.json` and no signer backup. A first set-up not finished
+    /// at another service is replaced too: the user chose `origin` in its place. Otherwise
+    /// nothing is written (Dispatch spec 12.8), and the error says how to go on:
     ///
     /// - `UnreadableBackup` or `HomeserverCopyUnreadable`: call this again once the user removed
     ///   that file, sure that no other install signs, or it reads again;

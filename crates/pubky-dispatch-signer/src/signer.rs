@@ -281,6 +281,10 @@ impl Signer {
     /// identity was lost before its first version was delivered, that goes on with the account
     /// it left (Dispatch account binding 3).
     ///
+    /// Where this install's first setup hasn't finished at another service, such as at a wrong
+    /// address or one that is gone, the user chose `origin` in its place: the setup goes on
+    /// there, and the enrollment it may have sent to the other one is sent no more.
+    ///
     /// Records of a first set-up that don't read or verify are replaced where there is surely
     /// nothing to restore: what still reads of them shows no more than that set-up, and the
     /// Homeserver holds no `identity.json` and no signer backup. Whoever holds the key goes on
@@ -288,7 +292,8 @@ impl Signer {
     ///
     /// # Errors
     ///
-    /// [`Refusal::AlreadySetUp`] when the store holds signer records for this identity;
+    /// [`Refusal::AlreadySetUp`] when the store holds signer records for this identity, those
+    /// of a first setup at `origin` or one that found an account included;
     /// [`SignerError::InvalidData`] for an origin that isn't a Dispatch origin; or a key,
     /// store, Homeserver or random generator failure. Over records that don't read or verify,
     /// nothing is written, and each has its way on:
@@ -318,6 +323,7 @@ impl Signer {
         let mut signer = Self::restore_target(env, keyring, store).await?;
         match set_up {
             Ok(false) => {}
+            Ok(true) if signer.leaves_a_first_setup(origin).await? => {}
             Ok(true) => return Err(Refusal::AlreadySetUp.into()),
             Err(error) if signer.only_a_first_set_up(&error).await? => {}
             Err(error) => return Err(error),
@@ -333,6 +339,20 @@ impl Signer {
         Ok(signer)
     }
 
+    /// Whether the records this store holds are a first setup at another service than `origin`,
+    /// which the user leaves for the one they chose now: it found no account and signed no
+    /// version, and they show no alarm or removal (Dispatch account binding 3).
+    async fn leaves_a_first_setup(&self, origin: &str) -> Result<bool> {
+        let records = state::read(&self.store, &self.state.identity).await?;
+        let elsewhere = matches!(&records.flow,
+            Ok(Some(Flow::Enroll { origin: chosen, .. })) if chosen != origin);
+        let held = matches!(&records.state,
+            Ok(Some(state)) if state.alerts.contains(&Alert::FirstEnrollmentHeld));
+        // This signer's own records are new ones, which show only the version spent.
+        let first = records.show_only_a_first_set_up(self.state.signed_through);
+        Ok(elsewhere && !held && first)
+    }
+
     /// Whether a new set-up may replace the records this store holds, which don't read or
     /// verify as `damage` says: nothing shows more than a first set-up, neither what still
     /// reads of them nor the Homeserver. `false` for any other error, such as a read the store
@@ -346,7 +366,6 @@ impl Signer {
             return Ok(false);
         }
         let records = state::read(&self.store, &self.state.identity).await?;
-        // This signer's own records are new ones, which show only the version spent.
         let first = records.show_only_a_first_set_up(self.state.signed_through);
         Ok(first && !self.shown_at_homeserver().await?)
     }
@@ -1913,6 +1932,29 @@ impl Signer {
         self.commit(state, self.flow.clone()).await
     }
 
+    /// Hold the first setup where the Homeserver shows the identity set up by another install,
+    /// whatever the service this one chose answers: that one can be gone, or never have been a
+    /// Dispatch (Dispatch account binding 3). Returns whether it is held. A read that fails, or a
+    /// file that doesn't read, shows nothing.
+    pub(super) async fn hold_where_set_up_elsewhere(&mut self) -> Result<bool> {
+        if !self.first_enrollment_held() {
+            if !matches!(self.shown_at_homeserver().await, Ok(true)) {
+                return Ok(false);
+            }
+            self.keep_first_enrollment_held().await?;
+        }
+        Ok(true)
+    }
+
+    /// The outcome of a first setup whose service gave `failed` for an answer: it is tried
+    /// again, unless the identity was set up elsewhere ([`Signer::hold_where_set_up_elsewhere`]).
+    async fn first_setup_failed(&mut self, failed: SignerError) -> Result<()> {
+        if self.hold_where_set_up_elsewhere().await? {
+            return Err(Refusal::FirstEnrollmentHeld.into());
+        }
+        Err(failed)
+    }
+
     /// [`Signer::keep_first_enrollment_held`], and refuse the call that found it.
     async fn hold_first_enrollment(&mut self) -> Result<()> {
         self.keep_first_enrollment_held().await?;
@@ -1940,18 +1982,22 @@ impl Signer {
         }
         let original = self.pending_first_creation(origin)?;
         let old_key = observed_key(&original)?;
-        let sent = Box::pin(self.enroll(&original, old_key)).await;
-        let Err(SignerError::Dispatch(error)) = &sent else {
-            return sent;
+        let error = match Box::pin(self.enroll(&original, old_key)).await {
+            Err(SignerError::Dispatch(error)) => error,
+            sent => return sent,
         };
         let unchecked = matches!(error, ClientError::BadServiceSignature { .. });
-        if !unchecked && !answers_binding(error, "expired") && !answers_binding(error, "changed") {
-            return sent;
+        if !unchecked && !answers_binding(&error, "expired") && !answers_binding(&error, "changed")
+        {
+            return self.first_setup_failed(error.into()).await;
         }
-        let found = self.discover_account(origin).await?;
+        let found = match self.discover_account(origin).await {
+            Ok(found) => found,
+            Err(failed) => return self.first_setup_failed(failed).await,
+        };
         let key = found.body().service_key;
         if unchecked && key == old_key {
-            return sent;
+            return self.first_setup_failed(error.into()).await;
         }
         if found.body().association == AccountAssociation::Absent
             && !self.set_up_at_homeserver().await?
@@ -2064,7 +2110,10 @@ impl Signer {
         nonce: [u8; 16],
         policy: IdentityPolicy,
     ) -> Result<()> {
-        let found = self.discover_account(origin).await?;
+        let found = match self.discover_account(origin).await {
+            Ok(found) => found,
+            Err(failed) => return self.first_setup_failed(failed).await,
+        };
         if found.body().association == AccountAssociation::Absent {
             // The first version's backup would replace the one there.
             if self.set_up_at_homeserver().await? {
