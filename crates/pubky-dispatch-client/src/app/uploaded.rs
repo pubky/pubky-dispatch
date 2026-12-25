@@ -75,7 +75,7 @@ const MARK_BYTES: u64 = 256;
 // The marks of one upload fit the room a feed item has in its read's commit.
 const _: () = assert!(2 * (MAX_MARKED_KEYS as u64) * MARK_BYTES <= super::feed::ITEM_ROOM_BYTES);
 
-fn record_reread_key(key: &[u8; 32]) -> String {
+pub(super) fn record_reread_key(key: &[u8; 32]) -> String {
     format!("{RECORD_REREAD_PREFIX}{}", b64(key))
 }
 

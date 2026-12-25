@@ -2,7 +2,7 @@
 
 use futures_util::StreamExt;
 use pubky_dispatch_core::Error;
-use pubky_dispatch_core::history::StoredKind;
+use pubky_dispatch_core::history::{StoredKind, stored_epoch, stored_name};
 
 use super::super::App;
 use super::{HistoryHomeserver, Place};
@@ -14,6 +14,26 @@ pub(super) const READS_AT_ONCE: usize = 8;
 
 /// What a read of one file gave: its bytes, `None` where it isn't there.
 pub(super) type FileRead = Result<Option<Vec<u8>>, TransportError>;
+
+/// What the bytes read for a stored file are to the app.
+pub(super) enum Opened<T> {
+    /// The file its name says.
+    File(T),
+    /// The app can't have it yet: it is of a later version or sealed under a key the app lacks.
+    Closed,
+    /// It isn't there, or is another file than its name says.
+    Gone,
+}
+
+impl<T> Opened<T> {
+    pub(super) fn map<U>(self, change: impl FnOnce(T) -> U) -> Opened<U> {
+        match self {
+            Self::File(file) => Opened::File(change(file)),
+            Self::Closed => Opened::Closed,
+            Self::Gone => Opened::Gone,
+        }
+    }
+}
 
 /// Read `paths`, [`READS_AT_ONCE`] at a time: what each gave, in their order.
 pub(super) async fn read_all(
@@ -42,8 +62,7 @@ pub(super) async fn current(
 }
 
 impl App {
-    /// What the Homeserver gave for the file `name` of `place`, read with `read`: `None` where it
-    /// isn't there, is another file than its name says, or is one this app can't read yet.
+    /// What the Homeserver gave for the file `name` of `place`, read with `read`.
     pub(super) fn open_stored<T>(
         &self,
         place: &Place,
@@ -51,9 +70,20 @@ impl App {
         name: &[u8; 32],
         bytes: Option<&[u8]>,
         read: impl FnOnce(&[u8]) -> Result<T, Error>,
-    ) -> Option<T> {
+    ) -> Opened<T> {
+        let Some(bytes) = bytes.filter(|bytes| stored_name(bytes) == *name) else {
+            return Opened::Gone;
+        };
+        let keys = &self.state.scope_keys;
+        if stored_epoch(bytes).is_ok_and(|epoch| keys.get(epoch, place.read_scope()).is_none()) {
+            return Opened::Closed;
+        }
         let binding = place.binding(&self.state.meta.identity);
-        let json = binding.open(kind, &self.state.scope_keys, name, bytes?);
-        json.and_then(|json| read(&json)).ok()
+        let json = binding.open(kind, keys, name, bytes);
+        match json.and_then(|json| read(&json)) {
+            Ok(file) => Opened::File(file),
+            Err(Error::LaterVersion(_)) => Opened::Closed,
+            Err(_) => Opened::Gone,
+        }
     }
 }

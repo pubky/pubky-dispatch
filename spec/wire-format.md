@@ -1179,7 +1179,7 @@ The files of a history at the Homeserver and the value of its history record (sp
 |---|---|---|---|
 | `v` | int | yes | 1 |
 | `pages` | array | yes | `b64(32)` each, at least one, none twice |
-| `lost_before` | time | no | set once a part of the index was lost, and then kept by every later root |
+| `lost_before` | time | no | set once a part of the index was lost (spec 10.4, A lost part), and then kept by every later root |
 
 - A `v` other than 1 can't be read. An app never writes in place of a root or history record with a later `v`, nor of one sealed under a scope key it lacks.
 - A reader skips a record whose `collection` it doesn't know, and takes the rest of the file.

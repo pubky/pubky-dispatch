@@ -390,6 +390,9 @@ async fn test_moved_record_reads_as_deleted_to_an_app_without_a_copy() {
     assert_eq!(record.content, RecordContent::Deleted);
     assert!(!record.deleted && !record.flagged);
     assert!(tablet.flagged_writes().await.unwrap().is_empty());
+    // The protocol isn't asked to put the record back.
+    assert_eq!(s.protocol.deletion_calls.load(SeqCst), 0);
+    assert!(tablet.state.deletions.is_empty());
     let written = tablet
         .put_record(&target, &value(&["next"]), vec![])
         .await

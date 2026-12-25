@@ -12,8 +12,8 @@ use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::{App, AppError, Collection, SharedRecord};
-use super::files::{FileRead, READS_AT_ONCE, current, read_all};
-use super::index::root_to_read;
+use super::files::{FileRead, Opened, READS_AT_ONCE, current, read_all};
+use super::index::{Standing, standing};
 use super::{HistoryHomeserver, Place};
 use crate::error::TransportError;
 
@@ -31,7 +31,9 @@ pub struct HistoryRun {
     ended: bool,
     /// The histories still to go through, found when the run began.
     places: Option<VecDeque<Place>>,
-    /// The roots of the first of them that the run opened, by name.
+    /// The root of the first of them whose index the last task is for.
+    asked: Option<[u8; 32]>,
+    /// The roots of it that the run opened, by name.
     roots: BTreeMap<[u8; 32], IndexRoot>,
 }
 
@@ -95,6 +97,16 @@ impl HistoryTask {
     }
 }
 
+/// The roots and pages of a read that the app can't go by.
+#[derive(Default)]
+struct Unread {
+    /// Whether one isn't there, or is another file than its name says.
+    gone: bool,
+    /// Whether one is there that this app can't read: of a later version, or sealed under a key it
+    /// lacks.
+    closed: bool,
+}
+
 /// What a step of a run came to.
 enum Step {
     /// Read these files of one kind.
@@ -142,7 +154,7 @@ impl App {
                 .and_then(|places| places.front())
                 .cloned()
             {
-                match self.history_step(&place, &run.roots).await {
+                match self.history_step(&place, run).await {
                     Ok(Step::Read(kind, names)) => {
                         run.out = true;
                         return Ok(Some(HistoryTask {
@@ -239,12 +251,17 @@ impl App {
     async fn history_step(
         &mut self,
         place: &Place,
-        roots: &BTreeMap<[u8; 32], IndexRoot>,
+        run: &mut HistoryRun,
     ) -> Result<Step, AppError> {
-        let Some(name) = root_to_read(&self.history_view(), place)? else {
+        let (standing, _) = standing(&self.history_view(), place)?;
+        if matches!(standing, Standing::None | Standing::Whole(_)) {
+            self.note_given(place);
+        }
+        let Standing::Behind(name) = standing else {
             return Ok(Step::Done);
         };
-        let Some(root) = roots.get(&name) else {
+        run.asked = Some(name);
+        let Some(root) = run.roots.get(&name) else {
             return Ok(Step::Read(StoredKind::Root, vec![name]));
         };
         let kept = self.kept_pages(place)?;
@@ -280,7 +297,7 @@ impl App {
         let files = match read {
             Ok(files) => files,
             Err(error) => {
-                stop(run, &error);
+                self.stop(run, &place, &error);
                 return Ok(());
             }
         };
@@ -292,29 +309,32 @@ impl App {
                 Err(error) => failed = Some(error),
             }
         }
-        let all = self.take_index_files(&place, kind, opened, run).await?;
+        let unread = self.take_index_files(&place, kind, opened, run).await?;
         if let Some(error) = failed {
-            stop(run, &error);
-        } else if !all {
+            self.stop(run, &place, &error);
+        } else if unread.closed || unread.gone {
             // Another app's index may have taken the place of the one just read.
             if self.read_record_again(&place).await? {
                 run.roots.clear();
             } else {
+                if !unread.closed {
+                    self.note_withheld(&place, run.asked);
+                }
                 run.leave();
             }
         }
         Ok(())
     }
 
-    /// Keep the roots and pages read: whether the app can go by every one.
+    /// Keep the roots and pages read, and say whether there are any the app can't go by.
     async fn take_index_files(
         &mut self,
         place: &Place,
         kind: StoredKind,
         files: Vec<([u8; 32], Option<Vec<u8>>)>,
         run: &mut HistoryRun,
-    ) -> Result<bool, AppError> {
-        let mut all = true;
+    ) -> Result<Unread, AppError> {
+        let mut unread = Unread::default();
         let mut pages = Vec::new();
         for (name, bytes) in files {
             let bytes = bytes.as_deref();
@@ -325,18 +345,25 @@ impl App {
                 let page = self.open_stored(place, kind, &name, bytes, IndexPage::read);
                 page.map(|page| pages.push((name, page)))
             };
-            all &= taken.is_some();
+            match taken {
+                Opened::File(()) => {}
+                Opened::Closed => unread.closed = true,
+                Opened::Gone => unread.gone = true,
+            }
         }
         self.keep_pages(place, pages).await?;
-        Ok(all)
+        Ok(unread)
     }
-}
 
-/// End the run where the Homeserver may not answer at all, or leave the history where it
-/// answers and gives nothing, as to an app without access to the folder.
-fn stop(run: &mut HistoryRun, error: &TransportError) {
-    match error {
-        TransportError::Refused(_) | TransportError::TooLarge(_) => run.leave(),
-        _ => run.ended = true,
+    /// End the run where the Homeserver may not answer at all, or leave the history where it
+    /// answers and gives nothing, as to an app without access to the folder.
+    fn stop(&mut self, run: &mut HistoryRun, place: &Place, error: &TransportError) {
+        match error {
+            TransportError::Refused(_) | TransportError::TooLarge(_) => {
+                self.note_withheld(place, run.asked);
+                run.leave();
+            }
+            _ => run.ended = true,
+        }
     }
 }

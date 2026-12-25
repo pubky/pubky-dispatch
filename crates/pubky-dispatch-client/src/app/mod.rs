@@ -98,7 +98,7 @@ pub use events::{
 pub use feed::{FEED_PAGES_PER_READ, ReceiveReport, SENDER_REREAD_MS};
 pub use health::{ProviderHealth, RecoveryNotice};
 pub use held_cursor::HeldCursor;
-pub use history::{History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask};
+pub use history::{History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, Moved};
 pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS};
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};
 pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordExpiry};
@@ -827,6 +827,10 @@ pub(crate) struct AppState {
     pub(crate) held: BTreeMap<u64, HeldEntry>,
     deletions: deletion::Observations,
     deletion_receipts: deletion::Receipts,
+    /// The indexes of histories opened from the store. In memory only.
+    open_indexes: history::OpenIndexes,
+    /// The indexes the Homeserver answered for and didn't give. In memory only.
+    withheld_indexes: history::WithheldIndexes,
     put_backs: put_back::Holds,
     pub(crate) retries: BTreeMap<u64, RetryEntry>,
     /// The counts of the store's retries at entries stored locally, by local ID.
@@ -1357,6 +1361,8 @@ impl App {
                 held: BTreeMap::new(),
                 deletions: BTreeMap::new(),
                 deletion_receipts: BTreeMap::new(),
+                open_indexes: history::OpenIndexes::default(),
+                withheld_indexes: history::WithheldIndexes::default(),
                 put_backs: BTreeMap::new(),
                 retries: BTreeMap::new(),
                 stored_retries: BTreeMap::new(),
@@ -1778,6 +1784,8 @@ impl App {
             held: reader.scan_numbered("held/").await?,
             deletions: deletion::load(reader).await?,
             deletion_receipts: deletion::load_receipts(reader).await?,
+            open_indexes: history::OpenIndexes::default(),
+            withheld_indexes: history::WithheldIndexes::default(),
             put_backs: put_back::load(reader).await?,
             retries: reader.scan_numbered("retry/").await?,
             stored_retries: reader.scan_numbered("sretry/").await?,
@@ -3466,6 +3474,8 @@ impl App {
                 held: backup.waiting.held.iter().copied().collect(),
                 deletions,
                 deletion_receipts,
+                open_indexes: history::OpenIndexes::default(),
+                withheld_indexes: history::WithheldIndexes::default(),
                 put_backs,
                 retries: backup.waiting.feed_retries.iter().copied().collect(),
                 stored_retries: backup.waiting.retries.iter().copied().collect(),
@@ -5508,6 +5518,7 @@ impl App {
         self.forget_unawaited();
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
+        self.state.open_indexes.clear();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
     }

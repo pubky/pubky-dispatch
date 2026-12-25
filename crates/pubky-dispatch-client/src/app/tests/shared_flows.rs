@@ -79,6 +79,9 @@ pub(crate) struct ItemsProtocol {
     pub(crate) forbids_deletes: std::sync::atomic::AtomicBool,
     /// Whether the finished records of the protocol's collections move to history files.
     pub(crate) has_history: std::sync::atomic::AtomicBool,
+    /// The item each receive step asks for in the history, and what it was told.
+    asks_moved: std::sync::Mutex<Option<[u8; 32]>>,
+    told_moved: std::sync::Mutex<Vec<crate::app::Moved>>,
     /// An item no write may hold, seen or not: a check of the protocol's own that a first
     /// write fails too.
     pub(crate) forbidden: std::sync::Mutex<Option<String>>,
@@ -146,6 +149,10 @@ impl Protocol for ItemsProtocol {
         message: &ReceivedMessage,
         cx: &mut crate::app::ReceiveContext<'_>,
     ) -> Outcome {
+        if let Some(key) = &*self.asks_moved.lock().unwrap() {
+            let told = cx.moved(&items().name, &items().policy, key, 0).unwrap();
+            self.told_moved.lock().unwrap().push(told);
+        }
         if self
             .append_item_on_note
             .load(std::sync::atomic::Ordering::Relaxed)

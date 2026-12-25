@@ -914,11 +914,20 @@ For example, `tasks` could keep one history for its closed tasks, with the histo
 - The **index root** lists the pages.
 - The history record names the current root.
 
-Files, pages and roots are sealed under the read scope's key as record values are, named by the hash of their bytes, and never changed: other content is another file. The history record says only where to look.
+Files, pages and roots are sealed under the read scope's key as record values are, named by the hash of their bytes, and never changed: other content is another file. The history record says only where to look. A history record that an app can't read, for a later version, a missing scope key, a divergent view (Section 12.6) or a write it doesn't take, never counts as none.
 
-**Looking a record up.** The app reads the root the history record names and the pages it lacks. If the root or a page isn't there, it reads the history record once more, and starts again if that names another root.
+**Looking a record up.** The app reads the root the history record names and the pages it lacks. It goes by the history record as it verified it at or after the read that found the record gone. Until it has, as after a read of one record ahead of the feed, or while it owes a listing of its collections or another read of the history record, it can't tell. A listing of several collections reads the history records last, so that they aren't older than the records it found missing. If the root or a page isn't there, it reads the history record once more, and starts again if that names another root.
 
-- An app keeps the index it has read, as a union: a later root that lacks a file the app knows never removes it.
+- *Not listed* is an answer only when the app has read the whole index.
+- Otherwise the app *can't tell*: the Homeserver doesn't answer or refuses, or a page or a root is missing, doesn't open, has a later version, or differs from its name. A key that isn't listed can't be told either where the root's `lost_before` is later than the date the protocol gives the record (A lost part, below).
+- An app keeps the index it has read, as a union: a later root that lacks a file the app knows never removes it, and one with an earlier `lost_before`, or none, never takes a later one back.
+- An app whose grant lacks the folder can't tell, and does everything that needs no look-up.
+
+**After a provider loss** (Section 12.6), or while the app finds no history record and `recovery_from` is set, the history record may be older than the files. A history record is settled when its version's generation is above `recovery_from`, its view shows it neither divergent nor doubtful, and the app takes its current write. Until then *not listed* is no answer.
+
+**A lost part.** The Homeserver the identity names can lose the root or a page: it answers that the file isn't there, or gives bytes that differ from the name or don't open, while the history record, or a root still in the folder, names it. An answer that doesn't come, or a refusal, is no loss. A lost history file needs nothing: its page still says which records can't be told.
+
+**Limits of this.** Any app holding the write scope can delete a record without moving it, as for any ordinary record. The other apps keep their copies, and the protocol decides what a missing record means. An app with the folder can remove files. The others then can't tell, and never take a record as not listed.
 
 ## 11. Delivery
 
