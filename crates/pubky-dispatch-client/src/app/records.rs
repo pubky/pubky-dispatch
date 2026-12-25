@@ -997,15 +997,18 @@ impl HeldRecord {
 
     /// What the current write of a record at the Dispatch goes over: the write whose version it
     /// names, a delete perhaps, as the Dispatch takes none in between. The write itself where it
-    /// creates the record or came in a recovery upload.
-    pub(super) fn written_over(&self) -> FeedPosition {
+    /// creates the record or came in a recovery upload, and where it goes over one that did, whose
+    /// version is from before the loss of generation `lost`: when that came isn't known.
+    pub(super) fn written_over(&self, lost: Option<u64>) -> FeedPosition {
         let (write, applied) = match &self.follow {
             Some(followed) => (followed.version, followed.applied),
             None => (self.write_version(), self.applied),
         };
         let over = write.expected_version;
         let uploaded = applied != applied_at(write.version, applied.item_hash);
-        let (generation, seq) = if uploaded || over == RecordVersion::NONE {
+        let over_upload =
+            lost.is_some_and(|lost| over.generation <= lost && lost < applied.generation);
+        let (generation, seq) = if uploaded || over_upload || over == RecordVersion::NONE {
             (applied.generation, applied.seq)
         } else {
             (over.generation, over.version)
@@ -2331,7 +2334,7 @@ impl App {
         )
     }
 
-    async fn fetch_record_application(
+    pub(super) async fn fetch_record_application(
         &mut self,
         key: &[u8; 32],
         collection: &Collection,

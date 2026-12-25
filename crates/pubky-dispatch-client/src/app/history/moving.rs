@@ -16,6 +16,7 @@ use pubky_dispatch_core::ops::{Condition, RecordVersion, check_record_version};
 use serde::{Deserialize, Serialize};
 
 use super::super::records::store_corrupt;
+use super::super::state::decode;
 use super::super::{
     App, AppError, CLOCK_TOLERANCE_MS, DAY_MS, OpBatch, ProviderLoss, RecordContent, SharedRecord,
     server_time_in,
@@ -159,12 +160,31 @@ struct Note {
     own: Vec<String>,
 }
 
+impl Note {
+    /// The paths of roots and pages in it.
+    fn paths(&self) -> impl Iterator<Item = &String> {
+        self.replaced.iter().chain(&self.own)
+    }
+}
+
+/// The history folder of the root or page at `path`, `None` where it isn't the path of one.
+fn folder_of(path: &str) -> Option<&str> {
+    let (kind, name) = path.rsplit_once('/')?;
+    let (folder, kind) = kind.split_at(kind.rfind('/')?.saturating_add(1));
+    let kinds = [StoredKind::Root, StoredKind::Page];
+    let is_kind = kinds.iter().any(|known| known.name() == kind);
+    (is_kind && unb64_array::<32>(name).is_ok()).then_some(folder)
+}
+
 /// Whether `path` is that of a root or a page of `place`. Nothing else is ever removed.
 fn is_index_path(place: &Place, path: &str) -> bool {
-    [StoredKind::Root, StoredKind::Page].iter().any(|kind| {
-        path.strip_prefix(&kind.folder(&place.folder))
-            .is_some_and(|name| unb64_array::<32>(name).is_ok())
-    })
+    folder_of(path) == Some(&place.folder)
+}
+
+/// Whether `value` reads as the row `histn/<K>` it is under. The key doesn't tell the folder that
+/// its paths have to be in.
+pub(super) fn is_note_row(_: &str, value: &[u8]) -> bool {
+    decode::<Note>(value).is_ok_and(|note| note.paths().all(|path| folder_of(path).is_some()))
 }
 
 fn note_key(place: &Place) -> String {
@@ -825,7 +845,8 @@ impl App {
 
     /// Go on from what an earlier write noted: first the roots and pages in the note go that the
     /// current index doesn't name, so that runs that don't get through leave no more behind than
-    /// one does. Where nothing is left of the index that a history record names, all of them stay.
+    /// one does. Where nothing is left of the index that a history record names, or that a lost
+    /// service may have had, all of them stay: they may be all that shows it.
     /// A file that no index lists, since the app stopped before its history record was accepted,
     /// is read then, to be listed next. While the app can't read it yet, no other file takes its
     /// place in the note.
@@ -843,7 +864,7 @@ impl App {
         });
         let paths = note.replaced.into_iter().chain(note.own);
         let left: Vec<_> = paths.filter(|path| !current.contains(path)).collect();
-        let is_known = index.is_some() || at.over.is_none();
+        let is_known = index.is_some() || at.over.is_none() && at.lost.everything.is_none();
         if is_known && !left.is_empty() {
             // Another app may have named or joined some of them since.
             let another = self.another_write(place).await?;
@@ -870,12 +891,8 @@ impl App {
     /// What this app noted for `place`.
     async fn note(&self, place: &Place) -> Result<Option<Note>, AppError> {
         let note = self.reader().get::<Note>(&note_key(place)).await?;
-        if let Some(Note { replaced, own, .. }) = &note
-            && !replaced
-                .iter()
-                .chain(own)
-                .all(|path| is_index_path(place, path))
-        {
+        let is_whole = |note: &Note| note.paths().all(|path| is_index_path(place, path));
+        if note.as_ref().is_some_and(|note| !is_whole(note)) {
             return Err(store_corrupt());
         }
         Ok(note)

@@ -945,7 +945,8 @@ pub struct App {
     protocols: ProtocolSet,
     config: AppConfig,
     ns: String,
-    state: AppState,
+    /// On the heap: every caller that holds the app by value has its size on the stack.
+    state: Box<AppState>,
     client: DispatchClient,
     /// The next state-changing call must reload from the store.
     reload: bool,
@@ -1377,7 +1378,7 @@ impl App {
                 registered: false,
                 pending: Vec::new(),
             };
-            let state = AppState {
+            let state = Box::new(AppState {
                 meta: meta.clone(),
                 keys: keys.clone(),
                 cert: cert.clone(),
@@ -1441,7 +1442,7 @@ impl App {
                 next_duty: FIRST_DUTY,
                 duty_epoch: state::DutyEpoch::random()?,
                 erasing: None,
-            };
+            });
             let mut app = App {
                 env,
                 clock,
@@ -1775,7 +1776,7 @@ impl App {
         Ok(())
     }
 
-    async fn read_state(reader: &Reader) -> Result<AppState, AppError> {
+    async fn read_state(reader: &Reader) -> Result<Box<AppState>, AppError> {
         let meta: Meta = reader
             .get(key::META)
             .await?
@@ -1822,7 +1823,7 @@ impl App {
         let health = health::ServiceHealth::read(reader, meta.generation).await?;
         let display_read = display::load(reader, &meta, health.display_id).await?;
         let base_unread: Option<RecordBaseCause> = reader.get(key::RECORD_BASE).await?;
-        Ok(AppState {
+        Ok(Box::new(AppState {
             keys,
             cert,
             renewal,
@@ -1880,7 +1881,7 @@ impl App {
             duty_epoch: reader.get(key::DUTY_EPOCH).await?.ok_or_else(missing)?,
             erasing: reader.get(provider::keys::ERASING).await?,
             meta,
-        })
+        }))
     }
 
     /// The app's backup (Dispatch spec 12.4): its keys, certificate and record, scope keys
@@ -2736,10 +2737,13 @@ impl App {
             // A load reads only part of the store. What it leaves unread and damaged could
             // fail every read of the feed, so it is found here and the restore repairs it:
             // the owed calls as each read takes them, one owed to a protocol not registered
-            // here included, which the restore leaves out.
+            // here included, which the restore leaves out, and what is kept of the histories.
             Self::owed_calls_in(&reader, protocols).await?;
             let kept = Self::kept_for_protocol(&reader, protocols).await?;
-            if kept.is_none_or(|kept| kept.lost_duties > 0) || !reader.reads_whole().await? {
+            if kept.is_none_or(|kept| kept.lost_duties > 0)
+                || !reader.reads_whole().await?
+                || !history::unreadable_rows(&reader).await?.is_empty()
+            {
                 return Ok(None);
             }
             let mut app =
@@ -3504,7 +3508,7 @@ impl App {
                 .into_iter()
                 .filter(|seq| *seq > backup.cursor.seq)
                 .collect();
-            let state = AppState {
+            let mut state = Box::new(AppState {
                 meta: meta.clone(),
                 keys: backup.keys.clone(),
                 cert: cert.clone(),
@@ -3596,7 +3600,7 @@ impl App {
                 next_duty: FIRST_DUTY,
                 duty_epoch: state::DutyEpoch::random()?,
                 erasing: None,
-            };
+            });
             // Every restore takes the backup's owed calls, each checked as a carried one is
             // and keeping only the protocols registered here; one that isn't whole, or is
             // owed to none of them, is left behind and counted. The restore replaces each
@@ -3653,6 +3657,12 @@ impl App {
             } else {
                 send::LiveOutbox::default()
             };
+            // The wipe leaves what the device keeps of the histories, but none that doesn't read.
+            let unread_history = if same_installation {
+                history::unreadable_rows(&old).await?
+            } else {
+                Vec::new()
+            };
             // The store's message holds, kept apart by kind for the deliveries the restored
             // outbox owes.
             let store_held: BTreeSet<String> = if same_installation {
@@ -3690,12 +3700,9 @@ impl App {
                 .max(old_next)
                 .max(carried.stored_past)
                 .max(duties_past);
-            let state = AppState {
-                duty_epoch: carried.epoch.unwrap_or(state.duty_epoch),
-                next_duty: carried.next_duty.max(FIRST_DUTY),
-                next_stored_id,
-                ..state
-            };
+            state.duty_epoch = carried.epoch.unwrap_or(state.duty_epoch);
+            state.next_duty = carried.next_duty.max(FIRST_DUTY);
+            state.next_stored_id = next_stored_id;
             let mut client = Self::client_for(&env, &meta, &backup.keys, &cert)?;
             client.follow_own_reads(meta.generation, state.health.notice, None);
             let protocols_names = protocols.names();
@@ -3882,6 +3889,9 @@ impl App {
                 tx.delete_all_but(&kept)?;
                 if !same_installation {
                     tx.delete_prefixes(&kept)?;
+                }
+                for key in &unread_history {
+                    tx.delete(key)?;
                 }
                 // The certificate refused goes with its carried duty event, so a read that
                 // finds it again refuses it with no second event; the store's own, newer in

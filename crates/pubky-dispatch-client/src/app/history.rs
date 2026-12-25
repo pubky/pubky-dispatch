@@ -19,6 +19,7 @@ mod join;
 mod look_up;
 mod lost;
 mod moving;
+mod repair;
 mod run;
 mod stubs;
 
@@ -28,6 +29,7 @@ pub(super) use index::{KEPT_IN_PLACE, OpenIndexes, WithheldIndexes, clear_on_lea
 pub(super) use join::JoinedRoots;
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
 pub use moving::{FileFill, Finished, Movable};
+pub(super) use repair::unreadable_rows;
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
 pub(super) use run::{SubScopes, WantedHistories};
 pub(super) use stubs::Stubs;

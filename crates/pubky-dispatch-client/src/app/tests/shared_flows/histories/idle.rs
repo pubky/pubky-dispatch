@@ -22,8 +22,13 @@ async fn assert_rests(s: &Setup, app: &mut App, homeserver: &dyn HistoryHomeserv
 /// `app`, which joined as `name`, takes a renewed certificate, which may have access that the
 /// earlier one lacked.
 async fn renew(s: &Setup, app: &mut App, name: &str) {
+    renew_with(s, app, name, &["sample-a", "sample-b", "sample-c"]).await;
+}
+
+/// `app`, which joined as `name`, takes a renewed certificate with `scopes`.
+pub(super) async fn renew_with(s: &Setup, app: &mut App, name: &str, scopes: &[&str]) {
     s.w.clock.advance_ms(HOUR);
-    let renewed = renewed_cert(s, name, &["sample-a", "sample-b", "sample-c"]);
+    let renewed = renewed_cert(s, name, scopes);
     let earlier = app.cert().clone();
     s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
     app.receive(None).await.unwrap();

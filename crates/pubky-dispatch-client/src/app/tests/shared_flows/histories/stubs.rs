@@ -535,7 +535,13 @@ async fn test_history_record_that_cant_be_taken_is_asked_for_once() {
 /// the app can't take the record: the next background work asks for it again.
 #[tokio::test]
 async fn test_history_record_not_taken_is_read_again_after_no_answer() {
-    for case in ["not hosted", "no record", "earlier record", "no directory"] {
+    for case in [
+        "not hosted",
+        "no record",
+        "earlier record",
+        "the same record",
+        "no directory",
+    ] {
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
         if case == "earlier record" {
@@ -554,6 +560,13 @@ async fn test_history_record_not_taken_is_read_again_after_no_answer() {
         match case {
             "not hosted" => not_hosted(&s),
             "no directory" => no_directory(&s, 0),
+            // The app doesn't take it, and has seen more of the feed by then.
+            "the same record" => {
+                let shown = at_the_dispatch(&s, &phone);
+                put_value(&s, &mut phone, "a", &value(&["1"])).await;
+                directory_without_apps(&s, 1);
+                put_back = Some(answers_from(&s, &phone, shown));
+            }
             _ => put_back = Some(answers_from(&s, &phone, before)),
         }
         let task = phone.next_history_task(&mut HistoryRun::reading()).await;

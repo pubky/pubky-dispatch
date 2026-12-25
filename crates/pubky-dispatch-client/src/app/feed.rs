@@ -857,10 +857,7 @@ impl App {
                     .keys()
                     .all(|seq| self.state.seen.contains(seq))
                 {
-                    after = self
-                        .told
-                        .values()
-                        .fold(after, |front, (_, seq)| front.max(*seq));
+                    after = self.furthest_told();
                 }
             }
             if let Some(at) = resumed
