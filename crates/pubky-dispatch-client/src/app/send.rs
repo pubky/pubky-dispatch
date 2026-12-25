@@ -1021,7 +1021,8 @@ pub enum UndeliverableReason {
     /// (Dispatch spec 11).
     NotAdmitted,
     /// `403 not_current` or `403 cert_expired`: the sender's own certificate isn't current or
-    /// has expired, until it is renewed (Dispatch wire 3.8). Nothing about the recipient.
+    /// has expired, until a renewal makes it current again (Dispatch wire 3.8). Nothing about
+    /// the recipient.
     NotCurrent,
     /// `404` with `hosted: false`: the Dispatch the recipient's newest `identity.json` names
     /// doesn't host it, until it does again or the recipient names another.
@@ -4409,10 +4410,11 @@ pub(super) fn is_local(error: &AppError) -> bool {
 /// of Dispatch spec 6.4 saying "No"; queued again for everything else (the network, `429`,
 /// `503`, a refusal of the app's rules that may lift). `403 not_admitted`, `403 not_current`,
 /// `403 cert_expired` and the `404` of an identity the service doesn't host stay queued for a
-/// bounded time: admission changes when the counterparty adds a kept peer or an invite
-/// (Dispatch spec 7), a renewal makes a certificate current again (Dispatch wire 3.8), and a lost
-/// account comes back or the counterparty moves. So does a refusal whose code this client doesn't
-/// know, which is final for no bytes (Dispatch wire 7.6). Before mapping a `403 not_admitted` to a request that
+/// bounded time (Dispatch spec 11): admission changes when the counterparty adds a kept peer or
+/// an invite (Dispatch spec 7), a renewal makes a certificate current again, also one that
+/// expired (Dispatch wire 3.8), and a lost account comes back or the counterparty moves. So does
+/// a refusal whose code this client doesn't know, which is final for no bytes (Dispatch wire
+/// 7.6). Before mapping a `403 not_admitted` to a request that
 /// presented the message's invite code, the try drops the code ([`code_refused`]).
 fn queued_or(error: AppError) -> Result<Tried, AppError> {
     match &error {

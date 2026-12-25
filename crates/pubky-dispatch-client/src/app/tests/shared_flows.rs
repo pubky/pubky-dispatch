@@ -902,14 +902,15 @@ async fn test_send_refused_for_good_is_failed_at_the_refusal_not_the_queueing() 
 }
 
 /// `403 not_current` and `403 cert_expired` are about the sender's own certificate, not the
-/// recipient: the queued delivery says so, apart from `403 not_admitted`.
+/// recipient: the message stays queued, says so, apart from `403 not_admitted`, and goes
+/// once a renewal makes the certificate current again (Dispatch spec 11).
 #[tokio::test]
 async fn test_send_sender_not_current_is_queued_with_its_reason() {
-    for refused in [ErrorCode::NotCurrent, ErrorCode::CertExpired] {
+    for code in [ErrorCode::NotCurrent, ErrorCode::CertExpired] {
         let s = Setup::new();
         let mut app = s.join("wallet").await;
         let first = s.w.clock.now_ms();
-        s.peer.fail_next("inbox", refused, json!(null));
+        s.peer.fail_next("inbox", code, json!(null));
         let (msg_id, delivery) = app.send(s.note("one")).await.unwrap();
         assert!(
             matches!(
