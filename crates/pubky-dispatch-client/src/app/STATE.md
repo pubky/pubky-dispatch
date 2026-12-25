@@ -101,6 +101,11 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   The codes are classified in one place (`refusal_place`). A refusal with a code this
   client doesn't know is treated as one about the caller, on a first send too (Dispatch wire
   7.6).
+- **A batch refused for a full limit is over** (`429 quota_exceeded`; Dispatch spec 6.4 "Full
+  limits"). Limits are checked after the batch ID, so the batch was never applied, on a first
+  send and on every later one: dropped like any batch refused for good, and no write waits
+  behind it, since only a later write may free the limit. A kept effect's entry is stored and
+  passed instead, and tried again (Dispatch spec 8.2).
 - **A duty event goes in the commit of what it reports** (`duty/<id>`), and is reported
   only once that commit is done: a failed commit reports nothing, and a crash after it
   loses nothing, since every load reports the kept duty events again. A commit that

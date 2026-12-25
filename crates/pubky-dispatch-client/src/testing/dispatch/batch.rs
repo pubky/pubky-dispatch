@@ -70,6 +70,8 @@ struct Draft {
     directory_version: u64,
     apps_version: u64,
     reachable_since: BTreeMap<[u8; 16], u64>,
+    /// What each record this batch wrote so far counts against the storage quota.
+    record_bytes: BTreeMap<[u8; 32], u64>,
 }
 
 /// What the no-op and rate rules compare a batch with, before it (Dispatch wire 6.4 step 7).
@@ -234,7 +236,7 @@ impl Inner {
         let (mut draft, states) = {
             let is_current = |app: &[u8; 16]| self.app_current(&self.apps, app);
             let cx = OpContext {
-                limits: self.admission_limits(),
+                limits: self.ops_limits,
                 writer: caller,
                 cert: cert.as_ref(),
                 apps: &self.apps,
@@ -452,6 +454,7 @@ impl Inner {
             directory_version: self.directory_version,
             apps_version: self.apps_version,
             reachable_since: self.reachable_since.clone(),
+            record_bytes: BTreeMap::new(),
         }
     }
 
@@ -485,12 +488,15 @@ impl Inner {
                 .ok_or_else(|| Refusal::bad_request("Dispatch wire 6.2: for an app only"))
         };
         let state = match &body.kind {
-            OpKind::RecordPut(_) => draft.shared.record_put(op, cx, generation, seq)?,
+            OpKind::RecordPut(_) => {
+                let written = &mut draft.record_bytes;
+                draft.shared.record_put(op, cx, generation, seq, written)?
+            }
             OpKind::Claim(fields) => draft.shared.claim(fields, cx)?,
             OpKind::AllowPut { pubky, reason } => draft.shared.allow_put(pubky, *reason, cx)?,
             OpKind::AllowDelete { pubky, reason } => draft.shared.allow_delete(pubky, *reason),
-            OpKind::DenyPut { pubky } => draft.shared.deny(pubky, true)?,
-            OpKind::DenyDelete { pubky } => draft.shared.deny(pubky, false)?,
+            OpKind::DenyPut { pubky } => draft.shared.deny(pubky, true, cx)?,
+            OpKind::DenyDelete { pubky } => draft.shared.deny(pubky, false, cx)?,
             OpKind::InviteCodePut(put) => draft.shared.invite_code_put(put, cx)?,
             OpKind::InviteCodeDelete { code_hash } => draft.shared.invite_code_delete(code_hash)?,
             OpKind::AppPut { record } => self.app_put(draft, own()?.0, record)?,
