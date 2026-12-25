@@ -12,7 +12,7 @@ The Dispatch cannot read message contents or shared record values. Each protocol
 
 - **Inbox** messages arrive in envelopes sealed to the recipient apps' current receive keys. Each app tracks its position in the feed with a cursor.
 - **Admission** allows peers kept by a managing app, peers with a reply grant and holders of an invite code to send messages. An app can grant a reply when it writes to a peer or invites one to write first. An identity can also let strangers ask to connect. Deny lists, quotas and per-sender shares limit what each sender can do.
-- **Claims and shared records** change in batches of signed operations. The Dispatch applies each batch in full or rejects it. For each accepted batch, it signs the transition proof and the head of the identity's hash chain.
+- **Claims and shared records** change in batches of signed operations. The Dispatch applies each batch in full or rejects it. It signs the head of the identity's hash chain and a transition proof for each operation it adds to the chain.
 - **The directory** serves the latest `identity.json`, current app records, receive keys and key bundles.
 - **Identity management** covers enrollment, app approval and revocation, handover to another signer and account erasure.
 - **[Recovery after provider loss](spec/spec.md#126-provider-loss-o-unreachable-or-hostile)** lets an identity resume at a new Dispatch if the old provider is unavailable or untrusted. The service does not yet support [cooperative moves](spec/spec.md#125-moving-to-another-provider-cooperative) between providers.
