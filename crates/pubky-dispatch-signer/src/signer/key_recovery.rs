@@ -609,14 +609,11 @@ impl Signer {
                 let records = state::read(&store, &identity).await?;
                 let mut local = RestoreLocal::unusable(records, &identity, SavedTakeOver::Binds)?;
                 first = local.first_account_origin.take();
-                (
-                    Some(fresh_records(identity, [0; 16], Some(&local))),
-                    copies_of(&local),
-                    None,
-                )
+                let fresh = state::fresh(&store, identity, [0; 16]).await?;
+                (Some(fresh_records(fresh, &local)), copies_of(&local), None)
             }
         };
-        let signer = Self::restore_target(env, keyring, store)?;
+        let signer = Self::restore_target(env, keyring, store).await?;
         let kept = kept.unwrap_or_else(|| signer.state.clone());
         Ok(signer
             .key_plan(
@@ -649,9 +646,14 @@ impl Signer {
             .survey)
     }
 
+    /// New records for this signer's install ([`state::fresh`]).
+    async fn new_records(&self) -> Result<SignerState> {
+        state::fresh(&self.store, self.state.identity, self.state.install).await
+    }
+
     /// The survey over the unusable records `local` was read from.
     pub(super) async fn survey_over(&self, local: &RestoreLocal) -> Result<KeyRecoverySurvey> {
-        let kept = fresh_records(self.state.identity, self.state.install, Some(local));
+        let kept = fresh_records(self.new_records().await?, local);
         let first = local.first_account_origin.as_deref();
         let plan = self
             .key_plan(&kept, &copies_of(local), None, first, None)
@@ -890,7 +892,7 @@ impl Signer {
             Found::InPlace => (self.state.clone(), marks_of(&self.state)?, Held::InPlace),
             Found::Fresh(None) => (self.state.clone(), Vec::new(), Held::Fresh),
             Found::Fresh(Some(local)) => (
-                fresh_records(self.state.identity, self.state.install, Some(&local)),
+                fresh_records(self.new_records().await?, &local),
                 copies_of(&local),
                 Held::Unusable,
             ),
@@ -1521,9 +1523,11 @@ pub(super) struct LossFound {
 }
 
 /// [`LossFound`] from what the store read, `records`: a state that decodes counts whatever it
-/// says, and so does a version a flow that decodes signed; nothing else is kept. A new
-/// install's records, `install`, when no state decodes.
-fn loss_found(records: state::ReadRecords, identity: [u8; 32], install: [u8; 16]) -> LossFound {
+/// says, and so does a version a flow that decodes signed; nothing else is kept but the
+/// version that the new records `fresh` ([`state::fresh`]) sign above. Those are what it
+/// starts from when no state decodes.
+fn loss_found(records: state::ReadRecords, fresh: &SignerState) -> LossFound {
+    let identity = fresh.identity;
     let state = records.state.ok().flatten();
     let flow = records.flow.ok().flatten();
     let mut local = RestoreLocal::from_state(state.clone(), &identity);
@@ -1558,7 +1562,7 @@ fn loss_found(records: state::ReadRecords, identity: [u8; 32], install: [u8; 16]
         local.epoch_through = Some(local.epoch_through.unwrap_or(0).max(doc.data_epoch()));
         marks.push(doc);
     }
-    let mut kept = state.unwrap_or_else(|| SignerState::new(identity, install));
+    let mut kept = state.unwrap_or_else(|| fresh.clone());
     let withheld = std::mem::take(&mut kept.withheld_removals);
     for app in enrolled_revoked.into_iter().chain(withheld) {
         if !kept.tombstones.contains(&app) {
@@ -1568,6 +1572,7 @@ fn loss_found(records: state::ReadRecords, identity: [u8; 32], install: [u8; 16]
     kept.signed_through = local
         .signed_through
         .unwrap_or(0)
+        .max(fresh.signed_through)
         .max(kept.records_behind.unwrap_or(0));
     kept.epoch_through = local.epoch_through.unwrap_or(0);
     // A hand-over in progress lets its target sign the next version, which nothing may show.
@@ -1907,8 +1912,8 @@ impl Signer {
             .await?;
         let records = state::read(&store, &identity).await?;
         records.check_version()?;
-        let mut signer = Self::restore_target(env, keyring, store)?;
-        let found = loss_found(records, identity, signer.state.install);
+        let mut signer = Self::restore_target(env, keyring, store).await?;
+        let found = loss_found(records, &signer.state);
         signer.state = found.kept.clone();
         Ok((signer, found))
     }
@@ -2515,20 +2520,13 @@ fn copies_of(local: &RestoreLocal) -> Vec<IdentityDoc> {
         .collect()
 }
 
-/// The records a recovery with the key alone starts from on a store that held none, or over
-/// the unusable ones `local`: a new install's, with the versions and epochs they spent and,
-/// from a state that still reads, its revocations, earlier times picked, owed deletions and
-/// the certificates that verify, which bind it as this install's own records would.
-fn fresh_records(
-    identity: [u8; 32],
-    install: [u8; 16],
-    local: Option<&RestoreLocal>,
-) -> SignerState {
-    let mut state = SignerState::new(identity, install);
-    let Some(local) = local else {
-        return state;
-    };
-    state.signed_through = local.signed_through.unwrap_or(0);
+/// The records a recovery with the key alone starts from over the unusable ones `local`: the
+/// new ones `state` ([`state::fresh`]), with the versions and epochs `local` spent and, from a
+/// state that still reads, its revocations, earlier times picked, owed deletions and the
+/// certificates that verify, which bind it as this install's own records would.
+fn fresh_records(mut state: SignerState, local: &RestoreLocal) -> SignerState {
+    let identity = state.identity;
+    state.signed_through = state.signed_through.max(local.signed_through.unwrap_or(0));
     state.epoch_through = local.epoch_through.unwrap_or(0);
     if let Some(kept) = &local.state {
         state.records_behind = kept.records_behind;

@@ -38,6 +38,9 @@ pub const SIGNER_NAMESPACE_PREFIX: &str = "signer/";
 
 const STATE_KEY: &[u8] = b"state";
 const FLOW_KEY: &[u8] = b"flow";
+/// The highest version signed for a take-over that ended without winning, which outlives its
+/// records ([`delete`]). It only ever rises, and no row means that none was signed.
+const SPENT_KEY: &[u8] = b"spent";
 
 /// The signer's namespace for an identity: `signer/<identity>`.
 pub fn signer_namespace(identity: &[u8; 32]) -> String {
@@ -930,9 +933,23 @@ impl SignerState {
         }
     }
 
-    /// This installation has neither selected an account nor spent a document version.
+    /// This installation has neither selected an account nor signed a document version for
+    /// one. `signed_through` can still be above 0, from a take-over that ended here ([`fresh`]).
     pub(crate) fn before_first_version(&self) -> bool {
-        self.service.is_none() && self.newest.is_none() && self.signed_through == 0
+        self.service.is_none() && self.newest.is_none()
+    }
+
+    /// The lowest version this install may sign next, over `base` where it builds on one:
+    /// above both that version and every one it signed, here or for a take-over that ended
+    /// (Dispatch spec 4.3, wire 3.3). Every version is numbered by it but the two whose
+    /// number is fixed: an account's first, always 1, which no take-over signs; and a
+    /// take-over's first delivery, always the one after the version handed over (Dispatch wire
+    /// 3.12), so a hand-over is refused where this answers a higher one.
+    pub(crate) fn next_version(&self, base: Option<&IdentityDoc>) -> Result<u64> {
+        base.map_or(0, IdentityDoc::version)
+            .max(self.signed_through)
+            .checked_add(1)
+            .ok_or(RecordsFault::Invariant("the version can't go higher").into())
     }
 
     /// Whether the take-over they hold ended without winning, refused or cancelled, and only
@@ -1616,16 +1633,56 @@ pub(crate) struct Bytes(
     #[serde(with = "pubky_dispatch_core::enc::serde_b64_vec")] pub(crate) Vec<u8>,
 );
 
-/// Delete the records and the flow of `identity`, in one atomic write: once the identity was
-/// handed over, or a take-over was cancelled (Dispatch spec 12.8).
-pub(crate) async fn delete(store: &mut OwnedStoreHandle, identity: &[u8; 32]) -> Result<()> {
-    let ns = signer_namespace(identity);
+/// Delete the records `state` and their flow, in one atomic write: once the identity was
+/// handed over, or a take-over ended without winning (Dispatch spec 12.8). The same write
+/// keeps the highest version such a take-over signed, or one it replaced, as spent. Its
+/// records started from the version kept before ([`fresh`]), so that never goes down.
+pub(crate) async fn delete(store: &mut OwnedStoreHandle, state: &SignerState) -> Result<()> {
+    let ns = signer_namespace(&state.identity);
     let mut batch = WriteBatch::new();
     for key in [STATE_KEY, FLOW_KEY] {
         batch.delete(&ns, key).map_err(RecordsFault::WriteRefused)?;
     }
+    if state.ended_take_over() && state.signed_through > 0 {
+        batch
+            .put(&ns, SPENT_KEY, encode(&state.signed_through)?)
+            .map_err(RecordsFault::WriteRefused)?;
+    }
     store.commit(batch).await?;
     Ok(())
+}
+
+/// The highest version signed here for a take-over that ended without winning, 0 for none.
+/// The number alone: two bodies at one version need the same number, whatever their
+/// generations ([`IdentityDoc::compare`]). A version above it at a lower generation is only an
+/// older one to whoever holds the spent one. A generation kept here could also shut hand-overs
+/// out for good: the old signer can always sign above a number, but can't raise a generation.
+///
+/// # Errors
+///
+/// [`RecordsFault::Damaged`] when it doesn't read; the store's.
+pub(crate) async fn spent(store: &OwnedStoreHandle) -> Result<u64> {
+    match store.get(SPENT_KEY).await? {
+        Some(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|_| RecordsFault::Damaged("the spent version doesn't read").into()),
+        None => Ok(0),
+    }
+}
+
+/// New records of `identity` for the install `install`, for a `store` that holds none to go on
+/// with. They sign above the version [`spent`] keeps. One that doesn't read counts as none:
+/// it never holds back the holder of the identity key, whose calls these records are for.
+pub(crate) async fn fresh(
+    store: &OwnedStoreHandle,
+    identity: [u8; 32],
+    install: [u8; 16],
+) -> Result<SignerState> {
+    let mut state = SignerState::new(identity, install);
+    state.signed_through = match spent(store).await {
+        Err(SignerError::Records(_)) => 0,
+        spent => spent?,
+    };
+    Ok(state)
 }
 
 /// Whether the store holds records for `identity` that a new set-up would replace: any but
@@ -1677,12 +1734,13 @@ impl ReadRecords {
     }
 
     /// Whether these records, which don't read or verify as a pair, show no more than a first
-    /// set-up: no version, alarm or removal in what still reads, and a state of this identity
-    /// and format version, where its header says (Dispatch spec 12.8).
-    pub(crate) fn show_only_a_first_set_up(&self) -> bool {
+    /// set-up: no version above `spent`, alarm or removal in what still reads, and a state of
+    /// this identity and format version, where its header says (Dispatch spec 12.8).
+    pub(crate) fn show_only_a_first_set_up(&self, spent: u64) -> bool {
         let state = match &self.state {
             Ok(Some(state)) => {
                 state.before_first_version()
+                    && state.signed_through <= spent
                     && state.recovery_base.is_none()
                     && gate::refusal(state).is_none()
                     && state.revoked().next().is_none()

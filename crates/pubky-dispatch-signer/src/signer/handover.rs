@@ -569,13 +569,7 @@ impl Signer {
                 Some(take_back) => take_back,
                 None => {
                     let mut body = copy.next_base()?;
-                    body.version = copy
-                        .version()
-                        .max(self.state.signed_through)
-                        .checked_add(1)
-                        .ok_or(SignerError::Records(RecordsFault::Invariant(
-                            "the version can't go higher",
-                        )))?;
+                    body.version = self.state.next_version(Some(&copy))?;
                     body.signer = self.state.install;
                     let doc = {
                         let key = gate::hand_over_key(&self.keyring, &self.state, &self.store)?;
