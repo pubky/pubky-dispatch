@@ -28,7 +28,7 @@
 //! flushes the outbox.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use pubky_dispatch_core::records::IdentityDoc;
 
@@ -64,21 +64,24 @@ impl LaneRequest {
         self.call.await
     }
 
-    /// The same request, which notes when it is first polled if the longest it takes is known.
+    /// The same request, which notes while it is out if the longest it takes is known.
     fn timed(self, clock: &Arc<dyn Clock>) -> (Self, Option<OutSince>) {
         let Some(limit_ms) = self.limit_ms else {
             return (self, None);
         };
-        let polled_ms = Arc::new(OnceLock::new());
+        let since_ms = Arc::new(Mutex::new(None));
         let out = OutSince {
-            polled_ms: Arc::clone(&polled_ms),
+            since_ms: Arc::clone(&since_ms),
             limit_ms,
         };
         let clock = Arc::clone(clock);
+        let note = move |since| *since_ms.lock().unwrap_or_else(PoisonError::into_inner) = since;
         let request = Self {
             call: Box::pin(async move {
-                polled_ms.get_or_init(|| clock.now_ms());
-                self.call.await
+                note(Some(clock.now_ms()));
+                let answer = self.call.await;
+                note(None);
+                answer
             }),
             limit_ms: Some(limit_ms),
         };
@@ -167,9 +170,9 @@ struct Due {
 
 /// How long a request is out at most.
 struct OutSince {
-    /// When it was first polled, app clock: nothing is asked before, however long the turn that
-    /// gave it goes on.
-    polled_ms: Arc<OnceLock<u64>>,
+    /// When it was first polled, app clock, until its answer came: nothing is asked before,
+    /// however long the turn that gave it goes on, and an answer may wait for its turn.
+    since_ms: Arc<Mutex<Option<u64>>>,
     limit_ms: u64,
 }
 
@@ -193,8 +196,8 @@ impl OpenLane {
     /// still while the device sleeps, and the connection is dead then.
     fn is_open(&self, now: u64) -> bool {
         let is_late = |out: &OutSince| {
-            let polled_ms = out.polled_ms.get();
-            polled_ms.is_some_and(|began| now.saturating_sub(*began) > out.limit_ms)
+            let since_ms = *out.since_ms.lock().unwrap_or_else(PoisonError::into_inner);
+            since_ms.is_some_and(|since| now.saturating_sub(since) > out.limit_ms)
         };
         self.is_held() && !self.out.as_ref().is_some_and(is_late)
     }
