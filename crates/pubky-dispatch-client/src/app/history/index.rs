@@ -19,14 +19,12 @@ use pubky_dispatch_core::shared::ApplicationRef;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
-use super::super::feed::received_order;
 use super::super::records::{LIST_DUE, ListDue, store_corrupt, uncertain_write};
 use super::super::state::{Tx, decode};
 use super::super::uploaded::record_reread_key;
 use super::super::{
     App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, Unopened,
 };
-use super::absences::later;
 use super::files::Unusable;
 use super::moving::NOTE_PREFIX;
 use super::{Moved, Place};
@@ -429,10 +427,10 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
     let lost = cx.state().own_doc.body().recovery_from;
     let unknown =
         unknown_write(cx, place)?.filter(|at| lost.is_none_or(|lost| at.generation > lost));
+    if let Some(at) = unknown {
+        return Ok(Standing::Unknown(at));
+    }
     let Some(record) = cx.record(&place.target)? else {
-        if let Some(at) = unknown {
-            return Ok(Standing::Unknown(at));
-        }
         let unsure = lost.is_some() && index_row(cx, place)?.none_after != lost;
         return Ok(if unsure || knows_an_index(cx, place)? {
             Standing::Unjoined { over: None, lost }
@@ -449,9 +447,6 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
         let over = held.map(|held| held.base_application());
         return Ok(Standing::Unjoined { over, lost });
     };
-    if let Some(at) = unknown {
-        return Ok(Standing::Unknown(at));
-    }
     let name = pointer.index;
     if let Some(open) = cx.state().open_indexes.get(&place.key, &name) {
         return Ok(Standing::Whole(open));
@@ -491,43 +486,35 @@ fn unknown_write(cx: &ReceiveContext<'_>, place: &Place) -> Result<Option<FeedPo
     Ok((!is_earlier).then_some(at))
 }
 
-/// Where the app saw that the Dispatch has the record at `key` of `collection` no more, or that it
-/// has none: the later of what the app holds of it and of what a read or a listing ahead of the
-/// feed didn't find. A row of a record gone already doesn't take the later ones. Of one that the
-/// app never held, the feed up to where it was read says so. `None` for a record the Dispatch has
-/// as far as the app knows, which a listing of its collection showed.
-pub(super) fn gone_at(
+/// Whether the history record as the app knows it, up to `known` ([`known_through`]), says of the
+/// record at `key` of `collection` whether it moved, and where to. A record that moves is deleted
+/// after the history record names its file, so the app knows of every move once `known` is as late
+/// as the last place in the feed where the Dispatch may not have had the record. No place is later
+/// than all of these:
+/// - what the feed told, as a stub there may be a delete;
+/// - for a record that isn't at the Dispatch, where the app saw that last: in what it holds of it,
+///   or by a read or a listing ahead of the feed that didn't find it;
+/// - for one that is, the write that its current one goes over.
+pub(super) fn covers(
     cx: &ReceiveContext<'_>,
+    known: Option<FeedPosition>,
     collection: &str,
     key: &[u8; 32],
-) -> Result<Option<FeedPosition>, AppError> {
-    let absent = cx.found_absent(collection, key);
-    let Some(held) = cx.held(key, None)? else {
-        let told = cx.told_of(collection)?;
-        return Ok(Some(
-            absent.map_or(told, |absent| later(cx.state(), absent, told)),
-        ));
+) -> Result<bool, AppError> {
+    let away = match cx.held(key, None)? {
+        Some(held) if held.gone_at().is_none() => [Some(held.written_over()), None],
+        held => [
+            held.map(|held| held.observed()),
+            cx.found_absent(collection, key),
+        ],
     };
-    let gone = held.gone_at();
-    Ok(gone.map(|gone| absent.map_or(gone, |absent| later(cx.state(), absent, gone))))
-}
-
-/// Whether the history record as the app knows it, up to `known` ([`known_through`]), says of a
-/// record found gone at `gone` where it went: found gone later, it may have moved in between, to
-/// a file that only a later index names.
-pub(super) fn covers(
-    state: &AppState,
-    known: Option<FeedPosition>,
-    gone: Option<FeedPosition>,
-) -> bool {
-    gone.is_none_or(|gone| {
-        known.is_some_and(|known| {
-            matches!(
-                received_order(state, gone, known),
-                Some(Ordering::Less | Ordering::Equal)
-            )
+    let told = cx.told_of(collection)?;
+    Ok(known.is_some_and(|known| {
+        away.into_iter().flatten().chain([told]).all(|at| {
+            let order = cx.received_order(at, known);
+            matches!(order, Some(Ordering::Less | Ordering::Equal))
         })
-    })
+    }))
 }
 
 /// What the index on the device says of a record.
@@ -575,7 +562,6 @@ impl<'a> Judge<'a> {
         collection: &str,
         key: &[u8; 32],
     ) -> Result<bool, AppError> {
-        let gone = gone_at(self.cx, collection, key)?;
         let (standing, known) = self.history(place)?;
         let known = *known;
         let telling = matches!(
@@ -583,8 +569,7 @@ impl<'a> Judge<'a> {
             Standing::None | Standing::Behind(_) | Standing::Whole(_)
         );
         let is_unknown = matches!(standing, Standing::Unknown(_));
-        let state = self.cx.state();
-        Ok(is_unknown || telling && known.is_some() && !covers(state, known, gone))
+        Ok(is_unknown || telling && known.is_some() && !covers(self.cx, known, collection, key)?)
     }
 
     /// The history of `place` as the app knows it, looked at once.
@@ -610,9 +595,8 @@ impl<'a> Judge<'a> {
             return Ok(Judged { moved, lost });
         };
         let state = self.cx.state();
-        let gone = gone_at(self.cx, collection, key)?;
         let known = self.history(place)?.1;
-        let is_known = covers(state, known, gone);
+        let is_known = covers(self.cx, known, collection, key)?;
         let (standing, _) = self.history(place)?;
         let moved = match standing {
             Standing::Left => Moved::CantTell { later: false },
@@ -659,8 +643,9 @@ impl App {
     ///   version, or [`SharedRecord`] has a doubt about it;
     /// - the history record the app holds may be older than what it knows of the record: it owes a
     ///   listing of its collections or another read of the history record, or a read or listing
-    ///   ahead of the feed showed that the record isn't at the Dispatch ([`App::look_up`]), or the
-    ///   feed showed a write only as a stub, and the app hasn't read on to the one in its place;
+    ///   ahead of the feed showed that the record isn't at the Dispatch ([`App::look_up`]), or that
+    ///   it is there again, or the feed showed a write only as a stub, and the app hasn't read on to
+    ///   the one in its place;
     /// - the app didn't take a write of the history record that it could check once it has more,
     ///   such as the certificate of the app that made it;
     /// - the app hasn't read the current index, as one whose certificate has no access to the

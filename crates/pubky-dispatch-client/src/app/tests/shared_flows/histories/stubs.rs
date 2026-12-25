@@ -2,7 +2,7 @@
 //! the app didn't take.
 
 use super::idle::assert_moving_rests;
-use super::moving::{RECORDS, live_at_dispatch, move_all, paths, with_finished_records};
+use super::moving::{RECORDS, live_at_dispatch, move_all, paths, put_value, with_finished_records};
 use super::*;
 use crate::app::feed::{Owed, OwedCall};
 use crate::app::state::key;
@@ -154,6 +154,52 @@ async fn test_history_is_unknown_only_up_to_the_head_that_came_with_a_stub() {
     tablet.receive_known(None).await.unwrap();
     assert_eq!(told(&s), [MOVED_LATER, Moved::NoHistory]);
     assert_eq!(moved(&s, &tablet, "b").await, Moved::NoHistory);
+}
+
+/// The writes that the feed shows only as stubs may hide that a record moved and came back. Until
+/// the app has read on it can't tell where that one is, whether it holds the record live or, from
+/// an earlier time, deleted.
+#[tokio::test]
+async fn test_history_is_unknown_while_stubs_may_hide_that_a_record_moved() {
+    for deleted in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        put_value(&s, &mut phone, "b", &value(&["1"])).await;
+        if deleted {
+            delete_as_moved(&s, &mut phone, "b").await;
+        }
+        tablet.receive(None).await.unwrap();
+        assert_eq!(moved(&s, &tablet, "b").await, Moved::NoHistory);
+        if deleted {
+            put_value(&s, &mut phone, "b", &value(&["1"])).await;
+        }
+        let file = move_record_after(&s, &mut phone, "b", &["1"], vec![]).await;
+        put_value(&s, &mut phone, "b", &value(&["1", "2"])).await;
+        let other = put_file(&s, &phone, &[("c", &["1"])]);
+        let root = put_index(&s, &phone, &[file.clone(), other]);
+        name_root(&mut phone, root).await;
+        s.w.dispatch.lock().max_page_scan = Some(1);
+        let mut pages = 0;
+        loop {
+            {
+                let mut dispatch = s.w.dispatch.lock();
+                dispatch.feed_limit = Some(dispatch.feed_reads + 1);
+            }
+            let read = tablet.receive_known(None).await;
+            let case = format!("deleted {deleted}, page {pages}");
+            assert_eq!(moved(&s, &tablet, "b").await, MOVED_LATER, "{case}");
+            assert_eq!(look_up(&s, &tablet, &["b"]).await, [FOUND_LATER], "{case}");
+            if read.is_ok() {
+                break;
+            }
+            pages += 1;
+        }
+        assert!(pages > 2, "{pages}");
+        background(&s, &mut tablet).await;
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &tablet, "b").await, listed, "{deleted}");
+    }
 }
 
 /// The history record written by the wallet under its renewed certificate, naming an index of
@@ -367,6 +413,66 @@ async fn test_history_record_not_taken_counts_after_a_provider_change() {
         background(&s, &mut phone).await;
         let listed = Moved::Listed(vec![file.name]);
         assert_eq!(moved(&s, &phone, "b").await, listed, "{case}");
+    }
+}
+
+/// An app that may only read holds a history record from before a provider loss, and can't take
+/// the one written since. It asks for that one again, and doesn't leave it to an app that may join
+/// the indexes.
+#[tokio::test]
+async fn test_history_record_not_taken_counts_over_one_from_before_a_loss() {
+    let s = with_history();
+    let policy = Policy::new("sample-a", &["sample-update"]);
+    let items = Collection::new("sample.items", policy.clone());
+    let record = Collection::new("sample.history", policy.permanent(None));
+    *s.protocol.collections.lock().unwrap() = Some(vec![items.clone(), record.clone()]);
+    let mut reader = joined(&s, "reader").await;
+    let mut writer = join_scoped(&s, "writer", &["sample-a", "sample-update"]).await;
+    writer.receive(None).await.unwrap();
+    let target = RecordTarget::new(record, b"");
+    let file = put_file(&s, &writer, &[("a", &["1"])]);
+    let root = put_index(&s, &writer, std::slice::from_ref(&file));
+    let value = HistoryPointer::new(root).to_json().unwrap();
+    writer.put_record(&target, &value, vec![]).await.unwrap();
+    lose_service(&s, 1);
+    follow_the_loss(&mut writer).await;
+    follow_the_loss(&mut reader).await;
+    // One that the reader hasn't heard of joins the indexes.
+    let mut late = join_scoped(&s, "late", &["sample-a", "sample-update"]).await;
+    late.receive(None).await.unwrap();
+    background(&s, &mut late).await;
+    let history = reader.record_key(&target).unwrap();
+    {
+        let mut dispatch = s.w.dispatch.lock();
+        let written = dispatch.shared.records.get_mut(&history).unwrap();
+        written.cert = Some(reader.cert().signed().clone());
+    }
+    let before = held_version(&reader, &history).await;
+    assert_eq!(before.map(|version| version.generation), Some(1));
+    no_directory(&s, 0);
+    no_directory(&s, 0);
+    reader.read_record(&target).await.unwrap();
+    assert_eq!(held_version(&reader, &history).await, before);
+    background(&s, &mut reader).await;
+    let wanted = Wanted {
+        key: reader.record_key(&s.target("a")).unwrap(),
+        collection: items.name,
+        policy: items.policy,
+        dated_ms: 0,
+    };
+    for (asks, expected) in [(false, MOVED_LATER), (true, Moved::Listed(vec![file.name]))] {
+        if asks {
+            let mut run = HistoryRun::index_of(std::slice::from_ref(&wanted));
+            finish(&s, &mut reader, &mut run).await;
+        }
+        let Wanted {
+            key,
+            collection,
+            policy,
+            ..
+        } = &wanted;
+        let moved = reader.moved(collection, policy, key, 0).await.unwrap();
+        assert_eq!(moved, expected);
     }
 }
 

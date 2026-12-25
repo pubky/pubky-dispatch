@@ -11,7 +11,7 @@ use super::super::records::{Collection, record_mark};
 use super::super::{App, AppError, AppState, FeedPosition, RecordContent, SharedRecord, WriteBase};
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE, Unusable};
-use super::index::{KeptIndex, Standing, covers, gone_at, standing};
+use super::index::{KeptIndex, Standing, covers, standing};
 use super::run::{Step, Work};
 
 /// What the app holds of records that a history file lacks. In memory only, so a restart compares
@@ -117,8 +117,7 @@ impl App {
                 {
                     continue;
                 }
-                let gone = gone_at(&self.history_view(), &record.collection, &record.key)?;
-                if covers(&self.state, known, gone) {
+                if covers(&self.history_view(), known, &record.collection, &record.key)? {
                     kept.push(record);
                 }
             }
