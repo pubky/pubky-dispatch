@@ -237,6 +237,8 @@ struct Due {
     later: bool,
     /// How long its next turn as later work is.
     later_ms: u64,
+    /// [`Turn::is_long`].
+    is_long: bool,
     /// The origin of its Dispatch, as the lane last read it.
     server: Option<Arc<str>>,
 }
@@ -255,6 +257,7 @@ impl Due {
             came,
             later: false,
             later_ms: TURN_MS,
+            is_long: false,
             server: None,
         }
     }
@@ -265,6 +268,7 @@ impl Due {
             server: self.server.clone(),
             later: self.later || self.unreached,
             turn_ms: if self.later { self.later_ms } else { TURN_MS },
+            is_long: self.is_long,
         }
     }
 
@@ -455,6 +459,7 @@ impl App {
         let goes = std::mem::take(&mut due.goes);
         let goes = if own { Goes::AndStays } else { goes };
         let turn = due.turn(to);
+        due.is_long = false;
         let mark = self.places.take(turn, goes, self.now());
         let lane = Lane {
             to: *to,
@@ -585,13 +590,15 @@ impl App {
     }
 
     /// The read of the `identity.json` for `lane` had to end with its turn. With a copy held the
-    /// next turn goes on by that, as after a read that failed. Without one it reads again, for
-    /// longer.
+    /// next turn goes on by that, as after a read that failed. Without one it makes a whole read.
     async fn lane_read_cut(&mut self, read: &IdentityRead) -> Result<(), AppError> {
         let to = &read.pubky;
         let held = identity::held_copy(&self.reader(), to).await?;
-        if let Some(due) = self.lanes.due.get_mut(to).filter(|_| held.is_some()) {
-            due.read = Some((SourceReads::of_homeserver(read.began.at_ms), true));
+        if let Some(due) = self.lanes.due.get_mut(to) {
+            due.is_long = held.is_none();
+            if held.is_some() {
+                due.read = Some((SourceReads::of_homeserver(read.began.at_ms), true));
+            }
         }
         Ok(())
     }

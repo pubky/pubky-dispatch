@@ -48,7 +48,7 @@ use super::directory::{DispatchAnswer, HomeserverCopy};
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
 use super::lane::{Lane, LaneAnswer, LaneRequest};
-use super::turns::{Ended, Goes, Mark, READ_LIMIT_MS, TURN_MS, Turn, Waiting, Work};
+use super::turns::{Goes, Mark, READ_LIMIT_MS, TURN_MS, Turn, Waiting, Work};
 use super::{
     App, AppError, AppEvent, PARKED_RETRIES_PER_READ, ReceiveReport, Refusal, ServiceTimeSample,
     identity,
@@ -414,11 +414,11 @@ struct AwaitedSender {
     due: Due,
     /// Its number in the line, once it is due.
     came: u64,
-    /// Whether the look-up is later work ([`super::turns`]): from the start for somebody the app
-    /// doesn't keep as a peer, and gave no reply grant.
-    later: bool,
-    /// How long its next turn is.
-    turn_ms: u64,
+    /// The app doesn't keep it as a peer, and gave it no reply grant, so its look-ups are later
+    /// work from the start ([`super::turns`]).
+    is_stranger: bool,
+    /// Its last read was cut short ([`Turn::is_long`]).
+    is_long: bool,
 }
 
 /// When a sender is to be asked for.
@@ -676,8 +676,9 @@ impl PeerRequests {
         Turn {
             work: (WorkKind::Sender, *pubky),
             server: None,
-            later: sender.later || self.failed_last(pubky),
-            turn_ms: sender.turn_ms,
+            later: sender.is_stranger || sender.is_long || self.failed_last(pubky),
+            turn_ms: TURN_MS,
+            is_long: sender.is_long,
         }
     }
 
@@ -1063,11 +1064,10 @@ impl App {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         match answer.map(|answer| answer.kind) {
-            Some(Stepped::Sender(answer, mark)) => {
+            Some(Stepped::Sender(answer, _mark)) => {
                 let read = answer.identity()?;
                 if read.cut {
-                    let last = self.places.ended(&mark, self.now());
-                    self.sender_gave_way(&work.contact, last);
+                    self.sender_gave_way(&work.contact);
                 }
                 self.take_identity(read).await?;
                 Ok(None)
@@ -1290,6 +1290,9 @@ impl App {
                 if !self.may_start(turn.work) {
                     return Ok(None);
                 }
+                if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
+                    sender.is_long = false;
+                }
                 let mark = self.places.take(turn, Goes::InTurn, self.now());
                 let limit_ms = self.read_limit_ms(&mark);
                 let kind = StepKind::Sender(self.ask_identity(pubky, Some(limit_ms)), mark);
@@ -1303,14 +1306,12 @@ impl App {
         Ok(None)
     }
 
-    /// The look-up of `pubky` had to end with its turn, `last`. A sender still awaited is due
-    /// again: behind those that wait and for a longer turn, unless it was cut short.
-    fn sender_gave_way(&mut self, pubky: &[u8; 32], last: Ended) {
+    /// The look-up of `pubky` had to end with its turn. A sender still awaited is due again, behind
+    /// those that wait and for a whole read.
+    fn sender_gave_way(&mut self, pubky: &[u8; 32]) {
         let came = self.lanes.comes();
-        let sender = self.peer_requests.awaited.get_mut(pubky);
-        if let Some(sender) = sender.filter(|_| last != Ended::CutShort) {
-            (sender.came, sender.later) = (came, true);
-            sender.turn_ms = sender.turn_ms.saturating_mul(2);
+        if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
+            (sender.came, sender.is_long) = (came, true);
         }
     }
 
@@ -1381,8 +1382,8 @@ impl App {
                 unlisted,
                 due: Due::No,
                 came: 0,
-                later: !self.knows(pubky).await?,
-                turn_ms: TURN_MS,
+                is_stranger: !self.knows(pubky).await?,
+                is_long: false,
             };
             self.peer_requests.awaited.insert(*pubky, new);
         }
@@ -1427,8 +1428,8 @@ impl App {
                     unlisted: None,
                     due: Due::Now,
                     came: self.lanes.comes(),
-                    later: !self.knows(&pubky).await?,
-                    turn_ms: TURN_MS,
+                    is_stranger: !self.knows(&pubky).await?,
+                    is_long: false,
                 };
                 self.peer_requests.awaited.insert(pubky, sender);
             }

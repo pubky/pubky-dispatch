@@ -2308,6 +2308,8 @@ pub(super) struct Latent {
     pauses: Mutex<Option<([u8; 32], Arc<Gate>)>>,
     /// The identities whose reads don't end, while they are in it.
     pub(super) silent: Mutex<BTreeSet<[u8; 32]>>,
+    /// How long after its begin a read of these ends, by the clock.
+    pub(super) slow_ms: Mutex<std::collections::HashMap<[u8; 32], u64>>,
     /// The reads under way, and the most there were at once.
     pub(super) under_way: Mutex<(usize, usize)>,
 }
@@ -2358,10 +2360,13 @@ impl crate::app::HomeserverReader for Latent {
                 self.clock.set_ms(ends.max(self.clock.now_ms()));
             }
             let answer = self.inner.get(identity, path, limit_ms).await;
+            let slow_ms = self.slow_ms.lock().unwrap().get(&identity).copied();
+            let took_ms = || self.clock.now_ms().saturating_sub(began_ms);
             while *self.hangs.lock().unwrap() == Some(identity)
                 || self.silent.lock().unwrap().contains(&identity)
+                || slow_ms.is_some_and(|slow_ms| took_ms() < slow_ms)
             {
-                let took_ms = self.clock.now_ms().saturating_sub(began_ms);
+                let took_ms = took_ms();
                 if limit_ms.is_some_and(|limit_ms| took_ms >= limit_ms) {
                     return Err(TransportError::Timeout);
                 }
@@ -2402,6 +2407,7 @@ impl Setup {
             hangs: Mutex::default(),
             pauses: Mutex::default(),
             silent: Mutex::default(),
+            slow_ms: Mutex::default(),
             under_way: Mutex::default(),
         });
         let mut env = self

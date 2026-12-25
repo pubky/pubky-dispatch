@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::app::tests::peers::Sender;
-use crate::app::turns::TURN_MS;
+use crate::app::turns::{READ_LIMIT_MS, TURN_MS};
 
 /// How far the clock goes on each time nothing more happens at its time.
 const TICK_MS: u64 = 100;
@@ -158,6 +158,62 @@ async fn test_turns_silent_strangers_hold_up_no_contact() {
     assert!(took_ms <= TURN_MS + TICK_MS, "{took_ms} ms");
     let (_, most) = *latent.under_way.lock().unwrap();
     assert!(most <= PEERS_ASKED_AT_ONCE, "{most} at once");
+}
+
+/// A Homeserver that takes 9 seconds, while many others never answer: a first turn is too short
+/// for it, and the next read has all the time it needs, once its turn comes at one of the places
+/// for whole reads.
+#[tokio::test]
+async fn test_turns_slow_homeserver_gets_a_whole_read() {
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let count = PEERS_ASKED_AT_ONCE + 8;
+    let strangers: Vec<Sender> = (0..count)
+        .map(|n| Sender::new(&s.w, &format!("stranger {n}")))
+        .collect();
+    *latent.silent.lock().unwrap() = strangers.iter().map(Sender::pubky).collect();
+    for stranger in &strangers {
+        stranger.note(&s.w, app.app_id());
+    }
+    while app.receive(None).await.unwrap().more {}
+    let carol = Contact::new(&s, "carol");
+    latent.slow_ms.lock().unwrap().insert(carol.pubky, 9_000);
+
+    let app = &tokio::sync::Mutex::new(&mut app);
+    let drive = || drive_peers(|turn| async move { turn.run(&mut **app.lock().await).await });
+    let writing = pin!(async {
+        while latent.under_way.lock().unwrap().0 < PEERS_ASKED_AT_ONCE {
+            tokio::task::yield_now().await;
+        }
+        let id = {
+            let app = &mut **app.lock().await;
+            let id = queue_to(&s, app, &[carol.pubky]).await;
+            app.flush_message_apart(&id[0]).await.unwrap();
+            id
+        };
+        let began_ms = s.w.clock.now_ms();
+        let ticking = pin!(async {
+            while carol.dispatch.received() != id {
+                for _ in 0..100 {
+                    tokio::task::yield_now().await;
+                }
+                s.w.clock.advance_ms(TICK_MS);
+            }
+            s.w.clock.now_ms() - began_ms
+        });
+        match select(pin!(drive()), ticking).await {
+            Either::Left((_, ticking)) => ticking.await,
+            Either::Right((took_ms, _)) => took_ms,
+        }
+    });
+    let took_ms = match select(pin!(drive()), writing).await {
+        Either::Left((_, writing)) => writing.await,
+        Either::Right((took_ms, _)) => took_ms,
+    };
+    let whole_reads = (4 * (count + 1)).div_ceil(PEERS_ASKED_AT_ONCE) + 1;
+    let whole_reads = u64::try_from(whole_reads).unwrap();
+    let bound_ms = TURN_MS + TICK_MS + whole_reads * (READ_LIMIT_MS + TICK_MS);
+    assert!(took_ms <= bound_ms, "{took_ms} ms");
+    assert_eq!(s.reads_of(&carol.pubky), 2);
 }
 
 /// A Dispatch took the message, and its answer never came: the lane gives its place to others. The
