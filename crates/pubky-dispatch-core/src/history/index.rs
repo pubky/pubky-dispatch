@@ -5,7 +5,9 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::document;
-use super::text::{Members, Others, bytes32, elements, string, take_others, with_others};
+use super::text::{
+    Members, Others, bytes32, elements, has_names_of, string, take_others, with_others,
+};
 use crate::enc::{Obj, array, b64, string_array, unb64};
 use crate::error::{Result, invalid};
 use crate::sealed::MAX_JSON_LEN;
@@ -95,8 +97,9 @@ impl ListedFile {
 }
 
 /// These entries with each file once, where it first is, with the keys of all its entries. A
-/// file's name is the hash of its bytes, so entries that differ are a writer's fault. A key that
-/// one of them lists counts all the same.
+/// file's name is the hash of its bytes, so entries with other keys are a writer's fault. A key
+/// that one of them lists counts all the same. Of a member this version doesn't know, the first
+/// entry's value counts.
 pub fn unite<'a>(files: impl IntoIterator<Item = &'a ListedFile>) -> Vec<ListedFile> {
     let mut united: Vec<ListedFile> = Vec::new();
     let mut places = BTreeMap::new();
@@ -116,23 +119,10 @@ pub fn unite<'a>(files: impl IntoIterator<Item = &'a ListedFile>) -> Vec<ListedF
     united
 }
 
-/// The entries of an index, by the file's name.
-type Named = BTreeMap<[u8; 32], ListedFile>;
-
-fn by_name<'a>(files: impl IntoIterator<Item = &'a ListedFile>) -> Named {
+/// These entries by the file's name, each file once ([`unite`]).
+fn by_name<'a>(files: impl IntoIterator<Item = &'a ListedFile>) -> BTreeMap<[u8; 32], ListedFile> {
     let files = unite(files).into_iter();
     files.map(|file| (file.name, file)).collect()
-}
-
-/// `file` with the keys alone that its entry in `named` leaves out, `None` where that has them all.
-fn not_named(named: &Named, mut file: ListedFile) -> Option<ListedFile> {
-    if let Some(known) = named.get(&file.name) {
-        if known.has_keys_of(&file) {
-            return None;
-        }
-        file.keys.retain(|key| !known.keys.contains(key));
-    }
-    Some(file)
 }
 
 /// An index page (Dispatch wire 3.14): `{"v":1,"files":[{"name":"...","keys":"..."}, ...]}`.
@@ -345,8 +335,8 @@ pub struct Index {
 /// ([`Index::joined`]): first the pages, then the root that names them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexUpdate {
-    /// The new root but for its pages: here it has none.
-    root: IndexRoot,
+    before: Option<IndexRoot>,
+    lost_before: Option<u64>,
     /// The pages of the root before that stay as they are stored, in its order.
     pub kept: Vec<[u8; 32]>,
     /// The pages to store.
@@ -365,16 +355,26 @@ impl IndexUpdate {
         if names.len() != self.pages.len() {
             return invalid("Dispatch wire 3.14: a root names every page of its index");
         }
-        self.root.with_pages([self.kept.as_slice(), names].concat())
+        let pages = [self.kept.as_slice(), names].concat();
+        let root = match &self.before {
+            Some(before) => before.with_pages(pages),
+            None => IndexRoot::new(pages),
+        };
+        Ok(root?.with_lost_before(self.lost_before))
     }
 
     /// Refuse an update whose root has no room for its pages. Every name takes the same space, so
     /// this is known before a page is stored.
     fn check_room(&self) -> Result<()> {
         let new = vec![[0; 32]; self.pages.len()];
+        let before = self.before.as_ref();
+        let (lost_before, other) = before
+            .map(|root| (root.lost_before, root.other.clone()))
+            .unwrap_or_default();
         let root = IndexRoot {
             pages: [self.kept.as_slice(), &new].concat(),
-            ..self.root.clone()
+            lost_before: lost_before.max(self.lost_before),
+            other,
         };
         root.to_json().map(drop)
     }
@@ -434,77 +434,21 @@ impl Index {
         files: impl IntoIterator<Item = &'a ListedFile>,
         lost_before: Option<u64>,
     ) -> Result<Option<IndexUpdate>> {
-        let other = index.map_or_else(Others::new, |index| index.root.other.clone());
-        Self::update(index, Vec::new(), files, lost_before, other)
-    }
-
-    /// The index of the files of all `pages`, as [`Index::with_files`] makes it from `index`, for
-    /// several indexes of one history whose roots are `roots`.
-    ///
-    /// It keeps the members this version doesn't know (Dispatch wire 3.14): the root has those of
-    /// all the roots, and a page with some stays a page of its own, with the files that no other
-    /// lists. Where two of them give one member different values, `index` counts, then the first.
-    /// `None` when `index` has all of this already.
-    ///
-    /// # Errors
-    ///
-    /// As [`Index::with_files`].
-    pub fn joined<'a>(
-        index: Option<&Self>,
-        roots: impl IntoIterator<Item = &'a IndexRoot>,
-        pages: impl IntoIterator<Item = &'a IndexPage>,
-        lost_before: Option<u64>,
-    ) -> Result<Option<IndexUpdate>> {
-        let mut other = index.map_or_else(Others::new, |index| index.root.other.clone());
-        for root in roots {
-            take_others(&mut other, &root.other);
-        }
-        let mut pages: Vec<_> = pages.into_iter().collect();
-        // The smaller first: a page and the one that took its place with one more file both keep
-        // some, and so their members.
-        pages.sort_by_key(|page| page.files.len());
-        let mut named = by_name(index.into_iter().flat_map(Self::files));
-        let mut own = Vec::new();
-        for page in pages.iter().filter(|page| !page.other.is_empty()) {
-            let files = page.files.iter().cloned();
-            let files: Vec<_> = files.filter_map(|file| not_named(&named, file)).collect();
-            if files.is_empty() {
-                continue;
-            }
-            for file in &files {
-                match named.entry(file.name) {
-                    Entry::Vacant(place) => _ = place.insert(file.clone()),
-                    Entry::Occupied(mut known) => known.get_mut().take(file),
-                }
-            }
-            let other = page.other.clone();
-            own.push(IndexPage { files, other });
-        }
-        let files = pages.iter().flat_map(|page| &page.files);
-        Self::update(index, own, files, lost_before, other)
-    }
-
-    /// `index` with `pages`, which list no key of a file that it does, and `files`, under a root
-    /// with the members `other` that this version doesn't know.
-    fn update<'a>(
-        index: Option<&Self>,
-        mut pages: Vec<IndexPage>,
-        files: impl IntoIterator<Item = &'a ListedFile>,
-        lost_before: Option<u64>,
-        other: Others,
-    ) -> Result<Option<IndexUpdate>> {
-        let before = index.into_iter().flat_map(Self::files);
-        let named = by_name(before.chain(pages.iter().flat_map(|page| &page.files)));
+        let named = by_name(index.into_iter().flat_map(Self::files));
         let mut kept = index.map_or_else(Vec::new, |index| index.root.pages.clone());
         // The page being filled, and its name while it is as stored.
         let mut stored = kept.pop();
         let mut page = index
             .and_then(|index| index.pages.last().cloned())
             .unwrap_or_default();
-        for file in unite(files) {
-            let Some(file) = not_named(&named, file) else {
-                continue;
-            };
+        let mut pages = Vec::new();
+        for mut file in unite(files) {
+            if let Some(known) = named.get(&file.name) {
+                if known.has_keys_of(&file) {
+                    continue;
+                }
+                file.keys.retain(|key| !known.keys.contains(key));
+            }
             if !page.add(&file)? {
                 match stored {
                     Some(name) => kept.push(name),
@@ -520,24 +464,75 @@ impl Index {
             stored = None;
         }
         match stored {
-            Some(name) => kept.push(name),
+            Some(name) if index.is_some_and(|index| index.root.lost_before < lost_before) => {
+                kept.push(name);
+            }
             None if !page.files.is_empty() => pages.push(page),
-            None => {}
+            _ => return Ok(None),
         }
-        let before = index.map(|index| &index.root);
-        let root = IndexRoot {
-            pages: Vec::new(),
-            lost_before: before.and_then(|root| root.lost_before).max(lost_before),
-            other,
+        let update = IndexUpdate {
+            before: index.map(|index| index.root.clone()),
+            lost_before,
+            kept,
+            pages,
         };
-        let is_there = before.is_none_or(|before| {
-            before.lost_before == root.lost_before && before.other == root.other
-        });
-        if pages.is_empty() && is_there {
-            return Ok(None);
-        }
-        let update = IndexUpdate { root, kept, pages };
         update.check_room()?;
         Ok(Some(update))
+    }
+
+    /// One index in place of several of one history, whose roots are `roots` and whose entries are
+    /// `files`: each file in one entry, in new pages, as [`Index::with_files`] fills them, under a
+    /// root with `lost_before`.
+    ///
+    /// Of the members this version doesn't know, it has those of the roots and of the entries, not
+    /// those of a page (Dispatch wire 3.14). Where two give one member different values, the first
+    /// counts.
+    ///
+    /// # Errors
+    ///
+    /// As [`Index::with_files`], and for no file.
+    pub fn joined(
+        roots: &[&IndexRoot],
+        files: &[&ListedFile],
+        lost_before: Option<u64>,
+    ) -> Result<IndexUpdate> {
+        let mut other = Others::new();
+        for root in roots {
+            take_others(&mut other, &root.other);
+        }
+        let root = IndexRoot {
+            pages: Vec::new(),
+            lost_before: None,
+            other,
+        };
+        let none = Self {
+            root,
+            pages: Vec::new(),
+        };
+        match Self::with_files(Some(&none), files.iter().copied(), lost_before)? {
+            Some(update) => Ok(update),
+            None => invalid("Dispatch wire 3.14: a root names a page"),
+        }
+    }
+
+    /// Whether it has all that [`Index::joined`] gives an index of these: every file with its
+    /// keys, every member this version doesn't know, whatever its value, and a
+    /// [`IndexRoot::lost_before`] as late.
+    pub fn has_all(
+        &self,
+        roots: &[&IndexRoot],
+        files: &[&ListedFile],
+        lost_before: Option<u64>,
+    ) -> bool {
+        let named = by_name(self.files());
+        let has_root = |root: &&IndexRoot| has_names_of(&self.root.other, &root.other);
+        let has_file = |file: &&ListedFile| {
+            named.get(&file.name).is_some_and(|known| {
+                known.has_keys_of(file) && has_names_of(&known.other, &file.other)
+            })
+        };
+        lost_before <= self.root.lost_before
+            && roots.iter().all(has_root)
+            && files.iter().all(has_file)
     }
 }

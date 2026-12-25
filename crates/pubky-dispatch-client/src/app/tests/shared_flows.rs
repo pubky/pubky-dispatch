@@ -83,9 +83,6 @@ pub(crate) struct ItemsProtocol {
     only_sub_histories: std::sync::atomic::AtomicBool,
     /// The collection of the history record, in place of `sample.history`.
     history_record: std::sync::Mutex<Option<Collection>>,
-    /// The collections with a history, each with that of its history records, where not all have
-    /// theirs in the same one. `name:sub` for the records of one sub-scope alone.
-    histories: std::sync::Mutex<Vec<(&'static str, &'static str)>>,
     /// Whether a value other than the one seen goes back on it: for a write that builds on what
     /// is held (`true`), or for one that doesn't.
     fixed_where_held: std::sync::Mutex<Option<bool>>,
@@ -315,18 +312,10 @@ impl Protocol for ItemsProtocol {
         {
             return None;
         }
-        let histories = self.histories.lock().unwrap();
-        let member = sub_scope.map(|sub| format!("{collection}:{sub}"));
-        let named = histories
-            .iter()
-            .find(|(name, _)| *name == collection || member.as_deref() == Some(*name));
-        if !histories.is_empty() && named.is_none() {
-            return None;
-        }
         let own = |policy: &Policy| {
             let scopes: Vec<_> = policy.write_scopes.iter().map(String::as_str).collect();
             let policy = Policy::new(&policy.read_scope, &scopes).permanent(None);
-            Collection::new(named.map_or("sample.history", |named| named.1), policy)
+            Collection::new("sample.history", policy)
         };
         let collections = self.collections.lock().unwrap();
         let named = collections.iter().flatten();
@@ -5976,7 +5965,12 @@ fn renewed_cert(s: &Setup, name: &str, scopes: &[&str]) -> AppCert {
 
 /// The `identity.json` change that lists `renewed` in place of `earlier`, with `earlier` in
 /// `renewed` and `until` as given (Dispatch wire 3.3, 3.8 step 2 and "Reductions").
-fn list_renewal(body: &mut IdentityBody, earlier: &AppCert, renewed: &AppCert, until: Option<u64>) {
+pub(super) fn list_renewal(
+    body: &mut IdentityBody,
+    earlier: &AppCert,
+    renewed: &AppCert,
+    until: Option<u64>,
+) {
     let app_id = renewed.app_id();
     body.apps.retain(|app| app.app_id != app_id);
     body.apps.push(ListedApp {

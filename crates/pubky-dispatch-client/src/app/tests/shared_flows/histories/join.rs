@@ -930,65 +930,63 @@ async fn test_history_whose_index_the_app_opened_isnt_none_without_a_root() {
     assert_eq!(background(&s, &mut phone).await, 0);
 }
 
-/// Put `json` with one more member, which this version doesn't know.
-fn put_noted(s: &Setup, app: &App, kind: StoredKind, json: Vec<u8>, note: &str) -> [u8; 32] {
-    let mut json: Value = serde_json::from_slice(&json).unwrap();
-    json["note"] = json!(note);
-    put_stored(s, app, kind, json.to_string().as_bytes())
-}
-
-/// The members this version doesn't know stay in the joined index, whether the app has a root to
-/// go on from or not. Two pages with other values of one are kept apart.
+/// The members the app doesn't know stay in the joined index, those of every root and of every
+/// entry of a file, and not those of a page. Where two indexes give one different values, the one
+/// that the history record names counts, else the first by name. The files lie in one page.
 #[tokio::test]
 async fn test_history_joined_index_keeps_the_members_the_app_doesnt_know() {
-    for (current, second) in [(false, false), (false, true), (true, false), (true, true)] {
-        let case = format!("{current} {second}");
+    for named in [false, true] {
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
-        let put_noted_index = |natural: &str, note: &str| {
-            let file = put_file(&s, &phone, &[(natural, &["1"])]);
-            let update = Index::with_files(None, [&file], None).unwrap().unwrap();
-            let page = update.pages[0].to_json().unwrap();
-            let page = put_noted(&s, &phone, StoredKind::Page, page, note);
-            let root = update.root(&[page]).unwrap().to_json().unwrap();
-            put_noted(&s, &phone, StoredKind::Root, root, "root");
-            file
+        let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+        // Both have the first file. Each has a member of its own and one that the other has too.
+        let put_noted = |files: &[ListedFile], note: &str| {
+            let put = |kind, json: Value| put_stored(&s, &phone, kind, json.to_string().as_bytes());
+            let update = Index::with_files(None, files, None).unwrap().unwrap();
+            let json = update.pages[0].to_json().unwrap();
+            let mut page: Value = serde_json::from_slice(&json).unwrap();
+            page["of the page"] = json!(note);
+            page["files"][0]["note"] = json!(note);
+            page["files"][0][note] = json!(note);
+            let page = put(StoredKind::Page, page);
+            let json = update.root(&[page]).unwrap().to_json().unwrap();
+            let mut root: Value = serde_json::from_slice(&json).unwrap();
+            root["note"] = json!(note);
+            root[note] = json!(note);
+            (put(StoredKind::Root, root), page)
         };
-        let mut files = vec![put_noted_index("a", "first")];
-        let mut notes = vec!["first"];
-        if second {
-            files.push(put_noted_index("b", "second"));
-            notes.push("second");
-        }
-        if current {
-            let plain = put_file(&s, &phone, &[("c", &["1"])]);
-            let root = put_index(&s, &phone, std::slice::from_ref(&plain));
-            files.push(plain);
+        let (first, first_page) = put_noted(&files[..1], "first");
+        let (second, second_page) = put_noted(&files, "second");
+        let mut counts = [first < second, first_page < second_page];
+        if named {
+            // The one that wouldn't count by its name.
+            counts = [first > second; 2];
+            let root = if counts[0] { first } else { second };
             name_root(&mut phone, root).await;
         }
+        let counts = counts.map(|first| if first { "first" } else { "second" });
         lose_service(&s, 1);
         follow_the_loss(&mut phone).await;
         background(&s, &mut phone).await;
         let root = named_root(&phone).await;
         let root = stored_json(&s, &phone, StoredKind::Root, &root);
-        assert_eq!(root["note"], "root", "{case}");
-        let mut kept = Vec::new();
-        for page in root["pages"].as_array().unwrap() {
-            let page = unb64_array(page.as_str().unwrap()).unwrap();
-            let page = stored_json(&s, &phone, StoredKind::Page, &page);
-            kept.extend(page["note"].as_str().map(str::to_owned));
+        let pages = root["pages"].as_array().unwrap();
+        assert_eq!(pages.len(), 1);
+        let page = unb64_array(pages[0].as_str().unwrap()).unwrap();
+        let page = stored_json(&s, &phone, StoredKind::Page, &page);
+        assert_eq!(page.get("of the page"), None);
+        let entries = page["files"].as_array().unwrap();
+        assert_eq!(entries.len(), 2);
+        let entry = entries.iter().find(|e| e["name"] == b64(&files[0].name));
+        for (noted, counts) in [&root, entry.unwrap()].into_iter().zip(counts) {
+            assert_eq!(noted["note"], counts, "named: {named}");
+            assert_eq!([&noted["first"], &noted["second"]], ["first", "second"]);
         }
-        kept.sort_unstable();
-        assert_eq!(kept, notes, "{case}");
-        for (natural, file) in ["a", "b", "c"]
-            .iter()
-            .filter(|n| second || **n != "b")
-            .zip(&files)
-        {
+        for (natural, file) in ["a", "b"].iter().zip(&files) {
             let listed = Moved::Listed(vec![file.name]);
-            assert_eq!(moved(&s, &phone, natural).await, listed, "{case}");
+            assert_eq!(moved(&s, &phone, natural).await, listed);
         }
-        assert_eq!(background(&s, &mut phone).await, 0, "{case}");
+        assert_eq!(background(&s, &mut phone).await, 0);
     }
 }
 
@@ -1031,7 +1029,10 @@ async fn test_history_joins_into_another_root_where_the_current_one_is_full() {
         let root = root.to_json().unwrap();
         let room = 262_140 - root.len() - r#","note":"""#.len();
         let note = "x".repeat(room);
-        let full = put_noted(&s, &phone, StoredKind::Root, root, &note);
+        let mut root: Value = serde_json::from_slice(&root).unwrap();
+        root["note"] = json!(note);
+        let root = root.to_string();
+        let full = put_stored(&s, &phone, StoredKind::Root, root.as_bytes());
         name_root(&mut phone, full).await;
         put_index(&s, &phone, &others);
         lose_service(&s, 1);

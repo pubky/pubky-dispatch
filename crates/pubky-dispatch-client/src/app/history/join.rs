@@ -199,37 +199,39 @@ impl App {
             }
             lost_before = lost_before.max(root.lost_before());
         }
-        let mut update = None;
         // An app that wrote a root and then found another history record than the one to replace
         // removes that root, with its pages. So the joined index has pages and a root of its own,
         // apart from two roots that nobody removes before this app's write of the history record:
         // the one this app wrote for the same write, and the one that write replaces.
-        let own = self.joined_roots.get(place, &over);
-        let mut stay: Vec<_> = own.into_iter().chain(current).collect();
-        stay.retain(|name| roots.contains(name));
-        // Those that stay come first, so their members count before another's of the same name.
-        let all = || {
-            let names = stay.iter().chain(&roots);
-            names.filter_map(|name| at.roots.get(name))
-        };
-        for (name, root) in stay.iter().filter_map(|name| at.roots.get_key_value(name)) {
+        let stays = |name: [u8; 32]| {
+            let root = at.roots.get(&name).filter(|_| roots.contains(&name))?;
             let pages = root.pages().iter().filter_map(|page| kept.get(page));
-            let index = Index::new(root.clone(), pages.cloned().collect())?;
-            match Index::joined(Some(&index), all(), kept.values(), lost_before) {
-                // It has everything already.
-                Ok(None) => {
-                    let step = self.name_index(place, over, *name, root).await?;
-                    // As after the write of a new index.
-                    at.list_anew();
-                    return Ok(step);
-                }
-                Ok(Some(new)) => update = update.or(Some(new)),
-                // It has no room for all of their pages.
-                Err(_) => {}
+            let index = Index::new(root.clone(), pages.cloned().collect());
+            Some(index.map(|index| (name, index)))
+        };
+        let own = self.joined_roots.get(place, &over);
+        let own = own.and_then(&stays).transpose()?;
+        let current = current.and_then(&stays).transpose()?;
+        // The current one first: of a member that two give different values, its value counts.
+        let first = || current.iter().map(|(_, index)| index);
+        let all: Vec<_> = first()
+            .map(Index::root)
+            .chain(roots.iter().filter_map(|name| at.roots.get(name)))
+            .collect();
+        let files: Vec<_> = first()
+            .flat_map(Index::files)
+            .chain(kept.values().flat_map(IndexPage::files))
+            .collect();
+        for (name, index) in own.iter().chain(&current) {
+            if index.has_all(&all, &files, lost_before) {
+                let root = index.root();
+                let step = self.name_index(place, over, *name, root).await?;
+                // As after the write of a new index.
+                at.list_anew();
+                return Ok(step);
             }
         }
-        let joined = || Index::joined(None, all(), kept.values(), lost_before);
-        let Some(update) = update.or_else(|| joined().ok().flatten()) else {
+        let Ok(update) = Index::joined(&all, &files, lost_before) else {
             self.note_withheld(place, at.asked.as_ref(), self.unusable(None));
             return Ok(Step::Done);
         };

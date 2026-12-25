@@ -6,8 +6,8 @@ use pubky_dispatch_core::{
     enc::b64,
     http::IdentityDelivery,
     records::{
-        AccountActivation, AccountView, Delivery, DeliveryRefusal, GenerationChange, IdentityDoc,
-        KeptProofs, check_delivery, recovery_apps_version,
+        AccountView, Delivery, DeliveryRefusal, GenerationChange, IdentityDoc, KeptProofs,
+        check_delivery, recovery_apps_version,
     },
     sig::SignedDoc,
 };
@@ -356,13 +356,13 @@ impl Service {
         }
         // It lists no App ID the enrollments since the generation began named, nor one the
         // account keeps for good unless the version held still lists it: the new generation
-        // keeps them from its start (Dispatch wire 3.3, 3.7).
+        // keeps them from its start (Dispatch wire 3.3, 3.7). The same goes for the version an
+        // account keeps of the lifetime it replaced (Dispatch account binding 3.1): the signer
+        // couldn't tell which app was refused, since `GET /apps` answers a notice until this
+        // start.
         let kept = txn.kept_app_ids().await.map_err(|e| store_error(&e))?;
         let held_revoked = txn.held_revoked_apps().await.map_err(|e| store_error(&e))?;
-        let listed = |app: &[u8; 16]| {
-            txn.head().activation == AccountActivation::Ordinary
-                && held.is_some_and(|held| held.listed_cert(app).is_some())
-        };
+        let listed = |app: &[u8; 16]| held.is_some_and(|held| held.listed_cert(app).is_some());
         if doc.body().apps.iter().any(|app| {
             held_revoked.contains(&app.app_id)
                 || (kept.contains(&app.app_id) && !listed(&app.app_id))

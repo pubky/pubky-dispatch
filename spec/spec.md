@@ -905,6 +905,8 @@ The Dispatch coordinates what is in use. Records that are finished can move to t
 - a **history folder** at the Homeserver, under a path the protocol adds to the app's grant (Section 3.4);
 - which records are finished and since when, what an app may do with a copy kept over a delete (Section 8.2), and what it means for the protocol that a record isn't at the service.
 
+A collection that history records lie in holds nothing that moves itself, and neither does any other with a policy that is permanent in every generation: an app knows by that policy which collections it lists last (Looking a record up, below).
+
 For example, `tasks` could keep one history for its closed tasks, with the history record in `task_history` and the folder `/priv/tasks/v1/history/`.
 
 **What there is:**
