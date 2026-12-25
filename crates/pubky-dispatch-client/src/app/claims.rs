@@ -8,7 +8,8 @@
 //!   for a batch, with conditions; [`App::write_claim`] writes one and checks an `attempt`'s
 //!   proof before the protocol carries the attempt out (Dispatch wire 6.5 "Binding").
 //! - [`App::read_claim`] reads a claim and checks its entries and proofs (Dispatch wire
-//!   7.4.8); [`App::read_claims`] reads many at once, from the list of claims.
+//!   7.4.8); [`App::read_claims`] reads many at once, from the list of claims, whose views
+//!   also stand for a read of each claim the app holds as listed.
 //! - The app keeps, per claim key, the newest claim view and the proof that shows it
 //!   SETTLED, with the deadline it computes itself for the obligation, as evidence until
 //!   the later of the bounds of Dispatch wire 6.8 "Pinned deadline and evidence" has passed
@@ -63,14 +64,22 @@ pub(super) const LAST_LOSS: &str = "clloss";
 /// Where the app saw a claim, once it took a provider loss (`clseen/<claim_key>`).
 const SEEN_PREFIX: &str = "clseen/";
 
-/// The most claims one read reads again after its feed showed the stub of an operation
-/// (Dispatch wire 7.5). Each is a request of its own (`GET /claims/{claim_key}`), so the
-/// bound keeps a read's cost and time bounded when the app follows many claims at once,
+/// The most claims one read reads again one by one after its feed showed the stub of an
+/// operation (Dispatch wire 7.5). Each is a request of its own (`GET /claims/{claim_key}`), so
+/// the bound keeps a read's cost and time bounded when the app follows many claims at once,
 /// while covering the claims a protocol has in flight together, such as one obligation's
 /// attempt and its outcome, in one read. 16 is also how many entries stored locally a read
 /// tries again ([`super::PARKED_RETRIES_PER_READ`]). The claims past it stay marked, oldest
-/// mark first, for the next read.
+/// mark first, for the next read. The claims that the list of claims answers for come on top.
 pub const CLAIM_REREADS_PER_READ: usize = 16;
+
+/// From how many claims to read again a read asks for a page of the list of claims first
+/// (`GET /claims`, Dispatch wire 7.4.8), and how many of them a page must show for the read to
+/// ask for the next one. A page is one request, but it carries the account's other claims too:
+/// about 0.5 KB for each, 0.5 MB for a full page of 1000, beside 4.5 KB for the read of one
+/// claim with two entries. At 10 Mbit/s a full page takes about 0.4 s, as long as four round
+/// trips of 100 ms, which is what it saves for five claims.
+const CLAIMS_PER_LISTED_PAGE: usize = 5;
 
 pub(crate) fn claim_key_of(claim_key: &[u8; 32]) -> String {
     format!("{CLAIM_PREFIX}{}", b64(claim_key))
@@ -1256,14 +1265,15 @@ impl App {
         for (entry, item) in read.entries.iter().zip(entries) {
             // Read before, by the checks of the answer.
             let proof = TransitionProof::peek(&item.proof)?;
-            tx.put(
-                &entry_key(claim_key, proof.envelope().generation, entry.step),
-                &KeptEntry {
-                    op: item.op.clone(),
-                    proof: item.proof.clone(),
-                    seq: item.seq,
-                },
-            )?;
+            let key = entry_key(claim_key, proof.envelope().generation, entry.step);
+            let row = KeptEntry {
+                op: item.op.clone(),
+                proof: item.proof.clone(),
+                seq: item.seq,
+            };
+            if self.reader().get(&key).await?.as_ref() != Some(&row) {
+                tx.put(&key, &row)?;
+            }
             self.note_entry_writer(&item.op, tx).await?;
             let state = ClaimView::from_value(&proof.body().state).ok();
             if taken && state.is_some_and(|s| s.status == ClaimStatus::Settled) {
@@ -1275,6 +1285,142 @@ impl App {
         tx.delete(&reread_key(claim_key))
     }
 
+    /// Take `view`, which a page of the list of claims shows, as a read of that claim, where it
+    /// says all that `GET /claims/{claim_key}` would: a tombstone has no entries, and nothing
+    /// was written on a claim the app holds as listed ([`Self::held_read`]; Dispatch wire
+    /// 7.4.8). `None` for any other: only a read of the claim tells what was written on it.
+    async fn take_listed(
+        &mut self,
+        view: &ClaimView,
+        tx: &mut Tx,
+    ) -> Result<Option<ClaimLookup>, AppError> {
+        let (read, entries) = if view.tombstone {
+            let view = view.clone();
+            (
+                ClaimRead {
+                    view,
+                    entries: Vec::new(),
+                },
+                Vec::new(),
+            )
+        } else {
+            match self.held_read(view).await? {
+                Some(held) => held,
+                None => return Ok(None),
+            }
+        };
+        // One commit a page, but for a page whose claims don't fit one.
+        if tx.size() > crate::store::MAX_BATCH_BYTES / 2 {
+            let full = std::mem::replace(tx, self.tx()?);
+            self.commit(full).await?;
+        }
+        self.keep_claim_read(&view.claim_key, &read, &entries, tx)
+            .await?;
+        Ok(Some(ClaimLookup::Found { read, entries }))
+    }
+
+    /// What a read of the claim of `view`, just listed, would answer, from the store: `None`
+    /// unless `view` equals the held one in every member and the app holds the entry of each of
+    /// its steps, so that nothing was written on the claim since (Dispatch wire 7.4.8).
+    ///
+    /// Every entry of a claim takes a step, so an equal view is of the same entries. A claim
+    /// rebuilt from uploads, or divergent, has steps without one. The held view doesn't count
+    /// once a read found its claim deleted, nor when only a service lost since showed it. An
+    /// entry held from a claim before this one, deleted or lost, isn't of this claim: its proof
+    /// shows an attempt that `view` lacks.
+    async fn held_read(
+        &mut self,
+        view: &ClaimView,
+    ) -> Result<Option<(ClaimRead, Vec<ClaimEntryItem>)>, AppError> {
+        let claim_key = &view.claim_key;
+        let Some(kept) = self.kept_claim(claim_key).await? else {
+            return Ok(None);
+        };
+        let loss = self.since_loss(claim_key, None).await?;
+        let same = !kept.shown.deleted
+            && loss.is_none_or(|loss| !loss.view_lost())
+            && kept.view().is_ok_and(|held| held == *view);
+        if !same || view.rebuilt || view.divergent {
+            return Ok(None);
+        }
+        // By step, the one of the newest generation: a scan gives the oldest first.
+        let mut held = BTreeMap::new();
+        let prefix = entries_prefix(claim_key);
+        for (_, kept) in self.reader().scan::<KeptEntry>(&prefix).await? {
+            let Ok(proof) = TransitionProof::peek(&kept.proof) else {
+                return Ok(None);
+            };
+            let Some(step) = proof.body().step.and_then(|next| next.checked_sub(1)) else {
+                return Ok(None);
+            };
+            held.insert(step, (kept, ClaimView::from_value(&proof.body().state)));
+        }
+        let mut entries = Vec::new();
+        for step in 0..view.step {
+            let Some((kept, Ok(state))) = held.remove(&step) else {
+                return Ok(None);
+            };
+            if lacks_attempt_of(view, &state) {
+                return Ok(None);
+            }
+            entries.push(ClaimEntryItem {
+                step,
+                seq: kept.seq,
+                op: kept.op,
+                proof: kept.proof,
+            });
+        }
+        let answer = ClaimAnswer {
+            claim: view.clone(),
+            entries,
+        };
+        // Held entries that don't pass the checks of an answer aren't the service's fault: the
+        // claim is read.
+        let read = self.check_claim_answer(claim_key, &answer).await?;
+        Ok(read.ok().map(|read| (read, answer.entries)))
+    }
+
+    /// The page of the list of claims after `before`, or the first one (`GET /claims`, Dispatch
+    /// wire 7.4.8), checked, and the commit for what is taken from it, which keeps its head.
+    /// `None` for a page of an earlier generation than the one the app follows, or older than
+    /// the newest state the app has seen or than `before`. One that contradicts the chain or
+    /// itself is a rollback.
+    async fn claim_page(
+        &mut self,
+        before: Option<&ClaimPage>,
+    ) -> Result<Option<(ClaimPage, Tx)>, AppError> {
+        let after = before.and_then(|page| page.next);
+        let result = self.client.claims(after.as_ref(), None).await;
+        let page = self.take(result).await?;
+        let followed = page.head.generation == self.state.meta.generation;
+        let mut tx = self.tx()?;
+        if followed {
+            if let Err(alarm) = self.note_answer_head(page.head, &[]) {
+                return Err(self.raise(alarm).await);
+            }
+            // Before anything taken from the page can be kept without the head it came
+            // with (Dispatch spec 10.1).
+            if let Some(chain) = self.state.chain.as_mut() {
+                chain.write(&mut tx)?;
+            }
+        }
+        if followed && let Err(reason) = check_claim_page(after, &page) {
+            self.commit(tx).await?;
+            let reason = reason.into();
+            return Err(self.raise(Alarm::Rollback { reason }).await);
+        }
+        // The newest head seen counts for the first page too: a claim an older page
+        // doesn't show may be there by now.
+        let newest = self.state.chain.as_ref().and_then(|chain| chain.newest);
+        let older = newest.is_some_and(|newest| page.head.seq < newest.seq)
+            || before.is_some_and(|before| page.seq < before.seq);
+        if !followed || older {
+            self.commit(tx).await?;
+            return Ok(None);
+        }
+        Ok(Some((page, tx)))
+    }
+
     /// Read the claims of `claim_keys`, and every other claim this app keeps evidence of, in
     /// few requests: from the pages of the list of claims (`GET /claims`, Dispatch wire
     /// 7.4.8), then one by one what the list can't answer for. It is for an app that needs the
@@ -1282,7 +1428,9 @@ impl App {
     ///
     /// The map holds a lookup for each claim it read, and the app keeps what it learned, as
     /// if [`Self::read_claim_with_evidence`] had read each. A tombstone is taken from the
-    /// list. A claim the list shows unfinished is read with `GET /claims/{claim_key}`, for its
+    /// list, and so is a claim whose listed view is the one the app holds, equal in every
+    /// member, with the entry of each of its steps: nothing was written on it since. Any other
+    /// claim the list shows unfinished is read with `GET /claims/{claim_key}`, for its
     /// entries; so is one the app keeps evidence of that the list doesn't show, to check that
     /// the Dispatch may have deleted it. A claim of `claim_keys` that neither shows is
     /// [`ClaimLookup::Absent`]. Nothing is kept of any other claim the list shows: it may be
@@ -1316,8 +1464,8 @@ impl App {
         let budget = self.begin_budget();
         let asked: BTreeSet<_> = claim_keys.iter().copied().collect();
         let mut found = BTreeMap::new();
-        // What is read one by one: the claims the app keeps evidence of, but for those the
-        // list shows finished, and the claims it shows unfinished.
+        // What is read one by one: the claims the app keeps evidence of, and those the list
+        // shows unfinished, but for those the list answers for.
         let mut singly = BTreeSet::new();
         for (rest, _) in self.reader().scan_raw(CLAIM_PREFIX).await? {
             let claim_key = unb64_array::<32>(&rest)
@@ -1332,62 +1480,23 @@ impl App {
             if before.is_some() && self.spent(&budget) {
                 return Ok(found);
             }
-            let after = before.as_ref().and_then(|page| page.next);
-            let result = self.client.claims(after.as_ref(), None).await;
-            let page = self.take(result).await?;
-            let followed = page.head.generation == self.state.meta.generation;
-            let mut tx = self.tx()?;
-            if followed {
-                if let Err(alarm) = self.note_answer_head(page.head, &[]) {
-                    return Err(self.raise(alarm).await);
-                }
-                // Before anything taken from the page can be kept without the head it came
-                // with (Dispatch spec 10.1).
-                if let Some(chain) = self.state.chain.as_mut() {
-                    chain.write(&mut tx)?;
-                }
-            }
-            if followed && let Err(reason) = check_claim_page(after, &page) {
-                self.commit(tx).await?;
-                let reason = reason.into();
-                return Err(self.raise(Alarm::Rollback { reason }).await);
-            }
-            // The newest head seen counts for the first page too: a claim an older page
-            // doesn't show may be there by now.
-            let newest = self.state.chain.as_ref().and_then(|chain| chain.newest);
-            let older = newest.is_some_and(|newest| page.head.seq < newest.seq)
-                || before.as_ref().is_some_and(|before| page.seq < before.seq);
-            if !followed || older {
-                self.commit(tx).await?;
+            let Some((page, mut tx)) = self.claim_page(before.as_ref()).await? else {
                 return Err(Refusal::NotNow(
                     "a page of claims isn't of the state the app has seen".into(),
                 )
                 .into());
-            }
+            };
             for view in &page.claims {
                 let claim_key = view.claim_key;
                 if !asked.contains(&claim_key) && !singly.contains(&claim_key) {
                     continue;
                 }
-                if !view.tombstone {
+                if let Some(lookup) = self.take_listed(view, &mut tx).await? {
+                    singly.remove(&claim_key);
+                    found.insert(claim_key, lookup);
+                } else {
                     singly.insert(claim_key);
-                    continue;
                 }
-                singly.remove(&claim_key);
-                // One commit a page, but for a page whose claims don't fit one.
-                if tx.size() > crate::store::MAX_BATCH_BYTES / 2 {
-                    let full = std::mem::replace(&mut tx, self.tx()?);
-                    self.commit(full).await?;
-                }
-                // A tombstone has no entries (Dispatch wire 7.4.8).
-                let read = ClaimRead {
-                    view: view.clone(),
-                    entries: Vec::new(),
-                };
-                self.keep_claim_read(&claim_key, &read, &[], &mut tx)
-                    .await?;
-                let entries = Vec::new();
-                found.insert(claim_key, ClaimLookup::Found { read, entries });
             }
             self.commit(tx).await?;
             if page.next.is_none() {
@@ -1416,11 +1525,15 @@ impl App {
     /// entry of any claim the app holds and doesn't hold as finished, compacted since, its
     /// own entries included: every such claim is marked (`clread/`), in the commit that
     /// clears the feed's note of the stub (`clstub`, written with the page that passed it,
-    /// so a crash loses no mark). Then at most [`CLAIM_REREADS_PER_READ`] of them, the
-    /// oldest marks first, are read (`GET /claims/{claim_key}`, one request each), and
-    /// [`AppEvent::ClaimChanged`] is raised for each whose held view or SETTLED proof the
-    /// read changed. A claim read is unmarked in the commit of what it read; the rest stay
-    /// marked for the next read. A read that fails on the network or the Dispatch stops the
+    /// so a crash loses no mark). With [`CLAIMS_PER_LISTED_PAGE`] marked or more, the list of
+    /// claims answers for those it can first ([`Self::reread_from_list`]); a list that fails
+    /// on the network or the Dispatch, or is older than the state the app has seen, leaves
+    /// them marked, and an answer of a later generation ends the call, as it does for a read
+    /// of a claim. Then at most [`CLAIM_REREADS_PER_READ`] of those left, the oldest marks first,
+    /// are read (`GET /claims/{claim_key}`, one request each): one at least, whatever the
+    /// time, so no mark stays for good. [`AppEvent::ClaimChanged`] is raised for each whose
+    /// held view or SETTLED proof the read changed. A claim read is unmarked in the commit of
+    /// what it read; the rest stay marked for the next read. A read that fails on the network or the Dispatch stops the
     /// reads here, its claim and the rest still marked, and the feed's read still succeeds;
     /// an alarm or a store failure fails it. Reading a claim writes no chain item, so it
     /// shows no stub and can't mark again by itself. An app without `claims.read` can't
@@ -1455,6 +1568,13 @@ impl App {
             self.commit(tx).await?;
         }
         let mut marks = self.reader().scan::<u64>(REREAD_PREFIX).await?;
+        if marks.len() >= CLAIMS_PER_LISTED_PAGE && !budget.is_some_and(|b| self.spent(b)) {
+            match self.reread_from_list(&marks, budget).await {
+                Ok(()) | Err(AppError::Transport(_) | AppError::Dispatch(_)) => {}
+                Err(error) => return Err(error),
+            }
+            marks = self.reader().scan::<u64>(REREAD_PREFIX).await?;
+        }
         marks.sort_by(|(a_key, a_at), (b_key, b_at)| a_at.cmp(b_at).then(a_key.cmp(b_key)));
         let left = marks.len() > CLAIM_REREADS_PER_READ;
         for (index, (rest, _)) in marks.into_iter().take(CLAIM_REREADS_PER_READ).enumerate() {
@@ -1483,6 +1603,60 @@ impl App {
             }
         }
         Ok(left)
+    }
+
+    /// Read again, from pages of the list of claims, those of `marks` that a page answers for
+    /// ([`Self::take_listed`]; Dispatch wire 7.4.8, 7.5): they are unmarked in the page's commit,
+    /// and [`AppEvent::ClaimChanged`] is raised as for a read of each. The others stay marked,
+    /// for a read of their own: one written on since that isn't finished, one that no page
+    /// showed, and one whose page wasn't read. Another page follows only while the last one
+    /// showed [`CLAIMS_PER_LISTED_PAGE`] of them, as many are left, and there is time.
+    async fn reread_from_list(
+        &mut self,
+        marks: &[(String, u64)],
+        budget: Option<&super::CallBudget>,
+    ) -> Result<(), AppError> {
+        let mut left = BTreeSet::new();
+        for (rest, _) in marks {
+            let claim_key = unb64_array::<32>(rest)
+                .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+            left.insert(claim_key);
+        }
+        let held = |kept: KeptClaim| (kept.shown.view, kept.settled_proof);
+        let mut before: Option<ClaimPage> = None;
+        loop {
+            let Some((page, mut tx)) = self.claim_page(before.as_ref()).await? else {
+                return Ok(());
+            };
+            let mut shown = 0usize;
+            for view in &page.claims {
+                let claim_key = view.claim_key;
+                if !left.remove(&claim_key) {
+                    continue;
+                }
+                shown = shown.saturating_add(1);
+                // The mark of one no longer held goes with the reads one by one.
+                let Some(kept) = self.kept_claim(&claim_key).await?.map(held) else {
+                    continue;
+                };
+                if self.take_listed(view, &mut tx).await?.is_none() {
+                    continue;
+                }
+                let now: Option<KeptClaim> = self.read_in(&claim_key_of(&claim_key), &tx).await?;
+                if now.map(held) != Some(kept) {
+                    self.events.push(AppEvent::ClaimChanged { claim_key });
+                }
+            }
+            self.commit(tx).await?;
+            if page.next.is_none()
+                || shown < CLAIMS_PER_LISTED_PAGE
+                || left.len() < CLAIMS_PER_LISTED_PAGE
+                || budget.is_some_and(|budget| self.spent(budget))
+            {
+                return Ok(());
+            }
+            before = Some(page);
+        }
     }
 
     /// The checks of a claim answer; `Err` names the contradiction (Dispatch wire 7.4.8).
