@@ -6,7 +6,7 @@ use std::sync::Arc;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{IDENTITY_PATH, RemovedApp};
 
-use super::flows::renew_listed;
+use super::flows::{received, renew_listed};
 use super::held_cursor::declare_loss;
 use super::moves::{self, Router};
 use super::pause::other_key;
@@ -542,4 +542,110 @@ async fn test_leave_of_an_app_removed_already_goes_on_after_a_restart() {
     assert_eq!(app.leave(now()).await, Ok(LeaveReport::Done));
     assert!(app.receive_key_numbers().is_empty());
     assert!(!app.take_events().iter().any(left));
+}
+
+/// The signer erased the account (Dispatch spec 12.7): the service hosts the identity no more,
+/// so no leave can reach it, whether the app heard of the erasure already or not, and whether
+/// `identity.json` is gone too or not. The leave ends on the device in either mode.
+#[tokio::test]
+async fn test_leave_of_an_erased_account_ends_here() {
+    for known in [false, true] {
+        for published in [false, true] {
+            for mode in [now(), LeaveMode::TwoStep] {
+                let w = World::new();
+                let mut app = w.join("wallet").await;
+                moves::signer_erases(&w).await;
+                if !published {
+                    w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
+                }
+                if known {
+                    let read = app.receive(None).await;
+                    assert_eq!(read.is_ok(), !published, "{read:?}");
+                    assert_eq!(app.state.gone.is_some(), !published);
+                    app.take_events();
+                }
+                assert_eq!(
+                    app.leave(mode).await,
+                    Ok(LeaveReport::EndedHere),
+                    "known {known}, published {published}"
+                );
+                assert_ended(&w, app, LeaveReport::EndedHere).await;
+            }
+        }
+    }
+}
+
+/// An app that knows its account erased leaves on the device alone also where the service
+/// answers nothing any more: it has nobody left to tell.
+#[tokio::test]
+async fn test_leave_of_an_account_known_erased_needs_no_answer() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let unreachable = |path: &str| {
+        w.dispatch.fail_next(Fault::Unreachable {
+            path: path.into(),
+            after: 0,
+        });
+    };
+    unreachable("directory");
+    app.leave(now()).await.unwrap_err();
+    assert!(!app.receive_key_numbers().is_empty(), "still served");
+    moves::signer_erases(&w).await;
+    w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
+    assert!(app.receive(None).await.unwrap().stopped);
+    app.take_events();
+    unreachable("leave");
+    assert_eq!(app.leave(now()).await, Ok(LeaveReport::EndedHere));
+    w.dispatch.lock().faults.clear();
+    assert_ended(&w, app, LeaveReport::EndedHere).await;
+}
+
+/// The app left on this device alone, still listed, and the user restores it there: the store
+/// holds no naming key any more, so the restore verifies the backup's by its signed part, as
+/// on another device, and the app goes on (Dispatch spec 12.4).
+#[tokio::test]
+async fn test_restore_over_a_store_that_was_left_goes_on() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    let backup = app.backup().await.unwrap();
+    w.clock.advance_ms(HOUR);
+    renew_listed(&w, &app);
+    for path in ["directory", "leave"] {
+        w.dispatch.fail_next(Fault::Error {
+            path: path.into(),
+            code: ErrorCode::NotCurrent,
+            current: json!(null),
+        });
+    }
+    assert_eq!(app.leave(now()).await, Ok(LeaveReport::EndedHere));
+    drop(app);
+    let mut app = restored(&w, &backup, w.dispatch.transport()).await;
+    app.receive_known(None).await.unwrap();
+    let (seq, _) = w.note(me, "after the restore");
+    let report = app.receive_known(None).await.unwrap();
+    assert!(!report.stopped);
+    assert!(received(&report.events, seq), "{:?}", report.events);
+    drop(app);
+    assert_eq!(w.load(me).await.app_id(), me);
+}
+
+/// A backup whose naming key its signed part doesn't bear out is refused over a store that was
+/// left as over a fresh one (Dispatch spec 12.4), and the store stays as it was.
+#[tokio::test]
+async fn test_restore_over_a_store_that_was_left_refuses_another_naming_key() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    let mut backup = app.backup().await.unwrap();
+    assert_eq!(app.leave(now()).await, Ok(LeaveReport::Done));
+    drop(app);
+    backup.naming = w.bob.naming_key();
+    let refused = App::restore(w.env(), w.protocol.clone(), World::config(), &backup).await;
+    assert_eq!(
+        refused.map(|_| ()),
+        Err(AppError::Refused(Refusal::BackupNamingKey))
+    );
+    let loaded = App::load(w.env(), w.protocol.clone(), World::config(), me).await;
+    assert_eq!(loaded.map(|_| ()), Err(AppError::Refused(Refusal::Left)));
 }

@@ -151,9 +151,15 @@ What a failure leaves decides the next step:
   and `RefusalKind.TakeOverCancelled` (another version won the delivery) end the attempt: the
   take-over and the one-time key are deleted, and a resume answers `NotSetUp`. If the user still
   wants the identity on this install, it asks again with a new key and a new request.
-  `StaleHandOver` also refuses a hand-over whose version isn't past what a take-over kept in the
-  store signed, as when the old signer's records went back. Nothing changes then: the user aborts
-  it on the old signer, and this install asks again.
+  `StaleHandOver` also refuses a hand-over whose version isn't past every one this install signed:
+  for an earlier take-over, kept in the store or ended, as when the old signer's records went back,
+  or as the signer before it handed the identity over, as for an abort that lost.
+  Nothing changes then: the user aborts it on the old signer, which signs a version above it, and
+  this install asks again, as often as it takes to be past that version. An abort doesn't raise the
+  generation: where the one handed over is lower than that of a take-over kept in the store, a user
+  who holds the identity key signs here with `takeOverSigning`. The store keeps the number of the
+  highest version signed after the records that signed it are deleted. A user who holds the
+  identity key is never held back by it.
 - `HandOverKey` with `Missing` or `Mismatch`: the one-time key is gone, as on a device restored from
   a backup, or was replaced. Nothing opens that hand-over any more. The user aborts it on the old
   signer, and this install asks again with a new key; `receiveHandOver` replaces a take-over kept in

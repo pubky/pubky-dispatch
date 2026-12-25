@@ -32,7 +32,10 @@
 //!   key is stored, so neither the Dispatch nor the Homeserver, alone or together, can make
 //!   both installs delete the key. The deletion is committed first, so a crash between the
 //!   key and the records leaves marked records, which the next open deletes and a new set-up
-//!   replaces. A newer copy without the proof stops this install as one that isn't named
+//!   replaces. The number of the highest version this install signed stays for good, so that
+//!   nothing it signs once the identity comes back has that number again.
+//!
+//!   A newer copy without the proof stops this install as one that isn't named
 //!   ([`crate::Refusal::SuccessorUnproven`]): it keeps the key and the hand-over, and looks
 //!   again at each run. Answers that decide nothing delete nothing.
 //! - **It is aborted.** Only while the Dispatch still holds the version handed over, the old
@@ -569,13 +572,7 @@ impl Signer {
                 Some(take_back) => take_back,
                 None => {
                     let mut body = copy.next_base()?;
-                    body.version = copy
-                        .version()
-                        .max(self.state.signed_through)
-                        .checked_add(1)
-                        .ok_or(SignerError::Records(RecordsFault::Invariant(
-                            "the version can't go higher",
-                        )))?;
+                    body.version = self.state.next_version(Some(&copy))?;
                     body.signer = self.state.install;
                     let doc = {
                         let key = gate::hand_over_key(&self.keyring, &self.state, &self.store)?;
@@ -629,7 +626,9 @@ impl Signer {
     /// proved it holds the identity: commit that, then delete the identity key, then the
     /// records and the flow (Dispatch spec 12.8). A deletion that fails, or a crash, leaves
     /// the marked records, which the next call or open deletes before anything else, and which
-    /// count as none for a new set-up.
+    /// count as none for a new set-up. The commit that marks them keeps every version this
+    /// install signed as spent ([`crate::state::save`]), such as an abort that lost, which the
+    /// install that signs now may never have seen.
     ///
     /// This is the one place a hand-over deletes the key, and it does so only for a take-over
     /// the user never took back. Once this install has signed a take-back, the user has said

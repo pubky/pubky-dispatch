@@ -1963,9 +1963,10 @@ impl App {
                 .ok_or_else(store_corrupt)?;
             held.check_index(collection, live)?;
             if let Some(held) = self.check_held(&key, Some(held), None)? {
-                out.push(held.shared(&key, self.is_divergent(&key).await?, &self.protocols));
+                out.push(held.shared(&key, false, &self.protocols));
             }
         }
+        self.read_divergence(&mut out).await?;
         Ok(out)
     }
 
@@ -2012,10 +2013,32 @@ impl App {
                 .filter(|held| held.collection == collection)
                 .ok_or_else(store_corrupt)?;
             if let Some(held) = self.check_held(&key, Some(held), None)? {
-                out.push(held.shared(&key, self.is_divergent(&key).await?, &self.protocols));
+                out.push(held.shared(&key, false, &self.protocols));
             }
         }
+        self.read_divergence(&mut out).await?;
         Ok(out)
+    }
+
+    // Set `divergent` of each of `records`, as `is_divergent` tells it: one read for one
+    // record, one scan of the marks for several. The app holds few marks, if any.
+    async fn read_divergence(&self, records: &mut [SharedRecord]) -> Result<(), AppError> {
+        match records {
+            [] => {}
+            [record] => record.divergent = self.is_divergent(&record.key).await?,
+            _ => {
+                let mut marks = std::collections::HashSet::new();
+                self.reader()
+                    .scan_bytes_each(super::uploaded::DIVERGENT_PREFIX, |key, _| {
+                        marks.insert(key);
+                    })
+                    .await?;
+                for record in records {
+                    record.divergent = marks.contains(b64(&record.key).as_bytes());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The writes the app refused (Dispatch spec 8.2), by record key. Each write is kept once,
@@ -5046,6 +5069,7 @@ impl App {
         due: Option<(&super::deletion::Id, &mut bool)>,
         tx: &mut Tx,
     ) -> Result<Taken, AppError> {
+        let guard = self.guard_step();
         let result = Box::pin(async {
             let key = accepted.key;
             self.date_deletion(&key, &accepted.write, Some(&accepted.cert), tx)?;
@@ -5448,10 +5472,7 @@ impl App {
             })
         })
         .await;
-        if result.is_err() {
-            self.reload = true;
-        }
-        result
+        guard.finish(self, result)
     }
 
     async fn record_source_current(
@@ -6105,6 +6126,7 @@ impl App {
         mut change: impl FnMut(Option<&[u8]>) -> Option<Vec<u8>> + Send,
     ) -> Result<Option<SharedRecord>, AppError> {
         Box::pin(async move {
+            self.reload_if_needed().await?;
             let key = self.record_key(target)?;
             let budget = self.begin_budget();
             let mut last = None;

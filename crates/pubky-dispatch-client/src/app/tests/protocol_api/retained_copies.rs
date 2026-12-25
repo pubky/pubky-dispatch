@@ -7,14 +7,18 @@ use super::*;
 use crate::error::StoreError;
 use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, WriteBatch};
 
-/// Counts the rows a store returns.
+/// Counts the reads a store serves and the rows it returns.
+#[derive(Default)]
 struct RowCount {
     inner: MemoryStore,
     rows: AtomicUsize,
+    gets: AtomicUsize,
+    scans: AtomicUsize,
 }
 
 impl StateStore for RowCount {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.gets.fetch_add(1, SeqCst);
         let value = self.inner.get(ns, key)?;
         self.rows.fetch_add(usize::from(value.is_some()), SeqCst);
         Ok(value)
@@ -26,6 +30,7 @@ impl StateStore for RowCount {
         after: Option<&[u8]>,
         limit: u32,
     ) -> Result<Vec<KeyValue>, StoreError> {
+        self.scans.fetch_add(1, SeqCst);
         let page = self.inner.scan(ns, prefix, after, limit)?;
         self.rows.fetch_add(page.len(), SeqCst);
         Ok(page)
@@ -72,14 +77,76 @@ async fn damage(wallet: &mut App, key: &str) {
 }
 
 #[tokio::test]
+async fn test_sent_message_reads_only_its_copy() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let store = Arc::new(RowCount::default());
+    let mut wallet = p
+        .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
+        .await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    shop.invite(&p.alice.identity().public()).await.unwrap();
+    let id = send_accepted(&mut wallet, &p.bob, "kept").await;
+    let bob = p.bob.identity().public();
+    let kept = wallet
+        .sent_to(&bob, 0, u64::MAX)
+        .await
+        .unwrap()
+        .pop()
+        .unwrap();
+    let other = send_accepted(&mut wallet, &p.bob, "other").await;
+    damage(&mut wallet, &format!("sent/{other}")).await;
+
+    store.gets.store(0, SeqCst);
+    store.scans.store(0, SeqCst);
+    assert_eq!(wallet.sent_message(&id).await.unwrap(), Some(kept));
+    assert_eq!(store.gets.swap(0, SeqCst), 1);
+    assert_eq!(wallet.sent_message("unknown").await.unwrap(), None);
+    assert_eq!(store.gets.load(SeqCst), 1);
+    assert_eq!(store.scans.load(SeqCst), 0);
+    assert_corrupt(wallet.sent_message(&other).await, "damaged sent copy");
+
+    let copy: Value = wallet
+        .reader()
+        .get(&format!("sent/{id}"))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tx = wallet.tx().unwrap();
+    tx.put(&format!("sent/{other}"), &copy).unwrap();
+    wallet.commit(tx).await.unwrap();
+    assert_corrupt(wallet.sent_message(&other).await, "wrong message ID");
+}
+
+#[tokio::test]
+async fn test_sent_message_keeps_acceptances_across_a_resend() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    shop.invite(&p.alice.identity().public()).await.unwrap();
+    let id = send_accepted(&mut wallet, &p.bob, "again").await;
+    let mut sent = wallet.sent_message(&id).await.unwrap().unwrap();
+    assert!(sent.resent_at_ms.is_empty());
+    wallet.queue_again(&id).await.unwrap();
+    assert!(matches!(
+        wallet.delivery(&id).await.unwrap(),
+        Some(Delivery::Queued { .. })
+    ));
+    assert_eq!(wallet.sent_message(&id).await.unwrap().unwrap(), sent);
+
+    p.clock.advance_ms(1000);
+    wallet.flush_message(&id).await.unwrap();
+    sent.resent_at_ms.push(p.clock.now_ms());
+    assert_eq!(wallet.sent_message(&id).await.unwrap(), Some(sent));
+}
+
+#[tokio::test]
 async fn test_outbox_reads_do_not_grow_with_the_sent_messages() {
     Box::pin(async {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let store = Arc::new(RowCount {
-            inner: MemoryStore::new(),
-            rows: AtomicUsize::new(0),
-        });
+        let store = Arc::new(RowCount::default());
         let mut wallet = p
             .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
             .await;
@@ -114,10 +181,7 @@ async fn test_single_send_reads_do_not_grow_with_the_outbox() {
     Box::pin(async {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let store = Arc::new(RowCount {
-            inner: MemoryStore::new(),
-            rows: AtomicUsize::new(0),
-        });
+        let store = Arc::new(RowCount::default());
         let mut wallet = p
             .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
             .await;

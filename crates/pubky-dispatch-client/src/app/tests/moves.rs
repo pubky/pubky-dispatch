@@ -5756,7 +5756,7 @@ async fn test_erased_account_is_gone_once_the_identity_is_unpublished() {
 /// The signer erases alice's account at the Dispatch (Dispatch wire 7.4.16): from then on the
 /// Dispatch answers every call for her with the `404` of an identity it doesn't host, signed
 /// with its service key.
-async fn signer_erases(w: &World) {
+pub(super) async fn signer_erases(w: &World) {
     let signer = crate::client::DispatchClient::new(
         ORIGIN,
         w.alice.public(),
@@ -7098,6 +7098,38 @@ async fn test_restore_then_move_keeps_no_peer_the_backup_alone_keeps() {
         let held = next.lock();
         assert!(!held.shared.kept.contains(&carol), "kept again");
     }
+}
+
+#[tokio::test]
+async fn test_list_positions_drop_only_those_the_commit_reaches() {
+    use crate::app::{FeedPosition, list_settlement::order_key, state::key};
+
+    let w = World::new();
+    let mut app = lists_app(&w, &Router::of(&w)).await;
+    let mut cursor = app.state.cursor;
+    let first = order_key("kept", &[1; 32]);
+    let next = order_key("kept", &[2; 32]);
+    let mut tx = app.tx().unwrap();
+    for (key, seq) in [(&first, cursor.seq + 1), (&next, cursor.seq + 2)] {
+        tx.list_positions.insert(
+            key.clone(),
+            FeedPosition {
+                generation: cursor.generation,
+                seq,
+            },
+        );
+    }
+    app.commit(tx).await.unwrap();
+    assert!(app.reader().exists(&first).await.unwrap());
+
+    // The commit writes the new cursor before memory takes it (Dispatch spec 8.3).
+    cursor.seq += 1;
+    let mut tx = app.tx().unwrap();
+    tx.advanced_list_cursor = true;
+    tx.put(key::CURSOR, &cursor).unwrap();
+    app.commit(tx).await.unwrap();
+    assert!(!app.reader().exists(&first).await.unwrap());
+    assert!(app.reader().exists(&next).await.unwrap());
 }
 
 #[tokio::test]
