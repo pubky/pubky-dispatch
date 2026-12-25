@@ -10,10 +10,13 @@
 //! A turn reads the store again, and what it finds missing there decides the next request.
 //! Nothing learned before the request counts any more, so a message withdrawn, held or
 //! replaced meanwhile isn't sent. Nor does a refusal of a request made under what has changed
-//! since: what it was for is asked anew ([`Called`]). A turn asks the counterparty's servers
-//! for everything first and the own Dispatch after that, so one that runs again repeats no
-//! request to the own Dispatch. What a try keeps from one turn to the next is in its
-//! [`Trying`], which goes along with the request.
+//! since: what it was for is asked anew ([`Called`]). What a try keeps from one turn to the
+//! next is in its [`Trying`], which goes along with the request.
+//!
+//! The reply grant of a first message goes to the own Dispatch before the counterparty's
+//! servers are asked anything, so it waits for none of their answers, and the turns after it
+//! find it held. For everything else a turn asks the counterparty's servers first and the own
+//! Dispatch after that, so one that runs again repeats no request to the own Dispatch.
 //!
 //! A message a call sends by itself goes next in its counterparty's lane, before those of a
 //! flush, which may be hundreds after a restore. The lane stops for a moment after it, so the

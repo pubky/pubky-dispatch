@@ -2515,7 +2515,8 @@ async fn test_flush_outbox_reads_no_recipient_it_wont_send_to() {
 /// Loaded again, the app looks at its own entry once before it asks for the four recipients of a
 /// flush, not once for each. When its Dispatch gives no answer it asks nobody, the messages stay
 /// queued untried, and the next flush begins with the own entry again. When the Dispatch shows
-/// nothing of the app, it asks them all the same.
+/// nothing of the app, it asks them all the same, and looks once more before its first write, a
+/// reply grant.
 #[tokio::test]
 async fn test_flush_outbox_looks_at_the_own_entry_once_before_its_lookups() {
     for silent in [true, false] {
@@ -2547,7 +2548,7 @@ async fn test_flush_outbox_looks_at_the_own_entry_once_before_its_lookups() {
         };
         let (requests, started) = (s.router.log().len(), s.w.clock.now_ms());
         app.flush_outbox().await.unwrap();
-        assert_eq!(looks(requests), 1);
+        assert_eq!(looks(requests), if silent { 1 } else { 2 });
         if silent {
             assert_eq!(s.sent_since(requests).len(), 1);
             assert_eq!(s.w.clock.now_ms() - started, 10_000);
@@ -2999,9 +3000,8 @@ async fn test_flush_outbox_asks_nothing_for_held_messages() {
 async fn test_flush_outbox_message_behind_its_kept_reply_grant_goes_without_a_read() {
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
-    s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
+    s.w.dispatch.fail_next(crate::testing::Fault::LoseAnswer {
         path: "/ops".into(),
-        after: 0,
     });
     let (msg_id, delivery) = app.send(note_to_bob(&s, "hello")).await.unwrap();
     assert!(

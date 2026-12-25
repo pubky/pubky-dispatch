@@ -1128,9 +1128,11 @@ async fn test_history_moves_nothing_without_the_current_key() {
     s.w.next_doc(|body| body.data_epoch = 2);
     phone.refresh_identity().await.unwrap();
     let written = s.w.dispatch.applied().len();
+    assert!(movable(&s, &phone).await.is_empty());
     assert_eq!(move_all(&s, &mut phone).await, 0);
     assert_eq!(s.w.dispatch.applied().len(), written);
     phone.state.scope_keys.keys.extend(next_key(&s).keys);
+    assert_eq!(movable(&s, &phone).await, RECORDS);
     assert!(move_all(&s, &mut phone).await > 0);
     assert!(!live_at_dispatch(&s, &phone, "r0"));
 }
@@ -1157,4 +1159,38 @@ async fn test_history_keeps_a_record_only_an_earlier_index_has() {
     finish(&s, &mut phone, &mut run).await;
     assert_eq!(moved(&s, &phone, "r0").await, Moved::Listed(vec![name]));
     assert!(live_at_dispatch(&s, &phone, "r0"));
+}
+
+/// After a provider loss the next service may have no history record, though the app holds the one
+/// of the lost service. An app that may write it and not create it moves nothing then, and has
+/// nothing to judge.
+#[tokio::test]
+async fn test_history_moves_nothing_where_it_would_have_to_create_the_record() {
+    let s = with_history();
+    let policy = Policy::new("sample-a", &["sample-a"]).with_create_scope("sample-update");
+    let record = Collection::new("sample.history", policy.permanent(None));
+    *s.protocol.collections.lock().unwrap() = Some(vec![items(), record.clone()]);
+    let mut writer = join_scoped(&s, "writer", &["sample-a", "sample-update"]).await;
+    let mut phone = joined(&s, "phone").await;
+    for natural in RECORDS {
+        put(&s, &mut phone, natural).await;
+    }
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, &[file]);
+    let value = HistoryPointer::new(root).to_json().unwrap();
+    let target = RecordTarget::new(record, b"");
+    writer.put_record(&target, &value, vec![]).await.unwrap();
+    s.w.clock.advance_ms(MOVE_AFTER);
+    phone.receive(None).await.unwrap();
+    assert_eq!(movable(&s, &phone).await, RECORDS);
+    let row = record_key_of(&phone.record_key(&target).unwrap());
+    let mut held: Value = phone.reader().get(&row).await.unwrap().unwrap();
+    held["gone"] = json!(true);
+    let mut tx = phone.tx().unwrap();
+    tx.put(&row, &held).unwrap();
+    phone.commit(tx).await.unwrap();
+    assert!(movable(&s, &phone).await.is_empty());
+    let applied = s.w.dispatch.applied().len();
+    move_all(&s, &mut phone).await;
+    assert_eq!(s.w.dispatch.applied().len(), applied);
 }

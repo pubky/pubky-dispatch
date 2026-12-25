@@ -11,7 +11,7 @@ use super::super::records::{Collection, record_mark};
 use super::super::{App, AppError, AppState, FeedPosition, RecordContent, SharedRecord, WriteBase};
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE, Unusable};
-use super::index::{KeptIndex, Standing, covers, gone_at, standing};
+use super::index::{KeptIndex, Standing, covers, standing};
 use super::run::{FilesFor, Reads, Step, Work};
 
 /// What the app holds of records that a history file lacks. In memory only, so a restart compares
@@ -64,7 +64,7 @@ impl App {
         let compared = &self.state.compared_copies.kept;
         let mut files = BTreeSet::new();
         for record in self.kept_deleted(place, index, known).await? {
-            let mut listed = index.files_of(&record.key);
+            let mut listed = index.listed_in(&record.key);
             listed.retain(|file| !compared.has(&self.state, place, file, &record));
             files.extend(listed);
         }
@@ -112,13 +112,12 @@ impl App {
                 };
                 if !is_kept
                     || record.divergent
-                    || index.files_of(&record.key).is_empty()
+                    || index.listed_in(&record.key).is_empty()
                     || !self.belongs_to(place, &record.collection, &record.policy)
                 {
                     continue;
                 }
-                let gone = gone_at(&self.history_view(), &record.collection, &record.key)?;
-                if covers(&self.state, known, gone) {
+                if covers(&self.history_view(), known, &record.collection, &record.key)? {
                     kept.push(record);
                 }
             }
@@ -140,7 +139,7 @@ impl App {
             return Ok(());
         };
         for record in self.kept_deleted(place, &index, known).await? {
-            for name in index.files_of(&record.key) {
+            for name in index.listed_in(&record.key) {
                 let unread = match files.get(&name) {
                     // It wasn't read this time.
                     None => continue,

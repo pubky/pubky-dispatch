@@ -228,7 +228,7 @@ impl App {
             return Ok(step.unwrap_or(Step::Done));
         }
         if at.moving.written.is_none()
-            && let Some(step) = self.go_on_from_note(place, index).await?
+            && let Some(step) = self.go_on_from_note(place, index, at).await?
         {
             return Ok(step);
         }
@@ -311,8 +311,8 @@ impl App {
     ///
     /// A history whose records don't fill a file gives only those that a file its index names may
     /// have already, as after a move that was cut off. So does one whose folder the Homeserver
-    /// refused this app. There are none while the app can't write at the Dispatch, or has a batch
-    /// there without an answer. Nothing is asked of anybody.
+    /// refused this app. There are none while the app can't write at the Dispatch, has a batch
+    /// there without an answer, or lacks the current key. Nothing is asked of anybody.
     ///
     /// # Errors
     ///
@@ -342,7 +342,7 @@ impl App {
         }
         let mut movable = Vec::new();
         for (place, mut records) in histories.into_values() {
-            if !self.may_name_index(&place).await? {
+            if !self.can_seal(&place) || !self.may_name_index(&place).await? {
                 continue;
             }
             let mut file = FileFill::default();
@@ -389,10 +389,12 @@ impl App {
         Ok(self.recovery_info().await?.map(|info| info.loss))
     }
 
-    /// Whether this app may write the history record of `place`.
-    async fn may_name_index(&self, place: &Place) -> Result<bool, AppError> {
-        let held = self.shared_record(&place.key).await?;
-        let base = held.map_or(RecordVersion::NONE, |record| record.version);
+    /// Whether this app may write the history record of `place` over what the Dispatch has of it.
+    pub(super) async fn may_name_index(&self, place: &Place) -> Result<bool, AppError> {
+        let held = self.held_record(&place.key).await?;
+        let base = held.map_or(RecordVersion::NONE, |held| {
+            held.base(&place.key, &self.state).0
+        });
         let policy = &place.target.collection.policy;
         Ok(policy.allows_write(base, false, &self.state.cert))
     }
@@ -536,10 +538,8 @@ impl App {
     /// The files the history record's `index` lists `held` in, but for those that lack its value.
     fn files_with(&self, place: &Place, index: &KeptIndex, held: &SharedRecord) -> Vec<[u8; 32]> {
         let compared = &self.state.compared_copies.finished;
-        let mut listed = index.files_of(&held.key);
-        listed.retain(|file| {
-            index.lists(file, &held.key) && !compared.has(&self.state, place, file, held)
-        });
+        let mut listed = index.listed_in(&held.key);
+        listed.retain(|file| !compared.has(&self.state, place, file, held));
         listed
     }
 
@@ -553,7 +553,7 @@ impl App {
     ) -> Result<Option<Step>, AppError> {
         let mut files = BTreeSet::new();
         for due in at.moving.due.iter().flatten() {
-            if !index.files_of(&due.key).is_empty()
+            if !index.listed_in(&due.key).is_empty()
                 && let Some(held) = self.still_due(due).await?
             {
                 let mut listed = self.files_with(place, index, &held);
@@ -776,6 +776,9 @@ impl App {
         place: &Place,
         at: &mut At,
     ) -> Result<Step, AppError> {
+        if !self.may_write_index(place).await? {
+            return Ok(Step::Done);
+        }
         let Some(mut written) = at.moving.written.take() else {
             return Ok(Step::Again);
         };
@@ -822,13 +825,15 @@ impl App {
 
     /// Go on from what an earlier write noted: first the roots and pages in the note go that the
     /// current index doesn't name, so that runs that don't get through leave no more behind than
-    /// one does. A file that no index lists, since the app stopped before its history record was
-    /// accepted, is read then, to be listed next. While the app can't read it yet, no other file
-    /// takes its place in the note.
+    /// one does. Where nothing is left of the index that a history record names, all of them stay.
+    /// A file that no index lists, since the app stopped before its history record was accepted,
+    /// is read then, to be listed next. While the app can't read it yet, no other file takes its
+    /// place in the note.
     async fn go_on_from_note(
         &mut self,
         place: &Place,
         index: Option<&KeptIndex>,
+        at: &At,
     ) -> Result<Option<Step>, AppError> {
         let Some(note) = self.note(place).await? else {
             return Ok(None);
@@ -838,7 +843,8 @@ impl App {
         });
         let paths = note.replaced.into_iter().chain(note.own);
         let left: Vec<_> = paths.filter(|path| !current.contains(path)).collect();
-        if !left.is_empty() {
+        let is_known = index.is_some() || at.over.is_none();
+        if is_known && !left.is_empty() {
             // Another app may have named or joined some of them since.
             let another = self.another_write(place).await?;
             return Ok(Some(another.unwrap_or(Step::Task(Work::Remove(left)))));

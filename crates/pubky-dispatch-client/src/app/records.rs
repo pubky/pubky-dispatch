@@ -995,6 +995,24 @@ impl HeldRecord {
         (self.gone || deleted).then_some(self.observed)
     }
 
+    /// What the current write of a record at the Dispatch goes over: the write whose version it
+    /// names, a delete perhaps, as the Dispatch takes none in between. The write itself where it
+    /// creates the record or came in a recovery upload.
+    pub(super) fn written_over(&self) -> FeedPosition {
+        let (write, applied) = match &self.follow {
+            Some(followed) => (followed.version, followed.applied),
+            None => (self.write_version(), self.applied),
+        };
+        let over = write.expected_version;
+        let uploaded = applied != applied_at(write.version, applied.item_hash);
+        let (generation, seq) = if uploaded || over == RecordVersion::NONE {
+            (applied.generation, applied.seq)
+        } else {
+            (over.generation, over.version)
+        };
+        FeedPosition { generation, seq }
+    }
+
     /// Reconcile the next write's base with a covering observation (Dispatch spec 10.3).
     /// The held operation, its content and the protocol's seen mark stay separate.
     fn reconcile_base(&mut self, at: FeedPosition, current: Option<(FollowedWrite, Option<u64>)>) {
@@ -1646,7 +1664,7 @@ impl WriteRead {
     /// Whether the answer that showed the write says anything of the record now: one
     /// overtaken by the write held or waiting for its owner cannot establish the current
     /// view (Dispatch spec 10.3).
-    fn says_of_now(self) -> bool {
+    pub(super) fn says_of_now(self) -> bool {
         !matches!(
             self,
             Self::Overtaken(..) | Self::Unordered | Self::NoWrite | Self::Waits
@@ -4482,12 +4500,9 @@ impl App {
             && !certs.known.iter().any(|cert| cert.hash() == listed)
             && !self.directory_asked.contains(&listed)
         {
-            let answered = self.refresh_own_apps().await.is_ok();
+            let answered = self.reads_directory().await;
             if answered {
-                self.directory_failed_ms = None;
                 self.directory_asked.push(listed);
-            } else {
-                self.directory_failed_ms = Some(now);
             }
             if answered
                 && let Some(again) = self.writer_certs(evidence, &writer, tx).await?
@@ -4757,7 +4772,7 @@ impl App {
         let mut known: Vec<(AppCert, SignedOp)> =
             candidates.into_iter().filter_map(verify).collect();
         if view.is_none() && known.is_empty() {
-            if self.refresh_own_apps().await.is_err() {
+            if !self.reads_directory().await {
                 return Ok(None);
             }
             known = self
@@ -4775,6 +4790,14 @@ impl App {
             known: known.into_iter().map(|(cert, _)| cert).collect(),
             op,
         }))
+    }
+
+    /// Read the own directory for the certificate of a write's writer, and note whether it
+    /// answered: a write that isn't taken without an answer may be with the next one.
+    async fn reads_directory(&mut self) -> bool {
+        let answered = self.refresh_own_apps().await.is_ok();
+        self.directory_failed_ms = (!answered).then(|| self.now());
+        answered
     }
 
     /// The certificate a write is judged with (Dispatch wire 6.2 "Accepting a write" steps 1,

@@ -6,9 +6,12 @@ use std::collections::BTreeSet;
 use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::future::{Either, FutureExt, select};
+use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
     AppRecord, AppRecordBody, IdentityBody, IdentityDoc, IdentityPolicy, Inbox,
 };
@@ -272,6 +275,152 @@ async fn test_lanes_silent_contacts_hold_up_nobody_else() {
     }
 }
 
+/// How many reply grants for `to` the own Dispatch took.
+fn grants_to(s: &Setup, to: &[u8; 32]) -> usize {
+    let applied = s.w.dispatch.applied();
+    let grants = applied.iter().filter(|op| {
+        matches!(op.body().kind, OpKind::AllowPut { pubky, reason: PeerReason::Reply } if pubky == *to)
+    });
+    grants.count()
+}
+
+/// A contact that leaves a request unanswered, whichever it is, has its reply grant all the
+/// same: it is written before anything is asked of the contact. Nobody else waits for the
+/// contact meanwhile.
+#[tokio::test]
+async fn test_lanes_reply_grant_waits_for_no_answer_of_the_contact() {
+    for part in FIRST_MESSAGE {
+        let s = Setup::new(false);
+        let (mut app, latent) = latent_app(&s).await;
+        let [carol, dave] = ["carol", "dave"].map(|name| Contact::new(&s, name));
+        carol.silence(&latent, part);
+        let ids = queue_to(&s, &mut app, &[carol.pubky, dave.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let others_message = tokio::time::timeout(Duration::from_secs(10), async {
+            while dave.dispatch.received().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        });
+        let (driving, others_message) = (pin!(drive(&mut app)), pin!(others_message));
+        let Either::Right((arrived, driving)) = select(driving, others_message).await else {
+            panic!("{part}: the contact gave no answer")
+        };
+        arrived.expect("the other contact's message arrives");
+        assert_eq!(grants_to(&s, &carol.pubky), 1, "{part}");
+        assert!(carol.dispatch.received().is_empty());
+        carol.answer(&latent);
+        driving.await;
+        assert_eq!(carol.dispatch.received(), ids[..1]);
+        assert_eq!(grants_to(&s, &carol.pubky), 1, "{part}");
+    }
+}
+
+/// The reply grant is written once for a contact that refuses its messages, however many there
+/// are and however often they are tried. None is written for a message that is held, for one
+/// whose protocol adds none, nor for a contact seen equivocating, which nothing is sent to. The
+/// first message that adds one has it written also when an earlier one to the contact just went
+/// unanswered.
+#[tokio::test]
+async fn test_lanes_reply_grant_is_written_once_for_a_message_that_may_go() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let contacts = ["carol", "dave", "erin", "frank"].map(|name| Contact::new(&s, name));
+    let [carol, dave, erin, frank] = &contacts;
+    let grants = || contacts.each_ref().map(|to| grants_to(&s, &to.pubky));
+    carol.dispatch.admit_only(Some(&[]));
+    *erin.silent.fails.lock().unwrap() = Some("peers");
+    let to = [carol.pubky, carol.pubky, dave.pubky, frank.pubky];
+    let ids = queue_to(&s, &mut app, &to).await;
+    let mut asking = note_to(erin.pubky, "asking");
+    asking.kind = "sample.resend".into();
+    let asking = app.queue(asking).await.unwrap();
+    app.hold_queued(&dave.pubky).await.unwrap();
+    app.know(&frank.pubky).await;
+    contradict(&s, &mut app, "frank").await;
+    for _ in 0..3 {
+        app.flush_outbox().await.unwrap();
+    }
+    assert_eq!(tries(&app, &ids[..2]).await, [3, 3]);
+    let left = app.outbox_delivery(&asking).await.unwrap().unwrap();
+    assert!(left.tries > 0 && left.unreached, "{left:?}");
+    assert_eq!(grants(), [1, 0, 0, 0]);
+    app.release_queued(&dave.pubky).await.unwrap();
+    carol.dispatch.admit_only(None);
+    queue_to(&s, &mut app, &[erin.pubky]).await;
+    app.flush_outbox().await.unwrap();
+    assert_eq!(carol.dispatch.received(), ids[..2]);
+    assert_eq!(dave.dispatch.received(), ids[2..3]);
+    assert_eq!(grants(), [1, 1, 1, 0]);
+}
+
+/// An app that ends right after its reply grant, before it asked the contact anything, goes on
+/// from there once loaded again: the grant isn't written a second time, also when its answer
+/// never came.
+#[tokio::test]
+async fn test_lanes_reply_grant_is_written_once_over_a_crash() {
+    for lost in [false, true] {
+        let s = Setup::new(false);
+        let store: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+        let (mut app, _) = s.join_latent(Arc::clone(&store)).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        if lost {
+            s.w.dispatch.fail_next(Fault::LoseAnswer {
+                path: "/ops".into(),
+            });
+        }
+        app.flush_outbox_apart().await.unwrap();
+        let work = app.work_due().remove(0);
+        let ask = app.peer_step(&work, None).await.unwrap();
+        assert_eq!(ask.is_none(), lost);
+        assert_eq!(grants_to(&s, &carol.pubky), 1);
+        assert_eq!(s.reads_of(&carol.pubky), 0);
+        drop((ask, app));
+        let (mut app, _) = s.load_latent(store).await;
+        app.flush_outbox().await.unwrap();
+        assert_eq!(carol.dispatch.received(), ids);
+        assert_eq!(grants_to(&s, &carol.pubky), 1);
+    }
+}
+
+/// A reply grant removed while a request of the lane is out is written again before the message
+/// goes.
+#[tokio::test]
+async fn test_lanes_reply_grant_removed_meanwhile_is_written_before_the_append() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND - 1).await;
+    assert_eq!(grants_to(&s, &carol.pubky), 1);
+    app.remove_reply(&carol.pubky).await.unwrap();
+    finish(&mut app, &work, ask).await;
+    assert_eq!(carol.dispatch.received(), ids);
+    assert_eq!(grants_to(&s, &carol.pubky), 2);
+}
+
+/// The next message of a lane looks for the reply grant itself: what the lane found for the one
+/// before may have been removed since. The grant is there although the contact then refuses it.
+#[tokio::test]
+async fn test_lanes_reply_grant_is_looked_for_by_each_message() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    carol.dispatch.admit_only(Some(&[]));
+    app.keep_peer(&carol.pubky).await.unwrap();
+    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+    app.remove_kept_peer(&carol.pubky).await.unwrap();
+    assert!(app.withdraw_message("sample", &ids[0]).await.unwrap());
+    assert_eq!(grants_to(&s, &carol.pubky), 0);
+    finish(&mut app, &work, ask).await;
+    assert_eq!(tries(&app, &ids[1..]).await, [1]);
+    assert!(carol.dispatch.received().is_empty());
+    assert_eq!(grants_to(&s, &carol.pubky), 1);
+}
+
 /// A message taken back while a request of its lane is out isn't sent, whatever the answer. The
 /// lane goes on with the next one.
 #[tokio::test]
@@ -330,6 +479,8 @@ async fn test_lanes_answer_of_another_lane_changes_nothing() {
         let carol = Contact::new(&s, "carol");
         let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
         app.flush_outbox_apart().await.unwrap();
+        // The first step of all writes the reply grant, and no other changes anything.
+        drop(lane_after(&mut app, &carol.pubky, 0).await);
         let before = snapshot(&app, &store);
         let (_, dropped) = lane_after(&mut app, &carol.pubky, 0).await;
         assert!(app.work_due().is_empty(), "it is being asked");
@@ -1485,9 +1636,46 @@ async fn test_lanes_flush_reads_the_outbox_once() {
             (tried.0 - noted.0, tried.1 - noted.1, tried.2 - noted.2),
         ));
     }
-    // Values read by key, scans and commits, first of the flush, then of the lanes.
-    let (flush, lane) = ((1, 5, 0), 17);
+    // Values read by key, scans and commits, first of the flush, then of the lanes. A lane takes
+    // two steps here, before and after the read that fails, and each looks up the one row of the
+    // reply grant the app holds. That asks nothing of any server.
+    let (flush, lane) = ((1, 5, 0), 19);
     assert_eq!(costs, [(flush, (lane, 0, 0)), (flush, (47 * lane, 0, 0))]);
+}
+
+/// Each further message that waits for a contact without an answer reads one row more than one
+/// that adds no reply grant: that of the grant the app holds.
+#[tokio::test]
+async fn test_lanes_waiting_message_reads_one_row_for_its_reply_grant() {
+    let mut reads = Vec::new();
+    for (messages, kind) in [
+        (1, "sample.resend"),
+        (1, "sample.note"),
+        (4, "sample.resend"),
+        (4, "sample.note"),
+    ] {
+        let s = Setup::new(false);
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()),
+            StoreFault::None,
+        ));
+        let (mut app, _) = s.join_latent(store.clone()).await;
+        s.w.homeserver.set_down(true);
+        let carol = identity("carol").public();
+        app.invite(&carol).await.unwrap();
+        for _ in 0..messages {
+            let mut message = note_to(carol, "hello");
+            message.kind = kind.into();
+            app.queue(message).await.unwrap();
+        }
+        app.flush_outbox().await.unwrap();
+        let before = store.gets();
+        app.flush_outbox().await.unwrap();
+        reads.push(store.gets() - before);
+    }
+    // A `sample.resend` adds no grant. The first message looks in both its steps, before and
+    // after the read that fails, and each of the three others once.
+    assert_eq!([reads[1] - reads[0], reads[3] - reads[2]], [2, 2 + 3]);
 }
 
 /// A lane sends nothing to an identity whose documents contradict each other, which it reads no

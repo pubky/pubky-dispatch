@@ -824,6 +824,32 @@ impl App {
         }
     }
 
+    /// `error` of a call that decides anew at its next try whether to write its batch: one that
+    /// certainly wasn't applied, as it never left or its first send was answered `429
+    /// rate_limited`, isn't kept for the next write, and the error comes back bare.
+    pub(super) async fn forget_unapplied(&mut self, error: AppError) -> Result<AppError, AppError> {
+        let AppError::Kept { batch_id, error } = error else {
+            return Ok(error);
+        };
+        let kept: Option<PendingBatch> = self.reader().get(&pending_key(&batch_id)).await?;
+        let limited = matches!(
+            &*error,
+            AppError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::RateLimited,
+                ..
+            })
+        );
+        let unapplied = kept.is_some_and(|kept| limited || kept.kept_ms.is_none());
+        if super::send::is_local(&error) || !unapplied {
+            return Ok(AppError::Kept { batch_id, error });
+        }
+        let mut tx = self.tx()?;
+        tx.delete(&pending_key(&batch_id))?;
+        tx.delete(&move_key(&batch_id))?;
+        self.commit(tx).await?;
+        Ok(*error)
+    }
+
     /// After `409 stale_epoch` on `batch` (Dispatch spec 3.5, 6.4): the Dispatch refused it for
     /// good, and nothing of it is kept. The app takes the newer own `identity.json` and its
     /// key bundle, seals each record write again at the new data epoch, and signs and sends

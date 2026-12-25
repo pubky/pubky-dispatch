@@ -39,18 +39,20 @@ impl Stubs {
         }))
     }
 
-    /// Up to where the app has had every write, once it was told of the feed up to `told`.
+    /// Up to where the app has had every write, once it was told of the feed up to `told`: never
+    /// later than that. Where nothing says how far, it is the start of the sequence of `told`.
     pub(super) fn complete_through(&self, state: &AppState, told: FeedPosition) -> FeedPosition {
-        let Some(Span { from, until }) = self.0.filter(|span| !span.is_past(state, told)) else {
+        let Some(Span { from, .. }) = self.0.filter(|span| !span.is_past(state, told)) else {
             return told;
         };
-        match from {
-            Some(from) if received_order(state, told, from) == Some(Ordering::Less) => told,
-            Some(from) => FeedPosition {
+        let order = from.and_then(|from| received_order(state, told, from));
+        match (from, order) {
+            (_, Some(Ordering::Less)) => told,
+            (Some(from), Some(_)) => FeedPosition {
                 seq: from.seq.saturating_sub(1),
                 ..from
             },
-            None => FeedPosition { seq: 0, ..until },
+            _ => FeedPosition { seq: 0, ..told },
         }
     }
 }
@@ -89,5 +91,47 @@ impl App {
                 until: head,
             },
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::World;
+
+    /// After a move and two losses, over every order of a stub, its head and what the app was told
+    /// of: the app never has more than it was told of, and never what comes from a stub on.
+    #[tokio::test]
+    async fn test_stubs_say_the_app_has_no_more_than_it_was_told_of() {
+        let world = World::new();
+        let mut app = world.join("reader").await;
+        let doc = world.signer.sign_next(|body| {
+            body.generation = 4;
+            body.recovery_from = Some(2);
+        });
+        app.state.own_doc = doc.unwrap();
+        let state = &app.state;
+        let at = |generation, seq| FeedPosition { generation, seq };
+        let all: Vec<_> = (1..=4)
+            .flat_map(|generation| (1..=4).map(move |seq| at(generation, seq)))
+            .collect();
+        let up_to = |a, b| {
+            let order = received_order(state, a, b);
+            matches!(order, Some(Ordering::Less | Ordering::Equal))
+        };
+        for told in all.iter().copied() {
+            assert_eq!(Stubs::default().complete_through(state, told), told);
+            for until in all.iter().copied() {
+                let known = |from| Stubs(Some(Span { from, until })).complete_through(state, told);
+                let case = format!("{told:?} {until:?}");
+                assert!(up_to(known(None), told), "{case}");
+                for from in all.iter().copied().filter(|from| up_to(*from, until)) {
+                    let known = known(Some(from));
+                    assert!(up_to(known, told), "{from:?} {case}");
+                    let is_past = up_to(until, told);
+                    assert_eq!(up_to(from, known), is_past, "{from:?} {case}");
+                }
+            }
+        }
     }
 }

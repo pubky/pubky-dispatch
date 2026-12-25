@@ -426,3 +426,41 @@ async fn test_history_has_the_protocol_let_go_together_with_the_app() {
         }
     }
 }
+
+/// The current index leaves out a file that an earlier one named. Only a device that read the
+/// earlier one finds the record there, and a backup has neither, so its copy stays. It goes once
+/// the current index lists that file.
+#[tokio::test]
+async fn test_history_keeps_a_copy_whose_file_only_an_earlier_index_has() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let live = value(&["1"]);
+    let put = phone.put_record(&s.target("a"), &live, vec![]).await;
+    put.unwrap();
+    let file = put_file(&s, &phone, &[("a", &["1"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&file));
+    name_root(&mut phone, root).await;
+    tablet.receive(None).await.unwrap();
+    background(&s, &mut tablet).await;
+    let other = put_file(&s, &phone, &[("b", &["1"])]);
+    for (files, stays) in [
+        (vec![other.clone()], true),
+        (vec![other, file.clone()], false),
+    ] {
+        let root = put_index(&s, &phone, &files);
+        name_root(&mut phone, root).await;
+        if stays {
+            delete_as_moved(&s, &mut phone, "a").await;
+        }
+        tablet.receive(None).await.unwrap();
+        background(&s, &mut tablet).await;
+        let expected = stays.then(|| vec!["1".to_owned()]);
+        assert_eq!(copy(&s, &tablet).await, expected);
+        assert_eq!(
+            moved(&s, &tablet, "a").await,
+            Moved::Listed(vec![file.name])
+        );
+        assert_eq!(background(&s, &mut tablet).await, 0);
+    }
+}

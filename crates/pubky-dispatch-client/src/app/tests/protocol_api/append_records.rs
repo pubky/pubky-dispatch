@@ -421,6 +421,10 @@ async fn test_append_records_terminal_replay_decision_survives_a_clock_jump() {
                 .await
                 .unwrap();
             super::release_held(&mut restored, "sample").await;
+            // The delivery owes no reply grant: the answer to one would show the time past the
+            // deadline before the records are read.
+            let bob = setup.pair.bob.identity().public();
+            restored.invite(&bob).await.unwrap();
             let deadline = restored
                 .outbox_record(id)
                 .await
@@ -520,6 +524,10 @@ async fn test_append_records_message_that_was_held_is_sealed_when_it_goes() {
             after: 0,
         });
         setup.wallet.flush_message(id).await.unwrap();
+        let left = setup.wallet.outbox_record(id).await.unwrap();
+        let left = serde_json::to_value(left).unwrap();
+        assert_eq!(left["sealed"], json!(null));
+        assert_eq!(left["envelope_sent"], json!(false));
         remove_app(pair, &phone);
         pair.clock.advance_ms(DOC_CACHE_MS);
         let from = pair.router.log().len();
