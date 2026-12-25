@@ -773,17 +773,13 @@ impl App {
         for (name, bytes) in files {
             let bytes = bytes.as_deref();
             let taken = if kind == StoredKind::Root {
-                let root = self
-                    .state
-                    .open_stored(place, kind, &name, bytes, IndexRoot::read);
+                let root = self.open_stored(place, kind, &name, bytes, IndexRoot::read);
                 root.map(|root| {
                     lost_before = lost_before.max(root.lost_before());
                     at.roots.insert(name, root);
                 })
             } else {
-                let page = self
-                    .state
-                    .open_stored(place, kind, &name, bytes, IndexPage::read);
+                let page = self.open_stored(place, kind, &name, bytes, IndexPage::read);
                 page.map(|page| pages.push((name, page)))
             };
             match taken {

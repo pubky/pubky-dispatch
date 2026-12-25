@@ -115,7 +115,7 @@ impl App {
         let files: BTreeMap<_, _> = files
             .into_iter()
             .map(|(name, bytes)| {
-                let file = self.state.open_history_file(place, &name, bytes.as_deref());
+                let file = self.open_history_file(place, &name, bytes.as_deref());
                 (name, file)
             })
             .collect();

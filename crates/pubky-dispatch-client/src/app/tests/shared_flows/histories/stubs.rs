@@ -93,6 +93,41 @@ async fn test_history_is_unknown_after_a_restart_before_a_superseded_write_is_re
     assert_eq!(moved(&s, &tablet, "b").await, listed);
 }
 
+/// Once a part of the feed with stubs is read and saved, a later one puts nothing in doubt that the
+/// app learned in between.
+#[tokio::test]
+async fn test_history_stays_known_from_before_a_later_stub() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    for name in ["b", "d"] {
+        let target = s.target(name);
+        let put = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        put.unwrap();
+    }
+    tablet.receive(None).await.unwrap();
+    let earlier = moved_before_a_message(&s, &mut phone, &tablet).await;
+    tablet.receive_known(None).await.unwrap();
+    background(&s, &mut tablet).await;
+    let file = move_record_after(&s, &mut phone, "d", &["1"], vec![earlier]).await;
+    tablet.receive(None).await.unwrap();
+    background(&s, &mut tablet).await;
+    let listed = Moved::Listed(vec![file.name]);
+    assert_eq!(moved(&s, &tablet, "d").await, listed);
+
+    // The first write of "e" is a stub before the message, the second comes after it.
+    told(&s);
+    let target = s.target("e");
+    let put = phone.put_record(&target, &value(&["1"]), vec![]).await;
+    put.unwrap();
+    note_to(&s, &tablet);
+    *s.protocol.asks_moved.lock().unwrap() = Some(tablet.record_key(&s.target("d")).unwrap());
+    let put = phone.put_record(&target, &value(&["2"]), vec![]).await;
+    put.unwrap();
+    tablet.receive_known(None).await.unwrap();
+    assert_eq!(told(&s), [listed]);
+}
+
 /// The device has the delete of "b", but only a stub of the write that listed it.
 /// A later page passes the replacement and starts another run of stubs (wire 7.5).
 /// Until that page is saved the earlier index still can't answer for "b" (spec 10.4).

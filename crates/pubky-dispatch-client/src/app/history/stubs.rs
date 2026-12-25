@@ -66,16 +66,12 @@ impl Span {
 
 impl App {
     /// Note that the feed showed the operation at `at` as a stub, on a page with the head `head`.
+    ///
+    /// It joins the part the app is still in as far as the store knows ([`App::end_stubs`]): the
+    /// read under way may have passed that one, but if it fails, the app hasn't.
     pub(in crate::app) fn note_stub(&mut self, at: FeedPosition, head: FeedPosition) {
-        let names = self.protocols.names();
-        let told = names.iter().map(|name| self.told(name));
-        let told: Vec<_> = told
-            .map(|(generation, seq)| FeedPosition { generation, seq })
-            .collect();
         let state = &self.state;
-        let open = state.stubs.0;
-        let open = open.filter(|span| !told.iter().all(|told| span.is_past(state, *told)));
-        self.state.stubs = Stubs(Some(match open {
+        self.state.stubs = Stubs(Some(match state.stubs.0 {
             // A page read again can show a stub earlier than the first one.
             Some(Span { from, until }) => Span {
                 from: from.map(|from| match received_order(state, at, from) {
@@ -89,5 +85,19 @@ impl App {
                 until: head,
             },
         }));
+    }
+
+    /// Forget the part whose end every protocol was told of, once a page is saved: until then the
+    /// app's place in the feed is ahead of the store.
+    pub(in crate::app) fn end_stubs(&mut self) {
+        let Some(span) = self.state.stubs.0 else {
+            return;
+        };
+        let names = self.protocols.names();
+        let mut told = names.iter().map(|name| self.told(name));
+        if told.all(|(generation, seq)| span.is_past(&self.state, FeedPosition { generation, seq }))
+        {
+            self.state.stubs = Stubs::default();
+        }
     }
 }

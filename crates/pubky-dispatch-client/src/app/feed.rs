@@ -1679,6 +1679,7 @@ impl App {
         }
         self.put_told(&mut read.tx)?;
         self.commit(read.tx).await?;
+        self.end_stubs();
         if read.restore_paged {
             self.state.restore_page_owed = false;
         }
