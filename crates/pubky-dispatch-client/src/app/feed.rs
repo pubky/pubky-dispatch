@@ -110,7 +110,7 @@ use super::state::{
     HeldEntry, KeptEntry, PROTOCOL_PREFIX, ParkedEntry, ParkedRound, PendingEffect, Processed,
     RetryEntry, Tx, encode, key,
 };
-use super::{App, AppError, AppState, PROCESSED_RETENTION_MS};
+use super::{App, AppError, AppState, PROCESSED_RETENTION_MS, WaitingCalls};
 use crate::client::Batch;
 use crate::client::answers::{ChainItem, EntryItem, FeedItem, FeedPage, FeedQuery};
 use crate::error::ClientError;
@@ -168,9 +168,14 @@ pub struct ReceiveReport {
     /// records to read again beyond [`CLAIM_REREADS_PER_READ`](super::CLAIM_REREADS_PER_READ)
     /// or [`RECORD_REREADS_PER_READ`](super::RECORD_REREADS_PER_READ), or any of these left
     /// once the time budget was spent ([`super::AppConfig::call_budget_ms`]). So does a read
-    /// that asked for no new page ([`ReceiveReport::page_kept`]). Entries stored
-    /// locally that a read didn't retry don't set it: they are retried at the next read
-    /// whenever it comes. The host calls [`App::receive`] again without waiting.
+    /// that asked for no new page ([`ReceiveReport::page_kept`]), and one that left anything
+    /// because a call waited ([`App::receive_until_called`]). Entries stored locally that a
+    /// read didn't retry otherwise don't set it: they are retried at the next read whenever it
+    /// comes. The host reads again without waiting.
+    ///
+    /// While it is set, messages may still wait at the Dispatch that no read has shown yet. A
+    /// protocol that mustn't act before it knows them all waits for a read that sets neither
+    /// this nor `stopped`.
     pub more: bool,
     /// What the cursor the service holds said beside the furthest position the app
     /// committed or sent, the worst of the read's pages (Dispatch spec 8.3); `None` when the
@@ -357,7 +362,7 @@ enum PageEnd {
     /// collections, made before any later item is processed (Dispatch wire 7.4.4).
     ListFirst(u64),
     /// Processed through the item at this `seq`, and stopped there on the call's time
-    /// budget: the next read goes on after it.
+    /// budget, or for a call that waits: the next read goes on after it.
     Budget(u64),
 }
 
@@ -426,13 +431,13 @@ impl App {
     /// two items, never inside a batch's items; the next read goes on from where it got
     /// (`feed_at`). The time budget ([`super::AppConfig::call_budget_ms`], 20 s by default)
     /// bounds the steps that loop: the kept batches, the listing, the stored entries, the
-    /// feed and the rereads. Once it is spent each of them starts no further unit after its
-    /// first, a kept batch, a listing page, a stored entry, a page or a reread, which it
-    /// makes whatever the time with the requests that unit needs (a kept batch's time
-    /// sample, its send again after `409 stale_generation`, and its attempts' checks, the
-    /// claim reads and, for a proof of another state, the `failed` write; a stored entry's
-    /// own requests, as a feed item's), so no step waits for ever behind a slow one. It doesn't
-    /// bound the whole read:
+    /// deletions and the records to put back, the feed and the rereads. Once it is spent each
+    /// of them starts no further unit after its first, a kept batch, a listing page, a stored
+    /// entry, a deletion, a record, a page or a reread, which it makes whatever the time with
+    /// the requests that unit needs (a kept batch's time sample, its send again after
+    /// `409 stale_generation`, and its attempts' checks, the claim reads and, for a proof of
+    /// another state, the `failed` write; a stored entry's own requests, as a feed item's), so
+    /// no step waits for ever behind a slow one. It doesn't bound the whole read:
     /// - an item processed after it still makes its own requests, such as its effect's batch;
     /// - the read's other steps take no budget and make their requests whatever the time,
     ///   among them the admission lists' refresh, the kept effect, the owed record
@@ -473,14 +478,19 @@ impl App {
     /// restored; a failed call or commit, after which nothing past the last commit counts
     /// and the next read resumes from the store.
     pub async fn receive(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
-        let mut report = self.read_feed(wait).await?;
+        let mut report = self.read_feed(wait, None).await?;
         report.more |= report.page_kept;
         Ok(report)
     }
 
     /// [`App::receive`], which may leave `more` unset for a page kept
-    /// ([`ReceiveReport::page_kept`]).
-    pub(super) async fn read_feed(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
+    /// ([`ReceiveReport::page_kept`]). It ends early while one of `calls` waits
+    /// ([`App::receive_until_called`]).
+    pub(super) async fn read_feed(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
             let last_read = self.last_collection_read.take();
             self.ready_local().await?;
@@ -489,7 +499,8 @@ impl App {
             // Local age selection runs even when an alarm forbids intake or callbacks.
             self.bound_unverified().await?;
             self.reopen_failures = 0;
-            let budget = self.begin_budget();
+            let mut budget = self.begin_budget();
+            budget.calls = calls.cloned();
             let mut admission_declined = BTreeSet::new();
             let result = self
                 .receive_once(wait, &budget, &mut admission_declined)
@@ -1091,6 +1102,9 @@ impl App {
         if !report.more && !report.page_kept && !unfinished && !self.read_short {
             self.list_step_after_read().await?;
         }
+        // Also for what a spent time budget leaves unsaid, such as the entries stored locally:
+        // the host reads on once the calls that waited are done.
+        report.more |= budget.gave_way();
         Ok(report)
     }
 

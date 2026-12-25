@@ -734,7 +734,7 @@ impl App {
                 // The second read tells again what it still holds. If it fails, the events of
                 // the first stay queued as they are.
                 let told = self.events.len();
-                let mut both = self.read_feed(None).await?.after(&report);
+                let mut both = self.read_feed(None, None).await?.after(&report);
                 let mut index = 0;
                 both.events.retain(|event| {
                     index += 1;
