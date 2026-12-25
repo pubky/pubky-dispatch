@@ -206,12 +206,13 @@ impl Filling {
         let files = &mut self.page.files;
         let comma = usize::from(!files.is_empty());
         let known = files.iter_mut().find(|known| known.name == file.name);
-        let mut entry = known.as_deref().unwrap_or(file).clone();
-        let before = known.as_deref().map(|known| known.json().len());
-        entry.take(file);
-        let len = match before {
-            Some(before) => self.len.saturating_sub(before),
-            None => self.len.saturating_add(comma),
+        let (entry, len) = match known.as_deref() {
+            Some(known) => {
+                let mut entry = known.clone();
+                entry.take(file);
+                (entry, self.len.saturating_sub(known.json().len()))
+            }
+            None => (file.clone(), self.len.saturating_add(comma)),
         };
         let len = len.saturating_add(entry.json().len());
         if len > MAX_JSON_LEN {
