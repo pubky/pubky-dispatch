@@ -910,6 +910,31 @@ struct RenewalChanges {
     duty_owners: BTreeMap<u64, Vec<String>>,
 }
 
+/// Held while a step changes the app's memory ahead of the store. Dropped before the step
+/// ended well, by an error or because the host dropped the call, it has the next call read
+/// the store again ([`App::reload`]).
+struct ReloadGuard(Option<Arc<AtomicBool>>);
+
+impl ReloadGuard {
+    fn done(mut self) {
+        self.0 = None;
+    }
+
+    fn finish<T>(self, app: &mut App, result: Result<T, AppError>) -> Result<T, AppError> {
+        app.reload |= result.is_err();
+        self.done();
+        result
+    }
+}
+
+impl Drop for ReloadGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = &self.0 {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
 /// One app of an identity, on top of the Dispatch.
 pub struct App {
     env: AppEnv,
@@ -921,6 +946,8 @@ pub struct App {
     client: DispatchClient,
     /// The next state-changing call must reload from the store.
     reload: bool,
+    /// A [`ReloadGuard`] was dropped: a reload is owed, as with `reload`.
+    interrupted: Arc<AtomicBool>,
     /// Whether this run resolved the base its next record builds on after a load (Dispatch
     /// spec 4.2, "The base after a load"; `STATE.md`, "The base after a load"): false after
     /// a load until an answer whose entry verifies, or has none, is taken, or the app went on
@@ -1411,6 +1438,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: true,
                 renewed_since_base: false,
                 own_key_checked: true,
@@ -1631,6 +1659,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: false,
                 renewed_since_base: false,
                 own_key_checked: false,
@@ -3653,6 +3682,7 @@ impl App {
                 state,
                 client,
                 reload: false,
+                interrupted: Arc::default(),
                 base_read: true,
                 renewed_since_base: false,
                 own_key_checked: true,
@@ -5667,6 +5697,16 @@ impl App {
         budget.spent(self.now())
     }
 
+    /// Take before the first await or fallible call of a step that changes memory first.
+    fn guard_step(&self) -> ReloadGuard {
+        ReloadGuard(Some(Arc::clone(&self.interrupted)))
+    }
+
+    /// Whether the state in memory may be ahead of the store.
+    fn needs_reload(&self) -> bool {
+        self.reload || self.interrupted.load(Ordering::Relaxed)
+    }
+
     /// Refuse reads after a failed or interrupted save until the app reloads from the store.
     fn require_loaded(&self) -> Result<(), AppError> {
         if self.save_needs_reload {
@@ -5679,18 +5719,19 @@ impl App {
     }
 
     async fn reload_if_needed(&mut self) -> Result<(), AppError> {
-        if self.reload {
+        if self.needs_reload() {
             Box::pin(self.ready_local()).await?;
         }
         Ok(())
     }
 
-    /// Reload after a failed commit, and refuse calls the app's state forbids.
+    /// Reload after a failed or interrupted step before using local state.
     async fn ready_local(&mut self) -> Result<(), AppError> {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
-        let told = self.reload || !self.told_loaded;
-        if self.reload {
+        let reload = self.needs_reload();
+        let told = reload || !self.told_loaded;
+        if reload {
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
@@ -5705,6 +5746,7 @@ impl App {
             // queued: a replay that fails is made again by the next call.
             self.queue_unreported_duties().await?;
             self.reload = false;
+            self.interrupted.store(false, Ordering::Relaxed);
             self.save_needs_reload = false;
         }
         self.keep_read_decisions().await?;

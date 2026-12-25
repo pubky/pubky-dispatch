@@ -189,9 +189,7 @@ impl App {
                 })) => {
                     if !retried && let Some(next) = self.number_after(&held, &current) {
                         let mut tx = self.tx()?;
-                        // Memory is ahead of the store until the commit, which sets `reload`
-                        // itself while it runs.
-                        let reload = std::mem::replace(&mut self.reload, true);
+                        let guard = self.guard_step();
                         self.put_new_key(next, &mut tx)?;
                         // The number may even be this key's own, cut off by a reduction: the
                         // next registration tells ([`App::note_registered`]).
@@ -201,7 +199,7 @@ impl App {
                         if let Some(named) = self.named_receive_key(&current) {
                             self.take_unknown(&named, &mut tx)?;
                         }
-                        self.reload = reload;
+                        guard.done();
                         self.commit(tx).await?;
                         n = next;
                         retried = true;
@@ -971,17 +969,14 @@ impl App {
             if let Some((n, at_ms)) = told {
                 self.keep_duty(&mut tx, Duty::RegisteredElsewhere { n, at_ms })?;
             }
+            let guard = self.guard_step();
             let pause = match unmade.first() {
                 Some((n, r)) => Some(self.put_pause(*n, &r.kid, r.at_ms, &mut tx).await?),
                 None => None,
             };
-            let put = self.put_synced_keys(&answered, &held_keys, &mut tx);
-            if put.is_err() {
-                // A batch over its size: memory may be ahead of the store.
-                self.reload = true;
-                self.save_needs_reload = true;
-            }
-            put?;
+            self.put_synced_keys(&answered, &held_keys, &mut tx)
+                .inspect_err(|_| self.save_needs_reload = true)?;
+            guard.done();
             self.commit(tx).await?;
             if let Some(pause) = pause {
                 self.take_pause(pause);
