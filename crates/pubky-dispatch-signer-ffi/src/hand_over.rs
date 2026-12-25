@@ -515,11 +515,13 @@ impl SignerEnvironment {
     /// sealed to an earlier request's key does,
     /// `RefusalKind::WrittenByLaterVersion` for one a later version of the signer sealed,
     /// `RefusalKind::StaleHandOver` when the Dispatch or the Homeserver moved past the
-    /// version handed over, or when that version isn't past every one this install signed for
-    /// an earlier take-over, kept or ended, which changes nothing, and
-    /// `RefusalKind::TakeOverCancelled` when the delivery lost. After `StaleHandOver` the old
-    /// signer calls the hand-over off, if it still stands, and hands over again, as often as
-    /// it takes to be past that version.
+    /// version handed over, or when that version isn't past every one this install signed, for
+    /// an earlier take-over, kept or ended, or before it handed the identity over, which
+    /// changes nothing, and `RefusalKind::TakeOverCancelled` when the delivery lost. After
+    /// `StaleHandOver` the old signer calls the hand-over off, if it still stands, and hands
+    /// over again, as often as it takes to be past that version. That doesn't raise a
+    /// generation: where the one handed over is lower than that of a take-over kept here,
+    /// whoever holds the identity key signs here with [`SignerEnvironment::take_over_signing`].
     /// The take-over is kept in the store only once the hand-over was fetched and passed
     /// checks 1 and 2: a failure before then, such as a Dispatch that didn't answer the fetch,
     /// keeps nothing, and the host calls this again, while
