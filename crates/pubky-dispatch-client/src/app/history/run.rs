@@ -12,14 +12,13 @@ use std::sync::{Arc, Weak};
 use pubky_dispatch_core::enc::unb64_array;
 use pubky_dispatch_core::history::{IndexPage, IndexRoot, MAX_STORED_LEN, StoredKind};
 use pubky_dispatch_core::ident::Policy;
-use pubky_dispatch_core::scopes::split;
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::{Collection, PolicyFamily};
 use super::super::send::is_local;
 use super::super::{App, AppError, SharedRecord};
 use super::files::{Closed, FileRead, Opened, READS_AT_ONCE, current, read_all};
-use super::index::{Judge, Standing, Wants, standing};
+use super::index::{Judge, Rests, Standing, Wants, standing};
 use super::join::{NewIndex, list, remove, write};
 use super::lost::Lost;
 use super::moving::{Finished, Moving};
@@ -139,7 +138,8 @@ impl HistoryRun {
     /// and lets copies go. It moves no record.
     ///
     /// What the Homeserver answered for and didn't give, or gave in a form this app can't read
-    /// yet, it doesn't ask for again, so an idle app has nothing to do. It does after a restart,
+    /// yet, it doesn't ask for again, nor what it would join to a history record that the account
+    /// had no room for, so an idle app has nothing to do. It does after a restart,
     /// for another index or write of the history record, under a new certificate, once the key it
     /// lacked is there, or after a run of [`HistoryRun::index_of`] that found the indexes not
     /// joined.
@@ -537,15 +537,8 @@ impl App {
         }
         let mut members = Vec::new();
         for collection in collections {
-            for scope in &scopes {
-                if let Some((name, Some(sub))) = split(scope)
-                    && name == collection.policy.read_scope
-                    && let Ok(member) = collection.sub_scope(sub)
-                {
-                    members.push(member);
-                }
-            }
-            for record in self.records_needing_care(&collection.name).await? {
+            members.extend(scopes.iter().filter_map(|scope| collection.at_scope(scope)));
+            for (record, _) in self.records_listed_for_care(&collection.name).await? {
                 members.push(Collection::new(&collection.name, record.policy));
             }
             members.push(collection);
@@ -612,6 +605,17 @@ impl App {
         Place::of(&self.protocols, &self.state, collection, policy)
     }
 
+    /// Whether the record at `key` under `policy` is the history record of the records that one of
+    /// the registered collections has at its read scope.
+    pub(in crate::app) fn is_history_record(&self, key: &[u8; 32], policy: &Policy) -> bool {
+        let collections = self.protocols.collections().into_iter();
+        let mut members = collections.filter_map(|c| c.at_scope(&policy.read_scope));
+        members.any(|member| {
+            let history = self.place_of(&member.name, &member.policy);
+            matches!(history, Ok(Some(history)) if history.key == *key)
+        })
+    }
+
     /// The next step for `place`, only towards its current index in a run of
     /// [`HistoryRun::index_of`].
     async fn history_step(
@@ -623,21 +627,34 @@ impl App {
         let refused = || self.is_refused_folder(place);
         let only_reads = *run.at.only_reads.get_or_insert_with(refused);
         let (at, finished) = (&mut run.at, run.finished.as_deref());
-        let moving = finished.is_some() && !only_reads;
         if at.moving.to_name() {
             return self.name_written(place, at).await;
         }
+        // One that can't write at the Dispatch now lists no lost part again either.
+        let moving = finished.is_some() && !only_reads && self.may_write_now().await?;
         let (standing, known) = standing(&self.history_view(), place)?;
-        if matches!(standing, Standing::None | Standing::Whole(_)) {
-            self.note_given(place);
+        match standing {
+            Standing::Whole(_) => self.note_given(place),
+            Standing::None => self.wanted_histories.remove(place),
+            _ => {}
         }
         at.asked = standing.wants();
-        if let Some(wants) = &at.asked
-            && !index_only
+        if !index_only
             && !self.wanted_histories.is_asked(place)
-            && self.is_withheld(place, wants, moving)
+            && let Some(rests) = self.withheld(place, at.asked.as_ref())
         {
-            return Ok(Step::Done);
+            let goes_on = match rests {
+                Rests::All => false,
+                Rests::Reading => moving,
+                Rests::UntilAFile => {
+                    let finished = finished.filter(|_| moving).unwrap_or_default();
+                    self.find_due(place, &mut at.moving, finished).await?;
+                    self.full_file(at).await?.is_some()
+                }
+            };
+            if !goes_on {
+                return Ok(Step::Done);
+            }
         }
         let index = match standing {
             Standing::Left | Standing::Unreadable => return Ok(Step::Done),
@@ -692,7 +709,7 @@ impl App {
         }
         if let Some(step) = at.without(&at.gone_of(&roots), moving) {
             if matches!(step, Step::Done) && !moving {
-                self.note_withheld(place, at.asked.as_ref(), None);
+                self.note_withheld(place, at.asked.as_ref(), None, Rests::Reading);
             }
             return Ok(step);
         }
@@ -756,7 +773,7 @@ impl App {
             return Ok(Step::Again);
         }
         if self.directory_failed_ms.is_none() {
-            self.note_withheld(place, standing.wants().as_ref(), None);
+            self.note_withheld(place, standing.wants().as_ref(), None, Rests::All);
         }
         Ok(Step::Done)
     }
@@ -779,7 +796,7 @@ impl App {
             Outcome::Listed(kind, names) => match names.iter().map(|n| unb64_array(n)).collect() {
                 Ok(names) => _ = run.at.listed.insert(kind, names),
                 Err(_) => {
-                    self.note_withheld(&place, run.at.asked.as_ref(), None);
+                    self.note_withheld(&place, run.at.asked.as_ref(), None, Rests::All);
                     run.leave();
                 }
             },
@@ -832,7 +849,8 @@ impl App {
                     let asked = run.at.asked.clone();
                     match self.read_record_again(&place, asked.as_ref()).await? {
                         Step::Done if unread.closed.is_some() => {
-                            self.note_withheld(&place, run.at.asked.as_ref(), unread.closed);
+                            let (asked, closed) = (run.at.asked.as_ref(), unread.closed);
+                            self.note_withheld(&place, asked, closed, Rests::All);
                             run.leave();
                         }
                         Step::Done => self.miss(&place, unread.gone, &mut run.at)?,
@@ -857,7 +875,9 @@ impl App {
                     let pages = pages.into_iter().map(|(stored, page)| (stored.name, page));
                     self.keep_pages(&place, pages.collect()).await?;
                     self.joined_roots.note(&place, &base, root.0.name);
-                    let step = self.name_index(&place, base, root.0.name, &root.1).await?;
+                    let asked = run.at.asked.as_ref();
+                    let step = self.name_index(&place, base, root.0.name, &root.1, asked);
+                    let step = step.await?;
                     if matches!(step, Step::Done) {
                         run.leave();
                     }
@@ -915,7 +935,7 @@ impl App {
     /// answers and doesn't give the index, as to an app without access to the folder.
     fn stop(&mut self, run: &mut HistoryRun, place: &Place, error: &TransportError) {
         if is_refusal(error) {
-            self.note_withheld(place, run.at.asked.as_ref(), None);
+            self.note_withheld(place, run.at.asked.as_ref(), None, Rests::All);
             self.note_refused_folder(place);
             run.leave();
         } else {

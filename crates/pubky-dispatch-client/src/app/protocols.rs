@@ -384,7 +384,9 @@ impl ProtocolSet {
 
     /// The names of the collections that can hold history records, those whose records are
     /// permanent in every generation (Dispatch spec 10.4). A protocol may name the histories of
-    /// sub-scopes only, so what it answers for a collection of them says nothing here.
+    /// sub-scopes only, so what it answers for a collection of them says nothing here. Others can
+    /// be among them: whether one record is of a history is for [`super::App::is_history_record`]
+    /// to say.
     pub(crate) fn history_collections(&self) -> BTreeSet<String> {
         self.collections()
             .into_iter()

@@ -791,6 +791,45 @@ async fn test_history_collections_are_known_for_sub_scopes_only() {
     assert_eq!(known.into_iter().collect::<Vec<_>>(), ["sample.history"]);
 }
 
+/// After a provider loss a kept batch goes that writes a history record, whose root was made before
+/// the indexes are joined, also one of a sub-scope. One that writes another record that is
+/// permanent in every generation is signed again, as any other.
+#[tokio::test]
+async fn test_history_loss_drops_a_kept_history_record_alone() {
+    let fixed = Policy::new("sample-a", &["sample-a"]);
+    let items = Collection::with_sub_scopes("sample.items", fixed.clone());
+    let histories = Collection::with_sub_scopes("sample.history", fixed.clone().permanent(None));
+    let closed = Collection::new("sample.closed", fixed.permanent(None));
+    let whole = RecordTarget::new(histories.clone(), b"");
+    let shop = RecordTarget::new(histories.sub_scope("shop").unwrap(), b"");
+    let other = RecordTarget::new(closed.clone(), b"n");
+    for (target, stays) in [(whole, false), (shop, false), (other, true)] {
+        let s = with_history();
+        *s.protocol.collections.lock().unwrap() =
+            Some(vec![items.clone(), histories.clone(), closed.clone()]);
+        let mut phone = joined(&s, "phone").await;
+        s.w.dispatch.fail_next(Fault::Unreachable {
+            path: "/ops".into(),
+            after: 0,
+        });
+        let pointer = HistoryPointer::new([1; 32]).to_json().unwrap();
+        let kept = phone.put_record(&target, &pointer, vec![]).await;
+        assert!(kept.unwrap_err().kept_batch().is_some());
+        lose_service(&s, 1);
+        follow_the_loss(&mut phone).await;
+        phone.receive(None).await.unwrap();
+        assert!(phone.kept_batches().await.unwrap().is_empty());
+        let key = phone.record_key(&target).unwrap();
+        let there = s.w.dispatch.record(&key).is_some();
+        let name = &target.collection.name;
+        assert_eq!(
+            there, stays,
+            "{name} {}",
+            target.collection.policy.read_scope
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_history_has_one_run_at_a_time() {
     let s = with_history();

@@ -265,6 +265,21 @@ struct Withheld {
     /// Why nothing came of it: `closed` is `None` also where a root or a page is lost there, or
     /// where this app can't join the roots.
     answer: Unusable,
+    rests: Rests,
+}
+
+/// Which runs have nothing to do for a history after an answer without its index, until something
+/// else is wanted or the answer lasts no more ([`Unusable::lasts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Rests {
+    /// Those that move no record. One that does goes on without the part of the index that is
+    /// lost.
+    Reading,
+    /// All but one whose records fill a history file: nothing is left of the index, and that file
+    /// begins another one.
+    UntilAFile,
+    /// All.
+    All,
 }
 
 impl WithheldIndexes {
@@ -273,6 +288,15 @@ impl WithheldIndexes {
         let withheld = self.indexes.get(&place.key);
         withheld.filter(|held| held.wants == *wants && held.answer.lasts(state, place))
     }
+}
+
+/// What a run asks for at a history: what is `missing` to say where its records are, or, where
+/// that is nothing as there is no history record, every root, before the first records move.
+fn asked_for(state: &AppState, missing: Option<&Wants>) -> Wants {
+    missing.cloned().unwrap_or_else(|| Wants::Every {
+        over: None,
+        lost: state.own_doc.body().recovery_from,
+    })
 }
 
 impl std::fmt::Debug for OpenIndexes {
@@ -665,34 +689,33 @@ impl App {
         judge(&self.history_view(), collection, policy, key, dated_ms)
     }
 
-    /// Note that the Homeserver answered for what `place` was asked for, and that the app can't go
-    /// by it: `closed` where a file is there and the app can't read it. The history record may
-    /// want something else by now, which this says nothing of.
+    /// Note that nothing came of what was `asked` for `place` ([`Standing::wants`]), and which runs
+    /// have nothing to do then: `closed` where a file is there and the app can't read it. The
+    /// history record may want something else by now, which this says nothing of.
     pub(super) fn note_withheld(
         &mut self,
         place: &Place,
         asked: Option<&Wants>,
         closed: Option<Closed>,
+        rests: Rests,
     ) {
-        let Some(wants) = asked.cloned() else {
-            return;
+        let withheld = Withheld {
+            wants: asked_for(&self.state, asked),
+            answer: Unusable::new(&self.state, closed),
+            rests,
         };
-        let answer = Unusable::new(&self.state, closed);
-        let withheld = Withheld { wants, answer };
         let indexes = &mut self.state.withheld_indexes.indexes;
         indexes.insert(place.key, withheld);
         self.wanted_histories.answered(place);
     }
 
-    /// Whether asking for what `place` wants would bring the answer it had again. An app that
-    /// moves records (`moving`) goes on without a part of the index that is lost, so for it only
-    /// one that it can't read yet is such an answer, or a history record that it can't take.
-    pub(super) fn is_withheld(&self, place: &Place, wants: &Wants, moving: bool) -> bool {
+    /// The runs that have nothing to do at `place`, where asking for what it wants would bring the
+    /// answer it had again.
+    pub(super) fn withheld(&self, place: &Place, wants: Option<&Wants>) -> Option<Rests> {
+        let wants = asked_for(&self.state, wants);
         let withheld = &self.state.withheld_indexes;
-        let goes_on = moving && !matches!(wants, Wants::Record(_));
-        withheld
-            .get(&self.state, place, wants)
-            .is_some_and(|held| !goes_on || held.answer.closed.is_some())
+        let held = withheld.get(&self.state, place, &wants)?;
+        Some(held.rests)
     }
 
     /// Note that the Homeserver refused the app something in the folder of `place`.

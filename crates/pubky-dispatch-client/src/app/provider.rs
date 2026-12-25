@@ -1635,7 +1635,6 @@ impl App {
                 self.attempts_dropped(&Batch::from_body(pending.body.clone())?, to, tx)?;
             }
         }
-        let histories = self.protocols.history_collections();
         for (id, pending) in self.kept_batches().await? {
             let kept = Batch::from_body(pending.body.clone())?;
             // The chain holds the batch ID its bytes carry, which signing it again changed;
@@ -1669,7 +1668,7 @@ impl App {
             // knew of (Dispatch spec 10.4 "After a provider loss").
             let names_history = ops.iter().any(|(_, kind)| {
                 matches!(kind, OpKind::RecordPut(put)
-                    if self.collection_of(put).is_some_and(|c| histories.contains(&c.name)))
+                    if self.is_history_record(&put.key, &put.policy))
             });
             if carry == Carry::AfterLoss && (attempts || names_history) {
                 self.kept_batch_dropped(&id, &pending, &kept, tx).await?;

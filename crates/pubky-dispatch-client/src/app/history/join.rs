@@ -15,7 +15,7 @@ use pubky_dispatch_core::shared::ApplicationRef;
 use super::super::records::RecordAnswer;
 use super::super::{App, AppError, Refusal};
 use super::files::{Closed, Opened, READS_AT_ONCE, current, read_all};
-use super::index::pointer;
+use super::index::{Rests, Wants, pointer};
 use super::lost::find_unlisted;
 use super::run::{At, HistoryBase, Outcome, Step, Work, read_missing, unread};
 use super::{HistoryHomeserver, Place};
@@ -163,7 +163,7 @@ impl App {
         });
         let may_write = policy.allows_write(version, false, &self.state.cert);
         if over.is_some() && !may_write {
-            self.note_withheld(place, at.asked.as_ref(), None);
+            self.note_withheld(place, at.asked.as_ref(), None, Rests::All);
             return Ok(Step::Done);
         }
         // Nothing is asked for or uploaded for a history record that can't be written now.
@@ -192,7 +192,7 @@ impl App {
                         current = refused;
                     }
                     Opened::Closed(why) => {
-                        self.note_withheld(place, at.asked.as_ref(), Some(why));
+                        self.note_withheld(place, at.asked.as_ref(), Some(why), Rests::All);
                         return Ok(Step::Done);
                     }
                     Opened::Gone => return Ok(Step::Done),
@@ -210,12 +210,18 @@ impl App {
             && let Some(lost) = self.state.own_doc.body().recovery_from
         {
             self.keep_no_root(place, lost).await?;
+            self.note_given(place);
             return Ok(Step::Again);
         }
         // Without a root, the one that the history record or the device's index was written for is
         // lost.
         if (roots.is_empty() && !moving) || !may_write {
-            self.note_withheld(place, at.asked.as_ref(), None);
+            let rests = if may_write {
+                Rests::Reading
+            } else {
+                Rests::All
+            };
+            self.note_withheld(place, at.asked.as_ref(), None, rests);
             return Ok(Step::Done);
         }
         // The device may have a page that the Homeserver lost, which the joined index would name.
@@ -223,9 +229,11 @@ impl App {
             return Ok(Step::Task(work));
         }
         if let Some(step) = at.without(&at.gone_of(&roots), moving) {
-            // An app that moves records tells the next time whether it is lost.
-            if matches!(step, Step::Done) && !moving {
-                self.note_withheld(place, at.asked.as_ref(), None);
+            // One that moves records goes on without a lost part. Here another app replaced one
+            // meanwhile, which writes the history record too.
+            if matches!(step, Step::Done) {
+                let rests = if moving { Rests::All } else { Rests::Reading };
+                self.note_withheld(place, at.asked.as_ref(), None, rests);
             }
             return Ok(step);
         }
@@ -242,7 +250,7 @@ impl App {
                 return Ok(Step::Task(work));
             }
             if let Some(why) = at.lost.closed {
-                self.note_withheld(place, at.asked.as_ref(), Some(why));
+                self.note_withheld(place, at.asked.as_ref(), Some(why), Rests::All);
                 return Ok(Step::Done);
             }
             let now = self.highest_service_time();
@@ -251,7 +259,10 @@ impl App {
             }
             lost_before = lost_before.max(now);
         }
-        let files = at.lost.files();
+        // The run's own file goes in too, so that the batch that writes the history record deletes
+        // its first records: an account at its limits has no room for another record otherwise.
+        let mut files = at.lost.files();
+        files.extend(at.moving.new_file().cloned());
         if kept.is_empty() && files.is_empty() {
             at.lost.everything = lost_before;
             return Ok(Step::Again);
@@ -279,7 +290,8 @@ impl App {
                 Ok(Plan::Same) => {
                     // It names everything already.
                     if let Some((name, root)) = base {
-                        let step = self.name_index(place, over, name, root).await?;
+                        let asked = at.asked.as_ref();
+                        let step = self.name_index(place, over, name, root, asked).await?;
                         // As after the write of a new index.
                         at.list_anew();
                         return Ok(step);
@@ -288,7 +300,7 @@ impl App {
             }
         }
         let Some(new) = new else {
-            self.note_withheld(place, at.asked.as_ref(), None);
+            self.note_withheld(place, at.asked.as_ref(), None, Rests::All);
             return Ok(Step::Done);
         };
         // Nobody removes an index that was joined and not named. So an app that moves records first
@@ -300,7 +312,7 @@ impl App {
         {
             return Ok(step);
         }
-        Ok(Step::Task(Work::Write(new)))
+        self.write_noted(place, new, Vec::new(), at).await
     }
 
     /// Whether the history record could be written now, as far as the app itself knows. It
@@ -443,13 +455,14 @@ impl App {
     /// Write the history record so that it names `root`, whose files are all at the Homeserver
     /// and whose pages the device keeps. Where the app holds the record otherwise than as `base`,
     /// or another app wrote it meanwhile, nothing changes, and the run goes on from there: that
-    /// write's index may name files that this one doesn't.
+    /// write's index may name files that this one doesn't. `asked` is what the roots were read for.
     pub(super) async fn name_index(
         &mut self,
         place: &Place,
         base: HistoryBase,
         name: [u8; 32],
         root: &IndexRoot,
+        asked: Option<&Wants>,
     ) -> Result<Step, AppError> {
         if self.history_base(place).await? != base {
             return Ok(Step::Again);
@@ -474,7 +487,23 @@ impl App {
             // Such as for a key that a change of the data epoch leaves the app without: a later
             // run goes on, and this one with the other histories.
             Err(AppError::Refused(Refusal::NotNow(_))) => Ok(Step::Done),
-            Err(error) => Err(error),
+            Err(error) => {
+                self.rest_without_room(place, asked, &error);
+                Err(error)
+            }
+        }
+    }
+
+    /// After a refused write of the history record: where the account has no room for it, no run
+    /// reads the indexes to write it again.
+    pub(super) fn rest_without_room(
+        &mut self,
+        place: &Place,
+        asked: Option<&Wants>,
+        refused: &AppError,
+    ) {
+        if refused.code() == Some(ErrorCode::QuotaExceeded) {
+            self.note_withheld(place, asked, None, Rests::All);
         }
     }
 }

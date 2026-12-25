@@ -371,6 +371,28 @@ async fn test_history_move_makes_room_at_the_storage_quota() {
     }
 }
 
+/// Also where the first move finds an index at the Homeserver that no history record names: the
+/// first deletes go with the record that names the joined one. By either limit of the account.
+#[tokio::test]
+async fn test_history_first_move_makes_room_beside_an_index_left_there() {
+    for by_keys in [false, true] {
+        let (s, mut phone) = Box::pin(with_finished_records()).await;
+        let left = put_file(&s, &phone, &[("old", &["1"])]);
+        put_index(&s, &phone, std::slice::from_ref(&left));
+        if by_keys {
+            let live = RECORDS.len() as u64;
+            s.w.dispatch.lock().ops_limits.max_record_keys = live;
+        } else {
+            fill_storage(&s);
+        }
+        move_all(&s, &mut phone).await;
+        let filed = BTreeSet::from_iter(RECORDS[..8].iter().copied());
+        assert_eq!(found_in_files(&s, "new").await, filed, "{by_keys}");
+        let listed = Moved::Listed(vec![left.name]);
+        assert_eq!(moved(&s, &phone, "old").await, listed, "{by_keys}");
+    }
+}
+
 /// An app with the whole scope moves the records of a sub-scope before their history has a record,
 /// also where no certificate names the sub-scope.
 #[tokio::test]
@@ -815,6 +837,43 @@ async fn test_history_record_written_meanwhile_stays_and_moves_again() {
     }
 }
 
+/// A record that came back after a provider loss is deleted as the very upload the app read, so a
+/// conflict shows the write that is there instead. That record stays, and the others go.
+#[tokio::test]
+async fn test_history_record_brought_back_and_written_meanwhile_stays() {
+    let s = with_history();
+    let mut tablet = joined(&s, "tablet").await;
+    let mut phone = joined(&s, "phone").await;
+    for natural in RECORDS {
+        put(&s, &mut phone, natural).await;
+    }
+    lose_service(&s, 1);
+    follow_the_loss(&mut phone).await;
+    follow_the_loss(&mut tablet).await;
+    let loss = tablet.recovery_info().await.unwrap().unwrap().loss;
+    s.w.clock.set_ms(loss.uncertain_until_ms + MOVE_AFTER);
+    for app in [&mut phone, &mut tablet] {
+        app.receive(None).await.unwrap();
+        app.list_collection(&items()).await.unwrap();
+    }
+    background(&s, &mut tablet).await;
+    let mut run = HistoryRun::moving(finished_since(&s, &tablet, 0).await);
+    while paths(&s, StoredKind::Root).is_empty() {
+        let task = tablet.next_history_task(&mut run).await.unwrap().unwrap();
+        let answer = task.run(s.w.homeserver.as_ref()).await;
+        if !paths(&s, StoredKind::Root).is_empty() {
+            let later = value(&["r1", "later"]);
+            put_value(&s, &mut phone, "r1", &later).await;
+        }
+        tablet.finish_history_task(&mut run, answer).await.unwrap();
+    }
+    finish(&s, &mut tablet, &mut run).await;
+    assert!(live_at_dispatch(&s, &tablet, "r1"));
+    for natural in ["r0", "r2", "r3"] {
+        assert!(!live_at_dispatch(&s, &tablet, natural), "{natural}");
+    }
+}
+
 /// A device restored from a backup made between the writes at the Homeserver and the history
 /// record's removes nothing that the index names by now: the first index, or one that follows the
 /// index in the backup.
@@ -839,12 +898,10 @@ async fn test_history_restored_app_removes_no_listed_file() {
         let (env, config) = (s.env_on(store), World::config());
         let restored = App::restore(env, s.protocol.clone(), config, &backup);
         let mut restored = Box::pin(restored).await.unwrap();
-        let finished = finished_since(&s, &restored, 0).await;
-        let mut run = HistoryRun::moving(finished);
-        while let Ok(Some(task)) = restored.next_history_task(&mut run).await {
-            let answer = task.run(s.w.homeserver.as_ref()).await;
-            let _ = restored.finish_history_task(&mut run, answer).await;
-        }
+        // Until it has listed the records, it does nothing.
+        assert_eq!(move_all(&s, &mut restored).await, 0, "{written}");
+        restored.receive(None).await.unwrap();
+        assert!(move_all(&s, &mut restored).await > 0, "{written}");
         let mut other = joined(&s, "new").await;
         let found = found_by(&s, &mut other, &RECORDS, big).await;
         assert_eq!(found.len(), 8, "{written}");

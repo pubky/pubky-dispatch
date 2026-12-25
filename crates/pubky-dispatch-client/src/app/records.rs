@@ -841,6 +841,12 @@ impl HeldRecord {
             || self.kept_over_delete(protocols)
     }
 
+    /// Whether the record is held as a delete, without a copy, in a collection with a history. What
+    /// the app keeps of it goes once a history file accounts for it (Dispatch spec 10.4).
+    fn waits_for_file(&self, protocols: &super::ProtocolSet) -> bool {
+        !self.live() && protocols.has_history(&self.collection, &self.policy)
+    }
+
     /// Whether the write held isn't known to be a delete, as the index of its collection says.
     /// It can still be one the app can't open yet ([`HeldRecord::holds_copy`]).
     fn live(&self) -> bool {
@@ -1842,9 +1848,9 @@ impl App {
 
     /// Write `held` as the record the app holds at `key`, with its row in the index of its
     /// collection (`recc/`): the only place a record is written, so the two never differ.
-    /// One that needs care is listed so in the same commit
-    /// ([`App::records_needing_care`]); it leaves that list only once its collection's
-    /// protocol observed it ([`App::observe_readable_record`]).
+    /// One that needs care, or waits for a history file, is listed so in the same commit
+    /// ([`App::records_listed_for_care`]); it leaves that list only once its collection's
+    /// protocol observed it ([`App::observe_readable_record`]), or a file accounts for it.
     pub(super) async fn put_held(
         &self,
         tx: &mut Tx,
@@ -1858,7 +1864,7 @@ impl App {
         if parent(scope).is_some() {
             tx.sub_scopes.push((held.collection.clone(), scope.clone()));
         }
-        if held.needs_care(&self.protocols) {
+        if held.needs_care(&self.protocols) || held.waits_for_file(&self.protocols) {
             self.set_care(key, &held.collection, true, tx).await?;
         }
         Ok(())
@@ -2028,6 +2034,17 @@ impl App {
         &self,
         collection: &str,
     ) -> Result<Vec<SharedRecord>, AppError> {
+        let mut records = self.records_listed_for_care(collection).await?;
+        records.retain(|(record, only_waits)| record.divergent || !only_waits);
+        Ok(records.into_iter().map(|(record, _)| record).collect())
+    }
+
+    /// The records of `collection` that need care ([`App::records_needing_care`]), and those that
+    /// wait for a history file, each with whether it only does that.
+    pub(super) async fn records_listed_for_care(
+        &self,
+        collection: &str,
+    ) -> Result<Vec<(SharedRecord, bool)>, AppError> {
         let reader = self.reader();
         let list = care_key(&self.collection_id(collection));
         let Some(count) = reader.get::<u64>(&list).await? else {
@@ -2038,6 +2055,7 @@ impl App {
             return Err(store_corrupt());
         }
         let mut out = Vec::with_capacity(rows.len());
+        let mut only_waits = Vec::with_capacity(rows.len());
         for (rest, ()) in rows {
             let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
             let held = reader
@@ -2046,11 +2064,16 @@ impl App {
                 .filter(|held| held.collection == collection)
                 .ok_or_else(store_corrupt)?;
             if let Some(held) = self.check_held(&key, Some(held), None)? {
+                let (needs_care, waits) = (
+                    held.needs_care(&self.protocols),
+                    held.waits_for_file(&self.protocols),
+                );
+                only_waits.push(waits && !needs_care);
                 out.push(held.shared(&key, false, &self.protocols));
             }
         }
         self.read_divergence(&mut out).await?;
-        Ok(out)
+        Ok(out.into_iter().zip(only_waits).collect())
     }
 
     // Set `divergent` of each of `records`, as `is_divergent` tells it: one read for one
@@ -2211,18 +2234,6 @@ impl App {
             .into());
         }
         tx.local(&super::protocols::qualify(&owner.name, local))
-    }
-
-    /// The keys of the records of `collection` the app holds as deleted, without a copy.
-    pub(super) async fn deleted_keys(&self, collection: &str) -> Result<Vec<[u8; 32]>, AppError> {
-        let index = collection_prefix(&self.collection_id(collection));
-        self.reader()
-            .scan::<bool>(&index)
-            .await?
-            .into_iter()
-            .filter(|(_, live)| !live)
-            .map(|(key, _)| unb64_array(&key).map_err(|_| store_corrupt()))
-            .collect()
     }
 
     /// Let what the app keeps of a deleted record go, once a history file accounts for it: from now
@@ -5670,7 +5681,10 @@ impl App {
         // The only place a record leaves the list of those needing care: here its protocol
         // was given the value as held. A write that proves or opens it elsewhere keeps the
         // record listed until it comes through here ([`App::records_needing_care`]).
-        if !divergent && !record.needs_care(&self.protocols) {
+        if !divergent
+            && !record.needs_care(&self.protocols)
+            && !record.waits_for_file(&self.protocols)
+        {
             self.set_care(key, &record.collection, false, tx).await?;
         }
         Ok(())
