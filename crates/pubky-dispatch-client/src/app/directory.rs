@@ -202,6 +202,17 @@ pub(super) struct DirectoryRead {
     result: Result<Directory, ClientError>,
 }
 
+/// A directory asked for by itself ([`App::ask_peer_directory`]), with what the request was
+/// made under besides the document.
+#[derive(Clone)]
+pub(super) struct AskedDirectory {
+    read: DirectoryRead,
+    /// The authority it presented ([`App::authority`]).
+    authority: [[u8; 32]; 2],
+    /// What marks the app value that asked ([`super::peer::PeerRequests::load`]).
+    load: Weak<()>,
+}
+
 /// `ident/<pubky>/dispatch_read`: when the app last looked up a counterparty's Dispatch copy of its
 /// `identity.json`, and whether the read succeeded (Dispatch spec 4.3, "The Dispatch's copy").
 /// `lookup` is the number the lookup took when it began ([`dispatch_lookups_key`]): which
@@ -1219,10 +1230,10 @@ impl App {
     /// The read of `pubky`'s directory at the Dispatch the copy held of its `identity.json`
     /// names (Dispatch wire 7.4.10), as a request that runs without the app, for a protocol
     /// that is to know the counterparty's apps before it sends them anything: a send reads the
-    /// directory by itself. One already asked for under the same copy is shared.
-    /// [`App::take_peer_directory`] takes the answer, and [`App::peer_certificates`] then has
-    /// the certificates. The app asks in its own name, and a Dispatch that doesn't admit it
-    /// (Dispatch spec 7) refuses.
+    /// directory by itself. One already asked for under the same copy, by the app as it acts
+    /// now, is shared. [`App::take_peer_directory`] takes the answer, and
+    /// [`App::peer_certificates`] then has the certificates. The app asks in its own name, and a
+    /// Dispatch that doesn't admit it (Dispatch spec 7) refuses.
     ///
     /// # Errors
     ///
@@ -1238,7 +1249,9 @@ impl App {
             let held = identity::held_copy(&self.reader(), pubky).await?;
             let (doc, _) = held.ok_or_else(no_copy)?;
             let inbox = doc.inbox();
-            let asked = Asked::Directory(inbox.url.clone(), inbox.service_key, doc.version());
+            let authority = self.authority();
+            let (url, version) = (inbox.url.clone(), doc.version());
+            let asked = Asked::Directory(url, inbox.service_key, version, authority);
             let client = self.peer_client(pubky, &doc)?;
             let clock = Arc::clone(&self.env.clock);
             let load = Arc::downgrade(&self.peer_requests.load);
@@ -1250,7 +1263,12 @@ impl App {
                     began_ms,
                     result,
                 };
-                PeerRead::Directory(Box::new(read), load)
+                let asked = AskedDirectory {
+                    read,
+                    authority,
+                    load,
+                };
+                PeerRead::Directory(Box::new(asked))
             };
             Ok(self.share_ask(pubky, asked, Box::pin(request)))
         })
@@ -1260,9 +1278,10 @@ impl App {
     /// Take the answer to [`App::ask_peer_directory`], as a send takes its own read of the
     /// directory: the copy of `identity.json` in it goes through the version floor and the
     /// equivocation check (Dispatch spec 4.3), and it replaces no directory read later. The
-    /// answer changes nothing where it brought none, where the counterparty moved to another
-    /// Dispatch or was seen equivocating since, and where another app value asked, such as this
-    /// app before it was closed.
+    /// answer changes nothing where it brought none, where what the request was made under no
+    /// longer stands (the counterparty moved to another Dispatch or was seen equivocating, or
+    /// this app acts by another certificate or `identity.json` of its own), and where another app
+    /// value asked, such as this app before it was closed.
     ///
     /// # Errors
     ///
@@ -1270,12 +1289,13 @@ impl App {
     pub async fn take_peer_directory(&mut self, answer: PeerAnswer) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let (read, load) = answer.directory()?;
-            let pubky = read.doc.identity();
-            if !self.asked_here(load)
-                || self.has_equivocated(&pubky).await?
-                || !self.is_at(&pubky, &Address::of(&read.doc)).await?
-            {
+            let AskedDirectory {
+                read,
+                authority,
+                load,
+            } = answer.directory()?;
+            let (pubky, at) = (read.doc.identity(), Address::of(&read.doc));
+            if !self.asked_here(load) || !self.still_stands(&pubky, &at, authority).await? {
                 return Ok(());
             }
             match self.take_directory_read(&pubky, read.clone()).await {

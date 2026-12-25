@@ -546,9 +546,11 @@ impl App {
             authority,
             came,
         } = called;
-        let counts = self.is_at(&lane.to, &at).await?
-            && (came.shows_by_itself()
-                || authority == self.authority() && !self.has_equivocated(&lane.to).await?);
+        let counts = if came.shows_by_itself() {
+            self.is_at(&lane.to, &at).await?
+        } else {
+            self.still_stands(&lane.to, &at, &authority).await?
+        };
         if !counts {
             if let (Came::Appended(_), Some(trying)) = (&came, &mut lane.trying) {
                 trying.answer_lost();
@@ -577,6 +579,20 @@ impl App {
             Came::Corrected(corrected) => lane.corrected = Some(corrected),
         }
         Ok(())
+    }
+
+    /// Whether what a request to `to`'s Dispatch was made under still stands: `to`'s document
+    /// names that Dispatch, `to` wasn't seen equivocating (Dispatch spec 4.3), and the app acts
+    /// by the same document and certificate.
+    pub(super) async fn still_stands(
+        &self,
+        to: &[u8; 32],
+        at: &Address,
+        authority: &[[u8; 32]; 2],
+    ) -> Result<bool, AppError> {
+        Ok(*authority == self.authority()
+            && self.is_at(to, at).await?
+            && !self.has_equivocated(to).await?)
     }
 
     /// The copy of `to`'s `identity.json` its lane goes by: the one held while it is fresh, or

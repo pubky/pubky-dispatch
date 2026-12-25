@@ -606,6 +606,26 @@ async fn test_peer_lookups_directory_of_another_place_or_load_is_not_taken() {
     assert!(l.certificates(&app).await.is_empty());
 }
 
+/// Nor does it count once the app acts by another `identity.json` of its own than the one it
+/// asked under. A later ask is another request.
+#[tokio::test]
+async fn test_peer_lookups_directory_asked_under_an_earlier_own_document_is_not_taken() {
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let earlier = app.ask_peer_directory(&l.bob).await.unwrap();
+    let authority = app.authority();
+    l.pair().alice.next_doc(|_| ()).unwrap();
+    app.receive(None).await.unwrap();
+    app.receive(None).await.unwrap();
+    assert!(app.authority() != authority);
+    let later = app.ask_peer_directory(&l.bob).await.unwrap();
+    assert!(later != earlier);
+    app.take_peer_directory(earlier.ask().await).await.unwrap();
+    assert!(l.certificates(&app).await.is_empty());
+    app.take_peer_directory(later.ask().await).await.unwrap();
+    assert_eq!(l.certificates(&app).await.len(), 1);
+}
+
 /// The answer to a directory's ask is no answer to a lookup, nor the other way round.
 #[tokio::test]
 async fn test_peer_lookups_directory_is_no_answer_to_a_lookup() {

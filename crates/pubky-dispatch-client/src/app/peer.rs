@@ -44,7 +44,7 @@ use futures_util::{FutureExt, StreamExt};
 use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::IdentityDoc;
 
-use super::directory::{DirectoryRead, DispatchAnswer, HomeserverCopy};
+use super::directory::{AskedDirectory, DispatchAnswer, HomeserverCopy};
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
 use super::lane::{Lane, LaneAnswer, LaneRequest};
@@ -164,14 +164,14 @@ impl PeerAnswer {
         }
     }
 
-    /// The directory, for an ask of it, with what marks the app value that asked.
+    /// The directory, for an ask of it.
     ///
     /// # Errors
     ///
     /// [`Refusal::Usage`] for the answer to another ask.
-    pub(super) fn directory(&self) -> Result<(&DirectoryRead, &Weak<()>), AppError> {
+    pub(super) fn directory(&self) -> Result<&AskedDirectory, AppError> {
         match &self.read {
-            PeerRead::Directory(read, load) => Ok((read, load)),
+            PeerRead::Directory(asked) => Ok(asked),
             _ => Err(another_ask()),
         }
     }
@@ -192,8 +192,7 @@ fn another_ask() -> AppError {
 pub(super) enum PeerRead {
     Identity(Box<IdentityRead>),
     Dispatch(DispatchAnswer),
-    /// With what marks the app value that asked ([`PeerRequests::load`]).
-    Directory(Box<DirectoryRead>, Weak<()>),
+    Directory(Box<AskedDirectory>),
     File(FileRead),
 }
 
@@ -205,8 +204,9 @@ pub(super) enum Asked {
     /// The copy of it at the Dispatch with this address and service key, for this version of
     /// the document.
     Dispatch(String, [u8; 32], u64),
-    /// The directory there, under the same.
-    Directory(String, [u8; 32], u64),
+    /// The directory there, under the same, asked for under this authority of the app
+    /// ([`App::authority`]).
+    Directory(String, [u8; 32], u64, [[u8; 32]; 2]),
     /// Another file on its Homeserver.
     File(String),
 }
