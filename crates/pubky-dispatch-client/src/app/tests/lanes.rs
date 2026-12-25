@@ -626,7 +626,7 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
             let other = queue_to(&s, &mut app, &[carol.pubky]).await;
             gone();
             app.flush_message(&other[0]).await.unwrap();
-            app.withdraw_message(&other[0]).await.unwrap();
+            assert!(app.withdraw_message("sample", &other[0]).await.unwrap());
         }
         app.flush_message_apart(&ids[0]).await.unwrap();
         let answered = usize::from(case != "read just before");
