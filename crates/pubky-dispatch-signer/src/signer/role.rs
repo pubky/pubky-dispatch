@@ -25,7 +25,7 @@ use super::{Signer, SignerEnv, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
 use crate::key::IdentityKeyring;
-use crate::state::{self, Flow, SignerState};
+use crate::state::{self, Flow};
 
 /// The host's word that the user's own action started this: they restored the app or signed in
 /// to the identity in it, its records there no longer read or verify or are behind, or they
@@ -192,7 +192,7 @@ impl Signer {
             let first = Box::pin(signer.go_on_or_restore(own)).await;
             (signer, first)
         } else {
-            let mut signer = Self::restore_target(env, keyring, store)?;
+            let mut signer = Self::restore_target(env, keyring, store).await?;
             let first = Box::pin(signer.restore_or_recover(own)).await;
             (signer, first)
         };
@@ -340,7 +340,7 @@ impl Signer {
         let (fresh, replaced) = (stored != Stored::Usable, stored == Stored::Replaced);
         if fresh {
             // Also after a refused recovery deleted the records made for it.
-            self.state = SignerState::new(identity, random_bytes()?);
+            self.state = state::fresh(&self.store, identity, random_bytes()?).await?;
             self.flow = None;
             self.unsure = false;
         }

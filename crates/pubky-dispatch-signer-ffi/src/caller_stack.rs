@@ -49,6 +49,8 @@ fn block_on<F: Future>(future: F) -> F::Output {
     }
     let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
     let mut cx = Context::from_waker(&waker);
+    // Keep the future off the stack we measure, as a foreign caller does.
+    #[allow(unknown_lints, clippy::unnecessary_box_pin)]
     let mut future = Box::pin(future);
     loop {
         if let Poll::Ready(answer) = future.as_mut().poll(&mut cx) {

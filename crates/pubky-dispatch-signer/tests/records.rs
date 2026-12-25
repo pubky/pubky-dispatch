@@ -215,12 +215,17 @@ async fn test_records_flow_without_state_is_not_an_empty_install() {
 async fn test_records_damaged_before_the_first_version_are_set_up_anew() {
     // The first set-up stopped before its creation was signed, or once it was signed and not
     // answered. Whatever of its records no longer reads, the holder of the key sets the
-    // identity up again on the same store (Dispatch spec 12.8).
-    for signed in [false, true] {
+    // identity up again on the same store (Dispatch spec 12.8). A take-over that ended there
+    // before, for an account since erased, spent version 6: that holds no set-up back, and
+    // this install's second version is above it.
+    for (signed, spent) in [(false, false), (false, true), (true, false), (true, true)] {
         for damaged in ["state", "flow", "both", "no state", "origin"] {
-            let label = format!("signed {signed}, {damaged}");
+            let label = format!("signed {signed}, spent {spent}, {damaged}");
             let world = World::new();
             let store = Arc::new(MemoryStore::new());
+            if spent {
+                replace(&world, &store, &[(b"spent".to_vec(), b"6".to_vec())]);
+            }
             let set_up =
                 || Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN);
             let mut signer = set_up().await.unwrap();
@@ -243,7 +248,8 @@ async fn test_records_damaged_before_the_first_version_are_set_up_anew() {
                 records.retain(|(key, _)| key != b"state");
             }
             for (key, value) in &mut records {
-                if damaged == "both" || damaged.as_bytes() == key {
+                let kept = key == b"spent";
+                if damaged == "both" && !kept || damaged.as_bytes() == key {
                     *value = b"{".to_vec();
                 }
             }
@@ -254,6 +260,11 @@ async fn test_records_damaged_before_the_first_version_are_set_up_anew() {
             let mut signer = set_up().await.expect(&label);
             signer.resume().await.expect(&label);
             assert_eq!(signer.status(), SignerStatus::Signing, "{label}");
+            let first = signer.identity_doc().unwrap().unwrap();
+            assert_eq!(first.version(), 1, "{label}");
+            let next = signer.set_record_max_age(Some(60)).await.expect(&label);
+            let above = if spent { 7 } else { 2 };
+            assert_eq!(next.version(), above, "{label}");
         }
     }
 }
