@@ -674,19 +674,7 @@ impl App {
                         }
                         Err(error) => return Err(error),
                     };
-                    let mut app = *app;
-                    // Committed: a failure here leaves the rest to the next read.
-                    let _ = app.retell_restored().await;
-                    let kept = app.kept_duties_noted().await?;
-                    app.queue_duties(kept);
-                    // Marks left out: each protocol is told once (Dispatch spec 12.4).
-                    if marks.incomplete {
-                        for protocol in app.protocols.names() {
-                            app.events.push(AppEvent::SeenMarksIncomplete { protocol });
-                        }
-                    }
-                    app.await_waiting_senders().await?;
-                    Ok(app)
+                    Box::pin(finish_restored(*app, marks)).await
                 }
                 Restorable::TooLarge(error) => Err(error),
                 Restorable::CarriedTooLarge {
@@ -2767,4 +2755,22 @@ async fn too_large(
         duty_events: owed.beside_the_backup(key::DUTY_PREFIX),
         owed_calls: owed.beside_the_backup(key::OWED_PREFIX),
     })
+}
+
+/// Start the restored app, once its commit is in the store: tell its protocols the stored
+/// entries again, offer them the duty events kept, and tell them of the marks left out
+/// (Dispatch spec 12.4).
+async fn finish_restored(mut app: App, marks: seen_marks::Installed) -> Result<App, AppError> {
+    // Committed: a failure here leaves the rest to the next read.
+    let _ = app.retell_restored().await;
+    let kept = app.kept_duties_noted().await?;
+    app.queue_duties(kept);
+    // Marks left out: each protocol is told once (Dispatch spec 12.4).
+    if marks.incomplete {
+        for protocol in app.protocols.names() {
+            app.events.push(AppEvent::SeenMarksIncomplete { protocol });
+        }
+    }
+    app.await_waiting_senders().await?;
+    Ok(app)
 }
