@@ -1248,6 +1248,36 @@ async fn test_lanes_message_is_kept_as_possibly_sent_before_it_leaves() {
     }
 }
 
+/// A message taken back only if it never left goes until its own request does. From then on it
+/// stays, and its acceptance counts.
+#[tokio::test]
+async fn test_lanes_message_being_sent_isnt_taken_back_as_unsent() {
+    for answered in 0..=APPEND {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let taken = app
+            .withdraw_unsent_message("sample", &ids[0])
+            .await
+            .unwrap();
+        assert_eq!(taken, answered < APPEND, "{answered}");
+        assert_eq!(told(&mut app, &ids[0]).len(), usize::from(taken));
+        finish(&mut app, &work, ask).await;
+        let delivery = app.delivery(&ids[0]).await.unwrap();
+        if taken {
+            assert_eq!(delivery, None, "{answered}");
+            assert!(carol.dispatch.received().is_empty(), "{answered}");
+        } else {
+            assert!(matches!(delivery, Some(Delivery::Accepted { .. })));
+            assert_eq!(carol.dispatch.received(), ids);
+        }
+        assert!(told(&mut app, &ids[0]).is_empty(), "{answered}");
+    }
+}
+
 /// The acceptance of a message taken back while it was out changes nothing: it stays unknown,
 /// nothing is told or written, and the lane goes on with the next one.
 #[tokio::test]

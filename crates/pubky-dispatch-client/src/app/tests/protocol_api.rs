@@ -9888,6 +9888,119 @@ async fn test_withdraw_message_gives_up_a_kept_batch_message() {
     assert!(wallet.delivery(signed.msg_id()).await.unwrap().is_none());
 }
 
+/// A message no request carried is given up and told undelivered, however long its recipient
+/// can't be reached: a held one, one tried without getting as far as the recipient's inbox,
+/// and one a kept batch would queue.
+#[tokio::test]
+async fn test_withdraw_unsent_message_gives_up_one_that_never_left() {
+    for case in ["held", "unreachable", "kept batch"] {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+        let mut shop = p.join(&p.bob, "shop", &protocol).await;
+        let alice = p.alice.identity().public();
+        shop.invite(&alice).await.unwrap();
+        let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
+        let msg_id = signed.msg_id();
+        match case {
+            "held" => {
+                wallet.queue_signed(signed.clone()).await.unwrap();
+                assert!(wallet.hold_message("sample", msg_id).await.unwrap());
+                wallet.flush_outbox().await.unwrap();
+            }
+            "unreachable" => {
+                wallet.queue_signed(signed.clone()).await.unwrap();
+                p.bob.homeserver().set_down(true);
+                wallet.flush_outbox().await.unwrap();
+                p.bob.homeserver().set_down(false);
+                let delivery = wallet.delivery(msg_id).await.unwrap();
+                assert!(matches!(delivery, Some(Delivery::Queued { tries: 1, .. })));
+            }
+            _ => {
+                let lost = Fault::LoseAnswer { path: "ops".into() };
+                p.alice.dispatch().fail_next(lost);
+                let batch = OpBatch::new()
+                    .op(OpKind::AllowPut {
+                        pubky: [9; 32],
+                        reason: pubky_dispatch_core::admission::PeerReason::Reply,
+                    })
+                    .queue(signed.clone());
+                let error = wallet.submit_batch(batch).await.unwrap_err();
+                assert!(error.kept_batch().is_some());
+            }
+        }
+        wallet.take_events();
+        assert!(
+            wallet
+                .withdraw_unsent_message("sample", msg_id)
+                .await
+                .unwrap(),
+            "{case}"
+        );
+        let told = wallet.take_events();
+        assert_eq!(undelivered(&told, msg_id), vec![false], "{case}");
+        assert_eq!(unknown(&told, msg_id), 0, "{case}");
+        assert!(wallet.held_messages("sample").await.unwrap().is_empty());
+        assert!(
+            !wallet
+                .withdraw_unsent_message("sample", msg_id)
+                .await
+                .unwrap(),
+            "{case}: once"
+        );
+        wallet.receive(None).await.unwrap();
+        wallet.flush_outbox().await.unwrap();
+        assert_eq!(p.bob.dispatch().entries_from(&alice), 0, "{case}");
+    }
+}
+
+/// A message that may have reached its recipient keeps its delivery, and nothing is told: one
+/// tried without an answer, a re-send, and one a restore put back.
+#[tokio::test]
+async fn test_withdraw_unsent_message_leaves_one_that_may_have_left() {
+    for case in ["no answer", "resend", "restored"] {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+        let mut shop = p.join(&p.bob, "shop", &protocol).await;
+        shop.invite(&p.alice.identity().public()).await.unwrap();
+        let msg_id = match case {
+            "no answer" => {
+                p.bob.dispatch().fail_next(Fault::LoseAnswer {
+                    path: "inbox".into(),
+                });
+                wallet.send(Pair::note(&p.bob, "hello")).await.unwrap().0
+            }
+            "resend" => {
+                let (msg_id, _) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
+                p.bob.dispatch().fail_next(Fault::Unreachable {
+                    path: "inbox".into(),
+                    after: 0,
+                });
+                wallet.resend(&msg_id).await.unwrap();
+                msg_id
+            }
+            _ => {
+                let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
+                let backup = wallet.backup().await.unwrap();
+                wallet = restored_wallet(&p, &protocol, &backup).await;
+                msg_id
+            }
+        };
+        wallet.take_events();
+        let before = wallet.outbox_record(&msg_id).await.unwrap();
+        assert!(
+            !wallet
+                .withdraw_unsent_message("sample", &msg_id)
+                .await
+                .unwrap(),
+            "{case}"
+        );
+        assert_eq!(wallet.outbox_record(&msg_id).await.unwrap(), before);
+        assert!(wallet.take_events().is_empty(), "{case}");
+    }
+}
+
 /// Withdrawing a message the app owes no delivery of changes nothing.
 #[tokio::test]
 async fn test_withdraw_message_of_a_delivered_message_changes_nothing() {
