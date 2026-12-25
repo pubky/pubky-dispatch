@@ -511,6 +511,9 @@ impl App {
         }
         match standing {
             Standing::None | Standing::Left | Standing::Unreadable => Ok(Step::Done),
+            // The run for a record somebody waits for has read it as it began.
+            Standing::Unknown(_) if index_only => Ok(Step::Done),
+            Standing::Unknown(_) => self.read_unknown(place).await,
             Standing::Behind(root) => self.read_index(place, root, at).await,
             Standing::Unjoined { .. } if index_only => {
                 self.wanted_histories.want(place);
@@ -584,11 +587,32 @@ impl App {
         Ok(if changed { Step::Again } else { Step::Done })
     }
 
-    /// Read the history record from the Dispatch: whether there is another one to go on from.
-    async fn read_record_again(&mut self, place: &Place) -> Result<Step, AppError> {
-        let before = self.history_base(place).await?;
+    /// Read the history record from the Dispatch: whether there is something else to go on from
+    /// than what was `asked` for. The app may have taken another write since it asked.
+    async fn read_record_again(
+        &mut self,
+        place: &Place,
+        asked: Option<&Wants>,
+    ) -> Result<Step, AppError> {
         self.read_record(&place.target).await?;
-        self.changed_since(place, &before).await
+        let (standing, _) = standing(&self.history_view(), place)?;
+        let same = standing.wants().as_ref() == asked;
+        Ok(if same { Step::Done } else { Step::Again })
+    }
+
+    /// Read the history record of which the app didn't take a write ([`Standing::Unknown`]). It
+    /// isn't asked for again in every run, unless what kept the app from taking it may pass: the
+    /// directory of the identity's apps couldn't be read.
+    async fn read_unknown(&mut self, place: &Place) -> Result<Step, AppError> {
+        self.read_record(&place.target).await?;
+        let (standing, _) = standing(&self.history_view(), place)?;
+        if !matches!(standing, Standing::Unknown(_)) {
+            return Ok(Step::Again);
+        }
+        if self.directory_failed_ms.is_none() {
+            self.note_withheld(place, standing.wants().as_ref(), None);
+        }
+        Ok(Step::Done)
     }
 
     async fn take_history_answer(
@@ -642,7 +666,8 @@ impl App {
                     self.stop(run, &place, &error);
                 } else if unread.closed.is_some() || unread.gone {
                     // Another app's index may have taken the place of the one just read.
-                    match self.read_record_again(&place).await? {
+                    let asked = run.at.asked.clone();
+                    match self.read_record_again(&place, asked.as_ref()).await? {
                         Step::Done if unread.closed.is_none() && run.at.list_again() => {}
                         Step::Done => {
                             self.note_withheld(&place, run.at.asked.as_ref(), unread.closed);
@@ -684,11 +709,15 @@ impl App {
     ) -> Result<Unread, AppError> {
         let mut unread = Unread::default();
         let mut pages = Vec::new();
+        let mut lost_before = None;
         for (name, bytes) in files {
             let bytes = bytes.as_deref();
             let taken = if kind == StoredKind::Root {
                 let root = self.open_stored(place, kind, &name, bytes, IndexRoot::read);
-                root.map(|root| _ = at.roots.insert(name, root))
+                root.map(|root| {
+                    lost_before = lost_before.max(root.lost_before());
+                    at.roots.insert(name, root);
+                })
             } else {
                 let page = self.open_stored(place, kind, &name, bytes, IndexPage::read);
                 page.map(|page| pages.push((name, page)))
@@ -699,6 +728,7 @@ impl App {
                 Opened::Gone => unread.gone = true,
             }
         }
+        self.keep_lost_before(place, lost_before).await?;
         self.keep_pages(place, pages).await?;
         Ok(unread)
     }

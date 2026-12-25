@@ -46,6 +46,7 @@ use std::collections::BTreeSet;
 pub(crate) use collection::CollectionPolicies;
 pub use collection::{Collection, PolicyFamily, RecordTarget};
 pub use inventory::CurrentCollection;
+pub(super) use inventory::uncertain_write;
 
 use pubky_dispatch_core::chain::{ChainEnvelope, SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::{b64, serde_b64, serde_text, unb64_array};
@@ -2913,7 +2914,13 @@ impl App {
                             &mut tx,
                         )
                         .await?;
-                    listed_members.push(inventory::ListedMember::new(view, &id, read, covers));
+                    let listed = inventory::ListedMember::new(view, &id, read, covers);
+                    // Of one it didn't take the app keeps nothing else by the record's key.
+                    if covers && listed.member == inventory::Member::Uncertain {
+                        self.observe_member(&id, &view.key, upload_at, listed.member, &mut tx)
+                            .await?;
+                    }
+                    listed_members.push(listed);
                 } else {
                     self.take_view(
                         view,

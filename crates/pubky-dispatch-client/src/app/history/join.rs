@@ -356,7 +356,8 @@ impl App {
         {
             Ok(_) => {
                 self.keep_root(place, name, root).await?;
-                Ok(Step::Again)
+                // A write that the app then doesn't hold isn't made again in this run.
+                self.changed_since(place, &base).await
             }
             // The refused write read the record again already.
             Err(error) if error.code() == Some(ErrorCode::Conflict) => {

@@ -1,0 +1,275 @@
+//! What the app may lack of a history: a write that the feed showed only as a stub, and one that
+//! the app didn't take.
+
+use super::*;
+use crate::app::SENDER_REREAD_MS;
+
+/// "b" of the phone moves to a file, a message to `reader` comes, and the history record is
+/// written again, so its first write is superseded. The file of "b".
+async fn moved_before_a_message(s: &Setup, phone: &mut App, reader: &App) -> ListedFile {
+    let moved = move_record_after(s, phone, "b", &["1"], vec![]).await;
+    note_to(s, reader);
+    let other = put_file(s, phone, &[("c", &["1"])]);
+    let root = put_index(s, phone, &[moved.clone(), other]);
+    name_root(phone, root).await;
+    moved
+}
+
+/// Send a message to `app`, and have its receive step ask where "b" is.
+fn note_to(s: &Setup, app: &App) {
+    let shop = s.peer.apps()[0].cert.app_id();
+    let body = json!({ "text": "late" });
+    let to = [app.app_id()];
+    s.peer
+        .send_to(&s.w.dispatch, shop, "sample.note", body, &to)
+        .unwrap();
+    *s.protocol.asks_moved.lock().unwrap() = Some(app.record_key(&s.target("b")).unwrap());
+}
+
+/// What the receive steps were told since the last call.
+fn told(s: &Setup) -> Vec<Moved> {
+    std::mem::take(&mut *s.protocol.told_moved.lock().unwrap())
+}
+
+/// The first history record comes only as a stub once there is another one, which the app reads
+/// later. A message between the two finds the record gone, or knows nothing of it, and doesn't
+/// take that for a history without a record.
+#[tokio::test]
+async fn test_history_is_unknown_to_a_message_before_a_superseded_write_is_replaced() {
+    for holds in [true, false] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let put = phone
+            .put_record(&s.target("b"), &value(&["1"]), vec![])
+            .await;
+        put.unwrap();
+        if holds {
+            tablet.receive(None).await.unwrap();
+        }
+        let file = moved_before_a_message(&s, &mut phone, &tablet).await;
+        tablet.receive_known(None).await.unwrap();
+        assert_eq!(told(&s), [MOVED_LATER], "{holds}");
+        background(&s, &mut tablet).await;
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &tablet, "b").await, listed, "{holds}");
+        // Everything is read, so the next message has its answer.
+        note_to(&s, &tablet);
+        tablet.receive_known(None).await.unwrap();
+        assert_eq!(told(&s), [listed], "{holds}");
+    }
+}
+
+/// An app that stopped after it read the stub, and before it read the write in its place, still
+/// lacks that write when it starts again.
+#[tokio::test]
+async fn test_history_is_unknown_after_a_restart_before_a_superseded_write_is_replaced() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let put = phone
+        .put_record(&s.target("b"), &value(&["1"]), vec![])
+        .await;
+    put.unwrap();
+    tablet.receive(None).await.unwrap();
+    let file = moved_before_a_message(&s, &mut phone, &tablet).await;
+    {
+        // The stub and the delete, each on a page of its own.
+        let mut dispatch = s.w.dispatch.lock();
+        dispatch.max_page_scan = Some(1);
+        dispatch.feed_limit = Some(dispatch.feed_reads + 2);
+    }
+    let read = tablet.receive_known(None).await;
+    assert!(read.is_err(), "{read:?}");
+    let key = tablet.record_key(&s.target("b")).unwrap();
+    assert!(tablet.shared_record(&key).await.unwrap().unwrap().deleted);
+    let mut tablet = restarted(&s, tablet).await;
+    assert_eq!(moved(&s, &tablet, "b").await, MOVED_LATER);
+    s.w.dispatch.lock().feed_limit = None;
+    tablet.receive_known(None).await.unwrap();
+    assert_eq!(told(&s), [MOVED_LATER]);
+    background(&s, &mut tablet).await;
+    let listed = Moved::Listed(vec![file.name]);
+    assert_eq!(moved(&s, &tablet, "b").await, listed);
+}
+
+/// An app that starts goes on with what it read: a message that came while it was stopped has its
+/// answer, also after a write of the app's own that the feed hadn't brought it yet.
+#[tokio::test]
+async fn test_history_is_known_to_a_message_after_a_restart() {
+    for wrote in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        if wrote {
+            let put = phone
+                .put_record(&s.target("a"), &value(&["1"]), vec![])
+                .await;
+            put.unwrap();
+        }
+        let mut phone = restarted(&s, phone).await;
+        let before = if wrote { MOVED_LATER } else { Moved::NoHistory };
+        assert_eq!(moved(&s, &phone, "b").await, before);
+        note_to(&s, &phone);
+        phone.receive_known(None).await.unwrap();
+        assert_eq!(told(&s), [Moved::NoHistory], "{wrote}");
+        assert_eq!(moved(&s, &phone, "b").await, Moved::NoHistory);
+    }
+}
+
+/// The write that a stub stands for may be any record's until the app has read the head that came
+/// with it, also when it stopped in between: a message up to there can't be told. One that came
+/// while the app was stopped has its answer.
+#[tokio::test]
+async fn test_history_is_unknown_only_up_to_the_head_that_came_with_a_stub() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let tablet = joined(&s, "tablet").await;
+    let put = phone
+        .put_record(&s.target("c"), &value(&["1"]), vec![])
+        .await;
+    put.unwrap();
+    note_to(&s, &tablet);
+    let put = phone
+        .put_record(&s.target("c"), &value(&["1", "2"]), vec![])
+        .await;
+    put.unwrap();
+    let mut tablet = tablet;
+    {
+        // The stub, on a page of its own.
+        let mut dispatch = s.w.dispatch.lock();
+        dispatch.max_page_scan = Some(1);
+        dispatch.feed_limit = Some(dispatch.feed_reads + 1);
+    }
+    assert!(tablet.receive_known(None).await.is_err());
+    assert_eq!(told(&s), []);
+    note_to(&s, &tablet);
+    let mut tablet = restarted(&s, tablet).await;
+    assert_eq!(moved(&s, &tablet, "b").await, MOVED_LATER);
+    s.w.dispatch.lock().feed_limit = None;
+    tablet.receive_known(None).await.unwrap();
+    assert_eq!(told(&s), [MOVED_LATER, Moved::NoHistory]);
+    assert_eq!(moved(&s, &tablet, "b").await, Moved::NoHistory);
+}
+
+/// How an app sees a write that it can't take for now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Shown {
+    Read,
+    Listing,
+    /// A read, by an app that holds an earlier write of the record.
+    ReadOverAnother,
+}
+
+/// The Dispatch shows the history record with a certificate that is no longer in force, and the
+/// directory, which has the current one, doesn't answer. The app doesn't take the write, and
+/// doesn't take the history for one without a record, or for the earlier one. It reads the record
+/// again once the directory may answer.
+#[tokio::test]
+async fn test_history_record_not_taken_for_want_of_a_certificate_is_read_again() {
+    for shown in [Shown::Read, Shown::Listing, Shown::ReadOverAnother] {
+        Box::pin(not_taken(shown)).await;
+    }
+}
+
+/// The history record written by the wallet under its renewed certificate, naming an index of
+/// `files`. The Dispatch shows it with the wallet's earlier certificate, or with that of `phone`.
+async fn shown_with_another_cert(
+    s: &Setup,
+    phone: &mut App,
+    files: &[ListedFile],
+    of_phone: bool,
+) -> [u8; 32] {
+    let (mut wallet, _, _, earlier) = own_write_under_a_closed_renewal(s).await;
+    let root = put_index(s, &wallet, files);
+    wallet.read_record(&history()).await.unwrap();
+    name_root(&mut wallet, root).await;
+    let key = phone.record_key(&history()).unwrap();
+    let cert = if of_phone { phone.cert() } else { &earlier };
+    {
+        let mut dispatch = s.w.dispatch.lock();
+        let record = dispatch.shared.records.get_mut(&key).unwrap();
+        record.cert = Some(cert.signed().clone());
+    }
+    phone.refresh_identity().await.unwrap();
+    key
+}
+
+/// The directory doesn't answer once, after it answered `after` times.
+fn no_directory(s: &Setup, after: usize) {
+    s.w.dispatch.fail_next(Fault::Unreachable {
+        path: "/directory".into(),
+        after,
+    });
+}
+
+async fn not_taken(shown: Shown) {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let first = put_file(&s, &phone, &[("a", &["1"])]);
+    if shown == Shown::ReadOverAnother {
+        let root = put_index(&s, &phone, std::slice::from_ref(&first));
+        name_root(&mut phone, root).await;
+        background(&s, &mut phone).await;
+        phone.receive(None).await.unwrap();
+        assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
+    }
+    let second = put_file(&s, &phone, &[("b", &["1"])]);
+    let files = [first, second.clone()];
+    let key = shown_with_another_cert(&s, &mut phone, &files, false).await;
+    // A listing reads it for itself first.
+    no_directory(&s, usize::from(shown == Shown::Listing));
+    if shown == Shown::Listing {
+        while phone.list_collections().await.unwrap() {}
+    } else {
+        phone.read_record(&history()).await.unwrap();
+    }
+    let held = phone.shared_record(&key).await.unwrap();
+    assert_eq!(held.is_some(), shown == Shown::ReadOverAnother);
+    assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{shown:?}");
+    // The directory isn't asked again yet.
+    background(&s, &mut phone).await;
+    assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{shown:?}");
+    s.w.clock.advance_ms(SENDER_REREAD_MS);
+    if shown == Shown::Listing {
+        // The next listing takes it, so the background work asks only the Homeserver.
+        while phone.list_collections().await.unwrap() {}
+        let asked = s.router.log().len();
+        background(&s, &mut phone).await;
+        assert_eq!(s.router.log().len(), asked);
+    } else {
+        background(&s, &mut phone).await;
+    }
+    let listed = Moved::Listed(vec![second.name]);
+    assert_eq!(moved(&s, &phone, "b").await, listed, "{shown:?}");
+}
+
+/// The Dispatch shows the history record with the certificate of another app, and the directory,
+/// which has the right one, doesn't answer. The background work asks for the record once more. For
+/// somebody who waits it is asked for again. After a provider loss it doesn't count any more, and
+/// the background work joins the indexes.
+#[tokio::test]
+async fn test_history_record_that_cant_be_taken_is_asked_for_once() {
+    for lost in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let file = put_file(&s, &phone, &[("b", &["1"])]);
+        let files = std::slice::from_ref(&file);
+        let key = shown_with_another_cert(&s, &mut phone, files, true).await;
+        no_directory(&s, 0);
+        no_directory(&s, 0);
+        phone.read_record(&history()).await.unwrap();
+        assert!(phone.shared_record(&key).await.unwrap().is_none());
+        background(&s, &mut phone).await;
+        background(&s, &mut phone).await;
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LATER, "{lost}");
+        if lost {
+            lose_service(&s, 1);
+            follow_the_loss(&mut phone).await;
+            background(&s, &mut phone).await;
+        } else {
+            index_of(&s, &mut phone, &["b"]).await;
+        }
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, "b").await, listed, "{lost}");
+    }
+}

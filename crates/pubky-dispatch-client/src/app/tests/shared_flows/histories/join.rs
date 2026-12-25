@@ -628,10 +628,13 @@ async fn test_history_names_the_only_index_again_after_a_provider_loss() {
     background(&s, &mut phone).await;
     lose_service(&s, 1);
     follow_the_loss(&mut phone).await;
+    // It is back as it was written before the loss.
+    let key = phone.record_key(&history()).unwrap();
+    let record = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(record.version.generation, 1);
     assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
     background(&s, &mut phone).await;
     assert_eq!(moved(&s, &phone, "a").await, Moved::Listed(vec![file.name]));
-    let key = phone.record_key(&history()).unwrap();
     let record = phone.shared_record(&key).await.unwrap().unwrap();
     assert_eq!(record.version.generation, 2);
     let paths =

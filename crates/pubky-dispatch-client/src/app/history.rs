@@ -18,14 +18,16 @@ mod index;
 mod join;
 mod look_up;
 mod run;
+mod stubs;
 
 pub(super) use absences::Absences;
 pub(super) use copies::ComparedCopies;
 pub(super) use index::{KEPT_IN_PLACE, OpenIndexes, WithheldIndexes, clear_on_leave, judge};
 pub(super) use join::JoinedRoots;
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
-pub(super) use run::WantedHistories;
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
+pub(super) use run::WantedHistories;
+pub(super) use stubs::Stubs;
 
 use pubky_dispatch_core::history::Binding;
 use pubky_dispatch_core::ident::Policy;

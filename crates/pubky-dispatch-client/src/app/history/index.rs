@@ -20,7 +20,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
 use super::super::feed::received_order;
-use super::super::records::{LIST_DUE, ListDue, store_corrupt};
+use super::super::records::{LIST_DUE, ListDue, store_corrupt, uncertain_write};
 use super::super::state::{Tx, decode};
 use super::super::uploaded::record_reread_key;
 use super::super::{
@@ -75,6 +75,9 @@ pub(super) enum Standing {
     /// The history record can't be gone by now: it can't be read, or may be older than what the
     /// app knows of the records.
     Unreadable,
+    /// The Dispatch showed a write of the history record here that the app didn't take, and that
+    /// left nothing to go by: only another read of the record says what it is.
+    Unknown(FeedPosition),
     /// The app can't go by the history record alone, and the files of every root have to be joined
     /// first: the Dispatch was lost since it was written, or there is none since the loss, or none
     /// though the device has read an index; or it is divergent, doubtful, has a refused write over
@@ -91,9 +94,12 @@ pub(super) enum Standing {
     Whole(Arc<KeptIndex>),
 }
 
-/// What the app has to read at the Homeserver to say where the records of a history are.
+/// What the app has to read to say where the records of a history are, at the Homeserver but for
+/// the history record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Wants {
+    /// The history record itself, from the Dispatch ([`Standing::Unknown`]).
+    Record(FeedPosition),
     /// This root and its pages.
     Index([u8; 32]),
     /// Every root, while the history record is this write and after this loss
@@ -108,6 +114,7 @@ impl Standing {
     /// `None` where nothing at the Homeserver helps, or nothing is missing.
     pub(super) fn wants(&self) -> Option<Wants> {
         match *self {
+            Self::Unknown(at) => Some(Wants::Record(at)),
             Self::Behind(root) => Some(Wants::Index(root)),
             Self::Unjoined { over, lost } => Some(Wants::Every { over, lost }),
             Self::None | Self::Left | Self::Unreadable | Self::Whole(_) => None,
@@ -298,8 +305,9 @@ fn knows_an_index(cx: &ReceiveContext<'_>, place: &Place) -> Result<bool, AppErr
 }
 
 /// Up to where the app knows the history record of `place`: the feed brought every write of it up
-/// to there, or a read showed it there. `None` while the app owes a listing or another read of it:
-/// then it may be older than anything else the app knows, and so may its absence be.
+/// to there ([`Stubs`](super::Stubs)), or a read showed it there. `None` while the app owes a
+/// listing or another read of it: then it may be older than anything else the app knows, and so may
+/// its absence be.
 fn known_through(cx: &ReceiveContext<'_>, place: &Place) -> Result<Option<FeedPosition>, AppError> {
     let collection = &place.target.collection.name;
     let owner = cx.protocols().of_collection(collection);
@@ -310,7 +318,8 @@ fn known_through(cx: &ReceiveContext<'_>, place: &Place) -> Result<Option<FeedPo
     if listing || reread.is_some() {
         return Ok(None);
     }
-    let told = cx.told_of(collection)?;
+    let state = cx.state();
+    let told = state.stubs.complete_through(state, cx.told_of(collection)?);
     let shown = match cx.held(&place.key, None)? {
         Some(held) => Some(held.observed()),
         None => cx.key_found_absent(&place.key),
@@ -343,7 +352,12 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
         return Ok(Standing::Unreadable);
     }
     let lost = cx.state().own_doc.body().recovery_from;
+    let unknown =
+        unknown_write(cx, place)?.filter(|at| lost.is_none_or(|lost| at.generation > lost));
     let Some(record) = cx.record(&place.target)? else {
+        if let Some(at) = unknown {
+            return Ok(Standing::Unknown(at));
+        }
         let unsure = lost.is_some() && index_row(cx, place)?.none_after != lost;
         return Ok(if unsure || knows_an_index(cx, place)? {
             Standing::Unjoined { over: None, lost }
@@ -360,6 +374,9 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
         let over = held.map(|held| held.base_application());
         return Ok(Standing::Unjoined { over, lost });
     };
+    if let Some(at) = unknown {
+        return Ok(Standing::Unknown(at));
+    }
     let name = pointer.index;
     if let Some(open) = cx.state().open_indexes.get(&place.key, &name) {
         return Ok(Standing::Whole(open));
@@ -385,10 +402,25 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
     Ok(Standing::Whole(open))
 }
 
+/// Where the app saw a write of the history record that it didn't take, later than what it holds of
+/// the record, if anything. A write of which it kept more is in what it holds.
+fn unknown_write(cx: &ReceiveContext<'_>, place: &Place) -> Result<Option<FeedPosition>, AppError> {
+    let Some(at) = uncertain_write(cx, &place.target.collection.name, &place.key)? else {
+        return Ok(None);
+    };
+    let held = cx.held(&place.key, None)?;
+    let is_earlier = held.is_some_and(|held| {
+        let order = cx.received_order(at, held.observed());
+        matches!(order, Some(Ordering::Less | Ordering::Equal))
+    });
+    Ok((!is_earlier).then_some(at))
+}
+
 /// Where the app saw that the Dispatch has the record at `key` of `collection` no more, or that it
 /// has none: the later of what the app holds of it and of what a read or a listing ahead of the
-/// feed didn't find. A row of a record gone already doesn't take the later ones. `None` for a
-/// record the Dispatch has as far as the app knows, which a listing of its collection showed.
+/// feed didn't find. A row of a record gone already doesn't take the later ones. Of one that the
+/// app never held, the feed up to where it was read says so. `None` for a record the Dispatch has
+/// as far as the app knows, which a listing of its collection showed.
 pub(super) fn gone_at(
     cx: &ReceiveContext<'_>,
     collection: &str,
@@ -396,7 +428,10 @@ pub(super) fn gone_at(
 ) -> Result<Option<FeedPosition>, AppError> {
     let absent = cx.found_absent(collection, key);
     let Some(held) = cx.held(key, None)? else {
-        return Ok(absent);
+        let told = cx.told_of(collection)?;
+        return Ok(Some(
+            absent.map_or(told, |absent| later(cx.state(), absent, told)),
+        ));
     };
     let gone = held.gone_at();
     Ok(gone.map(|gone| absent.map_or(gone, |absent| later(cx.state(), absent, gone))))
@@ -472,7 +507,9 @@ impl<'a> Judge<'a> {
             standing,
             Standing::None | Standing::Behind(_) | Standing::Whole(_)
         );
-        Ok(telling && known.is_some() && !covers(self.cx.state(), known, gone))
+        let is_unknown = matches!(standing, Standing::Unknown(_));
+        let state = self.cx.state();
+        Ok(is_unknown || telling && known.is_some() && !covers(state, known, gone))
     }
 
     /// The history of `place` as the app knows it, looked at once.
@@ -503,10 +540,10 @@ impl<'a> Judge<'a> {
         let is_known = covers(state, known, gone);
         let (standing, _) = self.history(place)?;
         let moved = match standing {
+            Standing::Left => Moved::CantTell { later: false },
             _ if !is_known => Moved::CantTell { later: true },
             Standing::None => Moved::NoHistory,
-            Standing::Left => Moved::CantTell { later: false },
-            Standing::Unreadable => Moved::CantTell { later: true },
+            Standing::Unreadable | Standing::Unknown(_) => Moved::CantTell { later: true },
             Standing::Unjoined { .. } | Standing::Behind(_) => {
                 let wants = standing.wants();
                 let withheld = wants
@@ -547,7 +584,10 @@ impl App {
     ///   version, or [`SharedRecord`] has a doubt about it;
     /// - the history record the app holds may be older than what it knows of the record: it owes a
     ///   listing of its collections or another read of the history record, or a read or listing
-    ///   ahead of the feed showed that the record isn't at the Dispatch ([`App::look_up`]);
+    ///   ahead of the feed showed that the record isn't at the Dispatch ([`App::look_up`]), or the
+    ///   feed showed a write only as a stub, and the app hasn't read on to the one in its place;
+    /// - the app didn't take a write of the history record that it could check once it has more,
+    ///   such as the certificate of the app that made it;
     /// - the app hasn't read the current index, as one whose certificate has no access to the
     ///   history folder never does;
     /// - the provider was lost and the index not written since, so another one may list more
@@ -631,6 +671,28 @@ impl App {
         place: &Place,
     ) -> Result<BTreeMap<[u8; 32], IndexPage>, AppError> {
         pages(&self.history_view(), place)
+    }
+
+    /// Keep what a root the app opened says of a lost part of the index, also where the app never
+    /// gets all of that root's pages: a later root may leave it out.
+    pub(super) async fn keep_lost_before(
+        &mut self,
+        place: &Place,
+        lost_before: Option<u64>,
+    ) -> Result<(), AppError> {
+        let row = index_row(&self.history_view(), place)?;
+        if lost_before <= row.lost_before {
+            return Ok(());
+        }
+        let mut tx = self.tx()?;
+        let row = IndexRow {
+            lost_before,
+            none_after: None,
+            ..row
+        };
+        tx.put(&format!("{INDEX_PREFIX}{}", b64(&place.key)), &row)?;
+        self.state.open_indexes.close(&place.key);
+        self.commit(tx).await
     }
 
     /// Up to when a lost part of an index of `place` may have listed a record, as far as the

@@ -25,6 +25,7 @@ mod idle;
 mod join;
 mod look_up;
 mod moved;
+mod stubs;
 
 const FOLDER: &str = "/priv/sample/history/";
 /// Can't tell, but asking again may.
