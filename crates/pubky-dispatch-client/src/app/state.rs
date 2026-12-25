@@ -97,6 +97,9 @@ pub(crate) mod key {
     /// The names of the protocols the app was set up with (`protos`), which every load
     /// registers.
     pub(crate) const PROTOCOLS: &str = "protos";
+    /// The collections the protocols registered when the app last ran, with their policies
+    /// (`colls`, [`super::records::CollectionPolicies`]).
+    pub(crate) const COLLECTIONS: &str = "colls";
     /// The protocols that ended the reconcile mode under way (`rcd`,
     /// [`super::App::end_reconcile_for`]); the mode ends when the last of them does.
     pub(crate) const RECONCILED: &str = "rcd";
@@ -1540,13 +1543,12 @@ mod tests {
         let store = MemoryStore::new();
         let ns = "client/a";
         let kept: [&[u8]; 5] = [b"out/a", b"out/", b"outgone/a", b"sent/a", b"sentt/1/a"];
-        let gone: [&[u8]; 17] = [
+        let gone: [&[u8]; 16] = [
             b"o",
             b"ou",
             b"out",
             b"outg",
             b"outgone",
-            b"outnext",
             b"outheld/a",
             b"outrheld/a",
             b"outhold/a",

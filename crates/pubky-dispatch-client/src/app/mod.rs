@@ -48,6 +48,7 @@ mod history;
 mod identity;
 mod kept;
 mod keys;
+mod lane;
 mod next_body;
 mod order;
 mod own_record;
@@ -105,7 +106,8 @@ pub use parked::{ParkedMessage, ParkedSummary};
 pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
 pub use peer::{
-    FileRead, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, drive_peers,
+    FileRead, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, StepAnswer, StepAsk,
+    drive_peers,
 };
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
@@ -151,8 +153,8 @@ pub use claims::{
 };
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{
-    DispatchAnswer, DispatchCopy, HomeserverCopy, IdentityLookup, Initiator, LookedUpRecipient,
-    MayAct, PEER_DELIVERY_MS, PeerIdentity,
+    DispatchAnswer, DispatchCopy, HomeserverCopy, IdentityLookup, Initiator, MayAct,
+    PEER_DELIVERY_MS, PeerIdentity,
 };
 pub use records::{
     Collection, CollectionListed, CurrentCollection, FlaggedWrite, KeptOp, KeptReason,
@@ -161,15 +163,15 @@ pub use records::{
 };
 pub use send::{
     AppendDecision, Delivery, DeliveryOrigin, DeliveryView, MAX_APPEND_RECORDS,
-    MAX_CARRIED_OUTBOX_BYTES, OUTBOX_TRIES_PER_FLUSH, OutboxDelivery, OutboxReport,
-    OutgoingMessage, QueuedMessage, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage,
-    SignedMessage, UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_QUICK_MS,
-    UNDELIVERABLE_RETRY_MS, UNDELIVERABLE_TRIES, UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
+    MAX_CARRIED_OUTBOX_BYTES, OutboxDelivery, OutboxReport, OutgoingMessage, QueuedMessage,
+    ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage, SignedMessage, UNDELIVERABLE_MAX_MS,
+    UNDELIVERABLE_MS, UNDELIVERABLE_QUICK_MS, UNDELIVERABLE_RETRY_MS, UNDELIVERABLE_TRIES,
+    UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
@@ -250,16 +252,13 @@ pub struct AppConfig {
     /// - [`App::receive`]'s looping steps start no further request, each after its first,
     ///   and the read says [`ReceiveReport::more`], what is left kept for the next read;
     /// - [`App::update_record`] tries no further write;
-    /// - [`App::flush_outbox`] starts no further unit after its first, and says
-    ///   [`OutboxReport::more`];
     /// - [`App::list_collection`] and [`App::list_collections`] ask for no further page
     ///   after their first, and [`App::peek`] reads no further page.
     ///
     /// Each in-flight HTTP send has its own timeout. [`App::submit_batch`] bounds its
-    /// work by the calls it makes. One message's delivery round ([`App::send`],
-    /// [`App::resend`], [`App::flush_message`]) checks elapsed time before retrying a
-    /// stale key, delivering a needed identity or rereading after an unverified answer. A signed
-    /// timestamp correction can add an HTTP send within a call.
+    /// work by the calls it makes, and so does a call that sends messages
+    /// ([`App::flush_outbox`]). A signed timestamp correction can add an HTTP send within a
+    /// call.
     pub call_budget_ms: u64,
 }
 
@@ -294,11 +293,6 @@ impl CallBudget {
     /// Whether the call left something because another one waited.
     pub(crate) fn gave_way(&self) -> bool {
         self.gave_way.load(Ordering::Relaxed)
-    }
-
-    /// Don't count `ms` of the time since the call began.
-    fn leave_out(&mut self, ms: u64) {
-        self.began_ms = self.began_ms.saturating_add(ms);
     }
 }
 
@@ -891,6 +885,8 @@ pub(crate) struct AppState {
 
 #[derive(Clone)]
 struct ServiceTimeSample {
+    /// The key of the service whose time it is.
+    key: [u8; 32],
     local: ClockSample,
     service_ms: u64,
 }
@@ -1012,15 +1008,11 @@ pub struct App {
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
     /// The messages whose last try was refused as not admitted or not current, each with its
-    /// recipient and the time, app clock, for as long as the passes over the outbox may leave
-    /// it out ([`UNDELIVERABLE_RETRY_MS`]). Kept in memory only: an app just loaded tries each
-    /// once.
+    /// recipient and the time, app clock, for as long as the flushes may leave it out
+    /// ([`UNDELIVERABLE_RETRY_MS`]). Kept in memory only: an app just loaded tries each once.
     refused: HashMap<String, ([u8; 32], u64)>,
-    /// The recipients just looked up, with whether their `identity.json` couldn't be read from
-    /// their Homeservers: a send doesn't read such a one again, and there is no other lookup,
-    /// while the [`LookedUpRecipient`] is held, by the flush under way or by the host. So it
-    /// ends with a call dropped midway too.
-    looked_up: Vec<Weak<directory::LookedUp>>,
+    /// What is to be sent, and the lanes it goes in (`lane.rs`). In memory only.
+    lanes: lane::Lanes,
     /// The identities whose `identity.json` the public call under way couldn't read from their
     /// Homeservers, which it asks no second time ([`App::begin_reads`]).
     failed_reads: directory::FailedReads,
@@ -1440,7 +1432,7 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 refused: HashMap::new(),
-                looked_up: Vec::new(),
+                lanes: lane::Lanes::default(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: Box::default(),
                 reads_begun: 0,
@@ -1489,7 +1481,7 @@ impl App {
             tx.put(key::DEVICE, &app.state.device)?;
             tx.put(key::CURSOR, &app.state.cursor)?;
             tx.put(key::JOIN, &app.state.join)?;
-            records::owe_listing(&mut tx, &app.protocols.names())?;
+            records::owe_first_listing(&mut tx, &app.protocols)?;
             tx.put(key::DUTY_EPOCH, &app.state.duty_epoch)?;
             tx.commit(&app.env.store).await?;
             app.finish_join().await?;
@@ -1659,7 +1651,7 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 refused: HashMap::new(),
-                looked_up: Vec::new(),
+                lanes: lane::Lanes::default(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: Box::default(),
                 reads_begun: 0,
@@ -1688,6 +1680,7 @@ impl App {
             // What an earlier run kept unsigned is that run's: held aside, and told.
             app.hold_earlier_record_edits().await?;
             app.retell_base_unread().await?;
+            app.owe_new_collections().await?;
             app.await_waiting_senders().await?;
             Ok(app)
         })
@@ -3673,7 +3666,7 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 refused: HashMap::new(),
-                looked_up: Vec::new(),
+                lanes: lane::Lanes::default(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: Box::default(),
                 reads_begun: 0,
@@ -3898,7 +3891,7 @@ impl App {
                         record.at_ms,
                     )?;
                 }
-                records::owe_listing(&mut tx, &protocols_names)?;
+                records::owe_first_listing(&mut tx, &app.protocols)?;
                 // The backup named in the commit that restores it, so the same one restored
                 // again finds it done (Dispatch spec 12.4).
                 tx.put(
@@ -5334,7 +5327,7 @@ impl App {
             // The App ID is the other copy's too: one left behind doesn't leave with it
             // (Dispatch spec 3.6). Nothing takes a leave back, so it looks each time, however
             // recently the app did.
-            self.own_key_checked = false;
+            self.uncheck_own_key();
             self.check_own_key().await?;
             if !self.leave_at_service(two_step).await? {
                 return Ok(false);
@@ -5857,6 +5850,7 @@ impl App {
                 let local = self.clock.sample();
                 let now = local.at_ms;
                 self.time_fresh_at = Some(ServiceTimeSample {
+                    key,
                     local,
                     service_ms: time,
                 });
