@@ -220,7 +220,7 @@ async fn retry_after_a_sibling_sets_kept_peer(present: bool) {
             .any(|id| id == peer),
         present
     );
-    shop.receive(None).await.unwrap();
+    shop.receive_known(None).await.unwrap();
 
     let service = p.bob.dispatch();
     service.fail_next(Fault::LoseAnswer { path: "ops".into() });
@@ -245,7 +245,7 @@ async fn retry_after_a_sibling_sets_kept_peer(present: bool) {
         .unwrap();
     let position = last.proofs[0].envelope();
     service.fail_next(Fault::LoseAnswer { path: "ops".into() });
-    shop.receive(None).await.unwrap();
+    shop.receive_known(None).await.unwrap();
     assert_eq!(shop.cursor().generation, position.generation);
     assert!(shop.cursor().seq >= position.seq);
     assert_eq!(shop.admits(&peer).await.unwrap(), present);
@@ -309,7 +309,7 @@ async fn test_kept_peer_position_is_kept_until_the_batch_and_received_effect_end
     let other = p.carol.identity().public();
     shop.keep_peer(&peer).await.unwrap();
     shop.allow_list().await.unwrap();
-    shop.receive(None).await.unwrap();
+    shop.receive_known(None).await.unwrap();
     let service = p.bob.dispatch();
     let lost = || service.fail_next(Fault::LoseAnswer { path: "ops".into() });
     lost();
@@ -334,7 +334,7 @@ async fn test_kept_peer_position_is_kept_until_the_batch_and_received_effect_end
     };
     let marker = order_key("kept", &peer);
     lost();
-    shop.receive(None).await.unwrap();
+    shop.receive_known(None).await.unwrap();
     assert_eq!(shop.reader().get(&marker).await.unwrap(), Some(position));
     assert!(shop.admits(&other).await.unwrap());
     assert!(
@@ -349,10 +349,11 @@ async fn test_kept_peer_position_is_kept_until_the_batch_and_received_effect_end
         sender.send(Pair::note(&p.bob, "hello")).await.unwrap().1,
         Delivery::Accepted { .. }
     ));
+    shop.know(&peer).await;
     lost();
     lost();
     assert!(matches!(
-        shop.receive(None).await,
+        shop.receive_known(None).await,
         Err(AppError::Transport(_))
     ));
     let id = shop.app_id();
@@ -388,7 +389,7 @@ async fn test_kept_peer_position_is_kept_until_the_batch_and_received_effect_end
     ));
     assert_eq!(shop.reader().get(&marker).await.unwrap(), Some(position));
     assert!(shop.admits(&peer).await.unwrap());
-    shop.receive(None).await.unwrap();
+    shop.receive_known(None).await.unwrap();
     assert!(shop.state.pending_effect.is_none());
     assert!(!shop.reader().exists(&marker).await.unwrap());
     assert!(shop.admits(&peer).await.unwrap());
@@ -412,14 +413,14 @@ async fn test_imported_kept_peer_effect_respects_a_newer_answered_removal() {
     let mut app = join_on(&w, &router, w.store.clone(), protocol, &permissions).await;
     let peer = w.bob.public();
     app.allow_list().await.unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let full = app.list_cutoff().await.unwrap().flatten().unwrap();
     assert_eq!(full.generation, 1);
     let (seq, message) = w.note(app.app_id(), "keep the peer");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(matches!(
-        app.receive(None).await,
+        app.receive_known(None).await,
         Err(AppError::Transport(_))
     ));
     let original = app.state.pending_effect.as_ref().unwrap();
@@ -464,7 +465,7 @@ async fn test_imported_kept_peer_effect_respects_a_newer_answered_removal() {
         Some(position)
     );
     assert_eq!(app.list_cutoff().await.unwrap(), Some(Some(full)));
-    let read = app.receive(None).await.unwrap();
+    let read = app.receive_known(None).await.unwrap();
     assert!(read.events.iter().any(|e| matches!(e, AppEvent::MessageReceived {seq: seen, msg_id, ..} if *seen == seq && *msg_id == message.msg_id)));
     assert!(app.state.pending_effect.is_none());
     assert!(!app.admits(&peer).await.unwrap());

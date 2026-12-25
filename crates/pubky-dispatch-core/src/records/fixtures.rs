@@ -1,7 +1,10 @@
 //! Fixed keys and documents for the unit tests of the records.
 
-use super::{AppCert, AppCertBody, DEFAULT_CERT_LIFETIME_MS};
-use crate::keys::{AppKeys, IdentityKey};
+use super::{
+    AppCert, AppCertBody, AppRequest, AppRequestBody, AuthRequest, DEFAULT_CERT_LIFETIME_MS,
+    app_record_path,
+};
+use crate::keys::{AppKeys, HandoverKey, IdentityKey};
 use crate::scopes::Permission;
 
 /// The test identity.
@@ -43,4 +46,22 @@ pub(crate) fn cert_body_for(app: &AppKeys, scopes: &[&str]) -> AppCertBody {
 /// The test app's certificate with these scopes.
 pub(crate) fn cert(scopes: &[&str]) -> AppCert {
     AppCert::issue(&identity(), cert_body(scopes)).unwrap()
+}
+
+/// The one-time key of the hand-overs the test apps ask for.
+pub(crate) fn handover_key() -> HandoverKey {
+    HandoverKey::from_secret([6; 32])
+}
+
+/// The request of the app with `keys`, asking for a hand-over sealed to [`handover_key`].
+pub(crate) fn handover_request(keys: &AppKeys) -> AppRequest {
+    let auth = AuthRequest {
+        client_id: "app.example".into(),
+        client_key: [7; 32],
+        caps: format!("{}:rw", app_record_path(&keys.app_id_bytes())),
+        secret: [8; 32],
+    };
+    let mut body = AppRequestBody::new(keys, vec!["scope-a".into()], &auth);
+    body.handover_key = Some(handover_key().public());
+    AppRequest::sign(keys, body).unwrap()
 }

@@ -217,12 +217,12 @@ async fn test_feed_answered_as_the_operator_again_and_again_only_delays() {
         &Permission::ALL,
     )
     .await;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let cursor = app.cursor();
     let doc = app.own_identity().clone();
     *recording.forge.lock().unwrap() = true;
     for _ in 0..5 {
-        let error = app.receive(None).await.unwrap_err();
+        let error = app.receive_known(None).await.unwrap_err();
         assert!(
             matches!(
                 error,
@@ -237,7 +237,7 @@ async fn test_feed_answered_as_the_operator_again_and_again_only_delays() {
     }
     *recording.forge.lock().unwrap() = false;
     let note = w.note(app.app_id(), "after the operator's answers").0;
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         report
             .events

@@ -288,7 +288,7 @@ async fn test_receive_need_reads_the_claim_and_settles_it_with_the_cursor() {
     let mut phone = join(&w, protocol.clone(), "phone").await;
     let claim_key = attempt_elsewhere(&mut phone).await;
     let (seq, _) = w.note(wallet.app_id(), "receipt");
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(seen.len(), 2, "{seen:?}");
     assert!(seen[0].fetched.is_none(), "asked first");
@@ -336,7 +336,7 @@ async fn test_receive_need_reads_the_claim_after_the_entries_before_it() {
                 dispatch.app_op(&app_keys("phone"), done.kind()).unwrap();
             }
         });
-        let received = wallet.receive(None).await;
+        let received = wallet.receive_known(None).await;
         if gone {
             let error = received.unwrap_err();
             assert!(
@@ -357,7 +357,7 @@ async fn test_receive_need_of_an_absent_claim_applies_without_it() {
     let protocol = ReadsProtocol::new(Mode::Settle);
     let mut wallet = join(&w, protocol.clone(), "wallet").await;
     let (seq, _) = w.note(wallet.app_id(), "receipt");
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[1].fetched, Some(ClaimFetch::Absent));
@@ -376,7 +376,7 @@ async fn test_receive_need_refused_read_is_handed_over_with_its_code() {
         code: ErrorCode::PermissionMissing,
         current: json!(null),
     });
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     let seen = protocol.seen();
     assert_eq!(
         seen[1].fetched,
@@ -408,7 +408,7 @@ async fn test_receive_need_unknown_code_is_handed_over_or_waits_by_its_status() 
             code: "teapot".into(),
             retry_after: None,
         });
-        wallet.receive(None).await.unwrap();
+        wallet.receive_known(None).await.unwrap();
         assert_eq!(wallet.cursor().seq < seq, waits, "{status}");
         if !waits {
             assert_eq!(
@@ -417,7 +417,7 @@ async fn test_receive_need_unknown_code_is_handed_over_or_waits_by_its_status() 
                 "{status}"
             );
         }
-        wallet.receive(None).await.unwrap();
+        wallet.receive_known(None).await.unwrap();
         assert_eq!(wallet.cursor().seq, seq, "{status}");
     }
 }
@@ -435,11 +435,11 @@ async fn test_receive_need_failing_for_now_holds_the_entry() {
         code: ErrorCode::Unavailable,
         current: json!(null),
     });
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     assert!(wallet.cursor().seq < seq, "the entry waits");
     assert_eq!(w.dispatch.claim(&claim_key).unwrap().step, 1);
     // Read again at the next read of the feed, and settled then.
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     assert_eq!(wallet.cursor().seq, seq);
     assert_eq!(w.dispatch.claim(&claim_key).unwrap().step, 2);
 }
@@ -450,7 +450,7 @@ async fn test_receive_need_asked_again_parks_the_entry() {
     let protocol = ReadsProtocol::new(Mode::NeedAgain);
     let mut wallet = join(&w, protocol.clone(), "wallet").await;
     let (seq, _) = w.note(wallet.app_id(), "receipt");
-    let report = wallet.receive(None).await.unwrap();
+    let report = wallet.receive_known(None).await.unwrap();
     // One read, then the same need again: stored and passed, no loop.
     assert_eq!(protocol.seen().len(), 2);
     assert!(report.events.iter().any(|e| matches!(
@@ -459,7 +459,7 @@ async fn test_receive_need_asked_again_parks_the_entry() {
     )));
     assert_eq!(wallet.cursor().seq, seq);
     // Not tried again.
-    wallet.receive(None).await.unwrap();
+    wallet.receive_known(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 2);
 }
 
@@ -469,7 +469,7 @@ async fn test_receive_need_past_the_bound_reads_nothing() {
     let protocol = ReadsProtocol::new(Mode::NeedTooMany);
     let mut wallet = join(&w, protocol.clone(), "wallet").await;
     let (seq, _) = w.note(wallet.app_id(), "receipt");
-    let report = wallet.receive(None).await.unwrap();
+    let report = wallet.receive_known(None).await.unwrap();
     assert_eq!(protocol.seen().len(), 1);
     assert!(report.events.iter().any(|e| matches!(
         e,
@@ -505,7 +505,7 @@ async fn need_scenario(
             }
             Err(error) => return Err(error),
         };
-    wallet.receive(None).await?;
+    wallet.receive_known(None).await?;
     if phone.is_none() {
         let mut other = join(w, protocol.clone(), "phone").await;
         attempt_elsewhere(&mut other).await;
@@ -514,8 +514,8 @@ async fn need_scenario(
     if sent.is_none() {
         *sent = Some(w.note(wallet.app_id(), "receipt").0);
     }
-    wallet.receive(None).await?;
-    wallet.receive(None).await?;
+    wallet.receive_known(None).await?;
+    wallet.receive_known(None).await?;
     Ok(())
 }
 
@@ -876,7 +876,7 @@ async fn epoch_scenario(
             }
             Err(error) => return Err(error),
         };
-    app.receive(None).await?;
+    app.receive_known(None).await?;
     let held = app.read_record(&inbox()).await?;
     if held.is_some_and(|r| ids(r.content.value()) == vec!["a"]) {
         return Ok(());
@@ -993,18 +993,18 @@ async fn test_identity_lookup_reports_each_source_and_its_time() {
         .await;
     let bob = p.bob.identity().public();
     let start = p.clock.now_ms();
-    let lookup = wallet.begin_identity_lookup(&bob, false).await.unwrap();
-    let answer = lookup.dispatch.unwrap().await;
-    assert!(answer.read());
-    assert!(!answer.learned_nothing());
-    assert!(answer.confirms(&lookup.identity.doc));
-    let mut different = lookup.identity.doc.body().clone();
+    let lookup = homeserver_half(&mut wallet, &bob, false).await;
+    let answer = dispatch_half(&lookup).await;
+    assert!(said(&answer).read());
+    assert!(!said(&answer).learned_nothing());
+    assert!(said(&answer).confirms(&copy_of(&lookup).doc));
+    let mut different = copy_of(&lookup).doc.body().clone();
     different.policy.connect_requests.push = !different.policy.connect_requests.push;
     let different = IdentityDoc::sign(p.bob.identity().key(), different).unwrap();
-    assert_eq!(different.version(), lookup.identity.doc.version());
-    assert!(!answer.confirms(&different));
-    let found = wallet.finish_identity_lookup(answer).await.unwrap();
-    assert_eq!(found.doc.signed(), lookup.identity.doc.signed());
+    assert_eq!(different.version(), copy_of(&lookup).doc.version());
+    assert!(!said(&answer).confirms(&different));
+    let found = take_answer(&mut wallet, answer).await;
+    assert_eq!(found.doc.signed(), copy_of(&lookup).doc.signed());
     assert_eq!(found.homeserver, HomeserverCopy::Read);
     assert_eq!(found.dispatch_copy, DispatchCopy::Read);
     assert_eq!(found.read_at_ms, Some(start));
@@ -1116,8 +1116,8 @@ async fn test_identity_lookup_dispatch_alone_marks_no_message_unreached() {
     p.clock.advance_ms(11 * MINUTE);
     p.alice.homeserver().set_down(true);
     let lookup = wallet.recipient_lookup(&bob).await.unwrap().unwrap();
-    let copy = lookup.read().await;
-    let _held = wallet.take_recipient(copy).await.unwrap();
+    let answer = lookup.ask().await;
+    let _held = wallet.take_recipient(answer).await.unwrap();
     let found = wallet.identity_of(&bob, false).await.unwrap();
     assert_eq!(found.dispatch_copy, DispatchCopy::Read);
     p.bob.dispatch().fail_next(Fault::Error {
@@ -1156,14 +1156,14 @@ async fn test_identity_lookup_directory_version_needs_its_own_read() {
     let newer = IdentityDoc::sign(p.bob.identity().key(), body).unwrap();
     p.bob.dispatch().deliver_identity(&newer).unwrap();
     wallet.directory_of(&bob, None).await.unwrap();
-    let lookup = wallet.begin_identity_lookup(&bob, false).await.unwrap();
-    assert_eq!(lookup.identity.doc.version(), newer.version());
-    assert!(lookup.identity.read_at_ms.is_none());
-    assert!(lookup.identity.homeserver_read_ms.is_none());
-    assert!(lookup.identity.dispatch_read_ms.is_none());
-    assert_eq!(lookup.identity.fresh_until_ms(), 0);
-    let answer = lookup.dispatch.unwrap().await;
-    let current = wallet.finish_identity_lookup(answer).await.unwrap();
+    let lookup = homeserver_half(&mut wallet, &bob, false).await;
+    assert_eq!(copy_of(&lookup).doc.version(), newer.version());
+    assert!(copy_of(&lookup).read_at_ms.is_none());
+    assert!(copy_of(&lookup).homeserver_read_ms.is_none());
+    assert!(copy_of(&lookup).dispatch_read_ms.is_none());
+    assert_eq!(copy_of(&lookup).fresh_until_ms(), 0);
+    let answer = dispatch_half(&lookup).await;
+    let current = take_answer(&mut wallet, answer).await;
     assert_eq!(current.dispatch_read_ms, Some(p.clock.now_ms()));
     assert_eq!(
         current.may_act(p.clock.now_ms(), Initiator::Automatic, 0),
@@ -1219,17 +1219,17 @@ async fn test_peer_lookup_reports_successor_service_observation_after_a_move() {
         let moved = IdentityDoc::sign(p.bob.identity().key(), body).unwrap();
         next.deliver_identity(&moved).unwrap();
         p.clock.advance_ms(4 * MINUTE);
-        let lookup = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-        let dispatch = lookup.dispatch.unwrap().await;
-        assert!(dispatch.read());
-        assert!(!dispatch.confirms(&lookup.identity.doc));
-        assert!(dispatch.confirms(&moved));
+        let lookup = homeserver_half(&mut wallet, &bob, true).await;
+        let dispatch = dispatch_half(&lookup).await;
+        assert!(said(&dispatch).read());
+        assert!(!said(&dispatch).confirms(&copy_of(&lookup).doc));
+        assert!(said(&dispatch).confirms(&moved));
         p.bob.homeserver().publish(&moved).unwrap();
         if homeserver_before_finish {
             let routed = wallet.peer_identity(&bob, true).await.unwrap();
             assert_eq!(routed.version(), moved.version());
         }
-        let first = wallet.finish_identity_lookup(dispatch).await.unwrap();
+        let first = take_answer(&mut wallet, dispatch).await;
         assert_eq!(first.doc.version(), moved.version());
         assert_eq!(
             first.homeserver_read_ms,
@@ -1242,11 +1242,11 @@ async fn test_peer_lookup_reports_successor_service_observation_after_a_move() {
         // Ordinary routing refreshes an expired document from the Homeserver.
         let routed = wallet.peer_identity(&bob, false).await.unwrap();
         assert_eq!(routed.version(), moved.version());
-        let lookup = wallet.begin_identity_lookup(&bob, false).await.unwrap();
-        assert_eq!(lookup.identity.homeserver_read_ms, Some(p.clock.now_ms()));
-        assert_eq!(lookup.identity.dispatch_read_ms, Some(service_time));
+        let lookup = homeserver_half(&mut wallet, &bob, false).await;
+        assert_eq!(copy_of(&lookup).homeserver_read_ms, Some(p.clock.now_ms()));
+        assert_eq!(copy_of(&lookup).dispatch_read_ms, Some(service_time));
         assert!(
-            lookup.dispatch.is_some(),
+            lookup.ask.is_some(),
             "the successor's public observation is ten minutes old; it needs a new Dispatch lookup"
         );
     }
@@ -1289,14 +1289,14 @@ async fn test_identity_lookup_freeze_retains_the_first_source() {
     .unwrap();
     p.bob.dispatch().freeze(&freeze).unwrap();
     let first = p.clock.now_ms();
-    let lookup = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let answer = lookup.dispatch.unwrap().await;
-    assert!(!answer.read());
+    let lookup = homeserver_half(&mut wallet, &bob, true).await;
+    let answer = dispatch_half(&lookup).await;
+    assert!(!said(&answer).read());
     // The lookup failed at the next service, after the first gave a verified copy and its
     // freeze: it learned something.
-    assert!(!answer.learned_nothing());
-    assert!(!answer.confirms(&newer));
-    let unavailable = wallet.finish_identity_lookup(answer).await.unwrap();
+    assert!(!said(&answer).learned_nothing());
+    assert!(!said(&answer).confirms(&newer));
+    let unavailable = take_answer(&mut wallet, answer).await;
     assert_eq!(unavailable.dispatch_copy, DispatchCopy::Unavailable);
     assert_eq!(unavailable.doc.version(), newer.version());
     assert_eq!(unavailable.read_at_ms, Some(first));
@@ -1307,23 +1307,23 @@ async fn test_identity_lookup_freeze_retains_the_first_source() {
     next.lock().clock = Arc::new(crate::clock::TestClock::new(staged_time));
     p.clock.advance_ms(4 * MINUTE);
     let predecessor_time = p.clock.now_ms();
-    let lookup = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let answer = lookup.dispatch.unwrap().await;
-    assert!(answer.read());
-    assert!(!answer.confirms(&newer));
-    let staged = wallet.finish_identity_lookup(answer).await.unwrap();
+    let lookup = homeserver_half(&mut wallet, &bob, true).await;
+    let answer = dispatch_half(&lookup).await;
+    assert!(said(&answer).read());
+    assert!(!said(&answer).confirms(&newer));
+    let staged = take_answer(&mut wallet, answer).await;
     assert_eq!(staged.dispatch_copy, DispatchCopy::Read);
     assert_eq!(staged.read_at_ms, Some(predecessor_time));
     assert_eq!(staged.dispatch_read_ms, Some(predecessor_time));
     assert_eq!(staged.dispatch_lookup_ms, staged_time);
     assert_eq!(staged.fresh_until_ms(), staged_time + DOC_CACHE_MS);
     next.lock().clock = Arc::new(crate::clock::TestClock::new(first + 20 * MINUTE));
-    let lookup = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let answer = lookup.dispatch.unwrap().await;
-    assert!(!answer.read());
-    assert!(!answer.learned_nothing());
-    assert!(!answer.confirms(&newer));
-    let refused = wallet.finish_identity_lookup(answer).await.unwrap();
+    let lookup = homeserver_half(&mut wallet, &bob, true).await;
+    let answer = dispatch_half(&lookup).await;
+    assert!(!said(&answer).read());
+    assert!(!said(&answer).learned_nothing());
+    assert!(!said(&answer).confirms(&newer));
+    let refused = take_answer(&mut wallet, answer).await;
     assert_eq!(refused.dispatch_copy, DispatchCopy::Stale);
     assert_eq!(refused.dispatch_read_ms, Some(predecessor_time));
     assert_eq!(
@@ -1357,12 +1357,12 @@ async fn test_identity_lookup_freeze_retains_the_first_source() {
     )
     .unwrap();
     next.freeze(&frozen_again).unwrap();
-    let lookup = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let answer = lookup.dispatch.unwrap().await;
-    assert!(!answer.read());
-    assert!(!answer.confirms(&newer));
-    assert!(!answer.confirms(&moved));
-    let refused = wallet.finish_identity_lookup(answer).await.unwrap();
+    let lookup = homeserver_half(&mut wallet, &bob, true).await;
+    let answer = dispatch_half(&lookup).await;
+    assert!(!said(&answer).read());
+    assert!(!said(&answer).confirms(&newer));
+    assert!(!said(&answer).confirms(&moved));
+    let refused = take_answer(&mut wallet, answer).await;
     assert_eq!(refused.dispatch_copy, DispatchCopy::Unavailable);
     assert_eq!(refused.doc.signed(), moved.signed());
 }
@@ -1433,12 +1433,12 @@ async fn test_identity_lookup_older_dispatch_copy_asks_to_look_up_again() {
     p.alice.homeserver().publish(&newer).unwrap();
     let bob = p.bob.identity().public();
     let start = p.clock.now_ms();
-    let lookup = wallet.begin_identity_lookup(&bob, false).await.unwrap();
-    let answer = lookup.dispatch.unwrap().await;
-    assert!(answer.read());
-    assert!(answer.confirms(&older));
-    assert!(!answer.confirms(&newer));
-    let found = wallet.finish_identity_lookup(answer).await.unwrap();
+    let lookup = homeserver_half(&mut wallet, &bob, false).await;
+    let answer = dispatch_half(&lookup).await;
+    assert!(said(&answer).read());
+    assert!(said(&answer).confirms(&older));
+    assert!(!said(&answer).confirms(&newer));
+    let found = take_answer(&mut wallet, answer).await;
     assert_eq!(found.doc.version(), newer.version());
     assert_eq!(found.read_at_ms, Some(start));
     // Twenty minutes on, only the Dispatch answers, with the older copy.
@@ -1473,16 +1473,16 @@ async fn test_identity_lookup_split_earlier_answer_of_the_same_copy_keeps_the_la
         .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
         .await;
     let bob = p.bob.identity().public();
-    let first = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let earlier = first.dispatch.unwrap().await;
-    assert!(earlier.read());
+    let first = homeserver_half(&mut wallet, &bob, true).await;
+    let earlier = dispatch_half(&first).await;
+    assert!(said(&earlier).read());
     p.clock.advance_ms(11 * MINUTE);
-    let second = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let later = second.dispatch.unwrap().await;
-    assert!(later.read());
-    let later_ms = later.read_ms();
-    wallet.finish_identity_lookup(later).await.unwrap();
-    let found = wallet.finish_identity_lookup(earlier).await.unwrap();
+    let second = homeserver_half(&mut wallet, &bob, true).await;
+    let later = dispatch_half(&second).await;
+    assert!(said(&later).read());
+    let later_ms = said(&later).read_ms();
+    take_answer(&mut wallet, later).await;
+    let found = take_answer(&mut wallet, earlier).await;
     let now = p.clock.now_ms();
     assert_eq!(found.read_at_ms, Some(later_ms));
     assert_eq!(found.dispatch_read_ms, Some(later_ms));
@@ -1540,8 +1540,8 @@ async fn test_identity_lookup_split_waits_a_grace_then_takes_the_answer() {
     let newer = IdentityDoc::sign(p.bob.identity().key(), body).unwrap();
     p.bob.dispatch().deliver_identity(&newer).unwrap();
     let bob = p.bob.identity().public();
-    let lookup = wallet.begin_identity_lookup(&bob, false).await.unwrap();
-    let begun = lookup.identity.clone();
+    let lookup = homeserver_half(&mut wallet, &bob, false).await;
+    let begun = copy_of(&lookup).clone();
     assert_eq!(begun.homeserver, HomeserverCopy::Read);
     assert_eq!(begun.dispatch_copy, DispatchCopy::Pending);
     assert!(begun.doc.version() < newer.version());
@@ -1561,10 +1561,10 @@ async fn test_identity_lookup_split_waits_a_grace_then_takes_the_answer() {
         MayAct::WaitForLookup
     );
     // The answer arrives before the action takes effect: still used.
-    let answer = lookup.dispatch.unwrap().await;
-    assert!(answer.read());
-    assert_eq!(answer.identity(), bob);
-    let found = wallet.finish_identity_lookup(answer).await.unwrap();
+    let answer = dispatch_half(&lookup).await;
+    assert!(said(&answer).read());
+    assert_eq!(said(&answer).identity(), bob);
+    let found = take_answer(&mut wallet, answer).await;
     assert_eq!(found.dispatch_copy, DispatchCopy::Read);
     assert_eq!(found.doc.version(), newer.version());
     assert_eq!(
@@ -1572,9 +1572,9 @@ async fn test_identity_lookup_split_waits_a_grace_then_takes_the_answer() {
         MayAct::Now
     );
     // Fresh now: the next lookup runs nothing.
-    let again = wallet.begin_identity_lookup(&bob, false).await.unwrap();
-    assert!(again.dispatch.is_none());
-    assert_eq!(again.identity.homeserver, HomeserverCopy::Held);
+    let again = homeserver_half(&mut wallet, &bob, false).await;
+    assert!(again.ask.is_none());
+    assert_eq!(copy_of(&again).homeserver, HomeserverCopy::Held);
 }
 
 #[tokio::test]
@@ -1593,14 +1593,14 @@ async fn test_identity_lookup_split_answer_held_past_ten_minutes_is_stale() {
         .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
         .await;
     let bob = p.bob.identity().public();
-    let lookup = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let answer = lookup.dispatch.unwrap().await;
+    let lookup = homeserver_half(&mut wallet, &bob, true).await;
+    let answer = dispatch_half(&lookup).await;
     let read_ms = p.clock.now_ms();
-    assert!(answer.read());
-    assert_eq!(answer.read_ms(), read_ms);
+    assert!(said(&answer).read());
+    assert_eq!(said(&answer).read_ms(), read_ms);
     // The answer is held past the 10 minutes before it is finished.
     p.clock.advance_ms(11 * MINUTE);
-    let found = wallet.finish_identity_lookup(answer).await.unwrap();
+    let found = take_answer(&mut wallet, answer).await;
     let now = p.clock.now_ms();
     assert_eq!(found.dispatch_copy, DispatchCopy::Read);
     assert_eq!(found.dispatch_lookup_ms, read_ms);
@@ -1615,9 +1615,9 @@ async fn test_identity_lookup_split_answer_held_past_ten_minutes_is_stale() {
         MayAct::LookUpAgain
     );
     // The next lookup reads the Dispatch again.
-    let again = wallet.begin_identity_lookup(&bob, false).await.unwrap();
-    assert!(again.dispatch.is_some());
-    assert_eq!(again.identity.homeserver, HomeserverCopy::Read);
+    let again = homeserver_half(&mut wallet, &bob, false).await;
+    assert!(again.ask.is_some());
+    assert_eq!(copy_of(&again).homeserver, HomeserverCopy::Read);
 }
 
 #[tokio::test]
@@ -1636,14 +1636,14 @@ async fn test_identity_lookup_split_failed_dispatch_needs_the_user() {
         .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
         .await;
     let bob = p.bob.identity().public();
-    let lookup = wallet.begin_identity_lookup(&bob, true).await.unwrap();
+    let lookup = homeserver_half(&mut wallet, &bob, true).await;
     p.router.remove(BOB_ORIGIN);
-    let answer = lookup.dispatch.unwrap().await;
-    assert!(!answer.read());
+    let answer = dispatch_half(&lookup).await;
+    assert!(!said(&answer).read());
     // The Dispatch couldn't be reached: nothing was learned from it.
-    assert!(answer.learned_nothing());
-    assert!(!answer.confirms(&lookup.identity.doc));
-    let found = wallet.finish_identity_lookup(answer).await.unwrap();
+    assert!(said(&answer).learned_nothing());
+    assert!(!said(&answer).confirms(&copy_of(&lookup).doc));
+    let found = take_answer(&mut wallet, answer).await;
     let now = p.clock.now_ms();
     assert_eq!(found.dispatch_copy, DispatchCopy::Unavailable);
     assert_eq!(
@@ -1674,9 +1674,9 @@ async fn test_identity_lookup_split_older_answer_keeps_a_later_failure() {
         .await;
     let bob = p.bob.identity().public();
     // A first lookup's answer, read but not yet finished.
-    let first = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let older = first.dispatch.unwrap().await;
-    assert!(older.read());
+    let first = homeserver_half(&mut wallet, &bob, true).await;
+    let older = dispatch_half(&first).await;
+    assert!(said(&older).read());
     // The Homeserver then publishes a newer version, and the Dispatch goes offline.
     p.clock.advance_ms(1_000);
     let mut body = p.bob.body();
@@ -1684,11 +1684,11 @@ async fn test_identity_lookup_split_older_answer_keeps_a_later_failure() {
     let newer = IdentityDoc::sign(p.bob.identity().key(), body).unwrap();
     p.alice.homeserver().publish(&newer).unwrap();
     p.router.remove(BOB_ORIGIN);
-    let second = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let failed = second.dispatch.unwrap().await;
-    assert!(!failed.read());
-    let failed_ms = failed.read_ms();
-    let found = wallet.finish_identity_lookup(failed).await.unwrap();
+    let second = homeserver_half(&mut wallet, &bob, true).await;
+    let failed = dispatch_half(&second).await;
+    assert!(!said(&failed).read());
+    let failed_ms = said(&failed).read_ms();
+    let found = take_answer(&mut wallet, failed).await;
     assert_eq!(found.doc.version(), newer.version());
     assert_eq!(
         found.may_act(p.clock.now_ms(), Initiator::Automatic, GRACE),
@@ -1696,7 +1696,7 @@ async fn test_identity_lookup_split_older_answer_keeps_a_later_failure() {
     );
     // The older answer, finished later, doesn't confirm the newer version.
     p.clock.advance_ms(MINUTE);
-    let found = wallet.finish_identity_lookup(older).await.unwrap();
+    let found = take_answer(&mut wallet, older).await;
     let now = p.clock.now_ms();
     assert_eq!(found.doc.version(), newer.version());
     assert_eq!(found.dispatch_copy, DispatchCopy::Unavailable);
@@ -1726,19 +1726,19 @@ async fn older_answer_after_newer_failure(second_at: impl Fn(u64) -> u64) {
         .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
         .await;
     let bob = p.bob.identity().public();
-    let first = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let older = first.dispatch.unwrap().await;
-    assert!(older.read());
-    p.clock.set_ms(second_at(older.read_ms()));
+    let first = homeserver_half(&mut wallet, &bob, true).await;
+    let older = dispatch_half(&first).await;
+    assert!(said(&older).read());
+    p.clock.set_ms(second_at(said(&older).read_ms()));
     p.router.remove(BOB_ORIGIN);
-    let second = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let failed = second.dispatch.unwrap().await;
-    assert!(!failed.read());
-    assert!(failed.read_ms() <= older.read_ms());
-    let failed_ms = failed.read_ms();
-    let found = wallet.finish_identity_lookup(failed).await.unwrap();
+    let second = homeserver_half(&mut wallet, &bob, true).await;
+    let failed = dispatch_half(&second).await;
+    assert!(!said(&failed).read());
+    assert!(said(&failed).read_ms() <= said(&older).read_ms());
+    let failed_ms = said(&failed).read_ms();
+    let found = take_answer(&mut wallet, failed).await;
     assert_eq!(found.dispatch_copy, DispatchCopy::Unavailable);
-    let found = wallet.finish_identity_lookup(older).await.unwrap();
+    let found = take_answer(&mut wallet, older).await;
     let now = p.clock.now_ms();
     assert_eq!(found.dispatch_copy, DispatchCopy::Unavailable);
     assert_eq!(found.dispatch_lookup_ms, failed_ms);
@@ -1779,9 +1779,9 @@ async fn test_identity_lookup_split_order_holds_across_a_reload() {
         )
         .await;
     let bob = p.bob.identity().public();
-    let first = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let older = first.dispatch.unwrap().await;
-    assert!(older.read());
+    let first = homeserver_half(&mut wallet, &bob, true).await;
+    let older = dispatch_half(&first).await;
+    assert!(said(&older).read());
     // The app is loaded again from its store, and looks up again in the same millisecond.
     let app_id = wallet.app_id();
     drop(wallet);
@@ -1791,11 +1791,11 @@ async fn test_identity_lookup_split_order_holds_across_a_reload() {
     );
     let mut wallet = App::load(env, protocol, config(), app_id).await.unwrap();
     p.router.remove(BOB_ORIGIN);
-    let second = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    let failed = second.dispatch.unwrap().await;
-    assert!(!failed.read());
-    wallet.finish_identity_lookup(failed).await.unwrap();
-    let found = wallet.finish_identity_lookup(older).await.unwrap();
+    let second = homeserver_half(&mut wallet, &bob, true).await;
+    let failed = dispatch_half(&second).await;
+    assert!(!said(&failed).read());
+    take_answer(&mut wallet, failed).await;
+    let found = take_answer(&mut wallet, older).await;
     assert_eq!(found.dispatch_copy, DispatchCopy::Unavailable);
     assert_eq!(
         found.may_act(p.clock.now_ms(), Initiator::Automatic, GRACE),

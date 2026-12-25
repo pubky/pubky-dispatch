@@ -86,12 +86,15 @@ impl Named {
     ///
     /// [`Refusal::Erased`] once the account is erased, [`SignerError::NotNamed`] while another
     /// install is the signer, and [`Refusal::RecordsBehind`] while the records are behind its
-    /// own newer version.
+    /// own newer version. A take-over that ended without winning passes, as one in progress
+    /// does: every step refuses both for themselves.
     pub(crate) fn check(state: &SignerState) -> Result<Self> {
         if state.erased {
             return Err(Refusal::Erased.into());
         }
-        if let Some(install) = state.managed_by {
+        if let Some(install) = state.managed_by
+            && !state.ended_take_over()
+        {
             return Err(SignerError::NotNamed { install });
         }
         if let Some(version) = state.records_behind {

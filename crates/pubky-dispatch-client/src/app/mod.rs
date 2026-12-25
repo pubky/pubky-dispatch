@@ -54,6 +54,7 @@ mod own_record;
 mod parked;
 mod pause;
 mod peek;
+mod peer;
 mod protocol;
 mod protocols;
 mod provider;
@@ -73,6 +74,7 @@ mod writer_certs;
 
 mod admission;
 mod batch;
+mod calls;
 mod claims;
 mod context;
 mod directory;
@@ -83,6 +85,7 @@ mod send;
 #[cfg(test)]
 mod tests;
 
+pub use calls::{WaitingCall, WaitingCalls};
 pub use chain::{HELD_MARKS, STUBS_KEPT_FOR_MS};
 pub use display::{DisplayRead, DisplayReceipt};
 pub use error::{Alarm, AppError, KeptAhead, Refusal, WontDeliver};
@@ -101,6 +104,9 @@ pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordEx
 pub use parked::{ParkedMessage, ParkedSummary};
 pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
+pub use peer::{
+    FileRead, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, drive_peers,
+};
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
     FeedPosition, LOCAL_WRITE_OVERHEAD_BYTES, LocalWrite, MAX_CLAIM_READS, MAX_LOSS_REPLY_PEERS,
@@ -145,8 +151,8 @@ pub use claims::{
 };
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{
-    DispatchAnswer, DispatchCopy, DispatchLookup, HomeserverCopy, IdentityLookup, Initiator,
-    LookedUpRecipient, MayAct, PEER_DELIVERY_MS, PeerIdentity, RecipientCopy, RecipientLookup,
+    DispatchAnswer, DispatchCopy, HomeserverCopy, IdentityLookup, Initiator, LookedUpRecipient,
+    MayAct, PEER_DELIVERY_MS, PeerIdentity,
 };
 pub use records::{
     Collection, CollectionListed, CurrentCollection, FlaggedWrite, KeptOp, KeptReason,
@@ -162,6 +168,7 @@ pub use send::{
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
@@ -262,16 +269,31 @@ pub const DEFAULT_CALL_BUDGET_MS: u64 = 20_000;
 /// The time budget of one bounded call ([`AppConfig::call_budget_ms`]): when it began, by
 /// the app's clock. Passed down to the loops of the call, so a call made inside another
 /// keeps its own and a dropped call leaves nothing behind.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct CallBudget {
     began_ms: u64,
     budget_ms: u64,
+    /// The calls one of which spends the budget by waiting: of a read alone
+    /// ([`App::receive_until_called`]).
+    calls: Option<WaitingCalls>,
+    /// Whether one did, so that something was left for it.
+    gave_way: AtomicBool,
 }
 
 impl CallBudget {
-    /// Whether the call has spent its budget at `now_ms`: it starts no further request.
+    /// Whether the call has spent its budget at `now_ms`: it starts no further request. Asked
+    /// only with something left to do.
     pub(crate) fn spent(&self, now_ms: u64) -> bool {
+        if self.calls.as_ref().is_some_and(WaitingCalls::any) {
+            self.gave_way.store(true, Ordering::Relaxed);
+            return true;
+        }
         now_ms.saturating_sub(self.began_ms) >= self.budget_ms
+    }
+
+    /// Whether the call left something because another one waited.
+    pub(crate) fn gave_way(&self) -> bool {
+        self.gave_way.load(Ordering::Relaxed)
     }
 
     /// Don't count `ms` of the time since the call began.
@@ -433,8 +455,9 @@ impl std::fmt::Debug for DeviceKeys {
 }
 
 /// An app's backup (Dispatch spec 12.4), as the app's own backup scheme stores it, encrypted
-/// under a key the app or its user holds. It holds the signing key: apps should keep it out
-/// of routine backups or encrypt it apart (Dispatch spec 12.4). Its `Debug` shows no key.
+/// under a key the app or its user holds. It holds the signing key, so whoever opens it can act
+/// as the app until the app is revoked: the app keeps the key that opens it apart from it
+/// (Dispatch spec 12.4). Its `Debug` shows no key.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct AppBackup {
     #[serde(deserialize_with = "AppBackup::read_version")]
@@ -866,6 +889,7 @@ pub(crate) struct AppState {
     pub(crate) erasing: Option<provider::ErasingRecord>,
 }
 
+#[derive(Clone)]
 struct ServiceTimeSample {
     local: ClockSample,
     service_ms: u64,
@@ -983,10 +1007,6 @@ pub struct App {
     /// The end of the wait the answer to a recovery upload asked, device clock: no upload of a
     /// provider loss's steps goes before it. In memory only.
     loss_upload_wait: Option<u64>,
-    /// When a failed check 7 last had each sender's `identity.json` read again
-    /// (`feed.rs`, [`SENDER_REREAD_MS`]). Kept in memory only: it bounds the reads, and a
-    /// restart may read once more.
-    sender_rereads: HashMap<[u8; 32], feed::SenderReread>,
     /// When an answer of each recipient's Dispatch that didn't verify last had its
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock. Kept in
     /// memory only: it bounds the reads, and a restart may read once more.
@@ -1004,12 +1024,19 @@ pub struct App {
     /// The identities whose `identity.json` the public call under way couldn't read from their
     /// Homeservers, which it asks no second time ([`App::begin_reads`]).
     failed_reads: directory::FailedReads,
+    /// The requests to other people's servers, and who waits for one (`peer.rs`). In memory
+    /// only.
+    peer_requests: peer::PeerRequests,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
     /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
     /// taken into its report. In memory only.
     held_cursor_read: Option<HeldCursor>,
     last_collection_read: Option<Arc<feed::ReadCoverage>>,
+    /// The answer of the app's own list read ([`App::allow_list`]) whose gap no read has told
+    /// yet ([`App::take_own_lists`]). In memory only: an app loaded again reads the lists
+    /// for the gap.
+    own_lists: Option<admission::OwnLists>,
     /// Which local certificate a checked own directory establishes at one signed service head.
     record_page_reader: Option<records::PageReader>,
     /// The sequence and highest held cursor reported ahead with
@@ -1404,7 +1431,6 @@ impl App {
                 time_fresh_at: None,
                 kept_wait: None,
                 loss_upload_wait: None,
-                sender_rereads: HashMap::new(),
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
@@ -1414,9 +1440,11 @@ impl App {
                 refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
+                peer_requests: peer::PeerRequests::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
+                own_lists: None,
                 record_page_reader: None,
                 held_ahead_told: None,
                 listed_before_items: false,
@@ -1624,7 +1652,6 @@ impl App {
                 time_fresh_at: None,
                 kept_wait: None,
                 loss_upload_wait: None,
-                sender_rereads: HashMap::new(),
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
@@ -1634,9 +1661,11 @@ impl App {
                 refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
+                peer_requests: peer::PeerRequests::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
+                own_lists: None,
                 record_page_reader: None,
                 held_ahead_told: None,
                 listed_before_items: false,
@@ -1659,6 +1688,7 @@ impl App {
             // What an earlier run kept unsigned is that run's: held aside, and told.
             app.hold_earlier_record_edits().await?;
             app.retell_base_unread().await?;
+            app.await_waiting_senders().await?;
             Ok(app)
         })
         .await
@@ -2745,6 +2775,7 @@ impl App {
                             app.events.push(AppEvent::SeenMarksIncomplete { protocol });
                         }
                     }
+                    app.await_waiting_senders().await?;
                     Ok(app)
                 }
                 Restorable::TooLarge(error) => Err(error),
@@ -3635,7 +3666,6 @@ impl App {
                 time_fresh_at: None,
                 kept_wait: None,
                 loss_upload_wait: None,
-                sender_rereads: HashMap::new(),
                 published_check: None,
                 bundle_asked_ms: None,
                 renewal_looked_ms: None,
@@ -3645,9 +3675,11 @@ impl App {
                 refused: HashMap::new(),
                 looked_up: Vec::new(),
                 failed_reads: directory::FailedReads::default(),
+                peer_requests: peer::PeerRequests::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
+                own_lists: None,
                 record_page_reader: None,
                 held_ahead_told: None,
                 listed_before_items: false,
@@ -5473,6 +5505,7 @@ impl App {
         self.state.scope_keys = ScopeKeys::default();
         self.state.parked.clear();
         self.state.held.clear();
+        self.forget_unawaited();
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
         self.events.push(AppEvent::KeysDestroyed);
@@ -5605,6 +5638,8 @@ impl App {
         CallBudget {
             began_ms: self.now(),
             budget_ms: self.config.call_budget_ms,
+            calls: None,
+            gave_way: AtomicBool::new(false),
         }
     }
 
@@ -5703,6 +5738,7 @@ impl App {
                 protocol: protocol.to_owned(),
                 reason: records::cut_reason(reason.into()),
             };
+            self.peer_requests.forget_page();
             let mut tx = self.tx()?;
             tx.put(key::ALARM, &alarm)?;
             self.commit(tx).await?;
@@ -5715,6 +5751,7 @@ impl App {
 
     /// Raise an alarm: keep it, stop, and return it as the error. The first one is kept.
     pub(crate) async fn raise(&mut self, alarm: Alarm) -> AppError {
+        self.peer_requests.forget_page();
         if self.state.alarm.is_none() {
             self.state.alarm = Some(alarm.clone());
             self.alarm_dirty = true;

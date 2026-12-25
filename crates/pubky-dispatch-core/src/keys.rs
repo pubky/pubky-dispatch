@@ -1,5 +1,5 @@
 //! Key types (Dispatch spec 3.1, 3.5, 3.6): the identity key, an app's signing and bundle
-//! keys, receive keys, and scope keys per data epoch.
+//! keys, receive keys, the one-time key of a signer hand-over, and scope keys per data epoch.
 //!
 //! Every secret is zeroized when its holder is dropped, and no `Debug` output shows one.
 //! Where secrets are stored is the caller's choice; Dispatch spec 3.1 says where they belong.
@@ -281,6 +281,49 @@ impl ReceiveKey {
     }
 }
 
+/// The one-time key of a signer hand-over (Dispatch spec 3.1, 12.8): the X25519 key a new
+/// signer makes for one request, names there as `handover_key` (Dispatch wire 3.9), and opens
+/// the hand-over with. It is no key of the app: no backup of the app holds it, and it is
+/// deleted once the hand-over ended.
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
+pub struct HandoverKey {
+    secret: [u8; 32],
+}
+
+impl std::fmt::Debug for HandoverKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HandoverKey(..)")
+    }
+}
+
+impl HandoverKey {
+    /// A fresh key: 32 random bytes, clamped.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Crypto`] if the generator fails.
+    pub fn generate() -> Result<Self> {
+        Ok(Self::from_secret(enc::random_bytes()?))
+    }
+
+    /// The key with these secret bytes, clamped. Sensitive.
+    pub fn from_secret(secret: [u8; 32]) -> Self {
+        Self {
+            secret: clamp(secret),
+        }
+    }
+
+    /// The X25519 public key, for the app request.
+    pub fn public(&self) -> [u8; 32] {
+        x25519_public(&self.secret)
+    }
+
+    /// The secret bytes, to open the hand-over and to keep in the device's storage. Sensitive.
+    pub fn secret(&self) -> &[u8; 32] {
+        &self.secret
+    }
+}
+
 /// One scope key an app holds, for one scope and data epoch (Dispatch spec 3.5). Its `Debug`
 /// names the epoch and scope, never the key.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -369,6 +412,9 @@ mod tests {
         assert!(format!("{identity:?}").starts_with("IdentityKey("));
         let receive = ReceiveKey::from_secret(0, [2; 32]);
         assert!(!format!("{receive:?}").contains(&b64(&receive.secret())));
+        let handover = HandoverKey::from_secret([2; 32]);
+        assert_eq!(handover.public(), receive.public);
+        assert_eq!(format!("{handover:?}"), "HandoverKey(..)");
         let scope = ScopeKey {
             data_epoch: 1,
             scope: "s".into(),

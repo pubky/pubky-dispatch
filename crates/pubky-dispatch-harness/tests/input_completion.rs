@@ -126,7 +126,7 @@ async fn join(
     ))
     .await
     .unwrap();
-    Box::pin(app.receive(None)).await.unwrap();
+    Box::pin(app.receive_and_look_up(None)).await.unwrap();
     app
 }
 
@@ -164,7 +164,7 @@ async fn flow(world: &World) -> Vec<u8> {
         ))
         .await
         .unwrap();
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     protocol.mode.store(2, Ordering::SeqCst);
     let (current, _) = sender
         .send(OutgoingMessage::new(
@@ -177,7 +177,7 @@ async fn flow(world: &World) -> Vec<u8> {
         ))
         .await
         .unwrap();
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert_eq!(
         wallet.protocol_get("notes", b"completed").await.unwrap(),
         Some(vec![1]),
@@ -195,14 +195,14 @@ async fn flow(world: &World) -> Vec<u8> {
     .await
     .unwrap();
     sender.resend(&current).await.unwrap();
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert_eq!(
         wallet.protocol_get("notes", b"completed").await.unwrap(),
         Some(vec![2]),
         "consumed message is delivered after reload"
     );
     sender.resend(&prior).await.unwrap();
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert_eq!(
         wallet.protocol_get("notes", b"completed").await.unwrap(),
         Some(vec![3]),
@@ -217,11 +217,11 @@ async fn flow(world: &World) -> Vec<u8> {
         ))
         .await
         .unwrap();
-    wallet.receive(None).await.unwrap();
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert_eq!(wallet.parked_entries().await.unwrap().len(), 1);
     protocol.mode.store(2, Ordering::SeqCst);
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     assert_eq!(
         wallet.protocol_get("notes", b"completed").await.unwrap(),
         Some(vec![4]),
@@ -232,7 +232,7 @@ async fn flow(world: &World) -> Vec<u8> {
         "stored input is retired"
     );
     sender.resend(&stored).await.unwrap();
-    wallet.receive(None).await.unwrap();
+    wallet.receive_and_look_up(None).await.unwrap();
     let result = wallet
         .protocol_get("notes", b"completed")
         .await
@@ -310,9 +310,9 @@ async fn duplicate_flow(world: &World) -> Vec<u8> {
             ))
             .await
             .unwrap();
-        wallet.receive(None).await.unwrap();
+        wallet.receive_and_look_up(None).await.unwrap();
         sender.resend(&message).await.unwrap();
-        wallet.receive(None).await.unwrap();
+        wallet.receive_and_look_up(None).await.unwrap();
         let stored = wallet.parked_entries().await.unwrap();
         assert_eq!(
             stored.len(),
@@ -361,14 +361,14 @@ async fn duplicate_flow(world: &World) -> Vec<u8> {
             ))
             .await
             .unwrap();
-        wallet.receive(None).await.unwrap();
+        wallet.receive_and_look_up(None).await.unwrap();
         assert_eq!(
             wallet.parked_entries().await.unwrap(),
             stored,
             "unrelated sender completes while earlier cleanup remains refused"
         );
         sender.resend(&message).await.unwrap();
-        wallet.receive(None).await.unwrap();
+        wallet.receive_and_look_up(None).await.unwrap();
         assert!(
             wallet.parked_entries().await.unwrap().is_empty(),
             "completed message retires both prior copies"

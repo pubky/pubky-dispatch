@@ -156,7 +156,7 @@ impl Inputs {
         let mut app = App::join(self.pair.env(), self.set(), World::config(), request)
             .await
             .unwrap();
-        app.receive(None).await.unwrap();
+        app.receive_and_look_up(None).await.unwrap();
         app
     }
     async fn load(&self, id: [u8; 16]) -> App {
@@ -739,7 +739,7 @@ async fn test_protocol_inputs_completion_retires_released_copy_for_its_owner() {
         .w
         .dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     let backup = app.backup_layered().await.unwrap();
     let mut app = App::restore(
         inputs.pair.w.env_on(Arc::new(MemoryStore::new())),
@@ -815,7 +815,7 @@ async fn test_protocol_inputs_ordinary_loss_completes_only_the_applied_owner() {
         .w
         .dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     app.ready_local().await.unwrap();
     assert!(app.state.pending_effect.is_some());
     let me = app.app_id();
@@ -849,7 +849,7 @@ async fn test_protocol_inputs_ordinary_loss_completes_only_the_applied_owner() {
         2,
         None,
     );
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     drop(app);
     let mut app = App::load(
         router.env(&inputs.pair.w, inputs.pair.store.clone()),

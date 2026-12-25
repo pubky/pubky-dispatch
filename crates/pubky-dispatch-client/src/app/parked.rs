@@ -209,8 +209,9 @@ impl App {
     /// or until the bounds on stored entries do, and nothing more: use the answer only to put
     /// something off, never as word from that identity.
     ///
-    /// **What `false` leaves open.** A message no read has reached yet isn't known here, and
-    /// one the app can't open is passed, not kept back ([`AppEvent::Unopenable`]).
+    /// **What `false` leaves open.** A message no read has reached yet isn't known here, as
+    /// after a read that says [`super::ReceiveReport::more`], and one the app can't open is
+    /// passed, not kept back ([`AppEvent::Unopenable`]).
     ///
     /// # Errors
     ///
@@ -387,6 +388,7 @@ impl App {
                 self.state.parked.remove(gone);
                 self.state.stored_retries.remove(gone);
             }
+            self.forget_unawaited();
             Ok(u64::try_from(going.len()).unwrap_or(u64::MAX))
         })
         .await

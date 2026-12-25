@@ -24,6 +24,13 @@ pub enum SignerFfiError {
         /// Which key failure (Dispatch spec 3.1).
         kind: KeyFailure,
     },
+    /// A take-over's one-time key or the host's vault of it failed: `Missing` for an empty
+    /// vault, `Mismatch` for a key the hand-over kept isn't sealed to (Dispatch wire 3.12).
+    #[error("hand-over key: {kind:?}")]
+    HandOverKey {
+        /// Which key failure (Dispatch spec 3.1).
+        kind: KeyFailure,
+    },
     /// The built-in store's encryption key or its vault failed (Dispatch spec 3.1).
     #[error("store key: {kind:?}")]
     StoreKey {
@@ -218,8 +225,7 @@ pub enum TakeOverError {
     /// identity's (Dispatch spec 3.1): `Missing` for an empty vault, `Malformed` for keys
     /// that aren't 64 bytes, `Mismatch` for keys that aren't the certificate's app's, its
     /// signing key and its bundle key, and `Vault` for a vault that failed. Nothing was sent,
-    /// and the store's records weren't taken. A take-over resumed has no certificate to
-    /// compare: keys of another app answer `Failed` with `InvalidData` there.
+    /// and the store's records weren't taken. A take-over resumed doesn't read them.
     #[error("app keys: {kind:?}")]
     AppKeys {
         /// Which key failure (Dispatch spec 3.1).
@@ -245,19 +251,19 @@ impl From<SignerFfiError> for TakeOverError {
     }
 }
 
-/// The identity key's failures (the signer's `KeyError`, Dispatch spec 3.1). What to do for
+/// A key's failures: the identity key's (the signer's `KeyError`, Dispatch spec 3.1), and those
+/// of the other keys the host's vaults hold. What to do for
 /// each: [signer host guide, 2.2 The key vault](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#22-the-key-vault).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
 pub enum KeyFailure {
-    /// The vault holds no identity secret (Dispatch spec 3.1).
+    /// The vault holds no secret (Dispatch spec 3.1).
     Missing,
-    /// The vault already holds an identity secret, so a new one isn't stored over it (Dispatch
-    /// spec 3.1).
+    /// The vault already holds a secret, so a new one isn't stored over it (Dispatch spec 3.1).
     Occupied,
-    /// The secret isn't the identity's: its public key isn't the one expected (Dispatch spec
-    /// 3.1).
+    /// The secret isn't the one asked for: its public key isn't the one expected (Dispatch
+    /// spec 3.1).
     Mismatch,
-    /// A secret that isn't 32 bytes (Dispatch spec 3.1).
+    /// A secret of the wrong length (Dispatch spec 3.1).
     Malformed,
     /// The secure random generator failed (Dispatch spec 3.1).
     Crypto,
@@ -267,19 +273,24 @@ pub enum KeyFailure {
     Unknown,
 }
 
-impl From<KeyError> for SignerFfiError {
+impl From<KeyError> for KeyFailure {
     fn from(error: KeyError) -> Self {
         // Only the class crosses: a vault's or a crypto library's text stays in Rust.
-        let kind = match error {
-            KeyError::Missing => KeyFailure::Missing,
-            KeyError::Occupied => KeyFailure::Occupied,
-            KeyError::Mismatch => KeyFailure::Mismatch,
-            KeyError::Malformed => KeyFailure::Malformed,
-            KeyError::Crypto(_) => KeyFailure::Crypto,
-            KeyError::Vault(_) => KeyFailure::Vault,
-            _ => KeyFailure::Unknown,
-        };
-        Self::Key { kind }
+        match error {
+            KeyError::Missing => Self::Missing,
+            KeyError::Occupied => Self::Occupied,
+            KeyError::Mismatch => Self::Mismatch,
+            KeyError::Malformed => Self::Malformed,
+            KeyError::Crypto(_) => Self::Crypto,
+            KeyError::Vault(_) => Self::Vault,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl From<KeyError> for SignerFfiError {
+    fn from(error: KeyError) -> Self {
+        Self::Key { kind: error.into() }
     }
 }
 
@@ -489,9 +500,12 @@ failure_kinds! {
         /// What to do: [signer host guide, 2.11 Erasure](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#211-erasure).
         ErasureUnconfirmed { .. },
         /// This install is taking the identity over: it signs nothing but its first delivery
-        /// until that has won (Dispatch wire 3.12). What to do: [signer host guide, 2.12
-        /// Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
+        /// until that has won, and only `resume_take_over` goes on with it, once this signer is
+        /// shut down (Dispatch wire 3.12). What to do: [signer host guide, 2.12 Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
         TakingOver,
+        /// The app request shown for a hand-over names no `handover_key` to seal it to (Dispatch
+        /// wire 3.9, 3.12). What to do: [signer host guide, 2.12 Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
+        NoHandOverAsked,
         /// The target of a hand-over isn't current at the Dispatch with the certificate the
         /// newest `identity.json` lists for it (Dispatch wire 3.12, 7.4.17). What to do: [signer
         /// host guide, 2.12 Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
@@ -505,7 +519,8 @@ failure_kinds! {
         /// 3.12). What to do: [signer host guide, 2.12 Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
         ClosingOwed,
         /// The Dispatch's copy of `identity.json` isn't the version handed over, or the
-        /// Homeserver's is newer or another at its version (Dispatch wire 3.12). What to do:
+        /// Homeserver's is newer or another at its version, or it isn't past what a take-over
+        /// kept here signed (Dispatch wire 3.12). What to do:
         /// [signer host guide, 2.12 Hand-over and take-over](https://github.com/pubky/pubky-dispatch/blob/main/docs/signer-host-guide.md#212-hand-over-to-another-signer-install-and-take-over).
         StaleHandOver,
         /// The Dispatch holds a newer version naming `install`, but the proof that it holds the
@@ -1144,6 +1159,7 @@ impl From<SignerError> for SignerFfiError {
     fn from(error: SignerError) -> Self {
         match error {
             SignerError::Key(e) => e.into(),
+            SignerError::HandoverKey(e) => Self::HandOverKey { kind: e.into() },
             SignerError::Refused(e) => e.into(),
             SignerError::Protocol(e) => e.into(),
             SignerError::InvalidData(e) => Self::InvalidData { kind: (&e).into() },
@@ -1274,6 +1290,7 @@ impl From<Refusal> for SignerFfiError {
             | Refusal::NotErasing
             | Refusal::ErasureUnanswered
             | Refusal::TakingOver
+            | Refusal::NoHandOverAsked
             | Refusal::TargetNotCurrent
             | Refusal::RevocationOwed
             | Refusal::ClosingOwed
@@ -1582,19 +1599,27 @@ mod tests {
 
     #[test]
     fn test_error_key() {
-        for (source, expected) in [
-            (
-                KeyError::Vault(pubky_dispatch_signer::VaultError(MARK.into())),
-                KeyFailure::Vault,
-            ),
-            (KeyError::Missing, KeyFailure::Missing),
-            (KeyError::Occupied, KeyFailure::Occupied),
-            (KeyError::Mismatch, KeyFailure::Mismatch),
-            (KeyError::Malformed, KeyFailure::Malformed),
-            (KeyError::Crypto(MARK.into()), KeyFailure::Crypto),
-        ] {
+        let failures = || {
+            [
+                (
+                    KeyError::Vault(pubky_dispatch_signer::VaultError(MARK.into())),
+                    KeyFailure::Vault,
+                ),
+                (KeyError::Missing, KeyFailure::Missing),
+                (KeyError::Occupied, KeyFailure::Occupied),
+                (KeyError::Mismatch, KeyFailure::Mismatch),
+                (KeyError::Malformed, KeyFailure::Malformed),
+                (KeyError::Crypto(MARK.into()), KeyFailure::Crypto),
+            ]
+        };
+        for (source, expected) in failures() {
             assert!(
                 matches!(checked(SignerError::Key(source)), SignerFfiError::Key { kind } if kind == expected)
+            );
+        }
+        for (source, expected) in failures() {
+            assert!(
+                matches!(checked(SignerError::HandoverKey(source)), SignerFfiError::HandOverKey { kind } if kind == expected)
             );
         }
     }
@@ -1670,6 +1695,7 @@ mod tests {
             (R::NotErasing, K::NotErasing),
             (R::ErasureUnanswered, K::ErasureUnanswered),
             (R::TakingOver, K::TakingOver),
+            (R::NoHandOverAsked, K::NoHandOverAsked),
             (R::TargetNotCurrent, K::TargetNotCurrent),
             (R::RevocationOwed, K::RevocationOwed),
             (R::ClosingOwed, K::ClosingOwed),

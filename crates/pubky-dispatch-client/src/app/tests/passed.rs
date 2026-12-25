@@ -142,7 +142,7 @@ async fn test_pass_resend_is_delivered_again_not_as_a_duplicate() {
     let me = app.app_id();
     let (seq, message) = w.note(me, PASS);
     let copy = resend(&w, &message, me);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(protocol.calls(&message.msg_id), 2, "both copies asked");
     assert!(!received(&report.events, seq));
     assert!(!duplicate(&report.events), "{:?}", report.events);
@@ -155,7 +155,7 @@ async fn test_pass_resend_is_delivered_again_not_as_a_duplicate() {
     // The protocol takes it now: a re-send is delivered and applied, once.
     protocol.set_passing(false);
     let again = resend(&w, &message, me);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, again), "{:?}", report.events);
     assert!(!duplicate(&report.events));
     assert_eq!(protocol.calls(&message.msg_id), 3);
@@ -173,7 +173,7 @@ async fn test_pass_stores_nothing_and_leaves_retention_alone() {
     let mut app = join_with(&w, &protocol).await;
     let me = app.app_id();
     w.note(me, "kept");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let count = |app: &App, prefix: &'static str| {
         let reader = app.reader();
         async move { reader.scan_raw(prefix).await.unwrap().len() }
@@ -182,7 +182,7 @@ async fn test_pass_stores_nothing_and_leaves_retention_alone() {
     let local = count(&app, "p/").await;
     assert!(pairs > 0);
     let (seq, _) = w.note(me, PASS);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq >= seq);
     assert!(app.stored_seqs().is_empty());
     assert!(!has(&report.events, |e| matches!(
@@ -195,7 +195,7 @@ async fn test_pass_stores_nothing_and_leaves_retention_alone() {
     assert_eq!(count(&app, "p/").await, local);
     // The pair kept for the other message ages out when it would have.
     w.clock.advance_ms(crate::app::PROCESSED_RETENTION_MS + 1);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(count(&app, "proc").await, 0);
 }
 
@@ -207,16 +207,16 @@ async fn test_pass_of_a_stored_entry_leaves_it_stored() {
     let protocol = PassProtocol::passing(true);
     let mut app = join_with(&w, &protocol).await;
     let me = app.app_id();
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     // Stored as unverifiable: bob's document can't be read past the bounded wait.
     w.homeserver.set_down(true);
     let (seq, message) = w.note(me, PASS);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     w.clock.advance_ms(World::config().park_after_ms);
-    app.receive(None).await.unwrap();
+    app.receive_and_look_up(None).await.unwrap();
     let id = app.stored_id_at(seq).expect("stored");
     w.homeserver.set_down(false);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_and_look_up(None).await.unwrap();
     assert_eq!(protocol.calls(&message.msg_id), 1);
     assert_eq!(app.stored_id_at(seq), Some(id));
     assert!(!has(&report.events, |e| matches!(
@@ -225,7 +225,7 @@ async fn test_pass_of_a_stored_entry_leaves_it_stored() {
     )));
     assert!(app.unacknowledged_events().await.unwrap().is_empty());
     protocol.set_passing(false);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_and_look_up(None).await.unwrap();
     assert_eq!(app.stored_id_at(seq), None);
     assert!(has(
         &report.events,
@@ -243,11 +243,11 @@ async fn test_pass_isnt_asked_of_an_applied_message() {
     let mut app = join_with(&w, &protocol).await;
     let me = app.app_id();
     let (_, message) = w.note(me, PASS);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(w.effects(), 1);
     protocol.set_passing(true);
     let again = resend(&w, &message, me);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(
         &report.events,
         |e| matches!(e, AppEvent::Duplicate { seq, .. } if *seq == again)

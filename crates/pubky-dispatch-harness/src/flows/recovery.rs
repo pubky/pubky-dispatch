@@ -635,7 +635,7 @@ async fn read_notes(
     protocol: &TestProtocol,
     notes: usize,
 ) -> FlowResult {
-    let report = app.receive(None).await?;
+    let report = app.receive_and_look_up(None).await?;
     app.flush_cursor().await?;
     let received = protocol.received().len();
     world.outcome(

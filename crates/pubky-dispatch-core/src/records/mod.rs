@@ -336,6 +336,23 @@ mod fmt {
         }
     }
 
+    /// A present 32-byte key, `None` when absent or `null`.
+    pub mod opt_key {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(key: &Option<[u8; 32]>, s: S) -> Result<S::Ok, S::Error> {
+            key.map(|key| enc::b64(&key)).serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
+            Option::<String>::deserialize(d)?
+                .map(|text| {
+                    enc::unb64_array(&text).map_err(|e| D::Error::custom(super::super::reason(e)))
+                })
+                .transpose()
+        }
+    }
+
     /// A present list of App IDs, `None` when absent or `null`.
     pub mod opt_app_ids {
         use super::*;

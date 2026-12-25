@@ -126,6 +126,7 @@ impl App {
 
     /// Keep in memory what the commit of [`App::put_pause`] put in the store.
     pub(crate) fn take_pause(&mut self, pause: Pause) {
+        self.peer_requests.forget_page();
         self.state.pause = Some(pause);
         self.state.leave = self.answered_leave();
     }

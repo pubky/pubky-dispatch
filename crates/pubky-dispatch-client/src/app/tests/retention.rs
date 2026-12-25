@@ -40,7 +40,7 @@ async fn write(app: &mut App, n: u8) {
 async fn read_a_note(w: &World, apps: &mut [&mut App]) {
     for app in apps.iter_mut() {
         w.note(app.app_id(), "past");
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         app.submit_batch(OpBatch::new().op(OpKind::DenyPut { pubky: [0xee; 32] }))
             .await
             .unwrap();
@@ -433,7 +433,7 @@ async fn device_left_behind(multi_device: bool) -> (World, App, App) {
     b.set_multi_device(multi_device).await.unwrap();
     read_a_note(&w, &mut [&mut b]).await;
     a.take_device_keys(b.device_keys()).await.unwrap();
-    b.receive(None).await.unwrap();
+    b.receive_known(None).await.unwrap();
     let b_at = w.dispatch.lock().apps[&b.app_id()].cursor;
     write(&mut a, 5).await;
     read_a_note(&w, &mut [&mut a]).await;
@@ -452,12 +452,12 @@ async fn test_retention_a_device_behind_its_apps_shared_cursor_reconciles() {
     // evidence: the device behind continues from the checkpoint in reconcile mode, raises
     // no rollback, and catches up once reconciled (Dispatch wire 7.4.4).
     let (w, mut a, mut b) = device_left_behind(true).await;
-    b.receive(None).await.unwrap();
+    b.receive_known(None).await.unwrap();
     assert_eq!(b.alarm(), None);
     assert!(b.reconcile_mode());
     b.end_reconcile_all().await.unwrap();
     write(&mut a, 2).await;
-    b.receive(None).await.unwrap();
+    b.receive_known(None).await.unwrap();
     assert_eq!(b.alarm(), None);
     assert_eq!(
         b.cursor().seq,
@@ -465,7 +465,7 @@ async fn test_retention_a_device_behind_its_apps_shared_cursor_reconciles() {
         "caught up to the head"
     );
     assert!(!a.reconcile_mode());
-    a.receive(None).await.unwrap();
+    a.receive_known(None).await.unwrap();
     assert_eq!(a.alarm(), None);
 }
 
@@ -475,7 +475,7 @@ async fn test_retention_a_single_device_app_behind_dropped_stubs_still_raises_a_
     // rule keeps the stubs from its position while they are under 30 days old, and their
     // absence is a rollback (Dispatch wire 7.4.4).
     let (_w, _a, mut b) = device_left_behind(false).await;
-    assert!(b.receive(None).await.is_err());
+    assert!(b.receive_known(None).await.is_err());
     assert!(
         matches!(b.alarm(), Some(crate::app::Alarm::Rollback { .. })),
         "{:?}",
@@ -504,7 +504,7 @@ async fn device_with_a_held_mark(multi_device: bool) -> (World, App, App, u64) {
     b.close_reconcile().await.unwrap();
     b.set_multi_device(multi_device).await.unwrap();
     read_a_note(&w, &mut [&mut b]).await;
-    b.receive(None).await.unwrap();
+    b.receive_known(None).await.unwrap();
     w.clock.advance_ms(31 * DAY);
     write(&mut b, 1).await;
     let held = w.dispatch.lock().tip.seq;
@@ -525,7 +525,7 @@ async fn test_retention_a_device_holding_a_mark_behind_its_shared_cursor_reconci
     // no evidence, so the device continues from the checkpoint in reconcile mode (Dispatch
     // wire 7.4.4).
     let (_w, _a, mut b, _) = device_with_a_held_mark(true).await;
-    b.receive(None).await.unwrap();
+    b.receive_known(None).await.unwrap();
     assert_eq!(b.alarm(), None);
     assert!(b.reconcile_mode());
 }
@@ -535,7 +535,7 @@ async fn test_retention_a_single_device_app_holding_a_mark_raises_a_rollback() {
     // On one device the cursor is its own, so the stub of its recent write stays behind
     // the cursor: its absence is a rollback (Dispatch wire 7.4.4).
     let (_w, _a, mut b, _) = device_with_a_held_mark(false).await;
-    assert!(b.receive(None).await.is_err());
+    assert!(b.receive_known(None).await.is_err());
     assert!(
         matches!(b.alarm(), Some(crate::app::Alarm::Rollback { .. })),
         "{:?}",

@@ -194,7 +194,7 @@ async fn test_callback_batches_valid_gaps_complete_at_the_transaction_boundary()
 
 async fn notices(deny: bool, retry: bool) {
     let mut c = Box::pin(Many::new(9, false, retry)).await;
-    c.app.receive(None).await.unwrap();
+    c.app.receive_known(None).await.unwrap();
     let seq = if deny {
         c.manager.deny(&[83; 32]).await.unwrap();
         c.pair.w.dispatch.seq()
@@ -202,7 +202,7 @@ async fn notices(deny: bool, retry: bool) {
         let now = c.pair.w.clock.now_ms();
         c.pair.w.dispatch.push_missed(1, now, now)
     };
-    c.app.receive(None).await.unwrap();
+    c.app.receive_known(None).await.unwrap();
     c.reload().await;
     read(&mut c.app, 2).await;
     assert_eq!(c.app.owed_protocol_calls().await.unwrap(), 0);
@@ -264,7 +264,7 @@ async fn test_callback_batches_valid_resend_notices_complete() {
 
 async fn pending_notice(deny: bool, retry: bool) -> (Many, u64) {
     let mut c = Box::pin(Many::new(9, false, retry)).await;
-    c.app.receive(None).await.unwrap();
+    c.app.receive_known(None).await.unwrap();
     // Pre-existing page work must commit with its own progress before callbacks split.
     c.pair.send(c.app.app_id(), "tasks.item");
     let seq = if deny {
@@ -275,7 +275,7 @@ async fn pending_notice(deny: bool, retry: bool) -> (Many, u64) {
         c.pair.w.dispatch.push_missed(1, now, now)
     };
     if retry {
-        c.app.receive(None).await.unwrap();
+        c.app.receive_known(None).await.unwrap();
     }
     c.pair.send(c.app.app_id(), "chat.item");
     (c, seq)
@@ -287,7 +287,7 @@ async fn test_callback_batches_crashes_preserve_completed_owners_and_the_barrier
         let count = {
             let (mut c, _) = Box::pin(pending_notice(deny, retry)).await;
             let store = c.fault(StoreFault::None).await;
-            c.app.receive(None).await.unwrap();
+            c.app.receive_known(None).await.unwrap();
             store.commits()
         };
         assert!(count > 9);
@@ -300,7 +300,7 @@ async fn test_callback_batches_crashes_preserve_completed_owners_and_the_barrier
             ] {
                 let (mut c, seq) = Box::pin(pending_notice(deny, retry)).await;
                 let store = c.fault(fault).await;
-                let _ = c.app.receive(None).await;
+                let _ = c.app.receive_known(None).await;
                 assert!(store.commits() >= nth, "{fault:?}");
                 c.reload().await;
                 let key = if deny {
@@ -374,7 +374,7 @@ async fn test_callback_batches_crashes_preserve_completed_owners_and_the_barrier
 
 async fn pending_gap() -> Many {
     let mut c = Box::pin(Many::new(9, true, false)).await;
-    c.app.receive(None).await.unwrap();
+    c.app.receive_known(None).await.unwrap();
     c.app.allow_list().await.unwrap();
     c.manager.deny(&[83; 32]).await.unwrap();
     c
@@ -444,7 +444,7 @@ async fn test_callback_batches_partial_gap_restores_every_protocol_from_current_
         let mut c = Box::pin(pending_gap()).await;
         *c.protocols[4].failing_gap.lock().unwrap() = 1;
         c.pair.send(c.app.app_id(), "tasks.item");
-        assert!(c.app.receive(None).await.unwrap().stopped);
+        assert!(c.app.receive_known(None).await.unwrap().stopped);
         assert!(c.protocols[0].received.lock().unwrap().is_empty());
         assert!(
             c.app

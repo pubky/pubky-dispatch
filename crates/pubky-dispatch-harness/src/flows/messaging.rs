@@ -57,7 +57,7 @@ pub async fn messaging(world: &World) -> FlowResult {
     world.advance_ms(STEP_MS);
 
     // alice's wallet reads its feed, applies the message and moves its cursor.
-    let report = wallet.receive(None).await?;
+    let report = wallet.receive_and_look_up(None).await?;
     wallet.flush_cursor().await?;
     let received = wallet_protocol.received();
     world.outcome(
@@ -132,7 +132,7 @@ pub(crate) async fn joined_with(
         asking.join_request(identity.public(), &approved)?,
     ))
     .await?;
-    Box::pin(app.receive(None)).await?;
+    Box::pin(app.receive_and_look_up(None)).await?;
     world.outcome("joined", &app_status(&mut app));
     world.advance_ms(STEP_MS);
     Ok((app, protocol))

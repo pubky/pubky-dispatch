@@ -21,6 +21,8 @@ mod own_store;
 mod parked;
 mod passed;
 mod pause;
+mod peer_lookups;
+mod peers;
 mod protocol_api;
 mod protocol_reads;
 mod protocol_set;
@@ -39,6 +41,7 @@ mod undecided;
 mod unverified;
 mod uploads;
 mod waiting;
+mod waiting_calls;
 mod writer_certs;
 
 use std::sync::{Arc, Mutex};
@@ -77,6 +80,41 @@ pub(crate) async fn pending_events(app: &mut App) -> Result<Vec<super::AppEvent>
         .into_iter()
         .map(|pending| pending.event)
         .collect())
+}
+
+/// A lookup of `of`, begun and past its Homeserver's half.
+pub(crate) async fn homeserver_half(
+    app: &mut App,
+    of: &[u8; 32],
+    refresh: bool,
+) -> super::IdentityLookup {
+    let lookup = app.begin_identity_lookup(of, refresh).await.unwrap();
+    match (&lookup.identity, lookup.ask.clone()) {
+        (None, Some(ask)) => app.continue_identity_lookup(ask.ask().await).await.unwrap(),
+        _ => lookup,
+    }
+}
+
+/// The document as a lookup past its Homeserver's half has it.
+pub(crate) fn copy_of(lookup: &super::IdentityLookup) -> &super::PeerIdentity {
+    lookup.identity.as_ref().expect("the Homeserver was asked")
+}
+
+/// The answer to a lookup's Dispatch half.
+pub(crate) async fn dispatch_half(lookup: &super::IdentityLookup) -> super::PeerAnswer {
+    let ask = lookup.ask.clone().expect("the Dispatch is to be asked");
+    ask.ask().await
+}
+
+pub(crate) fn said(answer: &super::PeerAnswer) -> &super::DispatchAnswer {
+    answer.dispatch().expect("a Dispatch answered")
+}
+
+/// End a lookup with its Dispatch half's `answer`.
+pub(crate) async fn take_answer(app: &mut App, answer: super::PeerAnswer) -> super::PeerIdentity {
+    let done = app.continue_identity_lookup(answer).await.unwrap();
+    assert!(done.ask.is_none());
+    done.identity.unwrap()
 }
 
 /// The registrations told as another copy's, each with its service time.
@@ -447,6 +485,13 @@ impl World {
     }
 
     pub(crate) async fn join(&self, name: &str) -> App {
+        let mut app = self.join_knowing_nobody(name).await;
+        app.know(&self.bob.public()).await;
+        app
+    }
+
+    /// As [`World::join`], but the app holds no copy of bob's document yet.
+    pub(crate) async fn join_knowing_nobody(&self, name: &str) -> App {
         let request = self.approve(&app_keys(name), &["sample-a"]);
         App::join(self.env(), self.protocol.clone(), Self::config(), request)
             .await
@@ -484,6 +529,28 @@ impl World {
 }
 
 impl App {
+    /// Hold a fresh copy of `pubky`'s document, so a read of the feed judges its messages.
+    pub(crate) async fn know(&mut self, pubky: &[u8; 32]) {
+        let answer = self.ask_identity(pubky).ask().await;
+        self.take_identity(answer.identity().unwrap())
+            .await
+            .unwrap();
+    }
+
+    /// [`App::receive`] as a host calls it that had bob asked before: bob is who writes to the
+    /// app in most tests. While his Homeserver doesn't answer, his messages are held.
+    pub(crate) async fn receive_known(
+        &mut self,
+        wait: Option<u32>,
+    ) -> Result<super::ReceiveReport, super::AppError> {
+        let bob = identity("bob").public();
+        if self.read_is_due(&bob).await.unwrap_or(false) {
+            let answer = self.ask_identity(&bob).ask().await;
+            let _ = self.take_identity(answer.identity().unwrap()).await;
+        }
+        self.receive(wait).await
+    }
+
     /// End reconcile mode as each registered protocol does, in turn.
     pub(crate) async fn end_reconcile_all(&mut self) -> Result<(), super::AppError> {
         for name in self.protocols.names() {

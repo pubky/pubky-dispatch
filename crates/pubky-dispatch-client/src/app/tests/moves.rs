@@ -326,7 +326,10 @@ async fn test_move_followed_from_a_frozen_feed() {
     let mut app = join(&w, &router).await;
     let me = app.app_id();
     let seq = w.note(me, "before").0;
-    assert!(received(&app.receive(None).await.unwrap().events, seq));
+    assert!(received(
+        &app.receive_known(None).await.unwrap().events,
+        seq
+    ));
     app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
         .await
         .unwrap();
@@ -336,7 +339,7 @@ async fn test_move_followed_from_a_frozen_feed() {
     w.dispatch.freeze(&freeze).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.stopped);
     assert!(has(&report.events, |e| matches!(e, AppEvent::Moved)));
     assert!(has(&report.events, |e| matches!(
@@ -355,7 +358,7 @@ async fn test_move_followed_from_a_frozen_feed() {
     assert_eq!(head["seq"].as_u64(), Some(w.dispatch.tip_seq()));
     assert_eq!(app.cursor().generation, 1);
     // Waiting changes nothing until the move is published.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.stopped);
     assert_eq!(next.uploads().len(), 1);
     // The signer publishes generation 2 naming the next service.
@@ -366,7 +369,7 @@ async fn test_move_followed_from_a_frozen_feed() {
         2,
         None,
     );
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(!report.stopped, "{:?}", report.events);
     assert!(has(&report.events, |e| matches!(
         e,
@@ -389,7 +392,7 @@ async fn test_move_followed_from_a_frozen_feed() {
     assert!(!uploads[1].1);
     // A note at the next service is received; the chain view carried across.
     let seq = note_at(&w, &next, me, "after");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     assert_eq!(reply_grants_at(&next), 1);
     assert!(app.alarm().is_none());
@@ -431,7 +434,7 @@ async fn test_move_followed_from_a_410_answer() {
             },
         )),
     );
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     let next = imported.lock().unwrap().clone().unwrap();
     assert!(report.stopped);
     assert!(has(&report.events, |e| matches!(e, AppEvent::Moved)));
@@ -445,7 +448,7 @@ async fn test_move_followed_from_a_410_answer() {
         2,
         None,
     );
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::ProviderFollowed { generation: 2 }
@@ -527,7 +530,7 @@ async fn test_move_refuses_a_forged_freeze() {
         code: ErrorCode::Moved,
         current: json!({ "freeze": forged.signed() }),
     });
-    let error = app.receive(None).await.unwrap_err();
+    let error = app.receive_known(None).await.unwrap_err();
     assert!(matches!(error, AppError::InvalidData(_)), "{error:?}");
     // Nothing was followed: no upload, and the app reads on at its service.
     assert!(next.uploads().is_empty());
@@ -535,7 +538,7 @@ async fn test_move_refuses_a_forged_freeze() {
         app.follow_provider().await.unwrap(),
         ProviderStatus::Current
     );
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(w.effects(), 1);
     // A freeze that skips a generation is refused too, though alice signed it.
     let skipping = freeze_for(&w, &next_key(), 3);
@@ -556,16 +559,16 @@ async fn test_move_cancelled_by_an_unfreeze_stays() {
     w.dispatch.freeze(&freeze).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     // The signer aborts: the old service resumes.
     w.dispatch.unfreeze(&freeze).unwrap();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::MoveCancelled
     )));
     let seq = w.note(me, "still here").0;
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     assert_eq!(app.cursor().generation, 1);
 }
@@ -630,7 +633,7 @@ async fn waiting_for_the_move(
     w.dispatch.freeze(&freeze).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     assert_eq!(
         app.follow_provider().await.unwrap(),
         ProviderStatus::AwaitingMove { next_generation: 2 }
@@ -1025,7 +1028,7 @@ async fn test_key_change_in_place_is_followed_without_a_freeze() {
         None,
     );
     let seq = note_at(&w, &changed, me, "after the change");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::ProviderFollowed { generation: 2 }
@@ -1217,7 +1220,7 @@ async fn moved_world(store: Arc<dyn StateStore>) -> (World, Router, Arc<Scripted
     .await;
     let me = app.app_id();
     w.note(me, "before");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
         .await
         .unwrap();
@@ -1249,8 +1252,8 @@ async fn follow_move(
         app_keys("wallet").app_id_bytes(),
     )
     .await?;
-    app.receive(None).await?;
-    app.receive(None).await?;
+    app.receive_known(None).await?;
+    app.receive_known(None).await?;
     Ok(())
 }
 
@@ -1479,7 +1482,7 @@ pub(crate) async fn lost_world_beside(
     w.note(me, "before the loss");
     // The old service flags a sender; the read refreshes the copy of the lists with it.
     w.dispatch.lock().shared.flagged.insert(FLAGGED, 3);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
         .await
         .unwrap();
@@ -1548,7 +1551,7 @@ pub(crate) async fn follow_loss(
 ) -> Result<(App, Vec<AppEvent>), AppError> {
     let mut app = load_loss(lost, store).await?;
     app.refresh_identity().await?;
-    let report = app.receive(None).await?;
+    let report = app.receive_known(None).await?;
     Ok((app, report.events))
 }
 
@@ -2020,12 +2023,12 @@ async fn test_loss_recovers_at_the_new_generation() {
     assert_eq!(app.cursor().generation, 2);
     // The new service's feed is followed from its start; a note there is received.
     let seq = note_at(&lost.w, &lost.next, me, "after the loss");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     app.end_reconcile_all().await.unwrap();
     assert!(!app.reconcile_mode());
     // Nothing is asked again.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(lost.protocol.losses.lock().unwrap().len(), 1);
 }
 
@@ -2308,7 +2311,7 @@ async fn test_new_feed_entry_at_a_stored_entrys_seq_meets_none_of_it() {
     app.commit(tx).await.unwrap();
     app.state.parked.insert(id, stored.clone());
     app.state.next_stored_id = id + 1;
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     // The stored entry is as it was, under its ID.
     assert_eq!(app.state.parked.get(&id), Some(&stored));
@@ -3056,7 +3059,7 @@ async fn test_loss_list_step_waiting_for_deny_room_lets_reads_go_on() {
     let first = w.bob.public();
     let second = IdentityKey::from_secret(seed("carol/identity")).public();
     app.take_events();
-    let mut events = app.receive(None).await.unwrap().events;
+    let mut events = app.receive_known(None).await.unwrap().events;
     events.extend(app.take_events());
     assert_eq!(deny_list_full_told(&events), 1, "{events:?}");
     assert!(events.contains(&AppEvent::RecoveryDenyListFull {
@@ -3070,7 +3073,7 @@ async fn test_loss_list_step_waiting_for_deny_room_lets_reads_go_on() {
     let requests = upload_requests(&router);
     let lists_sent = list_uploads(&next);
     let seq = note_at(&w, &next, me, "while the lists wait");
-    let mut events = app.receive(None).await.unwrap().events;
+    let mut events = app.receive_known(None).await.unwrap().events;
     events.extend(app.take_events());
     assert!(received(&events, seq), "{events:?}");
     assert_eq!(deny_list_full_told(&events), 0, "{events:?}");
@@ -3078,7 +3081,7 @@ async fn test_loss_list_step_waiting_for_deny_room_lets_reads_go_on() {
     assert_eq!(list_uploads(&next), lists_sent);
     assert!(!next.lock().shared.deny.contains(&first), "nothing merged");
     app.undeny(&room).await.unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_ne!(
         app.recovery_info().await.unwrap().unwrap().step,
         crate::app::RecoveryStep::Lists
@@ -3627,18 +3630,18 @@ async fn test_loss_own_deny_blocks_the_sender_while_the_list_step_waits_for_room
     let (w, _router, next, mut app, dave) =
         loss_after_another_apps_lists(protocol.clone(), &fillers).await;
     *protocol.watched.lock().unwrap() = Some(dave);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
     assert!(!next.lock().shared.deny.contains(&dave), "nothing merged");
     let me = app.app_id();
     note_at(&w, &next, me, "while the lists wait");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(*protocol.blocked.lock().unwrap(), [true]);
     assert!(!app.admits(&dave).await.unwrap());
     assert!(app.lists_copy().await.unwrap().deny.contains(&dave));
     app.undeny(&fillers[0]).await.unwrap();
     note_at(&w, &next, me, "as the upload goes");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_ne!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
     assert!(
         next.lock().shared.deny.contains(&dave),
@@ -3683,7 +3686,7 @@ async fn test_loss_list_upload_waits_for_an_unanswered_removal_in_an_effect() {
         let me = app.app_id();
         note_at(&w, &next, me, "with a removal");
         next.fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(app.receive(None).await.is_err());
+        assert!(app.receive_known(None).await.is_err());
         assert!(app.state.pending_effect.is_some(), "{unblock}");
         let uploads = list_uploads(&next);
         assert!(
@@ -3698,7 +3701,7 @@ async fn test_loss_list_upload_waits_for_an_unanswered_removal_in_an_effect() {
             uploads,
             "no upload before the effect settles"
         );
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         assert!(app.state.pending_effect.is_none(), "{unblock}");
         assert_ne!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
         let held = next.lock();
@@ -3800,6 +3803,27 @@ async fn test_loss_list_step_runs_after_a_read_a_deny_gap_holds() {
     assert_eq!(list_uploads(&next), uploads + 1);
     assert_ne!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
     assert!(next.lock().shared.kept.contains(&carol));
+}
+
+#[tokio::test]
+async fn test_loss_own_list_read_before_the_list_upload_tells_the_owed_denials() {
+    // The new service's deny list has no room for the owed upload: a list the app reads
+    // meanwhile lacks its own denial, and the gap that follows tells it all the same
+    // (Dispatch spec 8.3, 12.6 step 2).
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    let permissions = [Permission::ListsRead, Permission::ListsManage];
+    let (w, _router, next, mut app) = owed_upload_of(&permissions, &[], &[dave]).await;
+    let full = many_peers(9, pubky_dispatch_core::ops::MAX_DENY);
+    next.lock().shared.deny.extend(full);
+    app.receive_known(None).await.unwrap();
+    assert_eq!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+    let told = w.protocol.deny_gaps.lock().unwrap().len();
+    assert!(!app.allow_list().await.unwrap().deny.contains(&dave));
+    app.receive_known(None).await.unwrap();
+    assert_eq!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+    let gaps = w.protocol.deny_gaps.lock().unwrap();
+    assert_eq!(gaps.len(), told + 1);
+    assert!(gaps[told].list_read && gaps[told].denied.contains(&dave));
 }
 
 /// Whether the owed list upload waits, refused for a reason that stands.
@@ -5653,7 +5677,7 @@ async fn test_removed_in_identity_json_stops_for_good() {
 /// A read that meets an erased account and doesn't conclude: the read fails as the wait's
 /// own outcome, naming its first try (Dispatch spec 12.7).
 async fn unreachable_read(app: &mut App) {
-    let result = app.receive(None).await;
+    let result = app.receive_known(None).await;
     let since = app.state.erasing.map(|e| e.since_ms);
     assert!(
         matches!(
@@ -6079,7 +6103,7 @@ async fn erased_holding_v2(w: &World, router: &Router) -> (App, Vec<u8>) {
     erasure_tries_but_the_last(w, &mut app).await;
     w.clock
         .advance_ms(crate::app::provider::ERASURE_TRY_SPACING_MS);
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     assert_eq!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
     (app, first)
 }
@@ -6135,13 +6159,13 @@ async fn test_erased_account_seen_alive_again_comes_back() {
     erasure_tries_but_the_last(&w, &mut app).await;
     w.clock
         .advance_ms(crate::app::provider::ERASURE_TRY_SPACING_MS);
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     assert_eq!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
     // It was a fault: the account and its identity.json are there again.
     w.dispatch.lock().not_hosted_unpinned = false;
     w.homeserver.put(w.alice.public(), IDENTITY_PATH, published);
     let seq = w.note(me, "after the fault").0;
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(e, AppEvent::AccountBack)),
         "{:?}",
@@ -6513,7 +6537,7 @@ async fn test_move_reads_the_old_feed_past_pages_of_entries_alone() {
     router.add(NEXT, &next);
     // A read of the old feed that never ends fails here instead of running on.
     router.limit_feeds(50);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.stopped);
     assert_eq!(next.uploads().len(), 1, "{:?}", report.events);
     publish_at(
@@ -6523,7 +6547,7 @@ async fn test_move_reads_the_old_feed_past_pages_of_entries_alone() {
         2,
         None,
     );
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::ProviderFollowed { generation: 2 }
@@ -7278,7 +7302,7 @@ async fn test_key_change_effect_resend_past_the_window_parks_its_entry() {
     // The effect is applied at generation 1, and its answer lost.
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert_eq!(w.effects(), 1);
     w.clock.advance_ms(29 * DAY_MS);
     let changed = change_key(&w, &router);
@@ -7286,11 +7310,11 @@ async fn test_key_change_effect_resend_past_the_window_parks_its_entry() {
         path: "ops".into(),
         after: 0,
     });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     w.clock.advance_ms(2 * DAY_MS);
     changed.lock().batches.clear();
     // The entry is stored and passed, never applied again, and the protocol told.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
             e,
@@ -7311,7 +7335,7 @@ async fn test_key_change_effect_resend_past_the_window_parks_its_entry() {
     assert_eq!(reply_grants_at(&changed), 0);
     assert!(app.cursor().seq >= seq);
     // Not tried again.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(!received(&report.events, seq));
     assert_eq!(reply_grants_at(&changed), 0);
     resend_is_a_duplicate(&w, &mut app, &changed, &message).await;
@@ -7326,7 +7350,7 @@ async fn test_kept_effect_without_its_entry_is_corrupt_state() {
     w.note(me, "before");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     // A kept effect without the entry it keeps: no build writes one.
     app.ready_local().await.unwrap();
     let pending = app.state.pending_effect.clone().unwrap();
@@ -7426,7 +7450,7 @@ async fn test_move_settling_an_applied_effect_clears_its_retry_count() {
     let (seq, _) = w.note(me, "before");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     // The entry's receive step had been retried for the store before.
     app.ready_local().await.unwrap();
     let retry = crate::app::state::RetryEntry {
@@ -7448,7 +7472,7 @@ async fn test_move_settling_an_applied_effect_clears_its_retry_count() {
         2,
         None,
     );
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     // Settled at the Dispatch: processed, its count gone, in memory and in the store.
     assert!(app.no_retries());
@@ -7473,7 +7497,7 @@ async fn test_move_settles_an_effect_the_old_service_applied() {
     // The effect is applied at the old service, and its answer lost.
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert_eq!(w.effects(), 1);
     let n_key = next_key();
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
@@ -7486,7 +7510,7 @@ async fn test_move_settles_an_effect_the_old_service_applied() {
         2,
         None,
     );
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
             e,
@@ -7518,12 +7542,12 @@ async fn test_key_change_sends_a_kept_effect_again_and_settles_it_once() {
     // The effect is applied at generation 1, and its answer lost.
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert_eq!(w.effects(), 1);
     let changed = change_key(&w, &router);
     // Sent again unchanged at generation 2, its answer shows it applied: its outcome
     // commits, and the entry isn't processed again (Dispatch spec 12.5 "Kept batches").
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     assert_eq!(reply_grants_at(&changed), 0);
     assert_eq!(w.effects(), 1);
@@ -7573,7 +7597,7 @@ async fn resend_is_a_duplicate(
         .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app.app_id()])
         .unwrap();
     let before = reply_grants_at(dispatch);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
             e,
@@ -7604,7 +7628,7 @@ async fn test_key_change_parks_a_kept_effect_older_than_the_batch_window() {
     // The effect is applied at generation 1, and its answer lost.
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     assert_eq!(w.effects(), 1);
     w.clock
         .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
@@ -7614,7 +7638,7 @@ async fn test_key_change_parks_a_kept_effect_older_than_the_batch_window() {
     // Sent again at the Dispatch, `409 stale_generation` can't tell any more whether it was
     // applied: the entry is stored and passed, its effect not built again, and the
     // protocol told (Dispatch spec 12.5 "Kept batches").
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
             e,
@@ -7647,7 +7671,7 @@ async fn test_key_change_parks_a_kept_effect_older_than_the_batch_window() {
         None
     );
     // Later reads don't try it again, nor apply a re-send.
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(!received(&report.events, seq), "{:?}", report.events);
     assert_eq!(reply_grants_at(&changed), 0);
     resend_is_a_duplicate(&w, &mut app, &changed, &message).await;
@@ -7682,7 +7706,7 @@ async fn test_kept_effect_resend_refused_before_the_lookup_stays_kept() {
         // Applied, its answer lost.
         w.dispatch
             .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(app.receive(None).await.is_err());
+        assert!(app.receive_known(None).await.is_err());
         assert_eq!(w.effects(), 1);
         // Sent again, refused before the service looks at its batch ID: that tells
         // nothing, so the effect stays kept (Dispatch wire 6.4 steps 1 to 5).
@@ -7692,11 +7716,11 @@ async fn test_kept_effect_resend_refused_before_the_lookup_stays_kept() {
             current: json!(null),
         });
         let built = w.protocol.received.lock().unwrap().len();
-        assert!(app.receive(None).await.is_err(), "{code:?}");
+        assert!(app.receive_known(None).await.is_err(), "{code:?}");
         assert!(app.state.pending_effect.is_some(), "{code:?}");
         assert_eq!(w.protocol.received.lock().unwrap().len(), built, "{code:?}");
         // The cause gone, the same bytes show it applied: once in all.
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert!(
             received(&report.events, seq),
             "{code:?}: {:?}",
@@ -7719,7 +7743,7 @@ async fn test_kept_effect_unknown_code_to_its_resend_stays_kept() {
         let (seq, _) = w.note(me, "before");
         w.dispatch
             .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(app.receive(None).await.is_err());
+        assert!(app.receive_known(None).await.is_err());
         assert_eq!(w.effects(), 1);
         w.dispatch.fail_next(Fault::UnknownCode {
             path: "ops".into(),
@@ -7727,10 +7751,10 @@ async fn test_kept_effect_unknown_code_to_its_resend_stays_kept() {
             code: "teapot".into(),
             retry_after: None,
         });
-        let error = app.receive(None).await.unwrap_err();
+        let error = app.receive_known(None).await.unwrap_err();
         assert_eq!(error.code_text(), Some("teapot"), "{status}: {error:?}");
         assert!(app.state.pending_effect.is_some(), "{status}");
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert!(
             received(&report.events, seq),
             "{status}: {:?}",
@@ -7754,13 +7778,13 @@ async fn key_change_with_a_kept_effect(
     let (seq, _) = w.note(me, "before");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     let changed = change_key(&w, &router);
     changed.fail_next(Fault::Unreachable {
         path: "ops".into(),
         after,
     });
-    let failed = app.receive(None).await.is_err();
+    let failed = app.receive_known(None).await.is_err();
     changed.lock().faults.clear();
     let done = failed
         && app.cursor().generation == 2
@@ -7788,7 +7812,7 @@ async fn test_key_change_kept_effect_resend_refused_before_the_lookup_stays_kept
                 code,
                 current: json!(null),
             });
-            assert!(app.receive(None).await.is_err(), "{code:?}");
+            assert!(app.receive_known(None).await.is_err(), "{code:?}");
             assert_eq!(
                 app.state.pending_effect.as_ref().map(|p| p.body.clone()),
                 Some(kept),
@@ -7796,7 +7820,7 @@ async fn test_key_change_kept_effect_resend_refused_before_the_lookup_stays_kept
             );
             assert_eq!(w.protocol.received.lock().unwrap().len(), built, "{code:?}");
             // Then its answer shows it applied: never built again.
-            let report = app.receive(None).await.unwrap();
+            let report = app.receive_known(None).await.unwrap();
             assert!(
                 received(&report.events, seq),
                 "{code:?}: {:?}",
@@ -7821,7 +7845,7 @@ async fn test_kept_effect_past_the_window_isnt_sent_again_at_the_same_generation
         // Applied, its answer lost.
         w.dispatch
             .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(app.receive(None).await.is_err());
+        assert!(app.receive_known(None).await.is_err());
         assert_eq!(w.effects(), 1);
         let built = w.protocol.received.lock().unwrap().len();
         // 31 days on, the service dropped the batch's proofs, or forgot its ID: a resend
@@ -7836,7 +7860,7 @@ async fn test_kept_effect_past_the_window_isnt_sent_again_at_the_same_generation
                 current: json!(null),
             });
         }
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         // Not sent again: its entry is stored as uncertain, and the effect not built again.
         assert!(
             has(&report.events, |e| matches!(
@@ -7870,7 +7894,7 @@ async fn test_kept_effect_window_is_measured_against_the_verified_service_time()
     let (seq, _) = w.note(me, "before");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     // The device clock reads as when the effect was kept, but the app has verified a
     // service time past the window: the window is closed.
     app.ready_local().await.unwrap();
@@ -8012,12 +8036,12 @@ async fn test_kept_effect_parked_uncertain_reports_its_attempts() {
     let (seq, _) = w.note(me, "before");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     w.clock
         .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
     let changed = change_key(&w, &router);
     changed.lock().batches.clear();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     let attempt = crate::app::ClaimAttempt {
         claim_key: CLAIM,
         attempt_id: ATTEMPT,
@@ -8248,7 +8272,7 @@ async fn test_kept_effect_refused_for_its_bytes_is_parked_at_once() {
         let (seq, message) = w.note(me, "before");
         w.dispatch
             .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(app.receive(None).await.is_err());
+        assert!(app.receive_known(None).await.is_err());
         let (later, _) = w.note(me, "later");
         // Sent again, refused for its own shape: the same bytes would be again, so the
         // entry is stored as uncertain at once, and the read goes on to the feed.
@@ -8257,7 +8281,7 @@ async fn test_kept_effect_refused_for_its_bytes_is_parked_at_once() {
             code,
             current: json!(null),
         });
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert!(
             has(&report.events, |e| matches!(
                 e,
@@ -8759,7 +8783,7 @@ async fn test_not_current_from_a_service_the_identity_left_follows_the_move() {
         current: json!({}),
     });
     let seq = note_at(&w, &next, me, "at the next service");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         !has(&report.events, |e| matches!(e, AppEvent::Removed)),
         "{:?}",
@@ -8783,7 +8807,7 @@ async fn test_not_current_without_the_homeserver_isnt_final() {
         code: ErrorCode::NotCurrent,
         current: json!({}),
     });
-    let error = app.receive(None).await.unwrap_err();
+    let error = app.receive_known(None).await.unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::NotCurrent));
     w.homeserver.set_down(false);
     assert_eq!(
@@ -8791,7 +8815,7 @@ async fn test_not_current_without_the_homeserver_isnt_final() {
         ProviderStatus::Current
     );
     let seq = w.note(me, "after").0;
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
 }
 
@@ -8834,7 +8858,7 @@ async fn test_registration_sent_again_never_takes_the_service_cursor_back() {
     let me = app.app_id();
     let phone = w.other_app("phone", &[Permission::ListsManage]);
     w.note(me, "one");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     // A chain item the cursor passes with its move deferred, then the rotation, whose
     // registration doesn't reach the service.
     w.dispatch
@@ -8845,10 +8869,10 @@ async fn test_registration_sent_again_never_takes_the_service_cursor_back() {
         path: "ops".into(),
         after: 0,
     });
-    assert!(app.receive(None).await.is_err());
+    assert!(app.receive_known(None).await.is_err());
     // A later effect moves the service's cursor further, then the registration goes again.
     let seq = w.note(me, "two").0;
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(w.dispatch.app(&me).receive_n, Some(1));
     assert!(
         w.dispatch.app(&me).cursor >= seq,
@@ -9009,7 +9033,7 @@ async fn test_chain_hashes_behind_the_cursor_stay_bounded() {
                 )
                 .unwrap();
         }
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
         assert!(
             rows(&w) <= crate::app::chain::HASHES_BEHIND + 2,
             "{} rows",
@@ -9019,7 +9043,10 @@ async fn test_chain_hashes_behind_the_cursor_stay_bounded() {
     // The view still checks what it reads, and reloads.
     let seq = w.note(me, "after").0;
     let mut app = w_load(&w, &router).await;
-    assert!(received(&app.receive(None).await.unwrap().events, seq));
+    assert!(received(
+        &app.receive_known(None).await.unwrap().events,
+        seq
+    ));
     assert!(app.alarm().is_none());
 }
 
@@ -9474,9 +9501,9 @@ async fn backed_up_then_rotated(w: &World, router: &Router) -> AppBackup {
     let mut app = join(w, router).await;
     let backup = app.backup().await.unwrap();
     w.note(app.app_id(), "before the rotation");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     w.clock.advance_ms(25 * 3_600_000);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.receive_key_numbers().last(), Some(&1));
     backup
 }
@@ -9722,7 +9749,7 @@ async fn loss_record_published(homeserver_fails: bool) {
     if homeserver_fails {
         lost.w.homeserver.fail_writes(1, false);
     }
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let me = app.app_id();
     assert_eq!(lost.next.app(&me).record, Some(changed.clone()));
     if homeserver_fails {
@@ -9745,7 +9772,7 @@ async fn loss_record_published(homeserver_fails: bool) {
         )
         .await
         .unwrap();
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert_eq!(
         lost.w.homeserver.file(lost.w.alice.public(), &path),
@@ -9798,14 +9825,14 @@ async fn move_record_published(homeserver_fails: bool) {
         w.homeserver.fail_writes(2, false);
     }
     let mut app = load().await.unwrap();
-    app.receive(None).await.unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.cursor().generation, 2);
     assert_eq!(next.app(&me).record, Some(changed.clone()));
     if homeserver_fails {
         assert!(w.homeserver.file(w.alice.public(), &path).is_none());
         drop(app);
-        load().await.unwrap().receive(None).await.unwrap();
+        load().await.unwrap().receive_known(None).await.unwrap();
     }
     assert_eq!(
         w.homeserver.file(w.alice.public(), &path),
@@ -9978,7 +10005,7 @@ pub(super) async fn writes_kept_during_a_freeze_reach_the_next_service() {
     let old_ops = w.dispatch.applied().len();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     publish_at(
         &w,
         &next,
@@ -9987,7 +10014,7 @@ pub(super) async fn writes_kept_during_a_freeze_reach_the_next_service() {
         None,
     );
     for _ in 0..6 {
-        if !app.receive(None).await.unwrap().more {
+        if !app.receive_known(None).await.unwrap().more {
             break;
         }
     }
@@ -10108,7 +10135,7 @@ async fn loss_upload_with_records(count: usize) {
     };
     let mut app = load().await.unwrap();
     app.refresh_identity().await.unwrap();
-    let first = app.receive(None).await;
+    let first = app.receive_known(None).await;
     let first_done = app.recovery_info().await.unwrap().unwrap().steps_done;
     assert_eq!(
         app.shared_evidence().await.unwrap(),
@@ -10117,7 +10144,7 @@ async fn loss_upload_with_records(count: usize) {
     );
     drop(app);
     let mut app = load().await.unwrap();
-    let second = app.receive(None).await;
+    let second = app.receive_known(None).await;
     assert_eq!(
         app.shared_evidence().await.unwrap(),
         kept,
@@ -10862,7 +10889,7 @@ async fn read_into_nothing_here(
     )
     .await;
     let me = app.app_id();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let backup = app.backup().await.unwrap();
     let record = app.record().clone();
     drop(app);
@@ -10931,7 +10958,7 @@ async fn read_into_nothing_here(
         path: "/directory".into(),
         after: 3,
     });
-    let read = restored.receive(None).await;
+    let read = restored.receive_known(None).await;
     (router, restored, read)
 }
 
@@ -11305,7 +11332,7 @@ async fn assert_loss_followed_across_key_changes(changes: u64) {
     assert_eq!(opening.generation(), 2);
     // The sequence's items from the recovery record on are verified, and later calls work.
     let seq = note_at(&lost.w, &serving, me, "after the key changes");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     assert!(app.alarm().is_none());
 }
@@ -11330,7 +11357,7 @@ pub(crate) async fn loss_registration_unanswered(
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     let mut app = load_loss(&lost, Arc::clone(&store)).await.unwrap();
     app.refresh_identity().await.unwrap();
-    app.receive(None).await.unwrap_err();
+    app.receive_known(None).await.unwrap_err();
     // Not dated yet, and told so.
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.step, crate::app::RecoveryStep::Register);
@@ -11477,7 +11504,7 @@ async fn loss_interrupted_then_key_changed(
     interrupt(&lost);
     app.refresh_identity().await.unwrap();
     // The read reports the interrupted step, or fails at it.
-    let _ = app.receive(None).await;
+    let _ = app.receive_known(None).await;
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.step, step, "{:#?}", lost.router.log());
     assert_eq!(app.cursor().generation, 2);
@@ -11500,7 +11527,7 @@ async fn assert_loss_finishes_after_a_key_change_at(
     let (lost, mut app, changed) = loss_interrupted_then_key_changed(step, retain, interrupt).await;
     let mut events = Vec::new();
     for pass in 0..3 {
-        match app.receive(None).await {
+        match app.receive_known(None).await {
             Ok(report) => events.extend(report.events),
             Err(error) => panic!("{error:?} {:#?}", lost.router.log()),
         }
@@ -11529,7 +11556,7 @@ async fn assert_loss_finishes_after_a_key_change_at(
     assert_eq!(app.cursor().generation, 3);
     // Later calls work at the changed key.
     let seq = note_at(&lost.w, &changed, app.app_id(), "after the key change");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     (lost, app)
 }
@@ -11581,7 +11608,7 @@ async fn test_loss_upload_interrupted_by_a_key_change_runs_before_the_read() {
         .await;
     let seq = note_at(&lost.w, &changed, app.app_id(), "waiting at the new key");
     let report = app
-        .receive(None)
+        .receive_known(None)
         .await
         .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
     assert!(received(&report.events, seq), "{:?}", report.events);
@@ -11638,7 +11665,7 @@ async fn test_loss_at_the_list_step_after_a_key_change_is_followed_and_the_read_
     let seq = note_at(&lost.w, &changed, app.app_id(), "waiting at the new key");
     let start = lost.router.log().len();
     let report = app
-        .receive(None)
+        .receive_known(None)
         .await
         .unwrap_or_else(|e| panic!("{e:?} {:#?}", lost.router.log()));
     assert!(!report.stopped);

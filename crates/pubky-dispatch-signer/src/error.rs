@@ -16,8 +16,12 @@ use crate::protocol::ProtocolError;
 #[non_exhaustive]
 pub enum SignerError {
     /// The identity key couldn't be loaded, stored or used.
-    #[error(transparent)]
+    #[error("identity key: {0}")]
     Key(#[from] KeyError),
+    /// The one-time key of a take-over couldn't be loaded or deleted, or isn't the one the
+    /// hand-over is sealed to (Dispatch wire 3.12).
+    #[error("one-time hand-over key: {0}")]
+    HandoverKey(#[source] KeyError),
     /// A rule refused what was asked: the signer shows the user why.
     #[error(transparent)]
     Refused(#[from] Refusal),
@@ -323,9 +327,16 @@ pub enum Refusal {
         since_ms: u64,
     },
     /// This install is taking the identity over: it signs nothing but its first delivery
-    /// until that has won (Dispatch wire 3.12).
+    /// until that has won (Dispatch wire 3.12). A signer opened on a take-over the store holds
+    /// answers this to every step, [`crate::Signer::resume`] included: close it and go on with
+    /// [`crate::Signer::resume_take_over`].
     #[error("refused: the identity is being taken over")]
     TakingOver,
+    /// The app request shown for a hand-over names no one-time key to seal it to (Dispatch wire
+    /// 3.9, 3.12). The new signer makes a request that asks for one
+    /// ([`crate::new_handover_key`]).
+    #[error("refused: the app request asks for no hand-over")]
+    NoHandOverAsked,
     /// The target of a hand-over isn't current at the Dispatch with the certificate the newest
     /// `identity.json` lists for it (Dispatch wire 3.12, 7.4.17).
     #[error("refused: the hand-over's target isn't current")]
@@ -344,8 +355,10 @@ pub enum Refusal {
     /// The take-over's check 3 failed (Dispatch wire 3.12): the Dispatch's copy of `identity.json`
     /// isn't the version handed over, or the Homeserver's is newer or another at its version.
     /// An abort that won, a newer version, or a Dispatch that went back. Nothing was sent, and
-    /// nothing received is kept.
-    #[error("refused: the Dispatch's or the Homeserver's copy isn't the version handed over")]
+    /// nothing received is kept. Or the hand-over would replace a take-over whose first
+    /// delivery it isn't above, as from an old signer whose records went back: nothing changes,
+    /// and the old signer aborts it.
+    #[error("refused: the version handed over isn't the current one")]
     StaleHandOver,
     /// The Dispatch holds a newer version naming `install`, but the proof that it holds the
     /// identity isn't there yet: its signer backup on the Homeserver, holding a newer version
@@ -362,7 +375,8 @@ pub enum Refusal {
     /// wire 3.12).
     #[error("refused: nothing to take back")]
     NothingToTakeBack,
-    /// The store holds no take-over in progress for this identity.
+    /// The store's records name a take-over they don't hold, or a hand-over from this install
+    /// took effect: [`crate::Signer::resume_take_over`] has nothing to go on with.
     #[error("refused: no take-over is in progress")]
     NotTakingOver,
     /// The take-over was cancelled: the Dispatch holds a newer version that isn't this
