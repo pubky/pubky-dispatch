@@ -99,8 +99,9 @@ async fn test_history_is_unknown_after_a_restart_before_a_superseded_write_is_re
     assert_eq!(moved(&s, &tablet, "b").await, listed);
 }
 
-/// Once a part of the feed with stubs is read and saved, a later one puts nothing in doubt that the
-/// app learned in between, also where the app starts again before the later one.
+/// Once a part of the feed with stubs is read and saved, a later stub puts nothing in doubt that the
+/// app learned before it, also where the app starts again in between. A read that stops after the
+/// later one, before its page is saved, leaves the app's place before that stub.
 #[tokio::test]
 async fn test_history_stays_known_from_before_a_later_stub() {
     for restarts in [false, true] {
@@ -129,19 +130,19 @@ async fn stays_known_from_before_a_later_stub(restarts: bool) {
     assert_eq!(moved(&s, &tablet, "d").await, listed);
     if restarts {
         tablet = restarted(&s, tablet).await;
+        // An app that started looks at its own key once, before a write or a read of its keys. In
+        // a page, that saves its place first.
+        put_value(&s, &mut tablet, "e", &value(&["1"])).await;
     }
 
-    // The first write of "e" is a stub before the message, the second comes after it.
-    told(&s);
-    let target = s.target("e");
-    let put = phone.put_record(&target, &value(&["1"]), vec![]).await;
-    put.unwrap();
-    note_to(&s, &tablet);
-    *s.protocol.asks_moved.lock().unwrap() = Some(tablet.record_key(&s.target("d")).unwrap());
-    let put = phone.put_record(&target, &value(&["2"]), vec![]).await;
-    put.unwrap();
-    tablet.receive_known(None).await.unwrap();
-    assert_eq!(told(&s), [listed], "{restarts}");
+    // The phone's bundle is a stub to the tablet, which reads its own next.
+    let (_, place) = tablet.told("sample");
+    store_parts_for(&s, phone.cert());
+    drop(read_to_keys(&s, &mut tablet));
+    assert!(tablet.told("sample").1 > place, "{restarts}");
+    assert_eq!(moved(&s, &tablet, "d").await, listed, "{restarts}");
+    tablet.receive(None).await.unwrap();
+    assert_eq!(moved(&s, &tablet, "d").await, listed, "{restarts}");
 }
 
 /// The device has the delete of "b", but only a stub of the write that listed it.
