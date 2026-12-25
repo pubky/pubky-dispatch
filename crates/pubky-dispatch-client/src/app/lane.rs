@@ -770,6 +770,11 @@ impl App {
         F: Future<Output = Came> + Send + 'static,
     {
         let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
+        let request = move |call| LaneRequest {
+            call,
+            limit_ms,
+            can_go: !redeems,
+        };
         let authority = self.authority();
         let called = move |came| {
             LaneAnswer::Called(Box::new(Called {
@@ -788,18 +793,10 @@ impl App {
             let again = called.clone();
             called(Came::Corrected(Corrected {
                 appends,
-                request: LaneRequest {
-                    call: Box::pin(async move { again(finish.await) }),
-                    limit_ms,
-                    can_go: !redeems,
-                },
+                request: request(Box::pin(async move { again(finish.await) })),
             }))
         });
-        LaneRequest {
-            call,
-            limit_ms,
-            can_go: !redeems,
-        }
+        request(call)
     }
 
     /// The delivery of the own `identity.json` that `lane` still owes once its messages went. It

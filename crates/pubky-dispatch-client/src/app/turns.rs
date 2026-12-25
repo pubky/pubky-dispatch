@@ -782,6 +782,16 @@ mod tests {
         }
         phone.starts();
         assert_eq!(phone.count(|turn| turn.later), half);
+
+        // New work that fits its server only beyond its half there still comes before later work
+        // beyond its own.
+        let mut phone = Phone::new(PEERS_ASKED_AT_ONCE);
+        for n in 0..PEERS_ASKED_AT_ONCE {
+            phone.comes(turn(n, None, true));
+            phone.comes(turn(1_000 + n, Some("one"), false));
+        }
+        phone.starts();
+        assert_eq!(phone.count(|turn| turn.later), half);
     }
 
     /// Nobody gives way while nobody waits, nor for work that couldn't take the place: the

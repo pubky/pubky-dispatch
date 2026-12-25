@@ -54,6 +54,24 @@ fn to(contacts: &[Contact]) -> Vec<[u8; 32]> {
     contacts.iter().map(|contact| contact.pubky).collect()
 }
 
+/// `count` people nobody knows, whose Homeservers never answer.
+fn silent_senders(s: &Setup, latent: &Latent, count: usize) -> Vec<Sender> {
+    let senders: Vec<Sender> = (0..count)
+        .map(|n| Sender::new(&s.w, &format!("sender {n}")))
+        .collect();
+    let mut silent = latent.silent.lock().unwrap();
+    silent.extend(senders.iter().map(Sender::pubky));
+    senders
+}
+
+/// Each of `senders` writes, and the app reads that.
+async fn write_all(s: &Setup, app: &mut App, senders: &[Sender]) {
+    for sender in senders {
+        sender.note(&s.w, app.app_id());
+    }
+    while app.receive(None).await.unwrap().more {}
+}
+
 /// Ask what is due while the clock goes on, until `done`. Returns how long that took.
 async fn drive_until(s: &Setup, app: &mut App, done: impl Fn() -> bool) -> u64 {
     let took_ms = drive_or_end(s, app, &done).await;
@@ -63,6 +81,11 @@ async fn drive_until(s: &Setup, app: &mut App, done: impl Fn() -> bool) -> u64 {
 
 /// The same, or until nothing is due any more.
 async fn drive_or_end(s: &Setup, app: &mut App, done: impl Fn() -> bool) -> u64 {
+    drive_and_flush(s, app, u64::MAX, done).await
+}
+
+/// The same, while the app also flushes once `every_ms`.
+async fn drive_and_flush(s: &Setup, app: &mut App, every_ms: u64, done: impl Fn() -> bool) -> u64 {
     let began_ms = s.w.clock.now_ms();
     let took_ms = || s.w.clock.now_ms() - began_ms;
     let app = &tokio::sync::Mutex::new(app);
@@ -79,6 +102,9 @@ async fn drive_or_end(s: &Setup, app: &mut App, done: impl Fn() -> bool) -> u64 
             }
             assert!(took_ms() < 3_600_000, "it never comes");
             s.w.clock.advance_ms(TICK_MS);
+            if took_ms() % every_ms == 0 {
+                app.lock().await.flush_outbox_apart().await.unwrap();
+            }
         }
     });
     if let Either::Left((ended, _)) = select(driving, ticking).await {
@@ -144,17 +170,11 @@ async fn test_turns_silent_servers_hold_up_nobody_else() {
 #[tokio::test]
 async fn test_turns_silent_strangers_hold_up_no_contact() {
     let (s, mut app, latent, _) = known_contacts(0).await;
-    let me = app.app_id();
-    let strangers: Vec<Sender> = (0..PEERS_ASKED_AT_ONCE + 8)
-        .map(|n| Sender::new(&s.w, &format!("stranger {n}")))
-        .collect();
-    *latent.silent.lock().unwrap() = strangers.iter().map(Sender::pubky).collect();
-    for stranger in &strangers {
-        stranger.note(&s.w, me);
-    }
+    let strangers = silent_senders(&s, &latent, PEERS_ASKED_AT_ONCE + 8);
     let carol = Contact::new(&s, "carol");
     let id = queue_to(&s, &mut app, &[carol.pubky]).await;
-    s.note(me);
+    write_all(&s, &mut app, &strangers).await;
+    s.note(app.app_id());
     while app.receive(None).await.unwrap().more {}
     assert!(app.senders_awaited() > PEERS_ASKED_AT_ONCE);
     app.flush_outbox_apart().await.unwrap();
@@ -168,19 +188,17 @@ async fn test_turns_silent_strangers_hold_up_no_contact() {
 
 /// A Homeserver that takes 9 seconds, while many others never answer: a first turn is too short
 /// for it, and the next read has all the time it needs, once its turn comes at one of the places
-/// for whole reads.
+/// for whole reads: behind those whose first turn ended before its own, however many of the
+/// others wait since before that.
 #[tokio::test]
 async fn test_turns_slow_homeserver_gets_a_whole_read() {
     let (s, mut app, latent, _) = known_contacts(0).await;
-    let count = PEERS_ASKED_AT_ONCE + 8;
-    let strangers: Vec<Sender> = (0..count)
-        .map(|n| Sender::new(&s.w, &format!("stranger {n}")))
-        .collect();
-    *latent.silent.lock().unwrap() = strangers.iter().map(Sender::pubky).collect();
-    for stranger in &strangers {
-        stranger.note(&s.w, app.app_id());
-    }
-    while app.receive(None).await.unwrap().more {}
+    write_all(
+        &s,
+        &mut app,
+        &silent_senders(&s, &latent, 3 * PEERS_ASKED_AT_ONCE),
+    )
+    .await;
     let carol = Contact::new(&s, "carol");
     latent.slow_ms.lock().unwrap().insert(carol.pubky, 9_000);
 
@@ -215,9 +233,8 @@ async fn test_turns_slow_homeserver_gets_a_whole_read() {
         Either::Left((_, writing)) => writing.await,
         Either::Right((took_ms, _)) => took_ms,
     };
-    let whole_reads = (2 * (count + 1)).div_ceil(PEERS_ASKED_AT_ONCE) + 1;
-    let whole_reads = u64::try_from(whole_reads).unwrap();
-    let bound_ms = TURN_MS + TICK_MS + whole_reads * (READ_LIMIT_MS + TICK_MS);
+    // Its first turn, then those under way before, those cut before it, and its own.
+    let bound_ms = 2 * (TURN_MS + TICK_MS) + 3 * (READ_LIMIT_MS + TICK_MS);
     assert!(took_ms <= bound_ms, "{took_ms} ms");
     assert_eq!(s.reads_of(&carol.pubky), 2);
 }
@@ -442,10 +459,7 @@ async fn test_turns_silent_servers_are_not_asked_much_more_often() {
     const MINUTES: usize = 10;
     let count = PEERS_ASKED_AT_ONCE + 8;
     let (s, mut app, latent, silent) = known_contacts(count).await;
-    let strangers: Vec<Sender> = (0..count)
-        .map(|n| Sender::new(&s.w, &format!("stranger {n}")))
-        .collect();
-    *latent.silent.lock().unwrap() = strangers.iter().map(Sender::pubky).collect();
+    let strangers = silent_senders(&s, &latent, count);
     for stranger in &strangers {
         stranger.note(&s.w, app.app_id());
     }
@@ -470,4 +484,207 @@ async fn test_turns_silent_servers_are_not_asked_much_more_often() {
         let asked = usize::try_from(s.reads_of(&stranger.pubky())).unwrap();
         assert!((1..=2 * MINUTES).contains(&asked), "a look-up: {asked}");
     }
+}
+
+/// The servers of twice as many contacts as there are places gave no answer last time, and all of
+/// them are due again. They are later work then, so a message and the look-up of a contact who
+/// writes wait for one turn at most.
+#[tokio::test]
+async fn test_turns_contacts_silent_last_time_are_later_work() {
+    let count = 2 * PEERS_ASKED_AT_ONCE;
+    let (s, mut app, _, silent) = known_contacts(count).await;
+    fail_all(&s, &mut app, &silent).await;
+    let last = app.queue(note_to_bob(&s, "last")).await.unwrap();
+    app.flush_message_apart(&last).await.unwrap();
+    let took_ms = drive_until(&s, &mut app, || s.peer.received().contains(&last)).await;
+    assert!(took_ms <= TURN_MS + TICK_MS, "a message: {took_ms} ms");
+
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let senders = silent_senders(&s, &latent, count);
+    for sender in &senders {
+        app.keep_peer(&sender.pubky()).await.unwrap();
+    }
+    write_all(&s, &mut app, &senders).await;
+    drive_or_end(&s, &mut app, || false).await;
+    s.w.clock.advance_ms(SENDER_REREAD_MS);
+    while app.receive(None).await.unwrap().more {}
+    assert_eq!(app.senders_awaited(), count);
+    let bob = s.w.bob.public();
+    s.note(app.app_id());
+    app.receive(None).await.unwrap();
+    let reads = s.reads_of(&bob);
+    let took_ms = drive_until(&s, &mut app, || s.reads_of(&bob) > reads).await;
+    assert!(took_ms <= TURN_MS + TICK_MS, "a look-up: {took_ms} ms");
+}
+
+/// Every one of `contacts` gives no answer to a message, and is silent from then on, with
+/// that message due again.
+async fn fail_all(s: &Setup, app: &mut App, contacts: &[Contact]) {
+    for contact in contacts {
+        *contact.silent.fails.lock().unwrap() = Some("inbox");
+    }
+    queue_to(s, app, &to(contacts)).await;
+    app.flush_outbox().await.unwrap();
+    for contact in contacts {
+        *contact.silent.route.lock().unwrap() = Some("inbox");
+        *contact.silent.fails.lock().unwrap() = None;
+    }
+    app.flush_outbox_apart().await.unwrap();
+}
+
+/// Many contacts gave no answer last time, and one of them is back, the last one by its key. The
+/// app flushes again and again, long before each of them had its turn: nobody loses their number
+/// in the line for it, and nobody comes first for their key.
+#[tokio::test]
+async fn test_turns_contact_that_is_back_has_its_turn_whatever_its_key() {
+    for count in [40, 3 * PEERS_ASKED_AT_ONCE] {
+        let (s, mut app, _, mut contacts) = known_contacts(count + 1).await;
+        contacts.sort_unstable_by_key(|contact| contact.pubky);
+        fail_all(&s, &mut app, &contacts).await;
+        let back = contacts.last().unwrap();
+        *back.silent.route.lock().unwrap() = None;
+        let received = || back.dispatch.received().len() == 2;
+        let took_ms = drive_and_flush(&s, &mut app, TURN_MS / 2, received).await;
+        assert!(received());
+        // The first turn of everybody, as nobody else waits.
+        let turns = u64::try_from((count + 1).div_ceil(PEERS_ASKED_AT_ONCE)).unwrap();
+        assert!(took_ms <= turns * (TURN_MS + TICK_MS), "{took_ms} ms");
+    }
+}
+
+/// A Homeserver that never answers, of a contact whose document the app holds, while others
+/// always wait: the read is cut once, and the next turn sends the message by that document.
+#[tokio::test]
+async fn test_turns_document_held_stands_for_a_read_cut_short() {
+    let count = 3 * PEERS_ASKED_AT_ONCE;
+    let (s, mut app, latent, contacts) = known_contacts(count).await;
+    // So many first reads that this one has no place for a whole read.
+    let before = PEERS_ASKED_AT_ONCE / 2 + 8;
+    let carol = &contacts[before];
+    for contact in &contacts {
+        contact.silence(&latent, "inbox");
+    }
+    carol.answer(&latent);
+    latent.silent.lock().unwrap().insert(carol.pubky);
+    let reads = s.reads_of(&carol.pubky);
+    for contact in &contacts {
+        let id = queue_to(&s, &mut app, &[contact.pubky]).await;
+        app.flush_message_apart(&id[0]).await.unwrap();
+    }
+    let received = || carol.dispatch.received().len() == 2;
+    let took_ms = drive_until(&s, &mut app, received).await;
+    assert!(took_ms >= TURN_MS, "it was no turn too short: {took_ms} ms");
+    assert!(
+        took_ms <= new_work_ms(before) + later_work_ms(before),
+        "{took_ms} ms"
+    );
+    assert_eq!(s.reads_of(&carol.pubky) - reads, 1);
+}
+
+/// A Homeserver that takes 9 seconds, before a crowd whose Homeservers never answer: its first
+/// read is cut short, and it has the next place for a whole one. No first read of the others
+/// takes that place, and none of theirs cut short later comes before it, whether the crowd is to
+/// be sent to or looked up.
+#[tokio::test]
+async fn test_turns_read_cut_short_has_the_next_place_for_a_whole_one() {
+    let (before, count) = (PEERS_ASKED_AT_ONCE / 2 + 8, 5 * PEERS_ASKED_AT_ONCE);
+    for looks_up in [false, true] {
+        let (s, mut app, latent, _) = known_contacts(0).await;
+        let carol = Contact::new(&s, "carol");
+        latent.slow_ms.lock().unwrap().insert(carol.pubky, 9_000);
+        let id = queue_to(&s, &mut app, &[carol.pubky]).await;
+        if looks_up {
+            let senders = silent_senders(&s, &latent, count);
+            for sender in &senders {
+                app.keep_peer(&sender.pubky()).await.unwrap();
+            }
+            write_all(&s, &mut app, &senders[..before]).await;
+            app.flush_message_apart(&id[0]).await.unwrap();
+            write_all(&s, &mut app, &senders[before..]).await;
+        } else {
+            let others: Vec<Contact> = (0..count)
+                .map(|n| Contact::new(&s, &format!("other-{n}")))
+                .collect();
+            for contact in &others {
+                contact.silence(&latent, "identity.json");
+            }
+            let ids = queue_to(&s, &mut app, &to(&others)).await;
+            for id in ids[..before].iter().chain(&id).chain(&ids[before..]) {
+                app.flush_message_apart(id).await.unwrap();
+            }
+        }
+        let took_ms = drive_until(&s, &mut app, || carol.dispatch.received() == id).await;
+        let bound_ms = TURN_MS + 2 * (READ_LIMIT_MS + TICK_MS);
+        assert!(took_ms <= bound_ms, "looks up {looks_up}: {took_ms} ms");
+        assert_eq!(s.reads_of(&carol.pubky), 2, "looks up: {looks_up}");
+    }
+}
+
+/// The same for the look-up of a contact who writes: its second read is a whole one.
+#[tokio::test]
+async fn test_turns_look_up_cut_short_has_a_whole_read_next() {
+    let (before, count) = (PEERS_ASKED_AT_ONCE / 2 + 8, 5 * PEERS_ASKED_AT_ONCE);
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let bob = s.w.bob.public();
+    latent.slow_ms.lock().unwrap().insert(bob, 9_000);
+    let senders = silent_senders(&s, &latent, count);
+    for sender in &senders {
+        app.keep_peer(&sender.pubky()).await.unwrap();
+    }
+    write_all(&s, &mut app, &senders[..before]).await;
+    let seq = s.note(app.app_id());
+    write_all(&s, &mut app, &senders[before..]).await;
+    let reads = s.reads_of(&bob);
+    let began_ms = s.w.clock.now_ms();
+    let next_ms = began_ms + TURN_MS + 2 * (READ_LIMIT_MS + TICK_MS);
+    drive_until(&s, &mut app, || s.w.clock.now_ms() >= next_ms).await;
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(s.reads_of(&bob) - reads, 2);
+}
+
+/// A contact who answers at once, but not as fast as two messages need, has one of them in its
+/// first turn. It is new work again by that, so the other goes behind the new work that waits,
+/// and not behind all those who gave no answer last time.
+#[tokio::test]
+async fn test_turns_contact_that_took_a_message_is_new_work_again() {
+    let later = 3 * PEERS_ASKED_AT_ONCE;
+    let (s, mut app, latent, contacts) = known_contacts(later + PEERS_ASKED_AT_ONCE).await;
+    let (silent_before, silent_now) = contacts.split_at(later);
+    fail_all(&s, &mut app, silent_before).await;
+    let carol = Contact::new(&s, "carol");
+    carol.silent.slow_ms.store(600, Ordering::SeqCst);
+    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+    for id in &ids {
+        app.flush_message_apart(id).await.unwrap();
+    }
+    for contact in silent_now {
+        contact.silence(&latent, "inbox");
+        let id = queue_to(&s, &mut app, &[contact.pubky]).await;
+        app.flush_message_apart(&id[0]).await.unwrap();
+    }
+    let took_ms = drive_until(&s, &mut app, || carol.dispatch.received() == ids).await;
+    assert!(took_ms > TURN_MS, "one turn was enough: {took_ms} ms");
+    let bound_ms = 4 * (TURN_MS + TICK_MS);
+    assert!(took_ms <= bound_ms, "{took_ms} ms");
+}
+
+/// The user acts on somebody while a first turn reads their document: that look-up doesn't share
+/// a read that ends with the turn.
+#[tokio::test]
+async fn test_turns_look_up_of_the_host_shares_no_short_read() {
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let bob = s.w.bob.public();
+    latent.slow_ms.lock().unwrap().insert(bob, 9_000);
+    let reads = s.reads_of(&bob);
+    let mut short = pin!(app.ask_identity(&bob, Some(TURN_MS)).ask());
+    assert!(short.as_mut().now_or_never().is_none());
+    let lookup = app.begin_identity_lookup(&bob, true).await.unwrap();
+    let mut whole = pin!(lookup.ask.expect("a read").ask());
+    assert!(whole.as_mut().now_or_never().is_none());
+    s.w.clock.advance_ms(TURN_MS);
+    assert!(short.await.identity().unwrap().cut);
+    s.w.clock.advance_ms(9_000 - TURN_MS);
+    assert!(whole.await.identity().unwrap().copy.is_some());
+    assert_eq!(s.reads_of(&bob) - reads, 2);
 }
