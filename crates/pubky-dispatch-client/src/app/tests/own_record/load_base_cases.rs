@@ -33,7 +33,7 @@ async fn joined(w: &World, store: &Arc<MemoryStore>) -> App {
     app.set_protocol_member(TASKS, member(json!({ "t": 1 })), None)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app
 }
 
@@ -353,7 +353,7 @@ async fn test_own_record_load_member_change_comes_after_an_earlier_message_of_it
         .unwrap();
     let mut events = app.take_events();
     w.clock.advance_ms(1_000);
-    events.extend(app.receive(None).await.unwrap().events);
+    events.extend(app.receive_known(None).await.unwrap().events);
     let note = events
         .iter()
         .position(|e| matches!(e, AppEvent::MessageReceived { .. }));
@@ -682,7 +682,7 @@ async fn test_own_record_load_member_change_comes_before_a_later_message_while_a
     assert!(app.state.pending_record.is_some());
     let mut events = app.take_events();
     w.clock.advance_ms(1_000);
-    events.extend(app.receive(None).await.unwrap().events);
+    events.extend(app.receive_known(None).await.unwrap().events);
     assert!(app.state.pending_record.is_some());
     let notes: Vec<usize> = events
         .iter()

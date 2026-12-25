@@ -765,7 +765,7 @@ async fn lost_over_a_bad_entry(
     app.set_protocol_member(PROTO, member(json!({ "a": 1 })), expiry)
         .await
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(w.published(id), Some(bytes_of(app.record())));
     let record = app.record().clone();
     drop(app);
@@ -1220,7 +1220,7 @@ async fn test_own_record_entry_is_gone_on_over_for_a_listing_of_a_running_app() 
     // The chain moves on, so the next listing looks at the entry again.
     let target = RecordTarget::new(collection, b"key");
     app.put_record(&target, b"{}", vec![]).await.unwrap();
-    assert!(!app.receive(None).await.unwrap().more);
+    assert!(!app.receive_known(None).await.unwrap().more);
     unverifiable_record(&w, id);
     w.dispatch.push_missed(3, START, START + 1);
     let (note, _) = w.note(id, "after the missed item");
@@ -1229,7 +1229,7 @@ async fn test_own_record_entry_is_gone_on_over_for_a_listing_of_a_running_app() 
     let mut more = true;
     for _ in 0..4 {
         w.clock.advance_ms(1_000);
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         events.extend(report.events);
         more = report.more;
     }
@@ -1245,12 +1245,12 @@ async fn test_own_record_entry_is_gone_on_over_for_a_listing_of_a_running_app() 
     w.dispatch.push_missed(3, START, START + 1);
     for _ in 0..2 {
         w.clock.advance_ms(1_000);
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
     assert!(!app.listing_owed().await.unwrap());
     assert_eq!(w.app_puts(), puts + 1);
     verifiable_entry(&w, id);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(
         (app.state.base_unread, app.state.unread_entry),
         (None, None)
@@ -1279,8 +1279,10 @@ async fn test_own_record_listing_beside_a_bad_key_leaves_it_to_the_feeds_end() {
     assert!(restored.listing_owed().await.unwrap());
     let went_on = |app: &App| app.state.unread_entry.unwrap().went_on;
     assert!(!went_on(&restored));
-    for _ in 0..2 {
-        restored.receive(None).await.unwrap();
+    let mut reads = 1;
+    while restored.receive(None).await.unwrap().more {
+        reads += 1;
+        assert!(reads < 8, "the feed ends");
     }
     assert!(!restored.listing_owed().await.unwrap());
     assert!(went_on(&restored));

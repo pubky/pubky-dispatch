@@ -1,7 +1,8 @@
 //! `documents.json`: every signed document of Dispatch wire 3 but the key bundle, the signer
 //! hand-over and the signer backup, with the permission and scope rules, the conflict of two
 //! app records, the unfreeze and the discard answer, the auth request an app request binds,
-//! and the approval with its companion claim (Dispatch wire 2.2, 3).
+//! the request that asks for a hand-over, on its own and in a link, and the approval with its
+//! companion claim (Dispatch wire 2.2, 3).
 //!
 //! Every document is checked in its carrying and compact forms, its document bytes and hash,
 //! verified, signed again from the fixed keys, read through the records API, and written
@@ -11,14 +12,14 @@ use std::collections::HashMap;
 
 use ed25519_dalek::SigningKey;
 use pubky_dispatch_core::enc::{app_id_decode, b64 as b64e, x25519_low_order};
-use pubky_dispatch_core::keys::AppKeys as DispatchAppKeys;
+use pubky_dispatch_core::keys::{AppKeys as DispatchAppKeys, HandoverKey};
 use pubky_dispatch_core::records::{
     self, ACCOUNT_OBSERVATION_VALIDITY_MS, AccountBinding, AccountMarkInput,
-    AccountObservationBody, AccountView, AppCert, AppRecord, AppRequest, AuthRequest,
-    CLOCK_TOLERANCE_MS, CarriedAccountObservation, DAY_MS, Delivery, DiscardAnswer, Enrollment,
-    EnrollmentBody, ExportTransfer, Freeze, IdentityBody, IdentityDoc, KeptProofs, ListedApp,
-    ReceiveKeyRecord, RecordOrder, RecordView, RenewedCert, ServiceKeyEntry, SignerView, Standing,
-    Unfreeze, UnfreezeAt, VersionOrder,
+    AccountObservationBody, AccountView, AppCert, AppRecord, AppRequest, AppRequestBody,
+    ApprovalClaim, AuthRequest, CLOCK_TOLERANCE_MS, CarriedAccountObservation, DAY_MS, Delivery,
+    DiscardAnswer, Enrollment, EnrollmentBody, ExportTransfer, Freeze, IdentityBody, IdentityDoc,
+    KeptProofs, ListedApp, ReceiveKeyRecord, RecordOrder, RecordView, RenewedCert, ServiceKeyEntry,
+    SignerView, Standing, Unfreeze, UnfreezeAt, VersionOrder,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::time::parse_rfc3339;
@@ -29,6 +30,9 @@ use crate::common::*;
 
 /// The static vectors' start time (README "Times").
 const START: &str = "2026-01-01T00:00:00.000Z";
+
+/// The request with which the phone asks to take alice's identity over.
+const HANDOVER_REQUEST: &str = "phone app request, asking for a hand-over";
 
 const REMOVED_WALLET: &str = "alice identity.json, wallet removed after renewal closed";
 
@@ -114,8 +118,10 @@ pub(super) fn emit_document(index: usize, label: &str, signed: &SignedDoc) {
     );
 }
 
-/// The auth session and capabilities the wallet binds in its app request.
-fn auth_request(input: &Value, app: &AppKeys) -> AuthRequest {
+/// The auth session and capabilities that `app` binds in its app request, from the inputs of
+/// `file` at `path`.
+fn auth_request(file: &Value, path: &str, app: &AppKeys) -> AuthRequest {
+    let input = file.pointer(path).unwrap();
     let auth = AuthRequest {
         client_id: st(input, "client_id").into(),
         client_key: pubky_dispatch_core::sig::public_of(&seed(st(input, "client_seed_label"))),
@@ -127,7 +133,7 @@ fn auth_request(input: &Value, app: &AppKeys) -> AuthRequest {
     };
     generated_members(
         "documents.json",
-        "/auth_request",
+        path,
         &[
             ("caps", json!(auth.caps)),
             ("client_key", json!(b64e(&auth.client_key))),
@@ -400,7 +406,7 @@ fn test_vectors_removed_wallet_is_signed_from_the_closed_identity() {
 
 /// The signed carriers issued from the document inputs, indexed by name.
 pub(super) fn issue_documents() -> HashMap<String, SignedDoc> {
-    use records::{AppRecordBody, AppRequestBody, FreezeBody, ReceiveKeyBody};
+    use records::{AppRecordBody, FreezeBody, ReceiveKeyBody};
     let file = load("documents.json");
     super::generation::check_annotations("documents.json", &file);
     let entries = arr(&file, "documents");
@@ -408,7 +414,7 @@ pub(super) fn issue_documents() -> HashMap<String, SignedDoc> {
     let alice = keys.identity("alice");
     let key = keys.identity_key(&alice);
     let wallet = keys.app("wallet");
-    let auth = auth_request(&file["auth_request"], wallet);
+    let auth = auth_request(&file, "/auth_request", wallet);
     let issued = IssuedDocuments::new(&keys, entries);
     let certs = &issued.certs;
     let base = &issued.identities["alice identity.json"];
@@ -477,6 +483,9 @@ pub(super) fn issue_documents() -> HashMap<String, SignedDoc> {
             )
             .unwrap();
             emit(&mut docs, i, labels::sig::APP_REQUEST, request.signed());
+        } else if name == HANDOVER_REQUEST {
+            let request = handover_request_cases(&keys, &file);
+            emit(&mut docs, i, labels::sig::APP_REQUEST, request.signed());
         } else {
             assert_eq!(name, "alice export transfer, for export.json's manifest");
             assert_eq!(st(c, "signer"), "alice identity key");
@@ -486,9 +495,123 @@ pub(super) fn issue_documents() -> HashMap<String, SignedDoc> {
     document_variants(&keys, &file, cert, &docs);
     size_cap_cases(&keys, &file, cert, &docs);
     check_identity_rejections(&keys, &file, base.signed());
-    approval_cases(&keys, &file, &docs["wallet app request"], cert, base);
+    approval_cases(&keys, &file, &docs["wallet app request"], &auth, cert, base);
     descriptions(&file, entries);
     docs
+}
+
+/// The one-time key the phone asks for the hand-over with (Dispatch wire 3.9, 3.12).
+pub(super) fn handover_key() -> HandoverKey {
+    let file = load("documents.json");
+    let label = st(&file["handover_request"], "handover_key_seed_label");
+    HandoverKey::from_secret(seed(label))
+}
+
+/// The phone's request for the hand-over, as published.
+pub(super) fn handover_request() -> SignedDoc {
+    let file = load("documents.json");
+    let entry = arr(&file, "documents")
+        .iter()
+        .find(|d| d["name"] == HANDOVER_REQUEST);
+    signed_of(&entry.unwrap()["signed"])
+}
+
+/// The parameters that carry `request` in a link (Dispatch wire 3.10.1).
+fn link_of(request: &AppRequest) -> Value {
+    let body = request.body();
+    let mut short = vec![
+        b64e(&body.signing_key),
+        b64e(&body.bundle_key),
+        b64e(&request.signed().sig_bytes().unwrap()),
+    ];
+    short.extend(body.scopes.iter().cloned());
+    let mut link = json!({ REQUEST_PARAMETER: short.join(".") });
+    if let Some(key) = body.handover_key {
+        link[HANDOVER_KEY_PARAMETER] = json!(b64e(&key));
+    }
+    link
+}
+
+/// The signed request a reader builds again from the parameters of `link` and the link's auth
+/// request (Dispatch wire 3.10.1).
+fn request_of_link(link: &Value, auth: &AuthRequest) -> SignedDoc {
+    let mut parts = st(link, REQUEST_PARAMETER).split('.');
+    let signing_key = b64n::<32>(parts.next().unwrap());
+    let bundle_key = b64n::<32>(parts.next().unwrap());
+    let sig = b64n::<64>(parts.next().unwrap());
+    let handover_key = link.get(HANDOVER_KEY_PARAMETER);
+    let body = AppRequestBody {
+        app_id: pubky_dispatch_core::enc::app_id_bytes(&signing_key),
+        signing_key,
+        bundle_key,
+        scopes: parts.map(str::to_owned).collect(),
+        client_id: auth.client_id.clone(),
+        client_key: auth.client_key,
+        caps: auth.caps.clone(),
+        secret_hash: auth.secret_hash(),
+        handover_key: handover_key.map(|key| b64n(key.as_str().unwrap())),
+    };
+    SignedDoc::from_parts(&body.to_json().unwrap(), &sig)
+}
+
+const REQUEST_PARAMETER: &str = "x-pubky-dispatch-request";
+const HANDOVER_KEY_PARAMETER: &str = "x-pubky-dispatch-handover-key";
+
+/// Sign the phone's request for the hand-over and its link, and the ones refused.
+fn handover_request_cases(keys: &Keys, file: &Value) -> AppRequest {
+    let case = &file["handover_request"];
+    let app = keys.app(st(case, "app"));
+    let signer = app_keys(app);
+    let auth = auth_request(file, "/handover_request/auth_request", app);
+    let key = handover_key();
+    let plain = AppRequestBody::new(&signer, app.scopes.clone(), &auth);
+    let asking = |handover_key| AppRequestBody {
+        handover_key: Some(handover_key),
+        ..plain.clone()
+    };
+    let request = AppRequest::sign(&signer, asking(key.public())).unwrap();
+    generated_members(
+        "documents.json",
+        "/handover_request",
+        &[
+            ("handover_key", json!(b64e(&key.public()))),
+            ("handover_key_secret_hex", json!(hex::encode(key.secret()))),
+            ("link", link_of(&request)),
+        ],
+    );
+    for (i, c) in arr(case, "rejections").iter().enumerate() {
+        let handover_key = match st(c, "name") {
+            "a handover_key of low order" => [0; 32],
+            "the bundle key as handover_key" => app.bundle_public,
+            name => panic!("unknown request rejection {name}"),
+        };
+        let body = asking(handover_key).to_json().unwrap();
+        let signed = signer.sign_doc(labels::sig::APP_REQUEST, &[], body);
+        emit_variant(&format!("/handover_request/rejections/{i}"), &signed);
+    }
+    for (i, c) in arr(case, "link_rejections").iter().enumerate() {
+        let mut link = link_of(&request);
+        match st(c, "name") {
+            "another handover_key" => {
+                let other = HandoverKey::from_secret(seed(st(c, "handover_key_seed_label")));
+                link[HANDOVER_KEY_PARAMETER] = json!(b64e(&other.public()));
+            }
+            "the handover_key left out" => {
+                link.as_object_mut().unwrap().remove(HANDOVER_KEY_PARAMETER);
+            }
+            "a handover_key added to a request that names none" => {
+                link = link_of(&AppRequest::sign(&signer, plain.clone()).unwrap());
+                link[HANDOVER_KEY_PARAMETER] = json!(b64e(&key.public()));
+            }
+            name => panic!("unknown link rejection {name}"),
+        }
+        generated_members(
+            "documents.json",
+            &format!("/handover_request/link_rejections/{i}"),
+            &[("link", link)],
+        );
+    }
+    request
 }
 
 /// Sign a variant with one wire member changed, retaining the encoder's field order.
@@ -743,6 +866,7 @@ fn approval_cases(
     keys: &Keys,
     file: &Value,
     request: &SignedDoc,
+    auth: &AuthRequest,
     cert: &AppCert,
     identity: &IdentityDoc,
 ) {
@@ -777,6 +901,7 @@ fn approval_cases(
     .unwrap();
     let value: Value = serde_json::from_slice(&good.to_json().unwrap()).unwrap();
     generated_members("documents.json", "/approval", &[("approval", value)]);
+    claim_cases(keys, &approval["claim"], auth, &good);
     for (i, c) in arr(approval, "rejections").iter().enumerate() {
         let last = int(c, "last_epoch");
         let value = json!({
@@ -813,6 +938,54 @@ fn approval_cases(
             "documents.json",
             &format!("/approval/rejections/{i}"),
             &[("approval", value)],
+        );
+    }
+}
+
+/// The text the companion claim's signed bytes begin with (Dispatch wire 3.10).
+fn claim_prefix() -> String {
+    format!(
+        "{}|{}|",
+        records::CLAIM_PARAMETER,
+        records::APPROVAL_CLAIM_TYPE
+    )
+}
+
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::{Digest as _, Sha256};
+    Sha256::digest(bytes).into()
+}
+
+/// Sign the approval's companion claim, and the signatures its reader refuses.
+fn claim_cases(keys: &Keys, case: &Value, auth: &AuthRequest, approval: &records::Approval) {
+    let alice = keys.identity("alice");
+    let claim = ApprovalClaim::sign(&keys.identity_key(&alice), auth, approval).unwrap();
+    generated_members(
+        "documents.json",
+        "/approval/claim",
+        &[
+            ("plaintext_b64", json!(b64e(&claim.plaintext()))),
+            (
+                "secret_sha256_hex",
+                json!(hex::encode(sha256(&auth.secret))),
+            ),
+            ("signed_prefix", json!(claim_prefix())),
+        ],
+    );
+    for (i, c) in arr(case, "rejections").iter().enumerate() {
+        let (signer, digest) = match st(c, "name") {
+            "signed for another auth secret" => (alice, sha256(&seed(st(c, "secret_seed_label")))),
+            "the secret's BLAKE3 hash in place of its SHA-256" => (alice, auth.secret_hash()),
+            "signed with another identity's key" => (keys.identity("bob"), sha256(&auth.secret)),
+            name => panic!("unknown claim rejection {name}"),
+        };
+        let key = SigningKey::from_bytes(&keys.identity_secrets[&signer]);
+        let message = [claim_prefix().as_bytes(), &digest, claim.json()].concat();
+        let sig = ed25519_dalek::Signer::sign(&key, &message).to_bytes();
+        generated_members(
+            "documents.json",
+            &format!("/approval/claim/rejections/{i}"),
+            &[("sig", json!(b64e(&sig)))],
         );
     }
 }
@@ -896,6 +1069,7 @@ fn test_vectors_documents_readers() {
     check_identity_docs(&keys, &docs, &certs);
     check_enrollments(&keys, &docs);
     check_app_request(&keys, &v, &docs, &certs);
+    check_handover_request(&keys, &v, &docs[HANDOVER_REQUEST].signed, &certs);
     check_export_transfer(&keys, &docs);
     check_app_record_conflict(&keys, &v, &docs);
     check_app_record_protocols(&keys, &v);
@@ -1595,7 +1769,7 @@ fn check_app_request(
         "it names no identity"
     );
 
-    let auth = auth_request(&v["auth_request"], wallet);
+    let auth = auth_request(v, "/auth_request", wallet);
     assert!(request.binds(&auth));
     assert_eq!(body.secret_hash, auth.secret_hash());
     records::check_caps(&body.caps, &body.app_id).unwrap();
@@ -1632,6 +1806,43 @@ fn check_app_request(
     assert!(error.to_string().contains("step 2"), "{error}");
     let error = check(&without, &auth, &[body.app_id]).unwrap_err();
     assert!(error.to_string().contains("step 4"), "{error}");
+}
+
+/// `handover_request`: the phone's request for the hand-over (Dispatch wire 3.9), naming its
+/// one-time key, the parameters that carry it in a link (3.10.1), and the ones refused.
+fn check_handover_request(
+    keys: &Keys,
+    v: &Value,
+    signed: &SignedDoc,
+    certs: &HashMap<String, AppCert>,
+) {
+    let case = &v["handover_request"];
+    let phone = keys.app(st(case, "app"));
+    let auth = auth_request(v, "/handover_request/auth_request", phone);
+    let request = AppRequest::verify(signed).unwrap();
+    assert!(request.binds(&auth));
+    assert!(request.has_keys_of(&certs["phone certificate"]));
+    let key = HandoverKey::from_secret(hx32(st(case, "handover_key_secret_hex")));
+    assert_eq!(b64e(&key.public()), st(case, "handover_key"));
+    assert_eq!(request.body().handover_key, Some(key.public()));
+    let text = String::from_utf8(signed.body_bytes().unwrap()).unwrap();
+    assert!(
+        text.ends_with(&format!(",\"handover_key\":\"{}\"}}", b64e(&key.public()))),
+        "the last member"
+    );
+
+    assert_eq!(link_of(&request), case["link"]);
+    assert_eq!(&request_of_link(&case["link"], &auth), signed);
+    for c in arr(case, "rejections") {
+        let Err(Error::Invalid(error)) = AppRequest::verify(&signed_of(&c["signed"])) else {
+            panic!("{}", st(c, "rule"))
+        };
+        assert_eq!(quoted(&error), st(c, "error"), "{}", st(c, "rule"));
+    }
+    for c in arr(case, "link_rejections") {
+        let error = AppRequest::verify(&request_of_link(&c["link"], &auth)).unwrap_err();
+        assert!(matches!(error, Error::Signature(_)), "{}", st(c, "rule"));
+    }
 }
 
 /// Alice's export transfer (Dispatch wire 3.11), for `export.json`'s manifest.
@@ -1777,10 +1988,7 @@ fn check_approval(
     docs: &HashMap<String, Doc>,
     certs: &HashMap<String, AppCert>,
 ) {
-    use pubky_dispatch_core::records::{
-        Approval, ApprovalClaim, BundlePart, KeyBundle, KeyBundleContents,
-    };
-    use sha2::{Digest as _, Sha256};
+    use pubky_dispatch_core::records::{Approval, BundlePart, KeyBundle, KeyBundleContents};
 
     let keyed = keyed_scopes(&v["approval"]);
     let has_keys = |scope: &str| keyed.contains(scope);
@@ -1788,7 +1996,7 @@ fn check_approval(
     let wallet = keys.app("wallet");
     let wallet_id = app_id_decode(&wallet.app_id).unwrap();
     let request = AppRequest::verify(&docs["wallet app request"].signed).unwrap();
-    let auth = auth_request(&v["auth_request"], wallet);
+    let auth = auth_request(v, "/auth_request", wallet);
     let ap = &v["approval"]["approval"];
     let json = serde_json::to_vec(ap).unwrap();
     let read =
@@ -1857,19 +2065,19 @@ fn check_approval(
     // request's secret, and the approval's JSON bytes.
     let claim = ApprovalClaim::sign(&key, &auth, &approval).unwrap();
     let signed = records::claim_signed_bytes(&auth.secret, claim.json());
-    let prefix = format!(
-        "{}|{}|",
-        records::CLAIM_PARAMETER,
-        records::APPROVAL_CLAIM_TYPE
-    );
-    let digest: [u8; 32] = Sha256::digest(auth.secret).into();
-    let mut expected = prefix.into_bytes();
-    expected.extend_from_slice(&digest);
-    expected.extend_from_slice(&approval.to_json().unwrap());
+    let case = &v["approval"]["claim"];
+    let digest = hx32(st(case, "secret_sha256_hex"));
+    let expected = [
+        st(case, "signed_prefix").as_bytes(),
+        &digest,
+        &approval.to_json().unwrap(),
+    ]
+    .concat();
     assert_eq!(signed, expected);
     // The auth secret's hash in the request is BLAKE3; the claim's is SHA-256.
     assert_ne!(digest, request.body().secret_hash);
-    let plaintext = claim.plaintext();
+    let plaintext = b64(st(case, "plaintext_b64"));
+    assert_eq!(claim.plaintext(), plaintext);
     let received = ApprovalClaim::from_plaintext(&plaintext).unwrap();
     let approval_json = received.verify(&alice, &auth).unwrap();
     assert_eq!(read(approval_json, &wallet.bundle_secret).unwrap(), got);
@@ -1886,6 +2094,18 @@ fn check_approval(
         "another auth secret"
     );
     assert!(received.verify(&keys.identity("bob"), &auth).is_err());
+    let mut changed_json = plaintext.clone();
+    changed_json[10] ^= 1;
+    let refused = |plaintext: &[u8], why: &str| {
+        let claim = ApprovalClaim::from_plaintext(plaintext).unwrap();
+        let error = claim.verify(&alice, &auth).unwrap_err();
+        assert!(matches!(error, Error::Signature(_)), "{why}: {error}");
+    };
+    refused(&changed_json, "another approval");
+    for c in arr(case, "rejections") {
+        let sig = b64n::<64>(st(c, "sig"));
+        refused(&[claim.json(), &sig].concat(), st(c, "rule"));
+    }
 
     // One refusal per step.
     let step = |value: &Value, secret: &[u8; 32]| {

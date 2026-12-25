@@ -16,15 +16,15 @@
 //!   write) passes the checks of Dispatch wire 6.2 "Accepting a write" before it is taken: the
 //!   writer's certificate and signature, the proof or stub that dates it and gives its
 //!   version, the collection's fixed policy and the key's derivation, the writer's standing
-//!   at the write's time, its write scope, and the sealed value opening. Signed evidence of
-//!   misbehaviour is a rollback (Dispatch spec 10.1). A failure that is only the service's
-//!   word, and any failure of the app's own write but a value that doesn't open, leaves the
-//!   write ignored, naming no app. Of those, a write refused for the certificate the service
-//!   shows or a missing date, at a plausible version, is followed, so the next write builds
-//!   on it; the others (a write served for another record, a signature that doesn't verify,
-//!   a version missing or not plausible, an own write) aren't. Any other failure leaves the
-//!   write ignored and shown with the app it names (Dispatch spec 8.2), once for each write,
-//!   at most eight for a record, and followed.
+//!   at the write's time, the scopes the write needs, and the sealed value opening. Signed
+//!   evidence of misbehaviour is a rollback (Dispatch spec 10.1). A failure that is only
+//!   the service's word, and any failure of the app's own write but a value that doesn't
+//!   open, leaves the write ignored, naming no app. Of those, a write refused for the
+//!   certificate the service shows or a missing date, at a plausible version, is followed,
+//!   so the next write builds on it; the others (a write served for another record, a
+//!   signature that doesn't verify, a version missing or not plausible, an own write)
+//!   aren't. Any other failure leaves the write ignored and shown with the app it names
+//!   (Dispatch spec 8.2), once for each write, at most eight for a record, and followed.
 //! - **A write replaces the one held** only if it is newer by the core's rule
 //!   ([`WriteVersion::replaces`]), and only if the protocol finds it doesn't go back on what
 //!   the app has seen there ([`super::Protocol::record_regression`]). A write refused that
@@ -41,10 +41,11 @@ use evidence::{DeleteState, FollowedWrite, Historical, Placement, SignedDelete, 
 pub(super) use page_reader::PageReader;
 pub(super) mod previous;
 
+use std::collections::BTreeSet;
+
+pub(crate) use collection::CollectionPolicies;
 pub use collection::{Collection, PolicyFamily, RecordTarget};
 pub use inventory::CurrentCollection;
-
-use std::collections::BTreeSet;
 
 use pubky_dispatch_core::chain::{ChainEnvelope, SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::{b64, serde_b64, serde_text, unb64_array};
@@ -111,16 +112,17 @@ fn listc_key(id: &[u8; 32]) -> String {
 
 /// `list_due`: the listings of collections the app owes, one per protocol named: of that
 /// protocol's readable collections, owed by the feed item at (generation, `seq`), or, for
-/// `None`, outside the feed (a join, a restore, a certificate taken). One owed outside the
-/// feed is made before a read hands anything; one a feed item owes is made once its
-/// protocol is told through everything before that item, and that protocol is told
-/// nothing after the item meanwhile (`order` module). Each protocol once: the earliest
-/// position stands, and outside the feed comes before any.
+/// `None`, outside the feed (a join, a restore, a certificate taken, a load that finds new
+/// collections). One owed outside the feed is made before a read hands anything; one a feed
+/// item owes is made once its protocol is told through everything before that item, and that
+/// protocol is told nothing after the item meanwhile (`order` module). Each protocol once:
+/// the earliest position stands, and outside the feed comes before any.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ListDue {
     pub(crate) to: Vec<(String, Option<(u64, u64)>)>,
-    /// A page settling an upload must cover this transition, even when a protocol's
-    /// earlier handover remains outstanding.
+    /// A page settling a listing must cover this position, even when a protocol's earlier
+    /// handover remains outstanding: that of an `upload` transition, or of the checkpoint
+    /// after a gap in the chain, whichever is later.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) upload: Option<FeedPosition>,
 }
@@ -151,6 +153,18 @@ impl ListDue {
             .find(|(owed, _)| owed == name)
             .map(|(_, at)| *at)
     }
+
+    /// Owe protocol `name` a listing at the feed item `place`, or outside the feed for `None`.
+    /// One owed outside the feed already stands, and so does one from an item before `place`.
+    pub(crate) fn owe(&mut self, name: String, place: Option<(u64, u64)>) {
+        match (self.at(&name), place) {
+            (Some(None), _) | (Some(Some(_)), Some(_)) => {}
+            _ => {
+                self.to.retain(|(named, _)| *named != name);
+                self.to.push((name, place));
+            }
+        }
+    }
 }
 
 /// The listings owed as `tx` leaves them, or as the store holds them.
@@ -180,20 +194,7 @@ pub(crate) fn owe_listing(tx: &mut Tx, names: &[String]) -> Result<(), AppError>
 /// [`owe_listing`] of every collection of `protocols`, as an app new to all of them does.
 pub(crate) fn owe_first_listing(tx: &mut Tx, protocols: &ProtocolSet) -> Result<(), AppError> {
     owe_listing(tx, &protocols.names())?;
-    tx.put(key::COLLECTIONS, &protocols.collection_names())
-}
-
-/// [`owe_listing`], still covering the upload an earlier listing owed has to cover.
-pub(crate) async fn owe_listing_again(
-    reader: &super::state::Reader,
-    tx: &mut Tx,
-    names: &[String],
-) -> Result<(), AppError> {
-    let due = ListDue {
-        to: names.iter().map(|name| (name.clone(), None)).collect(),
-        upload: list_due_in(reader, tx).await?.upload,
-    };
-    put_list_due(tx, &due)
+    tx.put(key::COLLECTIONS, &protocols.collection_policies()?)
 }
 
 /// Keep the listings owed as `due` names them, in `tx`, each from its beginning
@@ -208,7 +209,7 @@ pub(crate) fn put_list_due(tx: &mut Tx, due: &ListDue) -> Result<(), AppError> {
 /// ([`App::receive`]): a listing that needs more goes on at the next read from the page
 /// it reached, and the read stops before any entry meanwhile (Dispatch spec 8.2, wire
 /// 7.4.4).
-pub const LISTING_PAGES_PER_READ: u32 = 4;
+pub const LISTING_PAGES_PER_READ: u32 = 8;
 
 /// What one call of [`App::list_collection`] took.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,13 +274,14 @@ pub(crate) struct ListProgress {
     /// The collection being listed, and the last key of its last page taken.
     at: Option<(String, String)>,
     /// The lowest `seq` any page taken was read at, `None` before the first: the listing
-    /// misses nothing written up to there.
+    /// misses nothing written up to there. 0 for one that began while the app held a record:
+    /// it only leaves out one deleted since, and tells nothing of the delete.
     #[serde(deserialize_with = "Option::deserialize")]
     since: Option<u64>,
 }
 
 impl ListProgress {
-    fn for_reader(saved: Option<Self>, cert: [u8; 32], generation: u64) -> Self {
+    fn for_reader(saved: Option<Self>, cert: [u8; 32], generation: u64, holds: bool) -> Self {
         saved
             .filter(|progress| progress.cert == cert && progress.generation == generation)
             .unwrap_or(Self {
@@ -287,7 +289,7 @@ impl ListProgress {
                 generation,
                 done: Vec::new(),
                 at: None,
-                since: None,
+                since: holds.then_some(0),
             })
     }
 
@@ -348,24 +350,15 @@ fn listing_scope(
     }) {
         return Ok(*id);
     }
-    let mut policies = Vec::new();
-    for member in members
+    let policies = members
         .iter()
         .filter(|member| member.name == collection.name)
-    {
-        let kind = match member.family {
-            PolicyFamily::Fixed => 0,
-            PolicyFamily::SubScopes => 1,
-            PolicyFamily::PermanentGenerations => 2,
-        };
-        policies.push((kind, member.policy.hash()?));
-    }
-    policies.sort_unstable();
-    policies.dedup();
+        .map(Collection::policies)
+        .collect::<Result<BTreeSet<_>, _>>()?;
     let mut bytes = id.to_vec();
-    for (kind, policy) in policies {
-        bytes.push(kind);
-        bytes.extend_from_slice(&policy);
+    for policies in policies {
+        bytes.push(policies.family as u8);
+        bytes.extend_from_slice(&policies.policy);
     }
     Ok(pubky_dispatch_core::enc::hash(&bytes))
 }
@@ -841,9 +834,17 @@ impl HeldRecord {
             || self.kept_over_delete(protocols)
     }
 
-    /// Whether the app holds a copy of the record, not its delete.
+    /// Whether the write held isn't known to be a delete, as the index of its collection says.
+    /// It can still be one the app can't open yet ([`HeldRecord::holds_copy`]).
     fn live(&self) -> bool {
         self.content != RecordContent::Deleted
+    }
+
+    /// Whether the app holds a copy of the record, which a delete leaves it where the record
+    /// belongs to a history. A write that may be a delete itself, as its key isn't held yet, is
+    /// no copy: opened, it is taken as any delete (Dispatch spec 8.2).
+    fn holds_copy(&self) -> bool {
+        self.live() && !(self.content.waits_for_key() && has_delete_size(&self.op))
     }
 
     fn check_index(&self, collection: &str, live: bool) -> Result<(), AppError> {
@@ -970,10 +971,14 @@ impl HeldRecord {
         self.observed
     }
 
-    /// Where the app saw that the Dispatch holds the record no more: its delete, or an answer
-    /// without it. `None` while it holds the record as far as the app knows.
+    /// Where the app saw that the Dispatch holds the record no more: its delete, one the app can't
+    /// open yet included, or an answer without it. `None` while it holds the record as far as the
+    /// app knows.
     pub(super) fn gone_at(&self) -> Option<FeedPosition> {
-        let (_, _, deleted) = self.base_write();
+        let deleted = match &self.follow {
+            Some(followed) => followed.deleted,
+            None => !self.holds_copy(),
+        };
         (self.gone || deleted).then_some(self.observed)
     }
 
@@ -1081,7 +1086,7 @@ impl HeldRecord {
     fn kept_over_delete(&self, protocols: &super::ProtocolSet) -> bool {
         let taken = |delete: &SignedDelete| delete.state == DeleteState::Taken;
         let deleted = self.gone || self.followed_delete().is_some_and(taken);
-        deleted && self.live() && protocols.has_history(&self.collection, &self.policy)
+        deleted && self.holds_copy() && protocols.has_history(&self.collection, &self.policy)
     }
 
     /// The delete the app keeps its copy over, or one its certificate grants and that the app
@@ -1104,7 +1109,7 @@ impl HeldRecord {
     /// Whether the record belongs to a history and may be deleted as far as the app knows, with
     /// a copy or without.
     fn deleted_in_history(&self, protocols: &super::ProtocolSet) -> bool {
-        (self.gone || self.followed_delete().is_some() || !self.live())
+        (self.gone || self.followed_delete().is_some() || !self.holds_copy())
             && protocols.has_history(&self.collection, &self.policy)
     }
 
@@ -1196,6 +1201,13 @@ fn sealed_epoch(op: &SignedDoc) -> Option<u64> {
         OpKind::RecordPut(put) => Some(put.value_sealed.data_epoch),
         _ => None,
     }
+}
+
+/// Whether a kept `record.put` has the size of a delete.
+fn has_delete_size(op: &SignedDoc) -> bool {
+    SignedOp::peek(op).is_ok_and(|op| {
+        matches!(&op.body().kind, OpKind::RecordPut(put) if put.value_sealed.looks_like_delete())
+    })
 }
 
 /// What the app reads a write from (Dispatch wire 6.2 "Accepting a write" step 1).
@@ -2144,9 +2156,21 @@ impl App {
         self.end_record_lifetime(key, &collection, copy.version, &mut tx)?;
         self.set_care(&key, &copy.collection, false, &mut tx)
             .await?;
+        // Without its row, only this says that a listing before showed a record that is gone.
+        if let Some(gone) = self
+            .held_record(&key)
+            .await?
+            .and_then(|held| held.gone_at())
+        {
+            let id = collection.id(&self.identity(), &self.state.naming);
+            let absent = inventory::Member::Absent;
+            self.observe_member(&id, &key, gone, absent, &mut tx)
+                .await?;
+        }
         let index = collection_prefix(&self.collection_id(&copy.collection));
         tx.delete(&format!("{index}{}", b64(&key)))?;
         tx.delete(&record_key_of(&key))?;
+        tx.delete_prefix(&flag_prefix(&key))?;
         self.commit(tx).await
     }
 
@@ -2202,6 +2226,7 @@ impl App {
             RecordAnswer::Absent(head)
                 if self.state.cert.holds_scope(&collection.policy.read_scope) =>
             {
+                self.note_absence(*key, head);
                 return Ok((Fetched::Absent(head), None));
             }
             RecordAnswer::Absent(_) | RecordAnswer::Inconclusive => {
@@ -2438,7 +2463,7 @@ impl App {
         Ok(self.upload_for_collection(collection, self.reader().get::<ListDue>(LIST_DUE).await?))
     }
 
-    async fn record_uploads(
+    pub(super) async fn record_uploads(
         &self,
         key: &[u8; 32],
         collection: &Collection,
@@ -2751,6 +2776,7 @@ impl App {
                 self.reader().get(&key).await?,
                 self.state.cert.hash(),
                 self.state.meta.generation,
+                false,
             );
             let after = progress.after(&listing_scope(&id, collection, None)?)?;
             let mut pages = LISTING_PAGES_PER_READ;
@@ -2920,12 +2946,20 @@ impl App {
                     &mut checkpoint,
                 )?;
             }
-            progress.reached(&scope, next.as_ref(), page.seq);
+            // How far the page covers the feed: no further than the head signed with it, and
+            // nowhere for one of another generation.
+            let read_at = if page.head.generation == progress.generation {
+                upload_at.seq
+            } else {
+                0
+            };
+            progress.reached(&scope, next.as_ref(), read_at);
             checkpoint.put(progress_key, progress)?;
             self.append_listing_writes(&mut tx, checkpoint).await?;
             if !tx.is_empty() {
                 self.commit(tx).await?;
             }
+            self.note_listing(&collection.name, position(page.head.generation, page.seq));
             match next {
                 Some(next) => after = Some(next),
                 None => return Ok(Listed::Done(listed)),
@@ -2933,11 +2967,26 @@ impl App {
         }
     }
 
+    /// How far the listing of the collections got (`list_at`), or a new one, which notes
+    /// whether the app holds a record as it begins ([`ListProgress::since`]).
+    async fn owed_listing_progress(&self) -> Result<ListProgress, AppError> {
+        let reader = self.reader();
+        let saved = reader.get(LIST_AT).await?;
+        let held = reader.scan::<bool>(COLLECTION_PREFIX).await?;
+        Ok(ListProgress::for_reader(
+            saved,
+            self.state.cert.hash(),
+            self.state.meta.generation,
+            held.into_iter().any(|(_, live)| live),
+        ))
+    }
+
     /// Whether a listing of the collections is owed (`list_due`): from joining or a restore,
-    /// a certificate taken that reads a collection the one before didn't, a `missed` item, a
-    /// gap in the chain before a checkpoint, or an `upload` transition past
-    /// [`super::MAX_RECORD_MARKS`], until a listing has run (Dispatch spec 8.2, 8.3, 12.1
-    /// step 3). While it is true, the app's copy of the shared
+    /// a certificate taken that reads a collection the one before didn't, a load whose
+    /// protocols register a collection, or policies of one, that they didn't before, a
+    /// `missed` item, a gap in the chain before a checkpoint, or an `upload` transition past
+    /// [`super::MAX_RECORD_MARKS`], until a listing has run (Dispatch spec 8.2, 8.3, 10.3,
+    /// 12.1 step 3). While it is true, the app's copy of the shared
     /// records may lack records the Dispatch holds: a record's absence from the copy decides
     /// nothing. Read-only; the app makes the listing itself, at its next read.
     ///
@@ -3055,11 +3104,7 @@ impl App {
         if all_wait {
             return Ok(Listing::WaitsForKey);
         }
-        let mut progress: ListProgress = ListProgress::for_reader(
-            self.reader().get(LIST_AT).await?,
-            self.state.cert.hash(),
-            self.state.meta.generation,
-        );
+        let mut progress = self.owed_listing_progress().await?;
         let before = *pages;
         for name in &listing {
             let collections = self.readable_collections(name);
@@ -3115,14 +3160,20 @@ impl App {
         }
         // One owed outside the feed that waits for a key while the read goes on for the
         // others takes its protocol's own position as its place, or that of a deny list gap
-        // owed before it in the same sequence, which waits for the listing: that protocol
-        // stays there, told nothing further, until the listing is made. The gap a provider
-        // loss leaves lies in the sequence it ended, and waits for no listing of this one.
+        // owed before it, which waits for the listing: that protocol stays there, told nothing
+        // further, until the listing is made. The gap a provider loss leaves lies in the
+        // sequence it ended, and waits for no listing of this one, unless it took in one the
+        // chain of this sequence left since, which does (Dispatch spec 8.3).
         let gap = self
             .reader()
             .get::<super::feed::OwedGap>(super::feed::DENY_GAP)
             .await?
             .map(|gap| (gap.generation, gap.seq));
+        let chain_gap = self
+            .state
+            .chain
+            .as_ref()
+            .is_some_and(|chain| chain.unlinked_through > 0);
         for (name, at) in &waiting {
             if at.is_none() {
                 let told = self.told(name);
@@ -3130,7 +3181,7 @@ impl App {
                 let place = gap
                     .filter(|gap| {
                         let gap = self.feed_order(gap.0, gap.1);
-                        gap.0 == order.0 && gap < order
+                        (gap.0 == order.0 || chain_gap) && gap < order
                     })
                     .or(Some(told));
                 for owed in &mut left.to {
@@ -3251,11 +3302,7 @@ impl App {
         pages: &mut u32,
         budget: Option<&super::CallBudget>,
     ) -> Result<bool, AppError> {
-        let mut progress: ListProgress = ListProgress::for_reader(
-            self.reader().get(LIST_AT).await?,
-            self.state.cert.hash(),
-            self.state.meta.generation,
-        );
+        let mut progress = self.owed_listing_progress().await?;
         let registered = self.protocols.collections();
         let has_collections = !registered.is_empty();
         let collections = self.to_list(registered);
@@ -3297,13 +3344,14 @@ impl App {
         Ok(true)
     }
 
-    /// Owe a listing to each protocol with a collection it didn't register when the app last ran,
-    /// as after an update of the app: the app passed that collection's writes in the feed as those
-    /// of one it doesn't know (Dispatch spec 10.3).
+    /// Owe a listing to each protocol with a collection, or policies of one, that it didn't
+    /// register when the app last ran, as after an update of the app: the app passed the writes
+    /// under them in the feed as those of a collection it doesn't know (Dispatch spec 10.3).
     pub(super) async fn owe_new_collections(&mut self) -> Result<(), AppError> {
         let reader = self.reader();
-        let before: BTreeSet<String> = reader.get(key::COLLECTIONS).await?.unwrap_or_default();
-        let registered = self.protocols.collection_names();
+        let before: BTreeSet<CollectionPolicies> =
+            reader.get(key::COLLECTIONS).await?.unwrap_or_default();
+        let registered = self.protocols.collection_policies()?;
         if registered == before {
             return Ok(());
         }
@@ -3311,15 +3359,13 @@ impl App {
         let mut due = list_due_in(&reader, &tx).await?;
         let new: BTreeSet<&str> = registered
             .difference(&before)
-            .filter_map(|collection| self.protocols.of_collection(collection))
+            .filter_map(|gained| self.protocols.of_collection(&gained.name))
             .map(|owner| owner.name.as_str())
             .collect();
-        for name in &new {
-            if due.at(name).is_none() {
-                due.to.push(((*name).to_owned(), None));
-            }
-        }
         if !new.is_empty() {
+            for name in new {
+                due.owe(name.to_owned(), None);
+            }
             put_list_due(&mut tx, &due)?;
         }
         tx.put(key::COLLECTIONS, &registered)?;
@@ -4372,8 +4418,8 @@ impl App {
         let delete_forbidden =
             is_delete && !has_history && self.protocols.delete_forbidden(&collection.name);
         // On a delete-forbidden collection, or one whose records belong to a history, a proved
-        // delete by a writer whose certificates in force do not grant the write and delete
-        // scopes the policy requires (when the reader holds all such certificates) is service
+        // delete by a writer whose certificates in force do not grant the scopes the policy
+        // requires of a delete (when the reader holds all such certificates) is service
         // misbehaviour (Dispatch spec 10.3).
         // Keep a removed writer's legitimate pre-removal delete (which may fail standing only
         // due to a backdated `distrust_from`) and a newer certificate not yet in the held
@@ -4408,7 +4454,7 @@ impl App {
                 .any(excused_by_standing)
         {
             return Ok(Err(Refused::Misbehaviour(
-                "Dispatch spec 10.3: proved delete without the required delete scope".into(),
+                "Dispatch spec 10.3: proved delete without the required scopes".into(),
             )));
         }
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
@@ -4454,13 +4500,11 @@ impl App {
         if !uniform_own && time.is_some_and(|t| cert.expired_at(t)) {
             return invalid("Dispatch wire 6.2 step 4: the certificate had expired at the write");
         }
-        // Step 5: a write scope.
+        // Step 5: the scopes the write needs, the read scope among them.
         if !uniform_own && !holds_write_role(&cert, put, time) {
-            return invalid(if put.policy.has_operation_scopes() {
-                "Dispatch wire 6.2 step 5: the writer lacks the required record scope at the write"
-            } else {
-                "Dispatch wire 6.2 step 5: the writer holds none of the write scopes"
-            });
+            return invalid(
+                "Dispatch wire 6.2 step 5: the writer lacks a scope the write needs, at the write",
+            );
         }
         // Step 6: the version. It is the service's word, not the writer's: a write whose
         // version is missing or not plausible is ignored, naming no app and followed by
@@ -4494,7 +4538,7 @@ impl App {
         if is_delete
             && has_history
             && !evidence.settles_own()
-            && held.as_ref().is_some_and(HeldRecord::live)
+            && held.as_ref().is_some_and(HeldRecord::holds_copy)
         {
             let Some(followed) = followed(&cert, read) else {
                 return Ok(Err(Refused::Ignored));
@@ -4619,7 +4663,7 @@ impl App {
     /// The certificate a write is judged with (Dispatch wire 6.2 "Accepting a write" steps 1,
     /// 4 and 5, 7.4.9). A write names no certificate: every certificate of its writer has
     /// the signing key that verifies it. So it is judged with one of the writer's
-    /// certificates that counts for it, in force at its time and holding a write scope:
+    /// certificates that counts for it, in force at its time and holding the scopes it needs:
     /// the record view's `cert`, the one the service checked the write against, when it
     /// counts, so a renewal later doesn't change what an earlier write is judged with;
     /// else a known certificate, of those the one in the best standing now, which still
@@ -5629,7 +5673,7 @@ impl App {
             // Of a copy kept already this says nothing new: a listing leaves a deleted record
             // out whether the service still has the delete or not, and the app may know the
             // version that its next write goes over.
-            let moved = held.live()
+            let moved = held.holds_copy()
                 && self.protocols.has_history(&held.collection, &held.policy)
                 && !held.kept_over_delete(&self.protocols);
             if (from == MissingFrom::Key || moved) && (!held.gone || held.observed != at) {
@@ -6308,18 +6352,40 @@ pub(crate) fn refuse_unmarkable(
     value: &[u8],
     seen: Option<&[u8]>,
 ) -> Result<(), AppError> {
+    // A write of the app's own begins its mark anew ([`super::Protocol::record_seen`]).
+    record_mark(protocol, state, key, collection, value, (seen, None)).map(|_| ())
+}
+
+/// The protocol's mark of the record at `key` once the app has seen `value` there, `None` where
+/// it keeps none. It goes on from the marks given: the first for a collection that qualifies its
+/// marks, the second for any other.
+///
+/// # Errors
+///
+/// [`Refusal::Usage`] for a value the protocol refuses at this key or after that mark, and for a
+/// mark over the client limit.
+pub(super) fn record_mark(
+    protocol: &super::ProtocolSet,
+    state: &super::AppState,
+    key: [u8; 32],
+    collection: &Collection,
+    value: &[u8],
+    (qualified_from, ordinary_from): (Option<&[u8]>, Option<&[u8]>),
+) -> Result<Option<Vec<u8>>, AppError> {
     let input = super::RecordMarkContext {
         key,
         collection,
         identity: state.meta.identity,
         naming: &state.naming,
     };
-    let qualified = protocol
-        .of_collection(&collection.name)
-        .and_then(|owner| owner.protocol.qualify_record_mark(&input, seen, value));
+    let qualified = protocol.of_collection(&collection.name).and_then(|owner| {
+        owner
+            .protocol
+            .qualify_record_mark(&input, qualified_from, value)
+    });
     let mark = match qualified {
         Some(result) => Some(result.map_err(Refusal::Usage)?),
-        None => protocol.record_seen(&collection.name, None, Some(value)),
+        None => protocol.record_seen(&collection.name, ordinary_from, Some(value)),
     };
     match mark {
         Some(mark) if mark.len() > MAX_SEEN_MARK_BYTES => Err(Refusal::Usage(format!(
@@ -6327,7 +6393,7 @@ pub(crate) fn refuse_unmarkable(
             mark.len()
         ))
         .into()),
-        _ => Ok(()),
+        mark => Ok(mark),
     }
 }
 
@@ -6551,8 +6617,10 @@ pub(crate) fn with_named(
     conditions
 }
 
-/// Remove the held records, their indexes and any unfinished listing (Dispatch spec 12.3).
+/// Remove the held records, their indexes, any unfinished listing and what the protocols
+/// registered (Dispatch spec 12.3).
 pub(super) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
+    tx.delete(key::COLLECTIONS)?;
     tx.delete(page_reader::READER_RENEWAL)?;
     inventory::clear_on_leave(tx)?;
     tx.delete_prefixes(&[

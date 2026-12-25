@@ -276,7 +276,7 @@ async fn test_protocol_api_two_identities_message_and_record_each_message() {
     // Bob's receive step writes the note's record in the batch that moves the cursor
     // (item 1): the Dispatch holds the cursor past the entry with the one record write.
     let puts = record_puts(&w.bob);
-    desk.receive(None).await.unwrap();
+    desk.receive_and_look_up(None).await.unwrap();
     assert_eq!(record_puts(&w.bob), puts + 1);
     assert_eq!(desk.service_cursor(), desk.cursor());
     let received = desk.record_key(&note_record(&hash)).unwrap();
@@ -306,11 +306,11 @@ async fn test_protocol_api_two_identities_message_and_record_each_message() {
         matches!(delivery, Delivery::Accepted { .. }),
         "{delivery:?}"
     );
-    phone.receive(None).await.unwrap();
+    phone.receive_and_look_up(None).await.unwrap();
     assert!(bob_protocol.received.lock().unwrap().contains(&second));
     // The desk finds the phone's record of it, and writes nothing more.
     let puts = record_puts(&w.bob);
-    desk.receive(None).await.unwrap();
+    desk.receive_and_look_up(None).await.unwrap();
     assert_eq!(record_puts(&w.bob), puts);
 
     // A kiosk holding only `notes:kiosk` writes under its sub-scope's policy; the desk,
@@ -383,18 +383,23 @@ async fn test_protocol_api_identity_lookup_in_two_halves() {
     let _desk = w.join(&w.bob, "desk", &["notes"], &protocol).await;
     let bob = w.bob.identity().public();
     let grace_ms = 500;
-    // The Homeserver's half is read now; the Dispatch's half runs apart from the app, so a
-    // caller waits for it at most the grace and lets it run on (Dispatch spec 4.3).
-    let lookup = wallet.begin_identity_lookup(&bob, true).await.unwrap();
-    assert_eq!(lookup.identity.dispatch_copy, DispatchCopy::Pending);
+    // Both halves run apart from the app: the Homeserver is asked first, then the Dispatch,
+    // which a caller waits for at most the grace and lets run on (Dispatch spec 4.3).
+    let begun = wallet.begin_identity_lookup(&bob, true).await.unwrap();
+    assert!(begun.identity.is_none());
+    let answer = begun.ask.unwrap().ask().await;
+    let lookup = wallet.continue_identity_lookup(answer).await.unwrap();
+    let pending = lookup.identity.unwrap();
+    assert_eq!(pending.dispatch_copy, DispatchCopy::Pending);
     assert_eq!(
-        lookup
-            .identity
-            .may_act(START_MS + grace_ms, Initiator::User, grace_ms),
+        pending.may_act(START_MS + grace_ms, Initiator::User, grace_ms),
         MayAct::IfUserConfirms
     );
-    let answer = lookup.dispatch.unwrap().await;
-    let found = wallet.finish_identity_lookup(answer).await.unwrap();
+    let answer = lookup.ask.unwrap().ask().await;
+    assert!(answer.dispatch().unwrap().read());
+    let done = wallet.continue_identity_lookup(answer).await.unwrap();
+    assert!(done.ask.is_none());
+    let found = done.identity.unwrap();
     assert_eq!(
         found.may_act(START_MS + grace_ms, Initiator::Automatic, grace_ms),
         MayAct::Now

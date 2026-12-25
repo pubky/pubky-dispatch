@@ -3,7 +3,7 @@
 //! Dispatch spec 10.4).
 
 use pubky_dispatch_core::history::{
-    Binding, HistoryFile, HistoryPointer, Index, IndexPage, IndexRoot, StoredKind, stored_epoch,
+    Binding, HistoryFile, HistoryPointer, Index, IndexPage, IndexRoot, StoredKind, Unsealed,
     stored_name,
 };
 use pubky_dispatch_core::ident::{Policy, collection_id};
@@ -107,8 +107,11 @@ pub(super) fn test_vectors_history() {
                 ("path", json!(kind.path(folder, &name))),
             ],
         );
-        assert_eq!(stored_epoch(&bytes).unwrap(), data_epoch);
-        assert_eq!(binding.open(kind, &held, &name, &bytes).unwrap(), json);
+        let without_keys = ScopeKeys::default();
+        let waits = binding.open(kind, &without_keys, &name, &bytes).unwrap();
+        assert_eq!(waits, Unsealed::KeyNotHeld(data_epoch));
+        let opened = binding.open(kind, &held, &name, &bytes).unwrap();
+        assert_eq!(opened, Unsealed::Json(json));
         for other in [StoredKind::File, StoredKind::Page, StoredKind::Root] {
             let opened = binding.open(other, &held, &name, &bytes);
             assert_eq!(opened.is_ok(), other == kind);

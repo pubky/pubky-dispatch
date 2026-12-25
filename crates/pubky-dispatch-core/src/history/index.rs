@@ -1,13 +1,12 @@
 //! The index of a history: which file holds which record, in pages the root names (Dispatch
 //! wire 3.14).
 
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::{Map, Value};
-
-use super::{read_versioned, write_json};
-use crate::enc::{b64, serde_b64, unb64, unb64_array};
+use super::document;
+use super::text::{Members, Others, bytes32, elements, string, with_others};
+use crate::enc::{Obj, array, b64, string_array, unb64};
 use crate::error::{Result, invalid};
 use crate::sealed::MAX_JSON_LEN;
 use crate::time::{parse_rfc3339, rfc3339};
@@ -24,15 +23,12 @@ pub fn key_prefix(key: &[u8; 32]) -> [u8; KEY_PREFIX_LEN] {
 }
 
 /// One file in an index page: its name, and the first 12 bytes of each of its records' keys.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ListedFile {
     /// The file's name.
-    #[serde(with = "serde_b64")]
     pub name: [u8; 32],
-    #[serde(with = "prefixes")]
     keys: Vec<[u8; KEY_PREFIX_LEN]>,
-    #[serde(flatten)]
-    other: Map<String, Value>,
+    other: Others,
 }
 
 impl ListedFile {
@@ -49,58 +45,81 @@ impl ListedFile {
         Ok(Self {
             name,
             keys,
-            other: Map::new(),
+            other: Others::new(),
         })
+    }
+
+    fn read(json: &str) -> Result<Self> {
+        let mut members = Members::of(json)?;
+        let name = bytes32(members.take("name")?)?;
+        let bytes = unb64(&string(members.take("keys")?)?)?;
+        let (keys, rest) = bytes.as_chunks::<KEY_PREFIX_LEN>();
+        if keys.is_empty() || !rest.is_empty() {
+            return invalid("Dispatch wire 3.14: a file's keys are 12 bytes each, one at least");
+        }
+        Ok(Self {
+            name,
+            keys: keys.to_vec(),
+            other: members.others(),
+        })
+    }
+
+    fn json(&self) -> Vec<u8> {
+        let mut known = Obj::new();
+        known
+            .str("name", &b64(&self.name))
+            .str("keys", &b64(self.keys.as_flattened()));
+        with_others(known, &self.other)
     }
 
     /// The first 12 bytes of the key of each record in the file, in its order.
     pub fn keys(&self) -> &[[u8; KEY_PREFIX_LEN]] {
         &self.keys
     }
+
+    /// Whether it lists every key that `other`, an entry of the same file, does.
+    pub fn has_keys_of(&self, other: &Self) -> bool {
+        self.keys == other.keys || other.keys.iter().all(|key| self.keys.contains(key))
+    }
+
+    /// Take the keys that `other`, an entry of the same file, lists besides. A file's records are
+    /// in the order of their keys.
+    fn take_keys(&mut self, other: &Self) {
+        if !self.has_keys_of(other) {
+            self.keys.extend(&other.keys);
+            self.keys.sort_unstable();
+            self.keys.dedup();
+        }
+    }
 }
 
-/// Key prefixes as one base64url text of all of them in a row.
-mod prefixes {
-    use super::{Deserialize, Deserializer, KEY_PREFIX_LEN, Serializer, b64, unb64};
-
-    pub(super) fn serialize<S: Serializer>(
-        keys: &[[u8; KEY_PREFIX_LEN]],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&b64(keys.as_flattened()))
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<[u8; KEY_PREFIX_LEN]>, D::Error> {
-        let bytes = unb64(&String::deserialize(deserializer)?).map_err(serde::de::Error::custom)?;
-        let (keys, rest) = bytes.as_chunks::<KEY_PREFIX_LEN>();
-        if keys.is_empty() || !rest.is_empty() {
-            return Err(serde::de::Error::custom(
-                "Dispatch wire 3.14: a file's keys are 12 bytes each, one at least",
-            ));
+/// These entries with each file once, where it first is, with the keys of all its entries. A
+/// file's name is the hash of its bytes, so entries that differ are a writer's fault. A key that
+/// one of them lists counts all the same.
+pub fn unite<'a>(files: impl IntoIterator<Item = &'a ListedFile>) -> Vec<ListedFile> {
+    let mut united: Vec<ListedFile> = Vec::new();
+    let mut places = BTreeMap::new();
+    for file in files {
+        match places.entry(file.name) {
+            Entry::Vacant(place) => {
+                place.insert(united.len());
+                united.push(file.clone());
+            }
+            Entry::Occupied(place) => {
+                if let Some(known) = united.get_mut(*place.get()) {
+                    known.take_keys(file);
+                }
+            }
         }
-        Ok(keys.to_vec())
     }
+    united
 }
 
 /// An index page (Dispatch wire 3.14): `{"v":1,"files":[{"name":"...","keys":"..."}, ...]}`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct IndexPage {
-    v: u64,
     files: Vec<ListedFile>,
-    #[serde(flatten)]
-    other: Map<String, Value>,
-}
-
-impl Default for IndexPage {
-    fn default() -> Self {
-        Self {
-            v: 1,
-            files: Vec::new(),
-            other: Map::new(),
-        }
-    }
+    other: Others,
 }
 
 impl IndexPage {
@@ -116,7 +135,14 @@ impl IndexPage {
     /// [`crate::Error::Invalid`] for a page without a file or with one twice.
     pub fn to_json(&self) -> Result<Vec<u8>> {
         self.check()?;
-        write_json(self)
+        Ok(self.json())
+    }
+
+    fn json(&self) -> Vec<u8> {
+        let files: Vec<_> = self.files.iter().map(ListedFile::json).collect();
+        let mut known = document();
+        known.raw("files", &array(&files));
+        with_others(known, &self.other)
     }
 
     /// Read an opened page ([`super::Binding::open`]).
@@ -126,20 +152,37 @@ impl IndexPage {
     /// [`crate::Error::LaterVersion`] for a later `v`; [`crate::Error::Invalid`] for JSON that
     /// isn't a page's, one without a file or with one twice.
     pub fn read(json: &[u8]) -> Result<Self> {
-        let page: Self = read_versioned(json)?;
+        let mut members = Members::of_document(json)?;
+        let page = Self {
+            files: elements(members.take("files")?)?
+                .into_iter()
+                .map(ListedFile::read)
+                .collect::<Result<_>>()?,
+            other: members.others(),
+        };
         page.check()?;
         Ok(page)
     }
 
-    /// Add `file`. `false`, with nothing added, when the page has no room for it: its JSON would
-    /// pass the 262,140 bytes of a sealed value (Dispatch wire 6.2).
+    /// Add `file`, or its keys where the page names it. `false`, with nothing added, when the page
+    /// has no room for it: its JSON would pass the 262,140 bytes of a sealed value (Dispatch wire
+    /// 6.2).
     fn add(&mut self, file: &ListedFile) -> Result<bool> {
-        self.files.push(file.clone());
-        let fits = write_json(self)?.len() <= MAX_JSON_LEN;
-        if !fits {
-            self.files.pop();
+        let known = self.files.iter_mut().find(|known| known.name == file.name);
+        let before = known.as_deref().cloned();
+        match known {
+            Some(known) => known.take_keys(file),
+            None => self.files.push(file.clone()),
         }
-        Ok(fits)
+        if self.json().len() <= MAX_JSON_LEN {
+            return Ok(true);
+        }
+        let known = self.files.iter_mut().find(|known| known.name == file.name);
+        match known.zip(before) {
+            Some((known, before)) => *known = before,
+            None => _ = self.files.pop(),
+        }
+        Ok(false)
     }
 
     fn check(&self) -> Result<()> {
@@ -160,17 +203,7 @@ impl IndexPage {
 pub struct IndexRoot {
     pages: Vec<[u8; 32]>,
     lost_before: Option<u64>,
-    other: Map<String, Value>,
-}
-
-#[derive(Serialize, Deserialize)]
-struct RootWire {
-    v: u64,
-    pages: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    lost_before: Option<String>,
-    #[serde(flatten)]
-    other: Map<String, Value>,
+    other: Others,
 }
 
 impl IndexRoot {
@@ -189,7 +222,7 @@ impl IndexRoot {
         Ok(Self {
             pages,
             lost_before: None,
-            other: Map::new(),
+            other: Others::new(),
         })
     }
 
@@ -240,12 +273,13 @@ impl IndexRoot {
     ///
     /// [`crate::Error::Invalid`] for more pages than a sealed value has room for.
     pub fn to_json(&self) -> Result<Vec<u8>> {
-        let json = write_json(&RootWire {
-            v: 1,
-            pages: self.pages.iter().map(|name| b64(name)).collect(),
-            lost_before: self.lost_before.map(rfc3339),
-            other: self.other.clone(),
-        })?;
+        let pages: Vec<_> = self.pages.iter().map(|name| b64(name)).collect();
+        let mut known = document();
+        known.raw("pages", &string_array(&pages));
+        if let Some(lost_before) = self.lost_before {
+            known.str("lost_before", &rfc3339(lost_before));
+        }
+        let json = with_others(known, &self.other);
         if json.len() > MAX_JSON_LEN {
             return invalid("Dispatch wire 3.14: the index has no room for another page");
         }
@@ -259,19 +293,18 @@ impl IndexRoot {
     /// [`crate::Error::LaterVersion`] for a later `v`; [`crate::Error::Invalid`] for JSON that
     /// isn't a root's, and as [`IndexRoot::new`].
     pub fn read(json: &[u8]) -> Result<Self> {
-        let RootWire {
-            pages,
-            lost_before,
-            other,
-            ..
-        } = read_versioned(json)?;
-        let pages = pages
-            .iter()
-            .map(|name| unb64_array(name))
+        let mut members = Members::of_document(json)?;
+        let pages = elements(members.take("pages")?)?
+            .into_iter()
+            .map(bytes32)
             .collect::<Result<_>>()?;
+        let lost_before = match members.take_if_there("lost_before") {
+            None | Some("null") => None,
+            Some(time) => Some(parse_rfc3339(&string(time)?)?),
+        };
         Ok(Self {
-            lost_before: lost_before.as_deref().map(parse_rfc3339).transpose()?,
-            other,
+            lost_before,
+            other: members.others(),
             ..Self::new(pages)?
         })
     }
@@ -377,9 +410,10 @@ impl Index {
     }
 
     /// The index of `index`'s files and `files`, `None` for no index yet: `index`'s last page
-    /// takes them while they fit, then new pages do. Every other page stays as it is stored. Its
-    /// root has the later of `index`'s [`IndexRoot::lost_before`] and `lost_before`. `None` when
-    /// `index` has all of this already.
+    /// takes them while they fit, then new pages do. Every other page stays as it is stored, so a
+    /// key that its entry of a file leaves out comes in one more entry of that file. Its root has
+    /// the later of `index`'s [`IndexRoot::lost_before`] and `lost_before`. `None` when `index` has
+    /// all of this already.
     ///
     /// # Errors
     ///
@@ -390,10 +424,8 @@ impl Index {
         files: impl IntoIterator<Item = &'a ListedFile>,
         lost_before: Option<u64>,
     ) -> Result<Option<IndexUpdate>> {
-        let mut named: BTreeSet<_> = index
-            .into_iter()
-            .flat_map(|index| index.files().map(|file| file.name))
-            .collect();
+        let named = unite(index.into_iter().flat_map(Self::files));
+        let named: BTreeMap<_, _> = named.iter().map(|file| (file.name, file)).collect();
         let mut kept = index.map_or_else(Vec::new, |index| index.root.pages.clone());
         // The page being filled, and its name while it is as stored.
         let mut stored = kept.pop();
@@ -401,17 +433,20 @@ impl Index {
             .and_then(|index| index.pages.last().cloned())
             .unwrap_or_default();
         let mut pages = Vec::new();
-        for file in files {
-            if !named.insert(file.name) {
-                continue;
+        for mut file in unite(files) {
+            if let Some(known) = named.get(&file.name) {
+                file.keys.retain(|key| !known.keys.contains(key));
+                if file.keys.is_empty() {
+                    continue;
+                }
             }
-            if !page.add(file)? {
+            if !page.add(&file)? {
                 match stored {
                     Some(name) => kept.push(name),
                     None => pages.push(page),
                 }
                 page = IndexPage::default();
-                if !page.add(file)? {
+                if !page.add(&file)? {
                     return invalid(
                         "Dispatch wire 3.14: a file names more records than a page holds",
                     );

@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::app::records::{SeenMark, seen_key};
 use crate::app::{Finished, HistoryHomeserver, HomeserverReader, HomeserverWriter, SharedRecord};
 use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
@@ -770,33 +771,120 @@ async fn test_history_moves_only_the_version_that_was_found_finished() {
     }
 }
 
-/// A file counts for a delete only while the current index lists it, also when another index takes
-/// that one's place while the app reads the file.
+/// A record whose value leaves out something the app has seen of it stays: no file with that value
+/// would have it.
 #[tokio::test]
-async fn test_history_deletes_nothing_for_a_file_another_index_leaves_out() {
+async fn test_history_leaves_a_record_whose_value_lacks_what_was_seen() {
     let (s, mut phone) = with_finished_records().await;
-    let mut tablet = joined(&s, "tablet").await;
-    let target = s.target("r0");
-    let key = phone.record_key(&target).unwrap();
-    let mut content = HistoryFile::default();
-    let added = content.add(&target.collection.name, key, &big("r0"));
-    assert!(added.unwrap());
-    let name = put_stored(&s, &phone, StoredKind::File, &content.to_json().unwrap());
-    let root = put_index(&s, &phone, &[content.listed(name).unwrap()]);
+    let key = phone.record_key(&s.target("r0")).unwrap();
+    let mark = value(&["r0", "more"]);
+    let mut tx = phone.tx().unwrap();
+    tx.put(&seen_key(&key), &SeenMark { mark }).unwrap();
+    phone.commit(tx).await.unwrap();
+    let seen = phone.record_seen(&key).await.unwrap();
+    assert_eq!(ids(seen.as_deref()), ["r0", "more"]);
+    move_all(&s, &mut phone).await;
+    for (at, natural) in RECORDS.iter().enumerate() {
+        // The others fill two files.
+        let stays = at == 0 || at == 9;
+        assert_eq!(live_at_dispatch(&s, &phone, natural), stays, "{natural}");
+    }
+}
+
+/// What the app saw of a record it deleted itself stays while no listed file accounts for it. The
+/// file is read once.
+#[tokio::test]
+async fn test_history_keeps_what_it_saw_of_a_deleted_record_no_file_accounts_for() {
+    for (filed, goes) in [(&["1"][..], false), (&["1", "2"], true)] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        put_value(&s, &mut phone, "a", &value(&["1", "2"])).await;
+        let file = put_file(&s, &phone, &[("a", filed)]);
+        let root = put_index(&s, &phone, std::slice::from_ref(&file));
+        name_root(&mut phone, root).await;
+        // As the app that moved the record does.
+        s.protocol.has_history.store(false, SeqCst);
+        phone.delete_record(&s.target("a"), vec![]).await.unwrap();
+        s.protocol.has_history.store(true, SeqCst);
+        phone.receive(None).await.unwrap();
+        // The root, its page and the file.
+        assert_eq!(background(&s, &mut phone).await, 3, "{filed:?}");
+        let key = phone.record_key(&s.target("a")).unwrap();
+        let seen = phone.record_seen(&key).await.unwrap();
+        assert_eq!(ids(seen.as_deref()).is_empty(), goes, "{filed:?}");
+        assert_eq!(held(&s, &phone, "a").await.is_none(), goes, "{filed:?}");
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, "a").await, listed, "{filed:?}");
+        assert_eq!(background(&s, &mut phone).await, 0, "{filed:?}");
+    }
+}
+
+/// A listed file that has another value of a finished record is read once, not at every run.
+#[tokio::test]
+async fn test_history_reads_a_file_with_another_value_once() {
+    let (s, mut phone) = with_finished_records().await;
+    let file = put_file(&s, &phone, &[("r0", &["r0"])]);
+    let root = put_index(&s, &phone, std::slice::from_ref(&file));
     name_root(&mut phone, root).await;
-    background(&s, &mut phone).await;
-    let mut run = HistoryRun::moving(finished_of(&s, &phone, &["r0"], 0).await);
-    let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
-    let read = task.run(s.w.homeserver.as_ref()).await;
-    let other = put_file(&s, &phone, &[("z", &["1"])]);
-    let root = put_index(&s, &phone, &[other]);
-    tablet.read_record(&history()).await.unwrap();
-    name_root(&mut tablet, root).await;
-    phone.receive(None).await.unwrap();
-    phone.finish_history_task(&mut run, read).await.unwrap();
-    finish(&s, &mut phone, &mut run).await;
-    assert_eq!(moved(&s, &phone, "r0").await, Moved::Listed(vec![name]));
+    let finished = finished_of(&s, &phone, &RECORDS[..1], 0).await;
+    // The root, its page and the file.
+    for tasks in [3, 0] {
+        let mut run = HistoryRun::moving(finished.clone());
+        assert_eq!(finish(&s, &mut phone, &mut run).await, tasks);
+    }
     assert!(live_at_dispatch(&s, &phone, "r0"));
+}
+
+/// A file counts for a delete only while the current index lists the record there, also when
+/// another index takes that one's place while the app reads the file: one without the file, or one
+/// that names it and leaves the record out.
+#[tokio::test]
+async fn test_history_deletes_nothing_the_current_index_doesnt_list() {
+    for named in [false, true] {
+        let (s, mut phone) = with_finished_records().await;
+        let mut tablet = joined(&s, "tablet").await;
+        let target = s.target("r0");
+        let key = phone.record_key(&target).unwrap();
+        let mut content = HistoryFile::default();
+        let added = content.add(&target.collection.name, key, &big("r0"));
+        assert!(added.unwrap());
+        let name = put_stored(&s, &phone, StoredKind::File, &content.to_json().unwrap());
+        let root = put_index(&s, &phone, &[content.listed(name).unwrap()]);
+        name_root(&mut phone, root).await;
+        background(&s, &mut phone).await;
+        let mut run = HistoryRun::moving(finished_of(&s, &phone, &["r0"], 0).await);
+        let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+        let read = task.run(s.w.homeserver.as_ref()).await;
+        let other = if named {
+            let other = phone.record_key(&s.target("z")).unwrap();
+            ListedFile::new(name, [&other]).unwrap()
+        } else {
+            put_file(&s, &phone, &[("z", &["1"])])
+        };
+        let root = put_index(&s, &phone, &[other]);
+        tablet.read_record(&history()).await.unwrap();
+        name_root(&mut tablet, root).await;
+        phone.receive(None).await.unwrap();
+        phone.finish_history_task(&mut run, read).await.unwrap();
+        finish(&s, &mut phone, &mut run).await;
+        assert_eq!(moved(&s, &phone, "r0").await, Moved::Listed(vec![name]));
+        assert!(live_at_dispatch(&s, &phone, "r0"), "{named}");
+    }
+}
+
+/// Without the key of the current data epoch the app can write no file, so it moves nothing until
+/// its key bundle brings it.
+#[tokio::test]
+async fn test_history_moves_nothing_without_the_current_key() {
+    let (s, mut phone) = with_finished_records().await;
+    s.w.next_doc(|body| body.data_epoch = 2);
+    phone.refresh_identity().await.unwrap();
+    let written = s.w.dispatch.applied().len();
+    assert_eq!(move_all(&s, &mut phone).await, 0);
+    assert_eq!(s.w.dispatch.applied().len(), written);
+    phone.state.scope_keys.keys.extend(next_key(&s).keys);
+    assert!(move_all(&s, &mut phone).await > 0);
+    assert!(!live_at_dispatch(&s, &phone, "r0"));
 }
 
 /// A file of an earlier index that the current one leaves out is found by this device alone, so

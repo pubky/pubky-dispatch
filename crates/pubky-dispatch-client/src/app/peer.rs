@@ -1,0 +1,1153 @@
+//! Requests to other people's servers, made without the app.
+//!
+//! A counterparty's server may be slow, silent or gone, and that delays only what concerns
+//! that counterparty. So such a request is a value: a call on the app gives a [`PeerAsk`],
+//! the host makes it while the app is free for its other calls, and a later call takes the
+//! [`PeerAnswer`]. The requests made so far are the reads of a counterparty's `identity.json`
+//! from its Homeserver and from its Dispatch (Dispatch spec 4.3), and of another file on its
+//! Homeserver.
+//!
+//! At most one request of a kind is under way for a counterparty: whoever wants the same
+//! meanwhile gets the same one ([`App::share_ask`]). The app knows it only for as long as
+//! somebody holds the ask or its answer, so a host that drops one never keeps the
+//! counterparty from being asked again. Nothing of a request is stored.
+//!
+//! **Who is asked, and when.** A send asks for its recipient ([`App::recipient_lookup`]), an
+//! action on a counterparty's public app records for that counterparty
+//! ([`App::begin_identity_lookup`], [`App::ask_file`]). A read of the feed notes the senders
+//! it can't judge an entry of by the copy it holds: they are what [`App::work_due`] lists.
+//! [`App::peer_step`] gives the ask for one and takes its answer, [`drive_peers`] does both for
+//! all of them. An answer a waiting entry can be judged by ends the waits for the feed
+//! ([`super::FeedWait`]), and the next read judges the entry (Dispatch spec 8.2), from the page
+//! the last one got if nothing else changed ([`ReceiveReport::page_kept`]). An answer that
+//! brings none does nothing: the next read that meets the entry notes its sender again.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::future::Future;
+use std::ops::Bound;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::task::Poll;
+
+use futures_util::future::{Either, Shared, WeakShared, poll_fn, select};
+use futures_util::lock::Mutex as TurnLock;
+use futures_util::stream::FuturesUnordered;
+use futures_util::task::AtomicWaker;
+use futures_util::{FutureExt, StreamExt};
+use pubky_dispatch_core::ops::Position;
+use pubky_dispatch_core::records::IdentityDoc;
+
+use super::directory::{DispatchAnswer, HomeserverCopy};
+use super::events::ParkReason;
+use super::feed::{ReadCoverage, SENDER_REREAD_MS};
+use super::{
+    App, AppError, AppEvent, PARKED_RETRIES_PER_READ, ReceiveReport, Refusal, ServiceTimeSample,
+    identity,
+};
+use crate::client::answers::FeedPage;
+use crate::error::TransportError;
+use crate::transport::BoxFuture;
+
+type SharedRead = Shared<BoxFuture<'static, PeerRead>>;
+
+/// How many counterparties [`App::work_due`] lets be asked at the same time. Those whose last
+/// request failed have as many places of their own, so they never take the others'.
+pub const PEERS_ASKED_AT_ONCE: usize = 32;
+
+/// A request to a counterparty's server ([`App::recipient_lookup`], [`App::peer_step`],
+/// [`App::begin_identity_lookup`], [`App::ask_file`]): owned, `Send` and `'static`, so the app
+/// stays free for other calls while [`PeerAsk::ask`] waits for a server that doesn't answer. It
+/// holds the host's reader and whom to ask, and no secret. Dropping it changes nothing: the
+/// app asks again when the answer is still wanted. A clone is the same request.
+#[derive(Clone)]
+pub struct PeerAsk {
+    read: SharedRead,
+    /// What the lookup this ask was handed out for found at the Homeserver: others that share
+    /// the request may have found something else.
+    pub(super) homeserver: HomeserverCopy,
+}
+
+impl std::fmt::Debug for PeerAsk {
+    // Not whom the user writes to.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PeerAsk")
+    }
+}
+
+impl PeerAsk {
+    fn new(read: SharedRead) -> Self {
+        let homeserver = HomeserverCopy::Held;
+        Self { read, homeserver }
+    }
+
+    /// Make the request, which takes as long as the host's reader allows. Two asks for the
+    /// same make it once, and both get its answer.
+    pub async fn ask(self) -> PeerAnswer {
+        let read = self.read.clone().await;
+        PeerAnswer {
+            read,
+            homeserver: self.homeserver,
+            _open: self.read,
+        }
+    }
+
+    /// The answer if it has come: this neither makes the request nor waits.
+    #[must_use]
+    pub fn answered(&self) -> Option<PeerAnswer> {
+        Some(PeerAnswer {
+            read: self.read.peek()?.clone(),
+            homeserver: self.homeserver,
+            _open: self.read.clone(),
+        })
+    }
+}
+
+/// Equal when they are one request.
+impl PartialEq for PeerAsk {
+    fn eq(&self, other: &Self) -> bool {
+        self.read.ptr_eq(&other.read)
+    }
+}
+
+impl Eq for PeerAsk {}
+
+/// What a [`PeerAsk`] came to, for the app to take ([`App::take_recipient`],
+/// [`App::peer_step`], [`App::continue_identity_lookup`]): a document verified with its
+/// identity's key, which still goes through the version floor and the equivocation check
+/// there, a file as it was served, or that it couldn't be read.
+pub struct PeerAnswer {
+    pub(super) read: PeerRead,
+    /// As in the [`PeerAsk`].
+    pub(super) homeserver: HomeserverCopy,
+    /// Keeps the request known to the app until the answer is taken.
+    _open: SharedRead,
+}
+
+impl PeerAnswer {
+    /// What the counterparty's Dispatch answered, for an ask of its copy of the document.
+    #[must_use]
+    pub fn dispatch(&self) -> Option<&DispatchAnswer> {
+        match &self.read {
+            PeerRead::Dispatch(answer) => Some(answer),
+            _ => None,
+        }
+    }
+
+    /// The file, for an ask of [`App::ask_file`].
+    #[must_use]
+    pub fn file(&self) -> Option<&FileRead> {
+        match &self.read {
+            PeerRead::File(file) => Some(file),
+            _ => None,
+        }
+    }
+
+    /// The Homeserver's `identity.json`, for an ask of it.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Usage`] for the answer to another ask.
+    pub(super) fn identity(&self) -> Result<&IdentityRead, AppError> {
+        match &self.read {
+            PeerRead::Identity(read) => Ok(read),
+            _ => Err(Refusal::Usage("the answer is to another ask".into()).into()),
+        }
+    }
+}
+
+impl std::fmt::Debug for PeerAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PeerAnswer")
+    }
+}
+
+/// The answer to one request.
+#[derive(Clone)]
+pub(super) enum PeerRead {
+    Identity(Box<IdentityRead>),
+    Dispatch(DispatchAnswer),
+    File(FileRead),
+}
+
+/// What is asked of a counterparty, for whoever wants the same to share it.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) enum Asked {
+    /// `identity.json` on its Homeserver.
+    Identity,
+    /// The copy of it at the Dispatch with this address and service key, for this version of
+    /// the document.
+    Dispatch(String, [u8; 32], u64),
+    /// Another file on its Homeserver.
+    File(String),
+}
+
+/// A request made, while somebody holds it.
+struct OpenAsk {
+    read: WeakShared<BoxFuture<'static, PeerRead>>,
+    /// When the app first gave it out, app clock.
+    began_ms: u64,
+    /// When it was first polled, app clock: nothing is asked before.
+    polled_ms: Arc<OnceLock<u64>>,
+}
+
+/// One read of a file on a counterparty's Homeserver ([`App::ask_file`]), as served: nothing
+/// of it was checked.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct FileRead {
+    /// When the request began, app clock.
+    pub began_ms: u64,
+    /// When it ended, app clock.
+    pub ended_ms: u64,
+    /// The bytes, `None` when there is no such file.
+    pub bytes: Result<Option<Vec<u8>>, TransportError>,
+}
+
+/// One read of a counterparty's `identity.json` from its Homeserver.
+#[derive(Clone)]
+pub(super) struct IdentityRead {
+    pub(super) pubky: [u8; 32],
+    pub(super) began: ReadBegan,
+    /// `None` when it couldn't be read or there is none.
+    pub(super) copy: Option<IdentityDoc>,
+}
+
+/// The place of a read of a counterparty's `identity.json` among all of them.
+#[derive(Clone, Debug)]
+pub(super) struct ReadBegan {
+    /// Its number, one higher for each read ([`PeerRequests::reads`]).
+    pub(super) number: u64,
+    /// The app value that asked, whose number it is.
+    pub(super) load: Weak<()>,
+    /// When it began, app clock: how old its copy is.
+    pub(super) at_ms: u64,
+}
+
+/// A counterparty the app needs something of ([`App::work_due`]).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct PeerWork {
+    contact: [u8; 32],
+    unreached: bool,
+}
+
+impl std::fmt::Debug for PeerWork {
+    // Not who writes to the user.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PeerWork")
+    }
+}
+
+impl PeerWork {
+    /// Whose server is to be asked.
+    #[must_use]
+    pub fn contact(&self) -> [u8; 32] {
+        self.contact
+    }
+
+    /// Whether the last request to them failed. A host that limits its requests gives these
+    /// places of their own, so they never hold up the others.
+    #[must_use]
+    pub fn unreached(&self) -> bool {
+        self.unreached
+    }
+}
+
+/// What the app keeps in memory of its requests to others.
+#[derive(Default)]
+pub(super) struct PeerRequests {
+    /// How many reads were asked for. An entry is met at this count, so a read asked for since
+    /// has a higher number, whatever the clock shows at either.
+    reads: u64,
+    /// The count at which this app value first met each entry held on the feed, by `seq`.
+    met: BTreeMap<u64, u64>,
+    /// The last request of each kind made of each counterparty.
+    open: HashMap<([u8; 32], Asked), OpenAsk>,
+    /// Marks the requests this app value made.
+    pub(super) load: Arc<()>,
+    /// How each counterparty's last read ended, for as long as its copy counts, or a sender
+    /// asked in vain is awaited.
+    ended: HashMap<[u8; 32], EndedRead>,
+    /// The senders whose entries wait for a copy to be judged by.
+    awaited: BTreeMap<[u8; 32], AwaitedSender>,
+    /// The entries stored locally that wait for one, by local ID.
+    stored: BTreeMap<u64, AwaitingEntry>,
+    /// The last sender noted for an entry stored locally ([`App::await_stored_senders`]).
+    stored_noted: [u8; 32],
+    /// A copy came that the next read can judge an entry by, or none is to come any more that
+    /// a restored app waits for.
+    to_judge: bool,
+    /// The same for copies that came before the walk of the feed under way began, by one read or
+    /// several that go on from each other. It meets every entry they may judge by its end, and
+    /// they count until then.
+    walk_judges: bool,
+    /// The waits for the feed handed out ([`super::FeedWait`]).
+    waits: Mutex<Vec<Weak<WaitEnd>>>,
+    /// The one page of the last read, when a sender is awaited.
+    pub(super) page: Option<KeptPage>,
+}
+
+/// The page of the feed that left an entry waiting for its sender. The next read judges it
+/// again in place of a new request, once the sender's document came.
+pub(super) struct KeptPage {
+    page: FeedPage,
+    /// The cursor after it.
+    cursor: Position,
+    /// The number of its read ([`App::reads_begun`]).
+    read: u64,
+    /// The service time it brought.
+    time: Option<ServiceTimeSample>,
+    /// What that read covered, noted once the next begins.
+    coverage: Option<Arc<ReadCoverage>>,
+}
+
+/// What a read of a counterparty's `identity.json` brought.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReadEnd {
+    /// No copy that could be taken.
+    Failed,
+    /// A copy older than the one held, by its version or its generation, and that one isn't
+    /// fresh: no entry can be judged by either.
+    Older,
+    /// The newest copy there is, taken so long after it was asked for that it isn't fresh any
+    /// more, as when the device slept. The sender is asked again at once. Each such round takes
+    /// as long as a copy counts as fresh ([`super::DOC_CACHE_MS`]).
+    Aged,
+    /// The newest copy there is.
+    Taken,
+}
+
+struct EndedRead {
+    began: ReadBegan,
+    end: ReadEnd,
+    /// When the last read that also looked for a certificate the fresh copy didn't list
+    /// began.
+    again_ms: Option<u64>,
+}
+
+struct AwaitedSender {
+    /// Each waiting entry was tried by the fresh copy held, which doesn't list its certificate.
+    /// `None` where one wasn't, so any fresh copy helps, also the one held.
+    unlisted: Option<Unlisted>,
+    /// To be asked for now. Otherwise the next read of the feed that meets the entry says so.
+    due: bool,
+}
+
+/// What helps an entry whose certificate the fresh copy held doesn't list: a newer copy, wherever
+/// it came from, or the answer to a read asked for since, by which alone it may be dropped.
+#[derive(Clone, Copy)]
+struct Unlisted {
+    /// The version of that copy.
+    version: u64,
+    /// The count of reads then ([`PeerRequests::reads`]).
+    asked: u64,
+}
+
+struct AwaitingEntry {
+    /// The count at which this app value met it.
+    met: u64,
+    turn: StoredTurn,
+}
+
+/// When the reads try an entry stored locally again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum StoredTurn {
+    /// In the round of them all.
+    Round,
+    /// At the next read, before the round: its sender's document came.
+    First,
+    /// In the round, but not judged by that document yet: no try since was committed.
+    Again,
+    /// Not before its sender's document comes. So the entries of senders who don't answer use
+    /// up no turn of another's.
+    Waits,
+}
+
+/// Ends one wait for the feed from outside it.
+#[derive(Default)]
+pub(super) struct WaitEnd {
+    ended: AtomicBool,
+    waker: AtomicWaker,
+}
+
+impl WaitEnd {
+    pub(super) async fn ended(&self) {
+        poll_fn(|cx| {
+            // Release and acquire are enough: `register` and `wake` change one atomic of the
+            // waker, so either `wake` finds this waker or the load sees what came before it.
+            self.waker.register(cx.waker());
+            if self.ended.load(Ordering::Acquire) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
+impl PeerRequests {
+    /// The entry at `seq` is met on the feed for the first time.
+    pub(super) fn entry_met(&mut self, seq: u64) {
+        self.met.insert(seq, self.reads);
+    }
+
+    /// The count at which the entry at `seq` was met: now, unless it is known already.
+    pub(super) fn met(&mut self, seq: u64) -> u64 {
+        *self.met.entry(seq).or_insert(self.reads)
+    }
+
+    /// The count at which the entry stored at `id` was met: now, unless it is known already.
+    pub(super) fn stored_met(&mut self, id: u64) -> u64 {
+        self.store_met(id, self.reads)
+    }
+
+    /// The entry stored at `id` was met at the count `met`, unless that is known already.
+    pub(super) fn store_met(&mut self, id: u64, met: u64) -> u64 {
+        let turn = StoredTurn::Round;
+        let entry = AwaitingEntry { met, turn };
+        self.stored.entry(id).or_insert(entry).met
+    }
+
+    /// Whether a read of `pubky`'s document asked for since the count `met` was answered. The
+    /// answer may be a copy older than the one held, which then stays the newest there is.
+    pub(super) fn answered_since(&self, pubky: &[u8; 32], met: u64) -> bool {
+        self.ended
+            .get(pubky)
+            .is_some_and(|read| read.end != ReadEnd::Failed && read.began.number > met)
+    }
+
+    pub(super) fn turn_of(&self, id: u64) -> StoredTurn {
+        self.stored.get(&id).map_or(StoredTurn::Round, |e| e.turn)
+    }
+
+    pub(super) fn set_turn(&mut self, id: u64, turn: StoredTurn) {
+        if let Some(entry) = self.stored.get_mut(&id) {
+            entry.turn = turn;
+        }
+    }
+
+    /// The entry stored at `id` is tried. One whose turn was first isn't again if that fails,
+    /// so it doesn't end every read at the same place, but it counts until a try is committed.
+    pub(super) fn try_begins(&mut self, id: u64) {
+        let turn = match self.turn_of(id) {
+            StoredTurn::First | StoredTurn::Again => StoredTurn::Again,
+            StoredTurn::Round | StoredTurn::Waits => StoredTurn::Round,
+        };
+        self.set_turn(id, turn);
+    }
+
+    /// That try was committed, or the entry isn't tried any more.
+    pub(super) fn try_ended(&mut self, id: u64) {
+        if self.turn_of(id) == StoredTurn::Again {
+            self.set_turn(id, StoredTurn::Round);
+        }
+    }
+
+    /// Forget the entries stored locally that `tried` doesn't hold.
+    pub(super) fn keep_stored(&mut self, tried: impl Fn(u64) -> bool) {
+        self.stored.retain(|id, _| tried(*id));
+    }
+
+    /// A read begins.
+    pub(super) fn read_begins(&mut self, last_read: Option<Arc<ReadCoverage>>) {
+        if let Some(kept) = &mut self.page {
+            kept.coverage = last_read;
+        }
+    }
+
+    /// The read gets to the entries, from the first one on. It judges what it meets by the
+    /// copies that came until now, so they don't end the next wait for the feed again.
+    pub(super) fn walk_begins(&mut self) {
+        self.walk_judges |= std::mem::take(&mut self.to_judge);
+    }
+
+    /// The walk met every entry. One that stops before goes on or begins anew with a later
+    /// read, and what it judges by counts on.
+    pub(super) fn walk_ends(&mut self) {
+        self.walk_judges = false;
+    }
+
+    /// The read tried entries stored locally, and left some whose turn is first.
+    pub(super) fn stored_tried(&mut self) {
+        self.to_judge |= self.stored.values().any(|e| e.turn == StoredTurn::First);
+    }
+
+    /// The page kept no longer counts.
+    pub(super) fn forget_page(&mut self) {
+        self.page = None;
+    }
+
+    /// Whether the next read judges an entry by a copy that came since the last.
+    pub(super) fn to_judge(&self) -> bool {
+        self.to_judge
+    }
+
+    /// Whether a copy came that no read has judged every entry by yet.
+    fn answers_count(&self) -> bool {
+        self.to_judge || self.walk_judges
+    }
+
+    /// What ends one wait for the feed.
+    pub(super) fn new_wait(&self) -> Arc<WaitEnd> {
+        let end = Arc::new(WaitEnd::default());
+        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        waits.retain(|wait| wait.strong_count() > 0);
+        waits.push(Arc::downgrade(&end));
+        end
+    }
+
+    fn end_waits(&self) {
+        let mut waits = self.waits.lock().unwrap_or_else(PoisonError::into_inner);
+        for end in waits.drain(..).filter_map(|wait| wait.upgrade()) {
+            end.ended.store(true, Ordering::Release);
+            end.waker.wake();
+        }
+    }
+
+    /// Note how a read of `pubky`'s document ended, once for each read, and once the copy it
+    /// brought is committed. A sender whom it could help isn't asked again before a read of
+    /// the feed says so, unless the copy aged on the way. The end of a read that began before
+    /// the last one noted says nothing new.
+    fn note_ended(&mut self, pubky: &[u8; 32], began: ReadBegan, end: ReadEnd, now: u64) {
+        self.forget_ended(now);
+        let last = self.ended.get(pubky);
+        if last.is_some_and(|last| last.began.number >= began.number) {
+            return;
+        }
+        let mut sender = self.awaited.get_mut(pubky);
+        let again = sender
+            .as_ref()
+            .and_then(|sender| Some(sender.unlisted?.asked));
+        let again_ms = again
+            .filter(|since| began.number > *since)
+            .map(|_| began.at_ms)
+            .or(last.and_then(|last| last.again_ms));
+        if let Some(sender) = &mut sender
+            && end != ReadEnd::Aged
+            && again.is_none_or(|since| began.number > since)
+        {
+            sender.due = false;
+        }
+        let ended = EndedRead {
+            began,
+            end,
+            again_ms,
+        };
+        self.ended.insert(*pubky, ended);
+    }
+
+    /// How many senders are awaited, entries stored locally and held on the feed are known, and
+    /// ends of reads are kept.
+    #[cfg(test)]
+    pub(super) fn sizes(&self) -> [usize; 4] {
+        [
+            self.awaited.len(),
+            self.stored.len(),
+            self.met.len(),
+            self.ended.len(),
+        ]
+    }
+
+    fn forget_ended(&mut self, now: u64) {
+        let awaited = &self.awaited;
+        self.ended.retain(|pubky, read| {
+            now.saturating_sub(read.began.at_ms) < super::DOC_CACHE_MS
+                || (read.end != ReadEnd::Taken && awaited.contains_key(pubky))
+        });
+    }
+
+    /// Whether an entry stored locally is still to be judged by its sender's document, which
+    /// came: the try that went first for it failed.
+    fn tries_again(&self) -> bool {
+        self.stored.values().any(|e| e.turn == StoredTurn::Again)
+    }
+
+    /// Whether a sender is to be asked, or being asked, whose last read wasn't in vain.
+    fn asks_first(&self) -> bool {
+        let last = |pubky| self.ended.get(pubky).map(|read| read.end);
+        let in_vain = |pubky| matches!(last(pubky), Some(ReadEnd::Failed | ReadEnd::Older));
+        let mut awaited = self.awaited.iter();
+        awaited.any(|(pubky, sender)| sender.due && !in_vain(pubky))
+    }
+
+    /// Whether `sender`'s entries can be tried by the fresh copy held, of `version`.
+    fn helps(&self, pubky: &[u8; 32], sender: &AwaitedSender, version: u64) -> bool {
+        sender.unlisted.is_none_or(|unlisted| {
+            version > unlisted.version || self.answered_since(pubky, unlisted.asked)
+        })
+    }
+}
+
+/// One turn of [`drive_peers`] with the app.
+#[must_use = "the answers it carries are lost unless it is run"]
+#[derive(Debug, Default)]
+pub struct PeerTurn {
+    answers: Vec<(PeerWork, PeerAnswer)>,
+}
+
+impl PeerTurn {
+    /// Take the answers that came, and give what to ask next.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::peer_step`]. An answer not taken is asked for again.
+    pub async fn run(self, app: &mut App) -> Result<Vec<(PeerWork, PeerAsk)>, AppError> {
+        let mut asks = Vec::new();
+        for (work, answer) in self.answers {
+            let next = app.peer_step(&work, Some(answer)).await?;
+            asks.extend(next.map(|ask| (work, ask)));
+        }
+        // Some need no request any more and leave their places to others: each step takes its
+        // sender off the list, for a request or for good.
+        loop {
+            let due = app.work_due();
+            if due.is_empty() {
+                return Ok(asks);
+            }
+            for work in due {
+                let first = app.peer_step(&work, None).await?;
+                asks.extend(first.map(|ask| (work, ask)));
+            }
+        }
+    }
+}
+
+/// Ask other people's servers for everything the app needs of them now, as many at the same
+/// time as [`App::work_due`] allows, and take the answers as they come. It ends when nothing
+/// is left to ask, so with the slowest answer.
+///
+/// `run` gives a turn the app: it locks the app, or sends the turn to the task that owns it,
+/// and runs it there with [`PeerTurn::run`]. The app is free between the turns. The function
+/// starts no task and holds no timer: the host runs it beside its other work, best in a task
+/// of its own, after each [`App::receive`] whose [`ReceiveReport::senders_awaited`] isn't 0.
+/// Another one may still run then: no counterparty is asked twice at the same time.
+///
+/// ```text
+/// drive_peers(|turn| async { turn.run(&mut *app.lock().await).await }).await?;
+/// ```
+///
+/// # Errors
+///
+/// Those of `run`. What was being asked is dropped, and due again.
+pub async fn drive_peers<F, Fut>(mut run: F) -> Result<(), AppError>
+where
+    F: FnMut(PeerTurn) -> Fut,
+    Fut: Future<Output = Result<Vec<(PeerWork, PeerAsk)>, AppError>>,
+{
+    let mut asked = FuturesUnordered::new();
+    let mut turn = PeerTurn::default();
+    loop {
+        let mut running = pin!(run(turn));
+        turn = PeerTurn::default();
+        // The requests go on while the turn waits for the app.
+        let asks = loop {
+            match select(running.as_mut(), asked.next()).await {
+                Either::Left((asks, _)) => break asks?,
+                Either::Right((Some(answer), _)) => turn.answers.push(answer),
+                Either::Right((None, running)) => break running.await?,
+            }
+        };
+        asked.extend(
+            asks.into_iter()
+                .map(|(work, ask)| async move { (work, ask.ask().await) }),
+        );
+        if turn.answers.is_empty() {
+            match asked.next().await {
+                Some(answer) => turn.answers.push(answer),
+                None => return Ok(()),
+            }
+        }
+    }
+}
+
+impl App {
+    /// Keep the only page the read under way got, if a sender is awaited: what lies past the
+    /// cursor, as a new request would show it now.
+    pub(super) fn keep_page(&mut self, mut page: FeedPage) {
+        if self.peer_requests.awaited.is_empty() {
+            return;
+        }
+        let cursor = self.cursor();
+        page.items.retain(|item| item.seq() > cursor.seq);
+        self.peer_requests.page = Some(KeptPage {
+            page,
+            cursor,
+            read: self.reads_begun,
+            time: self.time_fresh_at.clone(),
+            coverage: None,
+        });
+    }
+
+    /// The page the read before this one kept, for this read alone: if a copy came to judge an
+    /// entry by, the page's service time still counts as fresh, and neither the cursor nor the
+    /// service's head the app knows moved since. The page brings that time with it, as old as
+    /// it is ([`App::fresh_service_time`]), and what that read covered. A restore, until
+    /// the feed was read to its end after a cursor move (Dispatch wire 7.4.4), and an app whose
+    /// devices share its cursor always ask.
+    pub(super) fn take_page(&mut self) -> Option<FeedPage> {
+        let kept = self.peer_requests.page.take()?;
+        let chain = self.state.chain.as_ref()?;
+        let usable = self.peer_requests.answers_count()
+            && self.is_fresh(kept.time.as_ref())
+            && kept.read.wrapping_add(1) == self.reads_begun
+            && kept.cursor == self.cursor()
+            && chain.newest == Some(kept.page.head)
+            && chain.restore.is_none()
+            && self.state.restore_cursor.is_none()
+            && !self.state.restore_page_owed
+            && !self.state.device.multi_device;
+        if !usable {
+            return None;
+        }
+        self.time_fresh_at = self.time_fresh_at.take().or(kept.time);
+        self.last_collection_read = kept.coverage;
+        Some(kept.page)
+    }
+
+    /// The request for `asked` of `pubky` under way, with when it was made: now for one that
+    /// nobody polled yet. One that has its answer, or was given out over 10 minutes ago, isn't
+    /// under way: what it brings may be too old (Dispatch spec 4.3).
+    pub(super) fn open_ask(&self, pubky: &[u8; 32], asked: &Asked) -> Option<(PeerAsk, u64)> {
+        let open = self.peer_requests.open.get(&(*pubky, asked.clone()))?;
+        let read = open.read.upgrade()?;
+        let age = self.now().checked_sub(open.began_ms)?;
+        let under_way = read.peek().is_none() && age < identity::DOC_CACHE_MS;
+        let made_ms = open.polled_ms.get().copied();
+        under_way.then(|| (PeerAsk::new(read), made_ms.unwrap_or_else(|| self.now())))
+    }
+
+    /// Share no request for `pubky`'s `identity.json` that began before now, at its Homeserver
+    /// or its Dispatch, with a later ask. Those who hold one still get its answer.
+    pub(super) fn ask_identity_anew(&mut self, pubky: &[u8; 32]) {
+        let open = &mut self.peer_requests.open;
+        open.retain(|(of, asked), _| of != pubky || matches!(asked, Asked::File(_)));
+    }
+
+    /// The request for `asked` of `pubky`: the one under way, or else `request`, a new one.
+    /// The app asks a counterparty's Homeserver or Dispatch for a document nowhere else.
+    pub(super) fn share_ask(
+        &mut self,
+        pubky: &[u8; 32],
+        asked: Asked,
+        request: BoxFuture<'static, PeerRead>,
+    ) -> PeerAsk {
+        if let Some((ask, _)) = self.open_ask(pubky, &asked) {
+            return ask;
+        }
+        let began_ms = self.now();
+        let polled_ms = Arc::new(OnceLock::new());
+        let (clock, polled) = (Arc::clone(&self.env.clock), Arc::clone(&polled_ms));
+        let request: BoxFuture<'static, PeerRead> = Box::pin(async move {
+            polled.get_or_init(|| clock.now_ms());
+            request.await
+        });
+        let read = request.shared();
+        let open = &mut self.peer_requests.open;
+        open.retain(|_, ask| ask.read.upgrade().is_some());
+        if let Some(weak) = read.downgrade() {
+            let ask = OpenAsk {
+                read: weak,
+                began_ms,
+                polled_ms,
+            };
+            open.insert((*pubky, asked), ask);
+        }
+        PeerAsk::new(read)
+    }
+
+    /// The read of `pubky`'s `identity.json` from its Homeserver.
+    pub(super) fn ask_identity(&mut self, pubky: &[u8; 32]) -> PeerAsk {
+        let homeserver = Arc::clone(&self.env.homeserver);
+        let clock = Arc::clone(&self.env.clock);
+        let load = Arc::downgrade(&self.peer_requests.load);
+        self.peer_requests.reads += 1;
+        let number = self.peer_requests.reads;
+        let of = *pubky;
+        let request = async move {
+            let at_ms = clock.now_ms();
+            let read = identity::read_homeserver(homeserver.as_ref(), &of).await;
+            PeerRead::Identity(Box::new(IdentityRead {
+                pubky: of,
+                began: ReadBegan {
+                    number,
+                    load,
+                    at_ms,
+                },
+                copy: read.ok().flatten(),
+            }))
+        };
+        self.share_ask(pubky, Asked::Identity, Box::pin(request))
+    }
+
+    /// The read of the file at `path` on `pubky`'s Homeserver, such as an app record (Dispatch
+    /// spec 4.2), as a request that runs without the app ([`PeerAnswer::file`]). The caller
+    /// checks what it brings.
+    pub fn ask_file(&mut self, pubky: &[u8; 32], path: String) -> PeerAsk {
+        let homeserver = Arc::clone(&self.env.homeserver);
+        let clock = Arc::clone(&self.env.clock);
+        let (of, asked) = (*pubky, Asked::File(path.clone()));
+        let request = async move {
+            let began_ms = clock.now_ms();
+            let bytes = homeserver.get(of, path).await;
+            PeerRead::File(FileRead {
+                began_ms,
+                ended_ms: clock.now_ms(),
+                bytes,
+            })
+        };
+        self.share_ask(pubky, asked, Box::pin(request))
+    }
+
+    /// The counterparties whose servers are to be asked for something now, from memory alone:
+    /// each sender a read of the feed, or the load, found an entry waiting for, unless it is
+    /// being asked already. Empty for an app that is stopped. The host takes them up with
+    /// [`App::peer_step`], one by one and independent of each other, or has [`drive_peers`]
+    /// do it.
+    ///
+    /// Anyone who may write to the user can do so under many identities, so no more are listed
+    /// than makes [`PEERS_ASKED_AT_ONCE`] with those being asked, a send's recipients
+    /// ([`App::recipient_lookup`]) included, and as many of those whose last request failed.
+    /// The rest are listed as answers are taken: the host looks again after each.
+    #[must_use]
+    pub fn work_due(&self) -> Vec<PeerWork> {
+        if self.refuse_when_stopped().is_err() {
+            return Vec::new();
+        }
+        let requests = &self.peer_requests;
+        let work = |pubky: &[u8; 32]| PeerWork {
+            contact: *pubky,
+            unreached: requests
+                .ended
+                .get(pubky)
+                .is_some_and(|read| read.end == ReadEnd::Failed),
+        };
+        let open = requests.open.iter();
+        let asked: BTreeMap<_, _> = open
+            .filter(|((_, asked), ask)| *asked == Asked::Identity && ask.read.upgrade().is_some())
+            .map(|((pubky, _), _)| (*pubky, work(pubky)))
+            .collect();
+        let places = |unreached| {
+            let taken = asked.values().filter(|work| work.unreached == unreached);
+            PEERS_ASKED_AT_ONCE.saturating_sub(taken.count())
+        };
+        let (mut others, mut unreached) = (places(false), places(true));
+        let due = requests.awaited.iter();
+        due.filter(|(pubky, sender)| sender.due && !asked.contains_key(*pubky))
+            .map(|(pubky, _)| work(pubky))
+            .filter(|work| {
+                let places = if work.unreached {
+                    &mut unreached
+                } else {
+                    &mut others
+                };
+                let free = *places > 0;
+                *places = places.saturating_sub(1);
+                free
+            })
+            .collect()
+    }
+
+    /// One step of `work`: with no `answer`, what to ask for it, and with the answer to that,
+    /// take it. `None` when nothing is left to ask. No step makes a request to a
+    /// counterparty's server: the host makes it with [`PeerAsk::ask`] while the app is free,
+    /// and gives the answer to the next step. One that never gives it, dropped ask included,
+    /// finds the work due again.
+    ///
+    /// # Errors
+    ///
+    /// An alarm, a refusal of a stopped app or a store failure.
+    pub async fn peer_step(
+        &mut self,
+        work: &PeerWork,
+        answer: Option<PeerAnswer>,
+    ) -> Result<Option<PeerAsk>, AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            if let Some(answer) = answer {
+                self.take_identity(answer.identity()?).await?;
+                return Ok(None);
+            }
+            self.ask_sender(&work.contact).await
+        })
+        .await
+    }
+
+    /// [`App::receive`] for a host that makes no request to others itself: it asks for the
+    /// senders the read awaits with [`drive_peers`], and reads once more if an entry can then
+    /// be judged. After a read that stopped ([`ReceiveReport::stopped`]) it asks them too, but
+    /// leaves their entries to the next read. After one with more to do at once
+    /// ([`ReceiveReport::more`]), stopped or not, it asks nobody: the host calls it again
+    /// without waiting, and they are asked then. It holds the app until the last of them answered
+    /// or failed, so a host that uses the app for anything else meanwhile calls
+    /// [`App::receive`] and [`drive_peers`].
+    /// The report is that of both reads: the events of both, an entry the second met again
+    /// told once, the worse of what they said of the held cursor, and where the second ended.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::receive`]. The events of a first read that went well stay queued
+    /// ([`App::take_events`]).
+    pub async fn receive_and_look_up(
+        &mut self,
+        wait: Option<u32>,
+    ) -> Result<ReceiveReport, AppError> {
+        Box::pin(async move {
+            let mut report = self.receive(wait).await?;
+            if report.senders_awaited == 0 || report.more {
+                return Ok(report);
+            }
+            self.events = std::mem::take(&mut report.events);
+            self.drive_own_peers().await?;
+            // A read that stopped stops there again, whatever the senders answered. The next
+            // one judges their entries, each in its place on the feed.
+            if self.peer_requests.to_judge() && !report.stopped {
+                // The second read tells again what it still holds. If it fails, the events of
+                // the first stay queued as they are.
+                let told = self.events.len();
+                let mut both = self.read_feed(None, None).await?.after(&report);
+                let mut index = 0;
+                both.events.retain(|event| {
+                    index += 1;
+                    index > told || !matches!(event, AppEvent::Held { .. })
+                });
+                return Ok(both);
+            }
+            report.senders_awaited = self.senders_awaited();
+            report.events = self.take_events();
+            Ok(report)
+        })
+        .await
+    }
+
+    /// Whether an entry may still be judged once its sender answers: a sender is to be asked, or
+    /// being asked, and wasn't asked in vain the last time, or an answer came that the next
+    /// read judges by, or a stored entry's first try by one failed and none was committed since.
+    /// After a restore a host is caught up only once a read reached the end of the feed and this
+    /// is `false`: until then such an entry may be the very one the restored protocol has to
+    /// know of before it goes on (Dispatch spec 12.4).
+    ///
+    /// A sender who can't be read, or whose server gives an older copy than the one held, holds
+    /// this up for that one request, and once more after a load, though
+    /// [`ReceiveReport::senders_awaited`] goes on to count them. In reconcile mode the end of the
+    /// last such request ends the wait for the feed too ([`super::Woken::Ready`]), so the next
+    /// read comes at once. A dropped [`PeerAsk`] is due again, as after any read. A sender is
+    /// asked at most once a minute for a certificate their fresh copy doesn't list, and doesn't
+    /// count here in between, not for a newer message either. `false` for an app that is stopped.
+    /// From memory alone.
+    #[must_use]
+    pub fn awaits_first_answers(&self) -> bool {
+        let requests = &self.peer_requests;
+        self.refuse_when_stopped().is_ok()
+            && (requests.answers_count() || requests.tries_again() || requests.asks_first())
+    }
+
+    /// [`PeerRequests::note_ended`]. The last of those a restored app waits for has the next
+    /// read come at once, also without an answer. The end of a read another app value asked for is
+    /// never noted: its number says nothing of what this one met, so it judges no entry, nor
+    /// does it stand for asking the sender once.
+    pub(super) fn peer_read_ended(&mut self, pubky: &[u8; 32], began: ReadBegan, end: ReadEnd) {
+        if !self.asked_here(&began.load) {
+            return;
+        }
+        let waited = self.peer_requests.asks_first();
+        let now = self.now();
+        let requests = &mut self.peer_requests;
+        requests.note_ended(pubky, began, end, now);
+        if waited && !requests.asks_first() && self.reconcile_mode() {
+            self.peer_requests.to_judge = true;
+            self.peer_requests.end_waits();
+        }
+    }
+
+    /// How many senders are to be asked, or being asked: none for an app that is stopped
+    /// ([`App::work_due`]).
+    pub(super) fn senders_awaited(&self) -> usize {
+        if self.refuse_when_stopped().is_err() {
+            return 0;
+        }
+        let awaited = self.peer_requests.awaited.values();
+        awaited.filter(|sender| sender.due).count()
+    }
+
+    /// Forget what no entry waits for any more, however the entries left: an awaited sender
+    /// has one held on the feed or stored locally. Nothing after a call that failed: the
+    /// entries it took out in memory alone are there again once the state is loaded.
+    pub(super) fn forget_unawaited(&mut self) {
+        if self.reload {
+            return;
+        }
+        let now = self.now();
+        let state = &self.state;
+        let requests = &mut self.peer_requests;
+        requests.met.retain(|seq, _| state.held.contains_key(seq));
+        requests.keep_stored(|id| state.parked.contains_key(&id));
+        let held = state.held.iter();
+        let held = held.filter(|(seq, _)| !state.seen.contains(seq));
+        let stored = requests.stored.iter();
+        let stored = stored.filter(|(_, entry)| entry.turn == StoredTurn::Waits);
+        let senders: BTreeSet<[u8; 32]> = held
+            .map(|(_, held)| held.sender)
+            .chain(stored.filter_map(|(id, _)| Some(state.parked.get(id)?.sender)))
+            .collect();
+        requests.awaited.retain(|pubky, _| senders.contains(pubky));
+        requests.forget_ended(now);
+        if requests.awaited.is_empty() && !requests.to_judge {
+            requests.forget_page();
+        }
+    }
+
+    /// [`drive_peers`] with this app held. Boxed where it is made, as `receive_inner` says.
+    fn drive_own_peers(&mut self) -> BoxFuture<'_, Result<(), AppError>> {
+        Box::pin(async move {
+            let app = &TurnLock::new(self);
+            drive_peers(|turn| async move { turn.run(&mut **app.lock().await).await }).await
+        })
+    }
+
+    /// The ask for the sender `pubky`, whose entries wait. None for one there is no copy to
+    /// take of, one just looked up, and one a copy came of since.
+    async fn ask_sender(&mut self, pubky: &[u8; 32]) -> Result<Option<PeerAsk>, AppError> {
+        let requests = &self.peer_requests;
+        let Some(sender) = requests.awaited.get(pubky).filter(|sender| sender.due) else {
+            return Ok(None);
+        };
+        if !self.has_equivocated(pubky).await? {
+            let fresh = self.fresh_sender_doc(pubky).await?;
+            let fresh = fresh.map(|doc| doc.version());
+            let helped = fresh.is_some_and(|version| requests.helps(pubky, sender, version));
+            if !helped && self.just_looked_up(pubky, self.now()) != Some(true) {
+                return Ok(Some(self.ask_identity(pubky)));
+            }
+            self.sender_read(pubky, fresh);
+        }
+        if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
+            sender.due = false;
+        }
+        Ok(None)
+    }
+
+    /// The entries stored locally at `ids` still wait for their senders: note those senders for
+    /// this read, at most [`PARKED_RETRIES_PER_READ`] besides those still to be asked. The next
+    /// read goes on after the last one and round again, so senders who don't answer aren't all
+    /// asked again at every read.
+    pub(super) async fn await_stored_senders(&mut self, ids: &[u64]) -> Result<(), AppError> {
+        let requests = &self.peer_requests;
+        let stored = ids.iter().filter_map(|id| self.state.parked.get(id));
+        let senders: BTreeSet<[u8; 32]> = stored
+            .map(|entry| entry.sender)
+            .filter(|sender| !requests.awaited.get(sender).is_some_and(|s| s.due))
+            .collect();
+        let last = requests.stored_noted;
+        let turn: Vec<[u8; 32]> = senders
+            .range((Bound::Excluded(last), Bound::Unbounded))
+            .chain(senders.range(..=last))
+            .take(PARKED_RETRIES_PER_READ)
+            .copied()
+            .collect();
+        for sender in turn {
+            self.peer_requests.stored_noted = sender;
+            let awaited = self.peer_requests.awaited.get(&sender);
+            let unlisted = awaited.and_then(|sender| Some(sender.unlisted?.version));
+            self.await_sender(&sender, unlisted).await?;
+        }
+        Ok(())
+    }
+
+    /// Note that an entry waits for `pubky`'s document (Dispatch spec 8.2): one with no fresh
+    /// copy is asked for at once, and one whose fresh copy doesn't list the entry's certificate
+    /// (`unlisted`, that copy's version) at most once per [`SENDER_REREAD_MS`].
+    pub(super) async fn await_sender(
+        &mut self,
+        pubky: &[u8; 32],
+        unlisted: Option<u64>,
+    ) -> Result<(), AppError> {
+        if self.has_equivocated(pubky).await? {
+            self.peer_requests.awaited.remove(pubky);
+            return Ok(());
+        }
+        let now = self.now();
+        let lately = |read: &EndedRead| {
+            read.again_ms
+                .and_then(|began| now.checked_sub(began))
+                .is_some_and(|age| age < SENDER_REREAD_MS)
+        };
+        let due = if unlisted.is_some() {
+            !self.peer_requests.ended.get(pubky).is_some_and(lately)
+        } else {
+            self.just_looked_up(pubky, now) != Some(true)
+        };
+        let asked = self.peer_requests.reads;
+        let unlisted = unlisted.map(|version| Unlisted { version, asked });
+        let new = AwaitedSender { unlisted, due };
+        let sender = self.peer_requests.awaited.entry(*pubky).or_insert(new);
+        sender.due |= due;
+        // Another entry may still wait for any fresh copy, as after a load.
+        sender.unlisted = unlisted.and(sender.unlisted);
+        Ok(())
+    }
+
+    /// Note the senders of the entries an earlier run left waiting, once the app is loaded or
+    /// restored.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub(super) async fn await_waiting_senders(&mut self) -> Result<(), AppError> {
+        let requests = &mut self.peer_requests;
+        let mut senders: BTreeSet<[u8; 32]> = BTreeSet::new();
+        for (seq, held) in &self.state.held {
+            requests.entry_met(*seq);
+            if !self.state.seen.contains(seq) {
+                senders.insert(held.sender);
+            }
+        }
+        for (id, entry) in &self.state.parked {
+            if entry.reason == ParkReason::Unverifiable {
+                senders.insert(entry.sender);
+                requests.stored_met(*id);
+                requests.set_turn(*id, StoredTurn::Waits);
+            }
+        }
+        senders.remove(&self.state.meta.identity);
+        for pubky in senders {
+            if !self.has_equivocated(&pubky).await? {
+                let sender = AwaitedSender {
+                    unlisted: None,
+                    due: true,
+                };
+                self.peer_requests.awaited.insert(pubky, sender);
+            }
+        }
+        Ok(())
+    }
+
+    /// `pubky`'s document was read, or is fresh all the same, of the version `fresh`: if its
+    /// waiting entries can be tried by it, the next read does, and the waits for the feed end.
+    pub(super) fn sender_read(&mut self, pubky: &[u8; 32], fresh: Option<u64>) {
+        let requests = &mut self.peer_requests;
+        let Some(version) = fresh else { return };
+        let waiting = requests.awaited.get(pubky);
+        if waiting.is_some_and(|sender| !requests.helps(pubky, sender, version)) {
+            return;
+        }
+        let mut judges = requests.awaited.remove(pubky).is_some()
+            && self
+                .state
+                .held
+                .iter()
+                .any(|(seq, held)| held.sender == *pubky && !self.state.seen.contains(seq));
+        for (id, entry) in &mut requests.stored {
+            let stored = self.state.parked.get(id);
+            if entry.turn == StoredTurn::Waits && stored.is_some_and(|e| e.sender == *pubky) {
+                entry.turn = StoredTurn::First;
+                judges = true;
+            }
+        }
+        if judges {
+            requests.to_judge = true;
+            requests.end_waits();
+        }
+    }
+}

@@ -7,7 +7,7 @@
 //! lists a file that no index came to name. No history file is ever removed: only roots and pages
 //! are, once others took their place.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
 use pubky_dispatch_core::history::{HistoryFile, HistoryPointer, ListedFile, Stored, StoredKind};
@@ -15,14 +15,16 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion, check_record_version};
 use serde::{Deserialize, Serialize};
 
+use super::super::records::store_corrupt;
 use super::super::{
     App, AppError, Batch, CLOCK_TOLERANCE_MS, DAY_MS, OpBatch, RecordContent, SharedRecord,
     server_time_in,
 };
-use super::index::{KeptIndex, is_trusted, pointer};
-use super::look_up::READS_AT_ONCE;
-use super::run::{At, NewIndex, Plan, Step, Work};
-use super::{Place, store_corrupt};
+use super::Place;
+use super::files::{Opened, READS_AT_ONCE};
+use super::index::{KeptIndex, Standing, is_trusted, pointer, standing};
+use super::join::{NewIndex, Plan};
+use super::run::{At, Step, Work};
 use crate::error::ClientError;
 
 /// How long after its last write, and after it was over, a record moves at the earliest: the 30
@@ -168,6 +170,9 @@ impl App {
         index: Option<&KeptIndex>,
         at: &mut At,
     ) -> Result<Step, AppError> {
+        if !self.can_seal(place) {
+            return Ok(Step::Done);
+        }
         if at.moving.written.is_none()
             && let Some(step) = self.go_on_from_note(place, index, at).await?
         {
@@ -180,6 +185,10 @@ impl App {
                 return Ok(step);
             }
             let Some(file) = self.full_file(at).await? else {
+                // No file begins another index yet in place of one of which nothing is left.
+                if index.is_none() && at.lost.everything.is_some() {
+                    self.note_withheld(place, at.asked.as_ref(), None);
+                }
                 return Ok(Step::Done);
             };
             let sealed = self.seal_history(place, StoredKind::File, &file.to_json()?)?;
@@ -239,6 +248,7 @@ impl App {
                 || !held
                     .policy
                     .allows_write(held.version, true, &self.state.cert)
+                || !self.value_is_all(&held).await?
                 || check_record_version(&held.policy, held.version, true, generation).is_err()
                 || self
                     .place_of(&held.collection, &held.policy)?
@@ -271,6 +281,15 @@ impl App {
         due.sort_by_key(|record| (record.start_ms, record.key));
         due.dedup_by_key(|record| record.key);
         Ok(due)
+    }
+
+    /// Whether the value of `record` accounts for all the app has seen of it: a file with that
+    /// value then stands for the record.
+    async fn value_is_all(&self, record: &SharedRecord) -> Result<bool, AppError> {
+        match record.content.value() {
+            Some(value) => self.accounts_for(record, value).await,
+            None => Ok(false),
+        }
     }
 
     /// The keys of the records an unanswered batch of this app writes.
@@ -318,26 +337,49 @@ impl App {
         Ok(keys)
     }
 
-    /// Take what a history file read from the Homeserver, named `name`, says of the due records:
-    /// one an index names, or the one this app noted.
-    pub(super) async fn take_history_file(
-        &self,
-        name: [u8; 32],
-        file: &HistoryFile,
+    /// Take what the history files read from the Homeserver say of the due records: those an index
+    /// lists, or the one this app noted.
+    pub(super) async fn take_history_files(
+        &mut self,
+        place: &Place,
+        files: &BTreeMap<[u8; 32], Opened<HistoryFile>>,
         moving: &mut Moving,
     ) -> Result<(), AppError> {
-        let filed = self.filed_in(file, moving).await?;
-        if moving.noted == Some(name) {
-            moving.written = Some(Written {
-                file: file.listed(name)?,
-                stored: None,
-                filed,
-                index: None,
-            });
-        } else {
+        let (standing, _) = standing(&self.history_view(), place)?;
+        for (name, file) in files {
+            let filed = match file {
+                Opened::File(file) => self.filed_in(file, moving).await?,
+                Opened::Closed(_) | Opened::Gone => BTreeSet::new(),
+            };
+            if moving.noted == Some(*name) {
+                if let Opened::File(file) = file {
+                    moving.written = Some(Written {
+                        file: file.listed(*name)?,
+                        stored: None,
+                        filed,
+                        index: None,
+                    });
+                }
+                continue;
+            }
+            let closed = match file {
+                Opened::Closed(why) => Some(*why),
+                Opened::File(_) | Opened::Gone => None,
+            };
+            if let Standing::Whole(index) = &standing {
+                for due in moving.due.iter().flatten() {
+                    if !filed.contains(&due.key)
+                        && index.lists(name, &due.key)
+                        && let Some(held) = self.still_due(due).await?
+                    {
+                        let compared = &mut self.state.compared_copies.finished;
+                        compared.note(*name, &held, closed);
+                    }
+                }
+            }
             moving
                 .filed
-                .extend(filed.into_iter().map(|key| (key, name)));
+                .extend(filed.into_iter().map(|key| (key, *name)));
         }
         Ok(())
     }
@@ -350,15 +392,22 @@ impl App {
         index: &KeptIndex,
         at: &mut At,
     ) -> Result<Option<Step>, AppError> {
-        let due = at.moving.due.as_deref().unwrap_or_default();
-        let files: BTreeSet<_> = due
-            .iter()
-            .flat_map(|record| index.files_of(&record.key))
-            .filter(|file| index.lists(file) && !at.compared.contains(file))
-            .take(READS_AT_ONCE)
-            .collect();
+        let compared = &self.state.compared_copies.finished;
+        let mut files = BTreeSet::new();
+        for due in at.moving.due.iter().flatten() {
+            let mut listed = index.files_of(&due.key);
+            listed.retain(|file| {
+                index.lists(file, &due.key) && !at.moving.filed.contains(&(due.key, *file))
+            });
+            if !listed.is_empty()
+                && let Some(held) = self.still_due(due).await?
+            {
+                listed.retain(|file| !compared.has(&self.state, place, file, &held));
+                files.extend(listed);
+            }
+        }
         if !files.is_empty() {
-            let files = files.into_iter().collect();
+            let files = files.into_iter().take(READS_AT_ONCE).collect();
             return Ok(Some(Step::Task(Work::Read(StoredKind::File, files))));
         }
         // On the version of the history record that names this index, which the app holds since the
@@ -373,7 +422,7 @@ impl App {
             version: held.version,
         };
         let filed = at.moving.filed.iter();
-        let filed = filed.filter(|(_, file)| index.lists(file));
+        let filed = filed.filter(|(key, file)| index.lists(file, key));
         let filed = filed.map(|(key, _)| *key).collect();
         let (batch, deleted) = self
             .deletes(&mut at.moving, &filed, BATCH_OPS, Some(named))
@@ -383,12 +432,32 @@ impl App {
         }
         let step = match self.submit_batch(batch).await {
             Ok(_) => {
-                at.moving.drop_due(|record| deleted.contains(&record.key));
+                self.moved_away(&deleted, &mut at.moving).await?;
                 Step::Again
             }
             Err(error) => self.after_conflict(place, error, &mut at.moving).await?,
         };
         Ok(Some(step))
+    }
+
+    /// This app deleted these records, each with its value in a file the index lists. Nothing of
+    /// them stays on the device: from now on it looks them up as an app does that joined later.
+    async fn moved_away(
+        &mut self,
+        keys: &BTreeSet<[u8; 32]>,
+        moving: &mut Moving,
+    ) -> Result<(), AppError> {
+        moving.drop_due(|record| keys.contains(&record.key));
+        for key in keys {
+            let held = self.shared_record(key).await?;
+            if let Some(held) = held
+                && held.content == RecordContent::Deleted
+                && is_trusted(&held)
+            {
+                self.let_copy_go(&held).await?;
+            }
+        }
+        Ok(())
     }
 
     /// A batch that deletes up to `most` of the due records whose keys are in `keys`, and those
@@ -456,9 +525,12 @@ impl App {
                 continue;
             };
             let value = held.content.value().unwrap_or_default();
-            match file.add(&held.collection, held.key, value) {
-                Ok(false) if !file.records().is_empty() => return Ok(Some(file)),
-                Ok(_) | Err(_) => {}
+            // The next one doesn't fit. One that no file has room for says nothing of this one.
+            if let Ok(false) = file.add(&held.collection, held.key, value) {
+                let alone = HistoryFile::default().add(&held.collection, held.key, value);
+                if matches!(alone, Ok(true)) {
+                    return Ok(Some(file));
+                }
             }
         }
         Ok(None)
@@ -477,7 +549,7 @@ impl App {
         };
         let file = written.file.clone();
         let base = self.history_base(place).await?;
-        let root = index.map(|index| index.index.root());
+        let root = index.map(|index| &index.root);
         let files = std::slice::from_ref(&file);
         let mut new = match self.plan_index(place, base, root, files, at.lost.everything, at)? {
             Plan::Read(work) => return Ok(Step::Task(work)),
@@ -491,7 +563,7 @@ impl App {
             }
         };
         let replaced = index.map_or_else(Vec::new, |index| {
-            let pages = index.index.root().pages().iter();
+            let pages = index.root.pages().iter();
             let pages = pages.filter(|page| !new.root.1.pages().contains(page));
             index_paths(place, &index.name, pages)
         });
@@ -553,9 +625,8 @@ impl App {
             Ok(_) => {
                 self.keep_root(place, name, &new.root.1).await?;
                 at.named();
-                at.compared.insert(written.file.name);
                 at.moving.note_filed(written);
-                at.moving.drop_due(|record| deleted.contains(&record.key));
+                self.moved_away(&deleted, &mut at.moving).await?;
                 Ok(Step::Again)
             }
             Err(error) => {
@@ -585,7 +656,7 @@ impl App {
             return Ok(Some(Step::Done));
         }
         let current = index.map_or_else(Vec::new, |index| {
-            index_paths(place, &index.name, index.index.root().pages())
+            index_paths(place, &index.name, index.root.pages())
         });
         let paths = note.replaced.into_iter().chain(note.own);
         let left: Vec<_> = paths.filter(|path| !current.contains(path)).collect();
@@ -596,7 +667,8 @@ impl App {
                 step => step,
             }));
         }
-        if !index.is_some_and(|index| index.lists(&note.file)) && at.moving.noted != Some(note.file)
+        if !index.is_some_and(|index| index.has_file(&note.file))
+            && at.moving.noted != Some(note.file)
         {
             at.moving.noted = Some(note.file);
             let file = vec![note.file];

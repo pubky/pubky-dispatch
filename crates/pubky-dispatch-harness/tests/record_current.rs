@@ -49,10 +49,10 @@ struct Writer {
 }
 
 async fn writer(world: &World) -> Writer {
-    writer_with(world, notes_protocol()).await
+    writer_with(world, &[NOTES], notes_protocol()).await
 }
 
-async fn writer_with(world: &World, protocol: Arc<dyn Protocol>) -> Writer {
+async fn writer_with(world: &World, scopes: &[&str], protocol: Arc<dyn Protocol>) -> Writer {
     let who = world.identity("alice").unwrap();
     world.add_dispatch(ORIGIN, &[&who]).await.unwrap();
     let mut signer = Box::pin(Signer::create(
@@ -65,7 +65,31 @@ async fn writer_with(world: &World, protocol: Arc<dyn Protocol>) -> Writer {
     .await
     .unwrap();
     Box::pin(signer.resume()).await.unwrap();
-    let asking = Asking::new(world.app_keys(&who, "wallet").unwrap()).unwrap();
+    let (keys, app, client) =
+        Box::pin(joined(world, &who, &mut signer, "wallet", scopes, protocol)).await;
+    Writer {
+        who,
+        keys,
+        client,
+        epoch: app.data_epoch(),
+        generation: app.own_identity().generation(),
+        service_key: app.own_identity().inbox().service_key,
+        signer,
+        app,
+    }
+}
+
+/// The app `name` of `who`, approved with `scopes` and joined, with its keys and a client that
+/// calls as it.
+async fn joined(
+    world: &World,
+    who: &TestIdentity,
+    signer: &mut Signer,
+    name: &str,
+    scopes: &[&str],
+    protocol: Arc<dyn Protocol>,
+) -> (AppKeys, App, DispatchClient) {
+    let asking = Asking::for_scopes(world.app_keys(who, name).unwrap(), scopes).unwrap();
     let checked = signer
         .review(asking.request.signed(), &asking.auth)
         .unwrap();
@@ -80,7 +104,6 @@ async fn writer_with(world: &World, protocol: Arc<dyn Protocol>) -> Writer {
     .await
     .unwrap();
     Box::pin(app.receive(None)).await.unwrap();
-    let service_key = app.own_identity().inbox().service_key;
     let client = DispatchClient::new(
         ORIGIN,
         who.public(),
@@ -89,21 +112,12 @@ async fn writer_with(world: &World, protocol: Arc<dyn Protocol>) -> Writer {
             keys: asking.keys.clone(),
             cert: app.cert().clone(),
         },
-        Some(service_key),
+        Some(app.own_identity().inbox().service_key),
         world.transport(),
         world.clock().clone(),
     )
     .unwrap();
-    Writer {
-        who,
-        keys: asking.keys,
-        client,
-        epoch: app.data_epoch(),
-        generation: app.own_identity().generation(),
-        service_key,
-        signer,
-        app,
-    }
+    (asking.keys, app, client)
 }
 
 impl Writer {
@@ -685,12 +699,14 @@ async fn list_condition_timeouts(world: &World) {
 }
 
 async fn current_collection(world: &World) {
-    let mut wallet = writer_with(world, notes_protocol_with_records()).await;
+    let mut wallet = writer_with(world, &[NOTES], notes_protocol_with_records()).await;
     let collection = notes_collection();
     wallet
         .write(1, b"first", RecordVersion::NONE, br#"{"v":1}"#)
         .await;
-    let report = Box::pin(wallet.app.receive(None)).await.unwrap();
+    let report = Box::pin(wallet.app.receive_and_look_up(None))
+        .await
+        .unwrap();
     let current = wallet
         .app
         .current_collection(&collection, &report)

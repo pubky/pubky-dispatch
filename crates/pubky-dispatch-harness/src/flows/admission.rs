@@ -105,7 +105,7 @@ pub(super) async fn lists(world: &World, name: &str, app: &mut App) -> FlowResul
 /// `app` follows its feed and moves its cursor: the events it raises at this read, the
 /// messages its protocol took so far, and where it stands.
 async fn look(world: &World, name: &str, app: &mut App, protocol: &TestProtocol) -> FlowResult {
-    let report = app.receive(None).await?;
+    let report = app.receive_and_look_up(None).await?;
     app.flush_cursor().await?;
     world.outcome(
         name,

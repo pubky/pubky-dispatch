@@ -63,7 +63,7 @@ fn test_order_model_sender_verified_after_a_deny_uses_the_current_copy() {
         let path = pubky_dispatch_core::records::IDENTITY_PATH;
         let document = b.w.homeserver.file(sender, path).unwrap();
         b.w.homeserver.remove(sender, path);
-        b.tick();
+        b.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
         let (entry, _) =
             b.w.dispatch
                 .send(
@@ -75,12 +75,12 @@ fn test_order_model_sender_verified_after_a_deny_uses_the_current_copy() {
                     &[b.app.app_id()],
                 )
                 .unwrap();
-        b.app.receive(None).await.unwrap();
+        b.app.receive_known(None).await.unwrap();
         assert!(b.model("tasks").blocked.lock().unwrap().is_empty());
         b.tick();
         b.manager.deny(&sender).await.unwrap();
         let deny = b.w.dispatch.seq();
-        b.app.receive(None).await.unwrap();
+        b.app.receive_known(None).await.unwrap();
         assert!(b.app.lists_copy().await.unwrap().deny.contains(&sender));
         assert_eq!(b.taken("tasks").0, [deny]);
         assert_eq!(b.taken("chat").0, [deny]);
@@ -88,7 +88,7 @@ fn test_order_model_sender_verified_after_a_deny_uses_the_current_copy() {
         b.w.homeserver.put(sender, path, document);
         b.tick();
         b.reopen().await;
-        b.app.receive(None).await.unwrap();
+        b.app.receive_known(None).await.unwrap();
         assert_eq!(*b.model("tasks").blocked.lock().unwrap(), [(entry, true)]);
         assert!(
             b.app
@@ -97,6 +97,39 @@ fn test_order_model_sender_verified_after_a_deny_uses_the_current_copy() {
                 .unwrap()
                 .is_none()
         );
+    });
+}
+
+/// The sender is blocked while the request for its document is out: its message is judged
+/// with the block, though the request began before it.
+#[test]
+fn test_order_model_deny_while_the_sender_is_asked_counts() {
+    on_a_thread(async {
+        let mut b = Bench::new(2, 100).await;
+        let sender = b.w.bob.public();
+        b.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        let (entry, _) =
+            b.w.dispatch
+                .send(
+                    &b.w.bob,
+                    &b.w.bob_keys,
+                    &b.w.bob_cert,
+                    "tasks.guarded",
+                    json!({ "text": "held" }),
+                    &[b.app.app_id()],
+                )
+                .unwrap();
+        let report = b.app.receive(None).await.unwrap();
+        assert_eq!(report.senders_awaited, 1);
+        let work = b.app.work_due().remove(0);
+        let ask = b.app.peer_step(&work, None).await.unwrap().unwrap();
+        let answer = ask.ask().await;
+        b.manager.deny(&sender).await.unwrap();
+        b.app.receive(None).await.unwrap();
+        assert!(b.model("tasks").blocked.lock().unwrap().is_empty());
+        b.app.peer_step(&work, Some(answer)).await.unwrap();
+        b.app.receive(None).await.unwrap();
+        assert_eq!(*b.model("tasks").blocked.lock().unwrap(), [(entry, true)]);
     });
 }
 
@@ -1008,7 +1041,7 @@ impl Bench {
         .unwrap();
         for other in [&mut phone, &mut manager] {
             for _ in 0..3 {
-                other.receive(None).await.unwrap();
+                other.receive_known(None).await.unwrap();
             }
         }
         let mut own = BTreeMap::new();
@@ -1154,7 +1187,7 @@ impl Bench {
         let target = RecordTarget::new(list_of(name), natural.as_bytes());
         let value = json!({ "n": self.written }).to_string();
         // The phone builds on what it holds: it reads its own writes first.
-        self.phone.receive(None).await.unwrap();
+        self.phone.receive_known(None).await.unwrap();
         self.phone
             .put_record(&target, value.as_bytes(), vec![])
             .await
@@ -1245,7 +1278,7 @@ impl Bench {
     }
 
     async fn read(&mut self) -> crate::app::ReceiveReport {
-        let report = self.app.receive(None).await.unwrap();
+        let report = self.app.receive_known(None).await.unwrap();
         self.check().await;
         report
     }
@@ -1426,7 +1459,7 @@ impl Bench {
         }
         assert_eq!(self.app.owed_protocol_calls().await.unwrap(), 0);
         assert!(!self.app.listing_owed().await.unwrap());
-        self.phone.receive(None).await.unwrap();
+        self.phone.receive_known(None).await.unwrap();
         for name in &self.names {
             let collection = format!("{name}.list");
             for theirs in self.phone.records_of(&collection).await.unwrap() {
@@ -1994,7 +2027,7 @@ fn test_order_model_record_a_key_opens_waits_for_its_protocol_behind_the_read() 
         b.w.next_doc(|body| body.data_epoch = 2);
         let phone_cert = b.phone.cert().clone();
         store_parts_for(&b, &phone_cert);
-        b.phone.receive(None).await.unwrap();
+        b.phone.receive_known(None).await.unwrap();
         b.phone_writes("tasks").await;
         b.quiet(false).await;
         let w1 = b
@@ -2115,7 +2148,7 @@ async fn crash_run(n: u64, recover_before: bool) -> bool {
     b.entry("tasks", "write");
     b.missed();
     b.entry("chat", "item");
-    b.app.receive(None).await.unwrap();
+    b.app.receive_known(None).await.unwrap();
     check_committed_prefix(&b, n, "first read").await;
     if recover_before {
         b.model("tasks").failing.lock().unwrap().clear();
@@ -2135,7 +2168,7 @@ async fn crash_run(n: u64, recover_before: bool) -> bool {
     if let Ok(app) = loaded {
         b.app = app;
         for _ in 0..30 {
-            if b.app.receive(None).await.is_err() {
+            if b.app.receive_known(None).await.is_err() {
                 break;
             }
             if !recover_before {
@@ -2148,7 +2181,7 @@ async fn crash_run(n: u64, recover_before: bool) -> bool {
     check_committed_prefix(&b, n, "after the restart").await;
     b.model("tasks").failing.lock().unwrap().clear();
     for _ in 0..40 {
-        b.app.receive(None).await.unwrap();
+        b.app.receive_known(None).await.unwrap();
         check_committed_prefix(&b, n, "after a read").await;
     }
     for name in b.names.clone() {

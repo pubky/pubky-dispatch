@@ -62,7 +62,7 @@ pub(super) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
     tx.delete_prefixes(&[key::DUTY_PREFIX, key::OWED_PREFIX, TOLD_PREFIX])
 }
 
-fn told_key(name: &str) -> String {
+pub(super) fn told_key(name: &str) -> String {
     format!("{TOLD_PREFIX}{name}")
 }
 

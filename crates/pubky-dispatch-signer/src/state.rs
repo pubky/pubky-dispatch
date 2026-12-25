@@ -7,8 +7,8 @@
 //! it is the crate's own, versioned by [`SCHEMA_VERSION`].
 //!
 //! The records hold no secret of the identity: its key stays in the host's vault. A take-over's
-//! flow holds the hand-over as the Dispatch served it, sealed to the new signer's bundle key,
-//! until the secret it carries is in the vault (Dispatch wire 3.12). A saved approval holds the
+//! flow holds the hand-over as the Dispatch served it, sealed to the install's one-time
+//! key, until the secret it carries is in the vault (Dispatch wire 3.12). A saved approval holds the
 //! app's sign-in link, whose secret protects only that sign-in, until its grant is attempted
 //! (Dispatch wire 3.10.1).
 
@@ -341,7 +341,9 @@ pub(crate) struct SignerState {
     pub(crate) certs: Vec<SignedDoc>,
     /// The key bundle parts stored for each listed app (Dispatch wire 3.5).
     pub(crate) bundle_parts: Vec<StoredPart>,
-    /// Another install that the newest document or the backup names as the signer.
+    /// Another install that the newest document or the backup names as the signer. Beside
+    /// `taking_over`, the one that signs after a take-over ended without winning
+    /// ([`SignerState::ended_take_over`]).
     pub(crate) managed_by: Option<[u8; 16]>,
     /// The version of a newer `identity.json` this install signed itself that the Dispatch or
     /// the Homeserver holds: the records are behind, and nothing is signed until a restore
@@ -377,7 +379,8 @@ pub(crate) struct SignerState {
     /// 3.12): it signs nothing for the identity but the abort meanwhile.
     pub(crate) handing_over: Option<HandingOver>,
     /// This install is taking the identity over from a hand-over, until its first delivery
-    /// has won and the received secret is in the vault (Dispatch wire 3.12).
+    /// has won and the received secret is in the vault (Dispatch wire 3.12). With `managed_by`
+    /// it ended without winning ([`SignerState::ended_take_over`]).
     pub(crate) taking_over: bool,
     /// A take-over's or abort's version won, and its publication waits for its backup (Dispatch
     /// wire 3.12, 3.13): the old signer's deletion and split-brain check rely on that order.
@@ -559,8 +562,8 @@ pub(crate) struct HandingOver {
     pub(crate) account: Service,
     /// The version handed over, as signed: the newest the Dispatch accepted from this install.
     pub(crate) doc: SignedDoc,
-    /// The hand-over, sealed to the new signer's bundle key and signed once, and sent again
-    /// with the same bytes. It is ciphertext only that app opens.
+    /// The hand-over, sealed to the new signer's one-time key and signed once, and sent again
+    /// with the same bytes. It is ciphertext only the holder of that key opens.
     pub(crate) handover: SignerHandover,
     /// Where its `PUT /handover` is.
     pub(crate) sent: HandOverSent,
@@ -930,6 +933,14 @@ impl SignerState {
     /// This installation has neither selected an account nor spent a document version.
     pub(crate) fn before_first_version(&self) -> bool {
         self.service.is_none() && self.newest.is_none() && self.signed_through == 0
+    }
+
+    /// Whether the take-over they hold ended without winning, refused or cancelled, and only
+    /// the deletion of its one-time key and of these records is left, which
+    /// [`crate::Signer::resume_take_over`] finishes (Dispatch wire 3.12). They are written so
+    /// before anything is deleted. Until then they refuse every step as during the take-over.
+    pub(crate) fn ended_take_over(&self) -> bool {
+        self.taking_over && self.managed_by.is_some()
     }
 
     /// The account and generation these records send to now: the Dispatch they name and
@@ -1309,9 +1320,9 @@ pub(crate) enum Flow {
     /// Taking the identity over from a hand-over (Dispatch wire 3.12), until the first
     /// delivery has won and the secret is in the vault.
     TakingOver {
-        /// The hand-over as the Dispatch served it, sealed to this app's bundle key: the secret
-        /// is opened from it in memory, to sign and to send, and goes to the vault only once
-        /// the delivery has won.
+        /// The hand-over as the Dispatch served it, sealed to this install's one-time key: the
+        /// secret is opened from it in memory, to sign and to send, and goes to the vault only
+        /// once the delivery has won.
         handover: SignerHandover,
         /// This app's App ID, the hand-over's target.
         app_id: [u8; 16],
@@ -1417,6 +1428,18 @@ impl Flow {
     /// A first setup stopped before signing has no pending action for a restore to displace.
     pub(crate) fn blocks_restore(&self) -> bool {
         self.first_account_origin().is_none()
+    }
+
+    /// Whether this is a take-over from a hand-over that isn't known to have won. Only its
+    /// one-time key, which may be lost, goes on with it; the old signer holds the identity key
+    /// still.
+    pub(crate) fn is_undecided_take_over(&self) -> bool {
+        match self {
+            Self::TakingOver { delivery, .. } => {
+                delivery.as_ref().is_none_or(|delivery| !delivery.won)
+            }
+            _ => false,
+        }
     }
 
     /// The signed version this flow delivers, once it holds one.

@@ -5,6 +5,7 @@
 mod callback_batches;
 mod current_inputs;
 mod gap_completion;
+mod own_lists;
 mod ownership;
 mod record_members;
 mod renewal_member;
@@ -613,7 +614,7 @@ fn kinds(protocol: &Named) -> Vec<String> {
 
 async fn read(app: &mut App, times: usize) {
     for _ in 0..times {
-        app.receive(None).await.unwrap();
+        app.receive_known(None).await.unwrap();
     }
 }
 
@@ -715,7 +716,7 @@ async fn test_protocol_set_hands_each_kind_to_its_owner_only() {
     p.send(me, "tasks.item");
     p.send(me, "chat.item");
     let other = p.send(me, "news.item");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(kinds(&p.tasks), ["tasks.item"]);
     assert_eq!(kinds(&p.chat), ["chat.item"]);
     // Only the owner judges a kind at check 8: `chat` is never asked about `tasks`'s.
@@ -848,7 +849,7 @@ async fn test_protocol_set_held_entry_keeps_its_first_observation_for_every_hold
             // The call `tasks` fails, and owes, at a read of its own.
             let now = p.w.clock.now_ms();
             p.w.dispatch.push_missed(3, now, now);
-            app.receive(None).await.unwrap();
+            app.receive_known(None).await.unwrap();
         }
         let seq = p.send(me, "tasks.item");
         // The hold's cause, for two reads.
@@ -878,14 +879,14 @@ async fn test_protocol_set_held_entry_keeps_its_first_observation_for_every_hold
         for fault in faults {
             p.w.dispatch.fail_next(fault);
         }
-        let failed = app.receive(None).await.is_err();
+        let failed = app.receive_known(None).await.is_err();
         assert_eq!(failed, matches!(hold, Hold::KeyFetchFails), "{hold:?}");
         assert!(app.cursor().seq < seq, "{hold:?}: held");
         let Some(first) = app.state.held.get(&seq).copied() else {
             panic!("{hold:?}: no observation kept")
         };
         p.w.clock.advance_ms(1);
-        let failed = app.receive(None).await.is_err();
+        let failed = app.receive_known(None).await.is_err();
         assert_eq!(failed, matches!(hold, Hold::LostAnswer), "{hold:?}");
         assert!(app.cursor().seq < seq, "{hold:?}: held again");
         drop(app);
@@ -917,7 +918,7 @@ async fn test_protocol_set_call_one_protocol_keeps_failing_never_stops_the_other
     read(&mut app, 2).await;
     for n in 0..3 {
         p.send(me, "chat.item");
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert!(!report.stopped, "read {n}: {report:?}");
     }
     assert_eq!(kinds(&p.chat).len(), 3);
@@ -955,7 +956,7 @@ async fn test_protocol_set_upload_past_a_call_one_protocol_owes_waits_for_it() {
     *p.chat.failing_missed.lock().unwrap() = 2;
     let mut app = p.join_with(&[Permission::ListsRead]).await;
     let me = app.app_id();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let now = p.w.clock.now_ms();
     p.w.dispatch.push_missed(3, now, now);
     p.send(me, "chat.item");
@@ -989,7 +990,7 @@ async fn test_protocol_set_deny_change_one_protocol_fails_stops_the_read_for_all
     let mut manager = manager(&p).await;
     manager.deny(&[7; 32]).await.unwrap();
     p.send(me, "tasks.item");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     // `tasks` took the change; `chat` failed it, so nothing later goes to anyone.
     assert!(report.stopped, "{report:?}");
     assert_eq!(*p.tasks.denies.lock().unwrap(), [[7; 32]]);
@@ -1025,7 +1026,7 @@ async fn test_protocol_set_restore_gap_one_protocol_fails_is_told_again_to_each(
         .await
         .unwrap();
     p.send(me, "tasks.item");
-    let report = restored.receive(None).await.unwrap();
+    let report = restored.receive_known(None).await.unwrap();
     assert!(report.stopped, "{report:?}");
     assert_eq!(*p.tasks.gaps.lock().unwrap(), [(at, true)]);
     assert!(p.chat.gaps.lock().unwrap().is_empty());
@@ -1293,6 +1294,141 @@ async fn test_protocol_set_load_owes_a_listing_of_new_collections() {
     assert!(owed(&updated.load(id).await.unwrap()).await.is_empty());
 }
 
+/// A collection named `name` whose records are read and written with `scope`.
+fn scoped(name: &str, scope: &str) -> crate::app::Collection {
+    crate::app::Collection::new(
+        name,
+        pubky_dispatch_core::ident::Policy::new(scope, &[scope]),
+    )
+}
+
+/// A listing that waits for a feed item is owed outside the feed once a load finds a new
+/// collection: the next read makes it before the calls kept from before that item.
+#[tokio::test]
+async fn test_protocol_set_load_raises_a_listing_that_waits_for_a_feed_item() {
+    let chat = |collections: &[&str]| Named {
+        failing_missed: Mutex::new(u32::MAX),
+        collections: collections.iter().map(|c| scoped(c, "chat")).collect(),
+        ..named("chat")
+    };
+    let p = Pair::with(named("tasks"), chat(&["chat.a"]));
+    let updated = Arc::new(chat(&["chat.a", "chat.b"]));
+    let set = ProtocolSet::new(vec![
+        Arc::clone(&p.tasks) as Arc<dyn Protocol>,
+        Arc::clone(&updated) as Arc<dyn Protocol>,
+    ])
+    .unwrap();
+    let phone_env =
+        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>);
+    let request = p.approve("phone", &[]);
+    let mut phone = App::join(phone_env, set, World::config(), request)
+        .await
+        .unwrap();
+    let mut app = p.join().await;
+    let id = app.app_id();
+    read(&mut app, 1).await;
+    let target = crate::app::RecordTarget::new(scoped("chat.b", "chat"), b"k");
+    phone.put_record(&target, b"{}", vec![]).await.unwrap();
+    // `chat` fails the first missed item, so the listing the second one owes it waits.
+    let now = p.w.clock.now_ms();
+    p.w.dispatch.push_missed(1, now, now);
+    read(&mut app, 1).await;
+    let second = p.w.dispatch.push_missed(1, now, now);
+    read(&mut app, 1).await;
+    let owed = async |app: &App| -> Option<Option<(u64, u64)>> {
+        let due: Option<ListDue> = app.reader().get(LIST_DUE).await.unwrap();
+        due.unwrap_or_default().at("chat")
+    };
+    let place = (app.cursor().generation, second);
+    assert_eq!(owed(&app).await, Some(Some(place)));
+    let calls = app.owed_protocol_calls().await.unwrap();
+    assert!(calls > 0);
+    drop(app);
+
+    let p = Pair { chat: updated, ..p };
+    let mut app = p.load(id).await.unwrap();
+    assert_eq!(owed(&app).await, Some(None));
+    read(&mut app, 1).await;
+    assert_eq!(owed(&app).await, None);
+    assert_eq!(app.records_of("chat.b").await.unwrap().len(), 1);
+    assert_eq!(app.owed_protocol_calls().await.unwrap(), calls);
+}
+
+/// A load owes a listing for a policy or a policy family that a collection gains under its name,
+/// and none for the same policies or for one it loses.
+#[tokio::test]
+async fn test_protocol_set_load_owes_a_listing_of_gained_policies() {
+    let fixed = scoped("chat.a", "chat");
+    let sub = scoped("chat.a", "chat:b");
+    let family = crate::app::Collection::with_sub_scopes("chat.a", fixed.policy.clone());
+    let with = |collections: &[&crate::app::Collection]| Named {
+        collections: collections.iter().map(|c| (*c).clone()).collect(),
+        ..named("chat")
+    };
+    let mut p = Pair::with(named("tasks"), with(&[&fixed]));
+    let mut app = p.join().await;
+    let id = app.app_id();
+    app.receive(None).await.unwrap();
+    drop(app);
+    for (case, collections, owes) in [
+        ("the same", vec![&fixed], false),
+        ("a gained policy", vec![&fixed, &sub], true),
+        ("the same in another order", vec![&sub, &fixed], false),
+        ("a lost policy", vec![&fixed], false),
+        ("a policy gained again", vec![&fixed, &sub], true),
+        ("a widened family", vec![&family], true),
+        ("the same family", vec![&family], false),
+    ] {
+        p.chat = Arc::new(with(&collections));
+        let mut app = p.load(id).await.unwrap();
+        let due: Option<ListDue> = app.reader().get(LIST_DUE).await.unwrap();
+        let expected = owes.then(|| vec![("chat".to_owned(), None)]);
+        assert_eq!(due.map(|due| due.to), expected, "{case}");
+        app.receive(None).await.unwrap();
+        assert!(!app.listing_owed().await.unwrap(), "{case}");
+    }
+}
+
+/// A row of the registered collections that doesn't read fails the load.
+#[tokio::test]
+async fn test_protocol_set_load_refuses_a_malformed_row_of_collections() {
+    let p = Pair::with(
+        named("tasks"),
+        Named {
+            collections: vec![scoped("chat.a", "chat")],
+            ..named("chat")
+        },
+    );
+    let app = p.join().await;
+    let id = app.app_id();
+    let row = crate::app::state::key::COLLECTIONS;
+    let kept: serde_json::Value = app.reader().get(row).await.unwrap().unwrap();
+    drop(app);
+    for (member, bad) in [
+        ("name", json!(1)),
+        ("family", json!("Every")),
+        ("policy", json!("AAAA")),
+    ] {
+        let mut changed = kept.clone();
+        changed[0][member] = bad;
+        let mut batch = crate::store::WriteBatch::new();
+        batch
+            .put(
+                &crate::store::client_namespace(&id),
+                row.as_bytes().to_vec(),
+                crate::app::state::encode(&changed).unwrap(),
+            )
+            .unwrap();
+        p.store.commit(batch).unwrap();
+        let loaded = p.load(id).await.map(|app| app.app_id());
+        assert_eq!(
+            loaded,
+            Err(AppError::Store(StoreError::Corrupt)),
+            "{member}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_protocol_set_join_refuses_a_scope_no_protocol_owns() {
     let p = Pair::new();
@@ -1513,7 +1649,7 @@ async fn stubs_dropped_behind(p: &Pair, writer: &mut App, app: &mut App) {
     let deny = |n: u8| OpBatch::new().op(OpKind::DenyPut { pubky: [n; 32] });
     for reader in [&mut *writer, &mut *app] {
         p.send(reader.app_id(), "tasks.item");
-        reader.receive(None).await.unwrap();
+        reader.receive_known(None).await.unwrap();
         reader.submit_batch(deny(0xee)).await.unwrap();
     }
     let at = p.w.dispatch.lock().apps[&app.app_id()].cursor;
@@ -1521,7 +1657,7 @@ async fn stubs_dropped_behind(p: &Pair, writer: &mut App, app: &mut App) {
         writer.submit_batch(deny(n)).await.unwrap();
     }
     p.send(writer.app_id(), "tasks.item");
-    writer.receive(None).await.unwrap();
+    writer.receive_known(None).await.unwrap();
     writer.submit_batch(deny(0xee)).await.unwrap();
     p.w.clock
         .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
@@ -1754,6 +1890,368 @@ async fn test_protocol_set_listing_begun_before_a_checkpoint_is_made_again() {
 }
 
 #[tokio::test]
+async fn test_protocol_set_a_listing_from_before_a_gaps_checkpoint_leaves_it_owed() {
+    // A record is written while the app is away, in a part of the chain the Dispatch lets go
+    // of. The pages of the listing the gap owes come from before all of it, as an answer of a
+    // copy lagging behind: they settle nothing, and the next listing brings the record.
+    let p = listed_pair();
+    let mut writer = p.join_with(&[]).await;
+    let request = p.approve("phone", &[Permission::ListsRead]);
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut app = App::join(p.w.env_on(store), p.set(), World::config(), request)
+        .await
+        .unwrap();
+    while app.receive(None).await.unwrap().more {}
+    let before = p.w.dispatch.seq();
+    let target = crate::app::RecordTarget::new(list_of("tasks"), b"away");
+    writer.put_record(&target, b"{}", vec![]).await.unwrap();
+    write_after_a_long_time_away(&p, &mut writer).await;
+    app.receive(None).await.unwrap();
+    assert!(app.chain_gap() && app.listing_owed().await.unwrap());
+    let (now, records) = {
+        let mut dispatch = p.w.dispatch.lock();
+        let records = std::mem::take(&mut dispatch.shared.records);
+        (std::mem::replace(&mut dispatch.seq, before), records)
+    };
+    for _ in 0..2 {
+        p.w.dispatch.fail_next(Fault::Head {
+            path: "records?collection".into(),
+            at: Some(before),
+            forked: false,
+        });
+    }
+    let _ = app.list_collections().await.unwrap();
+    assert!(app.listing_owed().await.unwrap(), "settled by an old page");
+    {
+        let mut dispatch = p.w.dispatch.lock();
+        dispatch.seq = now;
+        dispatch.shared.records = records;
+    }
+    read(&mut app, 4).await;
+    assert!(!app.listing_owed().await.unwrap());
+    let key = app.record_key(&target).unwrap();
+    assert!(app.shared_record(&key).await.unwrap().is_some());
+}
+
+/// How often each collection was listed in `log`.
+fn listings(app: &App, log: &[String]) -> [usize; 2] {
+    ["tasks", "chat"].map(|name| {
+        let id = list_of(name).id(&app.state.meta.identity, &app.state.naming);
+        let id = pubky_dispatch_core::enc::b64(&id);
+        log.iter().filter(|call| call.contains(&id)).count()
+    })
+}
+
+#[tokio::test]
+async fn test_protocol_set_gap_ahead_waits_for_the_listing_a_gap_in_the_chain_owes() {
+    // While the app was away another instance of it moved its cursor, and the Dispatch let go
+    // of the chain: its first page shows both gaps. The records are listed before a protocol
+    // is handed the entries that may have been missed, whether the listing succeeds in that
+    // read or a later one, and they are listed once for both.
+    for fails in [false, true] {
+        let p = listed_pair();
+        let mut writer = p.join_with(&[]).await;
+        let router = super::moves::Router::of(&p.w);
+        let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+        write_after_a_long_time_away(&p, &mut writer).await;
+        let held = app.cursor().seq + 1;
+        p.w.dispatch.set_held_cursor(&app.app_id(), held);
+        let before = router.log().len();
+        if fails {
+            p.w.dispatch.fail_next(Fault::Unreachable {
+                path: "records?collection".into(),
+                after: 0,
+            });
+            assert!(app.receive(None).await.is_err());
+            assert!(app.chain_gap() && app.listing_owed().await.unwrap());
+            for protocol in [&p.tasks, &p.chat] {
+                assert!(protocol.missed.lock().unwrap().is_empty(), "handed first");
+            }
+        }
+        while app.receive(None).await.unwrap().more {}
+        for protocol in [&p.tasks, &p.chat] {
+            assert_eq!(*protocol.missed.lock().unwrap(), [held], "fails {fails}");
+        }
+        assert!(!app.listing_owed().await.unwrap());
+        let first = 1 + usize::from(fails);
+        assert_eq!(
+            listings(&app, &router.log()[before..]),
+            [first, 1],
+            "fails {fails}: {:?}",
+            &router.log()[before..]
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_protocol_set_restore_lists_again_after_a_listing_from_before_a_checkpoint() {
+    // The pages of a restore's listing name a later position than the head signed with them,
+    // which is from before the checkpoint the first feed page shows: that head counts, and
+    // the collections are listed again.
+    let p = listed_pair();
+    let mut writer = p.join_with(&[]).await;
+    let router = super::moves::Router::of(&p.w);
+    let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+    let backup = app.backup_layered().await.unwrap();
+    drop(app);
+    let old = p.w.dispatch.seq();
+    write_after_a_long_time_away(&p, &mut writer).await;
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut app = App::restore(router.env(&p.w, store), p.set(), World::config(), &backup)
+        .await
+        .unwrap();
+    // So is that of the directory answers the restore and the listing read.
+    let pages = "records?collection";
+    for path in [pages, pages, "/directory", "/directory"] {
+        p.w.dispatch.fail_next(Fault::Head {
+            path: path.into(),
+            at: Some(old),
+            forked: false,
+        });
+    }
+    let before = router.log().len();
+    read(&mut app, 3).await;
+    assert!(app.chain_gap());
+    let log = &router.log()[before..];
+    assert_eq!(listings(&app, log), [2, 2], "{log:?}");
+}
+
+/// Without this a record the host read or listed right after a restore, and another app then
+/// deleted, would stay shown as live: its delete lies behind the checkpoint, and the listing
+/// made ahead of the feed only leaves the record out. An app that held none lists once
+/// (Dispatch spec 8.3).
+#[tokio::test]
+async fn test_protocol_set_restore_learns_of_the_delete_of_a_record_read_before_its_first_page() {
+    for held in ["read", "listed", ""] {
+        let p = listed_pair();
+        let mut writer = p.join_with(&[]).await;
+        let router = super::moves::Router::of(&p.w);
+        let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+        let backup = app.backup_layered().await.unwrap();
+        drop(app);
+        let target = crate::app::RecordTarget::new(list_of("tasks"), b"deleted");
+        writer.put_record(&target, b"{}", vec![]).await.unwrap();
+        let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+        let mut app = App::restore(router.env(&p.w, store), p.set(), World::config(), &backup)
+            .await
+            .unwrap();
+        let key = app.record_key(&target).unwrap();
+        match held {
+            "read" => drop(app.read_record(&target).await.unwrap()),
+            "listed" => drop(app.list_collection(&target.collection).await.unwrap()),
+            _ => {}
+        }
+        let copy = app.shared_record(&key).await.unwrap();
+        assert_eq!(copy.is_some(), !held.is_empty());
+        assert_eq!(app.state.cursor.at_service, 0);
+        writer.delete_record(&target, vec![]).await.unwrap();
+        write_after_a_long_time_away(&p, &mut writer).await;
+        let before = router.log().len();
+        read(&mut app, 4).await;
+        assert!(app.chain_gap() && !app.listing_owed().await.unwrap());
+        let copy = app.shared_record(&key).await.unwrap();
+        let deleted = crate::app::RecordContent::Deleted;
+        assert!(copy.is_none_or(|copy| copy.content == deleted), "{held}");
+        let times = 1 + usize::from(!held.is_empty());
+        let log = &router.log()[before..];
+        assert_eq!(listings(&app, log), [times, times], "{held}: {log:?}");
+    }
+}
+
+/// Without this a record another app deleted while a restored app wasn't reading would stay
+/// shown as live. The app moved its cursor since the restore and holds records from before the
+/// listing it then makes, so it lists again past a gap in the chain (Dispatch spec 8.3).
+#[tokio::test]
+async fn test_protocol_set_restore_lists_again_past_a_gap_met_after_its_cursor_moved() {
+    let p = listed_pair();
+    let mut writer = p.join_with(&[]).await;
+    let router = super::moves::Router::of(&p.w);
+    let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+    let backup = app.backup_layered().await.unwrap();
+    drop(app);
+    let target = crate::app::RecordTarget::new(list_of("tasks"), b"deleted");
+    writer.put_record(&target, b"{}", vec![]).await.unwrap();
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut config = World::config();
+    config.page_size = 1;
+    let env = router.env(&p.w, Arc::clone(&store));
+    let mut app = App::restore(env, p.set(), config, &backup).await.unwrap();
+    let me = app.app_id();
+    for _ in 0..3 {
+        p.send(me, "chat.item");
+    }
+    // The restored app lists the record, reads one page and moves its cursor.
+    p.w.dispatch.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 1,
+    });
+    assert!(app.receive(None).await.is_err());
+    app.flush_cursor().await.unwrap();
+    let pending = app.state.chain.as_ref().unwrap().restore;
+    assert_eq!(pending, Some(crate::app::state::RestorePending::Read));
+    assert!(app.state.cursor.at_service > 0);
+    let key = app.record_key(&target).unwrap();
+    assert!(app.shared_record(&key).await.unwrap().is_some());
+    // A `missed` item owes a listing, which fails, short of the feed's end.
+    let now = p.w.clock.now_ms();
+    p.w.dispatch.push_missed(1, now, now);
+    for _ in 0..2 {
+        p.send(me, "chat.item");
+    }
+    p.w.dispatch.fail_next(Fault::Unreachable {
+        path: "records?collection".into(),
+        after: 0,
+    });
+    let failed = loop {
+        match app.receive(None).await {
+            Ok(report) if report.more => continue,
+            other => break other,
+        }
+    };
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(app.listing_owed().await.unwrap());
+    let pending = app.state.chain.as_ref().unwrap().restore;
+    assert_eq!(pending, Some(crate::app::state::RestorePending::Read));
+    writer.delete_record(&target, vec![]).await.unwrap();
+    write_after_a_long_time_away(&p, &mut writer).await;
+    // With full pages, the first one after the listing shows the gap.
+    drop(app);
+    let env = router.env(&p.w, store);
+    let mut app = App::load(env, p.set(), World::config(), me).await.unwrap();
+    while app.receive(None).await.unwrap().more {}
+    read(&mut app, 2).await;
+    assert!(app.chain_gap());
+    let held = app.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(held.content, crate::app::RecordContent::Deleted);
+}
+
+#[tokio::test]
+async fn test_protocol_set_restore_that_reads_no_collection_checks_again_past_a_checkpoint() {
+    // The restored app's certificate reads none of its protocols' collections, so its
+    // listing read no page: the directory it checked was from before the checkpoint its first
+    // feed page then shows, behind which a renewal may lie. It is checked again.
+    let wide = |name: &'static str| Named {
+        collections: vec![crate::app::Collection::new(
+            &format!("{name}.wide"),
+            pubky_dispatch_core::ident::Policy::new(&format!("{name}_wide"), &[name]),
+        )],
+        ..named(name)
+    };
+    let p = Pair::with(wide("tasks"), wide("chat"));
+    let retention = crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    };
+    p.w.dispatch.set_retention(Some(retention));
+    let router = super::moves::Router::of(&p.w);
+    let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
+    let backup = app.backup_layered().await.unwrap();
+    drop(app);
+    let old = p.w.dispatch.seq();
+    let other = p.w.other_app("other", &[Permission::ListsManage]);
+    for n in 1..6 {
+        let deny = OpKind::DenyPut { pubky: [n; 32] };
+        p.w.dispatch.app_op(&other, deny).unwrap();
+        p.w.clock
+            .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    }
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let mut app = App::restore(router.env(&p.w, store), p.set(), World::config(), &backup)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        p.w.dispatch.fail_next(Fault::Head {
+            path: "/directory".into(),
+            at: Some(old),
+            forked: false,
+        });
+    }
+    let before = router.log().len();
+    read(&mut app, 3).await;
+    assert!(app.chain_gap() && !app.listing_owed().await.unwrap());
+    let log = &router.log()[before..];
+    let feed = log.iter().position(|call| call.contains("/feed")).unwrap();
+    assert!(
+        log[feed..].iter().any(|call| call.contains("/directory")),
+        "{log:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_protocol_set_deny_gap_of_a_loss_waits_for_the_listing_the_next_chains_gap_owes() {
+    // The app follows a loss to a service that already let go of a part of its chain, while
+    // `tasks` lacks the key of its collection. The gap in the deny list's history the loss
+    // left takes in the one of the new chain, whose records `tasks` hasn't listed: no protocol
+    // is told it before that listing is made (Dispatch spec 8.3).
+    use super::moves::{NEXT, Router, next_key, publish_at};
+    let p = listed_pair();
+    let writer = p.join_with(&[]).await;
+    let record = writer.record().clone();
+    let router = Router::of(&p.w);
+    let store = Arc::new(MemoryStore::new());
+    let request = p.approve("phone", &[Permission::ListsRead]);
+    let env = router.env(&p.w, store.clone() as Arc<dyn StateStore>);
+    let mut app = App::join(env, p.set(), World::config(), request)
+        .await
+        .unwrap();
+    while app.receive(None).await.unwrap().more {}
+    let me = app.app_id();
+    let gaps = || [&p.tasks, &p.chat].map(|protocol| protocol.gaps.lock().unwrap().len());
+    let before = gaps();
+    p.w.clock.advance_ms(60_000);
+    let key = next_key();
+    let next = crate::testing::ScriptedDispatch::recovering(
+        &p.w.alice,
+        key.to_bytes(),
+        Arc::clone(&p.w.clock),
+        2,
+        1,
+    )
+    .unwrap();
+    router.add(NEXT, &next);
+    let inbox = pubky_dispatch_core::records::Inbox::new(NEXT, key.verifying_key().to_bytes());
+    publish_at(&p.w, &next, inbox, 2, Some(1));
+    p.w.dispatch.lock().not_hosted_unpinned = true;
+    next.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    let other = app_keys("wallet");
+    for _ in 0..4 {
+        let record = record.clone();
+        next.app_op(&other, OpKind::AppPut { record }).unwrap();
+        p.w.clock
+            .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    }
+    let keys = app.state.scope_keys.keys.clone();
+    app.state.scope_keys.keys.retain(|key| key.scope != "tasks");
+    let mut tx = app.tx().unwrap();
+    for key in keys.iter().filter(|key| key.scope == "tasks") {
+        tx.delete(&crate::app::state::key::scope(key.data_epoch, &key.scope))
+            .unwrap();
+    }
+    app.commit(tx).await.unwrap();
+    app.refresh_identity().await.unwrap();
+    read(&mut app, 4).await;
+    assert_eq!(app.state.meta.generation, 2);
+    assert!(app.chain_gap() && app.listing_owed().await.unwrap());
+    assert_eq!(gaps(), before, "told before the listing");
+    let mut tx = app.tx().unwrap();
+    for key in &keys {
+        let at = crate::app::state::key::scope(key.data_epoch, &key.scope);
+        tx.put(&at, key).unwrap();
+    }
+    app.commit(tx).await.unwrap();
+    drop(app);
+    let env = router.env(&p.w, store as Arc<dyn StateStore>);
+    let mut app = App::load(env, p.set(), World::config(), me).await.unwrap();
+    read(&mut app, 4).await;
+    assert!(!app.listing_owed().await.unwrap());
+    let told = gaps();
+    assert!(told[0] > before[0] && told[1] > before[1], "{told:?}");
+}
+
+#[tokio::test]
 async fn test_protocol_set_restore_past_a_checkpoint_lists_the_records_once() {
     // A restore lists every collection before it reads the feed. That listing covers the
     // part of the chain its first page shows gone: none is listed twice.
@@ -1842,7 +2340,7 @@ async fn restored_before_dropped_stubs(p: &Pair) -> (Arc<MemoryStore>, AppConfig
     .unwrap();
     for reader in [&mut writer, &mut app] {
         p.send(reader.app_id(), "tasks.item");
-        reader.receive(None).await.unwrap();
+        reader.receive_known(None).await.unwrap();
         reader.submit_batch(deny(0xee)).await.unwrap();
     }
     let backup = app.backup_layered().await.unwrap();
@@ -1855,7 +2353,7 @@ async fn restored_before_dropped_stubs(p: &Pair) -> (Arc<MemoryStore>, AppConfig
         writer.submit_batch(deny(n)).await.unwrap();
     }
     p.send(writer.app_id(), "tasks.item");
-    writer.receive(None).await.unwrap();
+    writer.receive_known(None).await.unwrap();
     writer.submit_batch(deny(0xee)).await.unwrap();
     p.w.clock
         .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
@@ -1975,7 +2473,7 @@ async fn test_protocol_set_kept_effect_lost_answer_lands_both_protocols_writes_o
     p.w.dispatch.fail_next(Fault::LoseAnswer {
         path: "/ops".into(),
     });
-    let _ = app.receive(None).await;
+    let _ = app.receive_known(None).await;
     drop(app);
     let mut app = p.load(me).await.unwrap();
     read(&mut app, 2).await;
@@ -2287,7 +2785,7 @@ async fn restored_loss_answers(add_protocol: bool) {
     let before_loss = super::moves::backup_before_loss(&mut source).await;
     source.refresh_identity().await.unwrap();
     assert!(
-        matches!(source.receive(None).await, Err(AppError::Protocol(error))
+        matches!(source.receive_known(None).await, Err(AppError::Protocol(error))
         if *error.error() == StoreError::Unavailable)
     );
     let before = source.recovery_info().await.unwrap().unwrap();
@@ -2370,7 +2868,7 @@ async fn restored_loss_answers(add_protocol: bool) {
         .await
         .unwrap();
     }
-    let events = app.receive(None).await.unwrap().events;
+    let events = app.receive_known(None).await.unwrap().events;
     assert_eq!(
         events
             .iter()
@@ -2392,7 +2890,7 @@ async fn restored_loss_answers(add_protocol: bool) {
         .await
         .unwrap();
     assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
-    let events = app.receive(None).await.unwrap().events;
+    let events = app.receive_known(None).await.unwrap().events;
     assert!(
         !events
             .iter()
@@ -2795,7 +3293,7 @@ async fn renewed_and_listed(p: &Pair, app: &mut App, scopes: &[&str]) -> AppCert
             cert: renewed.signed().clone(),
         })
         .unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     p.w.next_doc(|body| {
         body.apps.retain(|a| a.app_id != me);
         body.apps.push(pubky_dispatch_core::records::ListedApp {
@@ -2810,7 +3308,7 @@ async fn renewed_and_listed(p: &Pair, app: &mut App, scopes: &[&str]) -> AppCert
                 until: None,
             });
     });
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     renewed
 }
 
@@ -3188,12 +3686,12 @@ async fn test_protocol_set_single_protocol_failing_a_call_stops_the_read() {
     read(&mut app, 1).await;
     let now = p.w.clock.now_ms();
     let seq = p.w.dispatch.push_missed(1, now, now);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.stopped, "{report:?}");
     p.tasks.gaps.lock().unwrap().clear();
     app.allow_list().await.unwrap();
     p.send(me, "tasks.item");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(report.stopped, "{report:?}");
     assert!(p.tasks.gaps.lock().unwrap().is_empty());
     assert!(kinds(&p.tasks).is_empty());
@@ -3289,9 +3787,9 @@ async fn test_protocol_set_call_every_protocol_owes_stops_the_read() {
     read(&mut app, 1).await;
     let now = p.w.clock.now_ms();
     let seq = p.w.dispatch.push_missed(1, now, now);
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     p.send(me, "chat.item");
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     assert!(kinds(&p.chat).is_empty());
     *p.chat.failing_missed.lock().unwrap() = 0;
     read(&mut app, 2).await;
@@ -3481,14 +3979,14 @@ async fn test_protocol_set_upload_transition_waits_behind_a_call_its_protocol_ow
     };
     let mut events = Vec::new();
     for _ in 0..2 {
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert_eq!(divergent(&events), 0, "{events:?}");
     assert_eq!(kinds(&p.chat), ["chat.item"]);
     *p.tasks.failing_missed.lock().unwrap() = 0;
     let mut events = Vec::new();
     for _ in 0..3 {
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert_eq!(*p.tasks.missed.lock().unwrap(), [missed]);
     assert_eq!(divergent(&events), 1, "{events:?}");
@@ -3639,7 +4137,7 @@ fn owing_spec(extra: &[&str]) -> AppSpec {
 async fn read_quiet(app: &mut App) -> (Vec<AppEvent>, crate::app::ReceiveReport) {
     let mut events = Vec::new();
     for _ in 0..6 {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         events.extend(report.events.clone());
         if !report.more {
             return (events, report);
@@ -3736,7 +4234,7 @@ impl Owing {
         let now = p.w.clock.now_ms();
         let first = p.w.dispatch.push_missed(1, now, now);
         p.w.dispatch.lock().shared.record_reads.clear();
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert_eq!(
             p.w.dispatch.lock().shared.record_reads,
             [chat_record],
@@ -4367,12 +4865,12 @@ async fn test_protocol_set_marks_wait_for_what_was_held_before_them() {
         .unwrap();
     let marked_at = p.w.dispatch.seq();
     // Read part of the way: the last read stops on its pages with more left.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     app.take_events();
     *p.tasks.failing_missed.lock().unwrap() = 0;
     let mut told = false;
     for _ in 0..12 {
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         if report
             .events
             .iter()

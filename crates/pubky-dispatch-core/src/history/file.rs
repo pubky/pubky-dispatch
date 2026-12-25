@@ -1,10 +1,8 @@
 //! A history file: whole record values, each with its record's key (Dispatch wire 3.14).
 
-use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
-
-use super::{ListedFile, read_versioned, write_json};
-use crate::enc::serde_b64;
+use super::text::{Members, bytes32, elements, string};
+use super::{ListedFile, document};
+use crate::enc::{Obj, array, b64, quote};
 use crate::error::{Error, Result, invalid};
 use crate::json::check_json;
 use crate::sealed::MAX_JSON_LEN;
@@ -19,20 +17,37 @@ const RECORD_FRAME_LEN: usize = 77;
 /// One record of a file: its collection, its key and its value, byte for byte as its writer wrote
 /// it. The file proves nothing about the value: a protocol checks it as it checks any record it
 /// reads, that it belongs to `key` included (Dispatch spec 8.2, 10.4).
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct FiledRecord {
     /// The name of the record's collection.
     pub collection: String,
     /// The record's key at the Dispatch.
-    #[serde(with = "serde_b64")]
     pub key: [u8; 32],
-    value: Box<RawValue>,
+    value: String,
 }
 
 impl FiledRecord {
     /// The value's JSON.
     pub fn value(&self) -> &[u8] {
-        self.value.get().as_bytes()
+        self.value.as_bytes()
+    }
+
+    fn read(json: &str) -> Result<Self> {
+        let mut members = Members::of(json)?;
+        Ok(Self {
+            collection: string(members.take("collection")?)?,
+            key: bytes32(members.take("key")?)?,
+            value: members.take("value")?.to_owned(),
+        })
+    }
+
+    fn json(&self) -> Vec<u8> {
+        let mut record = Obj::new();
+        record
+            .str("collection", &self.collection)
+            .str("key", &b64(&self.key))
+            .raw("value", self.value.as_bytes());
+        record.finish()
     }
 
     /// The bytes it takes in the file's JSON, its comma included.
@@ -40,25 +55,15 @@ impl FiledRecord {
         if self.collection.is_empty() {
             return invalid("Dispatch wire 3.14: a record without its collection");
         }
-        if !self.value.get().starts_with('{') {
+        if !self.value.starts_with('{') {
             return invalid("Dispatch wire 3.14: a record whose value isn't an object");
         }
-        Ok(write_json(&self.collection)?
+        Ok(quote(&self.collection)
             .len()
-            .saturating_add(self.value.get().len())
+            .saturating_add(self.value.len())
             .saturating_add(RECORD_FRAME_LEN))
     }
 }
-
-impl PartialEq for FiledRecord {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-            && self.collection == other.collection
-            && self.value.get() == other.value.get()
-    }
-}
-
-impl Eq for FiledRecord {}
 
 impl std::fmt::Debug for FiledRecord {
     // A value is record content, which stays out of logs.
@@ -67,7 +72,7 @@ impl std::fmt::Debug for FiledRecord {
             f,
             "FiledRecord({}, {} bytes)",
             self.collection,
-            self.value.get().len()
+            self.value.len()
         )
     }
 }
@@ -81,17 +86,11 @@ pub struct HistoryFile {
     records_len: usize,
 }
 
-#[derive(Serialize, Deserialize)]
-struct Wire {
-    v: u64,
-    records: Vec<FiledRecord>,
-}
-
 impl HistoryFile {
     /// Add the record at `key` of `collection` with the value the Dispatch holds. `false`, with
     /// nothing added, when the file has no room for it: its JSON would pass the 262,140 bytes of a
-    /// sealed value (Dispatch wire 6.2). A record that doesn't fit an empty file stays at the
-    /// Dispatch.
+    /// sealed value (Dispatch wire 6.2), or the value is nested so deep that the file couldn't be
+    /// read back. A record that doesn't fit an empty file stays at the Dispatch.
     ///
     /// # Errors
     ///
@@ -100,24 +99,24 @@ impl HistoryFile {
     /// record the file holds already.
     pub fn add(&mut self, collection: &str, key: [u8; 32], value: &[u8]) -> Result<bool> {
         check_json(value)?;
-        let held = value;
-        let value = std::str::from_utf8(held)
-            .ok()
-            .and_then(|text| RawValue::from_string(text.to_owned()).ok())
-            .ok_or_else(|| Error::Invalid("Dispatch wire 1.1: a value that isn't JSON".into()))?;
-        if value.get().as_bytes() != held {
+        if value.trim_ascii().len() != value.len() {
             return invalid("Dispatch wire 3.14: a value with space around it");
         }
+        // In a file, three containers lie around the value: a reader refuses what is nested too
+        // deep, and with it the whole file.
+        let too_deep = check_json(&[b"[[[".as_slice(), value, b"]]]"].concat()).is_err();
+        let value = std::str::from_utf8(value)
+            .map_err(|_| Error::Invalid("Dispatch wire 1.1: JSON that isn't UTF-8".into()))?;
         let Err(at) = self.records.binary_search_by_key(&key, |record| record.key) else {
             return invalid("Dispatch wire 3.14: a file holds a record once");
         };
         let record = FiledRecord {
             collection: collection.to_owned(),
             key,
-            value,
+            value: value.to_owned(),
         };
         let records_len = self.records_len.saturating_add(record.json_len()?);
-        if records_len.saturating_add(FRAME_LEN) > MAX_JSON_LEN {
+        if too_deep || records_len.saturating_add(FRAME_LEN) > MAX_JSON_LEN {
             return Ok(false);
         }
         self.records_len = records_len;
@@ -154,10 +153,10 @@ impl HistoryFile {
         if self.records.is_empty() {
             return invalid("Dispatch wire 3.14: a file holds a record");
         }
-        write_json(&Wire {
-            v: 1,
-            records: self.records.clone(),
-        })
+        let records: Vec<_> = self.records.iter().map(FiledRecord::json).collect();
+        let mut known = document();
+        known.raw("records", &array(&records));
+        Ok(known.finish())
     }
 
     /// Read an opened file ([`super::Binding::open`]).
@@ -167,7 +166,10 @@ impl HistoryFile {
     /// [`Error::LaterVersion`] for a later `v`; [`Error::Invalid`] for JSON that isn't a file's,
     /// one without a record, or keys that don't ascend.
     pub fn read(json: &[u8]) -> Result<Self> {
-        let Wire { records, .. } = read_versioned(json)?;
+        let records = elements(Members::of_document(json)?.take("records")?)?
+            .into_iter()
+            .map(FiledRecord::read)
+            .collect::<Result<Vec<_>>>()?;
         if records.is_empty() {
             return invalid("Dispatch wire 3.14: a file holds a record");
         }

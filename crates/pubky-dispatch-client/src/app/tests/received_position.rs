@@ -115,11 +115,11 @@ async fn test_received_position_of_a_feed_entry_is_the_cursors_generation() {
     .await;
     let me = app.app_id();
     let first = note_at(&w, &w.dispatch, me, "before the change");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(protocol.handed(), vec![(1, first, false)]);
     let changed = change_key(&w, &router);
     let second = note_at(&w, &changed, me, "after the change");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.cursor().generation, 2);
     assert_eq!(
         protocol.handed(),
@@ -144,7 +144,7 @@ async fn test_received_position_of_a_stored_entry_retried_after_a_provider_chang
     // The step fails for the entry at generation 1: it is stored locally and passed.
     let stored = note_at(&w, &w.dispatch, me, "stored");
     protocol.set_rejecting(true);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
             e,
@@ -156,7 +156,7 @@ async fn test_received_position_of_a_stored_entry_retried_after_a_provider_chang
     assert_eq!(app.cursor().generation, 1);
     assert!(app.cursor().seq >= stored);
     // A retry before the change fails too, and reports the same position.
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert!(
         protocol
             .handed()
@@ -170,8 +170,8 @@ async fn test_received_position_of_a_stored_entry_retried_after_a_provider_chang
     let after = note_at(&w, &changed, me, "after the change");
     protocol.set_rejecting(false);
     let before = protocol.handed().len();
-    app.receive(None).await.unwrap();
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     assert_eq!(app.cursor().generation, 2);
     let mut handed = protocol.handed().split_off(before);
     handed.sort_unstable();

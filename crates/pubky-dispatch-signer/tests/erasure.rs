@@ -70,16 +70,16 @@ fn erase_requests(world: &World) -> usize {
         .count()
 }
 
+/// The keys of the app that [`with_an_app`] approves.
+fn app_keys() -> AppKeys {
+    AppKeys::from_secrets([3; 32], [4; 32])
+}
+
 /// An enrolled signer with one app approved, whose record the Homeserver publishes, and the
 /// signer's store.
 async fn with_an_app(world: &World) -> (Signer, [u8; 16], Arc<MemoryStore>) {
     let (mut signer, store) = world.enrolled().await;
-    let app = App::with_keys(
-        AppKeys::from_secrets([3; 32], [4; 32]),
-        &["notes"],
-        None,
-        [9; 32],
-    );
+    let app = App::with_keys(app_keys(), &["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
     world
@@ -2176,7 +2176,7 @@ async fn erased_install_sends_nothing_whatever_is_called() {
     check!(
         "hand_over_to",
         erased,
-        signer.hand_over_to(id, confirmed()).await
+        signer.hand_over_to(&asks(&app_keys()), confirmed()).await
     );
     check!(
         "abort_hand_over",
@@ -2335,7 +2335,7 @@ async fn test_erasure_records_behind_or_another_install_named_stores_no_flow() {
         check!(
             "hand_over_to",
             state,
-            signer.hand_over_to(id, confirmed()).await
+            signer.hand_over_to(&asks(&app_keys()), confirmed()).await
         );
         check!(
             "abort_hand_over",

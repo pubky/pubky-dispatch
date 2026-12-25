@@ -1,0 +1,110 @@
+//! Reading the stored files of a history at the Homeserver, and opening what came.
+
+use futures_util::StreamExt;
+use pubky_dispatch_core::Error;
+use pubky_dispatch_core::history::{StoredKind, Unsealed};
+use pubky_dispatch_core::keys::ScopeKeys;
+
+use super::super::App;
+use super::{HistoryHomeserver, Place};
+use crate::error::TransportError;
+
+/// How many files one call reads at the same time. A stored file is at most 343 KiB, so they
+/// take less than 3 MiB of memory together.
+pub(super) const READS_AT_ONCE: usize = 8;
+
+/// What a read of one file gave: its bytes, `None` where it isn't there.
+pub(super) type FileRead = Result<Option<Vec<u8>>, TransportError>;
+
+/// What the bytes read for a stored file are to the app.
+pub(super) enum Opened<T> {
+    /// The file its name says.
+    File(T),
+    /// It is there, and the app can't read it yet.
+    Closed(Closed),
+    /// It isn't there, or is another file than its name says.
+    Gone,
+}
+
+/// Why the app can't read a value that another app of the identity can.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Closed {
+    /// It is sealed under the key of this data epoch, which a key bundle brings.
+    Key(u64),
+    /// It is of a later version.
+    Version,
+}
+
+impl Closed {
+    /// Whether it still is, for an app that holds `keys`. An app that reads a later version
+    /// starts anew.
+    pub(super) fn lasts(self, keys: &ScopeKeys, scope: &str) -> bool {
+        match self {
+            Self::Key(epoch) => keys.get(epoch, scope).is_none(),
+            Self::Version => true,
+        }
+    }
+}
+
+impl<T> Opened<T> {
+    pub(super) fn map<U>(self, change: impl FnOnce(T) -> U) -> Opened<U> {
+        match self {
+            Self::File(file) => Opened::File(change(file)),
+            Self::Closed(why) => Opened::Closed(why),
+            Self::Gone => Opened::Gone,
+        }
+    }
+}
+
+/// Read `paths`, [`READS_AT_ONCE`] at a time: what each gave, in their order.
+pub(super) async fn read_all(
+    homeserver: &dyn HistoryHomeserver,
+    identity: [u8; 32],
+    paths: Vec<String>,
+) -> Vec<FileRead> {
+    futures_util::stream::iter(paths)
+        .map(|path| homeserver.get(identity, path))
+        .buffered(READS_AT_ONCE)
+        .collect()
+        .await
+}
+
+pub(super) async fn current(
+    homeserver: &dyn HistoryHomeserver,
+    identity: [u8; 32],
+) -> Result<(), TransportError> {
+    if homeserver.is_current(identity).await? {
+        Ok(())
+    } else {
+        Err(TransportError::Other(
+            "the identity names another Homeserver now".into(),
+        ))
+    }
+}
+
+impl App {
+    /// What the Homeserver gave for the file `name` of `place`, read with `read`.
+    pub(super) fn open_stored<T>(
+        &self,
+        place: &Place,
+        kind: StoredKind,
+        name: &[u8; 32],
+        bytes: Option<&[u8]>,
+        read: impl FnOnce(&[u8]) -> Result<T, Error>,
+    ) -> Opened<T> {
+        let Some(bytes) = bytes else {
+            return Opened::Gone;
+        };
+        let binding = place.binding(&self.state.meta.identity);
+        let file = match binding.open(kind, &self.state.scope_keys, name, bytes) {
+            Ok(Unsealed::Json(json)) => read(&json),
+            Ok(Unsealed::KeyNotHeld(epoch)) => return Opened::Closed(Closed::Key(epoch)),
+            Err(error) => Err(error),
+        };
+        match file {
+            Ok(file) => Opened::File(file),
+            Err(Error::LaterVersion(_)) => Opened::Closed(Closed::Version),
+            Err(_) => Opened::Gone,
+        }
+    }
+}

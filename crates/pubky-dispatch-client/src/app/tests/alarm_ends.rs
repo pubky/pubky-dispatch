@@ -101,17 +101,17 @@ async fn test_alarm_ends_at_a_loss_declared_in_place() {
     let mut app = join(&w, &router).await;
     let me = app.app_id();
     w.note(me, "before");
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let alarm = stop(&mut app).await;
 
     let before = asked(&router, ORIGIN);
-    assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+    assert_eq!(app.receive_known(None).await.unwrap_err(), STOPPED);
     assert_eq!(app.follow_provider().await.unwrap_err(), STOPPED);
     assert_eq!(app.check_for_move().await.unwrap_err(), STOPPED);
     assert_eq!(asked(&router, ORIGIN), before, "{:?}", router.log());
 
     let again = lose_in_place(&w, &router);
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert_eq!(ends(&report.events), [(alarm.clone(), 2)]);
     assert!(has(&report.events, |e| matches!(
         e,
@@ -129,7 +129,7 @@ async fn test_alarm_ends_at_a_loss_declared_in_place() {
     app.refresh_identity().await.unwrap();
     assert_eq!(app.may_attempt(false), Ok(()));
     let seq = note_at(&w, &again, me, "after");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::MessageReceived { seq: at, .. } if *at == seq
@@ -205,13 +205,13 @@ async fn test_alarm_ends_at_a_move() {
                 path: "/feed".into(),
                 after: 1,
             });
-            app.receive(None).await.unwrap_err();
+            app.receive_known(None).await.unwrap_err();
             let mv: MoveRecord = app.reader().get(keys::MOVE).await.unwrap().unwrap();
             assert_eq!(mv.step, MoveStep::Seen);
         }
         let alarm = stop(&mut app).await;
         let before = asked(&router, ORIGIN);
-        assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+        assert_eq!(app.receive_known(None).await.unwrap_err(), STOPPED);
         let next = staged.unwrap_or_else(|| w.dispatch.import_into_at(next_key().to_bytes(), NEXT));
         router.add(NEXT, &next);
         publish_at(&w, &next, Inbox::new(NEXT, next.service_key()), 2, None);
@@ -223,7 +223,7 @@ async fn test_alarm_ends_at_a_move() {
         );
         assert_eq!(app.alarm(), None);
         assert_eq!(app.may_attempt(false), Ok(()));
-        let report = app.receive(None).await.unwrap();
+        let report = app.receive_known(None).await.unwrap();
         assert_eq!(ends(&report.events), [(alarm, 2)]);
         assert!(has(&report.events, |e| matches!(
             e,
@@ -540,7 +540,7 @@ async fn stop_before_a_renewal(w: &World, app: &mut App, scopes: &[&str]) -> App
             cert: renewed.signed().clone(),
         })
         .unwrap();
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(e, AppEvent::RenewalSeen)));
     stop(app).await;
     let until = w.clock.now_ms();
@@ -574,7 +574,7 @@ async fn test_alarm_renewal_goes_with_the_next_registration() {
             app.set_multi_device(devices).await.unwrap();
             let me = app.app_id();
             let renewed = stop_before_a_renewal(&w, &mut app, &["sample-a"]).await;
-            assert_eq!(app.receive(None).await.unwrap_err(), STOPPED);
+            assert_eq!(app.receive_known(None).await.unwrap_err(), STOPPED);
             if reloaded {
                 app = reload(&w, &router).await;
             }
@@ -587,7 +587,7 @@ async fn test_alarm_renewal_goes_with_the_next_registration() {
             };
             let service = next.follow(&w, &router);
             let before = puts(&service);
-            app.receive(None).await.expect(&case);
+            app.receive_known(None).await.expect(&case);
             assert_eq!(app.alarm(), None, "{case}");
             assert_eq!(app.cert().hash(), renewed.hash(), "{case}");
             let held = service.app(&me).record.unwrap();
@@ -598,7 +598,7 @@ async fn test_alarm_renewal_goes_with_the_next_registration() {
             app = reload(&w, &router).await;
             assert!(app.state.pending_record.is_none(), "{case}");
             let seq = note_at(&w, &service, me, "after");
-            let report = app.receive(None).await.expect(&case);
+            let report = app.receive_known(None).await.expect(&case);
             assert!(
                 has(&report.events, |e| matches!(
                     e,
@@ -730,7 +730,7 @@ async fn test_alarm_renewal_outlasts_a_refused_registration() {
                 other.register(&w, &service, &renewed);
             }
             for _ in 0..2 {
-                app.receive(None).await.expect(&case);
+                app.receive_known(None).await.expect(&case);
             }
             assert_eq!(app.alarm(), None, "{case}");
             assert_eq!(app.cert().hash(), renewed.hash(), "{case}");
@@ -740,7 +740,7 @@ async fn test_alarm_renewal_outlasts_a_refused_registration() {
                 other.share(&mut app).await;
             }
             let seq = note_at(&w, &service, me, "after");
-            let report = app.receive(None).await.expect(&case);
+            let report = app.receive_known(None).await.expect(&case);
             assert_eq!(received(&report.events), vec![seq], "{case}");
         }
     }
@@ -946,12 +946,12 @@ async fn test_unanswered_registration_ends_with_its_generation() {
             let service = next.follow(&w, &router);
             // As the Homeserver's event stream has the host do.
             app.refresh_identity().await.unwrap();
-            let mut events = app.receive(None).await.expect(&case).events;
+            let mut events = app.receive_known(None).await.expect(&case).events;
             assert_eq!(app.state.join, JoinStep::Done, "{case}");
             assert_eq!(app.cursor().generation, 2, "{case}");
             assert!(service.app(&me).record.is_some(), "{case}");
             let after = note_at(&w, &service, me, "after");
-            events.extend(app.receive(None).await.expect(&case).events);
+            events.extend(app.receive_known(None).await.expect(&case).events);
             assert_eq!(
                 ends(&events),
                 alarm
@@ -973,7 +973,7 @@ async fn test_unanswered_registration_ends_with_its_generation() {
             let mut app = reload(&w, &router).await;
             assert_eq!(app.cursor().generation, 2, "{case}");
             let last = note_at(&w, &service, me, "last");
-            let report = app.receive(None).await.expect(&case);
+            let report = app.receive_known(None).await.expect(&case);
             assert!(
                 has(&report.events, |e| matches!(
                     e,
@@ -996,11 +996,11 @@ async fn test_unanswered_registration_waits_for_a_move() {
     w.dispatch.freeze(&freeze_for(&w, &next_key(), 2)).unwrap();
     let next = w.dispatch.import_into(next_key().to_bytes());
     router.add(NEXT, &next);
-    assert!(app.receive(None).await.unwrap().stopped);
+    assert!(app.receive_known(None).await.unwrap().stopped);
     publish_at(&w, &next, Inbox::new(NEXT, next.service_key()), 2, None);
-    app.receive(None).await.unwrap();
+    app.receive_known(None).await.unwrap();
     let seq = note_at(&w, &next, me, "after");
-    let report = app.receive(None).await.unwrap();
+    let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::MessageReceived { seq: at, .. } if *at == seq
@@ -1146,7 +1146,14 @@ async fn test_unanswered_registration_tells_a_checkpoint_it_goes_on_from() {
         }
         let seq = note_at(&w, &service, app.app_id(), "after");
         let head = service.tip_seq();
-        let report = app.receive(None).await.unwrap();
+        // The directory it registered from is older than the checkpoint, so it is checked
+        // again before the note is handed over.
+        let mut report = app.receive_known(None).await.unwrap();
+        while report.more {
+            let next = app.receive_known(None).await.unwrap();
+            report.events.extend(next.events);
+            report.more = next.more;
+        }
         let (checkpoint, dropped) = service.retained();
         assert!(dropped > 0, "nothing dropped, at the head {at_head}");
         assert_eq!(checkpoint.unwrap().seq == head, at_head, "the checkpoint");
@@ -1186,7 +1193,7 @@ async fn test_unanswered_registration_refused_at_the_next_service_reads_on() {
         let mut events = Vec::new();
         for _ in 0..2 {
             // Without a record there, the registration still has to go.
-            match app.receive(None).await {
+            match app.receive_known(None).await {
                 Ok(report) => events.extend(report.events),
                 Err(error) => {
                     assert!(!applied, "{error:?}");
@@ -1195,7 +1202,7 @@ async fn test_unanswered_registration_refused_at_the_next_service_reads_on() {
             }
         }
         expected.push(note_at(&w, &service, me, "after"));
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
         assert_eq!(received(&events), expected, "applied {applied}");
     }
 }
@@ -1220,9 +1227,9 @@ async fn test_unanswered_registration_with_a_later_record_skips_nothing() {
             .unwrap_err();
         let service = next.follow(&w, &router);
         app.refresh_identity().await.unwrap();
-        let mut events = app.receive(None).await.unwrap().events;
+        let mut events = app.receive_known(None).await.unwrap().events;
         let after = note_at(&w, &service, me, "after");
-        events.extend(app.receive(None).await.unwrap().events);
+        events.extend(app.receive_known(None).await.unwrap().events);
         assert_eq!(received(&events), [before, after], "{next:?}");
         assert!(!app.chain_gap(), "{next:?}");
     }

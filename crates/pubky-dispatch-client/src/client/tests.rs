@@ -1544,23 +1544,23 @@ fn test_feed_item_of_an_unknown_type_is_skipped_and_its_stub_kept() {
         seq: 4,
         chain_hash: [9; 32],
     };
-    let (stub, _) = tip
+    let (stub, tip) = tip
         .append(5, NOW, ItemType::Service, [3; 32], None)
+        .unwrap();
+    let (next, _) = tip
+        .append(7, NOW, ItemType::Service, [3; 32], None)
         .unwrap();
     let page = feed_page_with(json!([
         { "type": "later_kind", "seq": 5, "stub": stub.to_value(), "extra": 1 },
         { "type": "later_kind", "seq": 6 },
-        { "type": "stub", "seq": 7, "stub": stub.to_value() },
+        { "type": "stub", "seq": 7, "stub": next.to_value() },
     ]))
     .unwrap();
     assert_eq!(
         page.items,
         vec![
-            FeedItem::Stub {
-                seq: 5,
-                stub: stub.clone()
-            },
-            FeedItem::Stub { seq: 7, stub },
+            FeedItem::Stub { seq: 5, stub },
+            FeedItem::Stub { seq: 7, stub: next },
         ]
     );
 }

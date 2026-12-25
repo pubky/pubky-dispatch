@@ -463,7 +463,9 @@ async fn recovered_record(world: &World) -> (Writer, RecordTarget, RecordApplica
         Box::pin(signer.end_staged_admission()).await.unwrap();
         Box::pin(writer.app.refresh_identity()).await.unwrap();
         Box::pin(writer.app.follow_provider()).await.unwrap();
-        Box::pin(writer.app.receive(None)).await.unwrap();
+        Box::pin(writer.app.receive_and_look_up(None))
+            .await
+            .unwrap();
         if next == RECOVERY {
             let first = writer
                 .app
@@ -691,6 +693,50 @@ async fn record_create_scope(world: &World) {
     }
 }
 
+/// An app that holds a policy's write scope without its read scope writes nothing at it: no
+/// create, update or delete (Dispatch spec 10.3).
+async fn record_write_needs_the_read_scope(world: &World) {
+    let (who, mut signer) = enrolled(world).await;
+    let blind = Box::pin(joined_with_scopes(
+        world,
+        &who,
+        &mut signer,
+        "blind",
+        ORIGIN,
+        &[NOTES_READER],
+    ))
+    .await;
+    let editor = Box::pin(joined_with_scopes(
+        world,
+        &who,
+        &mut signer,
+        "editor",
+        ORIGIN,
+        &[NOTES, NOTES_READER],
+    ))
+    .await;
+    let mut base = RecordVersion::NONE;
+    for (id, value) in [(1, &b"{}"[..]), (3, br#"{"done":true}"#), (5, b"")] {
+        let put = |writer: &Writer| {
+            writer.put_at(b"item", base, value, Policy::new(NOTES, &[NOTES_READER]))
+        };
+        assert!(matches!(
+            blind.post(id, vec![], put(&blind)).await,
+            Err(ClientError::Dispatch {
+                status: 403,
+                code: ErrorCode::PermissionMissing,
+                ..
+            })
+        ));
+        let put = put(&editor);
+        let key = put.key;
+        editor.post(id + 1, vec![], put).await.unwrap();
+        let written = editor.get(&key).await;
+        assert_eq!(written["deleted"], value.is_empty());
+        base = version(&written);
+    }
+}
+
 macro_rules! backend_test {
     ($name:ident, $backend:expr, $flow:ident) => {
         #[tokio::test]
@@ -783,4 +829,14 @@ backend_test!(
     test_record_create_scope_scripted,
     Backend::Scripted,
     record_create_scope
+);
+backend_test!(
+    test_record_write_needs_the_read_scope_service,
+    Backend::Service,
+    record_write_needs_the_read_scope
+);
+backend_test!(
+    test_record_write_needs_the_read_scope_scripted,
+    Backend::Scripted,
+    record_write_needs_the_read_scope
 );

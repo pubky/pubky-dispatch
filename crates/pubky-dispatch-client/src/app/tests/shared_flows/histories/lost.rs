@@ -2,6 +2,7 @@
 
 use pubky_dispatch_core::history::IndexRoot;
 
+use super::join::with_another_root;
 use super::moving::{found_in_files, move_all, paths, with_finished_records};
 use super::*;
 
@@ -68,16 +69,16 @@ async fn test_history_lost_part_is_listed_again_from_the_folder() {
         }
         // An app that moves nothing leaves it to one that does.
         background(&s, &mut phone).await;
-        assert_eq!(moved(&s, &phone, "b").await, Moved::CantTell, "{case:?}");
+        assert_eq!(moved(&s, &phone, "b").await, MOVED_LOST, "{case:?}");
         repair(&s, &mut phone).await;
         let now = phone.highest_service_time().unwrap();
         if case == Case::Everything {
-            assert_eq!(moved_of(&s, &phone, "a", now).await, Moved::CantTell);
+            assert_eq!(moved_of(&s, &phone, "a", now).await, MOVED_LOST);
             continue;
         }
         let gone = case == Case::PageAndFile;
         let first = if gone {
-            Moved::CantTell
+            MOVED_LOST
         } else {
             Moved::Listed(vec![files[0].name])
         };
@@ -91,7 +92,7 @@ async fn test_history_lost_part_is_listed_again_from_the_folder() {
                 Moved::Listed(vec![files[1].name]),
                 "{case:?}"
             );
-            assert_eq!(moved(&s, app, "c").await, Moved::CantTell, "{case:?}");
+            assert_eq!(moved(&s, app, "c").await, MOVED_LOST, "{case:?}");
             assert_eq!(
                 moved_of(&s, app, "c", now).await,
                 Moved::NotListed,
@@ -129,13 +130,13 @@ async fn test_history_joins_without_roots_that_are_no_index() {
         };
         // An app that moves nothing leaves it to one that does.
         finish_at(&homeserver, &mut phone, &mut HistoryRun::reading()).await;
-        assert_eq!(moved(&s, &phone, "a").await, Moved::CantTell, "{case}");
+        assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST, "{case}");
         let mut run = HistoryRun::moving(Vec::new());
         finish_at(&homeserver, &mut phone, &mut run).await;
         let listed = Moved::Listed(vec![file.name]);
         assert_eq!(moved(&s, &phone, "a").await, listed, "{case}");
         // One of them may have been an index with files that are gone too.
-        assert_eq!(moved(&s, &phone, "c").await, Moved::CantTell, "{case}");
+        assert_eq!(moved(&s, &phone, "c").await, MOVED_LOST, "{case}");
         let now = phone.highest_service_time().unwrap();
         assert_eq!(moved_of(&s, &phone, "c", now).await, Moved::NotListed);
         let mut run = HistoryRun::moving(Vec::new());
@@ -157,7 +158,7 @@ async fn test_history_root_gone_from_one_listing_is_not_lost() {
     let homeserver = Lists::new(&s, with_another_root);
     finish_at(&homeserver, &mut phone, &mut HistoryRun::moving(Vec::new())).await;
     assert_eq!(homeserver.listings.load(SeqCst), 2);
-    assert_eq!(moved(&s, &phone, "a").await, Moved::CantTell);
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
     assert_eq!(s.w.dispatch.applied().len(), written);
 }
 
@@ -173,7 +174,7 @@ async fn test_history_goes_on_after_all_of_the_index_was_lost() {
     spoil(&s, StoredKind::File, &lost.name, None);
     move_all(&s, &mut phone).await;
     assert_eq!(found_in_files(&s, "new").await.len(), 8);
-    assert_eq!(moved(&s, &phone, "a").await, Moved::CantTell);
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST);
     let now = phone.highest_service_time().unwrap();
     assert_eq!(moved_of(&s, &phone, "a", now).await, Moved::NotListed);
 }
@@ -189,10 +190,10 @@ async fn test_history_goes_on_from_a_record_that_names_no_index() {
         .await
         .unwrap();
     background(&s, &mut phone).await;
-    assert_eq!(moved(&s, &phone, "a").await, Moved::CantTell);
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST);
     move_all(&s, &mut phone).await;
     assert_eq!(found_in_files(&s, "new").await.len(), 8);
-    assert_eq!(moved(&s, &phone, "a").await, Moved::CantTell);
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LOST);
     let now = phone.highest_service_time().unwrap();
     assert_eq!(moved_of(&s, &phone, "a", now).await, Moved::NotListed);
 }
@@ -267,7 +268,42 @@ async fn test_history_part_of_a_later_version_is_no_lost_one() {
     name_root(&mut phone, root).await;
     let written = s.w.dispatch.applied().len();
     repair(&s, &mut phone).await;
-    assert_eq!(moved(&s, &phone, "a").await, Moved::CantTell);
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
     assert_eq!(s.w.dispatch.applied().len(), written);
     assert_eq!(paths(&s, StoredKind::Root).len(), 1);
+}
+
+/// Beside a lost part, a history file that no page lists and that this app can't read yet keeps
+/// the index from being listed again: another app can, and a new root without that file would say
+/// for good that its records can't be told.
+#[tokio::test]
+async fn test_history_lost_part_waits_for_a_file_the_app_cant_read_yet() {
+    for later_version in [true, false] {
+        let s = with_history();
+        let (mut phone, files, _, root) = unread_index(&s).await;
+        spoil(&s, StoredKind::Root, &root, None);
+        let mut content = HistoryFile::default();
+        let key = phone.record_key(&s.target("c")).unwrap();
+        content.add(&items().name, key, &value(&["1"])).unwrap();
+        let closed = if later_version {
+            put_stored(&s, &phone, StoredKind::File, br#"{"v":2}"#)
+        } else {
+            put_closed(&s, &phone, StoredKind::File, &content.to_json().unwrap())
+        };
+        let written = s.w.dispatch.applied().len();
+        repair(&s, &mut phone).await;
+        assert_eq!(s.w.dispatch.applied().len(), written);
+        assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
+        // Nothing asks again while that lasts.
+        assert_eq!(repair(&s, &mut phone).await, 0);
+        phone.state.scope_keys.keys.extend(next_key(&s).keys);
+        repair(&s, &mut phone).await;
+        let now = [moved(&s, &phone, "a").await, moved(&s, &phone, "c").await];
+        let expected = if later_version {
+            [MOVED_LATER, MOVED_LATER]
+        } else {
+            [files[0].name, closed].map(|name| Moved::Listed(vec![name]))
+        };
+        assert_eq!(now, expected);
+    }
 }

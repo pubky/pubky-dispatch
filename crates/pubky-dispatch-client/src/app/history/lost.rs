@@ -6,10 +6,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use pubky_dispatch_core::history::{Index, IndexPage, IndexRoot, ListedFile, StoredKind};
+use pubky_dispatch_core::history::{
+    HistoryFile, Index, IndexPage, IndexRoot, ListedFile, StoredKind,
+};
 
 use super::super::{App, AppError};
 use super::Place;
+use super::files::{Closed, Opened};
 use super::run::{At, Work, read_missing};
 
 /// What a run knows of an index the Homeserver lost a part of.
@@ -20,6 +23,9 @@ pub(super) struct Lost {
     /// The history files read that no page lists, each with its index entry, `None` for one that
     /// doesn't open.
     unlisted: BTreeMap<[u8; 32], Option<ListedFile>>,
+    /// Why the app can't read one of those that are there. It then leaves the index to an app that
+    /// can, or to a later run.
+    pub(super) closed: Option<Closed>,
     /// The time of the loss, where nothing is left that an index could name.
     pub(super) everything: Option<u64>,
 }
@@ -28,6 +34,21 @@ impl Lost {
     /// The index entries of the history files found.
     pub(super) fn files(&self) -> Vec<ListedFile> {
         self.unlisted.values().flatten().cloned().collect()
+    }
+
+    /// Take the history files that no page lists. One that isn't a history file stays where it is.
+    pub(super) fn take_unlisted(&mut self, files: BTreeMap<[u8; 32], Opened<HistoryFile>>) {
+        for (name, file) in files {
+            let listed = match file {
+                Opened::File(file) => file.listed(name).ok(),
+                Opened::Closed(why) => {
+                    self.closed = self.closed.or(Some(why));
+                    None
+                }
+                Opened::Gone => None,
+            };
+            self.unlisted.insert(name, listed);
+        }
     }
 
     /// The index of `root` without the pages that are lost or that `kept` doesn't have, `None`
@@ -98,19 +119,5 @@ impl App {
             }
         }
         Ok(())
-    }
-
-    /// Take the history files that no page lists. One that doesn't open is left where it is.
-    pub(super) fn take_unlisted(
-        &self,
-        place: &Place,
-        files: Vec<([u8; 32], Option<Vec<u8>>)>,
-        lost: &mut Lost,
-    ) {
-        for (name, bytes) in files {
-            let file = bytes.and_then(|bytes| self.open_history_file(place, &name, &bytes));
-            lost.unlisted
-                .insert(name, file.and_then(|file| file.listed(name).ok()));
-        }
     }
 }

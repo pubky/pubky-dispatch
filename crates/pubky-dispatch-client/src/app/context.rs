@@ -42,14 +42,15 @@ use pubky_dispatch_core::records::AppCert;
 use super::admission::{LISTS_AT, SenderDisposition, deny_key, flag_key};
 use super::claims::{ClaimOp, ClaimRead, KeptClaim, ObligationDeadline, claim_key_of};
 use super::error::Refusal;
-use super::order::Positions;
+use super::history::Absences;
+use super::order::{Positions, Told, told_key};
 use super::protocol::{LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use super::protocols::{ProtocolSet, qualified_key, unqualify};
 use super::records::{
     Collection, HeldRecord, RecordTarget, SeenMark, SharedRecord, record_key_of, record_put,
     seen_key,
 };
-use super::state::{PROTOCOL_PREFIX, decode};
+use super::state::{Cursor, PROTOCOL_PREFIX, decode, key};
 use super::{AppError, AppState, FeedPosition};
 use crate::store::{KeyValue, StateStore, Write};
 
@@ -121,8 +122,11 @@ pub struct ReceiveContext<'a> {
     pending_app: &'a [Write],
     /// See [`ReceiveContext::held_cursor`].
     held_cursor: Option<u64>,
-    /// How far each protocol has been told, `None` for as far as the cursor.
+    /// How far each protocol has been told in the read under way. `None` outside a read's receive
+    /// step, where the store says it ([`ReceiveContext::told_of`]).
     told: Option<&'a Positions>,
+    /// What reads ahead of the feed didn't find. `None` in a read, whose steps go by the feed.
+    absences: Option<&'a Absences>,
     writes: ContextWrites,
 }
 
@@ -473,6 +477,7 @@ impl<'a> ReceiveContext<'a> {
             pending_app,
             held_cursor: None,
             told: None,
+            absences: None,
             writes: ContextWrites::default(),
         }
     }
@@ -697,16 +702,46 @@ impl<'a> ReceiveContext<'a> {
         self.protocols
     }
 
+    /// This context with what reads ahead of the feed didn't find.
+    pub(super) fn with_absences(mut self, absences: &'a Absences) -> Self {
+        self.absences = Some(absences);
+        self
+    }
+
+    /// Where a read ahead of the feed found that the Dispatch has no record at `key` of
+    /// `collection`, of which the app holds nothing.
+    pub(super) fn found_absent(&self, collection: &str, key: &[u8; 32]) -> Option<FeedPosition> {
+        self.absences
+            .and_then(|absences| absences.of(self.state, collection, key))
+    }
+
+    /// Where a read of `key` alone found that, as [`ReceiveContext::found_absent`].
+    pub(super) fn key_found_absent(&self, key: &[u8; 32]) -> Option<FeedPosition> {
+        self.absences.and_then(|absences| absences.of_key(key))
+    }
+
     /// How far the protocol that gives `collection` has been told of the feed: every write of
-    /// its records up to there is in what this context reads.
-    pub(super) fn told_of(&self, collection: &str) -> FeedPosition {
+    /// its records up to there is in what this context reads. Outside a receive step only the
+    /// committed position says it: the one in memory is ahead of the records in the store after
+    /// a read that failed, and isn't there yet after a restart.
+    pub(super) fn told_of(&self, collection: &str) -> Result<FeedPosition, AppError> {
         let owner = self.protocols.of_collection(collection);
-        let cursor = self.state.cursor;
-        let told = owner
-            .zip(self.told)
-            .and_then(|(owner, told)| told.get(&owner.name).copied());
-        let (generation, seq) = told.unwrap_or((cursor.generation, cursor.seq));
-        FeedPosition { generation, seq }
+        let (generation, seq) = if let Some(told) = self.told {
+            let told = owner.and_then(|owner| told.get(&owner.name).copied());
+            told.unwrap_or((self.state.cursor.generation, self.state.cursor.seq))
+        } else {
+            let told = match owner {
+                Some(owner) => self.committed::<Told>(&told_key(&owner.name))?,
+                None => None,
+            };
+            match told {
+                Some(told) => (told.generation, told.seq),
+                None => self
+                    .committed::<Cursor>(key::CURSOR)?
+                    .map_or((0, 0), |cursor| (cursor.generation, cursor.seq)),
+            }
+        };
+        Ok(FeedPosition { generation, seq })
     }
 
     /// An app key's committed value, decoded.
@@ -885,8 +920,8 @@ impl<'a> ReceiveContext<'a> {
     /// # Errors
     ///
     /// [`Refusal::Usage`] when the target is another registered protocol's, in a collection
-    /// it gives or under a scope whose root it owns (Dispatch spec 3.3), the certificate holds
-    /// none of the write scopes, the record is written already in this batch (Dispatch wire
+    /// it gives or under a scope whose root it owns (Dispatch spec 3.3), the certificate lacks
+    /// a scope the write needs, the record is written already in this batch (Dispatch wire
     /// 6.2), the batch is full, or the protocol's mark of the value is over
     /// [`super::MAX_SEEN_MARK_BYTES`];
     /// [`Refusal::NotNow`] while the app lacks the read scope's key at the current data

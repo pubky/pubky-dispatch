@@ -72,7 +72,7 @@ async fn read_once_erased(
     app: &mut App,
     identity: &[u8; 32],
 ) -> Result<bool, Box<dyn std::error::Error>> {
-    let read = app.receive(None).await;
+    let read = app.receive_and_look_up(None).await;
     let (stopped, raised) = match &read {
         Ok(report) => (Some(report.stopped), report.events.clone()),
         Err(_) => (None, app.take_events()),

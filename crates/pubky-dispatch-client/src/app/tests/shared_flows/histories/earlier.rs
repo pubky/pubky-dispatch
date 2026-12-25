@@ -22,7 +22,8 @@ fn written() -> (Entries, AppBackup) {
     (rows.collect(), backup)
 }
 
-/// Every record reads as before, no row of the store changes, and those of a history are absent.
+/// Every record reads as before, no row of the store changes but the one that lists the
+/// collections, and those of a history are absent.
 /// What moved can't be told yet: the app read past a history record, if there was one, and owes a
 /// listing. Until then a run has nothing to do.
 #[tokio::test]
@@ -36,7 +37,8 @@ async fn test_history_opens_a_store_from_before_histories() {
         .await
         .unwrap();
     let opened = entries(&store, &id);
-    for (key, value) in &rows {
+    let known = crate::app::state::key::COLLECTIONS.as_bytes();
+    for (key, value) in rows.iter().filter(|(key, _)| key != known) {
         let row = opened.iter().find(|(name, _)| name == key);
         let name = String::from_utf8_lossy(key);
         assert_eq!(row.map(|(_, value)| value), Some(value), "{name}");
@@ -69,7 +71,7 @@ async fn test_history_opens_a_store_from_before_histories() {
         "live", "read", "unlisted", "waiting", "undated", "gone", "never",
     ];
     for natural in all {
-        assert_eq!(moved(&s, &app, natural).await, Moved::CantTell, "{natural}");
+        assert_eq!(moved(&s, &app, natural).await, MOVED_LATER, "{natural}");
     }
     assert_eq!(background(&s, &mut app).await, 0);
     assert_eq!(app.alarm(), None);
@@ -87,7 +89,7 @@ async fn test_history_restores_a_backup_from_before_histories() {
         .await
         .unwrap();
     assert_eq!(app.app_id(), app_keys("phone").app_id_bytes());
-    assert_eq!(moved(&s, &app, "live").await, Moved::CantTell);
+    assert_eq!(moved(&s, &app, "live").await, MOVED_LATER);
     assert!(app.scope_key(1, "sample-a").is_some());
     assert_eq!(app.alarm(), None);
 }

@@ -37,6 +37,8 @@ pub struct TestHomeserver {
     /// How many of the next writes fail, and whether each failure is a lost answer: the
     /// file written, the writer told it failed.
     failing_writes: Mutex<(u32, bool)>,
+    /// Whether a write is answered and its file isn't there after.
+    dropping_writes: Mutex<bool>,
     slow_reads: Mutex<SlowReads>,
 }
 
@@ -120,6 +122,11 @@ impl TestHomeserver {
     /// is written, or, with `lose_answer`, written with the answer lost.
     pub fn fail_writes(&self, count: u32, lose_answer: bool) {
         *lock(&self.failing_writes) = (count, lose_answer);
+    }
+
+    /// Answer each write through [`HomeserverWriter`] and keep nothing of it, or keep it again.
+    pub fn drop_writes(&self, drop: bool) {
+        *lock(&self.dropping_writes) = drop;
     }
 
     /// Make each read from `identity`'s Homeserver take `ms` on `clock`, which it moves on
@@ -207,7 +214,9 @@ impl HomeserverWriter for TestHomeserver {
                     Err(TransportError::Timeout)
                 }
                 None => {
-                    self.put(identity, &path, bytes);
+                    if !*lock(&self.dropping_writes) {
+                        self.put(identity, &path, bytes);
+                    }
                     Ok(())
                 }
             }

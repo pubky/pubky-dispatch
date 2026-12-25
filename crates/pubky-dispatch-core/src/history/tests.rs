@@ -1,6 +1,7 @@
+use serde_json::Value;
+
 use super::*;
 use crate::keys::IdentityKey;
-use crate::sealed::MAX_JSON_LEN;
 
 const SCOPE: &str = "tasks";
 const RECORD: [u8; 32] = [0x31; 32];
@@ -57,11 +58,32 @@ fn names_of(index: &Index) -> Vec<[u8; 32]> {
     index.files().map(|file| file.name).collect()
 }
 
-fn padded(mut value: Value, len: usize) -> Vec<u8> {
-    value["more"] = Value::String(String::new());
-    let left = len - write_json(&value).unwrap().len();
-    value["more"] = Value::String("a".repeat(left));
-    write_json(&value).unwrap()
+/// The JSON of a first page with `files`.
+fn page_of(files: &[ListedFile]) -> Vec<u8> {
+    with_files(None, files).pages()[0].to_json().unwrap()
+}
+
+/// The JSON of a root with one page.
+fn root_of_one() -> Vec<u8> {
+    let root = IndexRoot::new(vec![key(1)]).unwrap();
+    root.to_json().unwrap()
+}
+
+/// The object `json` with a member no reader knows, `len` bytes long in all.
+fn padded(json: Vec<u8>, len: usize) -> Vec<u8> {
+    let json = String::from_utf8(json).unwrap();
+    let known = json.strip_suffix('}').unwrap();
+    let more = "a".repeat(len - json.len() - ",\"more\":\"\"".len());
+    format!("{known},\"more\":\"{more}\"}}").into_bytes()
+}
+
+/// `json` with each of `parts` in turn exchanged for the text beside it.
+fn with_each(json: &str, parts: &[(&str, &str)]) -> Vec<String> {
+    let one = |(part, other): &(&str, &str)| {
+        assert!(json.contains(part), "{json}");
+        json.replace(part, other)
+    };
+    parts.iter().map(one).collect()
 }
 
 #[test]
@@ -72,7 +94,6 @@ fn test_history_stored_file_opens_as_its_own_kind_and_in_its_own_history_only() 
     for kind in kinds {
         let stored = history.seal(kind, &keys, 2, b"{\"v\":1}").unwrap();
         assert_eq!(stored.name, crate::enc::hash(&stored.bytes));
-        assert_eq!(stored_epoch(&stored.bytes).unwrap(), 2);
         for other in kinds {
             let opened = history.open(other, &keys, &stored.name, &stored.bytes);
             assert_eq!(opened.is_ok(), other == kind, "{kind:?} as {other:?}");
@@ -81,7 +102,7 @@ fn test_history_stored_file_opens_as_its_own_kind_and_in_its_own_history_only() 
     let kind = StoredKind::Page;
     let stored = history.seal(kind, &keys, 2, b"{\"v\":1}").unwrap();
     let opened = history.open(kind, &keys, &stored.name, &stored.bytes);
-    assert_eq!(opened.unwrap(), b"{\"v\":1}");
+    assert_eq!(opened.unwrap(), Unsealed::Json(b"{\"v\":1}".to_vec()));
 
     assert!(history.open(kind, &keys, &[0; 32], &stored.bytes).is_err());
     let mut damaged = stored.bytes.clone();
@@ -111,16 +132,52 @@ fn test_history_stored_file_opens_as_its_own_kind_and_in_its_own_history_only() 
     assert!(history.seal(kind, &keys, 3, b"{}").is_err());
 }
 
+/// Only a file of this name and history waits for the key of its data epoch.
 #[test]
-fn test_history_stored_file_has_no_epoch_0() {
+fn test_history_stored_file_waits_for_the_key_of_its_own_history_only() {
+    let (identity, held) = keys();
+    let kind = StoredKind::Page;
+    let history = binding(&identity);
+    let stored = history.seal(kind, &held, 2, b"{}").unwrap();
+    let none = ScopeKeys::default();
+    let open = |history: Binding<'_>, name: &[u8; 32], bytes: &[u8]| {
+        history.open(kind, &none, name, bytes)
+    };
+    let waits = open(history, &stored.name, &stored.bytes);
+    assert_eq!(waits.unwrap(), Unsealed::KeyNotHeld(2));
+    let other = Binding {
+        read_scope: "other",
+        ..history
+    };
+    let mut sealed: Value = serde_json::from_slice(&stored.bytes).unwrap();
+    sealed["data_epoch"] = 0.into();
+    let without = serde_json::to_vec(&sealed).unwrap();
+    for refused in [
+        open(history, &[0; 32], &stored.bytes),
+        open(other, &stored.name, &stored.bytes),
+        open(history, &stored_name(&without), &without),
+    ] {
+        assert!(matches!(refused, Err(Error::Invalid(_))), "{refused:?}");
+    }
+}
+
+#[test]
+fn test_history_stored_file_is_an_object() {
     let (identity, keys) = keys();
     let kind = StoredKind::Page;
     let stored = binding(&identity).seal(kind, &keys, 1, b"{}").unwrap();
-    assert_eq!(stored_epoch(&stored.bytes).unwrap(), 1);
-    let mut sealed: Value = serde_json::from_slice(&stored.bytes).unwrap();
-    sealed["data_epoch"] = 0.into();
-    let bytes = serde_json::to_vec(&sealed).unwrap();
-    assert!(matches!(stored_epoch(&bytes), Err(Error::Invalid(_))));
+    let sealed: SealedValue = serde_json::from_slice(&stored.bytes).unwrap();
+    let members = (
+        sealed.data_epoch,
+        &sealed.scope,
+        b64(&sealed.nonce),
+        b64(&sealed.ct),
+    );
+    let array = serde_json::to_vec(&members).unwrap();
+    // The type itself takes the array for the object.
+    assert_eq!(parse_json::<SealedValue>(&array).unwrap(), sealed);
+    let opened = binding(&identity).open(kind, &keys, &stored_name(&array), &array);
+    assert!(matches!(opened, Err(Error::Invalid(_))));
 }
 
 #[test]
@@ -139,20 +196,19 @@ fn test_history_stored_file_refuses_a_delete_and_a_long_one() {
             .is_err()
     );
 
-    let longest = write_json(&"a".repeat(MAX_JSON_LEN - 2)).unwrap();
+    let longest = format!("\"{}\"", "a".repeat(MAX_JSON_LEN - 2)).into_bytes();
     let stored = history.seal(kind, &keys, 1, &longest).unwrap();
     assert!(stored.bytes.len() <= MAX_STORED_LEN);
     assert_eq!(MAX_STORED_LEN, 350_571);
     let mut padded = stored.bytes;
     padded.resize(MAX_STORED_LEN, b' ');
     let name = stored_name(&padded);
-    assert_eq!(history.open(kind, &keys, &name, &padded).unwrap(), longest);
-    assert_eq!(stored_epoch(&padded).unwrap(), 1);
+    let opened = history.open(kind, &keys, &name, &padded).unwrap();
+    assert_eq!(opened, Unsealed::Json(longest));
 
     padded.push(b' ');
     let name = stored_name(&padded);
     assert!(history.open(kind, &keys, &name, &padded).is_err());
-    assert!(stored_epoch(&padded).is_err());
 }
 
 #[test]
@@ -172,6 +228,50 @@ fn test_history_pointer_reads_its_own_version_only() {
             HistoryPointer::read(broken.as_bytes()),
             Err(Error::Invalid(_))
         ));
+    }
+    let longest = HistoryPointer::read(&padded(json.clone(), MAX_JSON_LEN)).unwrap();
+    assert_eq!(longest.to_json().unwrap().len(), MAX_JSON_LEN);
+    let longer = HistoryPointer::read(&padded(json, MAX_JSON_LEN + 1)).unwrap();
+    assert!(longer.to_json().is_err());
+}
+
+/// An array of what the members of an object hold isn't that object, whatever its version.
+#[test]
+fn test_history_documents_and_their_parts_are_objects() {
+    type Read = fn(&[u8]) -> Result<()>;
+    let refused = |read: Read, json: &str| {
+        let answer = read(json.as_bytes());
+        assert!(matches!(answer, Err(Error::Invalid(_))), "{json}");
+    };
+    let readers: [Read; 4] = [
+        |json| HistoryPointer::read(json).map(drop),
+        |json| HistoryFile::read(json).map(drop),
+        |json| IndexPage::read(json).map(drop),
+        |json| IndexRoot::read(json).map(drop),
+    ];
+    let name = b64(&[1; 32]);
+    let prefix = b64(&[1; KEY_PREFIX_LEN]);
+    for read in readers {
+        refused(read, "[1]");
+        refused(read, "[2]");
+        refused(read, &format!("[1,\"{name}\"]"));
+    }
+    let record = format!("{{\"collection\":\"tasks.open\",\"key\":\"{name}\",\"value\":{{}}}}");
+    let file = format!("{{\"v\":1,\"records\":[{record}]}}");
+    readers[1](file.as_bytes()).unwrap();
+    let array = format!("[\"tasks.open\",\"{name}\",{{}}]");
+    for json in with_each(
+        &file,
+        &[(&record, &array), (&format!("[{record}]"), &record)],
+    ) {
+        refused(readers[1], &json);
+    }
+    let entry = format!("{{\"name\":\"{name}\",\"keys\":\"{prefix}\"}}");
+    let page = format!("{{\"v\":1,\"files\":[{entry}]}}");
+    readers[2](page.as_bytes()).unwrap();
+    let array = format!("[\"{name}\",\"{prefix}\"]");
+    for json in with_each(&page, &[(&entry, &array), (&format!("[{entry}]"), &entry)]) {
+        refused(readers[2], &json);
     }
 }
 
@@ -198,6 +298,77 @@ fn test_history_keeps_members_it_does_not_know() {
     assert!(page.contains("\"of\":2") && page.contains("\"more\":3"));
     let root = text(index.root().to_json().unwrap());
     assert!(root.contains("\"more\":4"), "{root}");
+}
+
+/// serde_json has a key of its own for raw text: a build in which any crate turns that feature on
+/// decodes the object below as the number 1.5, or as nothing at all where the text isn't JSON.
+#[test]
+fn test_history_keeps_an_object_with_the_key_of_raw_text() {
+    let name = b64(&[7; 32]);
+    let prefix = b64(&[1; KEY_PREFIX_LEN]);
+    for text in ["1.5", "[1", "{\\\"a\\\":1}"] {
+        let object = format!("{{\"$serde_json::private::RawValue\":\"{text}\"}}");
+        let mut file = HistoryFile::default();
+        assert!(file.add("tasks.open", key(1), object.as_bytes()).unwrap());
+        let back = HistoryFile::read(&file.to_json().unwrap()).unwrap();
+        assert_eq!(back.records()[0].value(), object.as_bytes());
+
+        let kept = |written: Result<Vec<u8>>, json: String| {
+            assert_eq!(String::from_utf8(written.unwrap()).unwrap(), json);
+        };
+        let json = format!("{{\"v\":1,\"index\":\"{name}\",\"more\":{object}}}");
+        let pointer = HistoryPointer::read(json.as_bytes()).unwrap();
+        kept(pointer.to_json(), json);
+        let json = format!(
+            "{{\"v\":1,\"files\":[{{\"name\":\"{name}\",\"keys\":\"{prefix}\",\"of\":{object}}}],\
+             \"more\":[{object}]}}"
+        );
+        let page = IndexPage::read(json.as_bytes()).unwrap();
+        kept(page.to_json(), json);
+        let json = format!("{{\"v\":1,\"pages\":[\"{name}\"],\"more\":{object}}}");
+        let root = IndexRoot::read(json.as_bytes()).unwrap();
+        kept(root.to_json(), json);
+    }
+}
+
+/// Space, escapes and the members' order make no difference to a reader, and a member it doesn't
+/// know keeps its text.
+#[test]
+fn test_history_reads_any_strict_json() {
+    let name = b64(&[7; 32]);
+    let json = format!(
+        " {{ \"z\" : [ 1, true ,null ] ,\"\\u0069ndex\":\"{name}\"\n,\"a}}\\\"\":\"]\\\"\",\"v\" :1 }} "
+    );
+    let pointer = HistoryPointer::read(json.as_bytes()).unwrap();
+    assert_eq!(pointer.index, [7; 32]);
+    let written = String::from_utf8(pointer.to_json().unwrap()).unwrap();
+    assert_eq!(
+        written,
+        format!("{{\"v\":1,\"index\":\"{name}\",\"z\":[ 1, true ,null ],\"a}}\\\"\":\"]\\\"\"}}")
+    );
+    let twice = format!("{{\"v\":1,\"index\":\"{name}\",\"\\u0069ndex\":\"{name}\"}}");
+    assert!(HistoryPointer::read(twice.as_bytes()).is_err());
+}
+
+/// A file lies three levels around a value. One that reads alone and not in there stays at the
+/// Dispatch, or no record of the file could be read again.
+#[test]
+fn test_history_file_leaves_out_a_value_nested_too_deep_to_read_back() {
+    let nested = |levels: usize| {
+        let arrays = levels - 1;
+        format!("{{\"a\":{}{}}}", "[".repeat(arrays), "]".repeat(arrays)).into_bytes()
+    };
+    let mut file = HistoryFile::default();
+    assert!(file.add("tasks.open", key(1), b"{}").unwrap());
+    assert!(file.add("tasks.open", key(2), &nested(124)).unwrap());
+    assert_eq!(HistoryFile::read(&file.to_json().unwrap()).unwrap(), file);
+    let before = file.clone();
+    for levels in [125, 127] {
+        crate::json::check_json(&nested(levels)).unwrap();
+        assert!(!file.add("tasks.open", key(3), &nested(levels)).unwrap());
+        assert_eq!(file, before);
+    }
+    assert!(file.add("tasks.open", key(3), &nested(128)).is_err());
 }
 
 #[test]
@@ -230,7 +401,7 @@ fn test_history_file_keeps_values_byte_for_byte() {
 fn test_history_file_ignores_unknown_members_in_the_file_and_record() {
     let mut file = HistoryFile::default();
     file.add("tasks.open", key(1), b"{}").unwrap();
-    let read = |json: &Value| HistoryFile::read(&write_json(json).unwrap()).unwrap();
+    let read = |json: &Value| HistoryFile::read(&serde_json::to_vec(json).unwrap()).unwrap();
     let mut json: Value = parse_json(&file.to_json().unwrap()).unwrap();
     json["more"] = 2.into();
     assert_eq!(read(&json), file);
@@ -367,9 +538,10 @@ fn test_history_index_page_and_root_read_back() {
 #[test]
 fn test_history_index_page_takes_an_entry_up_to_the_exact_limit() {
     let next = [listed(2, 1)];
-    let entry_len = 1 + write_json(&next[0]).unwrap().len();
+    let one = page_of(&[listed(1, 1)]);
+    let entry_len = page_of(&[listed(1, 1), listed(2, 1)]).len() - one.len();
     let add = |len| {
-        let json = padded(serde_json::json!({"v": 1, "files": [listed(1, 1)]}), len);
+        let json = padded(one.clone(), len);
         let page = IndexPage::read(&json).unwrap();
         let root = IndexRoot::new(vec![stored_name(&json)]).unwrap();
         let index = Index::new(root, vec![page]).unwrap();
@@ -429,6 +601,57 @@ fn test_history_index_adds_a_file_named_twice_only_once() {
         .unwrap();
     assert_eq!(update.pages.len(), 1);
     assert_eq!(update.pages[0].files(), [file]);
+}
+
+/// Entries of one file with other keys are a writer's fault. No key of any of them is lost, also
+/// where one is in a page that stays as it is stored.
+#[test]
+fn test_history_index_lists_the_keys_of_every_entry_of_a_file() {
+    let mut keys = [10, 11, 12].map(key);
+    keys.sort_unstable();
+    let whole = ListedFile::new(key(1), &keys).unwrap();
+    let [low, middle, high] = keys.map(|key_of| ListedFile::new(key(1), [&key_of]).unwrap());
+    let update = Index::with_files(None, [&high, &low, &middle, &high], None);
+    assert_eq!(
+        update.unwrap().unwrap().pages[0].files(),
+        std::slice::from_ref(&whole)
+    );
+
+    let index = with_files(None, std::slice::from_ref(&middle));
+    let index = with_files(Some(&index), &[high.clone(), low]);
+    assert_eq!(index.pages().len(), 1);
+    assert_eq!(index.pages()[0].files(), std::slice::from_ref(&whole));
+    assert_eq!(
+        Index::with_files(Some(&index), [&high], None).unwrap(),
+        None
+    );
+
+    let index = with_files(None, &[middle, listed(2, 15_000), listed(3, 5_000)]);
+    assert_eq!(index.pages().len(), 2);
+    let more = with_files(Some(&index), std::slice::from_ref(&whole));
+    assert_eq!(more.pages()[0], index.pages()[0]);
+    assert_eq!(unite(more.files())[0], whole);
+    for key_of in &keys {
+        assert_eq!(more.files_of(key_of).count(), 1);
+    }
+    let again = Index::with_files(Some(&more), [&whole], None);
+    assert_eq!(again.unwrap(), None);
+}
+
+/// Keys that fit no more into the entry of a full page go into the next one.
+#[test]
+fn test_history_index_page_without_room_for_more_keys_stays_as_it_is() {
+    let many: Vec<_> = (0..16_500).map(key).collect();
+    let (some, rest) = many.split_at(16_000);
+    let some = ListedFile::new(key(1), some).unwrap();
+    let other = ListedFile::new(key(2), &[key(1)]).unwrap();
+    let index = with_files(None, &[some, other]);
+    assert_eq!(index.pages().len(), 1);
+    let more: Vec<_> = rest.iter().chain(&many[..1]).copied().collect();
+    let more = ListedFile::new(key(1), &more).unwrap();
+    let joined = with_files(Some(&index), &[more]);
+    assert_eq!(joined.pages()[0], index.pages()[0]);
+    assert_eq!(joined.pages()[1].files()[0].keys().len(), rest.len());
 }
 
 #[test]
@@ -523,18 +746,11 @@ fn test_history_index_refuses_a_broken_page() {
 /// An update whose root has no room for its pages is refused before any page is stored.
 #[test]
 fn test_history_index_refuses_a_file_its_root_has_no_room_for() {
-    let page = padded(
-        serde_json::json!({"v": 1, "files": [listed(1, 1)]}),
-        MAX_JSON_LEN,
-    );
+    let page = padded(page_of(&[listed(1, 1)]), MAX_JSON_LEN);
     let page = IndexPage::read(&page).unwrap();
     // The file needs a second page, whose name takes 46 bytes more in the root.
     let add = |root_len, lost_before| {
-        let root = padded(
-            serde_json::json!({"v": 1, "pages": [b64(&key(1))]}),
-            root_len,
-        );
-        let root = IndexRoot::read(&root).unwrap();
+        let root = IndexRoot::read(&padded(root_of_one(), root_len)).unwrap();
         let index = Index::new(root, vec![page.clone()]).unwrap();
         Index::with_files(Some(&index), &[listed(2, 1)], lost_before)
     };
@@ -548,10 +764,7 @@ fn test_history_index_refuses_a_file_its_root_has_no_room_for() {
 
 #[test]
 fn test_history_root_takes_up_to_the_exact_limit() {
-    let root = |len| {
-        let json = padded(serde_json::json!({"v": 1, "pages": [b64(&key(1))]}), len);
-        IndexRoot::read(&json).unwrap()
-    };
+    let root = |len| IndexRoot::read(&padded(root_of_one(), len)).unwrap();
     assert_eq!(root(MAX_JSON_LEN).to_json().unwrap().len(), MAX_JSON_LEN);
     assert!(root(MAX_JSON_LEN + 1).to_json().is_err());
 }

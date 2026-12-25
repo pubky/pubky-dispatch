@@ -572,6 +572,32 @@ async fn test_history_names_no_index_without_deletes_after_a_stop() {
     assert!(first.value_sealed.looks_like_delete());
 }
 
+/// A restore in place takes the records back and not the note of a move that stopped, so the next
+/// run lists the file that one wrote.
+#[tokio::test]
+async fn test_history_moves_on_after_a_restore_in_place() {
+    let (s, mut phone) = with_finished_records().await;
+    let file = put_file(&s, &phone, &[("z", &["1"])]);
+    let root = put_index(&s, &phone, &[file]);
+    name_root(&mut phone, root).await;
+    background(&s, &mut phone).await;
+    let backup = phone.backup().await.unwrap();
+    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+    let (stopped, _) = run_until(&s, &mut phone, &mut run, Stop::Answers(0)).await;
+    assert!(stopped);
+    drop(run);
+    drop(phone);
+    let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &backup).await;
+    let mut phone = restored.unwrap();
+    phone.receive(None).await.unwrap();
+    for _ in 0..2 {
+        move_all(&s, &mut phone).await;
+    }
+    assert_eq!(found_in_files(&s, "after").await.len(), 8);
+    assert_no_left_overs(&s, 3);
+    assert_settled(&phone, "restored").await;
+}
+
 /// A record whose value a file wouldn't give back byte for byte stays at the Dispatch, and the
 /// others move without it.
 #[tokio::test]
@@ -592,6 +618,32 @@ async fn test_history_leaves_a_value_that_a_file_would_change() {
     assert_eq!(left.iter().filter(|live| **live).count(), 2);
     assert_no_left_overs(&s, 2);
     assert_settled(&phone, "spaced").await;
+}
+
+/// A record nested too deep for a file stays at the Dispatch and cuts no file short: the ones
+/// written after it still move four to a file.
+#[tokio::test]
+async fn test_history_leaves_a_value_nested_too_deep_for_a_file() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let deep = |natural: &str| {
+        let nested = format!("{}{}", "[".repeat(124), "]".repeat(124));
+        format!(r#"{{"items":["{natural}"],"nested":{nested}}}"#).into_bytes()
+    };
+    for (at, natural) in RECORDS.into_iter().enumerate() {
+        let content = if at == 1 { deep(natural) } else { big(natural) };
+        put_value(&s, &mut phone, natural, &content).await;
+    }
+    s.w.clock.advance_ms(MOVE_AFTER);
+    phone.receive(None).await.unwrap();
+    for _ in 0..3 {
+        move_all(&s, &mut phone).await;
+    }
+    assert!(live_at_dispatch(&s, &phone, RECORDS[1]));
+    let left = RECORDS.map(|natural| live_at_dispatch(&s, &phone, natural));
+    assert_eq!(left.iter().filter(|live| **live).count(), RECORDS.len() - 8);
+    assert_no_left_overs(&s, 2);
+    assert_settled(&phone, "deep").await;
 }
 
 /// A note that names anything but a root or a page of this history is damaged, and nothing is

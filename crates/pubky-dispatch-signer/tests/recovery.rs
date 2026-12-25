@@ -710,7 +710,7 @@ async fn test_provider_loss_refused_during_a_hand_over() {
         [9; 32],
     );
     world.approve(&mut old, &app).await;
-    old.hand_over_to(app.keys.app_id_bytes(), confirmed())
+    old.hand_over_to(&asks(&app.keys), confirmed())
         .await
         .unwrap();
     drop(old);
