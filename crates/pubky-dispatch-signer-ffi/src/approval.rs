@@ -149,6 +149,11 @@ pub struct AppReviewView {
     pub renews: bool,
     /// The paths currently declined, in the order they were given (Dispatch spec 3.4).
     pub declined: Vec<String>,
+    /// The app request itself when it asks for a hand-over, as the identity's new signer
+    /// (Dispatch spec 12.8, Dispatch wire 3.9), and none for any other app's.
+    /// [`crate::Signer::hand_over_to`] takes it once the app is current, on the user's
+    /// confirmation of the hand-over, which is no part of the app's approval.
+    pub hand_over_request: Option<SignedDocView>,
 }
 
 impl fmt::Debug for AppReviewView {
@@ -174,6 +179,7 @@ impl From<&AppReview> for AppReviewView {
                 .collect(),
             renews: review.renews,
             declined: review.declined().to_vec(),
+            hand_over_request: review.hand_over_request().cloned().map(SignedDocView::from),
         }
     }
 }
@@ -510,6 +516,7 @@ mod tests {
             grant_paths: vec![grant.clone()],
             renews: false,
             declined: vec![secret_marker.into()],
+            hand_over_request: None,
         };
         let approved = ApprovedRequestView {
             request: vec![1; 32],

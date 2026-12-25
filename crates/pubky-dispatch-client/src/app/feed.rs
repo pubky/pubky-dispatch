@@ -110,7 +110,7 @@ use super::state::{
     HeldEntry, KeptEntry, PROTOCOL_PREFIX, ParkedEntry, ParkedRound, PendingEffect, Processed,
     RetryEntry, Tx, encode, key,
 };
-use super::{App, AppError, AppState, PROCESSED_RETENTION_MS};
+use super::{App, AppError, AppState, PROCESSED_RETENTION_MS, WaitingCalls};
 use crate::client::Batch;
 use crate::client::answers::{ChainItem, EntryItem, FeedItem, FeedPage, FeedQuery};
 use crate::error::ClientError;
@@ -168,9 +168,14 @@ pub struct ReceiveReport {
     /// records to read again beyond [`CLAIM_REREADS_PER_READ`](super::CLAIM_REREADS_PER_READ)
     /// or [`RECORD_REREADS_PER_READ`](super::RECORD_REREADS_PER_READ), or any of these left
     /// once the time budget was spent ([`super::AppConfig::call_budget_ms`]). So does a read
-    /// that asked for no new page ([`ReceiveReport::page_kept`]). Entries stored
-    /// locally that a read didn't retry don't set it: they are retried at the next read
-    /// whenever it comes. The host calls [`App::receive`] again without waiting.
+    /// that asked for no new page ([`ReceiveReport::page_kept`]), and one that left anything
+    /// because a call waited ([`App::receive_until_called`]). Entries stored locally that a
+    /// read didn't retry otherwise don't set it: they are retried at the next read whenever it
+    /// comes. The host reads again without waiting.
+    ///
+    /// While it is set, messages may still wait at the Dispatch that no read has shown yet. A
+    /// protocol that mustn't act before it knows them all waits for a read that sets neither
+    /// this nor `stopped`.
     pub more: bool,
     /// What the cursor the service holds said beside the furthest position the app
     /// committed or sent, the worst of the read's pages (Dispatch spec 8.3); `None` when the
@@ -353,11 +358,12 @@ struct Read {
 enum PageEnd {
     /// Processed to its end; whether the feed has more.
     Read { more: bool },
-    /// Processed through the `missed` item at this `seq`, which owes a listing of the
-    /// collections, made before any later item is processed (Dispatch wire 7.4.4).
+    /// Processed through the `missed` item at this `seq`, or up to the page's first item
+    /// after a gap: a listing of the collections is owed, made before any later item is
+    /// processed (Dispatch wire 7.4.4).
     ListFirst(u64),
     /// Processed through the item at this `seq`, and stopped there on the call's time
-    /// budget: the next read goes on after it.
+    /// budget, or for a call that waits: the next read goes on after it.
     Budget(u64),
 }
 
@@ -426,13 +432,13 @@ impl App {
     /// two items, never inside a batch's items; the next read goes on from where it got
     /// (`feed_at`). The time budget ([`super::AppConfig::call_budget_ms`], 20 s by default)
     /// bounds the steps that loop: the kept batches, the listing, the stored entries, the
-    /// feed and the rereads. Once it is spent each of them starts no further unit after its
-    /// first, a kept batch, a listing page, a stored entry, a page or a reread, which it
-    /// makes whatever the time with the requests that unit needs (a kept batch's time
-    /// sample, its send again after `409 stale_generation`, and its attempts' checks, the
-    /// claim reads and, for a proof of another state, the `failed` write; a stored entry's
-    /// own requests, as a feed item's), so no step waits for ever behind a slow one. It doesn't
-    /// bound the whole read:
+    /// deletions and the records to put back, the feed and the rereads. Once it is spent each
+    /// of them starts no further unit after its first, a kept batch, a listing page, a stored
+    /// entry, a deletion, a record, a page or a reread, which it makes whatever the time with
+    /// the requests that unit needs (a kept batch's time sample, its send again after
+    /// `409 stale_generation`, and its attempts' checks, the claim reads and, for a proof of
+    /// another state, the `failed` write; a stored entry's own requests, as a feed item's), so
+    /// no step waits for ever behind a slow one. It doesn't bound the whole read:
     /// - an item processed after it still makes its own requests, such as its effect's batch;
     /// - the read's other steps take no budget and make their requests whatever the time,
     ///   among them the admission lists' refresh, the kept effect, the owed record
@@ -473,14 +479,19 @@ impl App {
     /// restored; a failed call or commit, after which nothing past the last commit counts
     /// and the next read resumes from the store.
     pub async fn receive(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
-        let mut report = self.read_feed(wait).await?;
+        let mut report = self.read_feed(wait, None).await?;
         report.more |= report.page_kept;
         Ok(report)
     }
 
     /// [`App::receive`], which may leave `more` unset for a page kept
-    /// ([`ReceiveReport::page_kept`]).
-    pub(super) async fn read_feed(&mut self, wait: Option<u32>) -> Result<ReceiveReport, AppError> {
+    /// ([`ReceiveReport::page_kept`]). It ends early while one of `calls` waits
+    /// ([`App::receive_until_called`]).
+    pub(super) async fn read_feed(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
             let last_read = self.last_collection_read.take();
             self.ready_local().await?;
@@ -489,7 +500,8 @@ impl App {
             // Local age selection runs even when an alarm forbids intake or callbacks.
             self.bound_unverified().await?;
             self.reopen_failures = 0;
-            let budget = self.begin_budget();
+            let mut budget = self.begin_budget();
+            budget.calls = calls.cloned();
             let mut admission_declined = BTreeSet::new();
             let result = self
                 .receive_once(wait, &budget, &mut admission_declined)
@@ -958,7 +970,12 @@ impl App {
                             waits_told = true;
                         }
                         match listing {
-                            Listing::Listed => listed = true,
+                            Listing::Listed => {
+                                listed = true;
+                                // Nothing of the page came before it: it covers a gap ahead
+                                // the page shows when it is read again.
+                                self.listed_before_items = self.listed_every && through <= after;
+                            }
                             Listing::Unfinished => {
                                 self.feed_goes_on(after.max(through), blocked).await?;
                                 report.more = true;
@@ -1091,6 +1108,9 @@ impl App {
         if !report.more && !report.page_kept && !unfinished && !self.read_short {
             self.list_step_after_read().await?;
         }
+        // Also for what a spent time budget leaves unsaid, such as the entries stored locally:
+        // the host reads on once the calls that waited are done.
+        report.more |= budget.gave_way();
         Ok(report)
     }
 
@@ -1140,20 +1160,15 @@ impl App {
         budget: Option<&super::CallBudget>,
         admission_declined: &mut BTreeSet<u64>,
     ) -> Result<Option<PageEnd>, AppError> {
-        let now = self.now();
         let multi = self.state.device.multi_device;
         let Some(chain) = self.state.chain.as_mut() else {
             return Err(Refusal::NotNow("the app isn't registered".into()).into());
         };
-        let restore_at_read = chain.restore;
-        let checked = match chain.feed_page(page, now, multi) {
+        let checked = match chain.feed_page(page, after, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),
         };
-        if restore_at_read == Some(super::state::RestorePending::Read) {
-            chain.restore = None;
-        }
         // Two signed pages that contradict each other at a `seq` tell two histories: a
         // rollback or fork. Nothing of the page is kept but its service time, as of every
         // verified answer: the cursor and the observation stay as they were, the chain view
@@ -1167,13 +1182,6 @@ impl App {
                     ),
                 })
                 .await);
-        }
-        let history_gap = checked.gap.map(|(verified_seq, _)| verified_seq);
-        if let Some((verified_seq, checkpoint_seq)) = checked.gap {
-            self.events.push(AppEvent::ContinuityUnverified {
-                verified_seq,
-                checkpoint_seq,
-            });
         }
         let start = after;
         if page.scanned_through < start || (page.more && page.scanned_through == start) {
@@ -1191,28 +1199,28 @@ impl App {
         }
         // Continuity unverified starts reconcile mode anew: every protocol reconciles again,
         // whichever ended the mode before (Dispatch spec 12.4 step 2.4).
-        if history_gap.is_some() {
+        if let Some((verified_seq, checkpoint_seq)) = checked.gap {
             read.tx.delete(key::RECONCILED)?;
+            read.tx.report(AppEvent::ContinuityUnverified {
+                verified_seq,
+                checkpoint_seq,
+            });
         }
         // Items behind a checkpoint never come: a listing is owed, made before any item of
-        // the page. Only an app that has moved no cursor since a restore or a registration
-        // can count one this read made before any item, begun at the checkpoint or later: it
-        // holds no record from before that listing, where another may hold one whose delete
-        // never comes. The deny list's history has a gap, which the protocol is told after
-        // the listing, with the list read for it, before anything of the page too (Dispatch
-        // spec 8.3, 12.4).
+        // the page. One this read made before any item counts, if none of its pages is from
+        // before the checkpoint and the app held no record as it began: the delete of one it
+        // held may never come. One that read no page of records covers nothing. The deny
+        // list's history has a gap, which the protocol is told after the listing, with the
+        // list read for it, before anything of the page too (Dispatch spec 8.3, 12.4).
         let relist = checked.gap.is_some_and(|(_, checkpoint_seq)| {
             let checkpoint = self.feed_order(self.state.cursor.generation, checkpoint_seq);
-            restore_at_read.is_none()
-                || !self.listed_before_items
+            !self.listed_before_items
                 || self
                     .listed_since
-                    .is_some_and(|(g, seq)| self.feed_order(g, seq) < checkpoint)
+                    .is_none_or(|(g, seq)| self.feed_order(g, seq) < checkpoint)
         });
-        if let Some(verified_seq) = history_gap
-            && self
-                .note_chain_gap(verified_seq, relist, &mut read.tx)
-                .await?
+        if let Some(gap) = checked.gap
+            && self.note_chain_gap(gap, relist, &mut read.tx).await?
         {
             self.end_page(read).await?;
             self.note_listing_due().await?;
@@ -1227,6 +1235,14 @@ impl App {
             self.note_freeze(freeze).await?;
             return Ok(None);
         }
+        // The listing comes before anything the page hands over, a gap ahead of the cursor
+        // included: the page is read again after it.
+        if relist {
+            *blocked = read.blocked;
+            self.end_page(read).await?;
+            self.note_listing_due().await?;
+            return Ok(Some(PageEnd::ListFirst(start)));
+        }
         // The cursor the service holds, before anything of the page is processed, and not
         // a frozen service's (Dispatch spec 8.3, 12.4).
         let compared = self.compare_held_cursor(page.cursor).await?;
@@ -1235,7 +1251,7 @@ impl App {
             self.note_put_backs_passed(page.cursor).await?;
         }
         let mut stopped = None;
-        let mut list_through = relist.then_some(start);
+        let mut list_through = None;
         if let Some(check) = compared.restore {
             // Kept before any item of the page is handled: a move an item's effect sends
             // follows the report, so it takes nothing from the verdict (Dispatch spec 12.4
@@ -1255,7 +1271,7 @@ impl App {
             // protocol is handed it, and a listing is owed, made before any item of the
             // page, unless this read made one before any item, as after a restore (Dispatch
             // spec 8.3 "Ahead", 12.4 condition 4).
-            let listed = self.listed_before_items || relist;
+            let listed = self.listed_before_items;
             self.hand_held_gap(held, position, page.server_time_ms, !listed, &mut read)
                 .await?;
             if !listed {
@@ -1298,7 +1314,7 @@ impl App {
             if seq <= start {
                 continue;
             }
-            if relist || (list_through.is_some() && !matches!(item, FeedItem::Missed { .. })) {
+            if list_through.is_some() && !matches!(item, FeedItem::Missed { .. }) {
                 break;
             }
             // Past the call's time budget the read stops between two items, once it has
@@ -1584,9 +1600,6 @@ impl App {
         let epoch_rose = read.epoch_rose;
         *blocked = read.blocked;
         self.end_page(read).await?;
-        if relist {
-            self.note_listing_due().await?;
-        }
         if self.state.pause.is_some() {
             return Ok(None);
         }
@@ -3903,18 +3916,32 @@ impl App {
     /// the items the Dispatch dropped never come (Dispatch spec 8.3). With `list`, every
     /// protocol is owed a listing of its collections, for the record writes among them. It is
     /// owed outside the feed, so it comes before anything else handed and takes no protocol
-    /// back to a position before it. The deny list changes among them are a gap in that
+    /// back to a position before it. A page from before the checkpoint at `checkpoint_seq`
+    /// counts for nothing in it: it may lack those writes too. The deny list changes among them are a gap in that
     /// list's history, after what the protocols were told: a page a read stopped in can have
     /// verified more. Whether that gap was noted now ([`App::note_deny_gap`]).
     pub(crate) async fn note_chain_gap(
         &self,
-        verified_seq: u64,
+        (verified_seq, checkpoint_seq): (u64, u64),
         list: bool,
         tx: &mut Tx,
     ) -> Result<bool, AppError> {
         if list {
+            let checkpoint = FeedPosition {
+                generation: self.state.cursor.generation,
+                seq: checkpoint_seq,
+            };
+            let owed = super::records::list_due_in(&self.reader(), tx).await?;
+            let upload = match owed.upload {
+                Some(earlier) => self.latest_upload(checkpoint, earlier)?,
+                None => checkpoint,
+            };
             let names = self.protocols.names();
-            super::records::owe_listing_again(&self.reader(), tx, &names).await?;
+            let due = super::records::ListDue {
+                to: names.into_iter().map(|name| (name, None)).collect(),
+                upload: Some(upload),
+            };
+            super::records::put_list_due(tx, &due)?;
         }
         let seq = verified_seq.min(self.furthest_told());
         self.note_deny_gap(self.state.cursor.generation, seq, tx)

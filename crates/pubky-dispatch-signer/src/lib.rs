@@ -13,6 +13,8 @@
 //! - [`key`]: the identity key interface. The host keeps the 32-byte secret in the device's
 //!   secure storage behind a [`SecretVault`], and the crate does every signature and
 //!   derivation itself, only over inputs it builds (Dispatch wire 2.1).
+//! - [`handover_key`]: the one-time key a new signer asks for a hand-over with, which the host
+//!   keeps on the device behind a [`HandoverKeyVault`] (Dispatch wire 3.12).
 //! - [`protocol`]: the protocols on the Dispatch the host registers, which tell the signer
 //!   their scopes, the Dispatch permissions those need and which have Shared Data Keys
 //!   (Dispatch spec 1). The signer knows no protocol of its own.
@@ -30,6 +32,7 @@
 
 pub mod alert;
 pub mod error;
+pub mod handover_key;
 pub mod homeserver;
 pub mod key;
 pub mod protocol;
@@ -41,6 +44,7 @@ pub use alert::{Alert, AlertOccurrence, RenewalSkip, Source};
 pub use error::{
     KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError, SignerRecord, SizedBody,
 };
+pub use handover_key::{HandoverKeyVault, new_handover_key};
 pub use homeserver::Homeserver;
 pub use key::{
     AddOutcome, ExportReason, IdentityKeyring, IdentitySecret, KeyError, SecretVault, VaultError,

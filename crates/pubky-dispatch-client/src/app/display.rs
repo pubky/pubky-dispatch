@@ -204,7 +204,7 @@ impl App {
         let mut report = PeekReport {
             items: Vec::new(),
             chain_verified: chain
-                .feed_page(&page, self.now(), self.state.device.multi_device)
+                .feed_page(&page, read.after, self.state.device.multi_device)
                 .is_ok(),
             more: page.more,
         };

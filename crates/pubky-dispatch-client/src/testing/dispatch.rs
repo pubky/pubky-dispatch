@@ -434,6 +434,9 @@ pub(crate) struct Inner {
     /// `None`: a lower bound gives pages of items the reader isn't shown, with `more`
     /// (Dispatch wire 7.4.4).
     pub(crate) max_page_scan: Option<usize>,
+    /// The positions a feed page covers at most, 1,000 as at the service, dropped ones
+    /// included (Dispatch wire 7.4.4).
+    pub(crate) positions_per_page: u64,
     /// The bodies of the requests an `Unreachable` fault failed.
     pub(crate) unreached: Vec<Vec<u8>>,
     /// The peer copies of other identities' `identity.json` (Dispatch wire 7.4.5).
@@ -572,6 +575,7 @@ impl Inner {
             feed_limit: None,
             max_page_bytes: MAX_PAGE_BYTES,
             max_page_scan: None,
+            positions_per_page: 1_000,
             unreached: Vec::new(),
             peers: HashMap::new(),
             appended: HashMap::new(),
@@ -3018,7 +3022,11 @@ impl Inner {
             groups.clear();
             truncated = after < self.seq;
         }
+        let window = after.saturating_add(self.positions_per_page);
         for (scanned, group) in groups.into_iter().enumerate() {
+            if group.first().is_some_and(|item| item.seq() > window) {
+                break;
+            }
             if items.len() >= limit || self.max_page_scan.is_some_and(|max| scanned >= max) {
                 truncated = true;
                 break;
@@ -3041,7 +3049,8 @@ impl Inner {
             items.extend(shown);
         }
         if !truncated && limit > 0 {
-            last = last.max(self.seq);
+            last = last.max(self.seq.min(window));
+            truncated = last < self.seq;
         }
         // The `seq` of the reader's own cursor, 0 before its first move, as the service
         // reports it (Dispatch spec 8.3, wire 7.4.4).
