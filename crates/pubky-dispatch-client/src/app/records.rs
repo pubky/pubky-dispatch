@@ -592,6 +592,11 @@ pub struct SharedRecord {
     /// a record over a write it can't trust sees the pause here; it lasts until a write the app
     /// takes replaces it.
     pub not_taken: bool,
+    /// The write that [`Self::not_taken`] tells of may have deleted the record, one that belongs
+    /// to a history: it is a delete, or has the size of one and is sealed under a key the app
+    /// doesn't hold yet, and the certificate the app judged it with grants it (Dispatch spec
+    /// 8.2).
+    pub may_be_deleted: bool,
     /// The Dispatch holds no such record now, and [`Self::content`] is the app's last copy: the
     /// record belongs to a history ([`super::Protocol::history_of`]), so its delete, or its
     /// absence from an answer that covers what the app has seen of it, leaves the copy until
@@ -1105,6 +1110,7 @@ impl HeldRecord {
     ) -> SharedRecord {
         let (base_version, base_application, _) = self.base_write();
         let deleted = self.kept_over_delete(protocols);
+        let not_taken = !deleted && self.follow.as_ref().is_some_and(|f| !f.named);
         SharedRecord {
             key: *key,
             collection: self.collection.clone(),
@@ -1126,7 +1132,8 @@ impl HeldRecord {
             doubtful: self.doubtful,
             flagged: self.follow.as_ref().is_some_and(|f| f.named)
                 || self.content == RecordContent::Unreadable(Unopened::Refused),
-            not_taken: !deleted && self.follow.as_ref().is_some_and(|f| !f.named),
+            not_taken,
+            may_be_deleted: not_taken && self.followed_delete().is_some(),
             deleted,
             different_write_at_held_version: !self.gone
                 && base_version == self.version
