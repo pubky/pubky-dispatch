@@ -703,6 +703,29 @@ async fn test_history_names_no_index_without_deletes_after_a_stop() {
     assert!(first.value_sealed.looks_like_delete());
 }
 
+/// An app reads the history record anew before it removes a root or a page. While the Dispatch
+/// can't be reached for that, the index it replaced stays, and the next run removes it.
+#[tokio::test]
+async fn test_history_removes_no_index_before_it_reads_the_record_anew() {
+    let (s, mut phone) = with_finished_records().await;
+    let file = put_file(&s, &phone, &[("z", &["1"])]);
+    let root = put_index(&s, &phone, &[file]);
+    name_root(&mut phone, root).await;
+    background(&s, &mut phone).await;
+    s.w.dispatch.fail_next(Fault::Unreachable {
+        path: "/records/".into(),
+        after: 0,
+    });
+    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+    let (_, error) = failed_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
+    assert!(matches!(error, AppError::Transport(_)), "{error}");
+    assert!(!live_at_dispatch(&s, &phone, "r0"));
+    assert_eq!(paths(&s, StoredKind::Root).len(), 2);
+    move_all(&s, &mut phone).await;
+    assert_eq!(found_in_files(&s, "after").await.len(), 8);
+    assert_no_left_overs(&s, 3);
+}
+
 /// A restore in place takes the records back and not the note of a move that stopped, so the next
 /// run lists the file that one wrote. It takes back the history record too, and drops the kept
 /// batch. Where the Dispatch took that one, the run removes nothing of the index it names.
