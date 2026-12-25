@@ -78,6 +78,7 @@ impl SavedAnswers {
                 .is_none_or(|t| t == 0 || t > pubky_dispatch_core::time::MAX_TIME_MS)
             || loss.cursor_time_ms > pubky_dispatch_core::time::MAX_TIME_MS
             || loss.newest_head.is_some()
+            || loss.evidence_sent.is_some()
             || loss.reply_peers.len() > MAX_LOSS_REPLY_PEERS
             || !loss
                 .reply_peers

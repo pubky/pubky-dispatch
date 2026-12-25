@@ -270,7 +270,7 @@ pub(crate) fn publish_at(
 }
 
 /// The transition proof of the first chain item the app wrote at `dispatch`.
-fn first_proof(dispatch: &ScriptedDispatch) -> SignedDoc {
+pub(crate) fn first_proof(dispatch: &ScriptedDispatch) -> SignedDoc {
     dispatch
         .lock()
         .items
@@ -4703,6 +4703,15 @@ async fn restore_owed_lists(layered: bool) {
         app.recovery_info().await.unwrap().unwrap().step,
         crate::app::RecoveryStep::Lists
     );
+    // Past the evidence upload no place in it is left: a backup takes no record with one.
+    let mut loss = app.loss_record().await.unwrap().unwrap();
+    for place in [Some([7; 32]), None] {
+        loss.evidence_sent = place;
+        let mut tx = app.tx().unwrap();
+        tx.put(crate::app::recovery::keys::LOSS, &loss).unwrap();
+        app.commit(tx).await.unwrap();
+        assert_eq!(app.backup().await.is_err(), place.is_some());
+    }
     let backup = if layered {
         app.backup_layered().await.unwrap()
     } else {
@@ -10074,7 +10083,7 @@ pub(super) async fn writes_kept_during_a_freeze_reach_the_next_service() {
 }
 
 #[tokio::test]
-async fn test_loss_upload_over_cap_reports_refusal_after_reload() {
+async fn test_loss_upload_over_cap_arrives_completely() {
     Box::pin(loss_upload_with_records(40)).await;
 }
 
@@ -10168,7 +10177,7 @@ async fn loss_upload_with_records(count: usize) {
     let mut app = load().await.unwrap();
     app.refresh_identity().await.unwrap();
     let first = app.receive_known(None).await;
-    let first_done = app.recovery_info().await.unwrap().unwrap().steps_done;
+    let step = app.recovery_info().await.unwrap().unwrap().step;
     assert_eq!(
         app.shared_evidence().await.unwrap(),
         kept,
@@ -10182,32 +10191,38 @@ async fn loss_upload_with_records(count: usize) {
         kept,
         "reload preserves retained evidence"
     );
-    let sent = router
-        .log()
-        .iter()
-        .filter(|line| line.contains("/recovery/upload"))
-        .count();
+    // Two of these records fill a page, and none goes twice.
+    assert_eq!(upload_requests(&router), count.div_ceil(2));
+    let mut arrived = std::collections::BTreeSet::new();
+    for (body, _) in next.uploads() {
+        assert!(body.to_string().len() <= 1 << 20);
+        assert!(body["lost_identity"].is_object());
+        for record in body["records"].as_array().unwrap() {
+            assert!(arrived.insert(record["op"].to_string()));
+        }
+    }
+    assert_eq!(arrived.len(), count);
+    assert_eq!(next.lock().shared.records.len(), count);
+    assert!(next.lock().shared.divergent.is_empty());
+    assert!(step > crate::app::RecoveryStep::Upload, "{first:?}");
+    let told = |wanted: fn(&AppEvent) -> bool| {
+        let events = &first.as_ref().unwrap().events;
+        events.iter().filter(|event| wanted(event)).count()
+    };
     assert_eq!(
-        sent,
-        usize::from(!too_large),
-        "a local cap refusal sends nothing"
+        told(|event| matches!(event, AppEvent::EvidenceUploaded { .. })),
+        count.div_ceil(2)
     );
     assert_eq!(
-        next.lock().shared.records.len(),
-        if too_large { 0 } else { count }
+        told(|event| matches!(event, AppEvent::EvidenceRefused { .. })),
+        0
     );
-    assert!(
-        first_done,
-        "an upload refused for good must let recovery continue: {first:?}; retry: {second:?}"
-    );
-    let first = first.unwrap();
-    assert_eq!(
-        has(&first.events, |event| matches!(event,
-            AppEvent::EvidenceRefused { code } if code == "too_large"
-        )),
-        too_large
-    );
-    second.unwrap();
+    // A read takes 16 of the uploaded records again, and the later steps wait for the last.
+    let mut more = second.unwrap().more;
+    for _ in 0..count / crate::app::RECORD_REREADS_PER_READ {
+        more = more && app.receive_known(None).await.unwrap().more;
+    }
+    assert!(!more);
     assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
     assert_eq!(protocol.losses.lock().unwrap().len(), 1);
 }
