@@ -44,7 +44,7 @@ use super::context::LocalView;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::identity::{self, DOC_CACHE_MS};
-use super::lane::{LaneAnswer, LaneRequest};
+use super::lane::{Came, LaneRequest};
 use super::peer::{Asked, IdentityRead, PeerAnswer, PeerAsk, PeerRead, ReadBegan, ReadEnd};
 use super::state::{SourceReads, Tx};
 use super::{App, AppError};
@@ -173,9 +173,23 @@ impl Address {
 
 /// What a counterparty's Dispatch answered to the own `identity.json` ([`App::ask_hand_over`]).
 pub(super) struct HandedOver {
-    pub(super) at: Address,
     own: IdentityDoc,
     result: Result<PeersAnswer, ClientError>,
+}
+
+impl HandedOver {
+    /// Whether the answer shows what that Dispatch holds of the own document: the version, or
+    /// another body at the same one, which is equivocation.
+    pub(super) fn shows_own(&self) -> bool {
+        matches!(
+            self.result,
+            Ok(_)
+                | Err(ClientError::Dispatch {
+                    code: ErrorCode::StaleIdentity,
+                    ..
+                })
+        )
+    }
 }
 
 /// What a read of a counterparty's directory gave ([`App::ask_directory`],
@@ -186,13 +200,6 @@ pub(super) struct DirectoryRead {
     doc: IdentityDoc,
     began_ms: u64,
     result: Result<Directory, ClientError>,
-}
-
-impl DirectoryRead {
-    /// Where it was read.
-    pub(super) fn at(&self) -> Address {
-        Address::of(&self.doc)
-    }
 }
 
 /// `ident/<pubky>/dispatch_read`: when the app last looked up a counterparty's Dispatch copy of its
@@ -1182,7 +1189,7 @@ impl App {
                     Ok(call) => client.finish_directory(call).await,
                     Err(error) => Err(error),
                 };
-                LaneAnswer::Directory(Box::new(DirectoryRead {
+                Came::Directory(Box::new(DirectoryRead {
                     doc,
                     began_ms,
                     result,
@@ -1191,8 +1198,8 @@ impl App {
         )
     }
 
-    /// Take a directory read without the app, at an address that still stands
-    /// ([`App::is_at`]), unless one read later is held. Returns the directory to send by.
+    /// Take a directory read without the app, unless one read later is held. Returns the
+    /// directory to send by.
     pub(super) async fn take_directory_read(
         &mut self,
         pubky: &[u8; 32],
@@ -1267,7 +1274,7 @@ impl App {
             let pubky = read.doc.identity();
             if !self.asked_here(load)
                 || self.has_equivocated(&pubky).await?
-                || !self.is_at(&pubky, &read.at()).await?
+                || !self.is_at(&pubky, &Address::of(&read.doc)).await?
             {
                 return Ok(());
             }
@@ -1827,18 +1834,17 @@ impl App {
             asks.start_put_peers(&signed, invite_code).await
         };
         Ok(
-            self.lane_request(at.clone(), false, start, move |started| async move {
+            self.lane_request(at, false, start, move |started| async move {
                 let result = match started {
                     Ok(call) => client.finish_put_peers(call).await,
                     Err(error) => Err(error),
                 };
-                LaneAnswer::HandedOver(Box::new(HandedOver { at, own, result }))
+                Came::HandedOver(Box::new(HandedOver { own, result }))
             }),
         )
     }
 
-    /// Take the answer to a delivery of the own `identity.json`, at an address that still
-    /// stands ([`App::is_at`]).
+    /// Take the answer to a delivery of the own `identity.json`.
     ///
     /// # Errors
     ///
@@ -1880,7 +1886,6 @@ impl App {
             let client = self.peer_client(pubky, doc)?;
             let own = self.state.own_doc.clone();
             let handed = HandedOver {
-                at: Address::of(doc),
                 result: client.put_peers(own.signed(), None).await,
                 own,
             };

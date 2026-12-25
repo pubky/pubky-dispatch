@@ -19,7 +19,7 @@ use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::message::{MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::{Condition, KeyBundlePut, OpKind, RecordVersion};
 use pubky_dispatch_core::records::{
-    CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc, Inbox, seal_bundle_parts,
+    CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc, Inbox, RemovedApp, seal_bundle_parts,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -2412,6 +2412,73 @@ async fn test_send_invite_code_is_kept_when_the_refused_request_carried_none() {
         wallet.outbox_record(&msg_id).await.unwrap().invite_code(),
         Some(code.code.as_str())
     );
+}
+
+/// The protocol judges a message by the own document the app holds when it goes: one that the
+/// own directory, read for the message, brings has the message judged again before it is sent.
+#[tokio::test]
+async fn test_send_message_is_judged_again_by_the_own_document_its_directory_brings() {
+    for changed in [false, true] {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+        let _phone = p.join(&p.alice, "phone", &protocol).await;
+        wallet.receive(None).await.unwrap();
+        let transport = p.alice.dispatch().transport();
+        p.router.add(DISPATCH_ORIGIN, transport.clone());
+        if changed {
+            let removed = RemovedApp {
+                app_id: [9; 16],
+                distrust_from: p.clock.now_ms(),
+            };
+            p.alice.next_doc(|body| body.removed.push(removed)).unwrap();
+        }
+        let held = wallet.own_identity().version();
+        // It doesn't let the message go once the directory was read.
+        let from = transport.requests().len();
+        let asked = transport.clone();
+        *protocol.delivery_check.lock().unwrap() = Some(Arc::new(move |_| {
+            let mut asked = asked.requests().split_off(from).into_iter();
+            Ok(!asked.any(|request| request.path_and_query.contains("/directory")))
+        }));
+        let own = p.alice.identity().public();
+        let notice = OutgoingMessage::new(own, "sample.notice", Map::new());
+        let (msg_id, delivery) = wallet.send(notice).await.unwrap();
+        assert_eq!(wallet.own_identity().version() > held, changed);
+        let went = transport.requests().split_off(from).iter().any(is_append);
+        assert_eq!(went, !changed);
+        assert_eq!(
+            matches!(delivery, Delivery::Queued { .. }),
+            changed,
+            "{delivery:?}"
+        );
+        let left = wallet.outbox_delivery(&msg_id).await.unwrap();
+        assert_eq!(left.is_some_and(|left| left.waits), changed);
+    }
+}
+
+/// A message its protocol holds back is noted to be sent all the same: the protocol is asked in
+/// the turn that would send it, and may let it go by then. If it doesn't, nobody is asked
+/// anything, and the message waits for the next flush.
+#[tokio::test]
+async fn test_send_message_its_protocol_holds_back_is_judged_in_its_turn() {
+    for released in [false, true] {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+        let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
+        *protocol.delivery_check.lock().unwrap() = Some(Arc::new(|_| Ok(false)));
+        wallet.flush_message_apart(&msg_id).await.unwrap();
+        assert_eq!(wallet.messages_to_send(), [msg_id].into());
+        if released {
+            *protocol.delivery_check.lock().unwrap() = None;
+        }
+        let work = wallet.work_due().remove(0);
+        let ask = wallet.peer_step(&work, None).await.unwrap();
+        assert_eq!(ask.is_some(), released);
+        assert_eq!(wallet.messages_to_send().is_empty(), !released);
+        assert!(wallet.work_due().is_empty());
+    }
 }
 
 #[tokio::test]
