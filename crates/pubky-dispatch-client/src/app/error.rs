@@ -206,11 +206,12 @@ pub enum WontDeliver {
 /// [`AppError::Ahead`]): the oldest, which goes first.
 ///
 /// While its resend fails it blocks the batches behind it, since no write overtakes
-/// another. That lasts at most until its answer window ends, [`super::KEPT_BATCH_ANSWER_MS`]
-/// after its first send (`answer_until_ms`): past it no answer tells whether the Dispatch
-/// applied it, so it isn't sent again, and goes, reported with its attempts
-/// ([`super::AppEvent::KeptBatchDropped`]). Until then a host waits, and reads. One never
-/// sent has no window: it goes at its first send that the Dispatch answers.
+/// another, but for those of a history ([`super::HistoryRun`]). That lasts at most until its
+/// answer window ends, [`super::KEPT_BATCH_ANSWER_MS`] after its first send
+/// (`answer_until_ms`): past it no answer tells whether the Dispatch applied it, so it isn't
+/// sent again, and goes, reported with its attempts ([`super::AppEvent::KeptBatchDropped`]).
+/// Until then a host waits, and reads. One never sent has no window: it goes at its first send
+/// that the Dispatch answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeptAhead {

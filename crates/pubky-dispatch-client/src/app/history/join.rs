@@ -13,7 +13,7 @@ use pubky_dispatch_core::sealed::RecordValue;
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::RecordAnswer;
-use super::super::{App, AppError, Refusal};
+use super::super::{App, AppError, OpBatch, Refusal};
 use super::files::{Closed, Opened, READS_AT_ONCE, current, read_all};
 use super::index::pointer;
 use super::lost::find_unlisted;
@@ -166,9 +166,8 @@ impl App {
             self.note_withheld(place, at.asked.as_ref(), None);
             return Ok(Step::Done);
         }
-        // Nothing is asked for or uploaded for a history record that can't be written now.
-        if may_write && !self.may_write_now().await? {
-            return Ok(Step::Done);
+        if may_write && let Some(step) = self.before_writing(place).await? {
+            return Ok(step);
         }
         // This app writes over the history record, so the roots it names count however far the
         // app goes by it: no listing may show them.
@@ -303,17 +302,32 @@ impl App {
         Ok(Step::Task(Work::Write(new)))
     }
 
-    /// Whether the history record could be written now, as far as the app itself knows. It
-    /// couldn't after a provider loss until the app's evidence is uploaded, behind a batch kept
-    /// from an earlier call, or while the app holds back its own writes.
+    /// Whether the app may write at the Dispatch now, as far as it knows itself. It may not after
+    /// a provider loss until its evidence is uploaded, or while it holds back its own writes.
     pub(super) async fn may_write_now(&self) -> Result<bool, AppError> {
-        if self.may_write_own().is_err() || self.kept_ahead().await?.is_some() {
+        if self.may_write_own().is_err() {
             return Ok(false);
         }
         match self.refuse_before_upload().await {
             Err(AppError::Refused(_)) => Ok(false),
             answered => answered.map(|()| true),
         }
+    }
+
+    /// The step to take before anything is asked for or uploaded for the history record of
+    /// `place`, `None` where that record can be written. A batch of this history that the app kept
+    /// from an earlier call goes first, since it may name files that a later step removes. Batches
+    /// about other records don't hold up a history ([`OpBatch::of_history`]).
+    pub(super) async fn before_writing(&mut self, place: &Place) -> Result<Option<Step>, AppError> {
+        if !self.may_write_now().await? {
+            return Ok(Some(Step::Done));
+        }
+        if !self.keys_in_open_batches().await?.contains(&place.key) {
+            return Ok(None);
+        }
+        self.resume_kept_of(&place.key).await?;
+        let waits = self.keys_in_open_batches().await?.contains(&place.key);
+        Ok(Some(if waits { Step::Done } else { Step::Again }))
     }
 
     /// Whether the app has the key of the current data epoch: without it, it can write neither a
@@ -458,16 +472,13 @@ impl App {
             Some(pointer) => pointer.with_index(name),
             None => HistoryPointer::new(name),
         };
-        match self
-            .put_record(&place.target, &value.to_json()?, Vec::new())
-            .await
-        {
-            Ok(_) => {
+        match self.write_pointer(place, &value).await {
+            Ok(()) => {
                 self.keep_root(place, name, root).await?;
                 Ok(Step::Again)
             }
-            // The refused write read the record again already.
             Err(error) if error.code() == Some(ErrorCode::Conflict) => {
+                self.read_record(&place.target).await?;
                 self.changed_since(place, &base).await
             }
             // Such as for a key that a change of the data epoch leaves the app without: a later
@@ -475,5 +486,16 @@ impl App {
             Err(AppError::Refused(Refusal::NotNow(_))) => Ok(Step::Done),
             Err(error) => Err(error),
         }
+    }
+
+    async fn write_pointer(
+        &mut self,
+        place: &Place,
+        value: &HistoryPointer,
+    ) -> Result<(), AppError> {
+        let value = value.to_json()?;
+        let entry = self.record_op(&place.target, Some(&value), Vec::new());
+        let batch = OpBatch::new().of_history().entry(entry.await?);
+        self.submit_batch(batch).await.map(|_| ())
     }
 }

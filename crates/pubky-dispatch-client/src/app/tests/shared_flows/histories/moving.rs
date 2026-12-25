@@ -286,27 +286,6 @@ async fn test_history_leaves_a_record_with_something_open_about_it() {
     }
 }
 
-/// While a write may still be answered, the app asks for nothing and moves nothing. The record it
-/// was of then waits anew.
-#[tokio::test]
-async fn test_history_moves_nothing_behind_an_unanswered_batch() {
-    let (s, mut phone) = Box::pin(with_finished_records()).await;
-    s.w.dispatch.fail_next(Fault::Unanswered {
-        path: "/ops".into(),
-        after: 0,
-    });
-    let written = phone.put_record(&s.target("r0"), &big("r0"), vec![]).await;
-    assert!(written.unwrap_err().kept_batch().is_some());
-    assert!(movable(&s, &phone).await.is_empty());
-    assert_eq!(move_all(&s, &mut phone).await, 0);
-    phone.receive(None).await.unwrap();
-    assert_eq!(movable(&s, &phone).await, RECORDS[1..]);
-    move_all(&s, &mut phone).await;
-    assert!(live_at_dispatch(&s, &phone, "r0"));
-    assert_eq!(moved(&s, &phone, "r0").await, Moved::NotListed);
-    assert!(!live_at_dispatch(&s, &phone, "r1"));
-}
-
 /// An app with the whole scope moves the records of a sub-scope before their history has a record,
 /// also where no certificate names the sub-scope.
 #[tokio::test]

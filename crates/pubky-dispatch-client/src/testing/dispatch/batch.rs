@@ -21,7 +21,7 @@ use pubky_dispatch_core::records::{AppCert, AppRecord, ReceiveKeyRecord, Standin
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::json;
 
-use super::shared::{Before, OpContext, Shared, Written};
+use super::shared::{Before, OpContext, Shared, Written, check_storage};
 use super::{Answer, DispatchApp, Inner, Readers, missing};
 use crate::testing::ScriptError;
 
@@ -254,11 +254,19 @@ impl Inner {
             let writer = cert.as_ref().map_or(Writer::Signer, Writer::App);
             let mut draft = self.draft();
             let mut states = Vec::with_capacity(ops.len());
+            let mut storage = self
+                .record_quota
+                .map(|quota| (quota, self.shared.value_bytes()));
             for (seq, op) in (self.seq + 1..).zip(&ops) {
                 if skip_shape {
                     check_permission(&op.body().kind, writer)?;
                 } else {
                     check_submission(op.body(), writer, now)?;
+                }
+                if let (Some((quota, held)), OpKind::RecordPut(put)) =
+                    (&mut storage, &op.body().kind)
+                {
+                    check_storage(*quota, held, put)?;
                 }
                 states.push(self.apply_op(&mut draft, op, &cx, cert.as_ref(), seq)?);
             }

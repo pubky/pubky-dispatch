@@ -483,6 +483,8 @@ pub(crate) struct Inner {
     pub(crate) delivery_proof: Option<SignedDoc>,
     /// The limits an enrollment announces.
     pub(crate) enroll_limits: pubky_dispatch_core::records::Limits,
+    /// The storage quota; none until [`ScriptedDispatch::fill_storage`] sets it.
+    pub(crate) record_quota: Option<u64>,
     /// The data epoch of the first delivered `identity.json` that listed each app.
     pub(crate) listed_at_epoch: BTreeMap<[u8; 16], u64>,
     /// The identity's service time, the last the Dispatch stamped: a request refused before
@@ -596,6 +598,7 @@ impl Inner {
             shown_listed_certs: BTreeMap::new(),
             delivery_proof: None,
             enroll_limits: pubky_dispatch_core::records::Limits::default(),
+            record_quota: None,
             listed_at_epoch: BTreeMap::new(),
             handover: None,
             held_app_ids: Vec::new(),
@@ -1836,6 +1839,14 @@ impl ScriptedDispatch {
     /// lagging (Dispatch wire 7.4.4). The Dispatch refuses no append for it.
     pub fn set_inbox_quota(&self, quota_bytes: u64) {
         self.lock().enroll_limits.quota_bytes = quota_bytes;
+    }
+
+    /// Set the storage quota (Dispatch wire 9.2 `record_quota_bytes`) to what the values of the
+    /// records take now: a write that makes them larger is `429 quota_exceeded` until deletes
+    /// make room for it (Dispatch wire 9.3).
+    pub fn fill_storage(&self) {
+        let mut inner = self.lock();
+        inner.record_quota = Some(inner.shared.value_bytes().values().sum());
     }
 
     /// Set `uploads_per_app_per_hour` (Dispatch wire 9.2): the recovery uploads the Dispatch

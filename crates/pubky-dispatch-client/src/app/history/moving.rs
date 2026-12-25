@@ -75,6 +75,14 @@ impl FileFill {
     }
 }
 
+/// What keeps records at the Dispatch, whatever they are.
+struct MoveRules {
+    /// The last provider loss.
+    loss: Option<ProviderLoss>,
+    /// The keys of the records that a batch without an answer writes or names in a condition.
+    open: BTreeSet<[u8; 32]>,
+}
+
 /// What a run knows of the records it moves.
 #[derive(Default)]
 pub(super) struct Moving {
@@ -211,9 +219,11 @@ impl App {
         index: Option<&KeptIndex>,
         at: &mut At,
     ) -> Result<Step, AppError> {
-        // While an earlier batch may still be answered, so may one that names a file of the note.
-        if !self.can_seal(place) || !self.may_write_now().await? {
+        if !self.can_seal(place) {
             return Ok(Step::Done);
+        }
+        if let Some(step) = self.before_writing(place).await? {
+            return Ok(step);
         }
         // Where the Homeserver refuses the app the folder, only what a listed file has can go.
         if at.only_reads == Some(true) {
@@ -276,14 +286,14 @@ impl App {
         if !self.may_name_index(place).await? {
             return Ok(Vec::new());
         }
-        let loss = self.loss().await?;
+        let rules = self.move_rules().await?;
         let mut due = Vec::new();
         for record in finished {
             let held = self.shared_record(&record.key).await?;
             let Some(held) = held.filter(|held| held.version == record.version) else {
                 continue;
             };
-            if let Some((of, written_ms)) = self.could_move(loss.as_ref(), &held).await?
+            if let Some((of, written_ms)) = self.could_move(&rules, &held).await?
                 && of.key == place.key
                 && let Some(start_ms) = self.may_move_from(record.since_ms.max(written_ms))
             {
@@ -306,8 +316,8 @@ impl App {
     ///
     /// A history whose records don't fill a file gives only those that a file its index names may
     /// have already, as after a move that was cut off. So does one whose folder the Homeserver
-    /// refused this app. There are none while the app can't write at the Dispatch, or has a batch
-    /// there without an answer. Nothing is asked of anybody.
+    /// refused this app. There are none while the app can't write at the Dispatch, and none that a
+    /// batch without an answer writes or names in a condition. Nothing is asked of anybody.
     ///
     /// # Errors
     ///
@@ -321,14 +331,14 @@ impl App {
         if !self.may_write_now().await? {
             return Ok(Vec::new());
         }
-        let loss = self.loss().await?;
+        let rules = self.move_rules().await?;
         let mut histories = BTreeMap::new();
         for collection in collections {
             for record in self.records_of(collection).await? {
                 if stays.get(&record.key) == Some(&record.version) {
                     continue;
                 }
-                if let Some((place, written_ms)) = self.could_move(loss.as_ref(), &record).await? {
+                if let Some((place, written_ms)) = self.could_move(&rules, &record).await? {
                     let history = histories.entry(place.key);
                     let (_, records) = history.or_insert_with(|| (place, Vec::new()));
                     records.push(Movable { record, written_ms });
@@ -384,6 +394,13 @@ impl App {
         Ok(self.recovery_info().await?.map(|info| info.loss))
     }
 
+    async fn move_rules(&self) -> Result<MoveRules, AppError> {
+        Ok(MoveRules {
+            loss: self.loss().await?,
+            open: self.keys_in_open_batches().await?,
+        })
+    }
+
     /// Whether this app may write the history record of `place`.
     async fn may_name_index(&self, place: &Place) -> Result<bool, AppError> {
         let held = self.shared_record(&place.key).await?;
@@ -397,17 +414,18 @@ impl App {
     /// file has room for it, and the app may delete it.
     async fn could_move(
         &self,
-        loss: Option<&ProviderLoss>,
+        rules: &MoveRules,
         record: &SharedRecord,
     ) -> Result<Option<(Place, u64)>, AppError> {
         let policy = &record.policy;
         let generation = self.state.meta.generation;
         let too_large = &self.state.compared_copies.too_large;
-        let written = last_write(record, loss);
+        let written = last_write(record, rules.loss.as_ref());
         let Some(written_ms) = written.filter(|at| self.may_move_since(*at)) else {
             return Ok(None);
         };
         if !settled(record)
+            || rules.open.contains(&record.key)
             || !policy.allows_write(record.version, true, &self.state.cert)
             || check_record_version(policy, record.version, true, generation).is_err()
             || !fits_a_file(record)
@@ -595,7 +613,7 @@ impl App {
     /// A batch that deletes up to `most` of the due records whose keys are in `keys`, and those
     /// records' keys. Each delete goes over the version whose value is in the file, and no
     /// earlier than the record's time by the service's own clock. A record that changed is due no
-    /// more.
+    /// more, nor one that a batch kept since writes or names.
     async fn deletes(
         &mut self,
         moving: &mut Moving,
@@ -603,7 +621,8 @@ impl App {
         most: usize,
         condition: Option<Condition>,
     ) -> Result<(OpBatch, BTreeSet<[u8; 32]>), AppError> {
-        let mut batch = OpBatch::new().moving_records();
+        let open = self.keys_in_open_batches().await?;
+        let mut batch = OpBatch::new().of_history();
         let mut deleted = BTreeSet::new();
         let mut changed = BTreeSet::new();
         for due in moving.due.iter().flatten() {
@@ -613,7 +632,7 @@ impl App {
             if !keys.contains(&due.key) {
                 continue;
             }
-            if self.still_due(due).await?.is_none() {
+            if open.contains(&due.key) || self.still_due(due).await?.is_none() {
                 changed.insert(due.key);
                 continue;
             }

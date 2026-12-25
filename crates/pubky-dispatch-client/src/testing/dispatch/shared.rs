@@ -964,6 +964,19 @@ impl Shared {
         Ok(ProofState::Deny { denied })
     }
 
+    /// The bytes each record's current value counts against the storage quota (Dispatch wire 9.1).
+    pub(crate) fn value_bytes(&self) -> BTreeMap<[u8; 32], u64> {
+        let ops = self
+            .records
+            .iter()
+            .map(|(key, held)| (key, SignedOp::peek(&held.op)));
+        ops.filter_map(|(key, op)| match &op.ok()?.body().kind {
+            OpKind::RecordPut(put) => Some((*key, value_bytes(put))),
+            _ => None,
+        })
+        .collect()
+    }
+
     /// Whether a record's current write isn't a delete.
     pub(super) fn record_live(&self, key: &[u8; 32]) -> bool {
         self.records
@@ -1004,6 +1017,41 @@ impl Shared {
     pub(super) fn denied(&self, pubky: &[u8; 32]) -> bool {
         self.deny.contains(pubky)
     }
+}
+
+/// The bytes a record write counts against the storage quota: its `ct`, 0 for a delete.
+fn value_bytes(put: &RecordPut) -> u64 {
+    if put.value_sealed.looks_like_delete() {
+        return 0;
+    }
+    u64::try_from(put.value_sealed.ct.len()).unwrap_or(u64::MAX)
+}
+
+/// The storage quota on one write of a batch (Dispatch wire 9.3), whose earlier writes left each
+/// record counting the bytes in `held`.
+pub(super) fn check_storage(
+    quota: u64,
+    held: &mut BTreeMap<[u8; 32], u64>,
+    put: &RecordPut,
+) -> Result<(), Refusal> {
+    use pubky_dispatch_core::ops::{Limits, Quota, check_quota};
+    let new_bytes = value_bytes(put);
+    check_quota(
+        &Quota::Record {
+            // The limit of record keys isn't kept here.
+            live_keys: 0,
+            stored_bytes: held.values().sum(),
+            key_live: false,
+            current_bytes: held.get(&put.key).copied().unwrap_or(0),
+            new_bytes,
+        },
+        &Limits {
+            record_quota_bytes: quota,
+            ..Limits::default()
+        },
+    )?;
+    held.insert(put.key, new_bytes);
+    Ok(())
 }
 
 /// `403 permission_missing`, for a read the caller may not make.

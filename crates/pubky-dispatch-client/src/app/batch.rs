@@ -22,6 +22,8 @@
 //! same bytes, so the service answers it as a retry (Dispatch spec 6.4; Dispatch wire 2.1, 6.4
 //! step 5).
 
+use std::collections::BTreeSet;
+
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::claims::{ClaimEntry, ClaimType, ClaimView, EntryKind};
 use pubky_dispatch_core::enc::{b64, serde_b64_vec};
@@ -127,12 +129,30 @@ pub const KEPT_RESENDS_PER_WRITE: usize = 1;
 /// The next creation number of a kept batch ([`PendingBatch::queued_n`]).
 pub(super) const KEPT_NEXT: &str = "keptn";
 
-/// The order kept batches go in, so no write overtakes an earlier one: the order the calls
-/// kept them in, by their creation number ([`PendingBatch::queued_n`]), whether or not they
-/// were sent before. A batch's creation number never changes, so its place holds through a
-/// first send, a signing again and a provider change.
+/// The order kept batches go in, so no write overtakes an earlier one, but for a history's own
+/// ([`OpBatch::of_history`]): the order the calls kept them in, by their creation number
+/// ([`PendingBatch::queued_n`]), whether or not they were sent before. A batch's creation number
+/// never changes, so its place holds through a first send, a signing again and a provider change.
 fn kept_order((id, pending): &([u8; 16], PendingBatch)) -> (u64, [u8; 16]) {
     (pending.queued_n, *id)
+}
+
+/// The keys of the records that the batch `body` writes or names in a condition.
+fn record_keys(body: &[u8]) -> Result<BTreeSet<[u8; 32]>, AppError> {
+    let mut keys = BTreeSet::new();
+    for op in Batch::from_body(body.to_vec())?.ops() {
+        if let OpKind::RecordPut(put) = &op.body().kind {
+            keys.insert(put.key);
+        }
+        for condition in &op.body().conditions {
+            if let Condition::RecordCurrent { key, .. } | Condition::RecordVersion { key, .. } =
+                condition
+            {
+                keys.insert(*key);
+            }
+        }
+    }
+    Ok(keys)
 }
 
 /// `opq/<batch_id>`: a kept batch, under the batch ID it was first kept under, whatever ID
@@ -173,8 +193,8 @@ pub struct OpBatch {
     queued: Vec<SignedMessage>,
     protocol: Option<String>,
     kept_id_key: Option<KeptIdKey>,
-    /// See [`OpBatch::moving_records`].
-    moves_records: bool,
+    /// See [`OpBatch::of_history`].
+    of_history: bool,
 }
 
 #[derive(Clone)]
@@ -228,10 +248,12 @@ impl OpBatch {
         self
     }
 
-    /// The batch deletes records whose values are in a history file, which nothing else may
-    /// (Dispatch spec 10.3, 10.4).
-    pub(super) fn moving_records(mut self) -> Self {
-        self.moves_records = true;
+    /// The batch writes a history record, or deletes records whose values are in a history file,
+    /// which nothing else may (Dispatch spec 10.3, 10.4). It goes ahead of the batches kept from
+    /// earlier calls: those may wait for the very room it makes. So none of them may write one of
+    /// its records, or name one in a condition ([`App::keys_in_open_batches`]).
+    pub(super) fn of_history(mut self) -> Self {
+        self.of_history = true;
         self
     }
 
@@ -497,6 +519,8 @@ impl App {
         // one is kept behind them, so the call sends at most two batches.
         let resent = if again {
             Ok(self.kept_ahead().await?.is_some())
+        } else if batch.of_history {
+            Ok(false)
         } else {
             self.resume_kept(KEPT_RESENDS_PER_WRITE, None).await
         };
@@ -700,7 +724,7 @@ impl App {
                 pubky_dispatch_core::ops::check_permanent(put, self.state.meta.generation)
                     .map_err(|refused| Refusal::Usage(refused.reason))?;
                 if put.value_sealed.looks_like_delete()
-                    && !batch.moves_records
+                    && !batch.of_history
                     && let Some(collection) = self.collection_of(put)
                 {
                     self.protocols.check_delete(&collection)?;
@@ -1048,14 +1072,37 @@ impl App {
         if self.refuse_before_upload().await.is_err() {
             return Ok(false);
         }
-        let kept = self.kept_in_order().await?;
-        let mut left = kept.len() > limit;
-        for (index, (id, pending)) in kept.into_iter().take(limit).enumerate() {
+        let mut kept = self.kept_in_order().await?;
+        let more = kept.len() > limit;
+        kept.truncate(limit);
+        Ok(self.resume_these(kept, budget).await? || more)
+    }
+
+    /// Send the kept batches that write the record at `key`, or name it in a condition, again,
+    /// ahead of the others, and commit their answers. For a history record, which only batches of
+    /// [`OpBatch::of_history`] name.
+    pub(super) async fn resume_kept_of(&mut self, key: &[u8; 32]) -> Result<(), AppError> {
+        let mut of_record = Vec::new();
+        for (id, pending) in self.kept_in_order().await? {
+            if record_keys(&pending.body)?.contains(key) {
+                of_record.push((id, pending));
+            }
+        }
+        self.resume_these(of_record, None).await.map(|_| ())
+    }
+
+    /// Send the batches of `kept` again, in this order, and commit their answers: returns whether
+    /// the call's time budget left some of them.
+    async fn resume_these(
+        &mut self,
+        kept: Vec<([u8; 16], PendingBatch)>,
+        budget: Option<&super::CallBudget>,
+    ) -> Result<bool, AppError> {
+        for (index, (id, pending)) in kept.into_iter().enumerate() {
             // Past the call's time budget no further batch is sent: those left go at the
             // next call, in the same order.
             if index > 0 && budget.is_some_and(|budget| self.spent(budget)) {
-                left = true;
-                break;
+                return Ok(true);
             }
             let batch = self.without_stale_cursor(Batch::from_body(pending.body.clone())?)?;
             // Never sent, as its record shows: no answer of it can be ambiguous, so it has
@@ -1132,7 +1179,7 @@ impl App {
                 return Err(error);
             }
         }
-        Ok(left)
+        Ok(false)
     }
 
     /// The own attempts of a batch sent again, or of a received message's effect: their
@@ -1842,6 +1889,19 @@ impl App {
                     .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))
             })
             .collect()
+    }
+
+    /// The keys of the records that a batch without an answer writes or names in a condition: one
+    /// kept from an earlier call, or a received message's effect.
+    pub(super) async fn keys_in_open_batches(&self) -> Result<BTreeSet<[u8; 32]>, AppError> {
+        let mut keys = BTreeSet::new();
+        for (_, pending) in self.kept_batches().await? {
+            keys.extend(record_keys(&pending.body)?);
+        }
+        if let Some(effect) = &self.state.pending_effect {
+            keys.extend(record_keys(&effect.body)?);
+        }
+        Ok(keys)
     }
 
     /// [`App::kept_batches`] in the order they go in ([`kept_order`]).

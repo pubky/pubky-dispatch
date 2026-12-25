@@ -489,40 +489,30 @@ async fn test_history_names_no_root_that_another_app_removed_meanwhile() {
     }
 }
 
-/// While the history record can't be written, the app reads and writes nothing for it: until its
-/// evidence is uploaded after the loss, and behind a batch kept from an earlier call.
+/// Until the app's evidence is uploaded after the loss, it can't write the history record, so it
+/// reads and writes nothing for it.
 #[tokio::test]
 async fn test_history_join_waits_until_the_record_can_be_written() {
-    for uploaded in [false, true] {
-        let s = with_history();
-        let mut phone = joined(&s, "phone").await;
-        let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
-        for file in &files {
-            put_index(&s, &phone, std::slice::from_ref(file));
-        }
-        lose_service(&s, 1);
-        phone.refresh_identity().await.unwrap();
-        if uploaded {
-            phone.receive(None).await.unwrap();
-        }
-        let path = if uploaded { "ops" } else { "recovery/upload" }.into();
-        s.w.dispatch
-            .fail_next(Fault::Unreachable { path, after: 0 });
-        if uploaded {
-            let target = s.target("c");
-            let kept = phone.put_record(&target, &value(&["1"]), vec![]).await;
-            assert!(kept.unwrap_err().kept_batch().is_some());
-        } else {
-            assert!(phone.receive(None).await.is_err());
-        }
-        assert_eq!(background(&s, &mut phone).await, 0, "{uploaded}");
-        assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
-        phone.receive(None).await.unwrap();
-        background(&s, &mut phone).await;
-        for (natural, file) in ["a", "b"].iter().zip(&files) {
-            let listed = Moved::Listed(vec![file.name]);
-            assert_eq!(moved(&s, &phone, natural).await, listed);
-        }
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+    for file in &files {
+        put_index(&s, &phone, std::slice::from_ref(file));
+    }
+    lose_service(&s, 1);
+    phone.refresh_identity().await.unwrap();
+    s.w.dispatch.fail_next(Fault::Unreachable {
+        path: "recovery/upload".into(),
+        after: 0,
+    });
+    assert!(phone.receive(None).await.is_err());
+    assert_eq!(background(&s, &mut phone).await, 0);
+    assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
+    phone.receive(None).await.unwrap();
+    background(&s, &mut phone).await;
+    for (natural, file) in ["a", "b"].iter().zip(&files) {
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, natural).await, listed);
     }
 }
 

@@ -5967,7 +5967,7 @@ impl App {
     }
 
     /// The delete of a held record whose value is in a history file, for a batch of
-    /// [`OpBatch::moving_records`].
+    /// [`OpBatch::of_history`].
     pub(super) async fn moved_record_op(
         &mut self,
         key: &[u8; 32],

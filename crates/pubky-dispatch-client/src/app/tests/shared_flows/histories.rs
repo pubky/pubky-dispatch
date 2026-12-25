@@ -25,6 +25,7 @@ mod earlier;
 mod idle;
 mod interrupted;
 mod join;
+mod kept_batches;
 mod look_up;
 mod lost;
 mod movable;
