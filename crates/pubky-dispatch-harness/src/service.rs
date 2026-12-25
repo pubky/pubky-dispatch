@@ -23,7 +23,7 @@ use pubky_dispatch::retire::{self, RetireOptions};
 use pubky_dispatch::service::{RequestPause, Service};
 use pubky_dispatch::store::Store;
 use pubky_dispatch::store::testing::{
-    REQUIRE_DB_ENV, TEST_DATABASE_URL_ENV, TestDatabase, test_database,
+    REQUIRE_DB_ENV, TEST_DATABASE_URL_ENV, TestDatabase, test_database, while_busy,
 };
 use pubky_dispatch::time::{Clock as ServiceClock, TimeSample, TrustedTime, TrustedTimeConfig};
 use pubky_dispatch_client::TransportError;
@@ -555,9 +555,9 @@ async fn listen(
     store: &Store,
     service: &Service,
 ) -> Result<(tokio::task::JoinHandle<()>, Arc<ChangeHub>), HarnessError> {
-    let listener = ChangeListener::connect(store)
+    let listener = while_busy(|| ChangeListener::connect(store))
         .await
-        .map_err(|error| HarnessError::Setup(error.to_string()))?;
+        .map_err(setup)?;
     let changes = service.changes();
     let listening = tokio::spawn(listener.run(changes.clone(), std::future::pending()));
     Ok((listening, changes))
