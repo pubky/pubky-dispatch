@@ -12,7 +12,7 @@ use std::time::Duration;
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{AppCert, IDENTITY_PATH, IdentityDoc, ListedApp};
 
-use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, received};
+use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, queue_to, received};
 use super::flows::{SlowStore, denies, join_holding, manager_of};
 use super::moves::{NEXT, has, next_key};
 use super::shared_flows::ItemsProtocol;
@@ -22,8 +22,8 @@ use crate::app::peer::StoredTurn;
 use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
     Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, MAX_UNVERIFIED_AGE_MS,
-    PARKED_RETRIES_PER_READ, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerWork, ReceiveReport,
-    SENDER_REREAD_MS, Woken, drive_peers,
+    PARKED_RETRIES_PER_READ, PEERS_ASKED_AT_ONCE, PeerWork, ReceiveReport, SENDER_REREAD_MS,
+    StepAnswer, StepAsk, Woken, drive_peers,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::{DISPATCH_ORIGIN, Fault, Retention};
@@ -114,15 +114,27 @@ async fn latent_app(s: &Setup) -> (App, Arc<Latent>) {
 }
 
 /// The work for `sender`, and its ask.
-async fn ask_of(app: &mut App, sender: &Sender) -> (PeerWork, PeerAsk) {
+async fn ask_of(app: &mut App, sender: &Sender) -> (PeerWork, StepAsk) {
     let due = app.work_due();
     let work = due.iter().find(|work| work.contact() == sender.pubky());
     let work = work.expect("the sender is awaited").clone();
+    assert!(work.looks_up());
     let ask = app.peer_step(&work, None).await.unwrap().expect("an ask");
     (work, ask)
 }
 
-async fn take(app: &mut App, work: &PeerWork, answer: PeerAnswer) {
+/// The lane of a message to `contact`, and its first ask.
+async fn lane_of(s: &Setup, app: &mut App, contact: &Sender) -> (PeerWork, StepAsk) {
+    let ids = queue_to(s, app, &[contact.pubky()]).await;
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    let due = app.work_due();
+    let lane = due.last().expect("its lane is due").clone();
+    assert!(!lane.looks_up());
+    let ask = app.peer_step(&lane, None).await.unwrap().expect("an ask");
+    (lane, ask)
+}
+
+async fn take(app: &mut App, work: &PeerWork, answer: StepAnswer) {
     assert!(app.peer_step(work, Some(answer)).await.unwrap().is_none());
 }
 
@@ -274,8 +286,8 @@ async fn test_peers_driver_ends_with_a_failed_turn() {
     assert_eq!(app.work_due().len(), 1);
 }
 
-/// Two messages of one sender make one request, and one who is also a recipient is asked once
-/// for both, whichever wants it first.
+/// Two messages of one sender make one request, and one who is also written to is asked once for
+/// both, whichever wants it first.
 #[tokio::test]
 async fn test_peers_one_request_for_all_who_want_it() {
     let s = Setup::new(false);
@@ -286,20 +298,30 @@ async fn test_peers_one_request_for_all_who_want_it() {
     let report = app.receive(None).await.unwrap();
     assert_eq!(report.senders_awaited, 1);
     let (work, ask) = ask_of(&mut app, &carol).await;
-    let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
+    let (lane, lookup) = lane_of(&s, &mut app, &carol).await;
     let (answer, looked_up) = tokio::join!(ask.ask(), lookup.ask());
     take(&mut app, &work, answer).await;
-    let _ = app.take_recipient(looked_up).await.unwrap();
+    assert!(
+        app.peer_step(&lane, Some(looked_up))
+            .await
+            .unwrap()
+            .is_some()
+    );
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), seqs);
     assert_eq!(s.reads_of(&carol.pubky()), 1);
 
     let seq = dave.note(&s.w, me);
-    let lookup = app.recipient_lookup(&dave.pubky()).await.unwrap().unwrap();
+    let (lane, lookup) = lane_of(&s, &mut app, &dave).await;
     let report = app.receive(None).await.unwrap();
     assert_eq!(report.senders_awaited, 1);
-    assert!(app.work_due().is_empty(), "it is being asked");
-    let _ = app.take_recipient(lookup.ask().await).await.unwrap();
+    let due = app.work_due();
+    assert!(
+        due.iter().all(|work| work.contact() != dave.pubky()),
+        "it is being asked"
+    );
+    let answer = lookup.ask().await;
+    assert!(app.peer_step(&lane, Some(answer)).await.unwrap().is_some());
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [seq]);
     assert_eq!(s.reads_of(&dave.pubky()), 1);
@@ -393,14 +415,13 @@ async fn test_peers_answer_older_than_the_message_drops_nothing() {
     let carol = Sender::new(&s.w, "carol");
     app.know(&carol.pubky()).await;
     s.w.clock.advance_ms(DOC_CACHE_MS);
-    let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
-    let answer = lookup.ask().await;
+    let read = app.identity_read(&carol.pubky()).await;
     s.w.clock.advance_ms(1_000);
     let renewed = carol.renewed(&s.w);
     let seq = carol.note_under(&s.w, &renewed, app.app_id());
     let report = app.receive(None).await.unwrap();
     assert_eq!(held(&report.events), [seq]);
-    let _ = app.take_recipient(answer).await.unwrap();
+    app.take_identity(&read).await.unwrap();
     let report = app.receive(None).await.unwrap();
     assert_eq!(held(&report.events), [seq], "{:?}", report.events);
     assert_eq!(report.senders_awaited, 1);
@@ -464,9 +485,11 @@ async fn test_peers_answer_that_is_not_committed_drops_nothing() {
             app.continue_identity_lookup(answer).await.is_err()
         } else {
             let (work, ask) = ask_of(&mut app, &carol).await;
-            app.peer_step(&work, Some(ask.ask().await)).await.is_err()
+            let failed = app.peer_step(&work, Some(ask.ask().await)).await.is_err();
+            assert!(app.work_due().is_empty(), "not before the next read");
+            failed
         };
-        assert!(failed);
+        assert!(failed && app.awaits_first_answers());
         let report = app.receive(None).await.unwrap();
         assert_eq!(held(&report.events), [seq], "{:?}", report.events);
         assert_eq!(report.senders_awaited, 1);
@@ -491,9 +514,9 @@ async fn test_peers_read_open_as_a_message_is_met_drops_nothing() {
         if stored {
             app.config.park_after_ms = 0;
         }
-        let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
+        let (lane, ask) = lane_of(&s, &mut app, &carol).await;
         s.w.clock.advance_ms(2_000);
-        let older = lookup.ask().await;
+        let older = ask.ask().await;
         let began_ms = s.w.clock.now_ms();
         s.w.clock.set_ms(began_ms - back_ms);
         carol.publish(&s.w, &[&renewed]);
@@ -501,7 +524,7 @@ async fn test_peers_read_open_as_a_message_is_met_drops_nothing() {
         app.receive(None).await.unwrap();
         assert_eq!(app.stored_seqs() == [seq], stored);
         s.w.clock.set_ms(began_ms);
-        let _ = app.take_recipient(older).await.unwrap();
+        drop(app.peer_step(&lane, Some(older)).await.unwrap());
         for _ in 0..2 {
             let report = app.receive(None).await.unwrap();
             assert!(!dropped(&report.events, seq), "{:?}", report.events);
@@ -765,40 +788,49 @@ async fn test_peers_senders_of_stored_messages_are_asked_again_in_turn() {
     }
 }
 
-/// A read asked for before the app was closed may bring a document older than a message met
-/// since the load, so it drops nothing, and its sender is still to be asked once, also when it
-/// failed. The next read does judge it.
+/// A read asked for before the app was closed, for a message to send or for one that waits, may
+/// bring a document older than a message met since the load, so it drops nothing, and its sender
+/// is still to be asked once, also when it failed. The next read does judge it.
 #[tokio::test]
 async fn test_peers_read_of_an_earlier_load_drops_nothing() {
-    for failed in [false, true] {
-        let w = World::new();
-        let mut app = w.join("wallet").await;
+    for (in_lane, failed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let s = Setup::new(false);
+        let store = Arc::new(MemoryStore::new());
+        let (mut app, _) = s.join_latent(Arc::clone(&store) as _).await;
         let me = app.app_id();
-        let carol = Sender::new(&w, "carol");
+        let carol = Sender::new(&s.w, "carol");
         app.know(&carol.pubky()).await;
-        w.clock.advance_ms(DOC_CACHE_MS);
-        let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
-        w.homeserver.set_down(failed);
-        let older = lookup.ask().await;
-        w.homeserver.set_down(false);
+        s.w.clock.advance_ms(DOC_CACHE_MS);
+        let (work, ask) = if in_lane {
+            lane_of(&s, &mut app, &carol).await
+        } else {
+            carol.note(&s.w, me);
+            app.receive(None).await.unwrap();
+            ask_of(&mut app, &carol).await
+        };
+        s.w.homeserver.set_down(failed);
+        let older = ask.ask().await;
+        s.w.homeserver.set_down(false);
         drop(app);
-        let mut app = App::load(w.env(), w.protocol.clone(), World::config(), me)
-            .await
-            .unwrap();
-        w.clock.advance_ms(1_000);
-        let renewed = carol.renewed(&w);
-        carol.publish(&w, &[&renewed]);
-        let seq = carol.note_under(&w, &renewed, me);
+        let (mut app, _) = s.load_latent(store).await;
+        s.w.clock.advance_ms(1_000);
+        let renewed = carol.renewed(&s.w);
+        carol.publish(&s.w, &[&renewed]);
+        let seq = carol.note_under(&s.w, &renewed, me);
         let report = app.receive(None).await.unwrap();
-        assert_eq!(held(&report.events), [seq]);
-        let _held = app.take_recipient(older).await.unwrap();
+        assert!(held(&report.events).contains(&seq));
+        take(&mut app, &work, older).await;
         let report = app.receive(None).await.unwrap();
-        assert_eq!(held(&report.events), [seq], "{:?}", report.events);
+        assert!(held(&report.events).contains(&seq), "{:?}", report.events);
         assert_eq!(report.senders_awaited, 1);
-        assert!(app.awaits_first_answers(), "failed {failed}");
+        assert!(app.awaits_first_answers(), "{in_lane} {failed}");
         drive(&mut app).await;
         let report = app.receive(None).await.unwrap();
-        assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+        assert!(
+            received(&report.events).contains(&seq),
+            "{:?}",
+            report.events
+        );
     }
 }
 
@@ -1013,23 +1045,34 @@ async fn test_peers_senders_who_need_no_request_leave_their_places() {
     assert_eq!(app.lock().await.senders_awaited(), 1);
 }
 
-/// The look-ups of recipients and those of senders share the places: one more of the first is
-/// one less of the second.
+/// Contacts written to and senders each have places of their own, and a message the host sends by
+/// itself needs none.
 #[tokio::test]
-async fn test_peers_recipients_and_senders_share_the_places() {
+async fn test_peers_contacts_and_senders_have_their_own_places() {
     let s = Setup::new(false);
     let (mut app, _) = latent_app(&s).await;
     let me = app.app_id();
+    let mut to = Vec::new();
     for n in 0..40 {
         Sender::new(&s.w, &format!("sender {n}")).note(&s.w, me);
+        to.push(Sender::new(&s.w, &format!("contact {n}")).pubky());
     }
     assert_eq!(app.receive(None).await.unwrap().senders_awaited, 40);
     assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE);
-    let recipient = Sender::new(&s.w, "recipient").pubky();
-    let ask = app.recipient_lookup(&recipient).await.unwrap();
-    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE - 1);
-    drop(ask);
-    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE);
+    let ids = queue_to(&s, &mut app, &to).await;
+    app.flush_outbox_apart().await.unwrap();
+    assert_eq!(app.work_due().len(), 2 * PEERS_ASKED_AT_ONCE);
+    let mut asks = Vec::new();
+    for work in app.work_due() {
+        asks.push(app.peer_step(&work, None).await.unwrap().expect("an ask"));
+    }
+    assert!(app.work_due().is_empty());
+    for id in &ids {
+        app.flush_message_apart(id).await.unwrap();
+    }
+    assert_eq!(app.work_due().len(), 40 - PEERS_ASKED_AT_ONCE);
+    asks.pop();
+    assert_eq!(app.work_due().len(), 41 - PEERS_ASKED_AT_ONCE);
 }
 
 /// One call that reads twice tells the events of both reads, each once, and ends where the
@@ -1189,6 +1232,37 @@ async fn test_peers_restored_app_is_caught_up_once_all_were_asked() {
         w.homeserver.set_down(false);
     }
     assert_eq!(woken, [Woken::Ready; 2]);
+}
+
+/// A sender the host put off, asked already or not, is left until the next read of the feed.
+/// They still count as one to be asked, so a restored app isn't caught up without them.
+#[tokio::test]
+async fn test_peers_sender_put_off_is_still_to_be_asked() {
+    for (asked, stored) in [(false, false), (true, false), (false, true)] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        if stored {
+            app.config.park_after_ms = 0;
+        }
+        let carol = Sender::new(&s.w, "carol");
+        let seq = carol.note(&s.w, app.app_id());
+        app.receive(None).await.unwrap();
+        assert_eq!(app.stored_seqs() == [seq], stored);
+        let work = app.work_due().remove(0);
+        if asked {
+            drop(app.peer_step(&work, None).await.unwrap().unwrap());
+        }
+        for _ in 0..2 {
+            app.put_off(&work);
+            assert!(app.work_due().is_empty() && app.awaits_first_answers());
+        }
+        assert!(app.peer_step(&work, None).await.unwrap().is_none());
+        assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+        assert_eq!(app.work_due(), std::slice::from_ref(&work));
+        drive(&mut app).await;
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [seq]);
+    }
 }
 
 /// An app restored from a backup, whose feed shows a message of carol's, read to its end.
@@ -1408,20 +1482,18 @@ async fn test_peers_older_failed_answer_leaves_the_sender_due() {
     let carol = Sender::new(&s.w, "carol");
     carol.note(&s.w, app.app_id());
     app.receive(None).await.unwrap();
-    let work = app.work_due().remove(0);
-    let mut answers = Vec::new();
-    for down in [true, false] {
-        s.w.homeserver.set_down(down);
-        let lookup = app.recipient_lookup(&carol.pubky()).await.unwrap().unwrap();
-        answers.push(lookup.ask().await);
-    }
+    let (work, ask) = ask_of(&mut app, &carol).await;
+    s.w.homeserver.set_down(true);
+    let older = ask.ask().await;
+    s.w.homeserver.set_down(false);
+    let (lane, ask) = lane_of(&s, &mut app, &carol).await;
+    let newer = ask.ask().await;
     s.w.clock.advance_ms(DOC_CACHE_MS);
-    // The newer one first.
-    while let Some(answer) = answers.pop() {
-        take(&mut app, &work, answer).await;
+    for (work, answer) in [(&lane, newer), (&work, older)] {
+        drop(app.peer_step(work, Some(answer)).await.unwrap());
         assert_eq!(app.senders_awaited(), 1);
     }
-    assert_eq!(app.work_due(), [work]);
+    assert!(app.work_due().contains(&work));
 }
 
 /// An answer that was taken counts until a read judged the message by it.
@@ -1550,6 +1622,29 @@ async fn test_peers_page_is_judged_again_once_without_a_request() {
     assert_eq!(feed_requests(&s), asked + 1);
     assert!(!report.more && !report.page_kept);
     assert!(report.coverage.is_some_and(|now| !Arc::ptr_eq(&now, &read)));
+}
+
+/// One call that gets the page and judges it again got what the feed holds, and a service time
+/// with it: its report says so, as one that got the page a read before kept doesn't.
+#[tokio::test]
+async fn test_peers_receive_and_look_up_says_that_it_got_the_page() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Sender::new(&s.w, "carol");
+    let seq = carol.note(&s.w, app.app_id());
+    let asked = feed_requests(&s);
+    let report = app.receive_and_look_up(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(feed_requests(&s), asked + 1);
+    assert!(!report.page_kept);
+
+    let s = Setup::new(false);
+    let (mut app, _, _, seq) = answered(&s, Arc::new(MemoryStore::new())).await;
+    let asked = feed_requests(&s);
+    let report = app.receive_and_look_up(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(feed_requests(&s), asked);
+    assert!(report.page_kept && report.more);
 }
 
 /// A page counts for one read: a second sender's document has the next one ask the feed.

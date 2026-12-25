@@ -1,0 +1,690 @@
+//! Sending to other people without holding the app.
+//!
+//! What goes to a counterparty's Dispatch in an order goes through its *lane*: the own
+//! `identity.json` it needs, the read of its directory, and the messages themselves
+//! (Dispatch spec 8.1, 8.2). Each counterparty has at most one lane, all of them go at the
+//! same time, and each is a chain of turns with the app and requests without it, as
+//! `peer.rs` describes: a turn takes the answer of the last request and gives the next one.
+//! So a counterparty whose server is slow, silent or gone delays only its own messages.
+//!
+//! A turn reads the store again, and what it finds missing there decides the next request.
+//! Nothing learned before the request counts any more, so a message withdrawn, held or
+//! replaced meanwhile isn't sent. Nor does a refusal of a request made under what has changed
+//! since: what it was for is asked anew ([`Called`]). A turn asks the counterparty's servers
+//! for everything first and the own Dispatch after that, so one that runs again repeats no
+//! request to the own Dispatch. What a try keeps from one turn to the next is in its
+//! [`Trying`], which goes along with the request.
+//!
+//! A message a call sends by itself goes next in its counterparty's lane, before those of a
+//! flush, which may be hundreds after a restore. The lane stops for a moment after it, so the
+//! call that waits for it can return, and what else is due there goes on without the call.
+//!
+//! The app knows a lane by its mark alone, for as long as somebody holds its request or the
+//! answer. An answer counts only for the lane that is open: one of a lane that was dropped, or
+//! of another [`App`] value, is as good as lost, and the message goes again under its
+//! `msg_id`.
+//!
+//! What is due is kept in memory: the messages a call of the host asked to send, and the
+//! Dispatches owed the own `identity.json`. After a load nothing is due until the host
+//! flushes the outbox.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+use pubky_dispatch_core::records::IdentityDoc;
+
+use super::directory::{Address, DirectoryRead, HandedOver};
+use super::identity;
+use super::peer::{PEERS_ASKED_AT_ONCE, PeerAnswer, StepAsk};
+use super::send::{Place, Trying, diagnostic, is_local};
+use super::state::SourceReads;
+use super::{App, AppError, Refusal, ServiceTimeSample};
+use crate::client::StartedCall;
+use crate::client::answers::AppendAnswer;
+use crate::clock::Clock;
+use crate::error::{ClientError, StoreError};
+use crate::transport::{BoxFuture, TimeoutClass};
+
+/// A request of a lane, made without the app.
+pub(super) struct LaneRequest {
+    call: BoxFuture<'static, LaneAnswer>,
+    /// The longest it takes before the transport gives it up, if that is known.
+    limit_ms: Option<u64>,
+}
+
+impl LaneRequest {
+    /// Nothing is asked of a Dispatch.
+    fn apart(call: impl Future<Output = LaneAnswer> + Send + 'static) -> Self {
+        Self {
+            call: Box::pin(call),
+            limit_ms: None,
+        }
+    }
+
+    pub(super) async fn answer(self) -> LaneAnswer {
+        self.call.await
+    }
+
+    /// The same request, which notes while it is out if the longest it takes is known.
+    fn timed(self, clock: &Arc<dyn Clock>) -> (Self, Option<OutSince>) {
+        let Some(limit_ms) = self.limit_ms else {
+            return (self, None);
+        };
+        let since_ms = Arc::new(Mutex::new(None));
+        let out = OutSince {
+            since_ms: Arc::clone(&since_ms),
+            limit_ms,
+        };
+        let clock = Arc::clone(clock);
+        let note = move |since| *since_ms.lock().unwrap_or_else(PoisonError::into_inner) = since;
+        let request = Self {
+            call: Box::pin(async move {
+                note(Some(clock.now_ms()));
+                let answer = self.call.await;
+                note(None);
+                answer
+            }),
+            limit_ms: Some(limit_ms),
+        };
+        (request, Some(out))
+    }
+}
+
+/// What a request of a lane came to.
+pub(super) enum LaneAnswer {
+    /// The counterparty's `identity.json`, by a read whoever else wants it shares. The read
+    /// presents nothing of the app's.
+    Identity(Box<PeerAnswer>),
+    /// A request to its Dispatch came to an end.
+    Called(Box<Called>),
+    /// Nothing was asked: the app was only free for its other calls in between.
+    Nothing,
+}
+
+/// What a request to a counterparty's Dispatch came to, with what it was made under. That may
+/// have changed while it was out: the counterparty moved, or was seen equivocating, or the app
+/// acts by another certificate or document. Whether the answer still counts is decided in one
+/// place, for every request ([`App::take_called`]).
+pub(super) struct Called {
+    at: Address,
+    /// The authority it presented ([`App::authority`]).
+    authority: [[u8; 32]; 2],
+    came: Came,
+}
+
+/// What a request to a counterparty's Dispatch came to.
+pub(super) enum Came {
+    /// The own `identity.json`, delivered there.
+    HandedOver(Box<HandedOver>),
+    /// The directory.
+    Directory(Box<DirectoryRead>),
+    /// A message, appended to the inbox.
+    Appended(Result<AppendAnswer, AppError>),
+    /// Refused for its timestamp by a verified answer.
+    Corrected(Corrected),
+}
+
+impl Came {
+    /// Whether the answer shows what stays true at that Dispatch whatever changed since the
+    /// request went: that the inbox accepted the message, or which own `identity.json` the
+    /// Dispatch holds, which may be another one signed at the same version.
+    fn shows_by_itself(&self) -> bool {
+        match self {
+            Self::HandedOver(handed) => handed.shows_own(),
+            Self::Appended(result) => result.is_ok(),
+            Self::Directory(_) | Self::Corrected(_) => false,
+        }
+    }
+}
+
+/// A request to a counterparty's Dispatch signed once more, under the time its refusal named,
+/// and not made yet.
+pub(super) struct Corrected {
+    /// Whether it appends a message, which is judged again before it goes.
+    pub(super) appends: bool,
+    pub(super) request: LaneRequest,
+}
+
+/// The lane of one counterparty, which goes along with its request.
+pub(super) struct Lane {
+    pub(super) to: [u8; 32],
+    mark: Arc<()>,
+    /// The try of a message, once it asked for something.
+    trying: Option<Trying>,
+    /// How the request this try asked for failed.
+    pub(super) failed: Option<AppError>,
+    /// What the append this try asked for came to.
+    pub(super) appended: Option<Result<AppendAnswer, AppError>>,
+    /// The request to make once more, if what it was for is still wanted.
+    pub(super) corrected: Option<Corrected>,
+    /// Why its Dispatch gave no answer to the last request, or none the app can go on with:
+    /// nothing after it in the lane asks that Dispatch again, which would take as long for each
+    /// message.
+    pub(super) silent: Option<String>,
+    /// Its `identity.json` was read again after an answer that puts the copy held in doubt, or
+    /// its directory after one that isn't of that copy: once a lane.
+    pub(super) reread: bool,
+}
+
+/// What is to be sent, and the lanes open. In memory only.
+#[derive(Default)]
+pub(super) struct Lanes {
+    due: BTreeMap<[u8; 32], Due>,
+    open: HashMap<[u8; 32], OpenLane>,
+    /// The service time the last turn of a lane went by, which the next goes by too while it
+    /// is fresh ([`App::fresh_service_time`]).
+    time: Option<ServiceTimeSample>,
+    /// The own generation the app's own entry was looked at under, since a call last asked to
+    /// send, and why the own Dispatch gave no answer, if it didn't ([`App::may_ask_others`]).
+    own_entry: Option<(u64, Option<String>)>,
+    /// Why the own Dispatch couldn't be asked what a message needs, since a call last asked to
+    /// send: no other message asks it, as the app would be held for each.
+    pub(super) own_silent: Option<String>,
+}
+
+/// What is due to one counterparty.
+#[derive(Default)]
+struct Due {
+    /// The messages a call sends by themselves, in the order of the calls. They go before the
+    /// others, and no limit holds them up.
+    now: Vec<String>,
+    /// The messages of a flush.
+    messages: BTreeSet<Place>,
+    /// Its Dispatch is owed the own `identity.json`.
+    identity: bool,
+    /// Its servers gave no answer in the last try of a message.
+    unreached: bool,
+}
+
+/// How long a request is out at most.
+struct OutSince {
+    /// When it was first polled, app clock, until its answer came: nothing is asked before,
+    /// however long the turn that gave it goes on, and an answer may wait for its turn.
+    since_ms: Arc<Mutex<Option<u64>>>,
+    limit_ms: u64,
+}
+
+struct OpenLane {
+    mark: Weak<()>,
+    /// Its request, if the longest it takes is known.
+    out: Option<OutSince>,
+    /// The last read of its `identity.json` made for the lane, and whether it failed. The lane
+    /// makes no other while a copy read then would be fresh.
+    read: Option<(SourceReads, bool)>,
+}
+
+impl OpenLane {
+    /// Whether somebody still holds its request or the answer.
+    fn is_held(&self) -> bool {
+        self.mark.strong_count() > 0
+    }
+
+    /// Whether it still stands in the way of another. By the device clock its request may be
+    /// older than it can get while the device is awake: the timers of a transport can stand
+    /// still while the device sleeps, and the connection is dead then.
+    fn is_open(&self, now: u64) -> bool {
+        let is_late = |out: &OutSince| {
+            let since_ms = *out.since_ms.lock().unwrap_or_else(PoisonError::into_inner);
+            since_ms.is_some_and(|since| now.saturating_sub(since) > out.limit_ms)
+        };
+        self.is_held() && !self.out.as_ref().is_some_and(is_late)
+    }
+}
+
+impl Lanes {
+    /// A call asks to send.
+    pub(super) fn asked_to_send(&mut self) {
+        self.own_entry = None;
+        self.own_silent = None;
+    }
+
+    /// The app has to look at its own entry again ([`App::uncheck_own_key`]).
+    pub(super) fn own_entry_unchecked(&mut self) {
+        self.own_entry = None;
+    }
+
+    /// The message at `place` in the outbox is to be sent to `to` with the others due there.
+    pub(super) fn message_due(&mut self, to: [u8; 32], place: Place, unreached: bool) {
+        let due = self.due.entry(to).or_default();
+        due.unreached |= unreached;
+        due.messages.insert(place);
+    }
+
+    /// A call sends `msg_id` to `to` by itself: right after the message being tried, if there is
+    /// one, and those of earlier such calls.
+    pub(super) fn send_now(&mut self, to: [u8; 32], msg_id: &str, unreached: bool) {
+        let due = self.due.entry(to).or_default();
+        due.unreached |= unreached;
+        if !due.now.iter().any(|id| id == msg_id) {
+            due.now.push(msg_id.to_owned());
+        }
+    }
+
+    /// `to`'s Dispatch is owed the own `identity.json`.
+    pub(super) fn identity_due(&mut self, to: [u8; 32]) {
+        self.due.entry(to).or_default().identity = true;
+    }
+
+    fn is_open(&self, to: &[u8; 32], now: u64) -> bool {
+        self.open.get(to).is_some_and(|lane| lane.is_open(now))
+    }
+
+    /// Whom to open a lane to now, each with whether its servers gave no answer last: those a
+    /// call sends to by itself, and as many others as make [`PEERS_ASKED_AT_ONCE`] with the
+    /// lanes open, for those that answered and those that didn't.
+    pub(super) fn to_open(&self, now: u64) -> Vec<([u8; 32], bool)> {
+        let places = |unreached| {
+            let due = self.due.iter();
+            let taken = due.filter(|(to, due)| due.unreached == unreached && self.is_open(to, now));
+            PEERS_ASKED_AT_ONCE.saturating_sub(taken.count())
+        };
+        let (mut others, mut unreached) = (places(false), places(true));
+        let mut to_open = Vec::new();
+        for (to, due) in self.due.iter().filter(|(to, _)| !self.is_open(to, now)) {
+            let places = if due.unreached {
+                &mut unreached
+            } else {
+                &mut others
+            };
+            if due.now.is_empty() {
+                let Some(left) = places.checked_sub(1) else {
+                    continue;
+                };
+                *places = left;
+            }
+            to_open.push((*to, due.unreached));
+        }
+        to_open
+    }
+
+    /// Open the lane to `to`, if something is due there and none is open at `now`.
+    fn open(&mut self, to: &[u8; 32], now: u64) -> Option<Lane> {
+        self.open.retain(|_, lane| lane.is_held());
+        if self.is_open(to, now) || !self.due.contains_key(to) {
+            return None;
+        }
+        let mark = Arc::new(());
+        let open = OpenLane {
+            mark: Arc::downgrade(&mark),
+            out: None,
+            read: None,
+        };
+        self.open.insert(*to, open);
+        Some(Lane {
+            to: *to,
+            mark,
+            trying: None,
+            failed: None,
+            appended: None,
+            corrected: None,
+            silent: None,
+            reread: false,
+        })
+    }
+
+    /// The entry of `lane`, if it is the one open.
+    fn entry(&mut self, lane: &Lane) -> Option<&mut OpenLane> {
+        let open = self.open.get_mut(&lane.to)?;
+        std::ptr::eq(open.mark.as_ptr(), Arc::as_ptr(&lane.mark)).then_some(open)
+    }
+
+    /// The messages due, those being tried included.
+    pub(super) fn messages(&self) -> impl Iterator<Item = &str> {
+        self.due.values().flat_map(|due| {
+            let flushed = due.messages.iter().map(|place| place.msg_id.as_str());
+            due.now.iter().map(String::as_str).chain(flushed)
+        })
+    }
+
+    /// Nothing is due to `to` any more, and its lane isn't open.
+    pub(super) fn close(&mut self, to: &[u8; 32]) {
+        self.open.remove(to);
+        self.due.remove(to);
+    }
+
+    /// Whether the lane open to `to` read its `identity.json` so lately that a copy read then
+    /// would be fresh at `now`, and then whether that failed.
+    pub(super) fn just_read(&self, to: &[u8; 32], now: u64) -> Option<bool> {
+        let open = self.open.get(to).filter(|open| open.is_held())?;
+        let (_, failed) = open.read.filter(|(read, _)| read.is_fresh(now))?;
+        Some(failed)
+    }
+
+    fn next_message(&self, to: &[u8; 32]) -> Option<&str> {
+        let due = self.due.get(to)?;
+        let first = due.messages.first().map(|place| &place.msg_id);
+        due.now.first().or(first).map(String::as_str)
+    }
+
+    /// `trying`, the try of a message to `to`, ended. Returns whether a call sent it by itself
+    /// and something else is due there.
+    fn message_tried(&mut self, to: &[u8; 32], trying: &Trying) -> bool {
+        let Some(due) = self.due.get_mut(to) else {
+            return false;
+        };
+        let by_itself = due.now.contains(&trying.msg_id);
+        due.now.retain(|id| *id != trying.msg_id);
+        due.messages.retain(|place| place.msg_id != trying.msg_id);
+        due.unreached = trying.unreached;
+        by_itself && (due.identity || !due.now.is_empty() || !due.messages.is_empty())
+    }
+
+    /// Whether `to`'s Dispatch is owed the own `identity.json`.
+    fn owes_identity(&self, to: &[u8; 32]) -> bool {
+        self.due.get(to).is_some_and(|due| due.identity)
+    }
+
+    /// `to`'s Dispatch answered to the own `identity.json`, the request failed, or there is none
+    /// to make: it is asked once.
+    fn identity_answered(&mut self, to: &[u8; 32]) {
+        if let Some(due) = self.due.get_mut(to) {
+            due.identity = false;
+        }
+    }
+}
+
+/// How far a message's try is.
+pub(super) enum Step {
+    /// It goes on with the answer to this request.
+    Ask(LaneRequest),
+    /// It goes on at once.
+    Again,
+    /// It ended, whatever became of the message.
+    Over,
+}
+
+impl App {
+    /// The first request of a new lane to `to`; `None` when nothing is left to ask, or its lane
+    /// is open already.
+    pub(super) async fn open_lane(&mut self, to: &[u8; 32]) -> Result<Option<StepAsk>, AppError> {
+        let now = self.now();
+        match self.lanes.open(to, now) {
+            Some(lane) => self.lane_turn(Box::new(lane), LaneAnswer::Nothing).await,
+            None => Ok(None),
+        }
+    }
+
+    /// One turn of `lane`: take `answer` and give its next request, `None` when it is done. A
+    /// lane that isn't open any more, or never was in this app value, changes nothing. One
+    /// whose turn fails is closed, and its messages stay in the outbox for the next flush.
+    pub(super) async fn lane_turn(
+        &mut self,
+        mut lane: Box<Lane>,
+        answer: LaneAnswer,
+    ) -> Result<Option<StepAsk>, AppError> {
+        if self.lanes.entry(&lane).is_none() {
+            return Ok(None);
+        }
+        let time = self.lanes.time.take();
+        let time = time.filter(|time| self.is_fresh(Some(time)));
+        self.time_fresh_at.clone_from(&time);
+        let step = Box::pin(self.lane_step(&mut lane, answer)).await;
+        // A call the step made may have dropped it, and what is out was judged by it.
+        self.lanes.time = self.time_fresh_at.clone().or(time);
+        if let Ok(Some(request)) = step {
+            let (request, out) = request.timed(&self.env.clock);
+            if let Some(open) = self.lanes.entry(&lane) {
+                open.out = out;
+            }
+            return Ok(Some(StepAsk::of_lane(lane, request)));
+        }
+        self.lanes.close(&lane.to);
+        step.map(|_| None)
+    }
+
+    async fn lane_step(
+        &mut self,
+        lane: &mut Lane,
+        answer: LaneAnswer,
+    ) -> Result<Option<LaneRequest>, AppError> {
+        if !matches!(answer, LaneAnswer::Nothing) {
+            lane.silent = None;
+        }
+        lane.failed = self.take_lane_answer(lane, answer).await?;
+        if lane.trying.is_none() {
+            // The delivery that was owed after the messages: how it went is no message's.
+            lane.failed = None;
+            if let Some(corrected) = lane.corrected.take()
+                && self.may_ask_others().await?.is_ok()
+            {
+                return Ok(Some(corrected.request));
+            }
+        }
+        loop {
+            let next = || self.lanes.next_message(&lane.to).map(Trying::of);
+            let Some(mut trying) = lane.trying.take().or_else(next) else {
+                break;
+            };
+            if let Step::Ask(request) = self.flush_item(lane, &mut trying).await? {
+                lane.trying = Some(trying);
+                return Ok(Some(request));
+            }
+            let call_waits = self.lanes.message_tried(&lane.to, &trying);
+            // A message to the own apps goes within a turn: the app is free for its other calls
+            // between two of them.
+            let own = lane.to == self.state.meta.identity;
+            if call_waits || own && self.lanes.next_message(&lane.to).is_some() {
+                return Ok(Some(LaneRequest::apart(async { LaneAnswer::Nothing })));
+            }
+        }
+        self.hand_over_owed(lane).await
+    }
+
+    /// Whether the app looked at its own entry, as it does before the first write after a load
+    /// or a provider loss ([`App::check_own_key`]): once for all lanes, since a call last asked
+    /// to send. When the own Dispatch gives no answer, `Err` says why, and nobody else is asked
+    /// anything: every message due stays queued, untried, and the next flush begins with the
+    /// own entry again.
+    pub(super) async fn may_ask_others(&mut self) -> Result<Result<(), String>, AppError> {
+        let generation = self.state.own_doc.generation();
+        let looked = self.lanes.own_entry.clone();
+        let failed = match looked.filter(|(under, _)| *under == generation) {
+            Some((_, failed)) => failed,
+            None => match self.check_own_key().await {
+                Ok(_) => None,
+                Err(error) if is_local(&error) => return Err(error),
+                Err(error) => Some(diagnostic(&error)),
+            },
+        };
+        self.lanes.own_entry = Some((generation, failed.clone()));
+        Ok(failed.map_or(Ok(()), Err))
+    }
+
+    /// Take the answer to the last request of `lane`. Returns how the request failed, if it did.
+    async fn take_lane_answer(
+        &mut self,
+        lane: &mut Lane,
+        answer: LaneAnswer,
+    ) -> Result<Option<AppError>, AppError> {
+        let taken = match answer {
+            LaneAnswer::Nothing => return Ok(None),
+            LaneAnswer::Identity(answer) => {
+                let answer = answer.identity()?;
+                let read = SourceReads {
+                    homeserver_ms: Some(answer.began.at_ms),
+                    dispatch_ms: None,
+                };
+                if let Some(open) = self.lanes.entry(lane) {
+                    open.read = Some((read, answer.copy.is_none()));
+                }
+                self.take_identity(answer).await
+            }
+            LaneAnswer::Called(called) => self.take_called(lane, *called).await,
+        };
+        match taken {
+            Ok(()) => Ok(None),
+            // What the store can't take isn't noted. Only a message's own size gives it up
+            // ([`App::flush_item`]), so this one stays queued.
+            Err(error @ AppError::Store(StoreError::TooLarge { .. })) => {
+                self.reload_now().await?;
+                Ok(Some(Refusal::NotNow(diagnostic(&error)).into()))
+            }
+            Err(error) if is_local(&error) => Err(error),
+            Err(error) => {
+                lane.silent = no_answer(&error).then(|| diagnostic(&error));
+                Ok(Some(error))
+            }
+        }
+    }
+
+    /// Take what a request to the Dispatch of `lane`'s counterparty came to, if it still counts.
+    ///
+    /// It does while all the request was made under stands: the counterparty's document names
+    /// that Dispatch, the counterparty wasn't seen equivocating (Dispatch spec 4.3), and the app
+    /// acts by the same document and certificate. Once any of it changed, a refusal says nothing
+    /// about the message as it would go now: nothing of it is taken, and the lane asks anew for
+    /// what it still needs. Only what an answer from the Dispatch still named shows by itself
+    /// counts then too ([`Came::shows_by_itself`]). An append whose answer doesn't count may
+    /// have been accepted.
+    ///
+    /// # Errors
+    ///
+    /// How the request failed; a store failure.
+    async fn take_called(&mut self, lane: &mut Lane, called: Called) -> Result<(), AppError> {
+        let Called {
+            at,
+            authority,
+            came,
+        } = called;
+        let counts = self.is_at(&lane.to, &at).await?
+            && (came.shows_by_itself()
+                || authority == self.authority() && !self.has_equivocated(&lane.to).await?);
+        if !counts {
+            if let (Came::Appended(_), Some(trying)) = (&came, &mut lane.trying) {
+                trying.answer_lost();
+            }
+            return Ok(());
+        }
+        match came {
+            Came::HandedOver(handed) => {
+                self.lanes.identity_answered(&lane.to);
+                self.take_handed_over(&lane.to, *handed).await?;
+                if let Some(trying) = &mut lane.trying {
+                    trying.handed_over();
+                }
+            }
+            Came::Directory(read) => {
+                let directory = self.take_directory_read(&lane.to, *read).await?;
+                if let Some(trying) = &mut lane.trying {
+                    trying.directory = Some(Box::new(directory));
+                }
+            }
+            Came::Appended(result) => {
+                let failed = result.as_ref().err();
+                lane.silent = failed.filter(|error| no_answer(error)).map(diagnostic);
+                lane.appended = Some(result);
+            }
+            Came::Corrected(corrected) => lane.corrected = Some(corrected),
+        }
+        Ok(())
+    }
+
+    /// The copy of `to`'s `identity.json` its lane goes by: the one held while it is fresh, or
+    /// once the lane read it, whatever that gave. `None` when it is to be read first
+    /// ([`App::ask_lane_doc`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`App::peer_identity`].
+    pub(super) async fn lane_doc(&self, to: &[u8; 32]) -> Result<Option<IdentityDoc>, AppError> {
+        if *to == self.state.meta.identity {
+            return Ok(Some(self.state.own_doc.clone()));
+        }
+        self.refuse_equivocated(to).await?;
+        let now = self.now();
+        let was_read = self.lanes.just_read(to, now).is_some();
+        match identity::held_copy(&self.reader(), to).await? {
+            Some((doc, reads)) if was_read || reads.is_fresh(now) => Ok(Some(doc)),
+            None if was_read => Err(Refusal::NotNow(
+                "Dispatch spec 4.3: no identity.json of the counterparty can be read".into(),
+            )
+            .into()),
+            _ => Ok(None),
+        }
+    }
+
+    /// The read of `to`'s `identity.json`, for its lane.
+    pub(super) fn ask_lane_doc(&mut self, to: &[u8; 32]) -> LaneRequest {
+        let read = self.ask_identity(to);
+        LaneRequest::apart(async move { LaneAnswer::Identity(Box::new(read.ask().await)) })
+    }
+
+    /// A request of a lane to its counterparty's Dispatch `at`: `start` makes the call, and
+    /// `finish` takes its answer. After a refusal for its timestamp `finish` makes the second
+    /// call, which is another request ([`Came::Corrected`]).
+    pub(super) fn lane_request<F>(
+        &self,
+        at: Address,
+        appends: bool,
+        start: impl Future<Output = Result<StartedCall, ClientError>> + Send + 'static,
+        finish: impl FnOnce(Result<StartedCall, ClientError>) -> F + Send + 'static,
+    ) -> LaneRequest
+    where
+        F: Future<Output = Came> + Send + 'static,
+    {
+        let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
+        let authority = self.authority();
+        let called = move |came| {
+            LaneAnswer::Called(Box::new(Called {
+                at,
+                authority,
+                came,
+            }))
+        };
+        let call = Box::pin(async move {
+            let started = start.await;
+            let corrected = started.as_ref().is_ok_and(StartedCall::needs_retry);
+            let finish = finish(started);
+            if !corrected {
+                return called(finish.await);
+            }
+            let again = called.clone();
+            called(Came::Corrected(Corrected {
+                appends,
+                request: LaneRequest {
+                    call: Box::pin(async move { again(finish.await) }),
+                    limit_ms,
+                },
+            }))
+        });
+        LaneRequest { call, limit_ms }
+    }
+
+    /// The delivery of the own `identity.json` that `lane` still owes once its messages went. It
+    /// is due until its answer is taken, so a request the host drops is made again; when there
+    /// is none to make, the next message to the counterparty brings it.
+    async fn hand_over_owed(&mut self, lane: &mut Lane) -> Result<Option<LaneRequest>, AppError> {
+        if !self.lanes.owes_identity(&lane.to) {
+            return Ok(None);
+        }
+        let request = match lane.silent {
+            None => self.ask_owed(&lane.to).await,
+            Some(_) => Ok(None),
+        };
+        if !matches!(request, Ok(Some(_))) {
+            self.lanes.identity_answered(&lane.to);
+        }
+        request
+    }
+
+    async fn ask_owed(&mut self, to: &[u8; 32]) -> Result<Option<LaneRequest>, AppError> {
+        if !self.owes_identity(to).await? || self.may_ask_others().await?.is_err() {
+            return Ok(None);
+        }
+        let request = match self.lane_doc(to).await {
+            Ok(Some(doc)) => self.ask_hand_over(to, &doc, None),
+            Ok(None) => Ok(self.ask_lane_doc(to)),
+            Err(error) => Err(error),
+        };
+        match request {
+            Ok(request) => Ok(Some(request)),
+            Err(error) if is_local(&error) => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+}
+
+/// Whether `error` says a server gave no answer at all.
+pub(super) fn no_answer(error: &AppError) -> bool {
+    matches!(error.unkept(), AppError::Transport(_))
+}

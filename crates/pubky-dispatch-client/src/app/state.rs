@@ -1543,13 +1543,12 @@ mod tests {
         let store = MemoryStore::new();
         let ns = "client/a";
         let kept: [&[u8]; 5] = [b"out/a", b"out/", b"outgone/a", b"sent/a", b"sentt/1/a"];
-        let gone: [&[u8]; 17] = [
+        let gone: [&[u8]; 16] = [
             b"o",
             b"ou",
             b"out",
             b"outg",
             b"outgone",
-            b"outnext",
             b"outheld/a",
             b"outrheld/a",
             b"outhold/a",
