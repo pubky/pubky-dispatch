@@ -89,7 +89,7 @@ pub use peer::{PEER_ORIGIN, PeerApp, PeerDispatch};
 pub use router::Router;
 
 #[cfg(test)]
-pub(crate) use dispatch::{Item, PushReg};
+pub(crate) use dispatch::{Item, PushReg, Readers};
 
 /// A [`RestoreContext`](crate::app::RestoreContext) for a protocol's own tests of its
 /// [`Protocol::restore_layer`](crate::app::Protocol::restore_layer): the identity, App ID,

@@ -421,6 +421,51 @@ async fn test_lanes_reply_grant_is_looked_for_by_each_message() {
     assert_eq!(grants_to(&s, &carol.pubky), 1);
 }
 
+/// An own Dispatch that gives no answer is asked for one reply grant, not for one of each contact
+/// written to first, and no contact is asked anything. It makes no difference whether the grant
+/// left the device.
+#[tokio::test]
+async fn test_lanes_reply_grants_ask_a_silent_own_dispatch_once() {
+    let no_answer: [fn(String) -> Fault; 2] = [
+        |path| Fault::Unreachable { path, after: 0 },
+        |path| Fault::Unanswered { path, after: 0 },
+    ];
+    for fault in no_answer {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let to = ["carol", "dave", "erin"].map(|name| Contact::new(&s, name).pubky);
+        queue_to(&s, &mut app, &to).await;
+        for _ in &to {
+            s.w.dispatch.fail_next(fault("/ops".into()));
+        }
+        let before = s.router.log().len();
+        app.flush_outbox().await.unwrap();
+        let log = s.router.log();
+        let asked = log[before..].iter().filter(|asked| asked.ends_with("/ops"));
+        assert_eq!(asked.count(), 1);
+        assert_eq!(to.map(|to| s.reads_of(&to)), [0; 3]);
+    }
+}
+
+/// A message adds no reply grant any more once its envelope may have gone: one removed after that
+/// isn't written again when the same envelope is sent once more.
+#[tokio::test]
+async fn test_lanes_reply_grant_is_owed_until_the_envelope_goes() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let carol = Contact::new(&s, "carol");
+    *carol.silent.fails.lock().unwrap() = Some("inbox");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_outbox().await.unwrap();
+    assert_eq!(tries(&app, &ids).await, [1]);
+    assert_eq!(grants_to(&s, &carol.pubky), 1);
+    app.remove_reply(&carol.pubky).await.unwrap();
+    *carol.silent.fails.lock().unwrap() = None;
+    app.flush_outbox().await.unwrap();
+    assert_eq!(carol.dispatch.received(), ids);
+    assert_eq!(grants_to(&s, &carol.pubky), 1);
+}
+
 /// A message taken back while a request of its lane is out isn't sent, whatever the answer. The
 /// lane goes on with the next one.
 #[tokio::test]

@@ -176,6 +176,8 @@ pub struct OpBatch {
     queued: Vec<SignedMessage>,
     protocol: Option<String>,
     kept_id_key: Option<KeptIdKey>,
+    /// See [`OpBatch::moving_records`].
+    moves_records: bool,
 }
 
 #[derive(Clone)]
@@ -226,6 +228,13 @@ impl OpBatch {
     /// (Dispatch wire 6.3).
     pub fn op_if(mut self, kind: OpKind, conditions: Vec<Condition>) -> Self {
         self.ops.push((conditions, kind));
+        self
+    }
+
+    /// The batch deletes records whose values are in a history file, which nothing else may
+    /// (Dispatch spec 10.3, 10.4).
+    pub(super) fn moving_records(mut self) -> Self {
+        self.moves_records = true;
         self
     }
 
@@ -696,6 +705,7 @@ impl App {
                 pubky_dispatch_core::ops::check_permanent(put, self.state.meta.generation)
                     .map_err(|refused| Refusal::Usage(refused.reason))?;
                 if put.value_sealed.looks_like_delete()
+                    && !batch.moves_records
                     && let Some(collection) = self.collection_of(put)
                 {
                     self.protocols.check_delete(&collection)?;
