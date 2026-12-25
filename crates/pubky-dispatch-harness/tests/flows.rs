@@ -8,10 +8,12 @@
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 use std::panic::AssertUnwindSafe;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::FutureExt;
 
 use pubky_dispatch::http::route::route;
+use pubky_dispatch::store::testing::{HOLDING_ENV, MAX_HOLDING};
 use pubky_dispatch_client::transport::{Request, Response};
 use pubky_dispatch_core::enc::{b64, unb64};
 use pubky_dispatch_harness::allowed::ALLOWED;
@@ -70,6 +72,43 @@ impl CachedFlow {
             .await;
         result.as_ref().map(Option::as_ref).map_err(String::as_str)
     }
+}
+
+/// How many flows [`compare_all`] compares at once. A run holds one of the process's test
+/// database slots ([`MAX_HOLDING`], [`HOLDING_ENV`]): two stay free for the other tests of
+/// this program.
+fn comparisons_at_once() -> usize {
+    let slots = std::env::var(HOLDING_ENV)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|slots| *slots > 0)
+        .unwrap_or(MAX_HOLDING);
+    slots.saturating_sub(2).max(1)
+}
+
+/// Compare every flow of `flows`, several at a time, for [`check_comparisons`] to judge: each
+/// flow keeps its result, a failure too. A run keeps its caller's thread until it ends, so
+/// each of the comparisons at once has a thread of its own, named as the caller's.
+fn compare_all(flows: &[CachedFlow]) {
+    let next = AtomicUsize::new(0);
+    let name = std::thread::current().name().unwrap_or("flows").to_owned();
+    std::thread::scope(|scope| {
+        for _ in 0..comparisons_at_once() {
+            std::thread::Builder::new()
+                .name(name.clone())
+                .spawn_scoped(scope, || {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .expect("a runtime");
+                    while let Some(flow) = flows.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        // check_comparisons reports a failure, under the flow's name.
+                        let _ = runtime.block_on(flow.comparison(compare_backends));
+                    }
+                })
+                .expect("a thread");
+        }
+    });
 }
 
 async fn check_comparisons(
@@ -194,6 +233,7 @@ async fn distorted(
 
 #[tokio::test]
 async fn test_flows_answer_alike_at_the_service_and_the_scripted_dispatch() {
+    compare_all(&CACHED_FLOWS);
     check_comparisons(&CACHED_FLOWS, compare_backends)
         .await
         .unwrap_or_else(|failure| panic!("{failure}"));

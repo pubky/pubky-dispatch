@@ -22,9 +22,8 @@ use super::*;
 use crate::app::{
     Alarm, AppError, AppEvent, ClaimOp, Collection, DOC_CACHE_MS, Delivery, IdentityRefresh,
     KeptReason, MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, ObligationDeadline, OpBatch,
-    OutgoingMessage, QueuedMessage, RecordContent, RecordRead, RecordTarget, Refusal,
-    UNDELIVERABLE_QUICK_MS, UNDELIVERABLE_RETRY_MS, UndeliverableReason, Unopened, WriteBase,
-    claim_conflict,
+    OutgoingMessage, RecordContent, RecordRead, RecordTarget, Refusal, UNDELIVERABLE_QUICK_MS,
+    UNDELIVERABLE_RETRY_MS, UndeliverableReason, Unopened, WriteBase, claim_conflict,
 };
 use crate::error::TransportError;
 use crate::store::StoreHandle;
@@ -34,6 +33,7 @@ use crate::testing::{Fault, PeerDispatch, Router};
 use crate::transport::Transport;
 
 pub(super) mod collection_index;
+mod histories;
 mod kept_copies;
 mod seen_marks;
 
@@ -79,6 +79,9 @@ pub(crate) struct ItemsProtocol {
     pub(crate) forbids_deletes: std::sync::atomic::AtomicBool,
     /// Whether the finished records of the protocol's collections move to history files.
     pub(crate) has_history: std::sync::atomic::AtomicBool,
+    /// The item each receive step asks for in the history, and what it was told.
+    asks_moved: std::sync::Mutex<Option<[u8; 32]>>,
+    told_moved: std::sync::Mutex<Vec<crate::app::Moved>>,
     /// An item no write may hold, seen or not: a check of the protocol's own that a first
     /// write fails too.
     pub(crate) forbidden: std::sync::Mutex<Option<String>>,
@@ -146,6 +149,10 @@ impl Protocol for ItemsProtocol {
         message: &ReceivedMessage,
         cx: &mut crate::app::ReceiveContext<'_>,
     ) -> Outcome {
+        if let Some(key) = &*self.asks_moved.lock().unwrap() {
+            let told = cx.moved(&items().name, &items().policy, key, 0).unwrap();
+            self.told_moved.lock().unwrap().push(told);
+        }
         if self
             .append_item_on_note
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -288,12 +295,24 @@ impl Protocol for ItemsProtocol {
                 .load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    fn history_of(&self, _: &str, _: &Policy) -> Option<crate::app::History> {
-        let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+    fn history_of(&self, _: &str, policy: &Policy) -> Option<crate::app::History> {
+        let own = |policy: &Policy| {
+            let scopes: Vec<_> = policy.write_scopes.iter().map(String::as_str).collect();
+            let policy = Policy::new(&policy.read_scope, &scopes).permanent(None);
+            Collection::new("sample.history", policy)
+        };
+        let collections = self.collections.lock().unwrap();
+        let named = collections.iter().flatten();
+        let record = named
+            .into_iter()
+            .find(|collection| collection.name == "sample.history")
+            .filter(|collection| collection.family == crate::app::PolicyFamily::Fixed)
+            .cloned()
+            .unwrap_or_else(|| own(policy));
         self.has_history
             .load(std::sync::atomic::Ordering::SeqCst)
             .then(|| crate::app::History {
-                record: RecordTarget::new(Collection::new("sample.history", policy), b""),
+                record: RecordTarget::new(record, b""),
                 folder: "/priv/sample/history/".into(),
             })
     }
@@ -955,11 +974,10 @@ fn asked_of_bob(s: &Setup) -> usize {
     log.iter().filter(|line| line.contains(PEER_ORIGIN)).count()
 }
 
-/// Whether a flush asks bob's Dispatch for anything. It leaves nothing for another flush.
+/// Whether a flush asks bob's Dispatch for anything.
 async fn flush_asks_bob(s: &Setup, app: &mut App) -> bool {
     let before = asked_of_bob(s);
-    let report = app.flush_outbox().await.unwrap();
-    assert!(!report.more, "{report:?}");
+    app.flush_outbox().await.unwrap();
     asked_of_bob(s) > before
 }
 
@@ -980,7 +998,7 @@ async fn test_flush_outbox_tries_a_refused_message_often_at_first_then_hourly() 
     let mut app = s.join("wallet").await;
     s.peer.lock().admitted = Some(Default::default());
     let (msg_id, _) = app.send(s.note("one")).await.unwrap();
-    // Every pass of the first minutes tries it.
+    // Every flush of the first minutes tries it.
     for _ in 1..5 {
         s.w.clock.advance_ms(60_000);
         assert!(flush_asks_bob(&s, &mut app).await);
@@ -1086,8 +1104,8 @@ async fn test_flush_outbox_tries_a_refused_message_once_the_own_certificate_is_r
     assert!(!flush_asks_bob(&s, &mut app).await);
 }
 
-/// A call that sends to the recipient makes its try whatever the time. Once one message is
-/// taken, the others go too.
+/// A call that sends to the recipient makes its try whatever the time, and no older message
+/// goes along. Once one is taken, the others are due, right after it and without the call.
 #[tokio::test]
 async fn test_flush_message_tries_a_refused_message_at_once() {
     let s = Setup::new();
@@ -1104,13 +1122,16 @@ async fn test_flush_message_tries_a_refused_message_at_once() {
     s.peer.lock().admitted = None;
     let (third, delivery) = app.send(s.note("three")).await.unwrap();
     assert!(accepted(&delivery), "{delivery:?}");
-    let report = app.flush_outbox().await.unwrap();
-    assert_eq!(report.done, vec![first.clone(), second.clone()]);
+    assert_eq!(s.peer.received(), vec![third.clone()]);
+    let refused = [first.clone(), second.clone()];
+    assert_eq!(app.messages_to_send(), refused.into());
+    assert!(flush_asks_bob(&s, &mut app).await);
     assert_eq!(s.peer.received(), vec![third, first, second]);
+    assert!(!flush_asks_bob(&s, &mut app).await);
 }
 
-/// Refused messages that a pass leaves out cost it no request and no commit, don't count
-/// towards the four tries of a flush, and leave nothing for another flush.
+/// Refused messages that a flush leaves out cost it no request and no commit, and open no lane
+/// to their recipient.
 #[tokio::test]
 async fn test_flush_outbox_leaves_twenty_refused_messages_out_without_a_request() {
     let s = Setup::new();
@@ -1126,8 +1147,8 @@ async fn test_flush_outbox_leaves_twenty_refused_messages_out_without_a_request(
         s.w.clock.advance_ms(1);
         refused.push(app.send(s.note(&format!("n{n}"))).await.unwrap().0);
     }
-    // A whole pass within them, so that none is under way.
-    while app.flush_outbox().await.unwrap().more {}
+    // Whose Dispatches lack the own `identity.json` is noted then.
+    app.flush_outbox().await.unwrap();
     // The last one's first minutes are over too.
     s.w.clock.advance_ms(UNDELIVERABLE_QUICK_MS);
     // A copy older than 10 minutes would have bob's `identity.json` read.
@@ -1135,32 +1156,24 @@ async fn test_flush_outbox_leaves_twenty_refused_messages_out_without_a_request(
     let before = s.log();
     let reads = s.w.homeserver.identity_reads(&s.w.bob.public());
     let commits = store.commits();
-    let queued = |queued: Vec<QueuedMessage>| -> Vec<_> {
-        let ids = queued.into_iter().map(|message| message.msg_id);
-        ids.collect()
-    };
-    assert_eq!(
-        queued(app.queued_messages("sample").await.unwrap()),
-        refused
-    );
-    assert!(app.queued_for_flush("sample").await.unwrap().is_empty());
     let report = app.flush_outbox().await.unwrap();
     assert_eq!(report.queued, refused);
-    assert!(!report.more, "{report:?}");
-    assert_eq!(s.log(), before);
-    // Nor does a flush that leaves the lookups to the host name them.
-    let report = app.flush_outbox_apart(&Default::default()).await.unwrap();
-    assert!(report.apart.is_empty() && !report.more, "{report:?}");
+    app.flush_outbox_apart().await.unwrap();
+    assert!(app.work_due().is_empty());
     assert_eq!(s.log(), before);
     assert_eq!(s.w.homeserver.identity_reads(&s.w.bob.public()), reads);
     assert_eq!(store.commits(), commits);
-    // One queued behind them goes in the first flush.
-    s.peer.lock().admitted = None;
+    // One queued behind them goes with the next flush, alone while it is refused as well.
     let next = app.queue(s.note("next")).await.unwrap();
-    let looked_at = queued(app.queued_for_flush("sample").await.unwrap());
-    assert_eq!(looked_at, vec![next.clone()]);
-    let report = app.flush_outbox().await.unwrap();
-    assert_eq!(report.done, vec![next]);
+    app.flush_outbox_apart().await.unwrap();
+    assert_eq!(app.messages_to_send(), [next.clone()].into());
+    app.flush_outbox().await.unwrap();
+    assert_eq!(app.queued_messages("sample").await.unwrap().len(), 21);
+    s.peer.lock().admitted = None;
+    app.flush_outbox().await.unwrap();
+    let mut received = vec![next];
+    received.extend(refused);
+    assert_eq!(s.peer.received(), received);
 }
 
 #[tokio::test]
@@ -1180,36 +1193,6 @@ async fn test_flush_outbox_tries_a_refused_resend_hourly_after_the_first_minutes
     s.w.clock.advance_ms(UNDELIVERABLE_RETRY_MS);
     let report = app.flush_outbox().await.unwrap();
     assert_eq!(report.done, vec![msg_id], "{report:?}");
-}
-
-/// One message alone is told as the list of all tells it, one the passes leave out too,
-/// without a read of the others.
-#[tokio::test]
-async fn test_queued_message_tells_of_one_message() {
-    let s = Setup::new();
-    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
-    let request = s.approve(&app_keys("wallet"), &ALL_PERMISSIONS);
-    let env = s.env_on(store.clone());
-    let mut app = App::join(env, s.protocol.clone(), World::config(), request)
-        .await
-        .unwrap();
-    let first = refused_for_a_while(&s, &mut app).await;
-    let second = app.queue(s.note("two")).await.unwrap();
-    app.hold_message("sample", &second).await.unwrap();
-    let all = app.queued_messages("sample").await.unwrap();
-    assert_eq!(all.len(), 2);
-    store.fail_scan(b"out/", 0);
-    for (msg_id, told) in [first, second.clone()].iter().zip(all) {
-        let one = app.queued_message("sample", msg_id).await.unwrap();
-        assert_eq!(one, Some(told));
-    }
-    assert!(app.queued_messages("sample").await.is_err());
-    app.withdraw_message("sample", &second).await.unwrap();
-    assert_eq!(app.queued_message("sample", &second).await.unwrap(), None);
-    assert!(matches!(
-        app.queued_message("other", &second).await,
-        Err(AppError::Refused(Refusal::Usage(_)))
-    ));
 }
 
 #[tokio::test]
@@ -1310,7 +1293,7 @@ async fn test_send_unknown_code_is_queued_then_told_after_30_days() {
     );
 }
 
-/// A code no rule names doesn't say that the recipient won't have the message, so every pass
+/// A code no rule names doesn't say that the recipient won't have the message, so every flush
 /// goes on trying it.
 #[tokio::test]
 async fn test_flush_outbox_goes_on_trying_after_an_unknown_code() {
@@ -1716,14 +1699,13 @@ async fn test_send_own_identity_goes_to_recent_peers_after_a_removal() {
 #[tokio::test]
 async fn test_pause_before_the_own_identity_goes_to_recent_peers() {
     // The delivery owed is all the loaded app has to send: it meets the pause as any write
-    // does, and the delivery isn't counted as judged.
+    // does, and the delivery stays owed.
     let s = Setup::new();
     let phone = s.join("phone").await.app_id();
     let mut app = s.join("wallet").await;
     app.send(s.note("hello")).await.unwrap();
     app.receive(None).await.unwrap();
     let me = app.app_id();
-    let ns = crate::store::client_namespace(&me);
     remove_app(&s, phone);
     other_copy_registers(&s.w.dispatch, &app.cert().clone(), 1);
     drop(app);
@@ -1731,7 +1713,6 @@ async fn test_pause_before_the_own_identity_goes_to_recent_peers() {
         .await
         .unwrap();
     app.refresh_identity().await.unwrap();
-    let judged = s.w.store.get(&ns, b"peers_doc").unwrap();
     s.peer.lock().requests.clear();
     assert_eq!(
         *app.flush_outbox().await.unwrap_err().unkept(),
@@ -1739,7 +1720,7 @@ async fn test_pause_before_the_own_identity_goes_to_recent_peers() {
     );
     assert_eq!(app.pause().map(|pause| pause.n), Some(1));
     assert!(s.peer.routes().is_empty(), "{:?}", s.peer.routes());
-    assert_eq!(s.w.store.get(&ns, b"peers_doc").unwrap(), judged);
+    assert!(app.owes_identity(&s.w.bob.public()).await.unwrap());
 }
 
 #[tokio::test]
@@ -3753,9 +3734,11 @@ async fn test_records_followed_proof_upgrades_and_survives_a_proofless_read() {
 
 #[tokio::test]
 async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
+    // More records than one read lists, one a page.
+    let records = crate::app::LISTING_PAGES_PER_READ as usize + 2;
     let s = Setup::new();
     let mut writer = s.join("wallet").await;
-    for n in 0..6 {
+    for n in 0..records {
         let name = format!("item-{n}");
         writer
             .put_record(&s.target(&name), &value(&[&name]), vec![])
@@ -3782,7 +3765,7 @@ async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
         .unwrap()
         .unwrap();
     assert_eq!(current.identity, reader.identity());
-    assert_eq!(current.live.len(), 6);
+    assert_eq!(current.live.len(), records);
     assert!(current.uncertain_keys.is_empty());
     assert!(
         writer
@@ -3802,7 +3785,7 @@ async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.live.len(), 7);
+    assert_eq!(current.live.len(), records + 1);
     assert!(current.uncertain_keys.is_empty());
     reader.delete_record(&local, vec![]).await.unwrap();
     assert_eq!(
@@ -3813,7 +3796,7 @@ async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
             .unwrap()
             .live
             .len(),
-        6
+        records
     );
     assert_eq!(s.w.dispatch.lock().shared.listings, listed);
 
@@ -3834,7 +3817,7 @@ async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(current.live.len(), 5);
+    assert_eq!(current.live.len(), records - 1);
     assert!(current.uncertain_keys.is_empty());
 }
 
@@ -9300,16 +9283,19 @@ async fn test_claims_read_again_at_most_a_bound_per_read() {
     let s = Setup::new();
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
-    let claims: Vec<[u8; 32]> = (0..=crate::app::CLAIM_REREADS_PER_READ)
+    let claims: Vec<[u8; 32]> = (0..crate::app::CLAIM_REREADS_PER_READ + 2)
         .map(|n| [u8::try_from(n).unwrap() + 0x50; 32])
         .collect();
     for claim in &claims {
         attempt_as(&mut wallet, *claim, 0, ATTEMPT).await;
     }
     phone.receive(None).await.unwrap();
-    // One claim's done compacts it: every claim the phone follows is marked, and one read
-    // reads the bound of them; the rest wait for the next read, which sees no new stub.
+    // One claim's done compacts it: every claim the phone follows is marked. The list of claims
+    // answers for that one, but not for the others, whose attempts are orphaned by then: one
+    // read reads the bound of them, and the rest wait for the next read, which sees no new
+    // stub.
     report_as(&mut wallet, claims[0], 1, ATTEMPT, true).await;
+    s.w.clock.advance_ms(3_601_000);
     let from = s.log().len();
     phone.receive(None).await.unwrap();
     assert_eq!(claim_reads(&s, from), crate::app::CLAIM_REREADS_PER_READ);
@@ -10423,11 +10409,13 @@ async fn test_records_write_of_another_record_names_no_app() {
 
 #[tokio::test]
 async fn test_records_listing_reads_at_most_its_page_budget_and_goes_on() {
-    // Six records, one a page: a call lists four and says more; the next goes on from
-    // there to the end. The call after that starts at the beginning again.
+    // Two records more than a call's page budget, one a page: a call lists its budget and
+    // says more; the next goes on from there to the end. The call after that starts at the
+    // beginning again.
+    let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    for n in 0..6 {
+    for n in 0..budget + 2 {
         let name = format!("n{n}");
         app.put_record(&s.target(&name), &value(&[name.as_str()]), vec![])
             .await
@@ -10438,17 +10426,14 @@ async fn test_records_listing_reads_at_most_its_page_budget_and_goes_on() {
     let before = listings();
     let first = app.list_collection(&items()).await.unwrap();
     assert!(first.more, "{first:?}");
-    assert_eq!(first.records, 4);
-    assert_eq!(
-        listings() - before,
-        u64::from(crate::app::LISTING_PAGES_PER_READ)
-    );
+    assert_eq!(first.records, budget);
+    assert_eq!(listings() - before, budget);
     let second = app.list_collection(&items()).await.unwrap();
     assert!(!second.more, "{second:?}");
     assert_eq!(second.records, 2);
     let third = app.list_collection(&items()).await.unwrap();
     assert!(third.more, "{third:?}");
-    assert_eq!(third.records, 4);
+    assert_eq!(third.records, budget);
 }
 
 #[tokio::test]
@@ -10550,13 +10535,14 @@ async fn test_records_retained_child_key_reads_the_same_collection_after_a_paren
 
 #[tokio::test]
 async fn test_records_listing_named_permanent_generations_restarts_a_narrow_scan() {
+    let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
     let s = Setup::new();
     let family = Collection::with_permanent_generations("sample.items", "sample-a", &["sample-a"]);
     *s.protocol.collections.lock().unwrap() = Some(vec![family.clone()]);
     let mut reader = s.join("wallet").await;
     let mut writer = s.join("phone").await;
     let named = |g| Collection::new(&family.name, family.policy.clone().permanent(Some(g)));
-    for n in 0..6 {
+    for n in 0..budget + 2 {
         let key = format!("recipient-{n}");
         writer
             .put_record(
@@ -10570,17 +10556,17 @@ async fn test_records_listing_named_permanent_generations_restarts_a_narrow_scan
     s.w.dispatch.lock().max_page_bytes = 1;
     let first = reader.list_collection(&named(2)).await.unwrap();
     assert!(first.more);
-    assert_eq!(first.records, 4);
+    assert_eq!(first.records, budget);
     assert!(reader.records_of(&family.name).await.unwrap().is_empty());
 
     let first = reader.list_collection(&family).await.unwrap();
     assert!(first.more);
-    assert_eq!(first.records, 4);
+    assert_eq!(first.records, budget);
     let second = reader.list_collection(&family).await.unwrap();
     assert!(!second.more);
     assert_eq!(second.records, 2);
     let found = reader.records_of(&family.name).await.unwrap();
-    assert_eq!(found.len(), 6);
+    assert_eq!(found.len() as u64, budget + 2);
     assert!(
         found
             .iter()
@@ -10598,9 +10584,10 @@ async fn test_records_listing_named_permanent_generations_restarts_a_narrow_scan
 
 #[tokio::test]
 async fn test_records_list_collections_reads_at_most_its_page_budget_and_goes_on() {
+    let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    for n in 0..6 {
+    for n in 0..budget + 2 {
         let name = format!("n{n}");
         app.put_record(&s.target(&name), &value(&[name.as_str()]), vec![])
             .await
@@ -10610,13 +10597,43 @@ async fn test_records_list_collections_reads_at_most_its_page_budget_and_goes_on
     let listings = || s.w.dispatch.lock().shared.listings;
     let before = listings();
     assert!(app.list_collections().await.unwrap(), "more");
-    assert_eq!(
-        listings() - before,
-        u64::from(crate::app::LISTING_PAGES_PER_READ)
-    );
+    assert_eq!(listings() - before, budget);
     assert!(!app.list_collections().await.unwrap(), "to the end");
-    assert_eq!(listings() - before, 6);
+    assert_eq!(listings() - before, budget + 2);
     assert!(!app.listing_owed().await.unwrap());
+}
+
+#[tokio::test]
+async fn test_receive_lists_five_small_collections_at_one_read() {
+    // Each collection takes a page, an empty one too. A joining app lists all five at its
+    // first read, the two with a record and the three without.
+    let s = Setup::new();
+    let collections: Vec<Collection> = (0..5)
+        .map(|n| {
+            Collection::new(
+                &format!("sample.items{n}"),
+                Policy::new("sample-a", &["sample-a"]),
+            )
+        })
+        .collect();
+    *s.protocol.collections.lock().unwrap() = Some(collections.clone());
+    let mut writer = s.join("phone").await;
+    let mut keys = Vec::new();
+    for collection in &collections[..2] {
+        let target = RecordTarget::new(collection.clone(), b"first");
+        let written = writer.put_record(&target, &value(&["a"]), vec![]).await;
+        keys.push(written.unwrap().key);
+    }
+    let mut reader = s.join("wallet").await;
+    assert!(reader.listing_owed().await.unwrap());
+    let before = s.w.dispatch.lock().shared.listings;
+    let report = reader.receive(None).await.unwrap();
+    assert!(!report.more, "{report:?}");
+    assert_eq!(s.w.dispatch.lock().shared.listings - before, 5);
+    assert!(!reader.listing_owed().await.unwrap());
+    for key in keys {
+        assert!(reader.shared_record(&key).await.unwrap().is_some());
+    }
 }
 
 #[test]
@@ -15954,7 +15971,7 @@ async fn renewal_widening_a_listing(split: bool) {
         .await
         .unwrap();
     let key = phone.record_key(&till).unwrap();
-    for n in 0..6 {
+    for n in 0..crate::app::LISTING_PAGES_PER_READ + 2 {
         let target = RecordTarget::new(big.sub_scope("kiosk").unwrap(), format!("b{n}").as_bytes());
         phone
             .put_record(&target, &value(&["b"]), vec![])
@@ -15973,7 +15990,7 @@ async fn renewal_widening_a_listing(split: bool) {
     wallet.receive_known(None).await.unwrap();
     assert_eq!(wallet.cert().hash(), earlier.hash());
     // A missed item owes a listing; with one record a page, the family's one page, then
-    // three of the six of `sample.big`.
+    // the records of `sample.big`, more than the rest of the read's page budget.
     if split {
         s.w.dispatch.lock().max_page_bytes = 1;
     }
@@ -16258,8 +16275,9 @@ async fn test_records_listing_that_goes_on_still_publishes_what_is_owed_once_a_r
         .unwrap();
     let me = app.app_id();
     let path = pubky_dispatch_core::records::app_record_path(&me);
-    // Fourteen records, one a listing page: a listing takes four reads.
-    for n in 0..14 {
+    // Three reads' page budgets and two records more, one a listing page: a listing takes
+    // four reads.
+    for n in 0..3 * crate::app::LISTING_PAGES_PER_READ + 2 {
         let target = RecordTarget::new(items(), format!("n{n}").as_bytes());
         app.put_record(&target, &value(&["a"]), vec![])
             .await
@@ -17884,18 +17902,11 @@ async fn test_send_two_slow_failing_peers_dont_starve_the_others() {
         })
     });
     app.refresh_identity().await.unwrap();
-    let mut flushes = 0;
-    loop {
-        flushes += 1;
-        if !app.flush_outbox().await.unwrap().more {
-            break;
-        }
-        assert!(flushes < 10, "the loop settles");
-    }
+    app.flush_outbox().await.unwrap();
     let held = s.peer.lock().peers.get(&s.w.alice.public()).cloned();
     assert!(
         held.is_some_and(|held| held.version() == doc.version()),
-        "the healthy Dispatch has the removal after {flushes} flushes"
+        "the healthy Dispatch has the removal"
     );
 }
 

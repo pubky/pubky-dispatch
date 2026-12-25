@@ -3292,36 +3292,33 @@ fn version_ahead(world: &World, doc: &IdentityDoc, signer: [u8; 16]) -> Vec<u8> 
     serde_json::to_vec(doc.signed()).unwrap()
 }
 
-/// What the Homeserver shows once the service says that it holds another account, as often as
-/// it does: nothing new, a version of another install or a later one of this install's own, or
-/// the backup of a later version of the signer.
-const CONFLICTS: [(usize, &str); 6] = [
-    (usize::MAX, "nothing new"),
-    (1, "nothing new"),
-    (usize::MAX, "another install"),
-    (1, "another install"),
-    (1, "records behind"),
-    (1, "a later signer"),
+/// What the Homeserver shows once the service says that it holds another account: nothing
+/// new, a version of another install or a later one of this install's own, or the backup of a
+/// later version of the signer.
+const CONFLICTS: [&str; 4] = [
+    "nothing new",
+    "another install",
+    "records behind",
+    "a later signer",
 ];
 
 #[tokio::test]
 async fn test_role_conflict_at_any_request_drops_nothing() {
     // At each request of each kind of work in turn, the service says that it holds another
-    // account, once or from then on. No step takes that as a refusal of what it sent: it is
-    // the error, no alert says that something was refused or is owed, and the work goes on
-    // once the service answers for the account again. Where the Homeserver shows by then what
-    // stops this install, the call says that instead. Met once, it ends the call all the
-    // same: nothing more is sent.
+    // account. No step takes that as a refusal of what it sent: it is the error, no alert says
+    // that something was refused or is owed, and the work goes on once the service answers for
+    // the account again. Where the Homeserver shows by then what stops this install, the call
+    // says that instead. It ends the call: nothing more is sent.
     let mut requests = std::collections::BTreeSet::new();
     for step in STEPS {
-        for (times, shown) in CONFLICTS {
+        for shown in CONFLICTS {
             // Only a hand-over's own checks end it, whatever the Homeserver shows.
             if shown != "nothing new" && step == "a hand-over" {
                 continue;
             }
             let mut stops = 0;
             for after in 0.. {
-                let label = format!("{step}, {times} times after {after}, {shown}");
+                let label = format!("{step}, after {after}, {shown}");
                 let case = Enrolled::new().await;
                 let world = &case.world;
                 let later = later_backup(world);
@@ -3343,7 +3340,7 @@ async fn test_role_conflict_at_any_request_drops_nothing() {
                 };
                 let replaced = Arc::new(Mutex::new(None));
                 let (homeserver, kept) = (world.homeserver.clone(), replaced.clone());
-                let (env, met) = env_conflicting(world, &store, (after, times), move || {
+                let (env, met) = env_conflicting(world, &store, (after, 1), move || {
                     if let Some((path, bytes)) = &copy {
                         kept.lock()
                             .unwrap()

@@ -599,6 +599,7 @@ impl Inner {
         fresh.feed_limit = self.feed_limit;
         fresh.max_page_bytes = self.max_page_bytes;
         fresh.max_page_scan = self.max_page_scan;
+        fresh.positions_per_page = self.positions_per_page;
         fresh.keep_passed = self.keep_passed;
         fresh.open_admission = self.open_admission;
         fresh.faults = std::mem::take(&mut self.faults);
@@ -670,6 +671,7 @@ impl Inner {
         fresh.feed_limit = self.feed_limit;
         fresh.max_page_bytes = self.max_page_bytes;
         fresh.max_page_scan = self.max_page_scan;
+        fresh.positions_per_page = self.positions_per_page;
         fresh.keep_passed = self.keep_passed;
         fresh.open_admission = self.open_admission;
         fresh.faults = std::mem::take(&mut self.faults);

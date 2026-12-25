@@ -393,7 +393,7 @@ impl App {
         let result = self.client.feed(query).await;
         let page = self.take(result).await?;
         // A historical lookup must not move the ordinary feed or its checkpoint.
-        match chain.feed_page(&page, self.now(), self.state.device.multi_device) {
+        match chain.feed_page(&page, seq, self.state.device.multi_device) {
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             result => {
                 result?;

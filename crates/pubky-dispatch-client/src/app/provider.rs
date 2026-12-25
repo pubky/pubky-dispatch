@@ -347,9 +347,11 @@ impl App {
         Ok(())
     }
 
-    /// Whether `sample` came within [`FRESH_SERVICE_TIME_MS`] on the device clock.
+    /// Whether `sample` is a time of the service followed now that came within
+    /// [`FRESH_SERVICE_TIME_MS`] on the device clock.
     pub(super) fn is_fresh(&self, sample: Option<&super::ServiceTimeSample>) -> bool {
         sample
+            .filter(|sample| sample.key == self.state.meta.service_key)
             .and_then(|sample| self.clock.elapsed(&sample.local))
             .is_some_and(|elapsed| elapsed <= FRESH_SERVICE_TIME_MS)
     }
@@ -1325,34 +1327,30 @@ impl App {
                     "Dispatch wire 7.4.4: a page that doesn't move past the position asked".into(),
                 ));
             }
-            let now = self.now();
             let Some(chain) = self.state.chain.as_mut() else {
                 return Ok(());
             };
-            let checked = match chain.feed_page(&page, now, multi) {
+            let checked = match chain.feed_page(&page, after.seq, multi) {
                 Ok(checked) => checked,
                 Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
                 Err(error) => return Err(error),
             };
+            let mut tx = self.tx()?;
+            self.keep_list_placements(&checked, &mut tx).await?;
+            // The records written there never come, and the deny list's history has the same
+            // gap (Dispatch spec 8.3). Reconcile mode starts anew, for every protocol (Dispatch
+            // spec 12.4 step 2.4).
             if let Some((verified_seq, checkpoint_seq)) = checked.gap {
-                self.events.push(AppEvent::ContinuityUnverified {
+                self.note_chain_gap((verified_seq, checkpoint_seq), true, &mut tx)
+                    .await?;
+                tx.delete(key::RECONCILED)?;
+                tx.report(AppEvent::ContinuityUnverified {
                     verified_seq,
                     checkpoint_seq,
                 });
             }
-            let mut tx = self.tx()?;
-            self.keep_list_placements(&checked, &mut tx).await?;
-            // The records written there never come, and the deny list's history has the same
-            // gap (Dispatch spec 8.3).
-            if let Some((verified_seq, _)) = checked.gap {
-                self.note_chain_gap(verified_seq, true, &mut tx).await?;
-            }
             if let Some(chain) = self.state.chain.as_mut() {
                 chain.write(&mut tx)?;
-            }
-            // Reconcile mode starts anew, for every protocol (Dispatch spec 12.4 step 2.4).
-            if checked.gap.is_some() {
-                tx.delete(key::RECONCILED)?;
             }
             self.commit(tx).await?;
             if !page.more {

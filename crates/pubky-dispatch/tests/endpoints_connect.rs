@@ -366,24 +366,32 @@ async fn test_connect_requests_cap_is_the_operators_at_most() {
 #[tokio::test]
 async fn test_connect_request_rates_per_sender_and_with_strangers_deliveries() {
     // Per sender, `connect_per_min`; each refusal is a hit on its flag, where flags are on.
-    let limits = Limits {
-        connect_per_min: 1,
-        flag_after: 3,
-        ..Limits::default()
-    };
-    let Some(replay) = serving(limits, 50).await else {
-        return;
-    };
-    assert!(pending(&ask(&replay).await));
-    let limited = ask(&replay).await;
-    assert_eq!(code(&limited), (429, json!("rate_limited")));
-    let hits: i64 = sqlx_scalar(
-        &replay,
-        "SELECT coalesce(sum(hits), 0)::bigint FROM sender_flags WHERE account_id = $1",
-    )
-    .await;
-    assert_eq!(hits, 1);
-    replay.db.drop_database().await.expect("drop");
+    for (flag_after, expected_hits) in [(0, 0), (3, 1)] {
+        let limits = Limits {
+            connect_per_min: 1,
+            flag_after,
+            ..Limits::default()
+        };
+        let Some(replay) = serving(limits, 50).await else {
+            return;
+        };
+        assert!(pending(&ask(&replay).await));
+        let limited = ask(&replay).await;
+        assert_eq!(code(&limited), (429, json!("rate_limited")));
+        let hits = sqlx_scalar(
+            &replay,
+            "SELECT coalesce(sum(hits), 0)::bigint FROM sender_flags WHERE account_id = $1",
+        )
+        .await;
+        assert_eq!(hits, expected_hits);
+        let keys = vectors("keys.json");
+        let path = format!("/v1/{}/allow", alice_id());
+        let request = app_request(app(&keys, "wallet"), "GET", &path, Vec::new(), ms(&at()));
+        let allow = replay.service.handle(request).await;
+        assert_eq!(allow.status, 200);
+        assert_eq!(body(&allow)["flagged"], json!([]));
+        replay.db.drop_database().await.expect("drop");
+    }
 
     // Per account, `stranger_per_min`, shared with strangers' `PUT /peers`: the delivery
     // took the minute's one.

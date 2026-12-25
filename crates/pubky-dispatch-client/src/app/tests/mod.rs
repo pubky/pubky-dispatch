@@ -11,7 +11,9 @@ mod flows;
 mod forget;
 mod held_cursor;
 mod held_reads;
+mod identity_beside_claim;
 mod kept_status;
+mod lanes;
 mod leave;
 pub(crate) mod moves;
 mod not_registered;
@@ -529,6 +531,12 @@ impl World {
 }
 
 impl App {
+    /// What `pubky`'s Homeserver gives now, for [`App::take_identity`] to take later.
+    pub(super) async fn identity_read(&mut self, pubky: &[u8; 32]) -> super::peer::IdentityRead {
+        let answer = self.ask_identity(pubky).ask().await;
+        answer.identity().unwrap().clone()
+    }
+
     /// Hold a fresh copy of `pubky`'s document, so a read of the feed judges its messages.
     pub(crate) async fn know(&mut self, pubky: &[u8; 32]) {
         let answer = self.ask_identity(pubky).ask().await;

@@ -48,6 +48,7 @@ mod history;
 mod identity;
 mod kept;
 mod keys;
+mod lane;
 mod next_body;
 mod order;
 mod own_record;
@@ -97,7 +98,10 @@ pub use events::{
 pub use feed::{FEED_PAGES_PER_READ, ReceiveReport, SENDER_REREAD_MS};
 pub use health::{ProviderHealth, RecoveryNotice};
 pub use held_cursor::HeldCursor;
-pub use history::History;
+pub use history::{
+    Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, LookUp, LookUpRead,
+    Moved, Wanted,
+};
 pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS};
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};
 pub use own_record::{HomeserverWriter, PUBLISHED_CHECK_MS, Publication, RecordExpiry};
@@ -105,7 +109,8 @@ pub use parked::{ParkedMessage, ParkedSummary};
 pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
 pub use peer::{
-    FileRead, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, drive_peers,
+    FileRead, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, StepAnswer, StepAsk,
+    drive_peers,
 };
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
@@ -151,8 +156,8 @@ pub use claims::{
 };
 pub use context::{ClaimFetch, LocalView, ReceiveContext, RestoreContext};
 pub use directory::{
-    DispatchAnswer, DispatchCopy, HomeserverCopy, IdentityLookup, Initiator, LookedUpRecipient,
-    MayAct, PEER_DELIVERY_MS, PeerIdentity,
+    DispatchAnswer, DispatchCopy, HomeserverCopy, IdentityLookup, Initiator, MayAct,
+    PEER_DELIVERY_MS, PeerIdentity,
 };
 pub use records::{
     Collection, CollectionListed, CurrentCollection, FlaggedWrite, KeptOp, KeptReason,
@@ -161,15 +166,15 @@ pub use records::{
 };
 pub use send::{
     AppendDecision, Delivery, DeliveryOrigin, DeliveryView, MAX_APPEND_RECORDS,
-    MAX_CARRIED_OUTBOX_BYTES, OUTBOX_TRIES_PER_FLUSH, OutboxDelivery, OutboxReport,
-    OutgoingMessage, QueuedMessage, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage,
-    SignedMessage, UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_QUICK_MS,
-    UNDELIVERABLE_RETRY_MS, UNDELIVERABLE_TRIES, UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
+    MAX_CARRIED_OUTBOX_BYTES, OutboxDelivery, OutboxReport, OutgoingMessage, QueuedMessage,
+    ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage, SignedMessage, UNDELIVERABLE_MAX_MS,
+    UNDELIVERABLE_MS, UNDELIVERABLE_QUICK_MS, UNDELIVERABLE_RETRY_MS, UNDELIVERABLE_TRIES,
+    UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
@@ -250,16 +255,13 @@ pub struct AppConfig {
     /// - [`App::receive`]'s looping steps start no further request, each after its first,
     ///   and the read says [`ReceiveReport::more`], what is left kept for the next read;
     /// - [`App::update_record`] tries no further write;
-    /// - [`App::flush_outbox`] starts no further unit after its first, and says
-    ///   [`OutboxReport::more`];
     /// - [`App::list_collection`] and [`App::list_collections`] ask for no further page
     ///   after their first, and [`App::peek`] reads no further page.
     ///
     /// Each in-flight HTTP send has its own timeout. [`App::submit_batch`] bounds its
-    /// work by the calls it makes. One message's delivery round ([`App::send`],
-    /// [`App::resend`], [`App::flush_message`]) checks elapsed time before retrying a
-    /// stale key, delivering a needed identity or rereading after an unverified answer. A signed
-    /// timestamp correction can add an HTTP send within a call.
+    /// work by the calls it makes, and so does a call that sends messages
+    /// ([`App::flush_outbox`]). A signed timestamp correction can add an HTTP send within a
+    /// call.
     pub call_budget_ms: u64,
 }
 
@@ -294,11 +296,6 @@ impl CallBudget {
     /// Whether the call left something because another one waited.
     pub(crate) fn gave_way(&self) -> bool {
         self.gave_way.load(Ordering::Relaxed)
-    }
-
-    /// Don't count `ms` of the time since the call began.
-    fn leave_out(&mut self, ms: u64) {
-        self.began_ms = self.began_ms.saturating_add(ms);
     }
 }
 
@@ -833,6 +830,12 @@ pub(crate) struct AppState {
     pub(crate) held: BTreeMap<u64, HeldEntry>,
     deletions: deletion::Observations,
     deletion_receipts: deletion::Receipts,
+    /// The indexes of histories opened from the store. In memory only.
+    open_indexes: history::OpenIndexes,
+    /// The indexes the Homeserver answered for and didn't give. In memory only.
+    withheld_indexes: history::WithheldIndexes,
+    /// The copies that a history file doesn't account for. In memory only.
+    compared_copies: history::ComparedCopies,
     put_backs: put_back::Holds,
     pub(crate) retries: BTreeMap<u64, RetryEntry>,
     /// The counts of the store's retries at entries stored locally, by local ID.
@@ -891,6 +894,8 @@ pub(crate) struct AppState {
 
 #[derive(Clone)]
 struct ServiceTimeSample {
+    /// The key of the service whose time it is.
+    key: [u8; 32],
     local: ClockSample,
     service_ms: u64,
 }
@@ -999,6 +1004,9 @@ pub struct App {
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
     time_fresh_at: Option<ServiceTimeSample>,
+    /// The run of the histories' background work under way ([`App::next_history_task`]), while
+    /// the host has it. In memory only: a run that ended anywhere loses nothing.
+    history_run: std::sync::Weak<()>,
     /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
     /// wait, both device clock, and the answer's code: no read sends the kept batches again in
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
@@ -1012,21 +1020,18 @@ pub struct App {
     /// memory only: it bounds the reads, and a restart may read once more.
     peer_rereads: HashMap<[u8; 32], u64>,
     /// The messages whose last try was refused as not admitted or not current, each with its
-    /// recipient and the time, app clock, for as long as the passes over the outbox may leave
-    /// it out ([`UNDELIVERABLE_RETRY_MS`]). Kept in memory only: an app just loaded tries each
-    /// once.
+    /// recipient and the time, app clock, for as long as the flushes may leave it out
+    /// ([`UNDELIVERABLE_RETRY_MS`]). Kept in memory only: an app just loaded tries each once.
     refused: HashMap<String, ([u8; 32], u64)>,
-    /// The recipients just looked up, with whether their `identity.json` couldn't be read from
-    /// their Homeservers: a send doesn't read such a one again, and there is no other lookup,
-    /// while the [`LookedUpRecipient`] is held, by the flush under way or by the host. So it
-    /// ends with a call dropped midway too.
-    looked_up: Vec<Weak<directory::LookedUp>>,
+    /// What is to be sent, and the lanes it goes in (`lane.rs`). In memory only.
+    lanes: lane::Lanes,
     /// The identities whose `identity.json` the public call under way couldn't read from their
     /// Homeservers, which it asks no second time ([`App::begin_reads`]).
     failed_reads: directory::FailedReads,
     /// The requests to other people's servers, and who waits for one (`peer.rs`). In memory
     /// only.
-    peer_requests: peer::PeerRequests,
+    /// On the heap: every caller that holds the app by value has its size on the stack.
+    peer_requests: Box<peer::PeerRequests>,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
     /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
@@ -1043,8 +1048,8 @@ pub struct App {
     /// [`AppEvent::HeldCursorAhead`], so a report isn't told again at every page; cleared by
     /// a page that isn't ahead. In memory only.
     held_ahead_told: Option<(u64, u64)>,
-    /// The read under way made a listing before handing any item: it covers a gap ahead its
-    /// first page shows (`feed.rs`). In memory only.
+    /// The read under way made a listing before handing any item, or before any of the page
+    /// it reads next: it covers a gap ahead that page shows (`feed.rs`). In memory only.
     listed_before_items: bool,
     /// Whether a protocol's listing waits for a scope key while the read under way goes on
     /// for the others, as its listing step left it. In memory only.
@@ -1052,7 +1057,8 @@ pub struct App {
     /// Whether the read under way made its listing for every protocol. In memory only.
     listed_every: bool,
     /// The lowest position a page of that listing was read at, in this read or an earlier
-    /// one, `None` when it asked for no page (`records::ListProgress`). In memory only.
+    /// one, 0 if the app held a record as it began, `None` when it asked for no page
+    /// (`records::ListProgress`). In memory only.
     listed_since: Option<(u64, u64)>,
     /// Whether the last listing step found no own app record in the directory that verifies,
     /// but one that doesn't (`records/page_reader.rs`). In memory only.
@@ -1360,6 +1366,9 @@ impl App {
                 held: BTreeMap::new(),
                 deletions: BTreeMap::new(),
                 deletion_receipts: BTreeMap::new(),
+                open_indexes: history::OpenIndexes::default(),
+                withheld_indexes: history::WithheldIndexes::default(),
+                compared_copies: history::ComparedCopies::default(),
                 put_backs: BTreeMap::new(),
                 retries: BTreeMap::new(),
                 stored_retries: BTreeMap::new(),
@@ -1429,6 +1438,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
+                history_run: std::sync::Weak::new(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -1438,9 +1448,9 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 refused: HashMap::new(),
-                looked_up: Vec::new(),
+                lanes: lane::Lanes::default(),
                 failed_reads: directory::FailedReads::default(),
-                peer_requests: peer::PeerRequests::default(),
+                peer_requests: Box::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -1487,7 +1497,7 @@ impl App {
             tx.put(key::DEVICE, &app.state.device)?;
             tx.put(key::CURSOR, &app.state.cursor)?;
             tx.put(key::JOIN, &app.state.join)?;
-            records::owe_listing(&mut tx, &app.protocols.names())?;
+            records::owe_first_listing(&mut tx, &app.protocols)?;
             tx.put(key::DUTY_EPOCH, &app.state.duty_epoch)?;
             tx.commit(&app.env.store).await?;
             app.finish_join().await?;
@@ -1563,10 +1573,8 @@ impl App {
                 (view, 0)
             }
         };
-        view.observe_head(head)?;
-        if let Some(time) = self.client.last_server_time() {
-            view.note_held(head.seq, time);
-        }
+        let proofs = first.map_or(&[][..], std::slice::from_ref);
+        view.observe_answer(head, proofs, self.client.last_server_time())?;
         view.write_all(tx)?;
         self.state.chain = Some(view);
         self.state.cursor = Cursor {
@@ -1650,6 +1658,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
+                history_run: std::sync::Weak::new(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -1659,9 +1668,9 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 refused: HashMap::new(),
-                looked_up: Vec::new(),
+                lanes: lane::Lanes::default(),
                 failed_reads: directory::FailedReads::default(),
-                peer_requests: peer::PeerRequests::default(),
+                peer_requests: Box::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -1688,6 +1697,7 @@ impl App {
             // What an earlier run kept unsigned is that run's: held aside, and told.
             app.hold_earlier_record_edits().await?;
             app.retell_base_unread().await?;
+            app.owe_new_collections().await?;
             app.await_waiting_senders().await?;
             Ok(app)
         })
@@ -1780,6 +1790,9 @@ impl App {
             held: reader.scan_numbered("held/").await?,
             deletions: deletion::load(reader).await?,
             deletion_receipts: deletion::load_receipts(reader).await?,
+            open_indexes: history::OpenIndexes::default(),
+            withheld_indexes: history::WithheldIndexes::default(),
+            compared_copies: history::ComparedCopies::default(),
             put_backs: put_back::load(reader).await?,
             retries: reader.scan_numbered("retry/").await?,
             stored_retries: reader.scan_numbered("sretry/").await?,
@@ -3468,6 +3481,9 @@ impl App {
                 held: backup.waiting.held.iter().copied().collect(),
                 deletions,
                 deletion_receipts,
+                open_indexes: history::OpenIndexes::default(),
+                withheld_indexes: history::WithheldIndexes::default(),
+                compared_copies: history::ComparedCopies::default(),
                 put_backs,
                 retries: backup.waiting.feed_retries.iter().copied().collect(),
                 stored_retries: backup.waiting.retries.iter().copied().collect(),
@@ -3664,6 +3680,7 @@ impl App {
                 duty_handed: 0,
                 duty_owners: BTreeMap::new(),
                 time_fresh_at: None,
+                history_run: std::sync::Weak::new(),
                 kept_wait: None,
                 loss_upload_wait: None,
                 published_check: None,
@@ -3673,9 +3690,9 @@ impl App {
                 read_done_ms: None,
                 peer_rereads: HashMap::new(),
                 refused: HashMap::new(),
-                looked_up: Vec::new(),
+                lanes: lane::Lanes::default(),
                 failed_reads: directory::FailedReads::default(),
-                peer_requests: peer::PeerRequests::default(),
+                peer_requests: Box::default(),
                 reads_begun: 0,
                 held_cursor_read: None,
                 last_collection_read: None,
@@ -3898,7 +3915,7 @@ impl App {
                         record.at_ms,
                     )?;
                 }
-                records::owe_listing(&mut tx, &protocols_names)?;
+                records::owe_first_listing(&mut tx, &app.protocols)?;
                 // The backup named in the commit that restores it, so the same one restored
                 // again finds it done (Dispatch spec 12.4).
                 tx.put(
@@ -5334,7 +5351,7 @@ impl App {
             // The App ID is the other copy's too: one left behind doesn't leave with it
             // (Dispatch spec 3.6). Nothing takes a leave back, so it looks each time, however
             // recently the app did.
-            self.own_key_checked = false;
+            self.uncheck_own_key();
             self.check_own_key().await?;
             if !self.leave_at_service(two_step).await? {
                 return Ok(false);
@@ -5496,6 +5513,7 @@ impl App {
         send::clear_on_leave(&mut tx)?;
         admission::clear_on_leave(&mut tx)?;
         kept::clear_on_leave(&mut tx)?;
+        history::clear_on_leave(&mut tx)?;
         let mut leave = self.state.leave.unwrap_or_default();
         leave.keys_deleted_ms = Some(now);
         tx.put(key::LEAVE, &leave)?;
@@ -5508,6 +5526,7 @@ impl App {
         self.forget_unawaited();
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
+        self.state.open_indexes.clear();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
     }
@@ -5676,6 +5695,7 @@ impl App {
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
             self.state = Self::read_state(&self.reader()).await?;
+            self.own_lists = None;
             self.validate_waiting_state()?;
             self.check_saved_records()?;
             self.client = self.own_read_client()?;
@@ -5857,6 +5877,7 @@ impl App {
                 let local = self.clock.sample();
                 let now = local.at_ms;
                 self.time_fresh_at = Some(ServiceTimeSample {
+                    key,
                     local,
                     service_ms: time,
                 });
@@ -5976,19 +5997,14 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return Ok(());
         };
-        chain.observe_head(head).map_err(|error| match error {
-            AppError::Alarm(alarm) => alarm,
-            other => Alarm::Rollback {
-                reason: other.to_string(),
-            },
-        })?;
-        if let Some(time) = time {
-            chain.note_held(head.seq, time);
-            for proof in proofs {
-                chain.note_held(proof.envelope().seq, time);
-            }
-        }
-        Ok(())
+        chain
+            .observe_answer(head, proofs, time)
+            .map_err(|error| match error {
+                AppError::Alarm(alarm) => alarm,
+                other => Alarm::Rollback {
+                    reason: other.to_string(),
+                },
+            })
     }
 
     /// The batch's operations, signed for the generation the app follows, with the

@@ -434,6 +434,9 @@ pub(crate) struct Inner {
     /// `None`: a lower bound gives pages of items the reader isn't shown, with `more`
     /// (Dispatch wire 7.4.4).
     pub(crate) max_page_scan: Option<usize>,
+    /// The positions a feed page covers at most, 1,000 as at the service, dropped ones
+    /// included (Dispatch wire 7.4.4).
+    pub(crate) positions_per_page: u64,
     /// The bodies of the requests an `Unreachable` fault failed.
     pub(crate) unreached: Vec<Vec<u8>>,
     /// The peer copies of other identities' `identity.json` (Dispatch wire 7.4.5).
@@ -572,6 +575,7 @@ impl Inner {
             feed_limit: None,
             max_page_bytes: MAX_PAGE_BYTES,
             max_page_scan: None,
+            positions_per_page: 1_000,
             unreached: Vec::new(),
             peers: HashMap::new(),
             appended: HashMap::new(),
@@ -1802,9 +1806,10 @@ impl ScriptedDispatch {
     pub fn push_unreadable(&self, sender: [u8; 32], accepted_at: u64) -> u64 {
         let mut inner = self.lock();
         let seq = inner.next_seq();
+        let entry_id = inner.entry_id(seq);
         inner.items.push(Item::Unreadable {
             seq,
-            entry_id: Inner::entry_id(seq),
+            entry_id,
             sender,
             accepted_at,
             scripted: true,
@@ -3018,7 +3023,11 @@ impl Inner {
             groups.clear();
             truncated = after < self.seq;
         }
+        let window = after.saturating_add(self.positions_per_page);
         for (scanned, group) in groups.into_iter().enumerate() {
+            if group.first().is_some_and(|item| item.seq() > window) {
+                break;
+            }
             if items.len() >= limit || self.max_page_scan.is_some_and(|max| scanned >= max) {
                 truncated = true;
                 break;
@@ -3041,7 +3050,8 @@ impl Inner {
             items.extend(shown);
         }
         if !truncated && limit > 0 {
-            last = last.max(self.seq);
+            last = last.max(self.seq.min(window));
+            truncated = last < self.seq;
         }
         // The `seq` of the reader's own cursor, 0 before its first move, as the service
         // reports it (Dispatch spec 8.3, wire 7.4.4).
@@ -3114,9 +3124,11 @@ impl Inner {
         }
     }
 
-    /// An entry ID for the item at `seq`: its low byte, repeated.
-    fn entry_id(seq: u64) -> String {
-        b64(&[seq.to_le_bytes()[0]; 16])
+    /// An entry ID for the item at `seq`: with the first generation of the sequence it stands
+    /// through a move and a key change in place, and no other sequence repeats it.
+    fn entry_id(&self, seq: u64) -> String {
+        let first = self.sequence_from.unwrap_or(self.tip.generation);
+        b64(&((u128::from(first) << 64) | u128::from(seq)).to_be_bytes())
     }
 
     /// How `item` shows to own app `app`, checked against `cert` (Dispatch wire 7.5); `None`
@@ -3136,7 +3148,7 @@ impl Inner {
                     return None;
                 }
                 json!({ "type": "entry", "seq": seq,
-                        "entry_id": Self::entry_id(*seq), "sender": pubky_id(sender),
+                        "entry_id": self.entry_id(*seq), "sender": pubky_id(sender),
                         "cert": cert, "accepted_at": rfc3339(*accepted_at),
                         "invite_code_hash": invite_code_hash.as_ref().map(|hash| b64(hash)),
                         "envelope": b64(envelope) })

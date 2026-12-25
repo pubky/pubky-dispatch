@@ -19,6 +19,7 @@ mod documents;
 mod encoding;
 mod envelopes;
 mod export;
+mod history;
 mod http;
 mod identifiers;
 mod keys;

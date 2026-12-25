@@ -207,7 +207,7 @@ impl App {
                 && h.applied.generation == write.applied.generation
                 && h.applied.seq < write.applied.seq;
             // A copy newer than the record put back stays.
-            if matches!(content, Order::Older(_)) && (reinstated || (put_back && !h.live())) {
+            if matches!(content, Order::Older(_)) && (reinstated || (put_back && !h.holds_copy())) {
                 content = Order::Newer;
             }
             let selected = h.base_write().1;

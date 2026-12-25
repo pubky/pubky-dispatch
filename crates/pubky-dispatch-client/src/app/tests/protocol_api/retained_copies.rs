@@ -1,7 +1,6 @@
 //! Which retained copies of its messages an app checks, and when: those of the messages a
 //! call is about at that call, every one where the store is loaded, backed up or restored.
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
 use super::*;
@@ -109,6 +108,36 @@ async fn test_outbox_reads_do_not_grow_with_the_sent_messages() {
     .await;
 }
 
+/// A message sent by itself costs the same however many others wait, to the same recipient too.
+#[tokio::test]
+async fn test_single_send_reads_do_not_grow_with_the_outbox() {
+    Box::pin(async {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let store = Arc::new(RowCount {
+            inner: MemoryStore::new(),
+            rows: AtomicUsize::new(0),
+        });
+        let mut wallet = p
+            .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
+            .await;
+        let mut shop = p.join(&p.bob, "shop", &protocol).await;
+        shop.invite(&p.alice.identity().public()).await.unwrap();
+        send_accepted(&mut wallet, &p.bob, "first").await;
+        let mut read = Vec::new();
+        for waiting in [0usize, 40] {
+            for _ in 0..waiting {
+                wallet.queue(Pair::note(&p.bob, "waits")).await.unwrap();
+            }
+            store.rows.store(0, SeqCst);
+            send_accepted(&mut wallet, &p.bob, "measured").await;
+            read.push(store.rows.swap(0, SeqCst));
+        }
+        assert_eq!(read[0], read[1], "rows read by a send");
+    })
+    .await;
+}
+
 /// Damage to one message's sent copy leaves calls about other messages alone, and a load, a
 /// backup and a restore find it.
 #[tokio::test]
@@ -182,7 +211,6 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_its_message() {
             assert_corrupt(wallet.resend(&msg_id).await, &key);
             assert_corrupt(wallet.queue_again(&msg_id).await, &key);
             assert_corrupt(wallet.outbox_delivery(&msg_id).await, &key);
-            assert_corrupt(wallet.queued_message("sample", &msg_id).await, &key);
             assert_corrupt(wallet.queue_signed(signed.clone()).await, &key);
             assert_corrupt(wallet.queue_stored(signed.plaintext()).await, &key);
             assert_corrupt(
@@ -213,7 +241,8 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_its_message() {
 }
 
 /// A call about everything the app still has to send checks each queued message with its
-/// sent copy, whichever message is damaged.
+/// sent copy, whichever message is damaged. A flush apart checks the sent copy once it is the
+/// message's turn: it stops the messages to that recipient alone.
 #[tokio::test]
 async fn test_outbox_damaged_copy_is_refused_by_every_call_about_the_queue() {
     Box::pin(async {
@@ -234,17 +263,25 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_the_queue() {
                 Delivery::Queued { .. }
             ));
             p.bob.dispatch().lock().faults.clear();
+            // Whose Dispatches lack the own `identity.json` is noted then.
+            wallet.flush_outbox_apart().await.unwrap();
             let key = format!("{}/{msg_id}", if sent { "sent" } else { "out" });
             damage(&mut wallet, &key).await;
             let before = wallet.reader().scan_raw("").await.unwrap();
             let appends = p.bob.dispatch().entries_from(&p.alice.identity().public());
 
             assert_corrupt(wallet.queued_messages("sample").await, &key);
-            assert_corrupt(wallet.queued_for_flush("sample").await, &key);
             assert_corrupt(wallet.held_messages("sample").await, &key);
             assert_corrupt(wallet.restore_held_messages("sample").await, &key);
             assert_corrupt(wallet.flush_outbox().await, &key);
-            assert_corrupt(wallet.flush_outbox_apart(&BTreeSet::new()).await, &key);
+            if sent {
+                wallet.flush_outbox_apart().await.unwrap();
+                let work = wallet.work_due().remove(0);
+                assert_corrupt(wallet.peer_step(&work, None).await.map(drop), &key);
+                assert!(wallet.work_due().is_empty());
+            } else {
+                assert_corrupt(wallet.flush_outbox_apart().await, &key);
+            }
             let carol = p.carol.identity().public();
             assert_corrupt(wallet.withdraw_queued(&carol).await, &key);
 
@@ -292,6 +329,33 @@ async fn test_resend_after_a_loss_queues_nothing_before_a_copy_a_kept_batch_disa
     Box::pin(resend_after_a_loss_with(Wrong::KeptBatch)).await;
 }
 
+/// A kept batch that queues `signed`, changed to disagree with every other copy, by its key. The
+/// store holds it no more: what it queued is in the outbox.
+async fn wrong_kept_batch(p: &Pair, wallet: &mut App, signed: &SignedMessage) -> (String, Value) {
+    kept_with(p, wallet, signed).await;
+    let (id, _) = wallet.kept_batches().await.unwrap().pop().unwrap();
+    let key = format!("opq/{}", pubky_dispatch_core::enc::b64(&id));
+    let mut pending: Value = wallet.reader().get(&key).await.unwrap().unwrap();
+    pending["queued"][0]["origin"] = json!("Reconstructed");
+    wallet.receive(None).await.unwrap();
+    (key, pending)
+}
+
+#[tokio::test]
+async fn test_outbox_delivery_refuses_a_copy_a_kept_batch_disagrees_with() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let signed = wallet.sign_message(Pair::note(&p.bob, "one")).unwrap();
+    let (key, kept) = wrong_kept_batch(&p, &mut wallet, &signed).await;
+    let owed = wallet.outbox_delivery(signed.msg_id()).await.unwrap();
+    assert!(owed.is_some());
+    let mut tx = wallet.tx().unwrap();
+    tx.put(&key, &kept).unwrap();
+    wallet.commit(tx).await.unwrap();
+    assert_corrupt(wallet.outbox_delivery(signed.msg_id()).await, &key);
+}
+
 /// A re-send after a provider loss checks every copy it is about before its first write: a
 /// good message before the wrong one isn't queued.
 async fn resend_after_a_loss_with(wrong: Wrong) {
@@ -306,13 +370,7 @@ async fn resend_after_a_loss_with(wrong: Wrong) {
     let last = signed[1].msg_id().to_owned();
     let mut kept = None;
     if matches!(wrong, Wrong::KeptBatch) {
-        kept_with(&p, &mut wallet, &signed[1]).await;
-        let (id, _) = wallet.kept_batches().await.unwrap().pop().unwrap();
-        let key = format!("opq/{}", pubky_dispatch_core::enc::b64(&id));
-        let mut pending: Value = wallet.reader().get(&key).await.unwrap().unwrap();
-        pending["queued"][0]["origin"] = json!("Reconstructed");
-        wallet.receive(None).await.unwrap();
-        kept = Some((key, pending));
+        kept = Some(wrong_kept_batch(&p, &mut wallet, &signed[1]).await);
     }
     for message in &signed {
         wallet.queue_signed(message.clone()).await.unwrap();

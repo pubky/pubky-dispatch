@@ -12,8 +12,8 @@ use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Value, json};
 
 use super::moves::{
-    ATTEMPT, CLAIM, Lost, NEXT, follow_loss, lost_world_with, third_recovering, upload_at_next,
-    upload_beside,
+    ATTEMPT, CLAIM, Lost, NEXT, follow_loss, load_loss, lost_world_with, third_recovering,
+    upload_at_next, upload_beside,
 };
 use super::shared_flows::collection_index::needing_care;
 use super::shared_flows::{ids, items, value};
@@ -1030,6 +1030,80 @@ fn cap_record_reads(lost: &Lost) {
             .to_value(),
         )
         .unwrap();
+}
+
+/// A world whose next service another app reached first, more than 30 days before the app
+/// in `store` follows the loss: the record it wrote there and its `seq`, whose part of the
+/// chain the service lets go of.
+async fn lost_past_a_checkpoint(store: Arc<MemoryStore>) -> (Lost, RecordTarget, u64) {
+    let lost = lost_world_with(store.clone(), &Permission::ALL, false, false).await;
+    *lost.protocol.collections.lock().unwrap() = vec![items()];
+    lost.next.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    let phone = app_keys("phone");
+    let record = lost.w.dispatch.app(&phone.app_id_bytes()).record.unwrap();
+    lost.next.app_op(&phone, OpKind::AppPut { record }).unwrap();
+    let mut app = load_loss(&lost, store).await.unwrap();
+    let target = RecordTarget::new(items(), b"while away");
+    let (_, kind) = app
+        .record_op(&target, Some(&value(&["b"])), vec![])
+        .await
+        .unwrap();
+    lost.next.app_op(&phone, kind).unwrap();
+    let written = lost.next.seq();
+    lost.w
+        .clock
+        .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
+    let deny = |n: u8| OpKind::DenyPut { pubky: [n; 32] };
+    for n in 1..4 {
+        lost.next.app_op(&phone, deny(n)).unwrap();
+    }
+    (lost, target, written)
+}
+
+#[tokio::test]
+async fn test_loss_followed_past_a_checkpoint_of_the_next_service_lists_the_records() {
+    // The app's first look at the next service, for the recovery record's time, meets the
+    // gap: the listing it owes brings the record, which the feed doesn't, and the host is
+    // told once.
+    let store = Arc::new(MemoryStore::new());
+    let (lost, target, written) = lost_past_a_checkpoint(store.clone()).await;
+    let (mut app, mut events) = follow_loss(&lost, store).await.unwrap();
+    assert!(lost.next.retained().1 >= written, "nothing dropped");
+    for _ in 0..3 {
+        events.extend(app.receive(None).await.unwrap().events);
+    }
+    assert!(app.chain_gap());
+    let key = app.record_key(&target).unwrap();
+    assert!(app.shared_record(&key).await.unwrap().is_some());
+    let told = |event: &&AppEvent| matches!(event, AppEvent::ContinuityUnverified { .. });
+    assert_eq!(events.iter().filter(told).count(), 1, "{events:?}");
+    assert_eq!(app.alarm(), None);
+}
+
+#[tokio::test]
+async fn test_loss_gap_that_isnt_saved_is_told_once_it_is() {
+    // The store fails as the app saves that gap with the listing it owes: the next read meets
+    // the gap again, and the host is told of the one that was saved only.
+    use crate::store::{Fault as StoreFault, FaultStore};
+    let inner = Arc::new(MemoryStore::new());
+    let (lost, target, _) = lost_past_a_checkpoint(inner.clone()).await;
+    let store = Arc::new(FaultStore::new(inner, StoreFault::None));
+    let mut app = load_loss(&lost, store.clone()).await.unwrap();
+    app.refresh_identity().await.unwrap();
+    store.fail_put_once(b"list_due");
+    let error = app.receive(None).await.unwrap_err();
+    assert!(matches!(error, crate::app::AppError::Store(_)), "{error:?}");
+    let mut events = Vec::new();
+    for _ in 0..4 {
+        events.extend(app.receive(None).await.unwrap().events);
+    }
+    let told = |event: &&AppEvent| matches!(event, AppEvent::ContinuityUnverified { .. });
+    assert_eq!(events.iter().filter(told).count(), 1, "{events:?}");
+    let key = app.record_key(&target).unwrap();
+    assert!(app.shared_record(&key).await.unwrap().is_some());
 }
 
 #[tokio::test]

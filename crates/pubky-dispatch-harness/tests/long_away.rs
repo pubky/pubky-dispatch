@@ -5,11 +5,14 @@
 
 use std::sync::Arc;
 
-use pubky_dispatch_client::app::{App, AppConfig, ClaimLookup, ClaimOp, ObligationDeadline};
+use pubky_dispatch_client::app::{
+    App, AppConfig, ClaimLookup, ClaimOp, ObligationDeadline, OpBatch,
+};
 use pubky_dispatch_client::clock::TestClock;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::TestIdentity;
 use pubky_dispatch_core::claims::{Basis, ClaimStatus};
+use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::DAY_MS;
 use pubky_dispatch_harness::parties::{Asking, notes_protocol};
 use pubky_dispatch_harness::{Backend, World};
@@ -276,4 +279,84 @@ async fn test_long_away_unresolved_claim_is_still_there() {
         None => {}
         other => panic!("{other:?}"),
     }
+}
+
+/// The chain items a service with the default settings lets go of at once.
+const CHECKPOINT_BEHIND: u64 = 1_000;
+
+/// alice's phone denies pubkys, eight a batch, until the newest chain item is `through`.
+async fn write_through(world: &World, phone: &mut App, through: u64) {
+    // The first batch, of one, tells where the chain stands.
+    let (mut head, mut count) = (0, 1);
+    while head < through {
+        let batch = (0..count).fold(OpBatch::new(), |batch, n| {
+            let mut pubky = [0xd0; 32];
+            pubky[..8].copy_from_slice(&(head + n).to_be_bytes());
+            batch.op(OpKind::DenyPut { pubky })
+        });
+        head = Box::pin(phone.submit_batch(batch)).await.unwrap().head.seq;
+        count = through.saturating_sub(head).min(8);
+        world.advance_ms(2_000);
+    }
+    assert_eq!(head, through);
+}
+
+/// An account whose newest chain item is the last a checkpoint waits for, and quiet since.
+/// 29 days on the wallet reads the claims, whose answer names that item, and closes before
+/// its feed. Two days later the phone writes once more, and the service lets go of every
+/// older item by its rule. The wallet goes on past the gap, with no alarm.
+async fn quiet_account(backend: Backend) {
+    let Some(world) = World::start(backend).unwrap() else {
+        return;
+    };
+    let alice = world.identity("alice").unwrap();
+    world.add_dispatch(ORIGIN, &[&alice]).await.unwrap();
+    let mut signer = Box::pin(Signer::create(
+        world
+            .signer_env(&alice, Arc::new(MemoryStore::new()))
+            .unwrap(),
+        world.keyring(&alice).unwrap(),
+        ORIGIN,
+    ))
+    .await
+    .unwrap();
+    Box::pin(signer.resume()).await.unwrap();
+    let (mut wallet, store) = Box::pin(join(&world, &mut signer, &alice, "wallet")).await;
+    let (mut phone, _) = Box::pin(join(&world, &mut signer, &alice, "phone")).await;
+    Box::pin(wallet.receive(None)).await.unwrap();
+    Box::pin(wallet.flush_cursor()).await.unwrap();
+    let id = wallet.app_id();
+    drop(wallet);
+    Box::pin(write_through(&world, &mut phone, CHECKPOINT_BEHIND)).await;
+
+    world.advance_ms(29 * DAY_MS);
+    let load = || {
+        App::load(
+            world.app_env(store.clone()),
+            notes_protocol(),
+            AppConfig::default(),
+            id,
+        )
+    };
+    let mut wallet = Box::pin(load()).await.unwrap();
+    Box::pin(wallet.read_claims(&[CLAIM])).await.unwrap();
+    drop(wallet);
+
+    world.advance_ms(2 * DAY_MS);
+    Box::pin(phone.deny(&[0xee; 32])).await.unwrap();
+    let mut wallet = Box::pin(load()).await.unwrap();
+    Box::pin(wallet.receive(None)).await.unwrap();
+    assert_eq!(wallet.alarm(), None);
+    assert!(wallet.chain_gap(), "nothing dropped");
+    world.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn test_long_away_quiet_account_raises_no_alarm_at_service() {
+    Box::pin(quiet_account(Backend::Service)).await;
+}
+
+#[tokio::test]
+async fn test_long_away_quiet_account_raises_no_alarm_at_scripted_dispatch() {
+    Box::pin(quiet_account(Backend::Scripted)).await;
 }

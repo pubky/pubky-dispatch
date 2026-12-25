@@ -27,10 +27,10 @@ use super::{
 use crate::error::ClientError;
 use crate::transport::{Request, Response, TimeoutClass};
 
-/// An append answer or the single authenticated timestamp retry, not yet sent.
-pub(crate) struct AppendCall(super::CallStep);
+/// The answer to a call, or the single authenticated timestamp retry, not yet sent.
+pub(crate) struct StartedCall(super::CallStep);
 
-impl AppendCall {
+impl StartedCall {
     pub(crate) fn needs_retry(&self) -> bool {
         matches!(self.0, super::CallStep::Retry(_))
     }
@@ -393,7 +393,7 @@ impl DispatchClient {
         envelope: Vec<u8>,
         apps_version: u64,
         invite_code: Option<&str>,
-    ) -> Result<AppendCall, ClientError> {
+    ) -> Result<StartedCall, ClientError> {
         let path = self.path(&format!("inbox?apps_version={apps_version}"));
         let step = self
             .start_call(
@@ -408,12 +408,12 @@ impl DispatchClient {
                 &mut None,
             )
             .await?;
-        Ok(AppendCall(step))
+        Ok(StartedCall(step))
     }
 
     pub(crate) async fn finish_append(
         &self,
-        call: AppendCall,
+        call: StartedCall,
     ) -> Result<AppendAnswer, ClientError> {
         let checked = self.finish_call(call.0, &mut None).await?;
         let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.3: an append answer")?;
@@ -477,10 +477,19 @@ impl DispatchClient {
         identity: &SignedDoc,
         invite_code: Option<&str>,
     ) -> Result<PeersAnswer, ClientError> {
+        let call = self.start_put_peers(identity, invite_code).await?;
+        self.finish_put_peers(call).await
+    }
+
+    pub(crate) async fn start_put_peers(
+        &self,
+        identity: &SignedDoc,
+        invite_code: Option<&str>,
+    ) -> Result<StartedCall, ClientError> {
         let body = serde_json::to_vec(identity)
             .map_err(|_| ClientError::Usage("the document can't be written".into()))?;
-        let checked = self
-            .call(
+        let step = self
+            .start_call(
                 "PUT",
                 &self.path("peers"),
                 body,
@@ -489,8 +498,17 @@ impl DispatchClient {
                     invite_code,
                     ..Auth::new(TimeoutClass::Bulk)
                 },
+                &mut None,
             )
             .await?;
+        Ok(StartedCall(step))
+    }
+
+    pub(crate) async fn finish_put_peers(
+        &self,
+        call: StartedCall,
+    ) -> Result<PeersAnswer, ClientError> {
+        let checked = self.finish_call(call.0, &mut None).await?;
         let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.5: a peers answer")?;
         PeersAnswer::read(Obj::of(&value, what)?)
     }
@@ -668,7 +686,15 @@ impl DispatchClient {
     ///
     /// As every call; [`ClientError::Core`] for a document that doesn't verify.
     pub async fn directory(&self, invite_code: Option<&str>) -> Result<Directory, ClientError> {
-        let checked = self.directory_answer(invite_code).await?;
+        let call = self.start_directory(invite_code).await?;
+        self.finish_directory(call).await
+    }
+
+    pub(crate) async fn finish_directory(
+        &self,
+        call: StartedCall,
+    ) -> Result<Directory, ClientError> {
+        let checked = self.finish_call(call.0, &mut None).await?;
         let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.10: a directory")?;
         Directory::read(Obj::of(&value, what)?, &self.account(), None)
             .map(|(directory, _)| directory)
@@ -677,7 +703,8 @@ impl DispatchClient {
     /// The service must attach its signed head for an authenticated own app (Dispatch wire 7.1).
     /// With the app's own entry, `cert` being the certificate it presents.
     pub(crate) async fn own_directory(&self, cert: &AppCert) -> Result<OwnDirectory, ClientError> {
-        let checked = self.directory_answer(None).await?;
+        let call = self.start_directory(None).await?;
+        let checked = self.finish_call(call.0, &mut None).await?;
         let (value, what) = Self::json_answer(&checked, "Dispatch wire 7.4.10: a directory")?;
         let (directory, entry) =
             Directory::read(Obj::of(&value, what)?, &self.account(), Some(cert))?;
@@ -688,21 +715,24 @@ impl DispatchClient {
         })
     }
 
-    async fn directory_answer(
+    pub(crate) async fn start_directory(
         &self,
         invite_code: Option<&str>,
-    ) -> Result<CheckedResponse, ClientError> {
-        self.call(
-            "GET",
-            &self.path("directory"),
-            Vec::new(),
-            Body::Empty,
-            Auth {
-                invite_code,
-                ..Auth::new(TimeoutClass::Bulk)
-            },
-        )
-        .await
+    ) -> Result<StartedCall, ClientError> {
+        let step = self
+            .start_call(
+                "GET",
+                &self.path("directory"),
+                Vec::new(),
+                Body::Empty,
+                Auth {
+                    invite_code,
+                    ..Auth::new(TimeoutClass::Bulk)
+                },
+                &mut None,
+            )
+            .await?;
+        Ok(StartedCall(step))
     }
 
     /// `GET /v1/{id}/apps/{app_id}/keys` for the calling app (Dispatch wire 7.4.11).

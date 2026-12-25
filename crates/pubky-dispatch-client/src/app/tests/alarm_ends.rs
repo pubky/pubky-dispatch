@@ -1146,7 +1146,14 @@ async fn test_unanswered_registration_tells_a_checkpoint_it_goes_on_from() {
         }
         let seq = note_at(&w, &service, app.app_id(), "after");
         let head = service.tip_seq();
-        let report = app.receive_known(None).await.unwrap();
+        // The directory it registered from is older than the checkpoint, so it is checked
+        // again before the note is handed over.
+        let mut report = app.receive_known(None).await.unwrap();
+        while report.more {
+            let next = app.receive_known(None).await.unwrap();
+            report.events.extend(next.events);
+            report.more = next.more;
+        }
         let (checkpoint, dropped) = service.retained();
         assert!(dropped > 0, "nothing dropped, at the head {at_head}");
         assert_eq!(checkpoint.unwrap().seq == head, at_head, "the checkpoint");

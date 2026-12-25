@@ -205,7 +205,6 @@ async fn test_receive_and_the_calls_of_a_user_are_not_cut_short() {
         queued.insert(app.queue(message).await.unwrap());
     }
     let flushed = app.flush_outbox().await.unwrap();
-    assert!(!flushed.more);
     assert_eq!(BTreeSet::from_iter(flushed.done), queued);
 }
 

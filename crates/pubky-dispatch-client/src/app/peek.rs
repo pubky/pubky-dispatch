@@ -133,7 +133,6 @@ impl App {
                 return Err(Refusal::NotNow("the app isn't registered".into()).into());
             };
             let client = self.own_read_client()?;
-            let now = self.now();
             let multi = self.state.device.multi_device;
             let budget = self.begin_budget();
             let mut report = PeekReport {
@@ -157,7 +156,7 @@ impl App {
                 };
                 let page = client.feed(query).await?;
                 report.chain_verified =
-                    report.chain_verified && chain.feed_page(&page, now, multi).is_ok();
+                    report.chain_verified && chain.feed_page(&page, after, multi).is_ok();
                 self.display_entries(&page, cursor, &mut report).await?;
                 if !page.more || page.scanned_through <= after {
                     break;

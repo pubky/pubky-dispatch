@@ -5189,27 +5189,38 @@ mod tests {
             .collect()
     }
 
+    /// [`removals_at_the_cap`] with 50 apps listed, computed once for the tests that use it.
+    static REMOVALS_WITH_APPS_LISTED: std::sync::LazyLock<Vec<(SignerState, IdentityBody)>> =
+        std::sync::LazyLock::new(|| removals_at_the_cap(50));
+
+    /// A restore signs the removal again as its own version, 100,000, a digit longer. With
+    /// conservative counter pricing it fits both `LeaveRemovalRoom` and `Growing` whatever
+    /// the removal kept (Dispatch wire 3.3, 3.13).
+    fn assert_restore_fits(removals: &[(SignerState, IdentityBody)], listed: u128) {
+        for (state, kept) in removals {
+            let mut own = kept.clone();
+            own.version += 1;
+            assert_eq!(
+                Signer::over_limit(state, &own, SizeCheck::LeaveRemovalRoom).unwrap(),
+                None,
+                "{listed} listed"
+            );
+            assert_eq!(
+                Signer::over_limit(state, &own, SizeCheck::Growing).unwrap(),
+                None,
+                "{listed} listed"
+            );
+        }
+    }
+
     #[test]
     fn test_removal_leaves_room_for_its_restore_at_a_counter_roll_over() {
-        // A restore signs the removal again as its own version, 100,000, a digit longer. With
-        // conservative counter pricing it fits both `LeaveRemovalRoom` and `Growing` whatever
-        // the removal kept (Dispatch wire 3.3, 3.13).
-        for listed in [0, 50] {
-            for (state, kept) in removals_at_the_cap(listed) {
-                let mut own = kept;
-                own.version += 1;
-                assert_eq!(
-                    Signer::over_limit(&state, &own, SizeCheck::LeaveRemovalRoom).unwrap(),
-                    None,
-                    "{listed} listed"
-                );
-                assert_eq!(
-                    Signer::over_limit(&state, &own, SizeCheck::Growing).unwrap(),
-                    None,
-                    "{listed} listed"
-                );
-            }
-        }
+        assert_restore_fits(&REMOVALS_WITH_APPS_LISTED, 50);
+    }
+
+    #[test]
+    fn test_removal_with_no_app_listed_leaves_room_for_its_restore_at_a_counter_roll_over() {
+        assert_restore_fits(&removals_at_the_cap(0), 0);
     }
 
     #[test]
@@ -5217,7 +5228,7 @@ mod tests {
         // After a removal signed at the edge of the cap: the closing of the open renewal,
         // an epoch completion, and a purge of the removed app all fit both `LeaveRemovalRoom`
         // and `Growing` (Dispatch wire 3.3, 3.7).
-        for (state, kept) in removals_at_the_cap(50) {
+        for (state, kept) in REMOVALS_WITH_APPS_LISTED.iter() {
             let mut closing = kept.clone();
             closing.version += 1;
             for entry in &mut closing.renewed {
@@ -5226,17 +5237,17 @@ mod tests {
             let mut completion = kept.clone();
             completion.version += 1;
             completion.data_epoch += 1;
-            let mut purge = kept;
+            let mut purge = kept.clone();
             purge.version += 1;
             purge.removed.retain(|r| r.app_id != [6; 16]);
             purge.renewed.retain(|r| r.app_id != [6; 16]);
             for version in [&closing, &completion, &purge] {
                 assert_eq!(
-                    Signer::over_limit(&state, version, SizeCheck::LeaveRemovalRoom).unwrap(),
+                    Signer::over_limit(state, version, SizeCheck::LeaveRemovalRoom).unwrap(),
                     None
                 );
                 assert_eq!(
-                    Signer::over_limit(&state, version, SizeCheck::Growing).unwrap(),
+                    Signer::over_limit(state, version, SizeCheck::Growing).unwrap(),
                     None
                 );
             }

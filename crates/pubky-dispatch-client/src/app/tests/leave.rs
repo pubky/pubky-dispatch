@@ -11,6 +11,7 @@ use super::held_cursor::declare_loss;
 use super::moves::{self, Router};
 use super::pause::other_key;
 use super::*;
+use crate::app::state::key;
 use crate::app::{
     AppBackup, AppError, AppEvent, LEAVE_CACHE_MS, LeaveMode, LeaveReport, Refusal, UserConfirmed,
 };
@@ -41,6 +42,8 @@ async fn assert_ended(w: &World, mut app: App, report: LeaveReport) {
     assert_eq!(app.leave(now()).await, Ok(report));
     assert_eq!(app.finish_leave().await, Ok(report));
     w.dispatch.lock().faults.clear();
+    let collections = app.reader().exists(key::COLLECTIONS).await;
+    assert_eq!(collections, Ok(false));
     drop(app);
     let loaded = App::load(w.env(), w.protocol.clone(), World::config(), me).await;
     assert_eq!(

@@ -688,14 +688,7 @@ impl App {
             let mut due = super::records::list_due_in(&self.reader(), &tx).await?;
             for name in self.protocols.names() {
                 let place = at.filter(|_| !self.may_tell(&name));
-                match (due.at(&name), place) {
-                    // Owed outside the feed already, or from an earlier item it is behind.
-                    (Some(None), _) | (Some(Some(_)), Some(_)) => {}
-                    _ => {
-                        due.to.retain(|(named, _)| *named != name);
-                        due.to.push((name, place));
-                    }
-                }
+                due.owe(name, place);
             }
             super::records::put_list_due(&mut tx, &due)?;
         }
@@ -749,7 +742,7 @@ impl App {
         self.commit(tx).await?;
         self.state.cert = cert;
         self.renewed_since_base = true;
-        // What a Dispatch refused under the earlier certificate goes again in the next pass.
+        // What a Dispatch refused under the earlier certificate goes again in the next flush.
         self.refused.clear();
         self.state.rotation = next_rotation;
         self.state.cert_refused = None;

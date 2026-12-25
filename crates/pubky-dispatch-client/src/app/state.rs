@@ -97,6 +97,9 @@ pub(crate) mod key {
     /// The names of the protocols the app was set up with (`protos`), which every load
     /// registers.
     pub(crate) const PROTOCOLS: &str = "protos";
+    /// The collections the protocols registered when the app last ran, with their policies
+    /// (`colls`, [`super::records::CollectionPolicies`]).
+    pub(crate) const COLLECTIONS: &str = "colls";
     /// The protocols that ended the reconcile mode under way (`rcd`,
     /// [`super::App::end_reconcile_for`]); the mode ends when the last of them does.
     pub(crate) const RECONCILED: &str = "rcd";
@@ -375,6 +378,17 @@ pub(crate) struct Cursor {
     pub(crate) sent: u64,
 }
 
+/// A chain item a signed head or a transition proof names, before a feed page showed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct HeldMark {
+    #[serde(with = "serde_b64")]
+    pub(crate) chain_hash: [u8; 32],
+    /// The item was written at this service time or later: its own time from a proof, for a
+    /// head the time of an earlier answer or own write before it; `None` if the app knows
+    /// neither.
+    pub(crate) since: Option<u64>,
+}
+
 /// `chain`: the chain view's small fields (`chain` module). The chain hashes and batch IDs
 /// are records of their own.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -402,9 +416,11 @@ pub(crate) struct ChainRecord {
     /// The checkpoint the app last went on from with its continuity unverified, 0 before
     /// any, kept once the gap is over.
     pub(crate) unlinked_through: u64,
-    /// Heads and own-write stubs held beyond the verified position, with the service time
-    /// of the answer that carried them.
-    pub(crate) held: BTreeMap<u64, u64>,
+    /// The latest service time `newest` is known to have been the head at.
+    pub(crate) newest_at: Option<u64>,
+    /// The items heads and own-write stubs name beyond the verified position, or behind the
+    /// checkpoint of a gap where no page has reached them yet.
+    pub(crate) held: BTreeMap<u64, HeldMark>,
     /// After a restore: where the app stands before missing stubs count as a rollback.
     pub(crate) restore: Option<RestorePending>,
 }
@@ -416,7 +432,7 @@ pub(crate) struct ChainRecord {
 pub(crate) enum RestorePending {
     /// No cursor move since the restore was confirmed yet.
     Cursor,
-    /// A cursor move was confirmed; the next page read starts after it.
+    /// A cursor move was confirmed; the feed isn't read to its end since.
     Read,
 }
 
@@ -1527,13 +1543,12 @@ mod tests {
         let store = MemoryStore::new();
         let ns = "client/a";
         let kept: [&[u8]; 5] = [b"out/a", b"out/", b"outgone/a", b"sent/a", b"sentt/1/a"];
-        let gone: [&[u8]; 17] = [
+        let gone: [&[u8]; 16] = [
             b"o",
             b"ou",
             b"out",
             b"outg",
             b"outgone",
-            b"outnext",
             b"outheld/a",
             b"outrheld/a",
             b"outhold/a",

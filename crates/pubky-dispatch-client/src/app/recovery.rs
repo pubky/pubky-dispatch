@@ -588,7 +588,7 @@ impl App {
         // once the cursor passes the new key's registration there. Until that one is
         // answered, any other key the new service shows is another copy's, so the app looks
         // at its entry there before its first write (Dispatch spec 3.6).
-        self.own_key_checked = false;
+        self.uncheck_own_key();
         for (old_n, held) in self.state.receive_keys.iter_mut() {
             held.reg_seq = None;
             held.reg_time_ms = None;
@@ -964,9 +964,11 @@ impl App {
             self.commit(tx).await?;
         };
         let mut tx = self.tx()?;
-        // First what can fail on the network: the notes below change memory.
+        // First what can fail on the network: the notes below change memory, and so does a
+        // gap the look at the sequence's start met.
+        let reload = self.reload;
         loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
-        let reload = std::mem::replace(&mut self.reload, true);
+        self.reload = true;
         if let Some(record) = &accepted {
             self.note_accepted(record, &mut tx)?;
         }
@@ -1016,7 +1018,6 @@ impl App {
         };
         let result = self.client.feed(query).await;
         let page = self.take(result).await?;
-        let now = self.now();
         let multi = self.state.device.multi_device;
         // The recovery record opens the sequence at the generation after the lost one, which
         // a key change in place may have left since, even before the app followed the loss.
@@ -1036,11 +1037,26 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return fallback();
         };
-        let checked = match chain.feed_page(&page, now, multi) {
+        let checked = match chain.feed_page(&page, 0, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),
         };
+        // The service let go of the start of its sequence: the records written there never
+        // come in the feed, and no later page shows the gap again (Dispatch spec 8.3).
+        if let Some((verified_seq, checkpoint_seq)) = checked.gap {
+            // Until the caller's commit, only memory holds it: a failure reads the store again.
+            self.reload = true;
+            tx.report(AppEvent::ContinuityUnverified {
+                verified_seq,
+                checkpoint_seq,
+            });
+            self.note_chain_gap((verified_seq, checkpoint_seq), true, tx)
+                .await?;
+            if let Some(chain) = self.state.chain.as_mut() {
+                chain.write(tx)?;
+            }
+        }
         let Some(first @ FeedItem::Chain(item)) = page.items.first() else {
             return fallback();
         };
@@ -1056,7 +1072,9 @@ impl App {
         }
         if item.seq == 1 && page.more {
             // The roster's historical read does not advance the ordinary feed position.
-            let mut history = chain.clone();
+            let Some(mut history) = self.state.chain.clone() else {
+                return fallback();
+            };
             match self
                 .recovery_prefix_page(&mut history, generation, 1, 1)
                 .await

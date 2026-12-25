@@ -480,9 +480,7 @@ async fn ordered_deny(world: &World, wait: WaitFor) -> FlowResult {
     wallet.keep_peer(&bob.public()).await?;
     // With a fresh copy of bob's document his messages are judged in the feed's order, those
     // before the block without it.
-    if let Some(ask) = wallet.recipient_lookup(&bob.public()).await? {
-        let _ = wallet.take_recipient(ask.ask().await).await?;
-    }
+    wallet.identity_of(&bob.public(), true).await?;
     wallet.receive_and_look_up(None).await?;
     if !retry {
         for _ in 0..8 {

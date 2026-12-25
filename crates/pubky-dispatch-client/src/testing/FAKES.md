@@ -266,14 +266,16 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   parameter given twice `400` before the endpoint's checks, at `GET /feed` (after the
   signer's refusal, as at the service), `POST /inbox` (before the retry by content) and
   `GET /records`, and at the peer Dispatch's `POST /inbox`. The feed's `limit` (0 to 500; 0 shows no item, covers no position, ends no lagging mark, and refuses `wait`) and
-  `wait` (at most 25) and the inbox's `apps_version` are digits only. A feed page scans
-  every item to the end unless a test bounds the items or batches it scans
-  (`max_page_scan`), which gives pages of items the reader isn't shown, with `more`.
+  `wait` (at most 25) and the inbox's `apps_version` are digits only. A feed page covers
+  1,000 positions, dropped ones included, as at the service, unless a test sets fewer
+  (`positions_per_page`) or bounds the items or batches it scans (`max_page_scan`), which
+  gives pages of items the reader isn't shown, with `more`.
   Each page carries `cursor`, the `seq` of the reader's own cursor, 0 before its first
   move, as the service's does (Dispatch spec 8.3, wire 7.4.4); `set_held_cursor` sets an app's
   cursor, as another instance of the app moving it would.
 - **Injected entries**: `send` and `send_envelope` add entries without admission, quotas,
-  size buckets or `409 stale_key`; entry IDs are made up from the `seq`.
+  size buckets or `409 stale_key`; entry IDs are made up from the
+  `seq` and the first generation of its sequence.
 - **`POST /inbox`** (Dispatch wire 7.4.3), in `dispatch/inbox.rs`, from apps of other
   identities and own apps:
   - the sender's `Dispatch-Cert` is verified against its identity, but its expiry and the
