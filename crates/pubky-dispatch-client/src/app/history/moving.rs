@@ -12,16 +12,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
 use pubky_dispatch_core::history::{HistoryFile, HistoryPointer, ListedFile, Stored, StoredKind};
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion, check_record_version};
+use pubky_dispatch_core::ops::{Condition, RecordVersion, check_record_version};
 use serde::{Deserialize, Serialize};
 
 use super::super::records::store_corrupt;
 use super::super::{
-    App, AppError, Batch, CLOCK_TOLERANCE_MS, DAY_MS, OpBatch, ProviderLoss, RecordContent,
-    SharedRecord, server_time_in,
+    App, AppError, CLOCK_TOLERANCE_MS, DAY_MS, OpBatch, ProviderLoss, RecordContent, SharedRecord,
+    server_time_in,
 };
 use super::Place;
-use super::files::{Opened, READS_AT_ONCE};
+use super::files::{Opened, READS_AT_ONCE, Unusable};
 use super::index::{KeptIndex, Standing, is_trusted, pointer, standing};
 use super::join::{NewIndex, Plan};
 use super::run::{At, Step, Work};
@@ -73,14 +73,6 @@ impl FileFill {
         let added = self.0.add(&record.collection, record.key, value);
         matches!(added, Ok(false))
     }
-}
-
-/// What tells whether records could move, read once for all of them.
-struct MoveRules {
-    /// The last provider loss.
-    loss: Option<ProviderLoss>,
-    /// The keys of the records an unanswered batch writes.
-    kept: BTreeSet<[u8; 32]>,
 }
 
 /// What a run knows of the records it moves.
@@ -219,7 +211,8 @@ impl App {
         index: Option<&KeptIndex>,
         at: &mut At,
     ) -> Result<Step, AppError> {
-        if !self.can_seal(place) {
+        // While an earlier batch may still be answered, so may one that names a file of the note.
+        if !self.can_seal(place) || !self.may_write_now().await? {
             return Ok(Step::Done);
         }
         // Where the Homeserver refuses the app the folder, only what a listed file has can go.
@@ -292,14 +285,14 @@ impl App {
         if !self.may_name_index(place).await? {
             return Ok(Vec::new());
         }
-        let rules = self.move_rules().await?;
+        let loss = self.loss().await?;
         let mut due = Vec::new();
         for record in finished {
             let held = self.shared_record(&record.key).await?;
             let Some(held) = held.filter(|held| held.version == record.version) else {
                 continue;
             };
-            if let Some((of, written_ms)) = self.could_move(&rules, &held).await?
+            if let Some((of, written_ms)) = self.could_move(loss.as_ref(), &held).await?
                 && of.key == place.key
                 && let Some(start_ms) = self.may_move_from(record.since_ms.max(written_ms))
             {
@@ -322,25 +315,29 @@ impl App {
     ///
     /// A history whose records don't fill a file gives only those that a file its index names may
     /// have already, as after a move that was cut off. So does one whose folder the Homeserver
-    /// refused this app. Nothing is asked of anybody.
+    /// refused this app. There are none while the app can't write at the Dispatch, or has a batch
+    /// there without an answer. Nothing is asked of anybody.
     ///
     /// # Errors
     ///
-    /// A store failure, or a history that [`super::super::Protocol::history_of`] can't have.
+    /// A store failure.
     pub async fn movable(
         &self,
         collections: &[&str],
         stays: &BTreeMap<[u8; 32], RecordVersion>,
     ) -> Result<Vec<Movable>, AppError> {
         self.require_loaded()?;
-        let rules = self.move_rules().await?;
+        if !self.may_write_now().await? {
+            return Ok(Vec::new());
+        }
+        let loss = self.loss().await?;
         let mut histories = BTreeMap::new();
         for collection in collections {
             for record in self.records_of(collection).await? {
                 if stays.get(&record.key) == Some(&record.version) {
                     continue;
                 }
-                if let Some((place, written_ms)) = self.could_move(&rules, &record).await? {
+                if let Some((place, written_ms)) = self.could_move(loss.as_ref(), &record).await? {
                     let history = histories.entry(place.key);
                     let (_, records) = history.or_insert_with(|| (place, Vec::new()));
                     records.push(Movable { record, written_ms });
@@ -396,14 +393,6 @@ impl App {
         Ok(self.recovery_info().await?.map(|info| info.loss))
     }
 
-    /// What [`App::could_move`] goes by.
-    async fn move_rules(&self) -> Result<MoveRules, AppError> {
-        Ok(MoveRules {
-            loss: self.loss().await?,
-            kept: self.keys_in_kept_batches().await?,
-        })
-    }
-
     /// Whether this app may write the history record of `place`.
     async fn may_name_index(&self, place: &Place) -> Result<bool, AppError> {
         let held = self.shared_record(&place.key).await?;
@@ -417,29 +406,32 @@ impl App {
     /// file has room for it, and the app may delete it.
     async fn could_move(
         &self,
-        rules: &MoveRules,
+        loss: Option<&ProviderLoss>,
         record: &SharedRecord,
     ) -> Result<Option<(Place, u64)>, AppError> {
         let policy = &record.policy;
         let generation = self.state.meta.generation;
         let too_large = &self.state.compared_copies.too_large;
-        let written = last_write(record, rules.loss.as_ref());
+        let written = last_write(record, loss);
         let Some(written_ms) = written.filter(|at| self.may_move_since(*at)) else {
             return Ok(None);
         };
         if !settled(record)
-            || rules.kept.contains(&record.key)
-            || too_large.contains(&(record.key, record.version))
             || !policy.allows_write(record.version, true, &self.state.cert)
             || check_record_version(policy, record.version, true, generation).is_err()
             || !fits_a_file(record)
         {
             return Ok(None);
         }
-        let Some(place) = self.place_of(&record.collection, policy)? else {
+        // A collection whose history the protocol can't have holds up no other history: the run
+        // tells of it once it is through ([`App::next_history_task`]).
+        let Ok(Some(place)) = self.place_of(&record.collection, policy) else {
             return Ok(None);
         };
-        let may = record.key != place.key && self.value_is_all(record).await?;
+        let refused = too_large.get(&(record.key, record.version));
+        let may = record.key != place.key
+            && !refused.is_some_and(|answer| answer.lasts(&self.state, &place))
+            && self.value_is_all(record).await?;
         Ok(may.then_some((place, written_ms)))
     }
 
@@ -450,24 +442,6 @@ impl App {
             Some(value) => self.accounts_for(record, value).await,
             None => Ok(false),
         }
-    }
-
-    /// The keys of the records an unanswered batch of this app writes.
-    async fn keys_in_kept_batches(&self) -> Result<BTreeSet<[u8; 32]>, AppError> {
-        let kept = self.kept_batches().await?;
-        let bodies = kept
-            .into_iter()
-            .map(|(_, pending)| pending.body)
-            .chain(self.state.pending_effect.iter().map(|e| e.body.clone()));
-        let mut keys = BTreeSet::new();
-        for body in bodies {
-            for op in Batch::from_body(body)?.ops() {
-                if let OpKind::RecordPut(put) = &op.body().kind {
-                    keys.insert(put.key);
-                }
-            }
-        }
-        Ok(keys)
     }
 
     /// The copy of a due record, `None` once it changed.
@@ -522,9 +496,10 @@ impl App {
                 }
                 continue;
             }
-            let closed = match file {
-                Opened::Closed(why) => Some(*why),
-                Opened::File(_) | Opened::Gone => None,
+            let unread = match file {
+                Opened::File(_) => None,
+                Opened::Closed(why) => Some(Unusable::new(&self.state, Some(*why))),
+                Opened::Gone => Some(Unusable::new(&self.state, None)),
             };
             if let Standing::Whole(index) = &standing {
                 for due in moving.due.iter().flatten() {
@@ -533,7 +508,7 @@ impl App {
                         && let Some(held) = self.still_due(due).await?
                     {
                         let compared = &mut self.state.compared_copies.finished;
-                        compared.note(*name, &held, closed);
+                        compared.note(*name, &held, unread);
                     }
                 }
             }
@@ -690,8 +665,9 @@ impl App {
         };
         let due = moving.due.iter().flatten();
         let due = due.filter(|due| written.filed.contains(&due.key));
+        let answer = Unusable::new(&self.state, None);
         let too_large = &mut self.state.compared_copies.too_large;
-        too_large.extend(due.map(|due| (due.key, due.version)));
+        too_large.extend(due.map(|due| ((due.key, due.version), answer)));
     }
 
     /// A file of due records, the oldest first, once the next one doesn't fit; `None` when they
@@ -780,7 +756,7 @@ impl App {
             // Another app named an index this one isn't built on, and the app holds that record.
             // The file goes into that index next. This root and its pages are in the note.
             at.moving.written = Some(written);
-            at.named();
+            at.list_anew();
             return Ok(Step::Again);
         }
         let (batch, deleted) = self
@@ -795,8 +771,11 @@ impl App {
             .await?;
         match self.submit_batch(batch.entry(entry)).await {
             Ok(_) => {
-                self.keep_root(place, name, &new.root.1).await?;
-                at.named();
+                let NewIndex { pages, root, .. } = *new;
+                let pages = pages.into_iter().map(|(stored, page)| (stored.name, page));
+                self.keep_pages(place, pages.collect()).await?;
+                self.keep_root(place, name, &root.1).await?;
+                at.list_anew();
                 at.moving.note_filed(written);
                 self.moved_away(&deleted, &mut at.moving).await?;
                 Ok(Step::Again)
@@ -823,10 +802,6 @@ impl App {
         let Some(note) = self.note(place).await? else {
             return Ok(None);
         };
-        // The batch that names the file may still be answered.
-        if self.keys_in_kept_batches().await?.contains(&place.key) {
-            return Ok(Some(Step::Done));
-        }
         let current = index.map_or_else(Vec::new, |index| {
             index_paths(place, &index.name, index.root.pages())
         });

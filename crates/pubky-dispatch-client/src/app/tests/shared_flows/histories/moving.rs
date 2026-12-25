@@ -248,9 +248,8 @@ async fn test_history_leaves_a_record_with_something_open_about_it() {
     enum Case {
         Divergent,
         Flagged,
-        InAKeptBatch,
     }
-    for case in [Case::Divergent, Case::Flagged, Case::InAKeptBatch] {
+    for case in [Case::Divergent, Case::Flagged] {
         let (s, mut phone) = Box::pin(with_finished_records()).await;
         let mut finished = finished_since(&s, &phone, 0).await;
         let key = phone.record_key(&s.target("r0")).unwrap();
@@ -272,17 +271,6 @@ async fn test_history_leaves_a_record_with_something_open_about_it() {
                 assert!(held(&s, &phone, "r0").await.unwrap().flagged);
                 finished = finished_since(&s, &phone, 0).await;
             }
-            Case::InAKeptBatch => {
-                s.w.dispatch.fail_next(Fault::Unanswered {
-                    path: "/ops".into(),
-                    after: 0,
-                });
-                let target = s.target("r0");
-                phone
-                    .put_record(&target, &big("r0"), vec![])
-                    .await
-                    .unwrap_err();
-            }
         }
         let mut others = RECORDS.to_vec();
         others.remove(0);
@@ -296,6 +284,27 @@ async fn test_history_leaves_a_record_with_something_open_about_it() {
         assert_eq!(moved(&s, &phone, "r0").await, Moved::NotListed, "{case:?}");
         assert!(!live_at_dispatch(&s, &phone, "r1"), "{case:?}");
     }
+}
+
+/// While a write may still be answered, the app asks for nothing and moves nothing. The record it
+/// was of then waits anew.
+#[tokio::test]
+async fn test_history_moves_nothing_behind_an_unanswered_batch() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    s.w.dispatch.fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    let written = phone.put_record(&s.target("r0"), &big("r0"), vec![]).await;
+    assert!(written.unwrap_err().kept_batch().is_some());
+    assert!(movable(&s, &phone).await.is_empty());
+    assert_eq!(move_all(&s, &mut phone).await, 0);
+    phone.receive(None).await.unwrap();
+    assert_eq!(movable(&s, &phone).await, RECORDS[1..]);
+    move_all(&s, &mut phone).await;
+    assert!(live_at_dispatch(&s, &phone, "r0"));
+    assert_eq!(moved(&s, &phone, "r0").await, Moved::NotListed);
+    assert!(!live_at_dispatch(&s, &phone, "r1"));
 }
 
 /// An app with the whole scope moves the records of a sub-scope before their history has a record,
@@ -321,7 +330,10 @@ async fn test_history_of_a_sub_scope_begins_with_its_records() {
     assert_eq!(finished.len(), RECORDS.len());
     let mut run = HistoryRun::moving(finished.clone());
     finish(&s, &mut phone, &mut run).await;
-    assert_eq!(paths(&s, StoredKind::File).len(), 2);
+    let folder = s.protocol.history_of("", &member.policy).unwrap().folder;
+    let files = StoredKind::File.folder(&folder);
+    let files = s.w.homeserver.paths(&s.w.alice.public(), &files);
+    assert_eq!(files.len(), 2);
     for (at, record) in finished.iter().enumerate() {
         let of = phone.moved(&member.name, &member.policy, &record.key, 0);
         let listed = matches!(of.await.unwrap(), Moved::Listed(_));
@@ -335,6 +347,43 @@ fn finished_now(movable: &Movable) -> Finished {
         version: movable.record.version,
         since_ms: 0,
     }
+}
+
+/// A finished record of a collection whose history the protocol can't have holds up no others. The
+/// run says so once those have moved.
+#[tokio::test]
+async fn test_history_moves_beside_a_collection_that_can_have_no_history() {
+    let s = with_history();
+    let policy = Policy::new("sample-a", &["sample-a", "sample-b"]);
+    let other = Collection::new("sample.other", policy);
+    *s.protocol.collections.lock().unwrap() =
+        Some(vec![other.clone(), items(), history().collection]);
+    s.protocol.has_history.store(false, SeqCst);
+    let mut phone = joined(&s, "phone").await;
+    let target = RecordTarget::new(other.clone(), b"o");
+    let live = phone.put_record(&target, &value(&["o"]), vec![]).await;
+    live.unwrap();
+    for natural in RECORDS {
+        put(&s, &mut phone, natural).await;
+    }
+    s.protocol.has_history.store(true, SeqCst);
+    s.w.clock.advance_ms(MOVE_AFTER);
+    phone.receive(None).await.unwrap();
+    let names = [other.name.as_str(), "sample.items"];
+    let movable = phone.movable(&names, &Default::default()).await.unwrap();
+    assert_eq!(movable.len(), RECORDS.len());
+    let key = phone.record_key(&target).unwrap();
+    let record = phone.shared_record(&key).await.unwrap().unwrap();
+    let mut finished = finished_since(&s, &phone, 0).await;
+    finished.push(Finished {
+        key,
+        version: record.version,
+        since_ms: 0,
+    });
+    let mut run = HistoryRun::moving(finished);
+    let (_, error) = failed_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
+    assert!(matches!(error, AppError::Refused(Refusal::Usage(_))));
+    assert_no_left_overs(&s, 2);
 }
 
 /// An app whose certificate may not write or delete the records, or may not create the history

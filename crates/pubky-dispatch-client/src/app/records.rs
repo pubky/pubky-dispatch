@@ -604,6 +604,11 @@ pub struct SharedRecord {
     /// a record over a write it can't trust sees the pause here; it lasts until a write the app
     /// takes replaces it.
     pub not_taken: bool,
+    /// The write that [`Self::not_taken`] tells of may have deleted the record, one that belongs
+    /// to a history: it is a delete, or has the size of one and is sealed under a key the app
+    /// doesn't hold yet, and the certificate the app judged it with grants it (Dispatch spec
+    /// 8.2).
+    pub may_be_deleted: bool,
     /// The Dispatch holds no such record now, and [`Self::content`] is the app's last copy: the
     /// record belongs to a history ([`super::Protocol::history_of`]), so its delete, or its
     /// absence from an answer that covers what the app has seen of it, leaves the copy until
@@ -1146,6 +1151,7 @@ impl HeldRecord {
     ) -> SharedRecord {
         let (base_version, base_application, _) = self.base_write();
         let deleted = self.kept_over_delete(protocols);
+        let not_taken = !deleted && self.follow.as_ref().is_some_and(|f| !f.named);
         SharedRecord {
             key: *key,
             collection: self.collection.clone(),
@@ -1167,7 +1173,8 @@ impl HeldRecord {
             doubtful: self.doubtful,
             flagged: self.follow.as_ref().is_some_and(|f| f.named)
                 || self.content == RecordContent::Unreadable(Unopened::Refused),
-            not_taken: !deleted && self.follow.as_ref().is_some_and(|f| !f.named),
+            not_taken,
+            may_be_deleted: not_taken && self.followed_delete().is_some(),
             deleted,
             different_write_at_held_version: !self.gone
                 && base_version == self.version
@@ -2290,7 +2297,7 @@ impl App {
         &mut self,
         target: &RecordTarget,
     ) -> Result<RecordRead, AppError> {
-        Ok(self.read_record_fresh_with_head(target).await?.0)
+        Ok(self.read_record_failing(target).await?.0)
     }
 
     /// [`Self::read_record_fresh`], with the position of the signed head the answer was
@@ -2309,11 +2316,21 @@ impl App {
         &mut self,
         target: &RecordTarget,
     ) -> Result<(RecordRead, Option<FeedPosition>), AppError> {
+        let (read, head, _) = self.read_record_failing(target).await?;
+        Ok((read, head))
+    }
+
+    /// [`Self::read_record_fresh_with_head`], with the error behind a
+    /// [`KeptReason::Unreachable`], if the request itself failed.
+    pub(super) async fn read_record_failing(
+        &mut self,
+        target: &RecordTarget,
+    ) -> Result<(RecordRead, Option<FeedPosition>, Option<AppError>), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             let key = self.record_key(target)?;
-            let mut absent_at = None;
+            let (mut absent_at, mut failed) = (None, None);
             let reason = match Box::pin(self.fetch_record_application(
                 &key,
                 &target.collection,
@@ -2326,7 +2343,7 @@ impl App {
                         .shared_record_for(&key, Some(&target.natural_key))
                         .await?
                     {
-                        return Ok((RecordRead::Fresh(record), Some(head)));
+                        return Ok((RecordRead::Fresh(record), Some(head), None));
                     }
                     KeptReason::Refused
                 }
@@ -2368,14 +2385,16 @@ impl App {
                     KeptReason::DispatchRefused { code }
                 }
                 Err(error @ (AppError::Dispatch(_) | AppError::Transport(_))) => {
-                    KeptReason::Unreachable(error.to_string())
+                    let why = error.to_string();
+                    failed = Some(error);
+                    KeptReason::Unreachable(why)
                 }
                 Err(error) => return Err(error),
             };
             let record = self
                 .shared_record_for(&key, Some(&target.natural_key))
                 .await?;
-            Ok((RecordRead::Kept { record, reason }, absent_at))
+            Ok((RecordRead::Kept { record, reason }, absent_at, failed))
         })
         .await
     }

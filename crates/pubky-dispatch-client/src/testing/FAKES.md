@@ -274,7 +274,8 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   move, as the service's does (Dispatch spec 8.3, wire 7.4.4); `set_held_cursor` sets an app's
   cursor, as another instance of the app moving it would.
 - **Injected entries**: `send` and `send_envelope` add entries without admission, quotas,
-  size buckets or `409 stale_key`; entry IDs are made up from the `seq`.
+  size buckets or `409 stale_key`; entry IDs are made up from the
+  `seq` and the first generation of its sequence.
 - **`POST /inbox`** (Dispatch wire 7.4.3), in `dispatch/inbox.rs`, from apps of other
   identities and own apps:
   - the sender's `Dispatch-Cert` is verified against its identity, but its expiry and the

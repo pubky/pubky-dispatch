@@ -1,6 +1,8 @@
 //! Writing the index of a history, and joining the indexes there are after a provider loss
 //! (Dispatch spec 10.4).
 
+use std::collections::BTreeMap;
+
 use pubky_dispatch_core::Error;
 use pubky_dispatch_core::history::{
     HistoryPointer, Index, IndexPage, IndexRoot, ListedFile, Stored, StoredKind,
@@ -18,6 +20,26 @@ use super::lost::find_unlisted;
 use super::run::{At, HistoryBase, Outcome, Step, Work, read_missing, unread};
 use super::{HistoryHomeserver, Place};
 use crate::error::TransportError;
+
+/// The last root this app wrote to join the others of a history, by the history record's key, with
+/// the write of the history record that it was to replace. In memory only: after a restart the app
+/// joins them again.
+#[derive(Clone, Debug, Default)]
+pub(in crate::app) struct JoinedRoots(BTreeMap<[u8; 32], (Option<ApplicationRef>, [u8; 32])>);
+
+impl JoinedRoots {
+    pub(super) fn note(&mut self, place: &Place, base: &HistoryBase, root: [u8; 32]) {
+        let over = base.as_ref().map(|(_, over)| *over);
+        self.0.insert(place.key, (over, root));
+    }
+
+    /// The root this app wrote for a history record over `base`.
+    fn get(&self, place: &Place, base: &HistoryBase) -> Option<[u8; 32]> {
+        let over = base.as_ref().map(|(_, over)| *over);
+        let joined = self.0.get(&place.key).filter(|joined| joined.0 == over);
+        joined.map(|(_, root)| *root)
+    }
+}
 
 /// An index this app writes, sealed: the history file it adds, if it isn't there yet, its new
 /// pages, then its root.
@@ -144,14 +166,31 @@ impl App {
             self.note_withheld(place, at.asked.as_ref(), None);
             return Ok(Step::Done);
         }
+        // Nothing is asked for or uploaded for a history record that can't be written now.
+        if may_write && !self.may_write_now().await? {
+            return Ok(Step::Done);
+        }
         // This app writes over the history record, so the roots it names count however far the
         // app goes by it: no listing may show them.
         let mut named = Vec::new();
-        if let Some((record, current)) = &over {
-            named.extend(pointer(record).map(|pointer| pointer.index));
-            if record.flagged || record.not_taken {
-                match self.refused_root(place, *current, at).await? {
-                    Opened::File(refused) => named.extend(refused),
+        // The one that the Dispatch's current write names.
+        let mut current = None;
+        if let Some((record, write)) = &over {
+            let refuses = record.flagged || record.not_taken;
+            current = pointer(record).map(|pointer| pointer.index);
+            // The app of a write that this one refuses has removed the root that write replaced.
+            // With all its pages on the device it isn't needed.
+            if let Some(root) = current
+                && !(refuses && self.keeps_root(place, &root)?)
+            {
+                named.push(root);
+            }
+            if refuses {
+                match self.refused_root(place, *write, at).await? {
+                    Opened::File(refused) => {
+                        named.extend(refused);
+                        current = refused;
+                    }
                     Opened::Closed(why) => {
                         self.note_withheld(place, at.asked.as_ref(), Some(why));
                         return Ok(Step::Done);
@@ -217,27 +256,54 @@ impl App {
             at.lost.everything = lost_before;
             return Ok(Step::Again);
         }
-        let mut stored = roots.iter().filter(|name| !at.lost.parts.contains(*name));
-        let base = stored.find_map(|name| Some((*name, at.roots.get(name)?.clone())));
-        let root = base.as_ref().map(|(_, root)| root);
-        match self.plan_index(place, over.clone(), root, &files, lost_before, at) {
-            // One root has no room for all of their pages.
-            Err(AppError::InvalidData(_)) => {
-                self.note_withheld(place, at.asked.as_ref(), None);
-                Ok(Step::Done)
+        // An app that wrote a root and then found another history record than the one to replace
+        // removes that root, with its pages. So the joined index has pages and a root of its own,
+        // apart from two roots that nobody removes before this app's write of the history record:
+        // the one this app wrote for the same write, and the one that write replaces.
+        let own = self.joined_roots.get(place, &over);
+        let mut stay: Vec<_> = own.into_iter().chain(current).collect();
+        stay.retain(|name| roots.contains(name) && !at.lost.parts.contains(name));
+        let mut new = None;
+        for name in stay.into_iter().map(Some).chain([None]) {
+            if name.is_none() && new.is_some() {
+                break;
             }
-            Err(error) => Err(error),
-            Ok(Plan::Read(work)) => Ok(Step::Task(work)),
-            Ok(Plan::Write(new)) => Ok(Step::Task(Work::Write(new))),
-            Ok(Plan::Same) => {
-                let Some((name, root)) = &base else {
-                    return Ok(Step::Done);
-                };
-                let step = self.name_index(place, over, *name, root).await?;
-                // As after the write of a new index.
-                at.named();
-                Ok(step)
+            let base = name.and_then(|name| Some((name, at.roots.get(&name)?)));
+            let root = base.map(|(_, root)| root);
+            match self.plan_index(place, over.clone(), root, &files, lost_before, at) {
+                // It has no room for all of their pages.
+                Err(AppError::InvalidData(_)) => {}
+                Err(error) => return Err(error),
+                Ok(Plan::Read(work)) => return Ok(Step::Task(work)),
+                Ok(Plan::Write(joined)) => new = new.or(Some(joined)),
+                Ok(Plan::Same) => {
+                    // It names everything already.
+                    if let Some((name, root)) = base {
+                        let step = self.name_index(place, over, name, root).await?;
+                        // As after the write of a new index.
+                        at.list_anew();
+                        return Ok(step);
+                    }
+                }
             }
+        }
+        let Some(new) = new else {
+            self.note_withheld(place, at.asked.as_ref(), None);
+            return Ok(Step::Done);
+        };
+        Ok(Step::Task(Work::Write(new)))
+    }
+
+    /// Whether the history record could be written now, as far as the app itself knows. It
+    /// couldn't after a provider loss until the app's evidence is uploaded, behind a batch kept
+    /// from an earlier call, or while the app holds back its own writes.
+    pub(super) async fn may_write_now(&self) -> Result<bool, AppError> {
+        if self.may_write_own().is_err() || self.kept_ahead().await?.is_some() {
+            return Ok(false);
+        }
+        match self.refuse_before_upload().await {
+            Err(AppError::Refused(_)) => Ok(false),
+            answered => answered.map(|()| true),
         }
     }
 

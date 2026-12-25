@@ -7,7 +7,8 @@ use serde_json::Map;
 
 use super::*;
 use crate::app::{
-    AppBackup, LeaveMode, OutgoingMessage, PeerAnswer, PeerAsk, ReplyGrantOnRelease, WaitingCalls,
+    AppBackup, LeaveMode, OutgoingMessage, PeerWork, ReplyGrantOnRelease, StepAnswer, StepAsk,
+    WaitingCalls,
 };
 
 fn assert_send<T: Send>(_: &T) {}
@@ -67,11 +68,11 @@ fn futures_are_send(
     assert_send(&App::restore(env, protocol, AppConfig::default(), backup));
 }
 
-fn lookup_futures_are_send(app: &mut App, ask: PeerAsk, answer: PeerAnswer) {
-    assert_send(&app.flush_outbox_apart(&std::collections::BTreeSet::new()));
-    assert_send(&app.recipient_lookup(&[0; 32]));
+fn peer_futures_are_send(app: &mut App, work: &PeerWork, ask: StepAsk, answer: StepAnswer) {
+    assert_send(&app.flush_outbox_apart());
+    assert_send(&app.flush_message_apart(""));
+    assert_send(&app.peer_step(work, Some(answer)));
     assert_send(&ask.ask());
-    assert_send(&app.take_recipient(answer));
 }
 
 fn assert_sync<T: Sync>(_: &T) {}
@@ -109,5 +110,5 @@ fn test_send_futures_of_the_app_that_are_sync_stay_sync() {
 fn test_send_futures_of_the_app_are_send() {
     let _ = futures_are_send
         as fn(&mut App, AppEnv, Arc<dyn Protocol>, &AppBackup, JoinRequest, &MessagePlaintext);
-    let _ = lookup_futures_are_send as fn(&mut App, PeerAsk, PeerAnswer);
+    let _ = peer_futures_are_send as fn(&mut App, &PeerWork, StepAsk, StepAnswer);
 }

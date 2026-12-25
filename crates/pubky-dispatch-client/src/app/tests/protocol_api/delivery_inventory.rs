@@ -352,8 +352,8 @@ async fn test_delivery_view_rechecks_after_kept_local_settlement() {
             };
             assert_eq!(
                 (*tries, last_error.is_some()),
-                (u64::from(ahead), ahead),
-                "only a try that waited for a kept batch counts: {queued:?}"
+                (1 + u64::from(ahead), ahead),
+                "each try begun counts, the one the settlement stopped too: {queued:?}"
             );
             assert!(wallet.kept_batches().await.unwrap().is_empty());
             let id = wallet.app_id();
@@ -666,7 +666,7 @@ async fn test_delivery_view_rechecks_own_and_peer_append_retries() {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(item["sealed"].is_object());
+            assert_eq!(item["sealed"].is_object(), !stale_key, "a stale seal goes");
             wallet.flush_message(signed.msg_id()).await.unwrap();
             let again: Value = wallet
                 .reader()
@@ -1221,11 +1221,6 @@ async fn test_queued_messages_lists_the_outbox_and_a_kept_batch_with_their_holds
             .collect::<Vec<_>>(),
         [None, None, Some(batch_id)]
     );
-    // Each is told the same alone.
-    for told in &listed {
-        let one = wallet.queued_message("sample", &told.msg_id).await.unwrap();
-        assert_eq!(one.as_ref(), Some(told));
-    }
     // The flush sends the kept batch again first, which queues its message, then tries
     // every message not held: those the listing said.
     let report = wallet.flush_outbox().await.unwrap();

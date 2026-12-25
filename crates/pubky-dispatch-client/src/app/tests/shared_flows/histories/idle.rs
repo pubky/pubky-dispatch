@@ -232,6 +232,12 @@ async fn test_history_rests_with_copies_that_stay() {
         let copy = tablet.shared_record(&key).await.unwrap();
         assert!(copy.unwrap().deleted, "{case}");
         assert_rests(&s, &mut tablet, homeserver, case).await;
+        if case == "refused" {
+            // A renewed certificate may have the access that this one lacks.
+            renew(&s, &mut tablet, "tablet").await;
+            assert_eq!(background(&s, &mut tablet).await, 1);
+            assert!(tablet.shared_record(&key).await.unwrap().is_none());
+        }
     }
 }
 
@@ -319,31 +325,37 @@ async fn test_history_moving_app_keeps_a_copy_whose_file_is_refused() {
 }
 
 /// The records of a history file that is too large for the Homeserver stay at the Dispatch, and
-/// the app moves others. After a restart it tries that file again.
+/// the app moves others. After a restart, or with a renewed certificate, it tries that file again.
 #[tokio::test]
 async fn test_history_file_too_large_for_the_homeserver_holds_nothing_else_up() {
-    let (s, mut phone) = with_finished_records().await;
-    let mut homeserver = Failing::after(&s.w.homeserver, usize::MAX);
-    homeserver.refuses = Some((StoredKind::File, TransportError::TooLarge(1)));
-    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
-    // The folder's listing, and the file.
-    assert_eq!(finish_at(&homeserver, &mut phone, &mut run).await, 2);
-    move_all(&s, &mut phone).await;
-    for (at, natural) in RECORDS.iter().enumerate() {
-        let moved_away = (4..8).contains(&at);
-        assert_eq!(
-            live_at_dispatch(&s, &phone, natural),
-            !moved_away,
-            "{natural}"
-        );
+    for renewed in [false, true] {
+        let (s, mut phone) = Box::pin(with_finished_records()).await;
+        let mut homeserver = Failing::after(&s.w.homeserver, usize::MAX);
+        homeserver.refuses = Some((StoredKind::File, TransportError::TooLarge(1)));
+        let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+        // The folder's listing, and the file.
+        assert_eq!(finish_at(&homeserver, &mut phone, &mut run).await, 2);
+        move_all(&s, &mut phone).await;
+        for (at, natural) in RECORDS.iter().enumerate() {
+            let moved_away = (4..8).contains(&at);
+            assert_eq!(
+                live_at_dispatch(&s, &phone, natural),
+                !moved_away,
+                "{natural}"
+            );
+        }
+        assert_moving_rests(&s, &mut phone, s.w.homeserver.as_ref(), "one file").await;
+        // The two left of the others don't fill a file.
+        assert!(movable(&s, &phone).await.is_empty());
+        if renewed {
+            renew(&s, &mut phone, "phone").await;
+        } else {
+            phone = restarted(&s, phone).await;
+        }
+        move_all(&s, &mut phone).await;
+        assert_eq!(paths(&s, StoredKind::File).len(), 2);
+        assert!(!live_at_dispatch(&s, &phone, "r0"));
     }
-    assert_moving_rests(&s, &mut phone, s.w.homeserver.as_ref(), "one file").await;
-    // The two left of the others don't fill a file.
-    assert!(movable(&s, &phone).await.is_empty());
-    let mut phone = restarted(&s, phone).await;
-    move_all(&s, &mut phone).await;
-    assert_eq!(paths(&s, StoredKind::File).len(), 2);
-    assert!(!live_at_dispatch(&s, &phone, "r0"));
 }
 
 /// Each file is tried once where the Homeserver takes none of that size. Where a page or a root is

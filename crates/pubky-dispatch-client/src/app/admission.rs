@@ -694,7 +694,7 @@ impl App {
                         ..
                     }) if !delivered => {
                         delivered = true;
-                        self.deliver_own_identity(pubky, None, true).await?;
+                        self.deliver_own_identity(pubky, &doc).await?;
                     }
                     Err(error) => return Err(error.into()),
                 }

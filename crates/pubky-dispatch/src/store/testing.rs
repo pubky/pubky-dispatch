@@ -155,13 +155,14 @@ static HOLDING: std::sync::LazyLock<Holding> = std::sync::LazyLock::new(|| {
     Holding::new(slots)
 });
 
-/// How many times one creation step is tried while the server is busy, and the longest
-/// wait between two tries: about 20 seconds in all.
+/// How many times one creation step or drop is tried while the server is busy, and the
+/// longest wait between two tries.
 const BUSY_TRIES: u32 = 12;
 const BUSY_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// PostgreSQL's `too_many_connections` and `object_in_use`, the second for a template
-/// database another session has open while `CREATE DATABASE` copies it.
+/// PostgreSQL's `too_many_connections` and `object_in_use`, the second for a database that
+/// another session still has open: the template `CREATE DATABASE` copies, or a database
+/// whose sessions a forced drop couldn't end in time.
 const TOO_MANY_CONNECTIONS: &str = "53300";
 const OBJECT_IN_USE: &str = "55006";
 
@@ -181,8 +182,9 @@ fn server_busy(error: &StoreError) -> bool {
     )
 }
 
-/// Run one creation step, trying it again while the server is busy ([`server_busy`]): at
-/// most [`BUSY_TRIES`] times, waiting 50 ms and doubling up to [`BUSY_WAIT_MAX`].
+/// Run one creation step or drop, trying it again while the server is busy
+/// ([`server_busy`]): at most [`BUSY_TRIES`] times, waiting 50 ms and doubling up to
+/// [`BUSY_WAIT_MAX`].
 async fn while_busy<T, F, Fut>(mut step: F) -> Result<T, StoreError>
 where
     F: FnMut() -> Fut,
@@ -539,9 +541,16 @@ impl TestDatabase {
     /// Close the store and drop the database.
     pub async fn drop_database(mut self) -> Result<(), StoreError> {
         self.store.close().await;
-        let mut conn = self.admin().await?;
-        conn.execute(format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name).as_str())
-            .await?;
+        let statement = format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", self.name);
+        // A forced drop tells the other sessions to end and waits a few seconds for them. A
+        // loaded server can take longer to end them, and answers that the database is in use.
+        while_busy(|| async {
+            let mut conn = self.admin().await?;
+            conn.execute(statement.as_str())
+                .await
+                .map_err(StoreError::Database)
+        })
+        .await?;
         self.dropped = true;
         Ok(())
     }

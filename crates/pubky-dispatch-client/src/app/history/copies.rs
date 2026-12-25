@@ -9,8 +9,8 @@ use pubky_dispatch_core::ops::RecordVersion;
 use super::super::records::{Collection, record_mark};
 use super::super::{App, AppError, AppState, FeedPosition, RecordContent, SharedRecord, WriteBase};
 use super::Place;
-use super::files::{Closed, Opened, READS_AT_ONCE};
-use super::index::{KeptIndex, Standing, covers, standing};
+use super::files::{Opened, READS_AT_ONCE, Unusable};
+use super::index::{KeptIndex, Standing, covers, gone_at, standing};
 use super::run::{Step, Work};
 
 /// What the app holds of records that a history file lacks. In memory only, so a restart compares
@@ -23,14 +23,14 @@ pub(in crate::app) struct ComparedCopies {
     pub(super) finished: Compared,
     /// The finished records, by key and version, of the files that were too large for the
     /// Homeserver.
-    pub(super) too_large: BTreeSet<([u8; 32], RecordVersion)>,
+    pub(super) too_large: BTreeMap<([u8; 32], RecordVersion), Unusable>,
 }
 
-/// Files by the record's key and the version of the copy each was compared with, with why the app
-/// can't read the file, if it can't. A file never changes, so none is read again for the same copy
-/// while that lasts.
+/// Files by the record's key and the version of the copy each was compared with, with why nothing
+/// came of the file, if the app hasn't read it. A file never changes, so one read isn't read again
+/// for the same copy, and another isn't while that lasts.
 #[derive(Clone, Debug, Default)]
-pub(super) struct Compared(BTreeMap<([u8; 32], [u8; 32], RecordVersion), Option<Closed>>);
+pub(super) struct Compared(BTreeMap<([u8; 32], [u8; 32], RecordVersion), Option<Unusable>>);
 
 impl Compared {
     /// Whether reading `file` of `place` for `copy` would say what it did before.
@@ -41,16 +41,13 @@ impl Compared {
         file: &[u8; 32],
         copy: &SharedRecord,
     ) -> bool {
-        self.0
-            .get(&(*file, copy.key, copy.version))
-            .is_some_and(|closed| {
-                closed.is_none_or(|why| why.lasts(&state.scope_keys, place.read_scope()))
-            })
+        let compared = self.0.get(&(*file, copy.key, copy.version));
+        compared.is_some_and(|unread| unread.is_none_or(|unread| unread.lasts(state, place)))
     }
 
-    /// Note that `file` lacks `copy`, or, `closed`, that the app can't read it.
-    pub(super) fn note(&mut self, file: [u8; 32], copy: &SharedRecord, closed: Option<Closed>) {
-        self.0.insert((file, copy.key, copy.version), closed);
+    /// Note that `file` lacks `copy`, or, `unread`, that the app hasn't got it.
+    pub(super) fn note(&mut self, file: [u8; 32], copy: &SharedRecord, unread: Option<Unusable>) {
+        self.0.insert((file, copy.key, copy.version), unread);
     }
 }
 
@@ -122,13 +119,13 @@ impl App {
                 {
                     continue;
                 }
-                let held = self.held_record(&record.key).await?;
-                let gone = held.and_then(|held| held.gone_at());
-                if covers(&self.state, known, gone)
-                    && self
-                        .place_of(&record.collection, &record.policy)?
-                        .is_some_and(|of| of.key == place.key)
-                {
+                let gone = gone_at(&self.history_view(), &record.collection, &record.key)?;
+                if !covers(&self.state, known, gone) {
+                    continue;
+                }
+                // A collection whose history the protocol can't have holds up no other history.
+                let own = self.place_of(&record.collection, &record.policy);
+                if matches!(own, Ok(Some(own)) if own.key == place.key) {
                     kept.push(record);
                 }
             }
@@ -149,11 +146,11 @@ impl App {
         };
         for record in self.kept_deleted(place, &index, known).await? {
             for name in index.files_of(&record.key) {
-                let closed = match files.get(&name) {
+                let unread = match files.get(&name) {
                     // It wasn't read this time.
                     None => continue,
-                    Some(Opened::Closed(why)) => Some(*why),
-                    Some(Opened::Gone) => None,
+                    Some(Opened::Closed(why)) => Some(Unusable::new(&self.state, Some(*why))),
+                    Some(Opened::Gone) => Some(Unusable::new(&self.state, None)),
                     Some(Opened::File(file)) => {
                         if let Some(filed) = file.record(&record.key)
                             && filed.collection == record.collection
@@ -166,7 +163,7 @@ impl App {
                     }
                 };
                 let compared = &mut self.state.compared_copies.kept;
-                compared.note(name, &record, closed);
+                compared.note(name, &record, unread);
             }
         }
         Ok(())

@@ -7,8 +7,9 @@
 //!   admit, whatever the policy; the policy off is `403 not_admitted`; the service's copy of the sender's `identity.json` must
 //!   list the app (`409 identity_needed`); then the rates, per sender (`connect_per_min`)
 //!   and per account for every stranger together (`stranger_per_min`, shared with their
-//!   `PUT /peers`), each refusal a hit on the sender's flag. A sender already pending, or
-//!   one the allowlist already admits (either admission reason), is answered
+//!   `PUT /peers`). Only refusals by `connect_per_min` count as hits, and only when
+//!   `flag_after` is above 0. A sender already pending, or one the allowlist already
+//!   admits (either admission reason), is answered
 //!   `pending`, full or not, and nothing is kept for the admitted one. A full list (the policy's `max_pending`, capped by
 //!   `max_connect_pending`) refuses a new sender `429 quota_exceeded`, before the deny list
 //!   is looked at, so a denied sender gets the same answer; otherwise a denied sender is

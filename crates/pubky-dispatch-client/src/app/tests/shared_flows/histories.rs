@@ -11,6 +11,7 @@ use pubky_dispatch_core::history::{
 use pubky_dispatch_core::keys::ScopeKeys;
 
 use super::*;
+use crate::app::records::record_key_of;
 use crate::app::{
     Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader,
     HomeserverWriter, LeaveMode, Moved, UserConfirmed, Wanted,
@@ -79,8 +80,8 @@ fn put_stored_of(s: &Setup, app: &App, policy: &Policy, kind: StoredKind, json: 
         json,
     )
     .unwrap();
-    s.w.homeserver
-        .put(identity, &kind.path(FOLDER, &stored.name), stored.bytes);
+    let path = kind.path(&named.folder, &stored.name);
+    s.w.homeserver.put(identity, &path, stored.bytes);
     stored.name
 }
 
@@ -206,6 +207,31 @@ async fn finish_at(
         app.finish_history_task(run, answer).await.unwrap();
     }
     tasks
+}
+
+/// As [`finish_at`], for a run that ends with an error: how many tasks came before it. A call
+/// after it has nothing left.
+async fn failed_at(
+    homeserver: &dyn HistoryHomeserver,
+    app: &mut App,
+    run: &mut HistoryRun,
+) -> (usize, AppError) {
+    let mut tasks = 0;
+    loop {
+        match app.next_history_task(run).await {
+            Ok(Some(task)) => {
+                tasks += 1;
+                assert!(tasks < 50, "the run doesn't end");
+                let answer = task.run(homeserver).await;
+                app.finish_history_task(run, answer).await.unwrap();
+            }
+            Ok(None) => panic!("the run ended without an error after {tasks} tasks"),
+            Err(error) => {
+                assert!(app.next_history_task(run).await.unwrap().is_none());
+                return (tasks, error);
+            }
+        }
+    }
 }
 
 async fn background(s: &Setup, app: &mut App) -> usize {
@@ -616,6 +642,108 @@ async fn read_under_the_parent(only_sub_scopes: bool) {
     assert_eq!(rows.len(), names.len());
 }
 
+/// The histories of two sub-scopes, each with a history record of the phone's and as many indexes
+/// as `roots`, of which the record names the last. What to ask for in each: a record in its first
+/// file.
+async fn two_histories(s: &Setup, roots: u8) -> (App, [Wanted; 2]) {
+    let fixed = Policy::new("sample-a", &["sample-a"]);
+    let items = Collection::with_sub_scopes("sample.items", fixed.clone());
+    let histories = Collection::with_sub_scopes("sample.history", fixed.permanent(None));
+    *s.protocol.collections.lock().unwrap() = Some(vec![items.clone(), histories.clone()]);
+    let mut phone = joined(s, "phone").await;
+    for sub in ["shop", "stall"] {
+        let policy = items.sub_scope(sub).unwrap().policy;
+        let mut named = [0; 32];
+        for number in 1..=roots {
+            let file = ListedFile::new([number; 32], &[[number; 32]]).unwrap();
+            let update = Index::with_files(None, [&file], None).unwrap().unwrap();
+            let put = |kind, json: Vec<u8>| put_stored_of(s, &phone, &policy, kind, &json);
+            let page = put(StoredKind::Page, update.pages[0].to_json().unwrap());
+            let root = update.root(&[page]).unwrap();
+            named = put(StoredKind::Root, root.to_json().unwrap());
+        }
+        let record = RecordTarget::new(histories.sub_scope(sub).unwrap(), b"");
+        let named = HistoryPointer::new(named).to_json().unwrap();
+        phone.put_record(&record, &named, vec![]).await.unwrap();
+    }
+    let asked = ["shop", "stall"].map(|sub| Wanted {
+        collection: items.name.clone(),
+        policy: items.sub_scope(sub).unwrap().policy,
+        key: [1; 32],
+        dated_ms: 0,
+    });
+    (phone, asked)
+}
+
+/// How many of `asked` the index on the device lists.
+async fn listed_of(app: &App, asked: &[Wanted]) -> usize {
+    let mut listed = 0;
+    for record in asked {
+        let Wanted {
+            collection,
+            policy,
+            key,
+            dated_ms,
+        } = record;
+        let moved = app.moved(collection, policy, key, *dated_ms).await.unwrap();
+        listed += usize::from(moved == Moved::Listed(vec![*key]));
+    }
+    listed
+}
+
+/// What goes wrong with one history leaves that one as it is: the run goes on with the next, says
+/// what it was once nothing is left, and a later run goes on with the first. The write fails here,
+/// of an index that is there or of one the app has just joined.
+#[tokio::test]
+async fn test_history_run_goes_on_past_a_history_that_fails() {
+    for roots in [1, 2] {
+        let s = with_history();
+        let (mut phone, asked) = two_histories(&s, roots).await;
+        lose_service(&s, 1);
+        follow_the_loss(&mut phone).await;
+        s.w.dispatch.fail_next(Fault::Error {
+            path: "ops".into(),
+            code: ErrorCode::TooLarge,
+            current: json!(null),
+        });
+        let mut run = HistoryRun::reading();
+        let (_, error) = failed_at(s.w.homeserver.as_ref(), &mut phone, &mut run).await;
+        assert_eq!(error.code(), Some(ErrorCode::TooLarge));
+        assert_eq!(listed_of(&phone, &asked).await, 1);
+        background(&s, &mut phone).await;
+        assert_eq!(listed_of(&phone, &asked).await, 2);
+    }
+}
+
+/// A store that fails ends the run at once, with what it was for the other histories.
+#[tokio::test]
+async fn test_history_run_ends_where_the_store_fails() {
+    let s = with_history();
+    let (mut phone, asked) = two_histories(&s, 1).await;
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    phone.env.store = StoreHandle::inline(store.clone());
+    store.fail_put_once(b"hist/");
+    let mut run = HistoryRun::reading();
+    let homeserver = s.w.homeserver.as_ref();
+    let mut tasks = 0;
+    let error = loop {
+        match phone.next_history_task(&mut run).await {
+            Ok(task) => {
+                tasks += 1;
+                let answer = task.unwrap().run(homeserver).await;
+                phone.finish_history_task(&mut run, answer).await.unwrap();
+            }
+            Err(error) => break error,
+        }
+    };
+    assert!(matches!(error, AppError::Store(_)));
+    // The first one's root and page.
+    assert_eq!(tasks, 2);
+    assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
+    background(&s, &mut phone).await;
+    assert_eq!(listed_of(&phone, &asked).await, 2);
+}
+
 /// The history record has the scopes of the records that move, in a collection of their protocol:
 /// their files are sealed for its readers.
 #[tokio::test]
@@ -793,6 +921,41 @@ async fn test_history_index_stays_over_a_restore_in_place() {
     for (natural, file) in ["a", "b"].iter().zip(&files) {
         let listed = Moved::Listed(vec![file.name]);
         assert_eq!(moved(&s, &phone, natural).await, listed);
+    }
+}
+
+/// A restore in place may take the history record back too, and the Dispatch may have lost it. What
+/// the device has read of an index still says that records moved, also where the app found none
+/// after an earlier provider loss. The app names the index that the Homeserver has again.
+#[tokio::test]
+async fn test_history_index_on_the_device_says_that_records_moved() {
+    for lost in [false, true] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        if lost {
+            lose_service(&s, 1);
+            follow_the_loss(&mut phone).await;
+            background(&s, &mut phone).await;
+        }
+        assert_eq!(moved(&s, &phone, "a").await, Moved::NoHistory);
+        let file = put_file(&s, &phone, &[("a", &["1"])]);
+        let root = put_index(&s, &phone, std::slice::from_ref(&file));
+        name_root(&mut phone, root).await;
+        background(&s, &mut phone).await;
+        let listed = Moved::Listed(vec![file.name]);
+        assert_eq!(moved(&s, &phone, "a").await, listed);
+        let key = phone.record_key(&history()).unwrap();
+        s.w.dispatch.drop_record(&key).unwrap();
+        let mut tx = phone.tx().unwrap();
+        tx.delete(&record_key_of(&key)).unwrap();
+        phone.commit(tx).await.unwrap();
+        for natural in ["a", "b"] {
+            assert_eq!(moved(&s, &phone, natural).await, MOVED_LATER);
+        }
+        background(&s, &mut phone).await;
+        assert_eq!(moved(&s, &phone, "a").await, listed);
+        assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
+        assert!(s.w.dispatch.record(&key).is_some());
     }
 }
 

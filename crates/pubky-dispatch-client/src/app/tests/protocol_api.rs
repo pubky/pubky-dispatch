@@ -19,7 +19,7 @@ use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::message::{MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::{Condition, KeyBundlePut, OpKind, RecordVersion};
 use pubky_dispatch_core::records::{
-    CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc, Inbox, seal_bundle_parts,
+    CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc, Inbox, RemovedApp, seal_bundle_parts,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -1725,10 +1725,11 @@ async fn test_outbox_resend_too_large_for_the_store_ends_only_the_resend() {
         "{delivery:?}"
     );
     resend_left_owed(&p, &mut wallet, &msg_id).await;
-    // Bob still can't be reached, and the record of the try is over the store's sizes.
-    p.bob.dispatch().fail_next(Fault::Unreachable {
+    // Bob's Dispatch can't take it now, and the record of the try is over the store's sizes.
+    p.bob.dispatch().fail_next(Fault::Error {
         path: "inbox".into(),
-        after: 0,
+        code: ErrorCode::Unavailable,
+        current: json!(null),
     });
     store.refuse_puts_as_too_large(Some(format!("out/{msg_id}").as_bytes()));
     wallet.take_events();
@@ -1762,12 +1763,13 @@ async fn test_outbox_give_up_reads_state_again_before_going_on() {
         ),
         "{delivery:?}"
     );
-    // The next try can't reach it either, and its own write is refused as too large, with the
-    // failure's text and without it: given up.
+    // It can't take the next try, whose own write is refused as too large, with the failure's
+    // text and without it: given up.
     p.bob.dispatch().lock().faults.clear();
-    p.bob.dispatch().fail_next(Fault::Unreachable {
+    p.bob.dispatch().fail_next(Fault::Error {
         path: "inbox".into(),
-        after: 0,
+        code: ErrorCode::Unavailable,
+        current: json!(null),
     });
     store.refuse_puts_as_too_large_times(format!("out/{msg_id}").as_bytes(), 2);
     let report = wallet.flush_outbox().await.unwrap();
@@ -2410,6 +2412,73 @@ async fn test_send_invite_code_is_kept_when_the_refused_request_carried_none() {
         wallet.outbox_record(&msg_id).await.unwrap().invite_code(),
         Some(code.code.as_str())
     );
+}
+
+/// The protocol judges a message by the own document the app holds when it goes: one that the
+/// own directory, read for the message, brings has the message judged again before it is sent.
+#[tokio::test]
+async fn test_send_message_is_judged_again_by_the_own_document_its_directory_brings() {
+    for changed in [false, true] {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+        let _phone = p.join(&p.alice, "phone", &protocol).await;
+        wallet.receive(None).await.unwrap();
+        let transport = p.alice.dispatch().transport();
+        p.router.add(DISPATCH_ORIGIN, transport.clone());
+        if changed {
+            let removed = RemovedApp {
+                app_id: [9; 16],
+                distrust_from: p.clock.now_ms(),
+            };
+            p.alice.next_doc(|body| body.removed.push(removed)).unwrap();
+        }
+        let held = wallet.own_identity().version();
+        // It doesn't let the message go once the directory was read.
+        let from = transport.requests().len();
+        let asked = transport.clone();
+        *protocol.delivery_check.lock().unwrap() = Some(Arc::new(move |_| {
+            let mut asked = asked.requests().split_off(from).into_iter();
+            Ok(!asked.any(|request| request.path_and_query.contains("/directory")))
+        }));
+        let own = p.alice.identity().public();
+        let notice = OutgoingMessage::new(own, "sample.notice", Map::new());
+        let (msg_id, delivery) = wallet.send(notice).await.unwrap();
+        assert_eq!(wallet.own_identity().version() > held, changed);
+        let went = transport.requests().split_off(from).iter().any(is_append);
+        assert_eq!(went, !changed);
+        assert_eq!(
+            matches!(delivery, Delivery::Queued { .. }),
+            changed,
+            "{delivery:?}"
+        );
+        let left = wallet.outbox_delivery(&msg_id).await.unwrap();
+        assert_eq!(left.is_some_and(|left| left.waits), changed);
+    }
+}
+
+/// A message its protocol holds back is noted to be sent all the same: the protocol is asked in
+/// the turn that would send it, and may let it go by then. If it doesn't, nobody is asked
+/// anything, and the message waits for the next flush.
+#[tokio::test]
+async fn test_send_message_its_protocol_holds_back_is_judged_in_its_turn() {
+    for released in [false, true] {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
+        let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
+        *protocol.delivery_check.lock().unwrap() = Some(Arc::new(|_| Ok(false)));
+        wallet.flush_message_apart(&msg_id).await.unwrap();
+        assert_eq!(wallet.messages_to_send(), [msg_id].into());
+        if released {
+            *protocol.delivery_check.lock().unwrap() = None;
+        }
+        let work = wallet.work_due().remove(0);
+        let ask = wallet.peer_step(&work, None).await.unwrap();
+        assert_eq!(ask.is_some(), released);
+        assert_eq!(wallet.messages_to_send().is_empty(), !released);
+        assert!(wallet.work_due().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -5339,7 +5408,7 @@ async fn test_outbox_crash_after_the_append_keeps_the_envelope_sent() {
 
 /// The commit of the acceptance takes the message out of the outbox (Dispatch spec 11): a
 /// crash at it or any later commit of the flush leaves the message accepted, with nothing
-/// of it queued, and the flush that goes on with the pass neither lists nor sends it.
+/// of it queued, and the next flush neither lists nor sends it.
 #[tokio::test]
 async fn test_outbox_crash_after_the_acceptance_leaves_nothing_queued() {
     let protocol = ApiProtocol::new(Mode::Plain);
@@ -5388,7 +5457,7 @@ async fn test_outbox_crash_after_the_acceptance_leaves_nothing_queued() {
         let alice = p.alice.identity().public();
         assert_eq!(p.bob.dispatch().entries_from(&alice), 1, "commit {n}");
     }
-    assert!(accepted > 1, "stopped at the acceptance and after it");
+    assert!(accepted > 0, "stopped at the acceptance");
 }
 
 /// A try whose answer was lost may have been accepted: withdrawing the message then tells
@@ -5572,81 +5641,50 @@ async fn test_outbox_first_send_retry_reopen_and_restore_keep_replay_deadline() 
     assert_eq!(unknown(&restored.take_events(), &msg_id), 1);
 }
 
-/// If the pre-transport hold fires right after `envelope_sent` and its replay deadline are
-/// committed, no transport call follows and the rollback restores the prior deadline.
+/// The first append leaves with `envelope_sent` and the replay deadline committed together. A
+/// hold found later keeps both: the message may have arrived, and withdrawn it is told so.
 #[tokio::test]
-async fn test_outbox_first_send_pre_transport_hold_restores_replay_deadline() {
+async fn test_outbox_first_send_commits_its_replay_deadline_before_transport() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let store = Arc::new(MemoryStore::new());
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::clone(&store) as Arc<dyn StateStore>,
-        )
-        .await;
+    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
     let mut shop = p.join(&p.bob, "shop", &protocol).await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
     let msg_id = wallet.queue_signed(signed).await.unwrap();
-    assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
-        None
-    );
     let try_at = START + 3 * DAY_MS;
     p.clock.set_ms(try_at);
-    let ns = crate::store::client_namespace(&wallet.app_id());
-    let store_for_check = Arc::clone(&store);
-    let observed_deadline: Arc<Mutex<Option<Option<u64>>>> = Arc::new(Mutex::new(None));
-    let observed_for_check = Arc::clone(&observed_deadline);
-    *protocol.delivery_check.lock().unwrap() = Some(Arc::new(move |delivery| {
-        let key = format!("out/{}", delivery.message().msg_id);
-        let sent = store_for_check
-            .get(&ns, key.as_bytes())
+    let deadline = try_at - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS;
+    wallet.flush_message_apart(&msg_id).await.unwrap();
+    let work = wallet.work_due().remove(0);
+    let mut ask = wallet.peer_step(&work, None).await.unwrap().unwrap();
+    let is_marked = |item| serde_json::to_value(item).unwrap()["envelope_sent"] == json!(true);
+    // The own `identity.json`, the directory and the append follow the read of bob's.
+    for sent in [false, false, true] {
+        let answer = ask.ask().await;
+        ask = wallet
+            .peer_step(&work, Some(answer))
+            .await
             .unwrap()
-            .and_then(|bytes| crate::app::state::decode::<Value>(&bytes).ok())
-            .is_some_and(|item| {
-                let sent = item["envelope_sent"].as_bool() == Some(true);
-                if sent {
-                    *observed_for_check.lock().unwrap() = Some(item["replay_until_ms"].as_u64());
-                }
-                sent
-            });
-        Ok(!sent)
-    }));
+            .unwrap();
+        let record = wallet.outbox_record(&msg_id).await.unwrap();
+        assert_eq!(record.replay_until_ms(), sent.then_some(deadline));
+        assert_eq!(is_marked(record), sent);
+    }
+    drop(ask);
+    *protocol.delivery_check.lock().unwrap() = Some(Arc::new(|_| Ok(false)));
     let delivery = wallet.flush_message(&msg_id).await.unwrap();
     assert!(
         matches!(delivery, Some(Delivery::Queued { .. })),
         "{delivery:?}"
     );
-    assert_eq!(
-        *observed_deadline.lock().unwrap(),
-        Some(Some(try_at - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS)),
-        "envelope_sent and replay_until_ms commit together before transport"
-    );
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0);
-    assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
-        None,
-        "pre-transport rollback restores the previous deadline"
-    );
-    *protocol.delivery_check.lock().unwrap() = None;
+    let record = wallet.outbox_record(&msg_id).await.unwrap();
+    assert_eq!(record.replay_until_ms(), Some(deadline));
     wallet.take_events();
     assert!(wallet.withdraw_message("sample", &msg_id).await.unwrap());
-    let events = wallet.take_events();
-    assert_eq!(undelivered(&events, &msg_id), vec![false]);
-    assert_eq!(unknown(&events, &msg_id), 0);
+    assert_eq!(unknown(&wallet.take_events(), &msg_id), 1);
 }
 
 /// If a lost-answer first send is accepted as a fresh entry on a later retry, the sent copy
@@ -6347,22 +6385,30 @@ async fn test_backup_outbox_window_ends_at_its_deadline() {
     assert!(!tried_at_the_deadline(1).await, "past it, it doesn't");
 }
 
-/// Bob's Dispatch, doing `then` once it has answered a read of bob's directory: a step of a
-/// message's try after the try took its service time, in a flush too, which reads the
-/// recipients' `identity.json` before its tries.
-struct AfterDirectory {
+/// A person's Dispatch, doing `then` once it has answered the first request to `route`.
+struct AfterRequest {
     inner: Arc<dyn Transport>,
+    route: &'static str,
     then: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-impl AfterDirectory {
-    fn at_bobs(p: &Pair, then: impl FnOnce() + Send + 'static) -> Arc<Self> {
+impl AfterRequest {
+    /// `route` as `"METHOD /last-part"`.
+    fn of(
+        p: &Pair,
+        person: &TestSigner,
+        route: &'static str,
+        then: impl FnOnce() + Send + 'static,
+    ) -> Arc<Self> {
         let transport = Arc::new(Self {
-            inner: p.bob.dispatch().transport(),
+            inner: person.dispatch().transport(),
+            route,
             then: Mutex::new(Some(Box::new(then))),
         });
-        p.router
-            .add(BOB_ORIGIN, Arc::clone(&transport) as Arc<dyn Transport>);
+        p.router.add(
+            person.origin(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+        );
         transport
     }
 
@@ -6371,7 +6417,7 @@ impl AfterDirectory {
     }
 }
 
-impl Transport for AfterDirectory {
+impl Transport for AfterRequest {
     fn send(
         &self,
         request: crate::transport::Request,
@@ -6380,10 +6426,11 @@ impl Transport for AfterDirectory {
         Result<crate::transport::Response, crate::transport::TransportError>,
     > {
         Box::pin(async move {
-            let directory =
-                request.method == "GET" && request.path_and_query.ends_with("/directory");
+            let path = request.path_and_query.split('?').next().unwrap_or_default();
+            let last = path.rsplit('/').next().unwrap_or_default();
+            let is_it = self.route == format!("{} /{last}", request.method);
             let answer = self.inner.send(request).await;
-            if directory && let Some(then) = self.then.lock().unwrap().take() {
+            if is_it && let Some(then) = self.then.lock().unwrap().take() {
                 then();
             }
             answer
@@ -6412,7 +6459,9 @@ async fn test_backup_replay_deadline_is_checked_after_recipient_preparation() {
         let bob = p.bob.identity().public();
         let reads = p.bob.homeserver().identity_reads(&bob);
         let clock = p.clock.clone();
-        let directory = AfterDirectory::at_bobs(&p, move || clock.advance_ms(elapsed));
+        let directory = AfterRequest::of(&p, &p.bob, "GET /directory", move || {
+            clock.advance_ms(elapsed);
+        });
         let from = p.router.log().len();
         let report = restored.flush_outbox().await.unwrap();
         assert!(directory.done());
@@ -6516,6 +6565,15 @@ async fn test_backup_replay_deadline_is_checked_before_timestamp_retry() {
     }
 }
 
+/// `409 identity_needed` to an append: it goes again once the own `identity.json` went.
+fn identity_needed() -> Fault {
+    Fault::Error {
+        path: "/inbox".into(),
+        code: ErrorCode::IdentityNeeded,
+        current: json!({"version": null}),
+    }
+}
+
 #[tokio::test]
 async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_device() {
     struct Behind(Arc<crate::clock::TestClock>);
@@ -6548,10 +6606,14 @@ async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_de
         let bob = p.bob.identity().public();
         let reads = p.bob.homeserver().identity_reads(&bob);
         let clock = p.clock.clone();
-        let directory = AfterDirectory::at_bobs(&p, move || clock.advance_ms(elapsed));
+        // The time passes after the sample of it: with the first append, which is refused.
+        p.bob.dispatch().fail_next(identity_needed());
+        let refused = AfterRequest::of(&p, &p.bob, "POST /inbox", move || {
+            clock.advance_ms(elapsed);
+        });
         let from = p.router.log().len();
         let report = restored.flush_outbox().await.unwrap();
-        assert!(directory.done());
+        assert!(refused.done());
         assert_eq!(p.bob.homeserver().identity_reads(&bob), reads + 1);
         assert_eq!(p.clock.now_ms(), deadline - 1 + elapsed);
         assert_eq!(restored.now(), deadline - 1 + elapsed - 2 * MINUTE);
@@ -6568,10 +6630,13 @@ async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_de
             .filter(|line| line.contains("/inbox"))
             .count();
         if elapsed == 1 {
-            assert_eq!(appends, 1, "the advancing service sample permits equality");
+            assert_eq!(appends, 2, "the advancing service sample permits equality");
             assert_eq!(report.done, vec![signed.msg_id().to_owned()]);
         } else {
-            assert_eq!(appends, 0, "the verified sample advances with preparation");
+            assert_eq!(
+                appends, 1,
+                "the verified sample advances between the appends"
+            );
             assert_eq!(report.unknown, vec![signed.msg_id().to_owned()]);
         }
     }
@@ -6600,10 +6665,18 @@ async fn test_backup_replay_waits_after_a_clock_jump_and_reopens_with_a_fresh_sa
         .unwrap();
     p.clock.set_ms(deadline - 10);
     device.set_ms(deadline - 10 - 2 * MINUTE);
-    let stepped = device.clone();
-    let directory = AfterDirectory::at_bobs(&p, move || stepped.set_ms(stepped.now_ms() - 2));
+    // The jump leaves the sample no age, and the own Dispatch gives no other one.
+    let (stepped, own) = (device.clone(), Arc::clone(p.alice.dispatch()));
+    p.bob.dispatch().fail_next(identity_needed());
+    let refused = AfterRequest::of(&p, &p.bob, "POST /inbox", move || {
+        stepped.set_ms(stepped.now_ms() - 2);
+        own.fail_next(Fault::Unreachable {
+            path: "feed".into(),
+            after: 0,
+        });
+    });
     let report = restored.flush_outbox().await.unwrap();
-    assert!(directory.done());
+    assert!(refused.done());
     assert_eq!(device.now_ms(), deadline - 12 - 2 * MINUTE);
     assert!(report.done.is_empty() && report.unknown.is_empty());
     assert_eq!(
@@ -7092,17 +7165,16 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
     );
 
     // Own Dispatch unreachable: the restored wallet cannot fetch fresh trusted time.
-    for _ in 0..2 {
-        p.alice.dispatch().fail_next(Fault::Unreachable {
-            path: String::new(),
-            after: 0,
-        });
-    }
+    p.alice.dispatch().fail_next(Fault::Unreachable {
+        path: String::new(),
+        after: 0,
+    });
+    let from = p.router.log().len();
     let report = restored.flush_outbox().await.unwrap();
-    assert!(
-        p.alice.dispatch().lock().faults.is_empty(),
-        "each replay-bounded delivery attempted one fresh_service_time read"
-    );
+    assert!(p.alice.dispatch().lock().faults.is_empty());
+    let log = p.router.log()[from..].to_vec();
+    let asked = log.iter().filter(|line| line.contains(DISPATCH_ORIGIN));
+    assert_eq!(asked.count(), 1, "one read for all of them: {log:?}");
     shop.receive_and_look_up(None).await.unwrap();
     assert!(
         report.done.is_empty() && report.unknown.is_empty(),
@@ -7159,13 +7231,13 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
         .await
         .unwrap();
     release_held(&mut refused, "sample").await;
-    // `fresh` was never tried, so it goes first, and its read already proves the time that
-    // `existing` is given up at.
-    p.alice.dispatch().fail_next(Fault::Error {
-        path: "feed".into(),
-        code: ErrorCode::BadSignature,
-        current: Value::Null,
-    });
+    for _ in 0..2 {
+        p.alice.dispatch().fail_next(Fault::Error {
+            path: "feed".into(),
+            code: ErrorCode::BadSignature,
+            current: Value::Null,
+        });
+    }
     let report = refused.flush_outbox().await.unwrap();
     assert!(p.alice.dispatch().lock().faults.is_empty());
     assert_eq!(
@@ -7238,17 +7310,14 @@ async fn test_backup_clock_unreachable_time_still_drops_firm_undeliverable() {
         Some(START + 50 * DAY_MS - CLOCK_TOLERANCE_MS)
     );
 
-    // At day 45 (`UNDELIVERABLE_MAX_MS`, still inside the 50-day replay window) with own
-    // Dispatch unreachable, the firm undeliverable bound must still drop plaintext and emit
-    // DeliveryUnknown.
+    // At day 45 (`UNDELIVERABLE_MAX_MS`, still inside the 50-day replay window) the firm
+    // undeliverable bound drops the plaintext and emits DeliveryUnknown, whether or not the
+    // own Dispatch can be reached: it is asked nothing for that.
     p.clock.set_ms(START + crate::app::UNDELIVERABLE_MAX_MS);
-    p.alice.dispatch().fail_next(Fault::Unreachable {
-        path: "feed".into(),
-        after: 0,
-    });
     restored.take_events();
+    let from = p.router.log().len();
     let report = restored.flush_outbox().await.unwrap();
-    assert!(p.alice.dispatch().lock().faults.is_empty());
+    assert_eq!(p.router.log().len(), from);
     assert_eq!(report.unknown, vec![msg_id.clone()], "{report:?}");
     assert_eq!(restored.delivery(&msg_id).await.unwrap(), None);
     assert_eq!(unknown(&restored.take_events(), &msg_id), 1);

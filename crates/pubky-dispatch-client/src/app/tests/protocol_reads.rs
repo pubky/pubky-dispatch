@@ -1094,8 +1094,8 @@ async fn test_identity_lookup_dispatch_alone_confirms_without_the_homeserver() {
     assert_eq!(found.may_act(now, Initiator::Automatic, GRACE), MayAct::Now);
 }
 
-/// A lookup for a send that couldn't read the Homeserver marks no message once the recipient's
-/// Dispatch gave the document: the try goes by that copy (Dispatch spec 11).
+/// A send that couldn't read the Homeserver marks no message once the recipient's Dispatch gave
+/// the document: the try goes by that copy (Dispatch spec 11).
 #[tokio::test]
 async fn test_identity_lookup_dispatch_alone_marks_no_message_unreached() {
     let p = Pair::new();
@@ -1113,21 +1113,31 @@ async fn test_identity_lookup_dispatch_alone_marks_no_message_unreached() {
         .await;
     let bob = p.bob.identity().public();
     wallet.identity_of(&bob, false).await.unwrap();
-    p.clock.advance_ms(11 * MINUTE);
-    p.alice.homeserver().set_down(true);
-    let lookup = wallet.recipient_lookup(&bob).await.unwrap().unwrap();
-    let answer = lookup.ask().await;
-    let _held = wallet.take_recipient(answer).await.unwrap();
-    let found = wallet.identity_of(&bob, false).await.unwrap();
-    assert_eq!(found.dispatch_copy, DispatchCopy::Read);
-    p.bob.dispatch().fail_next(Fault::Error {
-        path: "/inbox".into(),
-        code: ErrorCode::NotAdmitted,
-        current: serde_json::Value::Null,
-    });
-    let (msg_id, _) = wallet.send(Pair::note(&p.bob, "one")).await.unwrap();
-    let owed = wallet.outbox_delivery(&msg_id).await.unwrap().unwrap();
-    assert!(!owed.unreached && owed.tries == 1, "{owed:?}");
+    for read_meanwhile in [false, true] {
+        p.clock.advance_ms(11 * MINUTE);
+        p.alice.homeserver().set_down(true);
+        let msg_id = wallet.queue(Pair::note(&p.bob, "one")).await.unwrap();
+        wallet.flush_message_apart(&msg_id).await.unwrap();
+        let work = wallet.work_due().remove(0);
+        let ask = wallet.peer_step(&work, None).await.unwrap().unwrap();
+        let answer = ask.ask().await;
+        if read_meanwhile {
+            let found = wallet.identity_of(&bob, false).await.unwrap();
+            assert_eq!(found.dispatch_copy, DispatchCopy::Read);
+        }
+        p.bob.dispatch().fail_next(Fault::Error {
+            path: "/inbox".into(),
+            code: ErrorCode::NotAdmitted,
+            current: serde_json::Value::Null,
+        });
+        let mut next = wallet.peer_step(&work, Some(answer)).await.unwrap();
+        while let Some(ask) = next {
+            let answer = ask.ask().await;
+            next = wallet.peer_step(&work, Some(answer)).await.unwrap();
+        }
+        let owed = wallet.outbox_delivery(&msg_id).await.unwrap().unwrap();
+        assert_eq!((owed.unreached, owed.tries), (!read_meanwhile, 1));
+    }
 }
 
 /// A Homeserver that serves an older copy than the one held, later, with the Dispatch

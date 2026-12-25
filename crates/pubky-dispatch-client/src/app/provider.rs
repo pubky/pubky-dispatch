@@ -347,9 +347,11 @@ impl App {
         Ok(())
     }
 
-    /// Whether `sample` came within [`FRESH_SERVICE_TIME_MS`] on the device clock.
+    /// Whether `sample` is a time of the service followed now that came within
+    /// [`FRESH_SERVICE_TIME_MS`] on the device clock.
     pub(super) fn is_fresh(&self, sample: Option<&super::ServiceTimeSample>) -> bool {
         sample
+            .filter(|sample| sample.key == self.state.meta.service_key)
             .and_then(|sample| self.clock.elapsed(&sample.local))
             .is_some_and(|elapsed| elapsed <= FRESH_SERVICE_TIME_MS)
     }

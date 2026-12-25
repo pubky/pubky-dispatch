@@ -30,11 +30,7 @@ impl Absences {
         let read = self.of_key(key);
         let listed = self.listings.get(collection).copied();
         match (read, listed) {
-            (Some(read), Some(listed))
-                if received_order(state, read, listed) == Some(Ordering::Less) =>
-            {
-                Some(listed)
-            }
+            (Some(read), Some(listed)) => Some(later(state, read, listed)),
             (read, listed) => read.or(listed),
         }
     }
@@ -44,15 +40,28 @@ impl Absences {
     }
 }
 
+/// The later of two positions, `at` where their order can't be told.
+pub(super) fn later(state: &AppState, at: FeedPosition, other: FeedPosition) -> FeedPosition {
+    match received_order(state, at, other) {
+        Some(Ordering::Less) => other,
+        _ => at,
+    }
+}
+
 impl App {
-    /// Note that the Dispatch had no record at `key` at `at`.
+    /// Note that the Dispatch had no record at `key` at `at`. An answer from before one the app
+    /// has taken says nothing new.
     pub(in crate::app) fn note_absence(&mut self, key: [u8; 32], at: FeedPosition) {
-        self.absences.records.insert(key, at);
+        let kept = self.absences.records.entry(key).or_insert(at);
+        *kept = later(&self.state, at, *kept);
     }
 
-    /// Note that a page of a listing of `collection` is current at `at`.
+    /// Note that a page of a listing of `collection` is current at `at`, as
+    /// [`App::note_absence`].
     pub(in crate::app) fn note_listing(&mut self, collection: &str, at: FeedPosition) {
-        self.absences.listings.insert(collection.to_owned(), at);
+        let listings = &mut self.absences.listings;
+        let kept = listings.entry(collection.to_owned()).or_insert(at);
+        *kept = later(&self.state, at, *kept);
     }
 
     /// Forget what the feed has told every protocol by now.

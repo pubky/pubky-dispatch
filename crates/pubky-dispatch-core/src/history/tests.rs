@@ -300,34 +300,37 @@ fn test_history_keeps_members_it_does_not_know() {
     assert!(root.contains("\"more\":4"), "{root}");
 }
 
-/// serde_json has a key of its own for raw text: a build in which any crate turns that feature on
-/// decodes the object below as the number 1.5, or as nothing at all where the text isn't JSON.
+/// An object with a member name serde_json keeps for itself (Dispatch wire 1.1) is taken neither
+/// into a file nor out of any document of a history, at any depth.
 #[test]
-fn test_history_keeps_an_object_with_the_key_of_raw_text() {
+fn test_history_refuses_reserved_member_names() {
     let name = b64(&[7; 32]);
     let prefix = b64(&[1; KEY_PREFIX_LEN]);
-    for text in ["1.5", "[1", "{\\\"a\\\":1}"] {
-        let object = format!("{{\"$serde_json::private::RawValue\":\"{text}\"}}");
-        let mut file = HistoryFile::default();
-        assert!(file.add("tasks.open", key(1), object.as_bytes()).unwrap());
-        let back = HistoryFile::read(&file.to_json().unwrap()).unwrap();
-        assert_eq!(back.records()[0].value(), object.as_bytes());
-
-        let kept = |written: Result<Vec<u8>>, json: String| {
-            assert_eq!(String::from_utf8(written.unwrap()).unwrap(), json);
-        };
-        let json = format!("{{\"v\":1,\"index\":\"{name}\",\"more\":{object}}}");
-        let pointer = HistoryPointer::read(json.as_bytes()).unwrap();
-        kept(pointer.to_json(), json);
-        let json = format!(
-            "{{\"v\":1,\"files\":[{{\"name\":\"{name}\",\"keys\":\"{prefix}\",\"of\":{object}}}],\
-             \"more\":[{object}]}}"
+    let mut file = HistoryFile::default();
+    assert!(file.add("tasks.open", key(1), b"{\"a\":0}").unwrap());
+    let file = String::from_utf8(file.to_json().unwrap()).unwrap();
+    let taken = |object: &str| {
+        let added = HistoryFile::default().add("tasks.open", key(1), object.as_bytes());
+        let file = file.replace("{\"a\":0}", object);
+        let pointer = format!("{{\"v\":1,\"index\":\"{name}\",\"more\":{object}}}");
+        let page = format!(
+            "{{\"v\":1,\"files\":[{{\"name\":\"{name}\",\"keys\":\"{prefix}\",\"of\":{object}}}]}}"
         );
-        let page = IndexPage::read(json.as_bytes()).unwrap();
-        kept(page.to_json(), json);
-        let json = format!("{{\"v\":1,\"pages\":[\"{name}\"],\"more\":{object}}}");
-        let root = IndexRoot::read(json.as_bytes()).unwrap();
-        kept(root.to_json(), json);
+        let root = format!("{{\"v\":1,\"pages\":[\"{name}\"],\"more\":{object}}}");
+        [
+            added.is_ok(),
+            HistoryFile::read(file.as_bytes()).is_ok(),
+            HistoryPointer::read(pointer.as_bytes()).is_ok(),
+            IndexPage::read(page.as_bytes()).is_ok(),
+            IndexRoot::read(root.as_bytes()).is_ok(),
+        ]
+    };
+    for value in ["1.5", "[1", "{\\\"a\\\":1}"] {
+        let object = |name: &str| format!("{{\"{name}\":\"{value}\"}}");
+        let reserved = object("$serde_json::private::RawValue");
+        assert_eq!(taken(&reserved), [false; 5], "{reserved}");
+        assert_eq!(taken(&format!("{{\"b\":{reserved}}}")), [false; 5]);
+        assert_eq!(taken(&object("$serde_json")), [true; 5]);
     }
 }
 

@@ -106,13 +106,13 @@ impl App {
         gone: Vec<[u8; 32]>,
         at: &mut At,
     ) -> Result<(), AppError> {
-        let kept = self.kept_pages(place)?;
+        let kept = self.kept_page_names(place)?;
         let root = self.kept_root(place)?;
         for name in gone {
             if let Some((_, root)) = root.as_ref().filter(|(held, _)| *held == name) {
                 at.roots.insert(name, root.clone());
                 at.lost.parts.insert(name);
-            } else if kept.contains_key(&name) {
+            } else if kept.contains(&name) {
                 at.lost.parts.insert(name);
             } else {
                 at.gone.insert(name);

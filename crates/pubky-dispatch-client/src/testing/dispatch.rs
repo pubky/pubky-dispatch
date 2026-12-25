@@ -1806,9 +1806,10 @@ impl ScriptedDispatch {
     pub fn push_unreadable(&self, sender: [u8; 32], accepted_at: u64) -> u64 {
         let mut inner = self.lock();
         let seq = inner.next_seq();
+        let entry_id = inner.entry_id(seq);
         inner.items.push(Item::Unreadable {
             seq,
-            entry_id: Inner::entry_id(seq),
+            entry_id,
             sender,
             accepted_at,
             scripted: true,
@@ -3123,9 +3124,11 @@ impl Inner {
         }
     }
 
-    /// An entry ID for the item at `seq`: its low byte, repeated.
-    fn entry_id(seq: u64) -> String {
-        b64(&[seq.to_le_bytes()[0]; 16])
+    /// An entry ID for the item at `seq`: with the first generation of the sequence it stands
+    /// through a move and a key change in place, and no other sequence repeats it.
+    fn entry_id(&self, seq: u64) -> String {
+        let first = self.sequence_from.unwrap_or(self.tip.generation);
+        b64(&((u128::from(first) << 64) | u128::from(seq)).to_be_bytes())
     }
 
     /// How `item` shows to own app `app`, checked against `cert` (Dispatch wire 7.5); `None`
@@ -3145,7 +3148,7 @@ impl Inner {
                     return None;
                 }
                 json!({ "type": "entry", "seq": seq,
-                        "entry_id": Self::entry_id(*seq), "sender": pubky_id(sender),
+                        "entry_id": self.entry_id(*seq), "sender": pubky_id(sender),
                         "cert": cert, "accepted_at": rfc3339(*accepted_at),
                         "invite_code_hash": invite_code_hash.as_ref().map(|hash| b64(hash)),
                         "envelope": b64(envelope) })

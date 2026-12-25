@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::ScriptedDispatch;
 use crate::error::TransportError;
-use crate::transport::{BoxFuture, Request, Response, Transport};
+use crate::transport::{BoxFuture, Request, Response, TimeoutClass, Transport};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -19,6 +19,8 @@ pub struct Router {
     log: Mutex<Vec<String>>,
     /// Feed reads left before every further one fails to connect, when set.
     feeds_left: Mutex<Option<u64>>,
+    /// The longest a call takes, as far as the router says.
+    limit_ms: Mutex<Option<u64>>,
 }
 
 impl std::fmt::Debug for Router {
@@ -55,6 +57,11 @@ impl Router {
     /// fails.
     pub fn limit_feeds(&self, reads: u64) {
         *lock(&self.feeds_left) = Some(reads);
+    }
+
+    /// Say that no call takes longer than `limit_ms` ([`Transport::limit_ms`]).
+    pub fn set_limit_ms(&self, limit_ms: u64) {
+        *lock(&self.limit_ms) = Some(limit_ms);
     }
 
     /// Every request sent, as `"METHOD origin path"`, in order.
@@ -98,5 +105,9 @@ impl Transport for Router {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let routed = self.route(&request);
         Box::pin(async move { routed?.send(request).await })
+    }
+
+    fn limit_ms(&self, _class: TimeoutClass) -> Option<u64> {
+        *lock(&self.limit_ms)
     }
 }

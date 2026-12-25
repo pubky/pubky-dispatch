@@ -292,6 +292,58 @@ async fn test_history_removes_no_index_another_app_named_meanwhile() {
     assert_eq!(moved(&s, &other, "z").await, Moved::NotListed);
 }
 
+/// An app that stopped before its first index was named goes on to remove that index, while another
+/// app that found it at any point of its own first move joins it. The index that is named then has
+/// all its parts.
+#[tokio::test]
+async fn test_history_joins_an_index_that_its_app_removes() {
+    for ahead in 0.. {
+        let (s, mut phone) = Box::pin(with_finished_records()).await;
+        let mut tablet = joined(&s, "tablet").await;
+        tablet.list_collection(&items()).await.unwrap();
+        let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+        let (stopped, _) = run_until(&s, &mut phone, &mut run, Stop::Answers(1)).await;
+        assert!(stopped);
+        drop(run);
+        let left = paths(&s, StoredKind::Root);
+        assert_eq!(left.len(), 1);
+        let homeserver = s.w.homeserver.as_ref();
+        let mut joins = HistoryRun::moving(finished_since(&s, &tablet, 0).await);
+        for _ in 0..ahead {
+            if let Some(task) = tablet.next_history_task(&mut joins).await.unwrap() {
+                let answer = task.run(homeserver).await;
+                let taken = tablet.finish_history_task(&mut joins, answer);
+                taken.await.unwrap();
+            }
+        }
+        let key = phone.record_key(&history()).unwrap();
+        if s.w.dispatch.record(&key).is_some() {
+            assert!(
+                ahead > 3,
+                "the other app had the index read, and wrote its own"
+            );
+            break;
+        }
+        // The app that stopped finds no history record, and is about to remove its index.
+        let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+        let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+        Box::pin(finish(&s, &mut tablet, &mut joins)).await;
+        let answer = task.run(homeserver).await;
+        assert!(!paths(&s, StoredKind::Root).contains(&left[0]), "{ahead}");
+        phone.finish_history_task(&mut run, answer).await.unwrap();
+        found_in_files(&s, "during").await;
+        finish(&s, &mut phone, &mut run).await;
+        for app in [&mut tablet, &mut phone] {
+            app.receive(None).await.unwrap();
+            move_all(&s, app).await;
+            assert_settled(app, &format!("{ahead}")).await;
+        }
+        assert_eq!(found_in_files(&s, "after").await.len(), 8, "{ahead}");
+        assert_eq!(paths(&s, StoredKind::Root).len(), 1, "{ahead}");
+        assert_eq!(paths(&s, StoredKind::Page).len(), 1, "{ahead}");
+    }
+}
+
 /// An app that the Homeserver refuses the folder writes and removes nothing there, and goes on to
 /// delete what another app's listed file has. Where it is refused that file too, it asks once more
 /// and rests.

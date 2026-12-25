@@ -114,6 +114,7 @@ async fn test_moved_record_keeps_the_copy_and_names_nobody() {
             record.deleted && !record.flagged && !record.not_taken,
             "{how:?}"
         );
+        assert!(!record.may_be_deleted, "{how:?}");
         assert_eq!(ids(record.content.value()), ["original"], "{how:?}");
         assert!(phone.flagged_writes().await.unwrap().is_empty(), "{how:?}");
         assert_eq!(phone.alarm(), None, "{how:?}");
@@ -544,13 +545,14 @@ fn close_first_cert(s: &Setup, name: &str, first: &AppCert, scopes: &[&str]) {
 }
 
 /// The record at `key` is the copy `app` trusts, under a delete it doesn't take: it isn't
-/// deleted, and nobody is named.
-async fn assert_not_taken(app: &App, key: &[u8; 32], events: &[AppEvent]) {
+/// deleted, but may be as `granted` says, and nobody is named.
+async fn assert_not_taken(app: &App, key: &[u8; 32], events: &[AppEvent], granted: bool) {
     assert!(events.contains(&AppEvent::WriteNotTaken { key: *key }));
     assert!(!events.contains(&AppEvent::RecordChanged { key: *key }));
     assert!(flagged_rules(events).is_empty(), "{events:?}");
     let record = held(app, key).await;
     assert!(record.not_taken && !record.deleted && !record.flagged);
+    assert_eq!(record.may_be_deleted, granted);
     assert_eq!(ids(record.content.value()), ["original"]);
 }
 
@@ -562,7 +564,7 @@ async fn test_moved_record_uploads_a_delete_that_nothing_dates() {
     let key = phone.record_key(&target).unwrap();
     phone.read_record_fresh(&target).await.unwrap();
     let events = phone.take_events();
-    assert_not_taken(&phone, &key, &events).await;
+    assert_not_taken(&phone, &key, &events, true).await;
     lose_service(&s, 1);
     follow_loss(&mut phone).await;
     assert_eq!(deleted_at_service(&s, &key), Some(true));
@@ -576,7 +578,7 @@ async fn test_moved_record_undated_delete_counts_once_it_is_dated() {
         let key = phone.record_key(&target).unwrap();
         phone.read_record_fresh(&target).await.unwrap();
         let events = phone.take_events();
-        assert_not_taken(&phone, &key, &events).await;
+        assert_not_taken(&phone, &key, &events, true).await;
         let current = phone.current_collection(&items(), &report).await.unwrap();
         assert_eq!(current.unwrap().uncertain_keys, [key], "{how:?}");
         s.w.dispatch.lock().shared.hide_proofs = false;
@@ -594,6 +596,54 @@ async fn test_moved_record_undated_delete_counts_once_it_is_dated() {
         let current = phone.current_collection(&items(), &report).await.unwrap();
         let current = current.unwrap();
         assert!(current.live.is_empty() && current.uncertain_keys.is_empty());
+    }
+}
+
+/// Where the collection has no history, a delete the app doesn't take is like any such write.
+#[tokio::test]
+async fn test_moved_record_may_be_deleted_only_with_a_history() {
+    let (s, mut phone, target, _) = Box::pin(undated_delete()).await;
+    s.protocol.has_history.store(false, SeqCst);
+    phone.read_record_fresh(&target).await.unwrap();
+    let key = phone.record_key(&target).unwrap();
+    let record = held(&phone, &key).await;
+    assert!(record.not_taken && !record.may_be_deleted);
+    assert_eq!(ids(record.content.value()), ["original"]);
+}
+
+/// An ordinary write that nothing dates isn't taken either, but says nothing of a delete, also
+/// while the app can't open it: it is too large for one.
+#[tokio::test]
+async fn test_moved_record_ordinary_write_deletes_nothing() {
+    for opens in [true, false] {
+        for dated in [true, false] {
+            let s = Setup::new();
+            let mut wallet = s.join("wallet").await;
+            let mut creator = s.join("creator").await;
+            let target = s.target("shared");
+            let first = value(&["original"]);
+            creator.put_record(&target, &first, vec![]).await.unwrap();
+            wallet.receive(None).await.unwrap();
+            s.protocol.has_history.store(true, SeqCst);
+            if !opens {
+                s.w.next_doc(|body| body.data_epoch = 2);
+                store_parts_for(&s, &creator.cert().clone());
+                creator.receive(None).await.unwrap();
+            }
+            let next = value(&["original", "next"]);
+            creator.put_record(&target, &next, vec![]).await.unwrap();
+            if !dated {
+                close_first_cert(&s, "creator", creator.cert(), &["sample-a"]);
+                wallet.refresh_identity().await.unwrap();
+                s.w.dispatch.lock().shared.hide_proofs = true;
+            }
+            wallet.read_record_fresh(&target).await.unwrap();
+            let key = wallet.record_key(&target).unwrap();
+            let record = held(&wallet, &key).await;
+            assert_eq!(record.not_taken, !dated, "{opens}");
+            assert!(!record.may_be_deleted, "{opens} {dated}");
+            assert!(!record.deleted && !record.flagged, "{opens} {dated}");
+        }
     }
 }
 
@@ -701,7 +751,7 @@ async fn test_moved_record_delete_without_the_write_scope_deletes_nothing() {
     phone.take_events();
     phone.read_record_fresh(&target).await.unwrap();
     let events = phone.take_events();
-    assert_not_taken(&phone, &key, &events).await;
+    assert_not_taken(&phone, &key, &events, false).await;
     assert_eq!(uploaded(&phone, &key).await, Some(false));
     lose_service(&s, 1);
     follow_loss(&mut phone).await;
@@ -734,7 +784,7 @@ async fn test_moved_record_delete_counts_once_its_certificate_is_held() {
         phone.take_events();
         phone.read_record_fresh(&target).await.unwrap();
         let events = phone.take_events();
-        assert_not_taken(&phone, &key, &events).await;
+        assert_not_taken(&phone, &key, &events, false).await;
         assert_eq!(uploaded(&phone, &key).await, Some(false), "{grants}");
 
         s.w.clock.advance_ms(crate::app::feed::SENDER_REREAD_MS);
@@ -1033,6 +1083,7 @@ async fn test_moved_record_delete_waits_for_its_key() {
             assert!(events.contains(&AppEvent::WriteNotTaken { key }));
             let record = held(&wallet, &key).await;
             assert!(record.not_taken && !record.deleted && !record.flagged);
+            assert!(record.may_be_deleted, "{how:?}");
             assert_eq!(ids(record.content.value()), ["original"]);
             // It uploads what the service holds, and overwrites nothing it can't judge.
             assert_eq!(uploaded(&wallet, &key).await, Some(true));
@@ -1051,6 +1102,7 @@ async fn test_moved_record_delete_waits_for_its_key() {
             assert_eq!(ids(record.content.value()), ["original"]);
             assert_eq!(record.deleted, opens, "{how:?}");
             assert_eq!(record.flagged, !opens, "{how:?}");
+            assert!(!record.may_be_deleted, "{how:?}");
             assert_eq!(uploaded(&wallet, &key).await, Some(opens), "{how:?}");
             assert_eq!(flagged_rules(&report.events).len(), usize::from(!opens));
             assert_eq!(
@@ -1068,6 +1120,67 @@ async fn test_moved_record_delete_waits_for_its_key() {
             let report = wallet.receive(None).await.unwrap();
             assert!(!report.events.contains(&AppEvent::RecordChanged { key }));
         }
+    }
+}
+
+/// An app can hold the key it writes with and still lack the one a delete is sealed under. It
+/// doesn't write its copy over what may be that delete.
+#[tokio::test]
+async fn test_moved_record_delete_of_an_unheld_epoch_is_not_written_over() {
+    let s = Setup::new();
+    let mut wallet = s.join("wallet").await;
+    let mut creator = s.join("creator").await;
+    let target = s.target("shared");
+    let first = value(&["original"]);
+    creator.put_record(&target, &first, vec![]).await.unwrap();
+    wallet.receive(None).await.unwrap();
+    let key = wallet.record_key(&target).unwrap();
+    s.w.next_doc(|body| body.data_epoch = 2);
+    store_parts_for(&s, &creator.cert().clone());
+    creator.receive(None).await.unwrap();
+    let (_, delete) = creator.record_op(&target, None, vec![]).await.unwrap();
+    s.protocol.has_history.store(true, SeqCst);
+    send_delete(&s, delete);
+    // The epoch rises again, and the wallet gets the newest key only.
+    s.w.next_doc(|body| body.data_epoch = 3);
+    store_epoch_for(&s, &wallet.cert().clone(), 3);
+    wallet.receive(None).await.unwrap();
+    wallet.read_record_fresh(&target).await.unwrap();
+    let record = held(&wallet, &key).await;
+    assert!(record.not_taken && !record.deleted);
+    let other = s.target("other");
+    wallet.put_record(&other, &first, vec![]).await.unwrap();
+
+    let mut asked = false;
+    let written = wallet
+        .update_record(&target, vec![], |_| {
+            asked = true;
+            Some(value(&["original", "next"]))
+        })
+        .await;
+    assert!(
+        matches!(&written, Err(AppError::Refused(Refusal::NotNow(reason))) if reason.contains("3.5")),
+        "{written:?}"
+    );
+    assert!(!asked);
+    assert_eq!(deleted_at_service(&s, &key), Some(true));
+    let record = held(&wallet, &key).await;
+    assert!(record.not_taken && !record.deleted);
+    assert_eq!(ids(record.content.value()), ["original"]);
+}
+
+/// Store the signer's bundle of the one data epoch `epoch` for `cert`.
+fn store_epoch_for(s: &Setup, cert: &AppCert, epoch: u64) {
+    let has_keys = |scope: &str| SampleProtocol::default().has_keys(scope);
+    for part in seal_bundle_parts(&s.w.alice, cert, epoch, epoch, &has_keys).unwrap() {
+        s.w.dispatch
+            .signer_op(OpKind::KeyBundlePut(KeyBundlePut {
+                target_app_id: cert.app_id(),
+                bundle: part.bundle,
+                first_epoch: part.first_epoch,
+                last_epoch: part.last_epoch,
+            }))
+            .unwrap();
     }
 }
 

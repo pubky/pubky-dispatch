@@ -6,9 +6,8 @@
 //!   (its Homeserver, its Dispatch's directory), under the version floor and the equivocation
 //!   check part 1 keeps (`ident/`). A copy older than 10 minutes is read again before a send;
 //!   if the Homeserver can't be read the held copy still routes, as a cached directory may.
-//!   A flush of the outbox reads those of the messages it is about to try at the same time,
-//!   and a host can have them read before it, without the app ([`PeerAsk`]).
-//!   One public call asks a Homeserver that didn't give one no second time
+//!   A send reads it in the counterparty's lane, without the app (`lane.rs`). Neither a lane
+//!   nor one public call asks a Homeserver that didn't give one a second time
 //!   ([`App::begin_reads`]).
 //! - **A directory** (`dir/<pubky>`) is cached while the counterparty's `identity.json`
 //!   names the same Dispatch and generation, and only for the `identity.json` version it was
@@ -24,7 +23,7 @@
 //!   (`peer/<pubky>`, from `known_version`), and, after an own delivery that removes an app
 //!   or closes a renewal, to the Dispatches the app wrote to in the last 30 days.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use futures_util::FutureExt;
@@ -41,10 +40,11 @@ use super::context::LocalView;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::identity::{self, DOC_CACHE_MS};
+use super::lane::{Came, LaneRequest};
 use super::peer::{Asked, IdentityRead, PeerAnswer, PeerAsk, PeerRead, ReadBegan, ReadEnd};
 use super::state::{SourceReads, Tx};
 use super::{App, AppError};
-use crate::client::answers::Directory;
+use crate::client::answers::{Directory, PeersAnswer};
 use crate::client::read::Obj;
 use crate::client::{Credentials, DispatchClient};
 use crate::error::{ClientError, StoreError};
@@ -106,6 +106,14 @@ pub(crate) struct CachedDirectory {
 }
 
 impl CachedDirectory {
+    /// Whether it is the directory of the Dispatch `doc` names, read under `doc` or a newer
+    /// copy.
+    pub(super) fn is_under(&self, doc: &IdentityDoc) -> bool {
+        self.origin == doc.inbox().url
+            && self.generation == doc.generation()
+            && self.identity_version >= doc.version()
+    }
+
     /// The directory without its apps, always stale, for one too large to keep: what the
     /// next read compares with, the Dispatch, generation, versions and read time, so a
     /// provider loss since is still found and its re-sends made (Dispatch spec 8.1). It
@@ -138,17 +146,54 @@ struct PeersDoc {
     removed: Vec<String>,
     closed: Vec<String>,
     /// The Pubky IDs of the counterparties still owed the delivery, tried again at each
-    /// call until it goes or they stop being recent: those a call's budget left untried
-    /// first, then those whose delivery failed, in the order they failed.
+    /// flush until it goes or they stop being recent.
     owed: Vec<String>,
-    /// How many of `owed`, from its start, the pass under way hasn't tried yet. While it is
-    /// above zero, a call tries only those; at zero, the next call starts a pass over all.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    untried: usize,
 }
 
-fn is_zero(n: &usize) -> bool {
-    *n == 0
+/// Where a counterparty's messages go: the Dispatch its `identity.json` names, at its
+/// generation. What an earlier address answered says nothing about the one named now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Address {
+    pub(super) origin: String,
+    pub(super) generation: u64,
+}
+
+impl Address {
+    pub(super) fn of(doc: &IdentityDoc) -> Self {
+        Self {
+            origin: doc.inbox().url.clone(),
+            generation: doc.generation(),
+        }
+    }
+}
+
+/// What a counterparty's Dispatch answered to the own `identity.json` ([`App::ask_hand_over`]).
+pub(super) struct HandedOver {
+    own: IdentityDoc,
+    result: Result<PeersAnswer, ClientError>,
+}
+
+impl HandedOver {
+    /// Whether the answer shows what that Dispatch holds of the own document: the version, or
+    /// another body at the same one, which is equivocation.
+    pub(super) fn shows_own(&self) -> bool {
+        matches!(
+            self.result,
+            Ok(_)
+                | Err(ClientError::Dispatch {
+                    code: ErrorCode::StaleIdentity,
+                    ..
+                })
+        )
+    }
+}
+
+/// What a read of a counterparty's directory gave ([`App::ask_directory`]).
+pub(super) struct DirectoryRead {
+    /// The document it was read under.
+    doc: IdentityDoc,
+    began_ms: u64,
+    result: Result<Directory, ClientError>,
 }
 
 /// `ident/<pubky>/dispatch_read`: when the app last looked up a counterparty's Dispatch copy of its
@@ -414,31 +459,6 @@ fn lookup_failure(error: &ClientError) -> DispatchCopy {
     }
 }
 
-/// A recipient just looked up ([`App::take_recipient`]). While the caller
-/// holds it, the app's sends don't read one that couldn't be read again and go on the copy
-/// held, or stay queued, and there is no other lookup of it. That ends when it is dropped, and
-/// at the latest when a copy read with it would be read again ([`super::DOC_CACHE_MS`]).
-/// Nothing of it is stored.
-#[must_use = "a recipient that couldn't be read is read again once this is dropped"]
-pub struct LookedUpRecipient {
-    _held: Arc<LookedUp>,
-}
-
-impl std::fmt::Debug for LookedUpRecipient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("LookedUpRecipient")
-    }
-}
-
-/// What a [`LookedUpRecipient`] holds, and the app only while it does.
-pub(super) struct LookedUp {
-    pubky: [u8; 32],
-    /// When the read began: one that failed counts as long as a copy read then.
-    read: SourceReads,
-    /// It couldn't be read.
-    unread: bool,
-}
-
 /// The identities whose `identity.json` the public call under way couldn't read from their
 /// Homeservers. It counts only while the call holds its [`CallReads`], so it ends with the
 /// call, however that ends: done, failed or dropped midway. Nothing of it is stored.
@@ -472,8 +492,8 @@ impl App {
     /// The newest `identity.json` of `pubky`: the own one, or a copy at most 10 minutes old,
     /// read again from the Homeserver otherwise (`force` reads it again whatever its age). A
     /// held copy routes on when the Homeserver can't be read. One this call
-    /// ([`App::begin_reads`]) or a lookup ([`LookedUpRecipient`]) just couldn't read isn't read
-    /// again, `force` or not.
+    /// ([`App::begin_reads`]) or the lane open just couldn't read isn't read again, `force` or
+    /// not.
     ///
     /// # Errors
     ///
@@ -535,8 +555,8 @@ impl App {
 
     /// `pubky`'s `identity.json` as its Homeserver gives it now ([`App::ask_identity`]), while
     /// the app waits; `None` when it can't be read or there is none, which stands for the rest
-    /// of the call ([`App::begin_reads`]). One a lookup just couldn't read
-    /// ([`LookedUpRecipient`]) isn't asked for either.
+    /// of the call ([`App::begin_reads`]). One the lane open just couldn't read isn't asked
+    /// for either.
     pub(super) async fn read_once(
         &mut self,
         pubky: &[u8; 32],
@@ -562,24 +582,13 @@ impl App {
         }
     }
 
-    /// Whether this call couldn't read `pubky`'s `identity.json`, or a lookup of it whose
-    /// [`LookedUpRecipient`] is still held was made, and then whether the latest one couldn't.
+    /// Whether this call couldn't read `pubky`'s `identity.json`, or its lane, still open, read
+    /// it, and then whether that read couldn't.
     pub(super) fn just_looked_up(&self, pubky: &[u8; 32], now: u64) -> Option<bool> {
         if self.read_failed(pubky) {
             return Some(true);
         }
-        let held = self.looked_up.iter().filter_map(Weak::upgrade);
-        held.filter(|lookup| lookup.pubky == *pubky && lookup.read.is_fresh(now))
-            .max_by_key(|lookup| lookup.read.homeserver_ms)
-            .map(|lookup| lookup.unread)
-    }
-
-    /// Whether the try under way couldn't read `pubky`'s `identity.json` and holds no fresh copy
-    /// of it, for the order of the messages to it. An app that is offline itself finds so of
-    /// everyone it tries.
-    pub(super) async fn recipient_unreached(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
-        let unread = self.just_looked_up(pubky, self.now()) == Some(true);
-        Ok(unread && self.read_is_due(pubky).await?)
+        self.lanes.just_read(pubky, now)
     }
 
     /// Whether a send to `pubky` would read its `identity.json` ([`App::peer_identity`]).
@@ -592,107 +601,14 @@ impl App {
                 .is_some_and(|(_, reads)| reads.is_fresh(now)))
     }
 
-    /// The `identity.json` a send to `recipient` would read, as a read that runs without the
-    /// app ([`PeerAsk`]). `None` when it would read none: for a copy held for at most
-    /// 10 minutes ([`super::DOC_CACHE_MS`]), the own identity, one seen equivocating, and one
-    /// just looked up ([`LookedUpRecipient`]). A host looks up before a call that sends, such
-    /// as [`App::flush_message`]: the call then waits for no Homeserver. It is never needed: a
-    /// send reads for itself what is still due.
-    ///
-    /// ```text
-    /// let mut held = None;
-    /// if let Some(ask) = app.recipient_lookup(&to).await? {
-    ///     let answer = ask.ask().await;                    // the app is free meanwhile
-    ///     held = Some(app.take_recipient(answer).await?);  // held while the messages to it go
-    /// }
-    /// app.flush_message(&msg_id).await?;
-    /// drop(held);
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// An alarm, a refusal of a stopped app or a store failure.
-    pub async fn recipient_lookup(
-        &mut self,
-        recipient: &[u8; 32],
-    ) -> Result<Option<PeerAsk>, AppError> {
-        Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            Ok(self.lookups_due([*recipient].into()).await?.pop())
-        })
-        .await
-    }
-
-    /// The lookups of those of `recipients` a send would read now.
-    async fn lookups_due(
-        &mut self,
-        mut recipients: BTreeSet<[u8; 32]>,
-    ) -> Result<Vec<PeerAsk>, AppError> {
-        for pubky in recipients.clone() {
-            let asked = self.just_looked_up(&pubky, self.now()).is_some();
-            if asked || !self.read_is_due(&pubky).await? {
-                recipients.remove(&pubky);
-            }
-        }
-        if recipients.is_empty() {
-            return Ok(Vec::new());
-        }
-        // A try looks at the own entry before it reads its recipient's document, and goes no
-        // further when that fails. One look stands for all of them.
-        match self.check_own_key().await {
-            Ok(_) => Ok(recipients.iter().map(|to| self.ask_identity(to)).collect()),
-            Err(error) if super::send::is_local(&error) => Err(error),
-            Err(_) => Ok(Vec::new()),
-        }
-    }
-
-    /// Take what a [`PeerAsk`] of [`App::recipient_lookup`] read, however long ago and whatever
-    /// the app did since:
-    /// the copy as a send would take it now, from the time its read began, so it replaces no
-    /// newer one and lowers no floor (Dispatch spec 4.3). The caller holds the answer while it
-    /// sends: until then a recipient that couldn't be read isn't read again.
-    ///
-    /// # Errors
-    ///
-    /// An alarm, a refusal of a stopped app or a store failure.
-    pub async fn take_recipient(
-        &mut self,
-        answer: PeerAnswer,
-    ) -> Result<LookedUpRecipient, AppError> {
-        Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            self.take_look_up(answer).await
-        })
-        .await
-    }
-
-    async fn take_look_up(&mut self, answer: PeerAnswer) -> Result<LookedUpRecipient, AppError> {
-        let read = answer.identity()?;
-        self.take_identity(read).await?;
-        let held = Arc::new(LookedUp {
-            pubky: read.pubky,
-            read: SourceReads {
-                homeserver_ms: Some(read.began.at_ms),
-                dispatch_ms: None,
-            },
-            // Unless the app holds a fresh copy since, or an earlier app value asked.
-            unread: read.copy.is_none()
-                && self.asked_here(&read.began.load)
-                && self.read_is_due(&read.pubky).await?,
-        });
-        self.looked_up.retain(|held| held.strong_count() > 0);
-        self.looked_up.push(Arc::downgrade(&held));
-        Ok(LookedUpRecipient { _held: held })
-    }
-
     /// Whether this app value asked what marked its answer `load`.
     pub(super) fn asked_here(&self, load: &Weak<()>) -> bool {
         std::ptr::eq(load.as_ptr(), Arc::as_ptr(&self.peer_requests.load))
     }
 
-    /// Take what a [`PeerAsk`] read of an `identity.json`.
+    /// Take what a read of an `identity.json` made without the app gave, however long ago and
+    /// whatever the app did since: the copy as a send would take it now, from the time its read
+    /// began, so it replaces no newer one and lowers no floor (Dispatch spec 4.3).
     pub(super) async fn take_identity(&mut self, read: &IdentityRead) -> Result<(), AppError> {
         // No copy is taken of an identity seen equivocating since, nor ever of the own one
         // here, whose copies have checks of their own.
@@ -703,10 +619,10 @@ impl App {
             let source = CopySource::Homeserver(read.began.clone());
             let copy = copy.clone();
             match self.observe_peer_copy(&read.pubky, copy, source).await {
-                // Taken, or equivocating, which its message's try is refused for: how the read
-                // ended is noted with it.
+                // Taken, or equivocating, for which every use of the document is refused: how
+                // the read ended is noted with it.
                 Ok(_) => return Ok(()),
-                // Its message's try meets the same refusal and gives the message up.
+                // As good as not read: the copy held, if any, still stands.
                 Err(AppError::Store(StoreError::TooLarge { .. })) => self.reload_now().await?,
                 // The read counts as not made: a sender is due again.
                 Err(error) if super::send::is_local(&error) => return Err(error),
@@ -716,35 +632,6 @@ impl App {
         // It brought no copy that could be taken.
         self.peer_read_ended(&read.pubky, read.began.clone(), ReadEnd::Failed);
         Ok(())
-    }
-
-    /// Before a flush tries its messages, look up those of `recipients` that are still due, all
-    /// at the same time, and take their copies, as a host does with [`App::recipient_lookup`]. So
-    /// recipients that can't be reached cost the flush the slowest of these reads, not their
-    /// sum.
-    ///
-    /// The time of the reads isn't taken from the flush's `budget`: they are the first step
-    /// of the tries, and one slow Homeserver would otherwise leave the messages to the
-    /// others untried at each flush.
-    ///
-    /// # Errors
-    ///
-    /// An alarm, the app's pause or a store failure.
-    pub(super) async fn read_recipients(
-        &mut self,
-        recipients: BTreeSet<[u8; 32]>,
-        budget: &mut super::CallBudget,
-    ) -> Result<Vec<LookedUpRecipient>, AppError> {
-        let lookups = self.lookups_due(recipients).await?;
-        let started = self.now();
-        let asks = lookups.into_iter().map(PeerAsk::ask);
-        let answers = futures_util::future::join_all(asks).await;
-        budget.leave_out(self.now().saturating_sub(started));
-        let mut held = Vec::with_capacity(answers.len());
-        for answer in answers {
-            held.push(self.take_look_up(answer).await?);
-        }
-        Ok(held)
     }
 
     /// A counterparty's `identity.json` for acting on its public app records (Dispatch spec
@@ -838,7 +725,7 @@ impl App {
         Ok(())
     }
 
-    async fn refuse_equivocated(&self, pubky: &[u8; 32]) -> Result<(), AppError> {
+    pub(super) async fn refuse_equivocated(&self, pubky: &[u8; 32]) -> Result<(), AppError> {
         if self.has_equivocated(pubky).await? {
             return Err(Refusal::NotNow(
                 "Dispatch spec 4.3: the counterparty's identity.json equivocated".into(),
@@ -1261,47 +1148,115 @@ impl App {
         invite_code: Option<&str>,
     ) -> Result<CachedDirectory, AppError> {
         let doc = self.peer_identity(pubky, false).await?;
-        let cached = self.cached_directory(pubky).await?;
-        if let Some(cached) = &cached
-            && !cached.stale
-            && cached.origin == doc.inbox().url
-            && cached.generation == doc.generation()
-            && cached.identity_version >= doc.version()
-        {
-            return Ok(cached.clone());
+        match self.usable_directory(pubky, &doc).await? {
+            Some(cached) => Ok(cached),
+            None => self.read_directory(pubky, &doc, invite_code).await,
         }
-        self.read_directory(pubky, &doc, cached, invite_code).await
     }
 
+    /// The cached directory of `pubky`, if a send under `doc` goes by it.
+    pub(super) async fn usable_directory(
+        &self,
+        pubky: &[u8; 32],
+        doc: &IdentityDoc,
+    ) -> Result<Option<CachedDirectory>, AppError> {
+        let cached = self.cached_directory(pubky).await?;
+        Ok(cached.filter(|cached| !cached.stale && cached.is_under(doc)))
+    }
+
+    /// The read of `pubky`'s directory at the Dispatch `doc` names, for the lane to `pubky`.
+    /// [`App::take_directory_read`] takes what it gives.
+    pub(super) fn ask_directory(
+        &self,
+        pubky: &[u8; 32],
+        doc: &IdentityDoc,
+        invite_code: Option<String>,
+    ) -> Result<LaneRequest, AppError> {
+        let client = Arc::new(self.peer_client(pubky, doc)?);
+        let doc = doc.clone();
+        let (at, began_ms) = (Address::of(&doc), self.now());
+        let asks = Arc::clone(&client);
+        let start = async move { asks.start_directory(invite_code.as_deref()).await };
+        Ok(
+            self.lane_request(at, false, start, move |started| async move {
+                let result = match started {
+                    Ok(call) => client.finish_directory(call).await,
+                    Err(error) => Err(error),
+                };
+                Came::Directory(Box::new(DirectoryRead {
+                    doc,
+                    began_ms,
+                    result,
+                }))
+            }),
+        )
+    }
+
+    /// Take a directory read without the app, unless one read later is held. Returns the
+    /// directory to send by.
+    pub(super) async fn take_directory_read(
+        &mut self,
+        pubky: &[u8; 32],
+        read: DirectoryRead,
+    ) -> Result<CachedDirectory, AppError> {
+        let directory = read.result?;
+        if let Some(held) = self.usable_directory(pubky, &read.doc).await?
+            && held.read_ms > read.began_ms
+            && held.read_ms <= self.now()
+        {
+            return Ok(held);
+        }
+        self.keep_read_directory(pubky, &read.doc, read.began_ms, directory)
+            .await
+    }
+
+    /// The directory of `pubky` read again, while the app waits.
     fn read_directory<'a>(
         &'a mut self,
         pubky: &'a [u8; 32],
         doc: &'a IdentityDoc,
-        previous: Option<CachedDirectory>,
         invite_code: Option<&'a str>,
     ) -> std::pin::Pin<
         Box<impl std::future::Future<Output = Result<CachedDirectory, AppError>> + Send + 'a>,
     > {
         // Boxed where it is made, as `App::try_item` says.
-        Box::pin(self.read_directory_inner(pubky, doc, previous, invite_code))
+        Box::pin(self.read_directory_inner(pubky, doc, invite_code))
     }
 
     async fn read_directory_inner(
         &mut self,
         pubky: &[u8; 32],
         doc: &IdentityDoc,
-        previous: Option<CachedDirectory>,
         invite_code: Option<&str>,
     ) -> Result<CachedDirectory, AppError> {
-        let own = *pubky == self.state.meta.identity;
-        let started = self.now();
-        let directory: Directory = if own {
-            let result = self.client.directory(None).await;
-            self.take(result).await?
-        } else {
+        let began_ms = self.now();
+        if *pubky != self.state.meta.identity {
             let client = self.peer_client(pubky, doc)?;
-            client.directory(invite_code).await?
-        };
+            let read = DirectoryRead {
+                doc: doc.clone(),
+                began_ms,
+                result: client.directory(invite_code).await,
+            };
+            return self.take_directory_read(pubky, read).await;
+        }
+        let result = self.client.directory(None).await;
+        let directory = self.take(result).await?;
+        self.keep_read_directory(pubky, doc, began_ms, directory)
+            .await
+    }
+
+    /// Keep `directory`, read under `doc` from `began_ms` on, and send again what a provider
+    /// loss since the one held may have lost.
+    async fn keep_read_directory(
+        &mut self,
+        pubky: &[u8; 32],
+        doc: &IdentityDoc,
+        began_ms: u64,
+        directory: Directory,
+    ) -> Result<CachedDirectory, AppError> {
+        let own = *pubky == self.state.meta.identity;
+        // Read now, not before the request: the re-sends after a loss are then made once.
+        let previous = self.cached_directory(pubky).await?;
         // Apps whose entry didn't verify are left out of the directory, and the others used
         // (Dispatch spec 8.1).
         for app_id in &directory.skipped {
@@ -1315,12 +1270,12 @@ impl App {
                 newest = self.state.own_doc.clone();
             }
         } else {
-            let taken = self
-                .take_peer_copy(pubky, directory.identity.clone(), CopySource::Directory)
-                .await?;
-            if taken.version() > newest.version() {
-                newest = taken;
+            // The version the directory shows, though the app may hold a newer one since.
+            if directory.identity.version() > newest.version() {
+                newest = directory.identity.clone();
             }
+            self.take_peer_copy(pubky, directory.identity.clone(), CopySource::Directory)
+                .await?;
             self.note_known_version(pubky, directory.known_version)
                 .await?;
         }
@@ -1341,20 +1296,16 @@ impl App {
                 })
                 .collect(),
             stale: false,
-            read_ms: started.min(self.now()),
+            read_ms: began_ms.min(self.now()),
         };
-        let mut tx = self.tx()?;
-        keep_directory(&mut tx, pubky, &cached)?;
-        match self.commit(tx).await {
-            // A store that refuses it as too large keeps only its stub: this send uses it.
-            Err(AppError::Store(StoreError::TooLarge { .. })) => {
-                self.reload_now().await?;
-                let mut tx = self.tx()?;
-                tx.put(&dir_key(pubky), &cached.stub())?;
-                self.commit(tx).await?;
-            }
-            committed => committed?,
+        // One that names another Dispatch or generation is read again there, and that read
+        // compares with the directory held before (Dispatch spec 8.1).
+        if !cached.is_under(&newest) {
+            return Ok(cached);
         }
+        let tx = self.tx()?;
+        self.commit_directory(tx, pubky, &cached, &HashMap::new())
+            .await?;
         // A provider loss since the copy held: the old Dispatch's accepted messages since the
         // previous check are sent again to the new one (Dispatch spec 8.1).
         if let Some(previous) = previous
@@ -1368,6 +1319,32 @@ impl App {
             self.resend_since(pubky, previous.read_ms).await?;
         }
         Ok(cached)
+    }
+
+    /// Commit `tx` with `cached` as `pubky`'s directory. A store that refuses it as too large
+    /// keeps its stub and `floors`, the highest `n` seen of its receive keys: what the
+    /// recipient's Dispatch answers never decides whether a message to it stays queued, and an
+    /// older key is refused at the next read all the same (Dispatch spec 8.1).
+    async fn commit_directory(
+        &mut self,
+        mut tx: Tx,
+        pubky: &[u8; 32],
+        cached: &CachedDirectory,
+        floors: &HashMap<String, u64>,
+    ) -> Result<(), AppError> {
+        keep_directory(&mut tx, pubky, cached)?;
+        match self.commit(tx).await {
+            Err(AppError::Store(StoreError::TooLarge { .. })) => {
+                self.reload_now().await?;
+                let mut tx = self.tx()?;
+                tx.put(&dir_key(pubky), &cached.stub())?;
+                for (slot, n) in floors {
+                    tx.put(slot, n)?;
+                }
+                self.commit(tx).await
+            }
+            committed => committed,
+        }
     }
 
     /// Drop `pubky`'s cached directory, so the next send reads it again.
@@ -1435,44 +1412,41 @@ impl App {
         invite_code: Option<&str>,
     ) -> Routed {
         let directory = self.directory_of(pubky, invite_code).await?;
-        let routes = self.choose(pubky, &directory, message).await?;
+        let doc = self.peer_identity(pubky, false).await?;
+        let routes = self.choose(pubky, &doc, &directory, message).await?;
         if !routes.is_empty() {
             return Ok((routes, directory.apps_version));
         }
+        let directory = self.read_directory(pubky, &doc, invite_code).await?;
         let doc = self.peer_identity(pubky, false).await?;
-        let directory = self
-            .read_directory(pubky, &doc, Some(directory), invite_code)
-            .await?;
-        let routes = self.choose(pubky, &directory, message).await?;
+        let routes = self.choose(pubky, &doc, &directory, message).await?;
         if routes.is_empty() {
-            return Err(Refusal::NotNow(
-                "Dispatch spec 8.1: no reachable app of the counterparty takes the kind".into(),
-            )
-            .into());
+            return Err(no_reachable_app());
         }
         Ok((routes, directory.apps_version))
     }
 
     /// The apps of a directory a message goes to, each with a checked receive key.
-    fn choose<'a>(
+    pub(super) fn choose<'a>(
         &'a mut self,
         pubky: &'a [u8; 32],
+        doc: &'a IdentityDoc,
         directory: &'a CachedDirectory,
         message: &'a Message,
     ) -> std::pin::Pin<
         Box<impl std::future::Future<Output = Result<Vec<Route>, AppError>> + Send + 'a>,
     > {
         // Boxed where it is made, as `App::try_item` says.
-        Box::pin(self.choose_inner(pubky, directory, message))
+        Box::pin(self.choose_inner(pubky, doc, directory, message))
     }
 
     async fn choose_inner(
         &mut self,
         pubky: &[u8; 32],
+        doc: &IdentityDoc,
         directory: &CachedDirectory,
         message: &Message,
     ) -> Result<Vec<Route>, AppError> {
-        let doc = self.peer_identity(pubky, false).await?;
         let now = self.now();
         let own = *pubky == self.state.meta.identity;
         let mut routes = Vec::new();
@@ -1600,8 +1574,8 @@ impl App {
 
     /// The records of a `409 stale_key` answer (Dispatch wire 7.6): each current record is
     /// checked as a directory's and replaces the cached one; apps no longer current leave
-    /// the cache; apps added since are checked, against an `identity.json` read again if the
-    /// one held doesn't list them, and join it; the `apps_version` moves on. A `current`
+    /// the cache; apps added since are checked against `doc`, which was read again if the copy
+    /// held didn't list them ([`names_unlisted_app`]), and join it; the `apps_version` moves on. A `current`
     /// whose `receive_keys`, `not_current` and `added_apps` together name an App ID twice is
     /// refused: nothing is taken from it, and the directory is read again. So is one missing
     /// any member the wire lists as required, or holding one as `null`: `receive_keys`,
@@ -1610,16 +1584,18 @@ impl App {
     pub(crate) fn take_stale_key<'a>(
         &'a mut self,
         pubky: &'a [u8; 32],
+        doc: &'a IdentityDoc,
         current: &'a Value,
     ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<(), AppError>> + Send + 'a>>
     {
         // Boxed where it is made, as `App::try_item` says.
-        Box::pin(self.take_stale_key_inner(pubky, current))
+        Box::pin(self.take_stale_key_inner(pubky, doc, current))
     }
 
     async fn take_stale_key_inner(
         &mut self,
         pubky: &[u8; 32],
+        doc: &IdentityDoc,
         current: &Value,
     ) -> Result<(), AppError> {
         if !stale_key_reads(current) || names_an_app_twice(current) {
@@ -1668,51 +1644,31 @@ impl App {
             .filter_map(|text| pubky_dispatch_core::enc::app_id_decode(text).ok())
             .collect();
         cached.apps.retain(|app| !gone.contains(&app.app_id));
-        let added: Vec<([u8; 16], SignedDoc, SignedDoc)> = array(current, "added_apps")
-            .filter_map(|entry| {
-                Some((
-                    app_id_of(entry, "app_id")?,
-                    doc_of(entry, "app_record")?,
-                    doc_of(entry, "record")?,
-                ))
-            })
-            .collect();
-        if !added.is_empty() {
-            let mut doc = self.peer_identity(pubky, false).await?;
-            let unlisted = added.iter().any(|(app_id, record, _)| {
-                AppRecord::verify(record, pubky)
-                    .map_or(true, |r| !doc.current_now(app_id, &r.cert().hash()))
-            });
-            if unlisted {
-                doc = self.peer_identity(pubky, true).await?;
+        for (app_id, signed_record, receive_key) in added_apps(current) {
+            let Ok(record) = AppRecord::verify(&signed_record, pubky) else {
+                continue;
+            };
+            if record.cert().app_id() != app_id || !doc.current_now(&app_id, &record.cert().hash())
+            {
+                // If the Homeserver's `identity.json` hasn't caught up to an updated
+                // certificate carried in `added_apps`, mark the directory stale so the
+                // next send reads `GET /directory` (Dispatch wire 7.4.10, 7.6).
+                if record.cert().app_id() == app_id {
+                    cached.stale = true;
+                }
+                continue;
             }
-            for (app_id, signed_record, receive_key) in added {
-                let Ok(record) = AppRecord::verify(&signed_record, pubky) else {
-                    continue;
-                };
-                if record.cert().app_id() != app_id
-                    || !doc.current_now(&app_id, &record.cert().hash())
-                {
-                    // If the Homeserver's `identity.json` hasn't caught up to an updated
-                    // certificate carried in `added_apps`, mark the directory stale so the
-                    // next send reads `GET /directory` (Dispatch wire 7.4.10, 7.6).
-                    if record.cert().app_id() == app_id {
-                        cached.stale = true;
-                    }
-                    continue;
-                }
-                if self
-                    .check_receive_key(pubky, &record, &receive_key, &mut floors, &mut tx)
-                    .await?
-                    .is_some()
-                {
-                    cached.apps.retain(|a| a.app_id != app_id);
-                    cached.apps.push(CachedApp {
-                        app_id,
-                        record: signed_record,
-                        receive_key: Some(receive_key),
-                    });
-                }
+            if self
+                .check_receive_key(pubky, &record, &receive_key, &mut floors, &mut tx)
+                .await?
+                .is_some()
+            {
+                cached.apps.retain(|a| a.app_id != app_id);
+                cached.apps.push(CachedApp {
+                    app_id,
+                    record: signed_record,
+                    receive_key: Some(receive_key),
+                });
             }
         }
         if let Some(version) = current.get("apps_version").and_then(Value::as_u64) {
@@ -1721,8 +1677,7 @@ impl App {
         if !gone.is_empty() {
             cached.stale = true;
         }
-        keep_directory(&mut tx, pubky, &cached)?;
-        self.commit(tx).await
+        self.commit_directory(tx, pubky, &cached, &floors).await
     }
 
     // ---------------------------------------------------------------------------------
@@ -1754,40 +1709,58 @@ impl App {
         self.commit(tx).await
     }
 
-    /// Deliver the own `identity.json` to `pubky`'s Dispatch (`PUT /peers`, Dispatch wire
-    /// 7.4.5) unless its last answer named this version or a later one; `force` delivers
-    /// whatever it named, after `409 identity_needed`.
+    /// Whether `pubky`'s Dispatch, by its last answer, holds the own `identity.json` in no
+    /// version or an older one.
+    pub(super) async fn owes_identity(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
+        let current = self.state.own_doc.version();
+        self.lacks_own_version(pubky, current).await
+    }
+
+    async fn lacks_own_version(&self, pubky: &[u8; 32], version: u64) -> Result<bool, AppError> {
+        let known = self.peer_dispatch(pubky).await?.known_version;
+        Ok(known.is_none_or(|known| known < version))
+    }
+
+    /// The delivery of the own `identity.json` to the Dispatch `doc` names (`PUT /peers`,
+    /// Dispatch wire 7.4.5), for the lane to `pubky`. [`App::take_handed_over`] takes the
+    /// answer.
+    pub(super) fn ask_hand_over(
+        &self,
+        pubky: &[u8; 32],
+        doc: &IdentityDoc,
+        invite_code: Option<String>,
+    ) -> Result<LaneRequest, AppError> {
+        let client = Arc::new(self.peer_client(pubky, doc)?);
+        let own = self.state.own_doc.clone();
+        let at = Address::of(doc);
+        let (asks, signed) = (Arc::clone(&client), own.signed().clone());
+        let start = async move {
+            let invite_code = invite_code.as_deref();
+            asks.start_put_peers(&signed, invite_code).await
+        };
+        Ok(
+            self.lane_request(at, false, start, move |started| async move {
+                let result = match started {
+                    Ok(call) => client.finish_put_peers(call).await,
+                    Err(error) => Err(error),
+                };
+                Came::HandedOver(Box::new(HandedOver { own, result }))
+            }),
+        )
+    }
+
+    /// Take the answer to a delivery of the own `identity.json`.
     ///
     /// # Errors
     ///
     /// The equivocation alarm when the Dispatch holds another body of the own document at
     /// this version (Dispatch wire 7.4.5); a failed call.
-    pub(crate) fn deliver_own_identity<'a>(
-        &'a mut self,
-        pubky: &'a [u8; 32],
-        invite_code: Option<&'a str>,
-        force: bool,
-    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<(), AppError>> + Send + 'a>>
-    {
-        // Boxed where it is made, as `App::try_item` says.
-        Box::pin(self.deliver_own_identity_inner(pubky, invite_code, force))
-    }
-
-    async fn deliver_own_identity_inner(
+    pub(super) async fn take_handed_over(
         &mut self,
         pubky: &[u8; 32],
-        invite_code: Option<&str>,
-        force: bool,
+        handed: HandedOver,
     ) -> Result<(), AppError> {
-        let own = self.state.own_doc.clone();
-        let peer = self.peer_dispatch(pubky).await?;
-        if !force && peer.known_version.is_some_and(|v| v >= own.version()) {
-            return Ok(());
-        }
-        let doc = self.peer_identity(pubky, false).await?;
-        self.check_own_key().await?;
-        let client = self.peer_client(pubky, &doc)?;
-        match client.put_peers(own.signed(), invite_code).await {
+        match handed.result {
             Ok(answer) => {
                 self.note_known_version(pubky, Some(answer.known_version.unwrap_or(answer.version)))
                     .await
@@ -1796,9 +1769,43 @@ impl App {
                 code: ErrorCode::StaleIdentity,
                 current,
                 ..
-            }) => self.held_elsewhere(pubky, &own, &current).await,
+            }) => self.held_elsewhere(pubky, &handed.own, &current).await,
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// Deliver the own `identity.json` to `pubky`'s Dispatch whatever version its last answer
+    /// named, while the app waits.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::take_handed_over`].
+    pub(crate) fn deliver_own_identity<'a>(
+        &'a mut self,
+        pubky: &'a [u8; 32],
+        doc: &'a IdentityDoc,
+    ) -> std::pin::Pin<Box<impl std::future::Future<Output = Result<(), AppError>> + Send + 'a>>
+    {
+        // Boxed where it is made, as `App::try_item` says.
+        Box::pin(async move {
+            let client = self.peer_client(pubky, doc)?;
+            let own = self.state.own_doc.clone();
+            let handed = HandedOver {
+                result: client.put_peers(own.signed(), None).await,
+                own,
+            };
+            self.take_handed_over(pubky, handed).await
+        })
+    }
+
+    /// Whether the copy held of `pubky`'s `identity.json` names `address`.
+    pub(super) async fn is_at(
+        &self,
+        pubky: &[u8; 32],
+        address: &Address,
+    ) -> Result<bool, AppError> {
+        let held = identity::held_copy(&self.reader(), pubky).await?;
+        Ok(held.is_some_and(|(doc, _)| Address::of(&doc) == *address))
     }
 
     /// `409 stale_identity` at `PUT /peers`: the Dispatch holds another body of the own
@@ -1822,69 +1829,43 @@ impl App {
                 .await);
         }
         let version = current.get("version").and_then(Value::as_u64);
-        if version.is_some_and(|v| v > own.version()) {
+        if version.is_some_and(|v| v > self.state.own_doc.version()) {
             self.refresh_identity().await?;
         }
         self.note_known_version(pubky, version).await
     }
 
-    /// Whether a pass of the deliveries of [`App::deliver_to_recent_peers`] is under way.
-    pub(crate) async fn peers_pass_open(&self) -> Result<bool, AppError> {
-        let judged: PeersDoc = self.reader().get(PEERS_DOC).await?.unwrap_or_default();
-        Ok(judged.untried > 0)
-    }
-
-    /// After an own `identity.json` that removes an app or closes a renewal, deliver it to
-    /// the Dispatches the app wrote to in the last 30 days whose copy is older, by the
-    /// `known_version` they last answered (Dispatch spec 12.2 step 5, 3.2). The ones that fail
-    /// stay owed, each on its own, and are tried again by a later call.
-    ///
-    /// The deliveries go in passes, each trying every owed Dispatch once. Past the call's
-    /// `budget`, once a unit of the call went (`units`, counted with the call's other
-    /// units), the rest of the pass is left to the next call, and it returns `true`; the next
-    /// call tries only those. A Dispatch whose delivery failed goes behind them, so one slow
-    /// failing Dispatch holds up no other. The call that ends a pass returns `false`, failed
-    /// Dispatches still owed, and the call after starts a new pass.
-    ///
-    /// # Errors
-    ///
-    /// An alarm or a store failure; a Dispatch's failure only keeps it owed.
-    pub(crate) async fn deliver_to_recent_peers(
-        &mut self,
-        budget: &super::CallBudget,
-        units: &mut usize,
-    ) -> Result<bool, AppError> {
+    /// After an own `identity.json` that removes an app or closes a renewal, note that it goes
+    /// to the Dispatches the app wrote to in the last 30 days whose copy is older, by the
+    /// `known_version` they last answered (Dispatch spec 12.2 step 5, 3.2). Each goes in its
+    /// counterparty's lane. One that fails stays owed, and the next flush notes it again.
+    pub(super) async fn note_owed_identities(&mut self) -> Result<(), AppError> {
         let own = self.state.own_doc.clone();
         let mut judged: PeersDoc = self.reader().get(PEERS_DOC).await?.unwrap_or_default();
-        let now = self.now();
-        let recent = |peer: &PeerDispatch| {
-            peer.last_sent_ms
-                .is_some_and(|at| now.saturating_sub(at) < PEER_DELIVERY_MS)
-        };
+        let before = judged.clone();
+        let mut owed = Vec::new();
+        for rest in std::mem::take(&mut judged.owed) {
+            if let Ok(pubky) = pubky_dispatch_core::enc::pubky_key(&rest)
+                && self.lacks_own_version(&pubky, judged.version).await?
+            {
+                owed.push(rest);
+            }
+        }
         if own.version() > judged.version {
-            let removed: Vec<String> = own
-                .body()
-                .removed
-                .iter()
-                .map(|r| zbase32_encode(&r.app_id))
-                .collect();
-            let closed: Vec<String> = own
-                .body()
-                .renewed
-                .iter()
+            let removed = own.body().removed.iter();
+            let removed: Vec<String> = removed.map(|r| zbase32_encode(&r.app_id)).collect();
+            let renewed = own.body().renewed.iter();
+            let closed: Vec<String> = renewed
                 .filter(|r| r.until.is_some())
                 .map(|r| b64(&r.cert))
                 .collect();
             // Without an earlier judgement, any removal or closed renewal counts as new.
-            let owed_now = removed.iter().any(|r| !judged.removed.contains(r))
-                || closed.iter().any(|c| !judged.closed.contains(c));
-            let mut owed = std::mem::take(&mut judged.owed);
-            if owed_now {
-                for (rest, peer) in self.reader().scan::<PeerDispatch>(PEER_PREFIX).await? {
-                    if recent(&peer)
-                        && peer.known_version.is_none_or(|v| v < own.version())
-                        && !owed.contains(&rest)
-                    {
+            if removed.iter().any(|r| !judged.removed.contains(r))
+                || closed.iter().any(|c| !judged.closed.contains(c))
+            {
+                let peers = self.reader().scan::<PeerDispatch>(PEER_PREFIX).await?;
+                for (rest, _) in peers {
+                    if !owed.contains(&rest) {
                         owed.push(rest);
                     }
                 }
@@ -1893,55 +1874,34 @@ impl App {
                 version: own.version(),
                 removed,
                 closed,
-                owed,
-                // Newly owed Dispatches come after the pass under way.
-                untried: judged.untried,
+                owed: Vec::new(),
             };
-        } else if judged.owed.is_empty() {
-            return Ok(false);
         }
-        // A pass tries each owed Dispatch once. A Dispatch whose delivery failed goes behind
-        // those the budget left untried, so one slow failing Dispatch holds up no other.
-        let mut owed = std::mem::take(&mut judged.owed);
-        let pass = match judged.untried {
-            0 => owed.len(),
-            untried => untried.min(owed.len()),
-        };
-        let tried_before = owed.split_off(pass);
-        let mut skipped = Vec::new();
-        let mut failed = Vec::new();
+        let now = self.now();
         for rest in owed {
-            // Past the call's time budget, once a unit of the call went, the rest are owed to
-            // a later call.
-            if *units > 0 && self.spent(budget) {
-                skipped.push(rest);
-                continue;
-            }
             let Ok(pubky) = pubky_dispatch_core::enc::pubky_key(&rest) else {
                 continue;
             };
-            let peer = self.peer_dispatch(&pubky).await?;
-            if !recent(&peer) {
-                continue;
-            }
-            *units += 1;
-            match self.deliver_own_identity(&pubky, None, false).await {
-                Ok(()) => {}
-                Err(error) if super::send::is_local(&error) => return Err(error),
-                // A Dispatch that can't be reached now gets it at a later call.
-                Err(_) => failed.push(rest),
+            let sent = self.peer_dispatch(&pubky).await?.last_sent_ms;
+            let is_recent = sent.is_some_and(|at| now.saturating_sub(at) < PEER_DELIVERY_MS);
+            if is_recent && self.owes_identity(&pubky).await? {
+                self.lanes.identity_due(pubky);
+                judged.owed.push(rest);
             }
         }
-        let left = !skipped.is_empty();
-        judged.untried = skipped.len();
-        judged.owed = skipped;
-        judged.owed.extend(tried_before);
-        judged.owed.extend(failed);
+        if judged == before {
+            return Ok(());
+        }
         let mut tx = self.tx()?;
         tx.put(PEERS_DOC, &judged)?;
-        self.commit(tx).await?;
-        Ok(left)
+        self.commit(tx).await
     }
+}
+
+/// No app of a counterparty's directory takes a message (Dispatch spec 8.1).
+pub(super) fn no_reachable_app() -> AppError {
+    Refusal::NotNow("Dispatch spec 8.1: no reachable app of the counterparty takes the kind".into())
+        .into()
 }
 
 /// Cache `cached` as `pubky`'s directory, or, when it is over the store's value size, its
@@ -1958,6 +1918,30 @@ fn keep_directory(tx: &mut Tx, pubky: &[u8; 32], cached: &CachedDirectory) -> Re
     } else {
         tx.put(&key, &cached.stub())
     }
+}
+
+/// The apps `409 stale_key` says were added since: each with its record and its receive key.
+fn added_apps(current: &Value) -> impl Iterator<Item = ([u8; 16], SignedDoc, SignedDoc)> {
+    array(current, "added_apps").filter_map(|entry| {
+        Some((
+            app_id_of(entry, "app_id")?,
+            doc_of(entry, "app_record")?,
+            doc_of(entry, "record")?,
+        ))
+    })
+}
+
+/// Whether `409 stale_key` with `current` names an added app that `doc` doesn't list, so
+/// `pubky`'s `identity.json` is to be read again before its records are taken
+/// ([`App::take_stale_key`]).
+pub(super) fn names_unlisted_app(pubky: &[u8; 32], doc: &IdentityDoc, current: &Value) -> bool {
+    stale_key_reads(current)
+        && !names_an_app_twice(current)
+        && added_apps(current).any(|(app_id, record, _)| {
+            AppRecord::verify(&record, pubky).map_or(true, |record| {
+                !doc.current_now(&app_id, &record.cert().hash())
+            })
+        })
 }
 
 fn array<'a>(value: &'a Value, name: &str) -> impl Iterator<Item = &'a Value> {

@@ -36,6 +36,8 @@ pub struct FaultStore {
     inner: Arc<dyn StateStore>,
     fault: Fault,
     commits: AtomicU64,
+    gets: AtomicU64,
+    scans: AtomicU64,
     stopped: AtomicBool,
     /// Key prefixes whose scan fails with [`StoreError::Unavailable`], once each, after
     /// as many scans of it as given pass.
@@ -71,6 +73,8 @@ impl FaultStore {
             inner,
             fault,
             commits: AtomicU64::new(0),
+            gets: AtomicU64::new(0),
+            scans: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             failing_scans: Mutex::new(Vec::new()),
             too_large: Mutex::new(None),
@@ -164,6 +168,16 @@ impl FaultStore {
         self.commits.load(Ordering::SeqCst)
     }
 
+    /// The values read by their key so far.
+    pub fn gets(&self) -> u64 {
+        self.gets.load(Ordering::SeqCst)
+    }
+
+    /// The scans made so far, each page counted.
+    pub fn scans(&self) -> u64 {
+        self.scans.load(Ordering::SeqCst)
+    }
+
     /// Whether the store has stopped.
     pub fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
@@ -181,6 +195,7 @@ impl FaultStore {
 impl StateStore for FaultStore {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.check_running()?;
+        self.gets.fetch_add(1, Ordering::SeqCst);
         self.inner.get(ns, key)
     }
 
@@ -192,6 +207,7 @@ impl StateStore for FaultStore {
         limit: u32,
     ) -> Result<Vec<super::KeyValue>, StoreError> {
         self.check_running()?;
+        self.scans.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut failing) = self.failing_scans.lock()
             && let Some(at) = failing.iter().position(|(p, _, _)| p.as_slice() == prefix)
         {

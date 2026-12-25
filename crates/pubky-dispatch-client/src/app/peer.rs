@@ -3,26 +3,31 @@
 //! A counterparty's server may be slow, silent or gone, and that delays only what concerns
 //! that counterparty. So such a request is a value: a call on the app gives a [`PeerAsk`],
 //! the host makes it while the app is free for its other calls, and a later call takes the
-//! [`PeerAnswer`]. The requests made so far are the reads of a counterparty's `identity.json`
-//! from its Homeserver and from its Dispatch (Dispatch spec 4.3), and of another file on its
-//! Homeserver.
+//! [`PeerAnswer`]. Two kinds of values make them:
 //!
-//! At most one request of a kind is under way for a counterparty: whoever wants the same
-//! meanwhile gets the same one ([`App::share_ask`]). The app knows it only for as long as
-//! somebody holds the ask or its answer, so a host that drops one never keeps the
+//! - **A read** ([`PeerAsk`]) is of a counterparty's `identity.json`, from its Homeserver or
+//!   its Dispatch (Dispatch spec 4.3), or of another file on its Homeserver.
+//! - **A step** ([`StepAsk`]) goes on with work of the app: a sender's check, which reads the
+//!   sender's `identity.json`, or a counterparty's lane, which sends the messages queued for it
+//!   (`lane.rs`).
+//!
+//! At most one read of a kind is under way for a counterparty: whoever wants the same
+//! meanwhile gets the same one ([`App::share_ask`]). The app knows a request only for as long
+//! as somebody holds the ask or its answer, so a host that drops one never keeps the
 //! counterparty from being asked again. Nothing of a request is stored.
 //!
-//! **Who is asked, and when.** A send asks for its recipient ([`App::recipient_lookup`]), an
-//! action on a counterparty's public app records for that counterparty
-//! ([`App::begin_identity_lookup`], [`App::ask_file`]). A read of the feed notes the senders
-//! it can't judge an entry of by the copy it holds: they are what [`App::work_due`] lists.
-//! [`App::peer_step`] gives the ask for one and takes its answer, [`drive_peers`] does both for
-//! all of them. An answer a waiting entry can be judged by ends the waits for the feed
-//! ([`super::FeedWait`]), and the next read judges the entry (Dispatch spec 8.2), from the page
-//! the last one got if nothing else changed ([`ReceiveReport::page_kept`]). An answer that
-//! brings none does nothing: the next read that meets the entry notes its sender again.
+//! **Who is asked, and when.** An action on a counterparty's public app records asks for that
+//! counterparty ([`App::begin_identity_lookup`], [`App::ask_file`]). For the app's own work,
+//! [`App::work_due`] lists the counterparties with something to do, [`App::peer_step`] gives
+//! the ask for one and takes its answer, [`drive_peers`] does both for all of them. A lane is
+//! due once a call of the host asked to send. A sender is due once a read of the feed can't
+//! judge an entry of it by the copy held. An answer a waiting entry can be judged by ends the
+//! waits for the feed ([`super::FeedWait`]), and the next read judges the entry (Dispatch
+//! spec 8.2), from the page the last one got if nothing else changed
+//! ([`ReceiveReport::page_kept`]). An answer that brings none does nothing: the next read that
+//! meets the entry notes its sender again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Bound;
 use std::pin::pin;
@@ -41,6 +46,7 @@ use pubky_dispatch_core::records::IdentityDoc;
 use super::directory::{DispatchAnswer, HomeserverCopy};
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
+use super::lane::{Lane, LaneAnswer, LaneRequest};
 use super::{
     App, AppError, AppEvent, PARKED_RETRIES_PER_READ, ReceiveReport, Refusal, ServiceTimeSample,
     identity,
@@ -51,15 +57,16 @@ use crate::transport::BoxFuture;
 
 type SharedRead = Shared<BoxFuture<'static, PeerRead>>;
 
-/// How many counterparties [`App::work_due`] lets be asked at the same time. Those whose last
-/// request failed have as many places of their own, so they never take the others'.
+/// How many counterparties [`App::work_due`] lets be asked at the same time, for each kind of
+/// work. Those whose last request failed have as many places of their own, so they never take
+/// the others'.
 pub const PEERS_ASKED_AT_ONCE: usize = 32;
 
-/// A request to a counterparty's server ([`App::recipient_lookup`], [`App::peer_step`],
-/// [`App::begin_identity_lookup`], [`App::ask_file`]): owned, `Send` and `'static`, so the app
-/// stays free for other calls while [`PeerAsk::ask`] waits for a server that doesn't answer. It
-/// holds the host's reader and whom to ask, and no secret. Dropping it changes nothing: the
-/// app asks again when the answer is still wanted. A clone is the same request.
+/// A read from a counterparty's server ([`App::begin_identity_lookup`], [`App::ask_file`]):
+/// owned, `Send` and `'static`, so the app stays free for other calls while [`PeerAsk::ask`]
+/// waits for a server that doesn't answer. It holds the host's reader and whom to ask, and no
+/// secret. Dropping it changes nothing: the app asks again when the answer is still wanted. A
+/// clone is the same request.
 #[derive(Clone)]
 pub struct PeerAsk {
     read: SharedRead,
@@ -112,10 +119,9 @@ impl PartialEq for PeerAsk {
 
 impl Eq for PeerAsk {}
 
-/// What a [`PeerAsk`] came to, for the app to take ([`App::take_recipient`],
-/// [`App::peer_step`], [`App::continue_identity_lookup`]): a document verified with its
-/// identity's key, which still goes through the version floor and the equivocation check
-/// there, a file as it was served, or that it couldn't be read.
+/// What a [`PeerAsk`] came to, for the app to take ([`App::continue_identity_lookup`]): a
+/// document verified with its identity's key, which still goes through the version floor and
+/// the equivocation check there, a file as it was served, or that it couldn't be read.
 pub struct PeerAnswer {
     pub(super) read: PeerRead,
     /// As in the [`PeerAsk`].
@@ -224,15 +230,81 @@ pub(super) struct ReadBegan {
     pub(super) at_ms: u64,
 }
 
+/// A request that goes on with work of the app ([`App::peer_step`]): owned, `Send` and
+/// `'static`, so the app stays free for other calls while [`StepAsk::ask`] waits for a server
+/// that doesn't answer. One that sends a message holds the app's signing key, as the app does,
+/// and never shows it. Dropping it changes nothing in the app, which asks again when the
+/// answer is still wanted; a request already made may still have reached the server.
+pub struct StepAsk {
+    kind: StepKind,
+}
+
+enum StepKind {
+    /// A read of an `identity.json`, for a sender's check.
+    Sender(PeerAsk),
+    /// The next request of a lane, which goes along with it.
+    Lane(Box<Lane>, LaneRequest),
+}
+
+impl std::fmt::Debug for StepAsk {
+    // Not whom the user writes to.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepAsk")
+    }
+}
+
+impl StepAsk {
+    pub(super) fn of_lane(lane: Box<Lane>, request: LaneRequest) -> Self {
+        Self {
+            kind: StepKind::Lane(lane, request),
+        }
+    }
+
+    /// Make the request, which takes as long as the host's reader or transport allows. Two
+    /// asks for the same `identity.json` read it once, and both get the answer.
+    pub async fn ask(self) -> StepAnswer {
+        let kind = match self.kind {
+            StepKind::Sender(read) => Stepped::Sender(Box::new(read.ask().await)),
+            StepKind::Lane(lane, request) => Stepped::Lane(lane, request.answer().await),
+        };
+        StepAnswer { kind }
+    }
+}
+
+/// What a [`StepAsk`] came to, for the app to take ([`App::peer_step`]). A document in it is
+/// verified with its identity's key, and still goes through the version floor and the
+/// equivocation check there.
+pub struct StepAnswer {
+    kind: Stepped,
+}
+
+enum Stepped {
+    Sender(Box<PeerAnswer>),
+    Lane(Box<Lane>, LaneAnswer),
+}
+
+impl std::fmt::Debug for StepAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("StepAnswer")
+    }
+}
+
 /// A counterparty the app needs something of ([`App::work_due`]).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PeerWork {
+    kind: WorkKind,
     contact: [u8; 32],
     unreached: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum WorkKind {
+    Sender,
+    Lane,
+}
+
 impl std::fmt::Debug for PeerWork {
-    // Not who writes to the user.
+    // Not who writes to the user, nor whom the user writes to.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("PeerWork")
     }
@@ -250,6 +322,13 @@ impl PeerWork {
     #[must_use]
     pub fn unreached(&self) -> bool {
         self.unreached
+    }
+
+    /// Whether it looks the counterparty up for an entry of theirs that waits to be judged,
+    /// and sends nothing. A host that may send nothing now goes on with these.
+    #[must_use]
+    pub fn looks_up(&self) -> bool {
+        self.kind == WorkKind::Sender
     }
 }
 
@@ -329,8 +408,18 @@ struct AwaitedSender {
     /// Each waiting entry was tried by the fresh copy held, which doesn't list its certificate.
     /// `None` where one wasn't, so any fresh copy helps, also the one held.
     unlisted: Option<Unlisted>,
-    /// To be asked for now. Otherwise the next read of the feed that meets the entry says so.
-    due: bool,
+    due: Due,
+}
+
+/// When a sender is to be asked for.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Due {
+    /// Once a read of the feed that meets the entry says so.
+    #[default]
+    No,
+    Now,
+    /// Still, but only after a read of the feed that meets the entry ([`App::put_off`]).
+    AfterRead,
 }
 
 /// What helps an entry whose certificate the fresh copy held doesn't list: a newer copy, wherever
@@ -527,7 +616,7 @@ impl PeerRequests {
             && end != ReadEnd::Aged
             && again.is_none_or(|since| began.number > since)
         {
-            sender.due = false;
+            sender.due = Due::No;
         }
         let ended = EndedRead {
             began,
@@ -557,6 +646,12 @@ impl PeerRequests {
         });
     }
 
+    /// Whether `pubky` is a sender to be asked now, or being asked.
+    fn is_due(&self, pubky: &[u8; 32]) -> bool {
+        let sender = self.awaited.get(pubky);
+        sender.is_some_and(|sender| sender.due == Due::Now)
+    }
+
     /// Whether an entry stored locally is still to be judged by its sender's document, which
     /// came: the try that went first for it failed.
     fn tries_again(&self) -> bool {
@@ -568,7 +663,7 @@ impl PeerRequests {
         let last = |pubky| self.ended.get(pubky).map(|read| read.end);
         let in_vain = |pubky| matches!(last(pubky), Some(ReadEnd::Failed | ReadEnd::Older));
         let mut awaited = self.awaited.iter();
-        awaited.any(|(pubky, sender)| sender.due && !in_vain(pubky))
+        awaited.any(|(pubky, sender)| sender.due != Due::No && !in_vain(pubky))
     }
 
     /// Whether `sender`'s entries can be tried by the fresh copy held, of `version`.
@@ -581,27 +676,60 @@ impl PeerRequests {
 
 /// One turn of [`drive_peers`] with the app.
 #[must_use = "the answers it carries are lost unless it is run"]
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct PeerTurn {
-    answers: Vec<(PeerWork, PeerAnswer)>,
+    part: Part,
+    answers: Vec<(PeerWork, StepAnswer)>,
+}
+
+/// Which of the work due a driver takes up.
+#[derive(Clone, Copy, Default)]
+pub(super) enum Part {
+    #[default]
+    All,
+    /// The checks of senders.
+    Senders,
+    /// Every lane.
+    Lanes,
+}
+
+impl Part {
+    fn takes(self, work: &PeerWork) -> bool {
+        match self {
+            Self::All => true,
+            Self::Senders => work.kind == WorkKind::Sender,
+            Self::Lanes => work.kind == WorkKind::Lane,
+        }
+    }
+}
+
+impl std::fmt::Debug for PeerTurn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PeerTurn({} answers)", self.answers.len())
+    }
 }
 
 impl PeerTurn {
-    /// Take the answers that came, and give what to ask next.
+    /// Take the answers that came, and give what to ask next. No work is begun twice in a
+    /// turn, so it ends whatever its steps leave due: that waits for the next turn. That a
+    /// request's time runs only from its first poll ends the turn too, as none of those it gave
+    /// can be late yet.
     ///
     /// # Errors
     ///
     /// As [`App::peer_step`]. An answer not taken is asked for again.
-    pub async fn run(self, app: &mut App) -> Result<Vec<(PeerWork, PeerAsk)>, AppError> {
+    pub async fn run(self, app: &mut App) -> Result<Vec<(PeerWork, StepAsk)>, AppError> {
         let mut asks = Vec::new();
         for (work, answer) in self.answers {
             let next = app.peer_step(&work, Some(answer)).await?;
             asks.extend(next.map(|ask| (work, ask)));
         }
         // Some need no request any more and leave their places to others: each step takes its
-        // sender off the list, for a request or for good.
+        // work off the list, for a request or for good.
+        let mut begun = HashSet::new();
         loop {
-            let due = app.work_due();
+            let mut due = app.work_due();
+            due.retain(|work| self.part.takes(work) && begun.insert((work.kind, work.contact)));
             if due.is_empty() {
                 return Ok(asks);
             }
@@ -620,8 +748,10 @@ impl PeerTurn {
 /// `run` gives a turn the app: it locks the app, or sends the turn to the task that owns it,
 /// and runs it there with [`PeerTurn::run`]. The app is free between the turns. The function
 /// starts no task and holds no timer: the host runs it beside its other work, best in a task
-/// of its own, after each [`App::receive`] whose [`ReceiveReport::senders_awaited`] isn't 0.
-/// Another one may still run then: no counterparty is asked twice at the same time.
+/// of its own, after each [`App::receive`] whose [`ReceiveReport::senders_awaited`] isn't 0,
+/// and after each [`App::flush_outbox_apart`] and [`App::flush_message_apart`]. Another one
+/// may still run then: no counterparty is asked twice at the same time, and what is due to one
+/// that is being asked goes with that.
 ///
 /// ```text
 /// drive_peers(|turn| async { turn.run(&mut *app.lock().await).await }).await?;
@@ -630,16 +760,28 @@ impl PeerTurn {
 /// # Errors
 ///
 /// Those of `run`. What was being asked is dropped, and due again.
-pub async fn drive_peers<F, Fut>(mut run: F) -> Result<(), AppError>
+pub async fn drive_peers<F, Fut>(run: F) -> Result<(), AppError>
 where
     F: FnMut(PeerTurn) -> Fut,
-    Fut: Future<Output = Result<Vec<(PeerWork, PeerAsk)>, AppError>>,
+    Fut: Future<Output = Result<Vec<(PeerWork, StepAsk)>, AppError>>,
 {
+    drive(Part::All, run).await
+}
+
+async fn drive<F, Fut>(part: Part, mut run: F) -> Result<(), AppError>
+where
+    F: FnMut(PeerTurn) -> Fut,
+    Fut: Future<Output = Result<Vec<(PeerWork, StepAsk)>, AppError>>,
+{
+    let new_turn = || PeerTurn {
+        part,
+        answers: Vec::new(),
+    };
     let mut asked = FuturesUnordered::new();
-    let mut turn = PeerTurn::default();
+    let mut turn = new_turn();
     loop {
         let mut running = pin!(run(turn));
-        turn = PeerTurn::default();
+        turn = new_turn();
         // The requests go on while the turn waits for the app.
         let asks = loop {
             match select(running.as_mut(), asked.next()).await {
@@ -800,15 +942,20 @@ impl App {
     }
 
     /// The counterparties whose servers are to be asked for something now, from memory alone:
-    /// each sender a read of the feed, or the load, found an entry waiting for, unless it is
-    /// being asked already. Empty for an app that is stopped. The host takes them up with
-    /// [`App::peer_step`], one by one and independent of each other, or has [`drive_peers`]
-    /// do it.
+    /// each sender a read of the feed, or the load, found an entry waiting for, and each
+    /// recipient a call asked to send to, unless it is being asked already. A request to a
+    /// recipient's Dispatch that is older than the transport lets one get
+    /// ([`crate::transport::Transport::limit_ms`]), as after the device slept, doesn't count:
+    /// its answer, should it still come, is as good as lost once another is made. Empty for an
+    /// app that is stopped. The host takes them up with [`App::peer_step`], one by one and
+    /// independent of each other, or has [`drive_peers`] do it.
     ///
-    /// Anyone who may write to the user can do so under many identities, so no more are listed
-    /// than makes [`PEERS_ASKED_AT_ONCE`] with those being asked, a send's recipients
-    /// ([`App::recipient_lookup`]) included, and as many of those whose last request failed.
-    /// The rest are listed as answers are taken: the host looks again after each.
+    /// Anyone who may write to the user can do so under many identities, so no more senders
+    /// are listed than makes [`PEERS_ASKED_AT_ONCE`] with those being asked, and as many of
+    /// those whose last request failed. The recipients of the messages a flush sends have the
+    /// same places of their own. One the host sends a message to by itself
+    /// ([`App::flush_message_apart`]) is listed at once. The rest are listed as answers are
+    /// taken: the host looks again after each.
     #[must_use]
     pub fn work_due(&self) -> Vec<PeerWork> {
         if self.refuse_when_stopped().is_err() {
@@ -816,6 +963,7 @@ impl App {
         }
         let requests = &self.peer_requests;
         let work = |pubky: &[u8; 32]| PeerWork {
+            kind: WorkKind::Sender,
             contact: *pubky,
             unreached: requests
                 .ended
@@ -824,7 +972,9 @@ impl App {
         };
         let open = requests.open.iter();
         let asked: BTreeMap<_, _> = open
-            .filter(|((_, asked), ask)| *asked == Asked::Identity && ask.read.upgrade().is_some())
+            .filter(|((pubky, asked), ask)| {
+                *asked == Asked::Identity && requests.is_due(pubky) && ask.read.upgrade().is_some()
+            })
             .map(|((pubky, _), _)| (*pubky, work(pubky)))
             .collect();
         let places = |unreached| {
@@ -833,7 +983,8 @@ impl App {
         };
         let (mut others, mut unreached) = (places(false), places(true));
         let due = requests.awaited.iter();
-        due.filter(|(pubky, sender)| sender.due && !asked.contains_key(*pubky))
+        let senders = due
+            .filter(|(pubky, sender)| sender.due == Due::Now && !asked.contains_key(*pubky))
             .map(|(pubky, _)| work(pubky))
             .filter(|work| {
                 let places = if work.unreached {
@@ -844,34 +995,89 @@ impl App {
                 let free = *places > 0;
                 *places = places.saturating_sub(1);
                 free
-            })
-            .collect()
+            });
+        let lanes = self.lanes.to_open(self.now()).into_iter();
+        let lanes = lanes.map(|(contact, unreached)| PeerWork {
+            kind: WorkKind::Lane,
+            contact,
+            unreached,
+        });
+        senders.chain(lanes).collect()
     }
 
     /// One step of `work`: with no `answer`, what to ask for it, and with the answer to that,
     /// take it. `None` when nothing is left to ask. No step makes a request to a
-    /// counterparty's server: the host makes it with [`PeerAsk::ask`] while the app is free,
+    /// counterparty's server: the host makes it with [`StepAsk::ask`] while the app is free,
     /// and gives the answer to the next step. One that never gives it, dropped ask included,
     /// finds the work due again.
     ///
     /// # Errors
     ///
-    /// An alarm, a refusal of a stopped app or a store failure.
+    /// An alarm, a refusal of a stopped app or a store failure. The work is put off then
+    /// ([`App::put_off`]).
     pub async fn peer_step(
         &mut self,
         work: &PeerWork,
-        answer: Option<PeerAnswer>,
-    ) -> Result<Option<PeerAsk>, AppError> {
+        answer: Option<StepAnswer>,
+    ) -> Result<Option<StepAsk>, AppError> {
         Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            if let Some(answer) = answer {
-                self.take_identity(answer.identity()?).await?;
-                return Ok(None);
+            let step = self.take_step(work, answer).await;
+            if step.is_err() {
+                self.put_off(work);
             }
-            self.ask_sender(&work.contact).await
+            step
         })
         .await
+    }
+
+    async fn take_step(
+        &mut self,
+        work: &PeerWork,
+        answer: Option<StepAnswer>,
+    ) -> Result<Option<StepAsk>, AppError> {
+        self.ready_local().await?;
+        self.refuse_when_stopped()?;
+        match answer.map(|answer| answer.kind) {
+            Some(Stepped::Sender(answer)) => {
+                self.take_identity(answer.identity()?).await?;
+                Ok(None)
+            }
+            Some(Stepped::Lane(lane, answer)) => self.lane_turn(lane, answer).await,
+            None => match work.kind {
+                WorkKind::Sender => self.ask_sender(&work.contact).await,
+                WorkKind::Lane => self.open_lane(&work.contact).await,
+            },
+        }
+    }
+
+    /// Leave `work` for later, whatever the clock says: its messages stay in the outbox, and
+    /// the next [`App::flush_outbox`] or [`App::flush_outbox_apart`] makes them due again, as
+    /// does the first one after a load; a sender is due again once a read of the feed meets an
+    /// entry of theirs, and after a load, and until then counts as still to be asked
+    /// ([`App::awaits_first_answers`]). An answer still under way for its lane counts for
+    /// nothing any more. For a host that can't go on with it now, since [`App::work_due`] would
+    /// list it again at once.
+    pub fn put_off(&mut self, work: &PeerWork) {
+        match work.kind {
+            WorkKind::Lane => self.lanes.close(&work.contact),
+            WorkKind::Sender => {
+                if let Some(sender) = self.peer_requests.awaited.get_mut(&work.contact)
+                    && sender.due == Due::Now
+                {
+                    sender.due = Due::AfterRead;
+                }
+            }
+        }
+    }
+
+    /// The messages a call asked to send whose try hasn't ended yet, from memory alone. A host
+    /// that waits for some of them looks after each step. Empty for an app that is stopped.
+    #[must_use]
+    pub fn messages_to_send(&self) -> BTreeSet<String> {
+        if self.refuse_when_stopped().is_err() {
+            return BTreeSet::new();
+        }
+        self.lanes.messages().map(str::to_owned).collect()
     }
 
     /// [`App::receive`] for a host that makes no request to others itself: it asks for the
@@ -899,7 +1105,7 @@ impl App {
                 return Ok(report);
             }
             self.events = std::mem::take(&mut report.events);
-            self.drive_own_peers().await?;
+            self.drive_held(Part::Senders).await?;
             // A read that stopped stops there again, whatever the senders answered. The next
             // one judges their entries, each in its place on the feed.
             if self.peer_requests.to_judge() && !report.stopped {
@@ -921,6 +1127,28 @@ impl App {
         .await
     }
 
+    /// Go on with the lane to `to` with this app held, until the try of `msg_id` ended or somebody
+    /// else has the lane. What else is due there waits for [`drive_peers`] or the next flush.
+    pub(super) async fn drive_message(
+        &mut self,
+        to: [u8; 32],
+        msg_id: &str,
+    ) -> Result<(), AppError> {
+        let work = PeerWork {
+            kind: WorkKind::Lane,
+            contact: to,
+            unreached: false,
+        };
+        let mut next = self.peer_step(&work, None).await?;
+        while let Some(ask) = next
+            && self.lanes.messages().any(|id| id == msg_id)
+        {
+            let answer = ask.ask().await;
+            next = self.peer_step(&work, Some(answer)).await?;
+        }
+        Ok(())
+    }
+
     /// Whether an entry may still be judged once its sender answers: a sender is to be asked, or
     /// being asked, and wasn't asked in vain the last time, or an answer came that the next
     /// read judges by, or a stored entry's first try by one failed and none was committed since.
@@ -932,7 +1160,7 @@ impl App {
     /// this up for that one request, and once more after a load, though
     /// [`ReceiveReport::senders_awaited`] goes on to count them. In reconcile mode the end of the
     /// last such request ends the wait for the feed too ([`super::Woken::Ready`]), so the next
-    /// read comes at once. A dropped [`PeerAsk`] is due again, as after any read. A sender is
+    /// read comes at once. A dropped [`StepAsk`] is due again, as after any read. A sender is
     /// asked at most once a minute for a certificate their fresh copy doesn't list, and doesn't
     /// count here in between, not for a newer message either. `false` for an app that is stopped.
     /// From memory alone.
@@ -968,7 +1196,7 @@ impl App {
             return 0;
         }
         let awaited = self.peer_requests.awaited.values();
-        awaited.filter(|sender| sender.due).count()
+        awaited.filter(|sender| sender.due != Due::No).count()
     }
 
     /// Forget what no entry waits for any more, however the entries left: an awaited sender
@@ -998,19 +1226,22 @@ impl App {
         }
     }
 
-    /// [`drive_peers`] with this app held. Boxed where it is made, as `receive_inner` says.
-    fn drive_own_peers(&mut self) -> BoxFuture<'_, Result<(), AppError>> {
+    /// [`drive_peers`] for `part` of the work with this app held, so no other call goes on
+    /// meanwhile. Boxed where it is made, as `receive_inner` says.
+    pub(super) fn drive_held(&mut self, part: Part) -> BoxFuture<'_, Result<(), AppError>> {
         Box::pin(async move {
             let app = &TurnLock::new(self);
-            drive_peers(|turn| async move { turn.run(&mut **app.lock().await).await }).await
+            let run = |turn: PeerTurn| async move { turn.run(&mut **app.lock().await).await };
+            drive(part, run).await
         })
     }
 
     /// The ask for the sender `pubky`, whose entries wait. None for one there is no copy to
     /// take of, one just looked up, and one a copy came of since.
-    async fn ask_sender(&mut self, pubky: &[u8; 32]) -> Result<Option<PeerAsk>, AppError> {
+    async fn ask_sender(&mut self, pubky: &[u8; 32]) -> Result<Option<StepAsk>, AppError> {
         let requests = &self.peer_requests;
-        let Some(sender) = requests.awaited.get(pubky).filter(|sender| sender.due) else {
+        let sender = requests.awaited.get(pubky);
+        let Some(sender) = sender.filter(|sender| sender.due == Due::Now) else {
             return Ok(None);
         };
         if !self.has_equivocated(pubky).await? {
@@ -1018,12 +1249,13 @@ impl App {
             let fresh = fresh.map(|doc| doc.version());
             let helped = fresh.is_some_and(|version| requests.helps(pubky, sender, version));
             if !helped && self.just_looked_up(pubky, self.now()) != Some(true) {
-                return Ok(Some(self.ask_identity(pubky)));
+                let kind = StepKind::Sender(self.ask_identity(pubky));
+                return Ok(Some(StepAsk { kind }));
             }
             self.sender_read(pubky, fresh);
         }
         if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
-            sender.due = false;
+            sender.due = Due::No;
         }
         Ok(None)
     }
@@ -1037,7 +1269,7 @@ impl App {
         let stored = ids.iter().filter_map(|id| self.state.parked.get(id));
         let senders: BTreeSet<[u8; 32]> = stored
             .map(|entry| entry.sender)
-            .filter(|sender| !requests.awaited.get(sender).is_some_and(|s| s.due))
+            .filter(|sender| !requests.is_due(sender))
             .collect();
         let last = requests.stored_noted;
         let turn: Vec<[u8; 32]> = senders
@@ -1080,9 +1312,14 @@ impl App {
         };
         let asked = self.peer_requests.reads;
         let unlisted = unlisted.map(|version| Unlisted { version, asked });
-        let new = AwaitedSender { unlisted, due };
+        let new = AwaitedSender {
+            unlisted,
+            due: Due::No,
+        };
         let sender = self.peer_requests.awaited.entry(*pubky).or_insert(new);
-        sender.due |= due;
+        if due {
+            sender.due = Due::Now;
+        }
         // Another entry may still wait for any fresh copy, as after a load.
         sender.unlisted = unlisted.and(sender.unlisted);
         Ok(())
@@ -1115,7 +1352,7 @@ impl App {
             if !self.has_equivocated(&pubky).await? {
                 let sender = AwaitedSender {
                     unlisted: None,
-                    due: true,
+                    due: Due::Now,
                 };
                 self.peer_requests.awaited.insert(pubky, sender);
             }

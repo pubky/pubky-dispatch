@@ -16,6 +16,7 @@ use pubky_dispatch_core::scopes::split;
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::{Collection, PolicyFamily};
+use super::super::send::is_local;
 use super::super::{App, AppError, SharedRecord};
 use super::files::{Closed, FileRead, Opened, READS_AT_ONCE, current, read_all};
 use super::index::{Judge, Standing, Wants, standing};
@@ -47,6 +48,8 @@ pub struct HistoryRun {
     places: Option<VecDeque<Place>>,
     /// What the run knows of the first of them.
     at: At,
+    /// What the first history that failed failed with, which the run ends with.
+    failed: Option<AppError>,
 }
 
 /// What a run knows of the history it is at.
@@ -60,7 +63,8 @@ pub(super) struct At {
     pub(super) asked_first: bool,
     /// What the last task is for.
     pub(super) asked: Option<Wants>,
-    /// The roots opened, by name.
+    /// The roots opened, by name, each since the last listing: an app that replaced a root has
+    /// removed it, with the pages that only it named.
     pub(super) roots: BTreeMap<[u8; 32], IndexRoot>,
     /// The names of the files the Homeserver has of a kind, once listed.
     pub(super) listed: BTreeMap<StoredKind, BTreeSet<[u8; 32]>>,
@@ -80,6 +84,16 @@ pub(super) struct At {
 }
 
 impl At {
+    /// Start the listing anew: the folder is listed again, and each root is read again. What was
+    /// lost is looked for again.
+    pub(super) fn list_anew(&mut self) {
+        self.listed.clear();
+        self.roots.clear();
+        self.gone.clear();
+        self.missed.clear();
+        self.lost = Lost::default();
+    }
+
     /// How the run goes on without the roots and pages of `gone`, once all others are read. An
     /// app that replaced a root after the folder was listed has removed that root and its last
     /// page, so the folder is listed again, once in each history and run: a Homeserver that names
@@ -91,8 +105,9 @@ impl At {
         }
         let listed = !self.listed.is_empty();
         if listed && !std::mem::replace(&mut self.listed_again, true) {
-            self.listed.clear();
-            self.missed = std::mem::take(&mut self.gone);
+            let missed = std::mem::take(&mut self.gone);
+            self.list_anew();
+            self.missed = missed;
             return Some(Step::Again);
         }
         if !moving || (listed && !gone.is_subset(&self.missed)) {
@@ -116,14 +131,6 @@ impl At {
     /// Those of `pages` that the Homeserver didn't give in this run.
     pub(super) fn unseen<'a>(&self, pages: &'a [[u8; 32]]) -> impl Iterator<Item = &'a [u8; 32]> {
         pages.iter().filter(|page| !self.seen.contains(*page))
-    }
-
-    /// The history record names another index now.
-    pub(super) fn named(&mut self) {
-        self.listed.clear();
-        self.gone.clear();
-        self.missed.clear();
-        self.lost = Lost::default();
     }
 }
 
@@ -311,27 +318,38 @@ impl App {
     /// }
     /// ```
     ///
-    /// With no history record at the Dispatch, and no provider lost, it is `None` at once. It also
-    /// is while the app has still to follow its identity to another service.
+    /// With no history record at the Dispatch, no index on the device and no provider lost, it is
+    /// `None` at once. It also is while the app has still to follow its identity to another
+    /// service.
     ///
     /// # Errors
     ///
-    /// A store failure, or the refusal or failure of a write at the Dispatch. Nothing is lost by
+    /// A store failure or a stopped app, at once. What goes wrong with one history, as a write
+    /// that the Dispatch refuses or fails, leaves that history as it is and the run goes on with
+    /// the next: the first such error comes instead of the `None` at the end. Nothing is lost by
     /// one: a later run goes on.
     pub async fn next_history_task(
         &mut self,
         run: &mut HistoryRun,
     ) -> Result<Option<HistoryTask>, AppError> {
         Box::pin(async move {
-            if run.out || run.ended {
+            if run.out {
                 return Ok(None);
             }
-            let next = self.next_task(run).await;
-            match &next {
-                Ok(Some(_)) => run.out = true,
-                _ => self.end(run),
+            let next = if run.ended {
+                Ok(None)
+            } else {
+                self.next_task(run).await
+            };
+            if matches!(next, Ok(Some(_))) {
+                run.out = true;
+            } else {
+                self.end(run);
             }
-            next
+            match next {
+                Ok(None) => run.failed.take().map_or(Ok(None), Err),
+                next => next,
+            }
         })
         .await
     }
@@ -344,28 +362,46 @@ impl App {
         }
         if run.places.is_none() {
             run.generation = self.state.meta.generation;
+            let failed = &mut run.failed;
             run.places = Some(match &run.index_of {
-                Some(records) => self.places_of(records).await?,
+                Some(records) => self.places_of(records, failed).await?,
                 None => {
                     let finished = run.finished.as_deref().unwrap_or_default();
-                    self.history_places(finished).await?
+                    self.history_places(finished, failed).await?
                 }
             });
         }
         while let Some(place) = run.places.as_ref().and_then(VecDeque::front).cloned() {
-            match self.history_step(&place, run).await? {
-                Step::Task(work) => {
+            match self.history_step(&place, run).await {
+                Ok(Step::Task(work)) => {
                     return Ok(Some(HistoryTask {
                         identity: self.state.meta.identity,
                         place,
                         work,
                     }));
                 }
-                Step::Again => {}
-                Step::Done => run.leave(),
+                Ok(Step::Again) => {}
+                Ok(Step::Done) => run.leave(),
+                Err(error) => {
+                    self.set_aside(&mut run.failed, error)?;
+                    run.leave();
+                }
             }
         }
         Ok(None)
+    }
+
+    /// Keep `error`, of one history, for the end of the run, which goes on with the others.
+    ///
+    /// # Errors
+    ///
+    /// `error`, where it isn't of one history alone: the store failed, or the app has stopped.
+    fn set_aside(&self, failed: &mut Option<AppError>, error: AppError) -> Result<(), AppError> {
+        if self.reload || is_local(&error) || self.refuse_when_stopped().is_err() {
+            return Err(error);
+        }
+        failed.get_or_insert(error);
+        Ok(())
     }
 
     /// Take what came of a task, with at most one write at the Dispatch. An answer to another run,
@@ -373,8 +409,9 @@ impl App {
     ///
     /// # Errors
     ///
-    /// As [`App::next_history_task`]. A Homeserver that fails isn't one: the run ends, and the
-    /// next one goes on.
+    /// A store failure or a stopped app. What goes wrong with this one history comes at the end of
+    /// the run ([`App::next_history_task`]). A Homeserver that fails is no error: the run ends, and
+    /// the next one goes on.
     pub async fn finish_history_task(
         &mut self,
         run: &mut HistoryRun,
@@ -391,7 +428,11 @@ impl App {
                 self.end(run);
                 return Ok(());
             }
-            let taken = self.take_history_answer(run, answer).await;
+            let mut taken = self.take_history_answer(run, answer).await;
+            if let Err(error) = taken {
+                taken = self.set_aside(&mut run.failed, error);
+                run.leave();
+            }
             if taken.is_err() || run.ended {
                 self.end(run);
             }
@@ -443,8 +484,13 @@ impl App {
     /// The histories this app reads: those of its collections, with each sub-scope of a family
     /// that a certificate of an own app, a history record it holds or one of the `finished` records
     /// names, or that somebody waits for. After a provider loss a history of a sub-scope may have
-    /// no record any more, so there the records that belong to it count too.
-    async fn history_places(&self, finished: &[Finished]) -> Result<VecDeque<Place>, AppError> {
+    /// no record any more, so there the records that belong to it count too. One that the protocol
+    /// can't have is `failed` and left out.
+    async fn history_places(
+        &self,
+        finished: &[Finished],
+        failed: &mut Option<AppError>,
+    ) -> Result<VecDeque<Place>, AppError> {
         let mut scopes: BTreeSet<String> = self
             .own_certs()
             .await?
@@ -485,8 +531,10 @@ impl App {
         }
         let mut places = BTreeMap::new();
         for member in members {
-            if let Some(place) = self.place_of(&member.name, &member.policy)? {
-                places.entry(place.key).or_insert(place);
+            match self.place_of(&member.name, &member.policy) {
+                Ok(Some(place)) => _ = places.entry(place.key).or_insert(place),
+                Ok(None) => {}
+                Err(error) => self.set_aside(failed, error)?,
             }
         }
         for (key, (place, _)) in &self.wanted_histories.0 {
@@ -498,16 +546,26 @@ impl App {
 
     /// The histories of `records`. Where a record was found gone later than the app knows its
     /// history record, and nothing else keeps it from telling, this reads that one again. A
-    /// Dispatch that doesn't answer leaves it as it is.
-    async fn places_of(&mut self, records: &[Wanted]) -> Result<VecDeque<Place>, AppError> {
+    /// Dispatch that doesn't answer leaves it as it is. A history that one of the two fails for is
+    /// `failed` and left out.
+    async fn places_of(
+        &mut self,
+        records: &[Wanted],
+        failed: &mut Option<AppError>,
+    ) -> Result<VecDeque<Place>, AppError> {
         let mut places = BTreeMap::new();
         let mut behind = BTreeMap::new();
         {
             let view = self.history_view();
             let mut judge = Judge::new(&view);
             for record in records {
-                let Some(place) = self.place_of(&record.collection, &record.policy)? else {
-                    continue;
+                let place = match self.place_of(&record.collection, &record.policy) {
+                    Ok(Some(place)) => place,
+                    Ok(None) => continue,
+                    Err(error) => {
+                        self.set_aside(failed, error)?;
+                        continue;
+                    }
                 };
                 if judge.needs_the_record(&place, &record.collection, &record.key)? {
                     behind.insert(place.key, place.target.clone());
@@ -515,8 +573,11 @@ impl App {
                 places.entry(place.key).or_insert(place);
             }
         }
-        for history in behind.values() {
-            self.read_record_fresh(history).await?;
+        for (key, history) in &behind {
+            if let Err(error) = self.read_record_fresh(history).await {
+                self.set_aside(failed, error)?;
+                places.remove(key);
+            }
         }
         Ok(places.into_values().collect())
     }
@@ -599,8 +660,8 @@ impl App {
         at: &mut At,
         moving: bool,
     ) -> Result<Step, AppError> {
-        let kept = self.kept_pages(place)?;
-        let have = |page: &[u8; 32]| kept.contains_key(page);
+        let kept = self.kept_page_names(place)?;
+        let have = |page: &[u8; 32]| kept.contains(page);
         let roots = BTreeSet::from([root]);
         if let Some(work) = unread(&roots, at, have) {
             return Ok(Step::Task(work));
@@ -726,22 +787,24 @@ impl App {
                 }
             }
             Outcome::Written(new) => {
-                let pages = new.pages.iter();
-                let pages: Vec<_> = pages
-                    .map(|(stored, page)| (stored.name, page.clone()))
-                    .collect();
-                run.at.seen.extend(pages.iter().map(|(name, _)| *name));
-                self.keep_pages(&place, pages).await?;
+                let names = new.pages.iter().map(|(page, _)| page.name);
+                run.at.seen.extend(names);
+                // The device keeps an index that a move wrote once the history record names it: the
+                // app removes one that none comes to name.
                 if let Err(new) = run.at.moving.written(new) {
-                    let (root, content) = &new.root;
-                    let step = self
-                        .name_index(&place, new.base, root.name, content)
-                        .await?;
+                    let NewIndex {
+                        base, pages, root, ..
+                    } = *new;
+                    let pages = pages.into_iter().map(|(stored, page)| (stored.name, page));
+                    self.keep_pages(&place, pages.collect()).await?;
+                    self.joined_roots.note(&place, &base, root.0.name);
+                    let step = self.name_index(&place, base, root.0.name, &root.1).await?;
                     if matches!(step, Step::Done) {
                         run.leave();
-                    } else {
-                        run.at.named();
                     }
+                    // Another app may have written the history record, and its root since the
+                    // listing.
+                    run.at.list_anew();
                 }
             }
             Outcome::TooLarge => {

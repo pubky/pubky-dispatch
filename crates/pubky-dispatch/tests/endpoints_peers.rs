@@ -788,6 +788,12 @@ async fn test_peers_document_that_doesnt_verify_is_400_for_every_caller() {
     // before admission and reads nothing held.
     assert_eq!(from_shop(&replay, &tampered, &at).await.status, 400);
     assert_eq!(from_wallet(&replay, &tampered, &at).await.status, 400);
+    // A document that verifies, in a body that isn't strict JSON (Dispatch wire 1.1).
+    let sent = delivery(&doc("bob identity.json"));
+    let twice = [br#"{"sig":"","#.as_slice(), &sent[1..]].concat();
+    let keys = vectors("keys.json");
+    let request = app_request(app(&keys, "wallet"), "PUT", &alice_path(), twice, ms(&at));
+    assert_eq!(replay.service.handle(request).await.status, 400);
     replay.db.drop_database().await.expect("drop");
 }
 
