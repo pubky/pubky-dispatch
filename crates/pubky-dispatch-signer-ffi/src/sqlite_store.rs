@@ -936,11 +936,14 @@ mod tests {
             if let (Some(log), Some(dir)) = (&self.reentered, &self.reenter_dir) {
                 let waker = std::task::Waker::noop();
                 let mut cx = std::task::Context::from_waker(waker);
+                // Keep both futures off the vault callback's stack during reentry.
+                #[allow(unknown_lints, clippy::unnecessary_box_pin)]
                 let mut shutdown_fut = Box::pin(shutdown_sqlite_signers(dir.clone()));
                 let shutdown_res = match std::future::Future::poll(shutdown_fut.as_mut(), &mut cx) {
                     std::task::Poll::Ready(res) => res.err(),
                     std::task::Poll::Pending => None,
                 };
+                #[allow(unknown_lints, clippy::unnecessary_box_pin)]
                 let mut checkpoint_fut = Box::pin(checkpoint_sqlite_store(
                     dir.clone(),
                     Arc::new(TestVault::default()).boxed(),

@@ -516,6 +516,8 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn test_runtime_refuses_a_call_from_inside_a_callback() {
         let refused = in_callback(|| {
+            // Boxed to keep the callback's stack small.
+            #[allow(unknown_lints, clippy::unnecessary_box_pin)]
             let mut call = Box::pin(run(|| async { Ok(()) }));
             let waker = std::task::Waker::noop();
             call.as_mut()
