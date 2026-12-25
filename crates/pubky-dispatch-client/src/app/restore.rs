@@ -824,162 +824,29 @@ impl App {
                 layer_check,
             )?;
             let entries = entries(backup)?;
-            let mut state = Box::new(AppState {
-                meta: meta.clone(),
-                keys: backup.keys.clone(),
-                cert: own.cert.clone(),
-                renewal: None,
-                record: newer.record.unwrap_or_else(|| backup.record.clone()),
-                naming: backup.naming.clone(),
-                naming_part,
-                scope_keys: ScopeKeys {
-                    keys: backup.scope_keys.clone(),
+            let mut state = Box::pin(restored_state(
+                backup,
+                &old,
+                env.clock.as_ref(),
+                &own,
+                StateParts {
+                    naming_part,
+                    position,
+                    record: newer.record,
+                    cert_refused: newer.cert_refused.clone(),
+                    deletions: withdrawn.deletions,
+                    receipts: withdrawn.receipts,
+                    put_backs: withdrawn.put_backs,
+                    seen: entries.seen,
+                    parked: entries.parked,
+                    health,
                 },
-                // A full-bundle request the backup holds may have been answered and its
-                // parts read and dropped since, by the device it came from, leaving the
-                // feed only stubs: the restore drops it, so the first read fetches and asks
-                // once if a key is still missing. A repeated request keeps the service's
-                // first time while it is pending, so a restore adds one request at most
-                // (Dispatch wire 7.4.11).
-                bundle: BundleState {
-                    full_requested_ms: None,
-                    ..backup.bundle.clone()
-                },
-                own_doc: own.own_doc.clone(),
-                receive_keys: position.receive_keys,
-                known_kids: position.known_kids,
-                registrations: BTreeMap::new(),
-                rotation: backup.rotation,
-                device: backup.device,
-                cursor: position.cursor,
-                chain: Some(position.chain),
-                held: backup.waiting.held.iter().copied().collect(),
-                deletions: withdrawn.deletions,
-                deletion_receipts: withdrawn.receipts,
-                open_indexes: history::OpenIndexes::default(),
-                withheld_indexes: history::WithheldIndexes::default(),
-                compared_copies: history::ComparedCopies::default(),
-                stubs: position.stubs,
-                put_backs: withdrawn.put_backs,
-                retries: backup.waiting.feed_retries.iter().copied().collect(),
-                stored_retries: backup.waiting.retries.iter().copied().collect(),
-                next_stored_id: next_stored_id(None, &entries.parked),
-                parked_round: backup.waiting.round,
-                seen: entries.seen,
-                asked: backup
-                    .beyond_cursor
-                    .iter()
-                    .flat_map(|layer| layer.missed.iter().copied())
-                    .collect(),
-                parked: entries.parked,
-                departed: position.departed,
-                join: JoinStep::Done,
-                pending_effect: None,
-                pending_record: None,
-                pending_publish: None,
-                // The newest record the Dispatch accepted, as the backup carries it apart from
-                // the record held, which may be one whose `app.put` was refused or never
-                // answered: repair of the accepted one waits for newer local intent to
-                // settle, and never overwrites a later Homeserver copy (Dispatch spec 4.2).
-                // The record held goes to the Dispatch again
-                // only with the next change the protocol makes (`own_record.rs`).
-                accepted: backup.accepted.clone(),
-                alarm: None,
-                pause: None,
-                restore: Some(RestoreState {
-                    n_floor: position.n_floor,
-                    key_checked: false,
-                    key_open: true,
-                    key_current: false,
-                }),
-                base_unread: None,
-                cert_refused: newer.cert_refused.clone(),
-                unread_entry: None,
-                // Checked at the first page after the restore, against the backup's
-                // committed position (Dispatch spec 12.4 "The held cursor").
-                restore_cursor: Some(held_cursor::RestoreCursor {
-                    generation: backup.cursor.generation,
-                    seq: backup.cursor.seq,
-                    restored_at_ms: env.clock.now_ms(),
-                    verdict: None,
-                }),
-                restore_page_owed: true,
-                leave: None,
-                service_time: None,
-                health,
-                display_read: if health.display_id.is_some() {
-                    display::load(&old, &meta, health.display_id).await?
-                } else {
-                    None
-                },
-                gone: None,
-                next_duty: FIRST_DUTY,
-                duty_epoch: state::DutyEpoch::random()?,
-                erasing: None,
-            });
+            ))
+            .await?;
             let mut owed = Owed::new(backup, carried, &protocols)?;
-            // A restore in place keeps the store's holds beside the backup's: a hold the host
-            // set after the backup still holds (`App::hold_queued`).
-            let old_holds: Vec<String> = old
-                .scan_raw(send::HOLD_PREFIX)
-                .await?
-                .into_iter()
-                .map(|(rest, _)| rest)
-                .collect();
-            // What the store restored in place holds of its messages, which stays as it is:
-            // the restore decides on each message from it (Dispatch spec 12.4). A fresh
-            // restore holds nothing of any, and holds every delivery it puts back.
-            let live_outbox = if in_place {
-                send::LiveOutbox::read(&old, &meta, &own.cert).await?
-            } else {
-                send::LiveOutbox::default()
-            };
-            // The wipe leaves what the device keeps of the histories, but none that doesn't read.
-            let unread_history = if in_place {
-                history::unreadable_rows(&old).await?
-            } else {
-                Vec::new()
-            };
-            // The store's message holds, kept apart by kind for the deliveries the restored
-            // outbox owes.
-            let store_held: BTreeSet<String> = if in_place {
-                send::held_messages_of(&old, env.clock.now_ms())
-                    .await?
-                    .into_iter()
-                    .map(|(msg_id, _)| msg_id)
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
-            let store_restore_held: BTreeSet<String> = if in_place {
-                send::restore_held_messages_of(&old, env.clock.now_ms())
-                    .await?
-                    .into_iter()
-                    .map(|(msg_id, _)| msg_id)
-                    .collect()
-            } else {
-                BTreeSet::new()
-            };
-            // No local ID is given out twice: past the backup's counter, the counter of the
-            // store restored in place, every ID a carried duty event names, and every entry
-            // the backup brings back.
-            let old_next = Self::stored_next_of(&old).await?;
-            let duties_past = backup
-                .duties
-                .iter()
-                .filter_map(|kept| kept.duty.stored_id())
-                .map(|id| id.saturating_add(1))
-                .max()
-                .unwrap_or(0);
-            let next_stored_id = state
-                .next_stored_id
-                .max(backup.stored_next)
-                .max(old_next)
-                .max(owed.carried.stored_past)
-                .max(duties_past);
-            state.duty_epoch = owed.carried.epoch.unwrap_or(state.duty_epoch);
-            state.next_duty = owed.carried.next_duty.max(FIRST_DUTY);
-            state.next_stored_id = next_stored_id;
+            let store =
+                StoreKeeps::read(&old, in_place, &meta, &own.cert, env.clock.as_ref()).await?;
+            set_next_ids(&mut state, &old, backup, &owed.carried).await?;
             let mut client = Self::client_for(&env, &meta, &backup.keys, &own.cert)?;
             client.follow_own_reads(meta.generation, state.health.notice, None);
             display::restore(&client, &state)?;
@@ -1027,7 +894,7 @@ impl App {
                 if !in_place {
                     tx.delete_prefixes(&kept)?;
                 }
-                for key in &unread_history {
+                for key in &store.unread_history {
                     tx.delete(key)?;
                 }
                 // The certificate refused goes with its carried duty event, so a read that
@@ -1143,13 +1010,14 @@ impl App {
                 app.reinstall_outbox(
                     backup,
                     &told,
-                    &live_outbox,
-                    &store_held,
-                    &store_restore_held,
+                    &store.outbox,
+                    &store.held_messages,
+                    &store.restore_held_messages,
                     &mut tx,
                 )?;
                 // One the backup holds too is put back with its outbox.
-                for rest in old_holds
+                for rest in store
+                    .held_counterparties
                     .iter()
                     .filter(|rest| !backup.held_counterparties.contains(rest))
                 {
@@ -2502,4 +2370,233 @@ fn entries(backup: &AppBackup) -> Result<Entries, AppError> {
         parked,
         processed,
     })
+}
+
+/// What the steps before decided of the restored app's state ([`restored_state`]).
+struct StateParts {
+    naming_part: KeyBundle,
+    position: Position,
+    /// The store's own record, when it is the later one.
+    record: Option<SignedDoc>,
+    cert_refused: Option<String>,
+    deletions: deletion::Observations,
+    receipts: deletion::Receipts,
+    put_backs: put_back::Holds,
+    seen: BTreeSet<u64>,
+    parked: BTreeMap<u64, ParkedEntry>,
+    health: health::ServiceHealth,
+}
+
+/// The restored app's state, in reconcile mode (Dispatch spec 12.4 step 2) and with a receive
+/// key of its own still to register. The counters of local IDs and duty events are set after
+/// ([`set_next_ids`]).
+async fn restored_state(
+    backup: &AppBackup,
+    old: &Reader,
+    clock: &dyn Clock,
+    own: &OwnParts,
+    parts: StateParts,
+) -> Result<Box<AppState>, AppError> {
+    Ok(Box::new(AppState {
+        meta: backup.meta.clone(),
+        keys: backup.keys.clone(),
+        cert: own.cert.clone(),
+        renewal: None,
+        record: parts.record.unwrap_or_else(|| backup.record.clone()),
+        naming: backup.naming.clone(),
+        naming_part: parts.naming_part,
+        scope_keys: ScopeKeys {
+            keys: backup.scope_keys.clone(),
+        },
+        // A full-bundle request the backup holds may have been answered and its
+        // parts read and dropped since, by the device it came from, leaving the
+        // feed only stubs: the restore drops it, so the first read fetches and asks
+        // once if a key is still missing. A repeated request keeps the service's
+        // first time while it is pending, so a restore adds one request at most
+        // (Dispatch wire 7.4.11).
+        bundle: BundleState {
+            full_requested_ms: None,
+            ..backup.bundle.clone()
+        },
+        own_doc: own.own_doc.clone(),
+        receive_keys: parts.position.receive_keys,
+        known_kids: parts.position.known_kids,
+        registrations: BTreeMap::new(),
+        rotation: backup.rotation,
+        device: backup.device,
+        cursor: parts.position.cursor,
+        chain: Some(parts.position.chain),
+        held: backup.waiting.held.iter().copied().collect(),
+        deletions: parts.deletions,
+        deletion_receipts: parts.receipts,
+        open_indexes: history::OpenIndexes::default(),
+        withheld_indexes: history::WithheldIndexes::default(),
+        compared_copies: history::ComparedCopies::default(),
+        stubs: parts.position.stubs,
+        put_backs: parts.put_backs,
+        retries: backup.waiting.feed_retries.iter().copied().collect(),
+        stored_retries: backup.waiting.retries.iter().copied().collect(),
+        next_stored_id: next_stored_id(None, &parts.parked),
+        parked_round: backup.waiting.round,
+        seen: parts.seen,
+        asked: backup
+            .beyond_cursor
+            .iter()
+            .flat_map(|layer| layer.missed.iter().copied())
+            .collect(),
+        parked: parts.parked,
+        departed: parts.position.departed,
+        join: JoinStep::Done,
+        pending_effect: None,
+        pending_record: None,
+        pending_publish: None,
+        // The newest record the Dispatch accepted, as the backup carries it apart from
+        // the record held, which may be one whose `app.put` was refused or never
+        // answered: repair of the accepted one waits for newer local intent to
+        // settle, and never overwrites a later Homeserver copy (Dispatch spec 4.2).
+        // The record held goes to the Dispatch again
+        // only with the next change the protocol makes (`own_record.rs`).
+        accepted: backup.accepted.clone(),
+        alarm: None,
+        pause: None,
+        restore: Some(RestoreState {
+            n_floor: parts.position.n_floor,
+            key_checked: false,
+            key_open: true,
+            key_current: false,
+        }),
+        base_unread: None,
+        cert_refused: parts.cert_refused,
+        unread_entry: None,
+        // Checked at the first page after the restore, against the backup's
+        // committed position (Dispatch spec 12.4 "The held cursor").
+        restore_cursor: Some(held_cursor::RestoreCursor {
+            generation: backup.cursor.generation,
+            seq: backup.cursor.seq,
+            restored_at_ms: clock.now_ms(),
+            verdict: None,
+        }),
+        restore_page_owed: true,
+        leave: None,
+        service_time: None,
+        health: parts.health,
+        display_read: if parts.health.display_id.is_some() {
+            display::load(old, &backup.meta, parts.health.display_id).await?
+        } else {
+            None
+        },
+        gone: None,
+        next_duty: FIRST_DUTY,
+        duty_epoch: state::DutyEpoch::random()?,
+        erasing: None,
+    }))
+}
+
+/// What the store restored in place keeps, or adds to the backup's, of the counterparties and
+/// messages held, the outbox and the histories ([`StoreKeeps::read`]).
+struct StoreKeeps {
+    /// The counterparties the host holds, by their stored keys.
+    held_counterparties: Vec<String>,
+    outbox: send::LiveOutbox,
+    /// The stored keys of what is kept of the histories and doesn't read, which the restore
+    /// deletes.
+    unread_history: Vec<String>,
+    /// The messages a protocol holds.
+    held_messages: BTreeSet<String>,
+    /// The messages an earlier restore holds.
+    restore_held_messages: BTreeSet<String>,
+}
+
+impl StoreKeeps {
+    /// Read it before the restore's commit replaces the store (Dispatch spec 11, 12.4 "The
+    /// outbox").
+    async fn read(
+        old: &Reader,
+        in_place: bool,
+        meta: &Meta,
+        cert: &AppCert,
+        clock: &dyn Clock,
+    ) -> Result<Self, AppError> {
+        // A restore in place keeps the store's holds beside the backup's: a hold the host
+        // set after the backup still holds (`App::hold_queued`).
+        let held_counterparties = old
+            .scan_raw(send::HOLD_PREFIX)
+            .await?
+            .into_iter()
+            .map(|(rest, _)| rest)
+            .collect();
+        // What the store restored in place holds of its messages, which stays as it is:
+        // the restore decides on each message from it (Dispatch spec 12.4). A fresh
+        // restore holds nothing of any, and holds every delivery it puts back.
+        let outbox = if in_place {
+            send::LiveOutbox::read(old, meta, cert).await?
+        } else {
+            send::LiveOutbox::default()
+        };
+        // The wipe leaves what the device keeps of the histories, but none that doesn't read.
+        let unread_history = if in_place {
+            history::unreadable_rows(old).await?
+        } else {
+            Vec::new()
+        };
+        // The store's message holds, kept apart by kind for the deliveries the restored
+        // outbox owes.
+        let held_messages = if in_place {
+            send::held_messages_of(old, clock.now_ms())
+                .await?
+                .into_iter()
+                .map(|(msg_id, _)| msg_id)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        let restore_held_messages = if in_place {
+            send::restore_held_messages_of(old, clock.now_ms())
+                .await?
+                .into_iter()
+                .map(|(msg_id, _)| msg_id)
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        Ok(Self {
+            held_counterparties,
+            outbox,
+            unread_history,
+            held_messages,
+            restore_held_messages,
+        })
+    }
+}
+
+/// Set the IDs the restored app gives out next, so that none is given twice: the local IDs of
+/// the entries it stores, and the IDs and epoch of its duty events, which go on in place
+/// (Dispatch spec 12.4).
+async fn set_next_ids(
+    state: &mut AppState,
+    old: &Reader,
+    backup: &AppBackup,
+    carried: &Carried,
+) -> Result<(), AppError> {
+    // No local ID is given out twice: past the backup's counter, the counter of the
+    // store restored in place, every ID a carried duty event names, and every entry
+    // the backup brings back.
+    let old_next = App::stored_next_of(old).await?;
+    let duties_past = backup
+        .duties
+        .iter()
+        .filter_map(|kept| kept.duty.stored_id())
+        .map(|id| id.saturating_add(1))
+        .max()
+        .unwrap_or(0);
+    let next_stored_id = state
+        .next_stored_id
+        .max(backup.stored_next)
+        .max(old_next)
+        .max(carried.stored_past)
+        .max(duties_past);
+    state.duty_epoch = carried.epoch.unwrap_or(state.duty_epoch);
+    state.next_duty = carried.next_duty.max(FIRST_DUTY);
+    state.next_stored_id = next_stored_id;
+    Ok(())
 }
