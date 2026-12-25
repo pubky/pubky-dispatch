@@ -30,21 +30,49 @@ async fn move_beside(s: &Setup, phone: &mut App, tablet: &mut App, at: usize, he
     }
 }
 
+/// What is left of an index when a run begins that has to list its files again.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Left {
+    /// The pages on the device. There is no history record, and no root in the folder.
+    OnTheDevice,
+    /// Nothing. The history record names a root that is gone, and the app stopped before it wrote
+    /// the file it noted.
+    Nothing,
+}
+
+async fn begin_with(s: &Setup, phone: &mut App, left: Left) {
+    let mut run = HistoryRun::moving(finished_since(s, phone, 0).await);
+    if left == Left::Nothing {
+        let stops = Failing::after(&s.w.homeserver, 0);
+        finish_at(&stops, phone, &mut run).await;
+        assert_eq!(phone.reader().scan_raw("histn").await.unwrap().len(), 1);
+        name_root(phone, [9; 32]).await;
+        return;
+    }
+    let file = put_file(s, phone, &[("a", &["1"])]);
+    let root = put_index(s, phone, &[file]);
+    // The listing, the root and the page.
+    for _ in 0..3 {
+        let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+        let answer = task.run(s.w.homeserver.as_ref()).await;
+        phone.finish_history_task(&mut run, answer).await.unwrap();
+    }
+    assert_eq!(kept(phone).await.1.len(), 1);
+    spoil(s, StoredKind::Root, &root, None);
+}
+
 /// Another app names an index at any point of a run that lists a lost part again. The run goes on
 /// from that index: it ends, and each record is found where it is.
-async fn goes_by_the_index_named_meanwhile(
-    lose: fn(&Setup, &App) -> Option<[u8; 32]>,
-    hears: bool,
-) {
+async fn goes_by_the_index_named_meanwhile(left: Left) {
     let mut at = 0;
     loop {
         let (s, mut phone) = Box::pin(with_finished_records()).await;
-        if let Some(root) = lose(&s, &phone) {
-            name_root(&mut phone, root).await;
-        }
+        Box::pin(begin_with(&s, &mut phone, left)).await;
         let mut tablet = joined(&s, "tablet").await;
         tablet.list_collection(&items()).await.unwrap();
         tablet.receive(None).await.unwrap();
+        // Without a history record the app reads that one itself before it names the first.
+        let hears = left == Left::Nothing;
         let went_on = Box::pin(move_beside(&s, &mut phone, &mut tablet, at, hears)).await;
         found_in_files(&s, "during").await;
         for app in [&mut phone, &mut tablet] {
@@ -58,40 +86,17 @@ async fn goes_by_the_index_named_meanwhile(
         }
         at += 1;
     }
-    assert!(at > 5, "{at}");
+    assert!(at > 4, "{at}");
 }
 
-/// There is no history record yet, and a root in the folder whose page is gone.
 #[tokio::test]
-async fn test_history_first_move_goes_by_an_index_named_meanwhile() {
-    fn lose(s: &Setup, app: &App) -> Option<[u8; 32]> {
-        let file = put_file(s, app, &[("a", &["1"])]);
-        put_index(s, app, &[file]);
-        spoil_all(s, StoredKind::Page);
-        None
-    }
-    Box::pin(goes_by_the_index_named_meanwhile(lose, false)).await;
+async fn test_history_first_join_goes_by_an_index_named_meanwhile() {
+    Box::pin(goes_by_the_index_named_meanwhile(Left::OnTheDevice)).await;
 }
 
-/// Nothing is left of the index that the history record names.
 #[tokio::test]
 async fn test_history_begun_anew_goes_by_an_index_named_meanwhile() {
-    fn lose(s: &Setup, app: &App) -> Option<[u8; 32]> {
-        let file = put_file(s, app, &[("a", &["1"])]);
-        let root = put_index(s, app, &[file]);
-        for kind in [StoredKind::Root, StoredKind::Page, StoredKind::File] {
-            spoil_all(s, kind);
-        }
-        Some(root)
-    }
-    Box::pin(goes_by_the_index_named_meanwhile(lose, true)).await;
-}
-
-/// The Homeserver has no file of `kind` any more.
-fn spoil_all(s: &Setup, kind: StoredKind) {
-    for path in paths(s, kind) {
-        s.w.homeserver.remove(s.w.alice.public(), &path);
-    }
+    Box::pin(goes_by_the_index_named_meanwhile(Left::Nothing)).await;
 }
 
 /// The file an app wrote before it stopped is listed next, also where the listing of the folder
