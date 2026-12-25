@@ -43,6 +43,7 @@ pub(super) mod previous;
 
 use std::collections::BTreeSet;
 
+pub(crate) use collection::CollectionPolicies;
 pub use collection::{Collection, PolicyFamily, RecordTarget};
 pub use inventory::CurrentCollection;
 
@@ -111,11 +112,11 @@ fn listc_key(id: &[u8; 32]) -> String {
 
 /// `list_due`: the listings of collections the app owes, one per protocol named: of that
 /// protocol's readable collections, owed by the feed item at (generation, `seq`), or, for
-/// `None`, outside the feed (a join, a restore, a certificate taken). One owed outside the
-/// feed is made before a read hands anything; one a feed item owes is made once its
-/// protocol is told through everything before that item, and that protocol is told
-/// nothing after the item meanwhile (`order` module). Each protocol once: the earliest
-/// position stands, and outside the feed comes before any.
+/// `None`, outside the feed (a join, a restore, a certificate taken, a load that finds new
+/// collections). One owed outside the feed is made before a read hands anything; one a feed
+/// item owes is made once its protocol is told through everything before that item, and that
+/// protocol is told nothing after the item meanwhile (`order` module). Each protocol once:
+/// the earliest position stands, and outside the feed comes before any.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ListDue {
     pub(crate) to: Vec<(String, Option<(u64, u64)>)>,
@@ -152,6 +153,18 @@ impl ListDue {
             .find(|(owed, _)| owed == name)
             .map(|(_, at)| *at)
     }
+
+    /// Owe protocol `name` a listing at the feed item `place`, or outside the feed for `None`.
+    /// One owed outside the feed already stands, and so does one from an item before `place`.
+    pub(crate) fn owe(&mut self, name: String, place: Option<(u64, u64)>) {
+        match (self.at(&name), place) {
+            (Some(None), _) | (Some(Some(_)), Some(_)) => {}
+            _ => {
+                self.to.retain(|(named, _)| *named != name);
+                self.to.push((name, place));
+            }
+        }
+    }
 }
 
 /// The listings owed as `tx` leaves them, or as the store holds them.
@@ -181,7 +194,7 @@ pub(crate) fn owe_listing(tx: &mut Tx, names: &[String]) -> Result<(), AppError>
 /// [`owe_listing`] of every collection of `protocols`, as an app new to all of them does.
 pub(crate) fn owe_first_listing(tx: &mut Tx, protocols: &ProtocolSet) -> Result<(), AppError> {
     owe_listing(tx, &protocols.names())?;
-    tx.put(key::COLLECTIONS, &protocols.collection_names())
+    tx.put(key::COLLECTIONS, &protocols.collection_policies()?)
 }
 
 /// Keep the listings owed as `due` names them, in `tx`, each from its beginning
@@ -337,24 +350,15 @@ fn listing_scope(
     }) {
         return Ok(*id);
     }
-    let mut policies = Vec::new();
-    for member in members
+    let policies = members
         .iter()
         .filter(|member| member.name == collection.name)
-    {
-        let kind = match member.family {
-            PolicyFamily::Fixed => 0,
-            PolicyFamily::SubScopes => 1,
-            PolicyFamily::PermanentGenerations => 2,
-        };
-        policies.push((kind, member.policy.hash()?));
-    }
-    policies.sort_unstable();
-    policies.dedup();
+        .map(Collection::policies)
+        .collect::<Result<BTreeSet<_>, _>>()?;
     let mut bytes = id.to_vec();
-    for (kind, policy) in policies {
-        bytes.push(kind);
-        bytes.extend_from_slice(&policy);
+    for policies in policies {
+        bytes.push(policies.family as u8);
+        bytes.extend_from_slice(&policies.policy);
     }
     Ok(pubky_dispatch_core::enc::hash(&bytes))
 }
@@ -2952,10 +2956,11 @@ impl App {
     }
 
     /// Whether a listing of the collections is owed (`list_due`): from joining or a restore,
-    /// a certificate taken that reads a collection the one before didn't, a `missed` item, a
-    /// gap in the chain before a checkpoint, or an `upload` transition past
-    /// [`super::MAX_RECORD_MARKS`], until a listing has run (Dispatch spec 8.2, 8.3, 12.1
-    /// step 3). While it is true, the app's copy of the shared
+    /// a certificate taken that reads a collection the one before didn't, a load whose
+    /// protocols register a collection, or policies of one, that they didn't before, a
+    /// `missed` item, a gap in the chain before a checkpoint, or an `upload` transition past
+    /// [`super::MAX_RECORD_MARKS`], until a listing has run (Dispatch spec 8.2, 8.3, 10.3,
+    /// 12.1 step 3). While it is true, the app's copy of the shared
     /// records may lack records the Dispatch holds: a record's absence from the copy decides
     /// nothing. Read-only; the app makes the listing itself, at its next read.
     ///
@@ -3313,13 +3318,14 @@ impl App {
         Ok(true)
     }
 
-    /// Owe a listing to each protocol with a collection it didn't register when the app last ran,
-    /// as after an update of the app: the app passed that collection's writes in the feed as those
-    /// of one it doesn't know (Dispatch spec 10.3).
+    /// Owe a listing to each protocol with a collection, or policies of one, that it didn't
+    /// register when the app last ran, as after an update of the app: the app passed the writes
+    /// under them in the feed as those of a collection it doesn't know (Dispatch spec 10.3).
     pub(super) async fn owe_new_collections(&mut self) -> Result<(), AppError> {
         let reader = self.reader();
-        let before: BTreeSet<String> = reader.get(key::COLLECTIONS).await?.unwrap_or_default();
-        let registered = self.protocols.collection_names();
+        let before: BTreeSet<CollectionPolicies> =
+            reader.get(key::COLLECTIONS).await?.unwrap_or_default();
+        let registered = self.protocols.collection_policies()?;
         if registered == before {
             return Ok(());
         }
@@ -3327,15 +3333,13 @@ impl App {
         let mut due = list_due_in(&reader, &tx).await?;
         let new: BTreeSet<&str> = registered
             .difference(&before)
-            .filter_map(|collection| self.protocols.of_collection(collection))
+            .filter_map(|gained| self.protocols.of_collection(&gained.name))
             .map(|owner| owner.name.as_str())
             .collect();
-        for name in &new {
-            if due.at(name).is_none() {
-                due.to.push(((*name).to_owned(), None));
-            }
-        }
         if !new.is_empty() {
+            for name in new {
+                due.owe(name.to_owned(), None);
+            }
             put_list_due(&mut tx, &due)?;
         }
         tx.put(key::COLLECTIONS, &registered)?;
@@ -6548,8 +6552,10 @@ pub(crate) fn with_named(
     conditions
 }
 
-/// Remove the held records, their indexes and any unfinished listing (Dispatch spec 12.3).
+/// Remove the held records, their indexes, any unfinished listing and what the protocols
+/// registered (Dispatch spec 12.3).
 pub(super) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
+    tx.delete(key::COLLECTIONS)?;
     tx.delete(page_reader::READER_RENEWAL)?;
     inventory::clear_on_leave(tx)?;
     tx.delete_prefixes(&[
