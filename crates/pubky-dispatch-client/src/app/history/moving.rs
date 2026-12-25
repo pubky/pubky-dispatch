@@ -253,16 +253,7 @@ impl App {
         let roots = at.listed.get(&StoredKind::Root);
         if index.is_none() && at.lost.everything.is_none() && !roots.is_some_and(BTreeSet::is_empty)
         {
-            let step = self.join_indexes(place, at, true).await?;
-            // Nobody removes an index that was joined and not named. So the app first asks whether
-            // another one began the history by now.
-            if matches!(step, Step::Task(Work::Write(_)))
-                && !std::mem::replace(&mut at.asked_first, true)
-                && let Step::Again = self.read_record_again(place).await?
-            {
-                return Ok(Step::Again);
-            }
-            return Ok(step);
+            return self.join_indexes(place, at, true).await;
         }
         self.write_index(place, index, at).await
     }

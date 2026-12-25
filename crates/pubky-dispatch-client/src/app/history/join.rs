@@ -291,6 +291,15 @@ impl App {
             self.note_withheld(place, at.asked.as_ref(), None);
             return Ok(Step::Done);
         };
+        // Nobody removes an index that was joined and not named. So an app that moves records first
+        // asks whether another one began the history by now.
+        if moving
+            && over.is_none()
+            && !std::mem::replace(&mut at.asked_first, true)
+            && let Step::Again = self.read_record_again(place).await?
+        {
+            return Ok(Step::Again);
+        }
         Ok(Step::Task(Work::Write(new)))
     }
 
