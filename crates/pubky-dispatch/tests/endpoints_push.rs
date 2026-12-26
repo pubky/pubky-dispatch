@@ -183,24 +183,13 @@ fn set(relay: &str, handles: &[&str], key: [u8; 32]) -> Value {
 /// A start from the wallet that must succeed: its push key.
 async fn started(replay: &Replay, relay: &str, replaces: Option<[u8; 32]>) -> [u8; 32] {
     let answer = put(replay, "wallet", &start(relay, replaces)).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     key_of(&body(&answer)["push_key"])
-}
-
-async fn conn(replay: &Replay) -> sqlx::PgConnection {
-    sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn")
 }
 
 /// The wallet's registration as stored: relay, key ID, public key, handles.
 async fn stored(replay: &Replay) -> Option<(String, KeyId, [u8; 32], Vec<String>)> {
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     let row: Option<(String, String, Vec<u8>, Vec<String>)> = sqlx::query_as(
         "SELECT relay_url, push_key_id, push_public, handles FROM push_registrations \
          WHERE account_id = $1 AND app_id = $2",
@@ -223,7 +212,7 @@ async fn stored(replay: &Replay) -> Option<(String, KeyId, [u8; 32], Vec<String>
 
 /// The push keys owed deleting, by ID.
 async fn owed(replay: &Replay) -> Vec<String> {
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     let rows: Vec<String> = sqlx::query_scalar("SELECT key_id FROM erased_keys ORDER BY key_id")
         .fetch_all(&mut conn)
         .await
@@ -233,7 +222,7 @@ async fn owed(replay: &Replay) -> Vec<String> {
 }
 
 async fn registrations(replay: &Replay) -> i64 {
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM push_registrations")
         .fetch_one(&mut conn)
         .await
@@ -244,7 +233,7 @@ async fn registrations(replay: &Replay) -> i64 {
 
 /// Queue a webhook for the wallet's registration, as a `notify` entry would (wire 8.2).
 async fn queue_one(replay: &Replay) {
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "INSERT INTO push_deliveries (account_id, app_id, push_key_id, handle, entry_at_ms, \
          next_attempt_ms) SELECT account_id, app_id, push_key_id, 'handle', 0, 0 \
@@ -257,7 +246,7 @@ async fn queue_one(replay: &Replay) {
 }
 
 async fn deliveries(replay: &Replay) -> i64 {
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM push_deliveries")
         .fetch_one(&mut conn)
         .await
@@ -610,12 +599,7 @@ async fn test_push_delivery_that_ends_the_apps_currency_removes_it() {
             ms(&at()),
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert!(stored(&replay).await.is_none());
     assert!(!exists(&keys, &id).await);
     replay.db.drop_database().await.expect("drop");
@@ -659,12 +643,7 @@ async fn test_push_recovery_in_place_removes_every_registration() {
         .service
         .handle(signer_request("PUT", &path, delivery.to_json(), ms(&at())))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert_eq!(registrations(&replay).await, 0);
     assert_eq!(deliveries(&replay).await, 0);
     assert!(!exists(&keys, &id).await);
@@ -737,7 +716,7 @@ async fn test_push_minted_key_of_a_start_that_doesnt_commit_is_deleted() {
     let Some((replay, keys)) = pushing().await else {
         return;
     };
-    let mut conn = conn(&replay).await;
+    let mut conn = replay.fresh_connection().await;
     for statement in [
         "CREATE FUNCTION refuse_push() RETURNS trigger LANGUAGE plpgsql AS \
          $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
@@ -879,7 +858,7 @@ async fn test_push_replaced_key_of_a_start_dropped_during_its_commit_stays_owed(
     };
     let old = started(&replay, RELAY, None).await;
     let old_id = stored(&replay).await.expect("held").1;
-    let mut conn = conn(&replay).await;
+    let mut conn = replay.fresh_connection().await;
     for statement in [
         format!(
             "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS \
@@ -924,7 +903,7 @@ async fn test_push_replaced_key_of_a_start_dropped_during_its_commit_stays_owed(
             ms(&at()),
         ))
         .await;
-    assert_eq!(read.status, 200, "{}", String::from_utf8_lossy(&read.body));
+    assert_ok(&read);
     assert_eq!(replay.service.sweep_erased_keys().await, Some(Vec::new()));
     assert!(!exists(&keys, &old_id).await);
     assert!(exists(&keys, &new_id).await);
@@ -1024,12 +1003,7 @@ async fn test_push_account_moved_away_is_staged() {
             ms(&at()),
         ))
         .await;
-    assert_eq!(
-        delivered.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&delivered.body)
-    );
+    assert_ok(&delivered);
     let answer = put(&replay, "wallet", &start(RELAY, None)).await;
     assert_eq!(code(&answer), (503, json!("staged")));
     for minted in keys.minted() {

@@ -544,9 +544,7 @@ fn forged(at: &str) -> pubky_dispatch::http::DispatchRequest {
 }
 
 async fn stamped_time(replay: &Replay) -> i64 {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let at: i64 = sqlx::query_scalar("SELECT stamped_time_ms FROM accounts WHERE id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -652,9 +650,7 @@ async fn test_ops_revoked_expired_and_unpermitted_apps() {
     );
     assert!(head.is_some(), "the caller verified");
     // Revoked: 403 not_current.
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "INSERT INTO kept_app_ids (account_id, app_id, reason, at_ms) VALUES ($1, $2, 'revoked', 0)",
     )
@@ -868,9 +864,7 @@ async fn test_ops_refusal_after_writing_leaves_nothing_but_the_stamp() {
         return;
     };
     // The batch is chained, then keeping its claim entry fails.
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     for statement in [
         "CREATE FUNCTION refuse() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$ \
          LANGUAGE plpgsql",
@@ -1097,9 +1091,7 @@ async fn test_claims_deletion_waits_for_trusted_time() {
 
 /// How many claims alice's account holds.
 async fn claims_held(replay: &Replay) -> i64 {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let held = sqlx::query_scalar("SELECT count(*) FROM claims WHERE account_id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -1220,9 +1212,7 @@ async fn test_revoke_rules() {
 const DAY_MS: u64 = 86_400_000;
 
 async fn claim_count(replay: &Replay) -> i64 {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM claims WHERE account_id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -1428,9 +1418,7 @@ async fn test_claims_list_shows_what_single_reads_show_in_key_order() {
     write_listed(&replay).await;
     // Another account's claims at the same service.
     let bob = serve_bob(&replay).await;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let copied = sqlx::query(
         "INSERT INTO claims (account_id, claim_key, state, creator, tombstone, open_owners) \
          SELECT $2, decode(repeat('03', 32), 'hex'), state, creator, tombstone, open_owners \
@@ -1464,9 +1452,7 @@ async fn test_claims_list_shows_what_single_reads_show_in_key_order() {
 
 /// The newest `seq` of alice's chain.
 async fn last_seq(replay: &Replay) -> u64 {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let seq: i64 = sqlx::query_scalar("SELECT last_seq FROM accounts WHERE id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -1913,9 +1899,7 @@ async fn renew_wallet_open(replay: &Replay, expires_ms: u64, claims_read: bool) 
 async fn renew_wallet_with(replay: &Replay, expires_ms: u64, permissions: Vec<String>) {
     let (app_keys, old) = wallet_keys(replay).await;
     let previous = {
-        let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-            .await
-            .expect("conn");
+        let mut conn = replay.fresh_connection().await;
         let bytes: Vec<u8> = sqlx::query_scalar("SELECT identity_doc FROM accounts WHERE id = $1")
             .bind(alice_id())
             .fetch_one(&mut conn)
@@ -2188,9 +2172,7 @@ async fn test_claims_served_through_a_longer_renewal_past_the_earlier_expiry() {
 /// Batch `[id; 16]`'s proofs at alice's account: `None` with no batch record, `Some(false)`
 /// once its proofs are dropped.
 async fn proofs_kept(replay: &Replay, id: u8) -> Option<bool> {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let kept: Option<bool> = sqlx::query_scalar(
         "SELECT proofs IS NOT NULL FROM batches WHERE account_id = $1 AND batch_id = $2",
     )
@@ -2319,9 +2301,7 @@ async fn test_sweeps_drop_expired_and_used_up_invite_codes() {
     let (status, body) = post_app(&replay, "wallet", &ops, None, AT).await;
     assert_eq!(status, 200, "{body}");
     // Code 2 has had both its uses.
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query("UPDATE invite_codes SET uses = 2 WHERE account_id = $1 AND code_hash = $2")
         .bind(alice_id())
         .bind([2u8; 32].as_slice())
@@ -2335,9 +2315,7 @@ async fn test_sweeps_drop_expired_and_used_up_invite_codes() {
 }
 
 async fn swept_at(replay: &Replay) -> Option<i64> {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let at: Option<i64> = sqlx::query_scalar("SELECT swept_at_ms FROM accounts WHERE id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -2359,9 +2337,7 @@ async fn test_sweeps_cut_short_leave_the_state_as_it_was() {
     let ops = wallet_batch(55, 1, vec![keep_peer(bob()), invite(1, ms(AT) + DAY_MS, 1)]);
     let (status, body) = post_app(&replay, "wallet", &ops, None, AT).await;
     assert_eq!(status, 200, "{body}");
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     for statement in [
         "CREATE FUNCTION refuse_proofs() RETURNS trigger LANGUAGE plpgsql AS \
          $$ BEGIN RAISE EXCEPTION 'refused'; END $$",
@@ -2405,9 +2381,7 @@ async fn test_sweeps_mark_ahead_of_the_time_base_doesnt_pause_them() {
     assert_eq!(status, 200, "{body}");
     let late = after(30 * DAY_MS);
     let ahead = i64::try_from(ms(&late) + DAY_MS).expect("ms");
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query("UPDATE accounts SET swept_at_ms = $2 WHERE id = $1")
         .bind(alice_id())
         .bind(ahead)
@@ -2504,9 +2478,7 @@ async fn test_claims_compacted_or_deleted_entries_lose_their_documents() {
 
 /// The `seq`s of the chain items whose kept document concerns app `app`.
 async fn app_documents(replay: &Replay, app: &[u8; 16]) -> Vec<i64> {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let seqs = sqlx::query_scalar(
         "SELECT seq FROM chain_items WHERE account_id = $1 AND doc_app = $2 \
          AND item_bytes IS NOT NULL ORDER BY seq",
@@ -2586,10 +2558,7 @@ fn shown_as(items: &[Value], seq: u64) -> Value {
 
 /// How many `claim_entries` rows the account keeps.
 async fn claim_entry_rows(replay: &Replay) -> i64 {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let rows = sqlx::query_scalar("SELECT count(*) FROM claim_entries WHERE account_id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -2710,12 +2679,7 @@ async fn test_claims_read_after_same_seq_replacement_is_temporary_failure() {
             ms(AT),
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let (recovered_tip, recovered_last_seq) = chain_position(&replay).await;
     assert_eq!(previous.generation(), 1);
     assert_eq!(
@@ -2842,12 +2806,7 @@ async fn test_claims_read_after_reenrollment_same_seq_is_temporary_failure() {
         .service
         .handle(erasure_of(&replay, &id, Some(&identity_hash), erased_at).await)
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let enrolled_at = erased_at + 1_000;
     replay.clock.set_wall_ms(enrolled_at);
     let enrollment = alice_enrollment_body(
@@ -2867,12 +2826,7 @@ async fn test_claims_read_after_reenrollment_same_seq_is_temporary_failure() {
             enrolled_at,
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let recreated = creation_time(&replay, &id).await.expect("new account");
     assert!(recreated > original_created, "a new account lifetime");
     let later = pubky_dispatch_core::time::rfc3339(enrolled_at);
@@ -3202,9 +3156,7 @@ async fn test_sweeps_mark_the_minute_before_answering() {
 
 /// The wallet's receive key rows by `n`, each with whether it still holds its record.
 async fn wallet_key_rows(replay: &Replay, wallet: &[u8; 16]) -> Vec<(i64, bool)> {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query_as(
         "SELECT n, record IS NOT NULL FROM receive_keys \
          WHERE account_id = $1 AND app_id = $2 ORDER BY n",
@@ -3316,9 +3268,7 @@ async fn test_ops_dropping_a_retired_record_reads_no_kid_history() {
     };
     let (_, cert) = wallet_keys(&replay).await;
     let wallet = cert.app_id();
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     // Five retired records beside the current one: six live rows.
     let history = |from: i64, to: i64, record: Option<&'static [u8]>| {
         sqlx::query(
@@ -3390,9 +3340,7 @@ async fn test_ops_a_purge_reads_no_kid_history() {
         return;
     };
     let gone = vec![5u8; 16];
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "INSERT INTO kept_app_ids (account_id, app_id, reason, at_ms) \
          VALUES ($1, $2, 'revoked', 1)",
@@ -3873,9 +3821,7 @@ async fn test_ops_sequence_queries_read_a_page_not_the_sequence() {
     };
     let (_, cert) = wallet_keys(&replay).await;
     let wallet = cert.app_id();
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     fill_uploads(&mut conn, 5_000, &wallet).await;
     fill_sequence(&mut conn, 1, 1_000, 20_000, &wallet).await;
     // The last seq of generation 1 is 2 * 20,999 + 1.

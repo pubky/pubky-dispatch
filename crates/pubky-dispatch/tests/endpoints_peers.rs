@@ -75,12 +75,7 @@ async fn test_peers_vectors_at_bobs_dispatch() {
         ms(at),
     );
     let answer = replay.service.handle(first).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert_eq!(body(&answer), json!({ "known_version": 3, "version": 3 }));
     // The same body again: a no-op, byte for byte.
     let expected = named(
@@ -294,9 +289,7 @@ async fn test_peers_removal_lost_to_a_restore_is_behind_the_mark() {
         body(&from_shop(&replay, &bob_v1, &at).await),
         json!({ "known_version": 1, "version": 1 })
     );
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let held: String = sqlx::query_scalar("SELECT to_jsonb(p)::text FROM peer_copies p")
         .fetch_one(&mut conn)
         .await
@@ -356,9 +349,7 @@ async fn test_peers_removal_lost_to_a_restore_is_behind_the_mark() {
 }
 
 async fn held_copies(replay: &Replay) -> Vec<Vec<u8>> {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query_scalar("SELECT identity FROM peer_copies ORDER BY identity")
         .fetch_all(&mut conn)
         .await
@@ -496,9 +487,7 @@ async fn test_peers_certificates_invite_codes_and_removed_apps() {
 }
 
 async fn insert_invite(replay: &Replay, account: &str, code: &str, expires_at_ms: u64) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "INSERT INTO invite_codes (account_id, code_hash, max_uses, uses, writer, \
          expires_at_ms) VALUES ($1, $2, 1, 0, $3, $4)",
@@ -773,12 +762,7 @@ async fn serving_without_a_chain(replay: &Replay) -> (String, IdentityDoc, Strin
         .service
         .handle(signer_request("POST", "/v1/enroll", body, ms(&at)))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let mark = mark_now(replay, &id).await;
     assert_eq!((mark.generation, mark.seq, mark.state_version), (0, 0, 0));
     (id, doc, at)
@@ -793,9 +777,7 @@ async fn mark_now(replay: &Replay, id: &str) -> pubky_dispatch::marks::AccountMa
 
 /// alice's last given-out `seq`.
 async fn last_seq(replay: &Replay, id: &str) -> i64 {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let seq = sqlx::query_scalar("SELECT last_seq FROM accounts WHERE id = $1")
         .bind(id)
         .fetch_one(&mut conn)
@@ -823,12 +805,7 @@ async fn test_peers_copy_at_a_serving_account_without_a_chain_lost_to_a_restore_
     let (id, own, at) = serving_without_a_chain(&replay).await;
     save_image(&replay, &id, "before_copy").await;
     let answer = from_shop(&replay, &doc("bob identity.json"), &at).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let mark = mark_now(&replay, &id).await;
     let count = state_version_of(&replay, &id).await;
     assert!(count > 0);

@@ -100,12 +100,7 @@ async fn test_leave_records_the_departure_and_answers_its_proof() {
     assert_eq!(wallet_status(&replay, at).await["departed_at"], Value::Null);
     refuse_service_items(&replay, false).await;
     let answer = leave(&replay, "wallet", "wallet", Vec::new(), at).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let identity = hex32(&alice(&vectors("keys.json"))["public_hex"]);
     let answered = body(&answer);
     let proofs = answered["proofs"].as_array().expect("proofs");
@@ -156,12 +151,7 @@ async fn test_leave_again_is_refused_as_not_current() {
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let first = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        first.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&first.body)
-    );
+    assert_ok(&first);
     let again = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
     assert_eq!(code(&again), (403, json!("not_current")));
     // The signer's next answer carries the head: still the leave's, at `seq` 10.
@@ -233,12 +223,7 @@ async fn test_leave_rotation_is_done_once_removed_above_its_epoch() {
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let answer = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let wallet = app_id_decode(&app_id("wallet")).expect("app id");
     let keys = vectors("keys.json");
     let key = IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
@@ -270,12 +255,7 @@ async fn test_leave_rotation_is_done_once_removed_above_its_epoch() {
         .service
         .handle(signer_request("PUT", &path, delivery.to_json(), ms(&at)))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert_eq!(
         wallet_status(&replay, &at).await["awaiting_rotation"],
         false

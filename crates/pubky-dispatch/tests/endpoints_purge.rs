@@ -27,7 +27,6 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
-use sqlx::Connection;
 use support::{body as json_of, *};
 
 fn revoke_time() -> u64 {
@@ -81,12 +80,7 @@ async fn store_wallet_part(replay: &Replay, at_ms: u64) {
             at_ms,
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 async fn revoke(replay: &Replay, name: &str, at_ms: u64) -> DispatchResponse {
@@ -131,12 +125,7 @@ async fn test_purge_at_the_delivery_that_drops_a_revoked_app() {
         at,
     )
     .await;
-    assert_eq!(
-        failed.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&failed.body)
-    );
+    assert_ok(&failed);
     assert_eq!(revoke(&replay, "wallet", at).await.status, 200);
     // Revoked, and listed: nothing goes.
     assert_eq!(holdings(&replay, &wallet).await, [1, 1, 1, 1]);
@@ -149,9 +138,7 @@ async fn test_purge_at_the_delivery_that_drops_a_revoked_app() {
     let kept = rows_naming(&replay, "kept_app_ids", "app_id", &wallet).await;
     assert_eq!((records, claims, kept), (1, 1, 1));
     let chain_items = {
-        let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-            .await
-            .expect("conn");
+        let mut conn = replay.fresh_connection().await;
         let count: i64 =
             sqlx::query_scalar("SELECT count(*) FROM chain_items WHERE account_id = $1")
                 .bind(alice_id())
@@ -199,9 +186,7 @@ async fn test_purge_at_the_delivery_that_drops_a_revoked_app() {
         ),
         (records, claims, kept)
     );
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let after: i64 = sqlx::query_scalar("SELECT count(*) FROM chain_items WHERE account_id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -311,12 +296,7 @@ async fn test_purge_waits_for_the_apps_last_open_attempt() {
         at,
     )
     .await;
-    assert_eq!(
-        unknown.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&unknown.body)
-    );
+    assert_ok(&unknown);
     let held = app_status(&replay, "wallet", at).await;
     assert_eq!(held["open_attempts"][0]["outcome"], "unknown");
     assert!(!held["record_cert"].is_null());
@@ -329,7 +309,7 @@ async fn test_purge_waits_for_the_apps_last_open_attempt() {
         at,
     )
     .await;
-    assert_eq!(done.status, 200, "{}", String::from_utf8_lossy(&done.body));
+    assert_ok(&done);
     assert_eq!(holdings(&replay, &wallet).await, [0, 0, 0, 0]);
     let purged = app_status(&replay, "wallet", at).await;
     assert_eq!(
@@ -370,7 +350,7 @@ async fn test_purge_waits_for_a_departures_rotation() {
             at,
         ))
         .await;
-    assert_eq!(left.status, 200, "{}", String::from_utf8_lossy(&left.body));
+    assert_ok(&left);
     // Dropped from apps at a higher data epoch, in neither list: no rotation, so it stays.
     let v3 = alice_version_3();
     let epoch =
@@ -472,9 +452,7 @@ async fn test_purge_deletes_the_documents_of_its_record_and_parts() {
     assert_eq!(failed.status, 200);
     assert_eq!(revoke(&replay, "wallet", at).await.status, 200);
     let removing = wallet_removed(&replay, at).await;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let mut seqs: Vec<i64> = sqlx::query_scalar(
         "SELECT seq FROM chain_items WHERE account_id = $1 AND doc_app = $2 \
          AND item_bytes IS NOT NULL",
@@ -662,24 +640,14 @@ async fn test_purge_envelope_to_a_purged_apps_kid_is_not_current() {
         at,
     )
     .await;
-    assert_eq!(
-        allowed.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&allowed.body)
-    );
+    assert_ok(&allowed);
     let peers = format!("/v1/{}/peers", alice_id());
     let body = serde_json::to_vec(&doc("bob identity.json")).expect("body");
     let answer = replay
         .service
         .handle(other_request("shop", ORIGIN, "PUT", &peers, body, None, at))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let failed = app_batch(
         &replay,
         "wallet",
@@ -705,9 +673,7 @@ async fn test_purge_envelope_to_a_purged_apps_kid_is_not_current() {
     .try_into()
     .expect("32");
     let envelope = seal(&alice_key, &[Recipient::new(public)], &[1; 100], false).expect("seal");
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let version: i64 = sqlx::query_scalar("SELECT apps_version FROM accounts WHERE id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
