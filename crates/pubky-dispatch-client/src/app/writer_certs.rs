@@ -28,12 +28,14 @@
 
 use std::collections::BTreeMap;
 
+use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::enc::{b64, unb64_array};
-use pubky_dispatch_core::ops::SignedOp;
+use pubky_dispatch_core::ops::{SignedOp, Writer, check_permission};
 use pubky_dispatch_core::records::{AppCert, IdentityDoc, Standing};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
+use super::records::in_force;
 use super::state::Tx;
 use super::{App, AppError};
 
@@ -47,8 +49,8 @@ pub(crate) const REPLACED_CERT: &str = "cert/evidence";
 #[derive(Default)]
 pub(crate) struct WriterCertCache {
     by_hash: BTreeMap<[u8; 32], Option<AppCert>>,
-    replaced_loaded: bool,
-    replaced: Option<AppCert>,
+    /// The certificates held for each writer.
+    held: BTreeMap<[u8; 16], Vec<AppCert>>,
 }
 
 fn writer_key(app_id: &[u8; 16]) -> String {
@@ -107,29 +109,39 @@ impl App {
         certs
     }
 
-    /// A certificate of `writer` that verifies the entry `op` for this identity and writer,
-    /// the current ones first: a Dispatch that forged an entry in a writer's name gets
-    /// nothing uploaded for it.
+    /// A certificate of `writer` that verifies the entry `op` for this identity and writer: a
+    /// Dispatch that forged an entry in a writer's name gets nothing uploaded for it.
+    ///
+    /// A renewal keeps the app's keys, so several certificates can verify one entry. The one
+    /// taken was in force and held the permission when the service took the entry, at `proof`'s
+    /// time, as far as the app holds it (Dispatch wire 6.2 step 4); otherwise it is the first
+    /// one, the current ones before the others.
     pub(crate) async fn entry_writer_cert(
         &self,
         op: &SignedDoc,
+        proof: &SignedDoc,
         writer: &[u8; 16],
         cache: &mut WriterCertCache,
     ) -> Result<Option<AppCert>, AppError> {
         let identity = self.state.meta.identity;
-        let verifies = |cert: &AppCert| SignedOp::verify_with_cert(op, cert, &identity).is_ok();
-        if let Some(cert) = self
-            .current_writer_certs(writer)
-            .into_iter()
-            .find(|cert| verifies(cert))
-        {
-            return Ok(Some(cert));
-        }
-        Ok(self
-            .writer_certs_held_cached(writer, cache)
-            .await?
-            .into_iter()
-            .find(|cert| verifies(cert)))
+        let certs = self.writer_certs_held_cached(writer, cache).await?;
+        let verifies = |cert: &&AppCert| SignedOp::verify_with_cert(op, cert, &identity).is_ok();
+        let taken = SignedOp::peek(op)
+            .ok()
+            .zip(TransitionProof::peek(proof).ok());
+        let counts = |cert: &&AppCert| {
+            taken.as_ref().is_some_and(|(entry, proof)| {
+                let at = proof.envelope().server_time;
+                cert.issued_at() <= at
+                    && in_force(&self.state.own_doc, cert, Some(at))
+                    && check_permission(&entry.body().kind, Writer::App(cert)).is_ok()
+            })
+        };
+        Ok(certs
+            .iter()
+            .find(|cert| counts(cert) && verifies(cert))
+            .or_else(|| certs.iter().find(verifies))
+            .cloned())
     }
 
     /// Verify a certificate once per signed document hash in this evidence build.
@@ -163,27 +175,27 @@ impl App {
         writer: &[u8; 16],
         cache: &mut WriterCertCache,
     ) -> Result<Vec<AppCert>, AppError> {
-        let mut certs = self.current_writer_certs(writer);
-        if *writer == self.state.meta.app_id {
-            if !cache.replaced_loaded {
-                cache.replaced = match self.reader().get::<SignedDoc>(REPLACED_CERT).await? {
-                    Some(signed) => self.verify_writer_cert(&signed, cache),
-                    None => None,
-                };
-                cache.replaced_loaded = true;
-            }
-            certs.extend(cache.replaced.clone());
-            return Ok(certs);
+        if let Some(certs) = cache.held.get(writer) {
+            return Ok(certs.clone());
         }
-        for (_, signed) in self
-            .reader()
-            .scan::<SignedDoc>(&cert_prefix(writer))
-            .await?
-        {
-            if let Some(cert) = self.verify_writer_cert(&signed, cache) {
+        let mut certs = self.current_writer_certs(writer);
+        let mut stored = Vec::new();
+        if *writer == self.state.meta.app_id {
+            stored.extend(self.reader().get::<SignedDoc>(REPLACED_CERT).await?);
+        }
+        // Those of the writes and app records the app took, its own included.
+        let prefix = cert_prefix(writer);
+        for (_, signed) in self.reader().scan::<SignedDoc>(&prefix).await? {
+            stored.push(signed);
+        }
+        for signed in &stored {
+            if let Some(cert) = self.verify_writer_cert(signed, cache)
+                && !certs.contains(&cert)
+            {
                 certs.push(cert);
             }
         }
+        cache.held.insert(*writer, certs.clone());
         Ok(certs)
     }
 

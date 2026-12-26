@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use pubky_dispatch_core::claims::Basis;
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::labels;
@@ -478,6 +479,72 @@ async fn test_claim_evidence_retained_proof_survives_permission_reduction() {
     assert!(app.kept_proofs(None).await.unwrap().contains(&proof));
 }
 
+/// The certificates the kept entries of [`CLAIM`] come with, read by its key and, for the
+/// uploads, with everything else.
+async fn certs_of_entries(app: &App) -> Vec<SignedDoc> {
+    let by_key = app.kept_claim_ops(&CLAIM).await.unwrap();
+    assert_eq!(by_key, app.shared_evidence().await.unwrap().ops);
+    by_key.into_iter().map(|op| op.cert).collect()
+}
+
+#[tokio::test]
+async fn test_own_entry_comes_with_the_certificate_in_force_when_it_was_taken() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, _, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.receive(None).await.unwrap();
+    let old = app.cert().clone();
+    w.clock.advance_ms(1_000);
+    let renewed = reissued_with_permissions(&w, &old, &Permission::ALL, w.clock.now_ms());
+    adopt_replacement(&w, &mut app, &old, &renewed).await;
+    w.clock.advance_ms(1_000);
+    let done = ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap();
+    w.dispatch.app_op(&app_keys("wallet"), done.kind()).unwrap();
+    app.receive(None).await.unwrap();
+    app.read_claim(&CLAIM).await.unwrap();
+    // The attempt was taken before the renewal, the outcome after it.
+    let expected = [old.signed().clone(), renewed.signed().clone()];
+    assert_eq!(certs_of_entries(&app).await, expected);
+    // A second renewal changes neither.
+    w.clock.advance_ms(1_000);
+    let again = reissued_with_permissions(&w, &old, &Permission::ALL, w.clock.now_ms());
+    adopt_replacement(&w, &mut app, &renewed, &again).await;
+    assert_eq!(certs_of_entries(&app).await, expected);
+}
+
+#[tokio::test]
+async fn test_entry_of_another_app_comes_with_the_certificate_in_force_when_it_was_taken() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, mut app) = joined_after_the_writer(&store).await;
+    app.receive(None).await.unwrap();
+    let old = app.writer_certs_held(&phone()).await.unwrap().remove(0);
+    // The renewed certificate stands before the old one in the store.
+    let renewed = (1..)
+        .map(|ms| reissued_with_permissions(&w, &old, &Permission::ALL, w.clock.now_ms() + ms))
+        .find(|cert| b64(&cert.hash()) < b64(&old.hash()))
+        .unwrap();
+    w.next_doc(|body| {
+        body.apps.retain(|entry| entry.app_id != phone());
+        body.apps.push(ListedApp {
+            app_id: phone(),
+            cert: renewed.hash(),
+        });
+        body.renewed.push(RenewedCert {
+            app_id: phone(),
+            cert: old.hash(),
+            until: None,
+        });
+    });
+    let mut tx = app.tx().unwrap();
+    app.keep_cert(&renewed, &mut tx).unwrap();
+    app.commit(tx).await.unwrap();
+    app.receive(None).await.unwrap();
+    assert_eq!(
+        app.writer_certs_held(&phone()).await.unwrap(),
+        [renewed, old.clone()]
+    );
+    assert_eq!(certs_of_entries(&app).await, [old.signed().clone()]);
+}
+
 #[tokio::test]
 async fn test_claim_evidence_retains_the_pre_reduction_certificate() {
     let store = Arc::new(MemoryStore::new());
@@ -505,6 +572,33 @@ async fn test_claim_evidence_retains_the_pre_reduction_certificate() {
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].cert, *old.signed());
+}
+
+#[tokio::test]
+async fn test_entry_from_before_two_renewals_is_uploaded_with_its_own_certificate() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let first = app.cert().clone();
+    for _ in 0..2 {
+        w.clock.advance_ms(1_000);
+        let before = app.cert().clone();
+        let next = reissued_with_permissions(&w, &before, &Permission::ALL, w.clock.now_ms());
+        adopt_replacement(&w, &mut app, &before, &next).await;
+    }
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    // The new service took it with the certificate it came with.
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+    assert_eq!(input.claims[0].cert, *first.signed());
 }
 
 #[tokio::test]

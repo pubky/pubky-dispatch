@@ -2000,7 +2000,9 @@ impl App {
         let Some(writer) = writer else {
             return Ok(None);
         };
-        let cert = self.entry_writer_cert(&entry.op, &writer, cache).await?;
+        let cert = self
+            .entry_writer_cert(&entry.op, &entry.proof, &writer, cache)
+            .await?;
         Ok(cert.map(|cert| KeptOp {
             op: entry.op.clone(),
             cert: cert.signed().clone(),
