@@ -26,6 +26,7 @@ mod stubs;
 
 pub(super) use absences::Absences;
 pub(super) use copies::ComparedCopies;
+pub(super) use filed::FileRow;
 pub use filed::FiledCopy;
 pub(super) use index::{KEPT_IN_PLACE, OpenIndexes, WithheldIndexes, clear_on_leave, judge};
 pub(super) use join::JoinedRoots;
