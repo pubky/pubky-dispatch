@@ -45,7 +45,6 @@ use serde::{Deserialize, Serialize};
 use super::error::AppError;
 use super::events::{AppEvent, Duty};
 use super::feed::ReceiveReport;
-use super::identity;
 use super::kept::{Ended, KeptBatchDrop};
 use super::state::{Tx, key};
 use super::{App, OpBatch, push};
@@ -620,9 +619,15 @@ impl App {
     }
 
     /// After a read: follow what stopped it, once. Before following an error, reload the
-    /// last saved page. The read may have passed an entry it never saved (spec 8.2).
-    pub(crate) async fn take_over(&mut self, result: Result<ReceiveReport, AppError>) -> TakeOver {
-        match self.take_over_inner(result).await {
+    /// last saved page. The read may have passed an entry it never saved (spec 8.2). `found` is
+    /// the own `identity.json` as the Homeserver serves it, when the read failed without the
+    /// service's answer.
+    pub(crate) async fn take_over(
+        &mut self,
+        result: Result<ReceiveReport, AppError>,
+        found: Option<IdentityDoc>,
+    ) -> TakeOver {
+        match self.take_over_inner(result, found).await {
             Ok(over) => over,
             Err(error) => TakeOver::Done(Err(error)),
         }
@@ -631,6 +636,7 @@ impl App {
     async fn take_over_inner(
         &mut self,
         result: Result<ReceiveReport, AppError>,
+        found: Option<IdentityDoc>,
     ) -> Result<TakeOver, AppError> {
         let error = match result {
             Ok(report) => {
@@ -641,6 +647,25 @@ impl App {
             }
             Err(error) => error,
         };
+        // Before the error is read, which may ask the Homeserver again and get another answer.
+        // The document held already says nothing new, but that it is published starts an erasure
+        // wait over (Dispatch spec 12.7).
+        let counts = |doc: &IdentityDoc| *doc != self.state.own_doc || self.state.erasing.is_some();
+        if let Some(doc) = found.filter(counts) {
+            self.reload_now().await?;
+            // A service left has no keys of the later generation to give. An alarm the copy
+            // raises is kept, and the read's own error decides what is returned. Where the store
+            // failed, nothing says that the document counted, so this try ends.
+            let generation = Some(doc.generation());
+            let taken = self
+                .take_own_copy_with(doc, None, generation, |_| Ok(()))
+                .await;
+            match taken {
+                Ok(_) if self.provider_superseded() => return Ok(TakeOver::ReadAgain),
+                Err(error @ AppError::Store(_)) => return Err(error),
+                _ => {}
+            }
+        }
         if error.code() == Some(ErrorCode::RecoveryRequired) {
             self.reload_now().await?;
             self.read_provider_document(None).await?;
@@ -743,8 +768,7 @@ impl App {
         headed: bool,
     ) -> Result<Option<IdentityDoc>, AppError> {
         let mut newest = self.state.own_doc.clone();
-        let identity = self.state.meta.identity;
-        match identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await {
+        match self.read_own_doc().await {
             Ok(Some(doc)) => {
                 if !self.take_or_compare(&mut newest, doc).await? {
                     return Ok(None);
@@ -1013,10 +1037,7 @@ impl App {
         &mut self,
         serving_generation: Option<u64>,
     ) -> Result<bool, AppError> {
-        let identity = self.state.meta.identity;
-        if let Ok(Some(doc)) =
-            identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await
-        {
+        if let Ok(Some(doc)) = self.read_own_doc().await {
             let names_service = doc.generation() == self.state.meta.generation
                 && doc.inbox().service_key == self.state.meta.service_key
                 && doc.inbox().url == self.state.meta.origin;
@@ -1450,10 +1471,7 @@ impl App {
         if self.state.own_doc.generation() >= next_generation {
             return Ok(true);
         }
-        let identity = self.state.meta.identity;
-        if let Ok(Some(doc)) =
-            identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await
-        {
+        if let Ok(Some(doc)) = self.read_own_doc().await {
             self.take_own_copy(doc).await?;
         }
         Ok(self.state.own_doc.generation() >= next_generation)
@@ -2281,10 +2299,7 @@ impl App {
     /// commit: they no longer hold, and a later [`App::load`] would deliver them again for a
     /// live account. Returns whether the app came back.
     async fn revive_erased(&mut self) -> Result<bool, AppError> {
-        let identity = self.state.meta.identity;
-        let Ok(Some(doc)) =
-            identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await
-        else {
+        let Ok(Some(doc)) = self.read_own_doc().await else {
             return Ok(false);
         };
         let me = self.state.meta.app_id;
@@ -2330,8 +2345,7 @@ impl App {
     /// [`App::check_for_move`] both count a try). Anything else the app can't tell, and a published `identity.json` or
     /// another status starts the wait over; a Homeserver it can't reach changes nothing.
     async fn unknown_account(&mut self, status: u16) -> Result<Unknown, AppError> {
-        let identity = self.state.meta.identity;
-        match identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await {
+        match self.read_own_doc().await {
             Ok(None) if status == 404 && self.provider_superseded() => Ok(Unknown::Moved),
             Ok(None) if status == 404 => {
                 if !self.erasure_held().await? {
@@ -2365,8 +2379,7 @@ impl App {
     /// ends nothing: the service counts as unreachable, and the call fails as it came. A
     /// Homeserver it can't reach changes nothing.
     async fn not_hosted(&mut self) -> Result<Unknown, AppError> {
-        let identity = self.state.meta.identity;
-        match identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await {
+        match self.read_own_doc().await {
             Ok(None) if self.provider_superseded() => Ok(Unknown::Moved),
             Ok(None) => {
                 self.mark_gone(GoneReason::Erased).await?;

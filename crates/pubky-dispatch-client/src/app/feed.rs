@@ -71,8 +71,10 @@ pub(crate) use owed::{Owed, OwedCall, owed_place};
 
 use super::list_settlement::{ListKey, ListPlacement};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::pin::pin;
 use std::sync::Arc;
 
+use futures_util::future::{Either, maybe_done, select};
 use pubky_dispatch_core::chain::{
     ChainEnvelope, ItemType, ServiceTransition, SignedHead, Verifier,
 };
@@ -477,6 +479,12 @@ impl App {
     /// because their resend failed. So a read's own write may reach the Dispatch before a
     /// host's write kept from an earlier call.
     ///
+    /// **A service that doesn't answer.** While calls to the own service get no answer, a read
+    /// has the Homeserver asked for the own `identity.json` at the same time, at most every
+    /// [`super::DOC_CACHE_MS`], whether it answers or not. If the read fails and that document
+    /// names a later generation, the app follows it and the read goes on there: the account
+    /// started again elsewhere (Dispatch spec 12.6).
+    ///
     /// # Errors
     ///
     /// [`Refusal::Stopped`], [`Refusal::Left`] or [`Refusal::Paused`] for a stopped, departed
@@ -512,12 +520,12 @@ impl App {
             let mut budget = self.begin_budget();
             budget.calls = calls.cloned();
             let mut admission_declined = BTreeSet::new();
-            let result = self
-                .receive_once(wait, &budget, &mut admission_declined)
+            let (result, found) = self
+                .receive_and_look(wait, &budget, &mut admission_declined)
                 .await;
             // A move, a provider change, a revocation or an erasure met during the read is
             // followed (`provider.rs`), and the read goes on once at the service followed.
-            let result = match self.take_over(result).await {
+            let result = match self.take_over(result, found).await {
                 TakeOver::Done(result) => result,
                 TakeOver::ReadAgain => {
                     self.receive_once(None, &budget, &mut admission_declined)
@@ -562,6 +570,45 @@ impl App {
             held_cursor: self.held_cursor_read.take(),
             ..self.stopped_report()
         }
+    }
+
+    /// [`App::receive_once`], and beside it, when due ([`App::own_look_due`]), a look for the
+    /// own `identity.json` at the Homeserver, returned only if the read failed without the
+    /// service's answer. The two go at the same time, so a device without network waits for one
+    /// time-out, not for two. A call that waits ends a look still under way.
+    async fn receive_and_look(
+        &mut self,
+        wait: Option<u32>,
+        budget: &super::CallBudget,
+        admission_declined: &mut BTreeSet<u64>,
+    ) -> (Result<ReceiveReport, AppError>, Option<IdentityDoc>) {
+        if !self.own_look_due() {
+            let result = self.receive_once(wait, budget, admission_declined).await;
+            return (result, None);
+        }
+        let mut look = Box::pin(maybe_done(self.read_own_doc()));
+        let read = Box::pin(self.receive_once(wait, budget, admission_declined));
+        let result = match select(read, look.as_mut()).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), read)) => read.await,
+        };
+        let unanswered = |error: &AppError| {
+            matches!(
+                error.unkept(),
+                AppError::Dispatch(_) | AppError::Transport(_)
+            )
+        };
+        if !(self.state.health.unanswered() && result.as_ref().is_err_and(unanswered)) {
+            return (result, None);
+        }
+        match &budget.calls {
+            Some(calls) => {
+                select(look.as_mut(), pin!(calls.called())).await;
+            }
+            None => look.as_mut().await,
+        }
+        let found = look.as_mut().take_output();
+        (result, found.and_then(Result::ok).flatten())
     }
 
     /// A failed read discards wait observations made on that pass. The next read asks

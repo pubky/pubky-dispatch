@@ -795,6 +795,11 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
   moved from, or another service than the freeze, supersedes a move or a loss at any step,
   a stuck one included: after a step fails at a service the app reads its `identity.json`
   from the Homeserver, gives the change up and follows the newer document.
+- **A service that doesn't answer** (`service_health` holds an outage) may have been left for
+  another one: a read of the feed asks the Homeserver for the own `identity.json` beside it,
+  and follows a later generation if the read of the feed fails (Dispatch spec 12.6). When that
+  document was last asked for, by any call, is held in memory only, so there is one such look
+  every 10 minutes and one after a load.
 - **A loss** starts in one commit, before any call: `meta`, a cursor and chain view from the
   start of the new sequence, `lc/lists_at` and `lc/too_large` removed, a fresh receive key with its registration batch, the
   registrations of the old service cleared, the kept writes judged against the old chain

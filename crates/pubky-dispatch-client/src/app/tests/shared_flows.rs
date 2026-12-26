@@ -6310,10 +6310,12 @@ fn read_to_keys<'a>(
     s: &Setup,
     app: &'a mut App,
 ) -> crate::transport::BoxFuture<'a, Result<crate::app::ReceiveReport, AppError>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use crate::transport::{BoxFuture, Request, Response};
     use futures_util::FutureExt;
 
-    struct PauseAtKeys(Arc<ScriptedDispatch>);
+    struct PauseAtKeys(Arc<ScriptedDispatch>, Arc<AtomicBool>);
 
     impl Transport for PauseAtKeys {
         fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
@@ -6322,7 +6324,7 @@ fn read_to_keys<'a>(
 
         fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
             Box::pin(async move {
-                if request.path_and_query.ends_with("/keys") {
+                while request.path_and_query.ends_with("/keys") && !self.1.load(Ordering::SeqCst) {
                     tokio::task::yield_now().await;
                 }
                 self.0.handle(&request)
@@ -6331,11 +6333,13 @@ fn read_to_keys<'a>(
     }
 
     store_parts_for(s, app.cert());
-    s.router
-        .add(ORIGIN, Arc::new(PauseAtKeys(s.w.dispatch.clone())));
+    let goes_on = Arc::new(AtomicBool::new(false));
+    let pauses = PauseAtKeys(s.w.dispatch.clone(), Arc::clone(&goes_on));
+    s.router.add(ORIGIN, Arc::new(pauses));
     let mut read = Box::pin(app.receive(None));
     assert!(read.as_mut().now_or_never().is_none());
     assert!(s.log().last().unwrap().ends_with("/keys"));
+    goes_on.store(true, Ordering::SeqCst);
     s.router.add_dispatch(ORIGIN, &s.w.dispatch);
     read
 }
