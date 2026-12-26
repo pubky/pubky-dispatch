@@ -17,11 +17,9 @@ use serde_json::{Value, json};
 
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
-use super::messaging::{joined, joined_as};
+use super::messaging::{joined, joined_with_records};
 use super::{ORIGIN, STEP_MS};
-use crate::parties::{
-    Asking, NOTE_KIND, NOTES, notes_collection, notes_protocol, notes_protocol_with_records,
-};
+use crate::parties::{Asking, NOTE_KIND, NOTES, notes_collection, notes_protocol};
 use crate::{FlowResult, World};
 
 /// The notes protocol, whose receive step takes a note once the app holds the scope key of
@@ -205,14 +203,7 @@ pub async fn awaiting_key(world: &World) -> FlowResult {
         runs: Mutex::new(Vec::new()),
     });
     let mut wallet = joined_wallet(world, &alice, &mut alice_signer, &protocol).await?;
-    let (phone, _) = joined_as(
-        world,
-        &alice,
-        &mut alice_signer,
-        Asking::new(world.app_keys(&alice, "phone")?)?,
-        notes_protocol_with_records(),
-    )
-    .await?;
+    let (phone, _) = joined_with_records(world, &alice, &mut alice_signer, "phone").await?;
     let (mut shop, _) = joined(world, &bob, &mut bob_signer, "shop").await?;
     wallet.keep_peer(&bob.public()).await?;
     world.advance_ms(STEP_MS);
@@ -356,14 +347,7 @@ pub async fn awaiting_current_key(world: &World) -> FlowResult {
         runs: Mutex::new(Vec::new()),
     });
     let mut wallet = joined_wallet(world, &alice, &mut alice_signer, &protocol).await?;
-    let (phone, _) = joined_as(
-        world,
-        &alice,
-        &mut alice_signer,
-        Asking::new(world.app_keys(&alice, "phone")?)?,
-        notes_protocol_with_records(),
-    )
-    .await?;
+    let (phone, _) = joined_with_records(world, &alice, &mut alice_signer, "phone").await?;
     let (mut shop, _) = joined(world, &bob, &mut bob_signer, "shop").await?;
     wallet.keep_peer(&bob.public()).await?;
     wallet.receive_and_look_up(None).await?;

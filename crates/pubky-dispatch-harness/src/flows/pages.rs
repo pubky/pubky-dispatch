@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::enrollment::enroll;
 use super::join::{app_status, events};
-use super::messaging::joined_with;
+use super::messaging::{joined_with, joined_with_records};
 use super::{ORIGIN, STEP_MS};
 use crate::parties::{Asking, notes_collection, notes_protocol_with_records};
 use crate::{FlowResult, World};
@@ -44,40 +44,21 @@ pub async fn pages(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let asking = |name: &str| -> Result<Asking, crate::HarnessError> {
-        Asking::new(world.app_keys(&alice, name)?)
-    };
     let small_pages = AppConfig {
         page_size: SMALL_PAGE,
         ..AppConfig::default()
     };
-    let (mut wallet, _) = joined_with(
-        world,
-        &alice,
-        &mut signer,
-        asking("wallet")?,
-        notes_protocol_with_records(),
-        AppConfig::default(),
-    )
-    .await?;
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
     let (mut phone, _) = joined_with(
         world,
         &alice,
         &mut signer,
-        asking("phone")?,
+        Asking::new(world.app_keys(&alice, "phone")?)?,
         notes_protocol_with_records(),
         small_pages,
     )
     .await?;
-    let (mut desk, _) = joined_with(
-        world,
-        &alice,
-        &mut signer,
-        asking("desk")?,
-        notes_protocol_with_records(),
-        AppConfig::default(),
-    )
-    .await?;
+    let (mut desk, _) = joined_with_records(world, &alice, &mut signer, "desk").await?;
     look(world, &mut phone, "the phone before any record").await?;
     look(world, &mut desk, "the desk before any record").await?;
 
@@ -127,15 +108,7 @@ pub async fn pages(world: &World) -> FlowResult {
     .await?;
 
     // A listing in pages the byte budget ends.
-    let (mut tablet, _) = joined_with(
-        world,
-        &alice,
-        &mut signer,
-        asking("tablet")?,
-        notes_protocol_with_records(),
-        AppConfig::default(),
-    )
-    .await?;
+    let (mut tablet, _) = joined_with_records(world, &alice, &mut signer, "tablet").await?;
     let listed = tablet.records_of(&notes_collection().name).await?;
     world.outcome(
         "what the tablet holds after it joined and listed the collection",
