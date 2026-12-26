@@ -679,9 +679,9 @@ impl IdentityDoc {
         }
     }
 
-    /// Check that `later` may follow this document at an app (Dispatch wire 3.3): a higher
-    /// version at no lower generation, the same data epoch or a higher one, and no App ID in
-    /// `apps` that this one lists in `removed`.
+    /// Check that `later` may follow this document at an app of its identity (Dispatch wire 3.3):
+    /// a higher version at no lower generation, the same data epoch or a higher one, and no App
+    /// ID in `apps` that this one lists in `removed`.
     ///
     /// # Errors
     ///
