@@ -768,23 +768,24 @@ impl<'a> DeliveryView<'a> {
     }
 }
 
-/// What releasing a message does about the reply grant its delivery would write
-/// ([`App::release_message`], [`App::release_restore_hold`]): the entry that lets the recipient
-/// write back (Dispatch spec 7).
-/// There is no default: the protocol chooses at each release. The choice lasts as long as
+/// What releasing a message, or queueing a stored one again, does about the reply grant its
+/// delivery would write ([`App::release_message`], [`App::release_restore_hold`],
+/// [`App::queue_stored`]): the entry that lets the recipient write back (Dispatch spec 7).
+/// There is no default: the protocol chooses each time. The choice lasts as long as
 /// the delivery, as a hold does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReplyGrantOnRelease {
     /// The delivery writes the reply grant if one is owed: the message's protocol says
     /// the message adds one, and the app holds no grant for the recipient that it has
-    /// verified, as for a message that was never held. A grant withheld at an earlier
-    /// release stays withheld.
+    /// verified, as for a message that was never held. A grant withheld earlier for the
+    /// message stays withheld.
     ///
     /// After a restore this can write a grant the user removed: the grants a restore
     /// brings back count as not verified, so the delivery writes the grant again even if
     /// it was removed after the backup was taken. A protocol releasing a message carried
-    /// through a restore passes [`ReplyGrantOnRelease::Withheld`] unless it has current
-    /// evidence that the grant is still wanted.
+    /// through a restore, or queueing one again after it, passes
+    /// [`ReplyGrantOnRelease::Withheld`] unless it has current evidence that the grant is
+    /// still wanted.
     IfOwed,
     /// No reply grant: the delivery writes no entry for the recipient, at this try or any
     /// later one, and a grant the recipient already holds is neither renewed nor removed.
@@ -2214,14 +2215,7 @@ impl App {
         let owed = self.owned_owed(protocol, msg_id).await?;
         let mut tx = self.tx()?;
         if owed.is_some() && reply_grant == ReplyGrantOnRelease::Withheld {
-            // The queued copy, and the one a kept batch puts in the outbox once it
-            // settles: whichever the delivery is tried from carries the choice.
-            if let Some(mut item) = self.read_outbox(msg_id).await?
-                && item.withhold_reply_grant()
-            {
-                tx.put(&out_key(msg_id), &item)?;
-            }
-            self.withhold_kept_reply_grant(msg_id, &mut tx).await?;
+            self.withhold_queued_reply_grant(msg_id, &mut tx).await?;
         }
         if restore {
             end_restore_hold(&mut tx, msg_id)?;
@@ -2229,6 +2223,22 @@ impl App {
             end_message_hold(&mut tx, msg_id)?;
         }
         self.commit(tx).await
+    }
+
+    /// Withhold, in `tx`, the reply grant the delivery of `msg_id` owes: of the queued copy, and
+    /// of the one a kept batch puts in the outbox once it settles. Whichever the delivery is
+    /// tried from carries the choice.
+    async fn withhold_queued_reply_grant(
+        &self,
+        msg_id: &str,
+        tx: &mut super::state::Tx,
+    ) -> Result<(), AppError> {
+        if let Some(mut item) = self.read_outbox(msg_id).await?
+            && item.withhold_reply_grant()
+        {
+            tx.put(&out_key(msg_id), &item)?;
+        }
+        self.withhold_kept_reply_grant(msg_id, tx).await
     }
 
     /// The messages of the protocol `protocol` held by [`App::hold_message`] and still owed a
@@ -2659,13 +2669,17 @@ impl App {
     ///
     /// The plaintext must be signed with this app's key, the one its certificate names, with
     /// the App ID and `from` of this app and identity; the recipient, the kind and the
-    /// `msg_id` are the message's. It is queued as [`App::queue_signed`] queues one, with the
-    /// reply grant its signed content calls for. The copy carries no invite code and notifies
-    /// the recipient: a first message that needed an invite code is for the host to send again
-    /// with one.
+    /// `msg_id` are the message's. It is queued as [`App::queue_signed`] queues one. The copy
+    /// carries no invite code and notifies the recipient: a first message that needed an invite
+    /// code is for the host to send again with one.
+    ///
+    /// `reply_grant` is the protocol's choice for the reply grant the message's signed content
+    /// calls for ([`ReplyGrantOnRelease`]). [`ReplyGrantOnRelease::Withheld`] is in the commit
+    /// that queues the message, so no delivery of it ever writes the grant.
     ///
     /// The call queues the message once however often it is made, while the outbox holds
-    /// it or the app keeps it as sent; it then returns the `msg_id` and changes nothing.
+    /// it or the app keeps it as sent; it then returns the `msg_id` and changes nothing, but
+    /// for a reply grant still owed, which [`ReplyGrantOnRelease::Withheld`] withholds.
     /// After that it is refused with [`Refusal::WontDeliver`], and queues nothing and raises
     /// no event:
     ///
@@ -2692,7 +2706,11 @@ impl App {
     /// [`Refusal::Stopped`] or [`Refusal::Left`]; [`Refusal::WontDeliver`] as above;
     /// [`Refusal::Usage`] for a plaintext that doesn't read as a message, or that this app
     /// didn't sign; a store failure.
-    pub async fn queue_stored(&mut self, plaintext: &MessagePlaintext) -> Result<String, AppError> {
+    pub async fn queue_stored(
+        &mut self,
+        plaintext: &MessagePlaintext,
+        reply_grant: ReplyGrantOnRelease,
+    ) -> Result<String, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
@@ -2702,7 +2720,17 @@ impl App {
                 .copies_of(&BTreeSet::from([item.msg_id.as_str()]), &kept)
                 .await?;
             self.inherit_retained(&mut item, &mut copies, &kept)?;
+            let withheld = reply_grant == ReplyGrantOnRelease::Withheld;
+            let mut tx = self.tx()?;
+            if withheld {
+                item.withhold_reply_grant();
+                self.withhold_queued_reply_grant(&item.msg_id, &mut tx)
+                    .await?;
+            }
             if self.knows_message(&item.msg_id).await? {
+                if withheld {
+                    self.commit(tx).await?;
+                }
                 return Ok(item.msg_id);
             }
             let refused = |why| Err(AppError::Refused(Refusal::WontDeliver(why)));
@@ -2715,7 +2743,6 @@ impl App {
                 return refused(WontDeliver::PastReplayWindow { until_ms });
             }
             let written = async {
-                let mut tx = self.tx()?;
                 put_outbox_item(&mut tx, &item)?;
                 self.commit(tx).await
             }

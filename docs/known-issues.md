@@ -8,6 +8,8 @@ Pubky Dispatch is in development and is not yet safe for real keys or funds. Thi
 
 A batch the service refuses for a full limit (`429 quota_exceeded`) is over (Dispatch spec 6.4 "Full limits"). The client no longer keeps it and sends it again before every later write. `App::submit_batch` and the calls built on it return the refusal itself, not `AppError::Kept`, with the limit in `current.limit`. A batch kept for another reason that then meets a full limit ends as `KeptBatchDrop::Refused` with `AppEvent::BatchRefused`, code `quota_exceeded`. Callers that waited for such a batch to pass by itself build the write again once there is room. A protocol whose write must still take effect keeps the decision itself and writes it again.
 
+`App::queue_stored` takes a `ReplyGrantOnRelease`, so every caller passes one: `IfOwed` for the earlier behaviour, `Withheld` to deliver without writing a reply grant. The choice is in the commit that queues the message. A caller that queued the message and then withheld the grant with `App::release_message` makes the one call instead.
+
 `App::send_kept_batches` returns a `KeptBatchesLeft` in place of `()`: whether none is left, some that the call didn't get to, or one that couldn't be sent now. A caller that sends them all calls again after `More`. Others change nothing but a return type that passes the answer on.
 
 `SentMessage::accepted_at_ms` is a `u64`, no longer an `Option`: every sent message was accepted. Drop the unwrapping.

@@ -3,8 +3,8 @@
 
 use pubky_dispatch_client::app::{
     App, AppBackup, AppConfig, AppEvent, Delivery, DeliveryOrigin, DeliveryView, LocalWrite,
-    MissedEntries, OpBatch, OutgoingMessage, Protocol, ReceivedMessage, RecordTarget, ResendNeeded,
-    StoreFailure,
+    MissedEntries, OpBatch, OutgoingMessage, Protocol, ReceivedMessage, RecordTarget,
+    ReplyGrantOnRelease, ResendNeeded, StoreFailure,
 };
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{TestIdentity, TestProtocol};
@@ -130,7 +130,7 @@ async fn flow(world: &World) -> Vec<(DeliveryOrigin, bool)> {
     let reconstructed = wallet.sign_message(note(&bob, "stored")).unwrap();
     wallet.queue_signed(original.clone()).await.unwrap();
     wallet
-        .queue_stored(reconstructed.plaintext())
+        .queue_stored(reconstructed.plaintext(), ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
     wallet
@@ -396,7 +396,10 @@ async fn message_reply_grant(world: &World) {
     assert_no_reply(&mut sender, "restored message delivered").await;
 
     let from_record = sender.sign_message(note(&bob, "")).unwrap();
-    sender.queue_stored(from_record.plaintext()).await.unwrap();
+    sender
+        .queue_stored(from_record.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     let batched = sender.sign_message(note(&bob, "")).unwrap();
     sender
         .submit_batch(
