@@ -203,6 +203,20 @@ async fn test_limited_own_identity_waits_too() {
     }
 }
 
+/// Zero seconds are no wait: a message a call sends right after goes.
+#[tokio::test]
+async fn test_limited_for_no_time_waits_for_nothing() {
+    let (s, mut app, _, contact) = limited_contact(20).await;
+    let refusal = ("inbox".to_owned(), rate_limited(0));
+    contact.dispatch.lock().faults.push_back(refusal);
+    let ids = send_apart(&s, &mut app, contact.pubky, 1).await;
+    drive(&mut app).await;
+    assert_eq!(refused(&contact), 1);
+    app.flush_message_apart(&ids[0]).await.unwrap();
+    drive(&mut app).await;
+    assert_eq!(contact.dispatch.received()[1..], ids);
+}
+
 /// Neither the flush that finds the limit reached nor the next one looks at each message that
 /// waits.
 #[tokio::test]
