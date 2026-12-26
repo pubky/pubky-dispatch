@@ -362,7 +362,8 @@ impl Signer {
         let batches = self.sign_batches(&key, newest.generation(), ops)?;
         let (doc, flow) = self.next_version_closing(&key, |body| body.data_epoch = through)?;
         drop(key);
-        let state = self.state.clone();
+        let mut state = self.state.clone();
+        state.epoch_through = state.epoch_through.max(through);
         self.commit_batches(state, &newest, statuses, alerts, batches, &doc, flow)
             .await?;
         self.resume().await

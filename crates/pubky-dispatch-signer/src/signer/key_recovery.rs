@@ -1407,8 +1407,10 @@ impl Signer {
         let others = OtherCopies::of(copy, docs, &certs);
         // An app whose newest certificate may be another than the copy's keeps none, and goes
         // as one whose certificate wasn't found: building on the copy's could give it back
-        // rights it lost, and taking the other's could undo what came after that one.
-        certs.retain(|cert| !others.disputed.contains(&cert.app_id()));
+        // rights it lost, and taking the other's could undo what came after that one. The
+        // earlier ones the copy names as renewed stay, and with them the times they ended at.
+        let renewed = |cert: [u8; 32]| copy.body().renewed.iter().any(|entry| entry.cert == cert);
+        certs.retain(|cert| !others.disputed.contains(&cert.app_id()) || renewed(cert.hash()));
         let held = |cert: &[u8; 32]| certs.iter().any(|found| &found.hash() == cert);
         let (revoked, picked) = revoked_for_good(copy, docs, backed_up, kept, answer, kind)?;
         let mut apps = Vec::new();

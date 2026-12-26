@@ -12,7 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use common::*;
 use pubky_dispatch_client::clock::Clock as _;
-use pubky_dispatch_client::store::{MemoryStore, StateStore, WriteBatch};
+use pubky_dispatch_client::store::{
+    Fault as StoreFault, FaultStore, MemoryStore, StateStore, WriteBatch,
+};
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router, ScriptedDispatch};
 use pubky_dispatch_client::transport::MockTransport;
 use pubky_dispatch_client::{ClientError, StoreError, TransportError};
@@ -28,8 +30,8 @@ use pubky_dispatch_core::time::rfc3339;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     Alert, AppFate, CertChange, FirstEnrollmentRestore, KeyError, KeyRecoveryConfirmed,
-    KeyRecoveryStop, ReceivingApp, Refusal, RestoredSigner, Signer, SignerEnv, SignerError,
-    SignerStatus, UserAction, UserConfirmed,
+    KeyRecoveryStop, ReceivingApp, RecordsDiscarded, Refusal, RestoredSigner, Signer, SignerEnv,
+    SignerError, SignerStatus, UserAction, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -4911,6 +4913,61 @@ async fn test_role_rotates_past_every_epoch_a_copy_shows() {
 }
 
 #[tokio::test]
+async fn test_role_repairs_records_at_the_rotation_past_a_copys_epoch() {
+    // A recovery stops once the keys of its last rotation are stored, the one above the epoch
+    // a copy shows, and then the records lose the service they name. They are repaired, and
+    // that version is delivered.
+    let mut repaired = 0;
+    for stop in 1..=60 {
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        let env = world.env(case.store.clone());
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        let (stays, _) = joined(world, &mut signer, 9).await;
+        drop(signer);
+        let (copy, _, _) = taken_in_the_homeservers_copy(&case, Taken::App, 1, 0).await;
+        let store = empty();
+        let stops = Arc::new(FaultStore::new(store.clone(), StoreFault::StopAfter(stop)));
+        drop(Call::TakeOver.with(world, world.env(stops.clone())).await);
+        if !stops.stopped() {
+            break;
+        }
+        let ns = signer_namespace(&world.key.public());
+        let Some(flow) = store.get(&ns, b"flow").unwrap() else {
+            continue;
+        };
+        let flow: Value = serde_json::from_slice(&flow).unwrap();
+        let Some(batches) = flow["Renew"]["batches"].as_array() else {
+            continue;
+        };
+        let owed = serde_json::from_value(flow["Renew"]["doc"].clone()).unwrap();
+        let owed = IdentityDoc::verify(&owed, &world.key.public()).unwrap();
+        let sent = flow["Renew"]["sent"].as_u64().unwrap();
+        if owed.data_epoch() <= copy.data_epoch() || sent == 0 || sent < batches.len() as u64 {
+            continue;
+        }
+        let damaged = change(&snapshot(world, &store), b"state", |state| {
+            state["newest"]["account"] = Value::Null;
+        });
+        replace(world, &store, &damaged);
+
+        let restored = Box::pin(Signer::restore_over_unusable(
+            world.env(store),
+            world.keyring(),
+            RecordsDiscarded::shown_and_confirmed(),
+        ));
+        let mut signer = restored.await.unwrap();
+        let doc = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(doc.signed(), owed.signed());
+        assert!(doc.listed_cert(&stays.keys.app_id_bytes()).is_some());
+        assert!(doc.lists_removed(&case.kept));
+        signs_on(world, &mut signer).await;
+        repaired += 1;
+    }
+    assert!(repaired > 0, "no stop left the last rotation's keys stored");
+}
+
+#[tokio::test]
 async fn test_role_goes_above_a_copys_epoch_one_at_a_time() {
     // An older copy lists the apps as they are, at a data epoch two above the one in force. No
     // app goes. The next removal goes above that epoch, through each one before it.
@@ -5045,4 +5102,46 @@ async fn test_role_a_loss_heeds_what_a_copy_shows_since_the_survey() {
         .find(|entry| entry.cert == earlier);
     assert_eq!(entry.unwrap().until, until);
     signs_on(world, &mut signer).await;
+}
+
+#[tokio::test]
+async fn test_role_keeps_a_disputed_apps_earlier_certificate_ended() {
+    // An app's scopes were reduced, which ended its wider certificate. Then another install's
+    // version wins over one that shortens the app's time, so the copies disagree about the
+    // listed one and the app goes. The wider one stays ended from the reduction on.
+    for lost in [false, true] {
+        let label = format!("lost: {lost}");
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        let wider = world.dispatch.identity_doc().unwrap();
+        let wider = wider.listed_cert(&case.kept).unwrap();
+        let end_of = |doc: &IdentityDoc| {
+            let entry = doc.body().renewed.iter().find(|entry| entry.cert == wider);
+            entry.and_then(|entry| entry.until)
+        };
+        world.clock.advance_ms(3_600_000);
+        let env = world.env(case.store.clone());
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        case.takes(&mut signer, Taken::Scope).await.unwrap();
+        let reduced = world.dispatch.identity_doc().unwrap();
+        let ended = end_of(&reduced).expect(&label);
+        world.clock.advance_ms(3_600_000);
+        cut_off(world, "/identity");
+        case.takes(&mut signer, Taken::Time).await.unwrap_err();
+        drop(signer);
+        let losing = world.backup().identity_doc().clone();
+        let won = world.other_install_version(&reduced, OTHER);
+        world.dispatch.deliver_identity(&won).unwrap();
+
+        let store = empty();
+        let mut signer = if lost {
+            declared_with_key(world, &store).await
+        } else {
+            let restored = Call::TakeOver.on(world, &store).await;
+            restored.expect(&label).signer
+        };
+        assert_taken_for_good(&case, &mut signer, &[&losing, &won], &label).await;
+        let doc = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(end_of(&doc), Some(ended), "{label}");
+    }
 }
