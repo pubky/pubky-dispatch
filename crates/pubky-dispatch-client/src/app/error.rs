@@ -4,6 +4,8 @@
 //! No text quotes a body, a message, a key or a document: each names the rule or the
 //! member that failed.
 
+use std::ops::Range;
+
 use pubky_dispatch_core::http::{ErrorCode, Retry};
 
 use crate::error::{BatchError, ClientError, StoreError, TransportError};
@@ -421,6 +423,19 @@ impl AppError {
             AppError::Dispatch(error) => error.code_text(),
             _ => None,
         }
+    }
+
+    /// The wait a Dispatch asks for that answered `429 rate_limited`, or an unknown code that asks
+    /// to try again later (Dispatch wire 7.6): from `now`, by the device clock.
+    pub(super) fn asked_wait(&self, now: u64) -> Option<Range<u64>> {
+        let (AppError::Dispatch(answer @ ClientError::Dispatch { retry_after, .. })
+        | AppError::Dispatch(answer @ ClientError::UnknownCode { retry_after, .. })) = self
+        else {
+            return None;
+        };
+        let asks = answer.retry() == Some(Retry::AfterRetryAfter);
+        let wait_ms = retry_after.filter(|_| asks)?.saturating_mul(1000);
+        Some(now..now.saturating_add(wait_ms))
     }
 
     /// The error, without the [`AppError::Kept`] or [`AppError::Ahead`] around it.

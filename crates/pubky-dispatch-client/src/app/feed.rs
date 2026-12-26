@@ -692,6 +692,7 @@ impl App {
         if let Some(waiting) = waiting {
             self.events.push(waiting);
         }
+        self.lanes.waited(self.now());
         // The record's delivery goes before the feed. A record the Dispatch accepts here is
         // published here too: accepting the `app.put` shows the app current, as the feed
         // would (Dispatch spec 4.2, `own_record.rs`). That is the read's one publication: a

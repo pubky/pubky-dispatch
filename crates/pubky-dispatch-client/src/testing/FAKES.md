@@ -284,7 +284,8 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
     an app the peer copy lists as removed isn't answered like a stranger before
     admission, only refused with `409 identity_needed`;
   - no size check (step 3), rate limits (step 4) or quotas and sender shares (step 6);
-    only the envelope's header is parsed;
+    only the envelope's header is parsed. The peer Dispatch (`peer.rs`) limits a sender's
+    appends with `notify` where a test sets it (`notify_per_min`), and no others;
   - an own app's append uses its record's certificate, and isn't checked for being
     current;
   - retries by content are answered for as long as the Dispatch lives, and `import_into`

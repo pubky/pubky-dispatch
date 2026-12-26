@@ -122,7 +122,7 @@ pub(crate) struct WaitFrom {
 /// loop {
 ///     match app.receive(None).await {
 ///         Ok(report) if report.more => continue,   // a per-call budget stopped the read
-///         Ok(report) if report.senders_awaited > 0 => {
+///         Ok(_) if !app.work_due().is_empty() => {
 ///             // drive_peers in a task of its own: an answer ends the wait below
 ///         }
 ///         Ok(_) => {}
@@ -345,7 +345,7 @@ impl App {
             client,
             after,
             seconds,
-            read_after: again || cut || upkeep,
+            read_after: again || cut || upkeep || self.lanes.waits_until(ends),
         })
     }
 

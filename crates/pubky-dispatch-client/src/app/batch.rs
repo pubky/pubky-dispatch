@@ -30,7 +30,7 @@ use std::collections::BTreeSet;
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::claims::{ClaimEntry, ClaimType, ClaimView, EntryKind};
 use pubky_dispatch_core::enc::{b64, serde_b64_vec};
-use pubky_dispatch_core::http::{ErrorCode, Retry};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpKind, SignedOp};
 use pubky_dispatch_core::sealed::{RecordValue, SealedValue};
 use pubky_dispatch_core::sig::SignedDoc;
@@ -1408,22 +1408,9 @@ impl App {
     /// try again later (Dispatch wire 7.6): the wait its `retry_after` asks, from now by the
     /// device clock ([`App::resume_batches_before_feed`]).
     fn note_kept_wait(&mut self, error: &AppError) {
-        if let AppError::Dispatch(
-            answer @ (ClientError::Dispatch {
-                retry_after: Some(seconds),
-                ..
-            }
-            | ClientError::UnknownCode {
-                retry_after: Some(seconds),
-                ..
-            }),
-        ) = error
-            && answer.retry() == Some(Retry::AfterRetryAfter)
-        {
-            let now = self.now();
-            let until = now.saturating_add(seconds.saturating_mul(1000));
-            let code = answer.code_text().unwrap_or_default().to_owned();
-            self.kept_wait = Some((now, until, code));
+        if let Some(wait) = error.asked_wait(self.now()) {
+            let code = error.code_text().unwrap_or_default().to_owned();
+            self.kept_wait = Some((wait.start, wait.end, code));
         }
     }
 

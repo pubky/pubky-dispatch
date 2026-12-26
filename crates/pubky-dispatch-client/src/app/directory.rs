@@ -2072,6 +2072,9 @@ impl App {
         pubky: &[u8; 32],
         address: &Address,
     ) -> Result<bool, AppError> {
+        if *pubky == self.state.meta.identity {
+            return Ok(Address::of(&self.state.own_doc) == *address);
+        }
         let held = identity::held_copy(&self.reader(), pubky).await?;
         Ok(held.is_some_and(|(doc, _)| Address::of(&doc) == *address))
     }
