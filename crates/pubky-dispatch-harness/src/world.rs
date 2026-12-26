@@ -951,6 +951,10 @@ impl Accounts {
 }
 
 impl Transport for Accounts {
+    fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(self.carry(request, None))
     }
@@ -985,7 +989,7 @@ impl OwnFiles {
 
 impl Homeserver for OwnFiles {
     fn get(&self, path: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        self.files.get(self.identity, path.to_owned())
+        self.files.get(self.identity, path.to_owned(), None)
     }
 
     fn put(&self, path: &str, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {
@@ -1076,6 +1080,10 @@ mod tests {
     }
 
     impl Transport for GiveUp {
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.inner.sleep(ms)
+        }
+
         fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
             if !request.path_and_query.starts_with("/v1/enroll") {
                 return self.inner.send(request);

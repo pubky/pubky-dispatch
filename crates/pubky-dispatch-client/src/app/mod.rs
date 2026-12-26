@@ -68,6 +68,7 @@ mod retirement;
 mod rotation;
 mod seen_marks;
 mod state;
+mod turns;
 mod unverified;
 mod uploaded;
 mod wait;
@@ -109,8 +110,7 @@ pub use parked::{ParkedMessage, ParkedSummary};
 pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
 pub use peer::{
-    FileRead, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, StepAnswer, StepAsk,
-    drive_peers,
+    FileRead, PeerAnswer, PeerAsk, PeerTurn, PeerWork, StepAnswer, StepAsk, drive_peers,
 };
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
@@ -137,6 +137,9 @@ pub use recovery::{
     Evidence, LOSS_WINDOW_MS, LossActions, ProviderLoss, RecoveryInfo, RecoveryStep,
 };
 pub use state::{PROTOCOL_PREFIX, SCHEMA_VERSION};
+pub use turns::PEERS_ASKED_AT_ONCE;
+#[cfg(feature = "http")]
+pub(crate) use turns::TURN_MS;
 pub use unverified::{
     MAX_UNVERIFIED_AGE_MS, MAX_UNVERIFIED_PER_SENDER, MAX_UNVERIFIED_TOTAL,
     UNVERIFIED_DROPS_PER_COMMIT,
@@ -1066,6 +1069,8 @@ pub struct App {
     refused: HashMap<String, ([u8; 32], u64)>,
     /// What is to be sent, and the lanes it goes in (`lane.rs`). In memory only.
     lanes: lane::Lanes,
+    /// Who is being asked, and since when (`turns.rs`). In memory only.
+    places: turns::Places,
     /// The identities whose `identity.json` the public call under way couldn't read from their
     /// Homeservers, which it asks no second time ([`App::begin_reads`]).
     failed_reads: directory::FailedReads,
@@ -1496,6 +1501,7 @@ impl App {
                 peer_rereads: HashMap::new(),
                 refused: HashMap::new(),
                 lanes: lane::Lanes::default(),
+                places: turns::Places::default(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: Box::default(),
                 reads_begun: 0,
@@ -1720,6 +1726,7 @@ impl App {
                 peer_rereads: HashMap::new(),
                 refused: HashMap::new(),
                 lanes: lane::Lanes::default(),
+                places: turns::Places::default(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: Box::default(),
                 reads_begun: 0,
@@ -3761,6 +3768,7 @@ impl App {
                 peer_rereads: HashMap::new(),
                 refused: HashMap::new(),
                 lanes: lane::Lanes::default(),
+                places: turns::Places::default(),
                 failed_reads: directory::FailedReads::default(),
                 peer_requests: Box::default(),
                 reads_begun: 0,
@@ -5500,7 +5508,8 @@ impl App {
                 None => {
                     let identity = self.state.meta.identity;
                     let doc =
-                        identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await?;
+                        identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None)
+                            .await?;
                     let me = &self.state.meta.app_id;
                     // An older copy may be from before the app was listed.
                     let removed = doc.as_ref().is_some_and(|d| {

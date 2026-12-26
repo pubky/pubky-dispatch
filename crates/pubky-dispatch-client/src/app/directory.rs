@@ -46,7 +46,7 @@ use super::context::LocalView;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::identity::{self, DOC_CACHE_MS};
-use super::lane::{Came, LaneRequest};
+use super::lane::{Brought, Came, LaneRequest};
 use super::peer::{Asked, IdentityRead, PeerAnswer, PeerAsk, PeerRead, ReadBegan, ReadEnd};
 use super::state::{SourceReads, Tx};
 use super::{App, AppError};
@@ -589,7 +589,7 @@ impl App {
         if self.just_looked_up(pubky, self.now()) == Some(true) {
             return None;
         }
-        let answer = self.ask_identity(pubky).ask().await;
+        let answer = self.ask_identity(pubky, None).ask().await;
         let read = answer.identity().ok()?;
         let Some(copy) = read.copy.clone() else {
             self.read_brought_none(read);
@@ -608,13 +608,16 @@ impl App {
     }
 
     /// Whether this call couldn't read `pubky`'s `identity.json`, or its lane, still open, read
-    /// it, and then whether that read couldn't.
+    /// it, and then whether that read couldn't. A read of the lane that was cut short doesn't count.
     pub(super) fn just_looked_up(&self, pubky: &[u8; 32], now: u64) -> Option<bool> {
         if self.read_failed(pubky) {
             return Some(true);
         }
-        let read = self.lanes.just_read(pubky, now);
-        read.map(|copy| copy.is_none())
+        match self.lanes.just_read(pubky, now)? {
+            Brought::Copy(..) => Some(false),
+            Brought::Nothing => Some(true),
+            Brought::Cut => None,
+        }
     }
 
     /// Whether a send to `pubky` would read its `identity.json` ([`App::peer_identity`]).
@@ -635,6 +638,10 @@ impl App {
     /// whatever the app did since: the copy as a send would take it now, from the time its read
     /// began, so it replaces no newer one and lowers no floor (Dispatch spec 4.3).
     pub(super) async fn take_identity(&mut self, read: &IdentityRead) -> Result<(), AppError> {
+        // Whoever's turn it was in goes on in the next one.
+        if read.cut {
+            return Ok(());
+        }
         // No copy is ever taken of the own one here, whose copies have checks of their own.
         if let Some(copy) = &read.copy
             && read.pubky != self.state.meta.identity
@@ -826,7 +833,7 @@ impl App {
         }
         Ok(IdentityLookup {
             identity: None,
-            ask: Some(self.ask_identity(pubky)),
+            ask: Some(self.ask_identity(pubky, None)),
         })
     }
 
@@ -893,7 +900,7 @@ impl App {
         self.commit(tx).await?;
         let began_ms = self.now();
         let request = self.dispatch_lookup(pubky, &named, lookup);
-        let ask = self.share_ask(pubky, asked, request);
+        let ask = self.share_ask(pubky, asked, request, false);
         self.dispatch_half(pubky, homeserver, ask, began_ms).await
     }
 
@@ -1204,7 +1211,7 @@ impl App {
         let asks = Arc::clone(&client);
         let start = async move { asks.start_directory(invite_code.as_deref()).await };
         Ok(
-            self.lane_request(at, false, start, move |started| async move {
+            self.lane_request(at, false, false, start, move |started| async move {
                 let result = match started {
                     Ok(call) => client.finish_directory(call).await,
                     Err(error) => Err(error),
@@ -1329,7 +1336,7 @@ impl App {
                 };
                 PeerRead::Directory(Box::new(asked))
             };
-            Ok(self.share_ask(pubky, asked, Box::pin(request)))
+            Ok(self.share_ask(pubky, asked, Box::pin(request), false))
         })
         .await
     }
@@ -2003,7 +2010,7 @@ impl App {
             asks.start_put_peers(&signed, invite_code).await
         };
         Ok(
-            self.lane_request(at, false, start, move |started| async move {
+            self.lane_request(at, false, false, start, move |started| async move {
                 let result = match started {
                     Ok(call) => client.finish_put_peers(call).await,
                     Err(error) => Err(error),

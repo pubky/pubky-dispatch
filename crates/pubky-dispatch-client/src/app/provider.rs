@@ -744,7 +744,7 @@ impl App {
     ) -> Result<Option<IdentityDoc>, AppError> {
         let mut newest = self.state.own_doc.clone();
         let identity = self.state.meta.identity;
-        match identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await {
+        match identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await {
             Ok(Some(doc)) => {
                 if !self.take_or_compare(&mut newest, doc).await? {
                     return Ok(None);
@@ -1015,7 +1015,7 @@ impl App {
     ) -> Result<bool, AppError> {
         let identity = self.state.meta.identity;
         if let Ok(Some(doc)) =
-            identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await
+            identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await
         {
             let names_service = doc.generation() == self.state.meta.generation
                 && doc.inbox().service_key == self.state.meta.service_key
@@ -1452,7 +1452,7 @@ impl App {
         }
         let identity = self.state.meta.identity;
         if let Ok(Some(doc)) =
-            identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await
+            identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await
         {
             self.take_own_copy(doc).await?;
         }
@@ -2283,7 +2283,7 @@ impl App {
     async fn revive_erased(&mut self) -> Result<bool, AppError> {
         let identity = self.state.meta.identity;
         let Ok(Some(doc)) =
-            identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await
+            identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await
         else {
             return Ok(false);
         };
@@ -2331,7 +2331,7 @@ impl App {
     /// another status starts the wait over; a Homeserver it can't reach changes nothing.
     async fn unknown_account(&mut self, status: u16) -> Result<Unknown, AppError> {
         let identity = self.state.meta.identity;
-        match identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await {
+        match identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await {
             Ok(None) if status == 404 && self.provider_superseded() => Ok(Unknown::Moved),
             Ok(None) if status == 404 => {
                 if !self.erasure_held().await? {
@@ -2366,7 +2366,7 @@ impl App {
     /// Homeserver it can't reach changes nothing.
     async fn not_hosted(&mut self) -> Result<Unknown, AppError> {
         let identity = self.state.meta.identity;
-        match identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await {
+        match identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None).await {
             Ok(None) if self.provider_superseded() => Ok(Unknown::Moved),
             Ok(None) => {
                 self.mark_gone(GoneReason::Erased).await?;

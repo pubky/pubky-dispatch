@@ -13,6 +13,10 @@
 //! since: what it was for is asked anew ([`Called`]). What a try keeps from one turn to the
 //! next is in its [`Trying`], which goes along with the request.
 //!
+//! An answer that puts the copy held of the counterparty's `identity.json` in doubt gives back the
+//! place, and the lane goes on with a whole read of it once it has a place for that. This happens
+//! once until nothing is due there any more: another such answer meanwhile counts for nothing.
+//!
 //! The reply grant of a first message goes to the own Dispatch before the counterparty's
 //! servers are asked anything, so it waits for none of their answers, and the turns after it
 //! find it held. For everything else a turn asks the counterparty's servers first and the own
@@ -31,36 +35,43 @@
 //! Dispatches owed the own `identity.json`. After a load nothing is due until the host
 //! flushes the outbox.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::collections::{BTreeMap, BTreeSet};
+use std::pin::pin;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use futures_util::future::{Either, select};
 use pubky_dispatch_core::records::IdentityDoc;
 
 use super::directory::{Address, DirectoryRead, HandedOver};
 use super::identity;
-use super::peer::{PEERS_ASKED_AT_ONCE, PeerAnswer, StepAsk};
+use super::peer::{IdentityRead, PeerAnswer, StepAsk, WorkKind};
 use super::send::{Place, Trying, diagnostic, is_local};
 use super::state::SourceReads;
+use super::turns::{Ended, Mark, OutSince, TURN_MS, Turn, Waiting};
 use super::{App, AppError, Refusal, ServiceTimeSample};
 use crate::client::StartedCall;
 use crate::client::answers::AppendAnswer;
 use crate::clock::Clock;
 use crate::error::{ClientError, StoreError};
-use crate::transport::{BoxFuture, TimeoutClass};
+use crate::transport::{BoxFuture, TimeoutClass, Transport};
 
 /// A request of a lane, made without the app.
 pub(super) struct LaneRequest {
     call: BoxFuture<'static, LaneAnswer>,
     /// The longest it takes before the transport gives it up, if that is known.
     limit_ms: Option<u64>,
+    /// Whether it may be given up for others that wait ([`super::turns`]).
+    can_go: bool,
 }
 
 impl LaneRequest {
-    /// Nothing is asked of a Dispatch.
+    /// Nothing is asked of a Dispatch. A read by the host's reader may go on once it is dropped,
+    /// so it isn't given up, and has a limit instead ([`App::read_limit_ms`]).
     fn apart(call: impl Future<Output = LaneAnswer> + Send + 'static) -> Self {
         Self {
             call: Box::pin(call),
             limit_ms: None,
+            can_go: false,
         }
     }
 
@@ -68,28 +79,47 @@ impl LaneRequest {
         self.call.await
     }
 
-    /// The same request, which notes while it is out if the longest it takes is known.
-    fn timed(self, clock: &Arc<dyn Clock>) -> (Self, Option<OutSince>) {
-        let Some(limit_ms) = self.limit_ms else {
-            return (self, None);
-        };
+    /// The same request, which ends without an answer once `mark` says that its lane is to give
+    /// way, and notes while it is out if the longest it takes is known.
+    fn in_turn(
+        self,
+        mark: &Arc<Mark>,
+        clock: &Arc<dyn Clock>,
+        transport: &Arc<dyn Transport>,
+    ) -> (Self, Option<OutSince>) {
+        let Self {
+            call,
+            limit_ms,
+            can_go,
+        } = self;
         let since_ms = Arc::new(Mutex::new(None));
-        let out = OutSince {
+        let out = limit_ms.map(|limit_ms| OutSince {
             since_ms: Arc::clone(&since_ms),
             limit_ms,
-        };
-        let clock = Arc::clone(clock);
+        });
+        let (mark, clock) = (Arc::clone(mark), Arc::clone(clock));
+        let transport = Arc::clone(transport);
         let note = move |since| *since_ms.lock().unwrap_or_else(PoisonError::into_inner) = since;
+        let call = Box::pin(async move {
+            note(Some(clock.now_ms()));
+            let answer = if can_go {
+                let gives_way = pin!(mark.reached(clock.as_ref(), transport.as_ref()));
+                match select(call, gives_way).await {
+                    Either::Left((answer, _)) => answer,
+                    Either::Right(((), _)) => LaneAnswer::GaveWay,
+                }
+            } else {
+                call.await
+            };
+            note(None);
+            answer
+        });
         let request = Self {
-            call: Box::pin(async move {
-                note(Some(clock.now_ms()));
-                let answer = self.call.await;
-                note(None);
-                answer
-            }),
-            limit_ms: Some(limit_ms),
+            call,
+            limit_ms,
+            can_go,
         };
-        (request, Some(out))
+        (request, out)
     }
 }
 
@@ -102,6 +132,15 @@ pub(super) enum LaneAnswer {
     Called(Box<Called>),
     /// Nothing was asked: the app was only free for its other calls in between.
     Nothing,
+    /// The request was given up for others that wait. The Dispatch may have got it.
+    GaveWay,
+}
+
+impl LaneAnswer {
+    /// Whether the request is to be made once more ([`Corrected`]).
+    fn is_repeated(&self) -> bool {
+        matches!(self, Self::Called(called) if matches!(called.came, Came::Corrected(_)))
+    }
 }
 
 /// What a request to a counterparty's Dispatch came to, with what it was made under. That may
@@ -156,7 +195,7 @@ pub(super) struct Corrected {
 /// The lane of one counterparty, which goes along with its request.
 pub(super) struct Lane {
     pub(super) to: [u8; 32],
-    mark: Arc<()>,
+    pub(super) mark: Arc<Mark>,
     /// The try of a message, once it asked for something.
     trying: Option<Trying>,
     /// How the request this try asked for failed.
@@ -169,16 +208,18 @@ pub(super) struct Lane {
     /// nothing after it in the lane asks that Dispatch again, which would take as long for each
     /// message.
     pub(super) silent: Option<String>,
-    /// Its `identity.json` was read again after an answer that puts the copy held in doubt, or
-    /// its directory after one that isn't of that copy or wasn't kept: once a lane.
+    /// Its `identity.json` was read again after an answer that puts the copy held in doubt, once
+    /// while anything is due to it, or its directory after one that isn't of that copy or wasn't
+    /// kept, once a lane.
     pub(super) reread: bool,
 }
 
-/// What is to be sent, and the lanes open. In memory only.
+/// What is to be sent. In memory only.
 #[derive(Default)]
 pub(super) struct Lanes {
     due: BTreeMap<[u8; 32], Due>,
-    open: HashMap<[u8; 32], OpenLane>,
+    /// The number of the last work that came to wait for its turn.
+    came: u64,
     /// The service time the last turn of a lane went by, which the next goes by too while it
     /// is fresh ([`App::fresh_service_time`]).
     time: Option<ServiceTimeSample>,
@@ -190,56 +231,101 @@ pub(super) struct Lanes {
     pub(super) own_silent: Option<String>,
 }
 
+/// What a read of a counterparty's `identity.json` for its lane brought.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Brought {
+    /// The copy of this hash, in the read of this number ([`super::peer::ReadBegan::number`]). The
+    /// app may hold a newer one.
+    Copy(u64, [u8; 32]),
+    /// None, as it failed.
+    Nothing,
+    /// None in the time of a turn. The lane goes by the copy held, and whoever else needs the
+    /// document reads it for themselves.
+    Cut,
+}
+
 /// What is due to one counterparty.
-#[derive(Default)]
 struct Due {
-    /// The messages a call sends by themselves, in the order of the calls. They go before the
-    /// others, and no limit holds them up.
-    now: Vec<String>,
+    /// The message whose try gave way: the next turn begins with it.
+    first: Option<String>,
+    /// That try, if the lane gave back its place for another: the next turn goes on with it. After
+    /// an answer that put the copy held of its `identity.json` in doubt it begins with a whole
+    /// read of that.
+    trying: Option<Trying>,
+    /// [`Lane::reread`], for the turns that follow such a read.
+    reread: bool,
+    /// The messages a call sends by themselves, in the order of the calls, and whether each goes
+    /// at once ([`Turn::at_once`]). They go before the others.
+    now: Vec<(String, bool)>,
     /// The messages of a flush.
     messages: BTreeSet<Place>,
     /// Its Dispatch is owed the own `identity.json`.
     identity: bool,
     /// Its servers gave no answer in the last try of a message.
     unreached: bool,
-}
-
-/// How long a request is out at most.
-struct OutSince {
-    /// When it was first polled, app clock, until its answer came: nothing is asked before,
-    /// however long the turn that gave it goes on, and an answer may wait for its turn.
-    since_ms: Arc<Mutex<Option<u64>>>,
-    limit_ms: u64,
-}
-
-/// The number of a read ([`super::peer::ReadBegan::number`]) and the hash of the copy it brought,
-/// `None` if it failed. The app may hold a newer copy.
-type Brought = Option<(u64, [u8; 32])>;
-
-struct OpenLane {
-    mark: Weak<()>,
-    /// Its request, if the longest it takes is known.
-    out: Option<OutSince>,
     /// The last read of its `identity.json` made for the lane, and what it brought. The lane
     /// makes no other while a copy read then would be fresh.
     read: Option<(SourceReads, Brought)>,
+    /// The last turn of its lane ended by itself, so the next goes by what it read.
+    goes_on: bool,
+    /// Its number in the line.
+    came: u64,
+    /// It is later work, as no answer ended a try in its last turn ([`super::turns`]).
+    later: bool,
+    /// How long its next turn as later work is.
+    later_ms: u64,
+    /// [`Turn::is_long`].
+    is_long: bool,
+    /// The origin of its Dispatch, as the lane last read it.
+    server: Option<Arc<str>>,
 }
 
-impl OpenLane {
-    /// Whether somebody still holds its request or the answer.
-    fn is_held(&self) -> bool {
-        self.mark.strong_count() > 0
+impl Due {
+    fn new(came: u64) -> Self {
+        Self {
+            first: None,
+            trying: None,
+            reread: false,
+            now: Vec::new(),
+            messages: BTreeSet::new(),
+            identity: false,
+            unreached: false,
+            read: None,
+            goes_on: false,
+            came,
+            later: false,
+            later_ms: TURN_MS,
+            is_long: false,
+            server: None,
+        }
     }
 
-    /// Whether it still stands in the way of another. By the device clock its request may be
-    /// older than it can get while the device is awake: the timers of a transport can stand
-    /// still while the device sleeps, and the connection is dead then.
-    fn is_open(&self, now: u64) -> bool {
-        let is_late = |out: &OutSince| {
-            let since_ms = *out.since_ms.lock().unwrap_or_else(PoisonError::into_inner);
-            since_ms.is_some_and(|since| now.saturating_sub(since) > out.limit_ms)
-        };
-        self.is_held() && !self.out.as_ref().is_some_and(is_late)
+    /// What its lane to `to` goes by, for an app of `own`.
+    fn turn(&self, to: &[u8; 32], own: &[u8; 32]) -> Turn {
+        Turn {
+            work: (WorkKind::Lane, *to),
+            server: self.server.clone(),
+            later: self.later || self.unreached,
+            turn_ms: if self.later { self.later_ms } else { TURN_MS },
+            is_long: self.is_long,
+            at_once: self.now.iter().any(|(_, at_once)| *at_once) || to == own,
+        }
+    }
+
+    /// It waits for its next turn, with the number `came` unless the last one was cut short.
+    /// `limit_ms` is the longest a request takes. Turns get longer than two of them: a server that
+    /// never answers is known as silent in the end, and one that only takes long has time for a
+    /// request and its repeat under the time it named, which starts anew in the next turn.
+    fn waits_again(&mut self, last: Ended, came: u64, limit_ms: Option<u64>) {
+        if last == Ended::CutShort {
+            return;
+        }
+        (self.came, self.later) = (came, last == Ended::Unserved);
+        if !self.later {
+            self.later_ms = TURN_MS;
+        } else if limit_ms.is_none_or(|limit_ms| self.later_ms / 2 <= limit_ms) {
+            self.later_ms = self.later_ms.saturating_mul(2);
+        }
     }
 }
 
@@ -255,117 +341,103 @@ impl Lanes {
         self.own_entry = None;
     }
 
+    /// The number of work that comes to wait for its turn now.
+    pub(super) fn comes(&mut self) -> u64 {
+        self.came = self.came.saturating_add(1);
+        self.came
+    }
+
+    fn due_to(&mut self, to: [u8; 32]) -> &mut Due {
+        let came = self.comes();
+        self.due.entry(to).or_insert_with(|| Due::new(came))
+    }
+
     /// The message at `place` in the outbox is to be sent to `to` with the others due there.
     pub(super) fn message_due(&mut self, to: [u8; 32], place: Place, unreached: bool) {
-        let due = self.due.entry(to).or_default();
+        let due = self.due_to(to);
         due.unreached |= unreached;
         due.messages.insert(place);
     }
 
     /// A call sends `msg_id` to `to` by itself: right after the message being tried, if there is
     /// one, and those of earlier such calls.
-    pub(super) fn send_now(&mut self, to: [u8; 32], msg_id: &str, unreached: bool) {
-        let due = self.due.entry(to).or_default();
+    pub(super) fn send_now(&mut self, to: [u8; 32], msg_id: &str, unreached: bool, at_once: bool) {
+        let due = self.due_to(to);
         due.unreached |= unreached;
-        if !due.now.iter().any(|id| id == msg_id) {
-            due.now.push(msg_id.to_owned());
+        match due.now.iter_mut().find(|(id, _)| id == msg_id) {
+            Some((_, goes)) => *goes |= at_once,
+            None => due.now.push((msg_id.to_owned(), at_once)),
         }
     }
 
     /// `to`'s Dispatch is owed the own `identity.json`.
     pub(super) fn identity_due(&mut self, to: [u8; 32]) {
-        self.due.entry(to).or_default().identity = true;
+        self.due_to(to).identity = true;
     }
 
-    fn is_open(&self, to: &[u8; 32], now: u64) -> bool {
-        self.open.get(to).is_some_and(|lane| lane.is_open(now))
-    }
-
-    /// Whom to open a lane to now, each with whether its servers gave no answer last: those a
-    /// call sends to by itself, and as many others as make [`PEERS_ASKED_AT_ONCE`] with the
-    /// lanes open, for those that answered and those that didn't.
-    pub(super) fn to_open(&self, now: u64) -> Vec<([u8; 32], bool)> {
-        let places = |unreached| {
-            let due = self.due.iter();
-            let taken = due.filter(|(to, due)| due.unreached == unreached && self.is_open(to, now));
-            PEERS_ASKED_AT_ONCE.saturating_sub(taken.count())
-        };
-        let (mut others, mut unreached) = (places(false), places(true));
-        let mut to_open = Vec::new();
-        for (to, due) in self.due.iter().filter(|(to, _)| !self.is_open(to, now)) {
-            let places = if due.unreached {
-                &mut unreached
-            } else {
-                &mut others
-            };
-            if due.now.is_empty() {
-                let Some(left) = places.checked_sub(1) else {
-                    continue;
-                };
-                *places = left;
-            }
-            to_open.push((*to, due.unreached));
-        }
-        to_open
-    }
-
-    /// Open the lane to `to`, if something is due there and none is open at `now`.
-    fn open(&mut self, to: &[u8; 32], now: u64) -> Option<Lane> {
-        self.open.retain(|_, lane| lane.is_held());
-        if self.is_open(to, now) || !self.due.contains_key(to) {
-            return None;
-        }
-        let mark = Arc::new(());
-        let open = OpenLane {
-            mark: Arc::downgrade(&mark),
-            out: None,
-            read: None,
-        };
-        self.open.insert(*to, open);
-        Some(Lane {
-            to: *to,
-            mark,
-            trying: None,
-            failed: None,
-            appended: None,
-            corrected: None,
-            silent: None,
-            reread: false,
+    /// The lanes due, those that have a place included.
+    pub(super) fn waiting(&self, own: &[u8; 32]) -> impl Iterator<Item = Waiting> {
+        self.due.iter().map(move |(to, due)| Waiting {
+            turn: due.turn(to, own),
+            came: due.came,
         })
     }
 
-    /// The entry of `lane`, if it is the one open.
-    fn entry(&mut self, lane: &Lane) -> Option<&mut OpenLane> {
-        let open = self.open.get_mut(&lane.to)?;
-        std::ptr::eq(open.mark.as_ptr(), Arc::as_ptr(&lane.mark)).then_some(open)
+    /// Whether what is due to `to` next goes at once.
+    pub(super) fn is_at_once(&self, to: &[u8; 32], own: &[u8; 32]) -> bool {
+        let due = self.due.get(to);
+        due.is_some_and(|due| due.turn(to, own).at_once)
+    }
+
+    /// Whether the servers of `to` gave no answer last.
+    pub(super) fn unreached(&self, to: &[u8; 32]) -> bool {
+        self.due.get(to).is_some_and(|due| due.unreached)
+    }
+
+    /// `lane` gives its place to others. It goes on with the message it was at, once its next
+    /// turn comes, and if it gave the place back by itself (`gives_back`) with the same try: what
+    /// that learnt would else be asked for again in each turn that ends like this one.
+    fn gave_way(&mut self, lane: Lane, gives_back: bool, last: Ended, limit_ms: Option<u64>) {
+        let came = self.comes();
+        if let Some(due) = self.due.get_mut(&lane.to) {
+            due.first = lane.trying.as_ref().map(|trying| trying.msg_id.clone());
+            due.goes_on = true;
+            let keeps = |trying: &Trying| gives_back || trying.rereads();
+            due.trying = lane.trying.filter(keeps);
+            if due.trying.as_ref().is_some_and(Trying::rereads) {
+                (due.read, due.is_long, due.reread) = (None, true, true);
+            }
+            due.waits_again(last, came, limit_ms);
+        }
     }
 
     /// The messages due, those being tried included.
     pub(super) fn messages(&self) -> impl Iterator<Item = &str> {
         self.due.values().flat_map(|due| {
             let flushed = due.messages.iter().map(|place| place.msg_id.as_str());
-            due.now.iter().map(String::as_str).chain(flushed)
+            due.now.iter().map(|(id, _)| id.as_str()).chain(flushed)
         })
     }
 
-    /// Nothing is due to `to` any more, and its lane isn't open.
+    /// Nothing is due to `to` any more.
     pub(super) fn close(&mut self, to: &[u8; 32]) {
-        self.open.remove(to);
         self.due.remove(to);
     }
 
-    /// Whether the lane open to `to` read its `identity.json` so lately that a copy read then
-    /// would be fresh at `now`, and then what that brought.
+    /// Whether the lane to `to` read its `identity.json` so lately that a copy read then would be
+    /// fresh at `now`, and then what that brought.
     pub(super) fn just_read(&self, to: &[u8; 32], now: u64) -> Option<Brought> {
-        let open = self.open.get(to).filter(|open| open.is_held())?;
-        let (_, copy) = open.read.filter(|(read, _)| read.is_fresh(now))?;
-        Some(copy)
+        let read = self.due.get(to)?.read;
+        let (_, brought) = read.filter(|(read, _)| read.is_fresh(now))?;
+        Some(brought)
     }
 
     fn next_message(&self, to: &[u8; 32]) -> Option<&str> {
         let due = self.due.get(to)?;
-        let first = due.messages.first().map(|place| &place.msg_id);
-        due.now.first().or(first).map(String::as_str)
+        let flushed = due.messages.first().map(|place| &place.msg_id);
+        let now = due.now.first().map(|(id, _)| id);
+        let next = due.first.as_ref().or(now).or(flushed);
+        next.map(String::as_str)
     }
 
     /// `trying`, the try of a message to `to`, ended. Returns whether a call sent it by itself
@@ -374,8 +446,9 @@ impl Lanes {
         let Some(due) = self.due.get_mut(to) else {
             return false;
         };
-        let by_itself = due.now.contains(&trying.msg_id);
-        due.now.retain(|id| *id != trying.msg_id);
+        due.first = None;
+        let by_itself = due.now.iter().any(|(id, _)| *id == trying.msg_id);
+        due.now.retain(|(id, _)| *id != trying.msg_id);
         due.messages.retain(|place| place.msg_id != trying.msg_id);
         due.unreached = trying.unreached;
         by_itself && (due.identity || !due.now.is_empty() || !due.messages.is_empty())
@@ -395,62 +468,115 @@ impl Lanes {
     }
 }
 
-/// How far a message's try is.
+/// How far a lane, or the try of a message, is.
 pub(super) enum Step {
     /// It goes on with the answer to this request.
     Ask(LaneRequest),
     /// It goes on at once.
     Again,
+    /// Its turn is over, and somebody waits for its place.
+    GivesWay,
+    /// It gives back a place that is of no use for what it asks next: the Dispatch has its part of
+    /// the places, or the request ends only by itself, as a read of the `identity.json` that an
+    /// answer put in doubt. It keeps its number in the line if nothing was done in its turn.
+    GivesBack,
     /// It ended, whatever became of the message.
     Over,
 }
 
 impl App {
-    /// The first request of a new lane to `to`; `None` when nothing is left to ask, or its lane
-    /// is open already.
+    /// The first request of a new lane to `to`; `None` when nothing is left to ask, its lane is
+    /// open already, or its turn hasn't come.
     pub(super) async fn open_lane(&mut self, to: &[u8; 32]) -> Result<Option<StepAsk>, AppError> {
-        let now = self.now();
-        match self.lanes.open(to, now) {
-            Some(lane) => self.lane_turn(Box::new(lane), LaneAnswer::Nothing).await,
-            None => Ok(None),
+        let work = (WorkKind::Lane, *to);
+        if !self.may_start(work) {
+            return Ok(None);
         }
+        let Some(due) = self.lanes.due.get_mut(to) else {
+            return Ok(None);
+        };
+        // One the host dropped leaves nothing behind.
+        if !std::mem::take(&mut due.goes_on) {
+            (due.read, due.reread) = (None, false);
+        }
+        let turn = due.turn(to, &self.state.meta.identity);
+        due.is_long = false;
+        let (trying, reread) = (due.trying.take(), due.reread);
+        let mark = self.places.take(turn, self.now());
+        let lane = Lane {
+            to: *to,
+            mark,
+            trying,
+            failed: None,
+            appended: None,
+            corrected: None,
+            silent: None,
+            reread,
+        };
+        self.lane_turn(Box::new(lane), LaneAnswer::Nothing).await
     }
 
-    /// One turn of `lane`: take `answer` and give its next request, `None` when it is done. A
-    /// lane that isn't open any more, or never was in this app value, changes nothing. One
-    /// whose turn fails is closed, and its messages stay in the outbox for the next flush.
+    /// One turn of `lane` with the app: take `answer` and give its next request, `None` when it is
+    /// done or gave way. A lane that isn't open any more, or never was in this app value, changes
+    /// nothing. One whose turn fails is closed, and its messages stay in the outbox for the next
+    /// flush.
     pub(super) async fn lane_turn(
         &mut self,
         mut lane: Box<Lane>,
         answer: LaneAnswer,
     ) -> Result<Option<StepAsk>, AppError> {
-        if self.lanes.entry(&lane).is_none() {
+        if !self.places.holds(&lane.mark) {
             return Ok(None);
         }
-        let time = self.lanes.time.take();
-        let time = time.filter(|time| self.is_fresh(Some(time)));
-        self.time_fresh_at.clone_from(&time);
-        let step = Box::pin(self.lane_step(&mut lane, answer)).await;
-        // A call the step made may have dropped it, and what is out was judged by it.
-        self.lanes.time = self.time_fresh_at.clone().or(time);
-        if let Ok(Some(request)) = step {
-            let (request, out) = request.timed(&self.env.clock);
-            if let Some(open) = self.lanes.entry(&lane) {
-                open.out = out;
+        let step = if matches!(answer, LaneAnswer::GaveWay) {
+            Ok(Step::GivesWay)
+        } else {
+            let time = self.lanes.time.take();
+            let time = time.filter(|time| self.is_fresh(Some(time)));
+            self.time_fresh_at.clone_from(&time);
+            let step = Box::pin(self.lane_step(&mut lane, answer)).await;
+            // A call the step made may have dropped it, and what is out was judged by it.
+            self.lanes.time = self.time_fresh_at.clone().or(time);
+            step
+        };
+        match step {
+            Ok(Step::Ask(request)) => {
+                let can_go = request.can_go;
+                let env = &self.env;
+                let (request, out) = request.in_turn(&lane.mark, &env.clock, &env.transport);
+                self.places.asks(&lane.mark, out, can_go);
+                return Ok(Some(StepAsk::of_lane(lane, request)));
             }
-            return Ok(Some(StepAsk::of_lane(lane, request)));
+            Ok(step @ (Step::GivesWay | Step::GivesBack)) => {
+                let gives_back = matches!(step, Step::GivesBack);
+                let last = self.places.ended(&lane.mark, self.now(), gives_back);
+                let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
+                self.lanes.gave_way(*lane, gives_back, last, limit_ms);
+            }
+            Ok(Step::Again | Step::Over) => self.lanes.close(&lane.to),
+            Err(error) => {
+                self.lanes.close(&lane.to);
+                return Err(error);
+            }
         }
-        self.lanes.close(&lane.to);
-        step.map(|_| None)
+        Ok(None)
     }
 
-    async fn lane_step(
-        &mut self,
-        lane: &mut Lane,
-        answer: LaneAnswer,
-    ) -> Result<Option<LaneRequest>, AppError> {
+    async fn lane_step(&mut self, lane: &mut Lane, answer: LaneAnswer) -> Result<Step, AppError> {
         if !matches!(answer, LaneAnswer::Nothing) {
             lane.silent = None;
+            // The repeat of a request is to the others the same request.
+            if !answer.is_repeated() {
+                self.places.answered(&lane.mark);
+            }
+        }
+        if let LaneAnswer::Identity(answer) = &answer
+            && let read = answer.identity()?
+            && read.cut
+        {
+            let read = read.clone();
+            self.lane_read_cut(&read).await?;
+            return Ok(Step::GivesWay);
         }
         lane.failed = self.take_lane_answer(lane, answer).await?;
         if lane.trying.is_none() {
@@ -459,7 +585,7 @@ impl App {
             if let Some(corrected) = lane.corrected.take()
                 && self.may_ask_others().await?.is_ok()
             {
-                return Ok(Some(corrected.request));
+                return Ok(Step::Ask(corrected.request));
             }
         }
         loop {
@@ -467,16 +593,23 @@ impl App {
             let Some(mut trying) = lane.trying.take().or_else(next) else {
                 break;
             };
-            if let Step::Ask(request) = self.flush_item(lane, &mut trying).await? {
-                lane.trying = Some(trying);
-                return Ok(Some(request));
+            match self.flush_item(lane, &mut trying).await? {
+                Step::Over => {}
+                step => {
+                    lane.trying = Some(trying);
+                    return Ok(step);
+                }
+            }
+            if lane.silent.is_none() && !trying.unreached {
+                self.places.is_served(&lane.mark);
             }
             let call_waits = self.lanes.message_tried(&lane.to, &trying);
             // A message to the own apps goes within a turn: the app is free for its other calls
             // between two of them.
             let own = lane.to == self.state.meta.identity;
             if call_waits || own && self.lanes.next_message(&lane.to).is_some() {
-                return Ok(Some(LaneRequest::apart(async { LaneAnswer::Nothing })));
+                let nothing = LaneRequest::apart(async { LaneAnswer::Nothing });
+                return Ok(Step::Ask(nothing));
             }
         }
         self.hand_over_owed(lane).await
@@ -502,6 +635,23 @@ impl App {
         Ok(failed.map_or(Ok(()), Err))
     }
 
+    /// The read of the `identity.json` for `lane` had to end with its turn. With a copy held that
+    /// counts the next turn goes on by that, as after a read that failed. Without one, also for a
+    /// counterparty seen equivocating, it makes a whole read.
+    async fn lane_read_cut(&mut self, read: &IdentityRead) -> Result<(), AppError> {
+        let to = &read.pubky;
+        let held = identity::held_copy(&self.reader(), to).await?;
+        let goes_on = held.is_some() && !self.has_equivocated(to).await?;
+        if let Some(due) = self.lanes.due.get_mut(to) {
+            due.is_long = !goes_on;
+            if goes_on {
+                let reads = SourceReads::of_homeserver(read.began.at_ms);
+                due.read = Some((reads, Brought::Cut));
+            }
+        }
+        Ok(())
+    }
+
     /// Take the answer to the last request of `lane`. Returns how the request failed, if it did.
     async fn take_lane_answer(
         &mut self,
@@ -509,16 +659,15 @@ impl App {
         answer: LaneAnswer,
     ) -> Result<Option<AppError>, AppError> {
         let taken = match answer {
-            LaneAnswer::Nothing => return Ok(None),
+            LaneAnswer::Nothing | LaneAnswer::GaveWay => return Ok(None),
             LaneAnswer::Identity(answer) => {
                 let answer = answer.identity()?;
-                let read = SourceReads {
-                    homeserver_ms: Some(answer.began.at_ms),
-                    dispatch_ms: None,
-                };
-                if let Some(open) = self.lanes.entry(lane) {
-                    let copy = answer.copy.as_ref();
-                    open.read = Some((read, copy.map(|copy| (answer.began.number, copy.hash()))));
+                let read = SourceReads::of_homeserver(answer.began.at_ms);
+                if let Some(due) = self.lanes.due.get_mut(&lane.to) {
+                    let brought = answer.copy.as_ref().map_or(Brought::Nothing, |copy| {
+                        Brought::Copy(answer.began.number, copy.hash())
+                    });
+                    due.read = Some((read, brought));
                 }
                 self.take_identity(answer).await
             }
@@ -584,8 +733,9 @@ impl App {
             }
             Came::Directory(read) => {
                 let directory = self.take_directory_read(&lane.to, *read).await?;
+                let mark = self.peer_requests.directory_read(&lane.to);
                 if let Some(trying) = &mut lane.trying {
-                    trying.directory_came(directory);
+                    trying.directory_came(directory, mark);
                 }
             }
             Came::Appended(result) => {
@@ -638,19 +788,27 @@ impl App {
         }
     }
 
-    /// The read of `to`'s `identity.json`, for its lane.
-    pub(super) fn ask_lane_doc(&mut self, to: &[u8; 32]) -> LaneRequest {
-        let read = self.ask_identity(to);
-        LaneRequest::apart(async move { LaneAnswer::Identity(Box::new(read.ask().await)) })
+    /// The read of the counterparty's `identity.json`, for `lane`. `None` if its turn has no time
+    /// left for it.
+    pub(super) fn ask_lane_doc(&mut self, lane: &Lane) -> Option<LaneRequest> {
+        let limit_ms = self.read_limit_ms(&lane.mark);
+        if limit_ms == 0 {
+            return None;
+        }
+        let read = self.ask_identity(&lane.to, Some(limit_ms));
+        let read = async move { LaneAnswer::Identity(Box::new(read.ask().await)) };
+        Some(LaneRequest::apart(read))
     }
 
     /// A request of a lane to its counterparty's Dispatch `at`: `start` makes the call, and
     /// `finish` takes its answer. After a refusal for its timestamp `finish` makes the second
-    /// call, which is another request ([`Came::Corrected`]).
+    /// call, which is another request ([`Came::Corrected`]). One that uses up an invite code
+    /// (`redeems`) isn't given up for others: a second try might find the code used.
     pub(super) fn lane_request<F>(
         &self,
         at: Address,
         appends: bool,
+        redeems: bool,
         start: impl Future<Output = Result<StartedCall, ClientError>> + Send + 'static,
         finish: impl FnOnce(Result<StartedCall, ClientError>) -> F + Send + 'static,
     ) -> LaneRequest
@@ -658,6 +816,11 @@ impl App {
         F: Future<Output = Came> + Send + 'static,
     {
         let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
+        let request = move |call| LaneRequest {
+            call,
+            limit_ms,
+            can_go: !redeems,
+        };
         let authority = self.authority();
         let called = move |came| {
             LaneAnswer::Called(Box::new(Called {
@@ -676,43 +839,97 @@ impl App {
             let again = called.clone();
             called(Came::Corrected(Corrected {
                 appends,
-                request: LaneRequest {
-                    call: Box::pin(async move { again(finish.await) }),
-                    limit_ms,
-                },
+                request: request(Box::pin(async move { again(finish.await) })),
             }))
         });
-        LaneRequest { call, limit_ms }
+        request(call)
     }
 
     /// The delivery of the own `identity.json` that `lane` still owes once its messages went. It
     /// is due until its answer is taken, so a request the host drops is made again. When there is
     /// none to make the lane ends, and the next message to the counterparty brings it.
-    async fn hand_over_owed(&mut self, lane: &mut Lane) -> Result<Option<LaneRequest>, AppError> {
+    async fn hand_over_owed(&mut self, lane: &mut Lane) -> Result<Step, AppError> {
         if !self.lanes.owes_identity(&lane.to) || lane.silent.is_some() {
-            return Ok(None);
+            return Ok(Step::Over);
         }
-        self.ask_owed(&lane.to).await
+        self.ask_owed(lane).await
     }
 
-    async fn ask_owed(&mut self, to: &[u8; 32]) -> Result<Option<LaneRequest>, AppError> {
+    async fn ask_owed(&mut self, lane: &mut Lane) -> Result<Step, AppError> {
+        let to = &lane.to;
         if !self.owes_identity(to).await? || self.may_ask_others().await?.is_err() {
-            return Ok(None);
+            return Ok(Step::Over);
+        }
+        if self.turn_is_over(&lane.mark) {
+            return Ok(Step::GivesWay);
         }
         let request = match self.lane_doc(to).await {
+            Ok(Some(doc)) if !self.lane_fits_at(lane, &doc) => return Ok(Step::GivesBack),
             Ok(Some(doc)) => self.ask_hand_over(to, &doc, None),
-            Ok(None) => Ok(self.ask_lane_doc(to)),
+            Ok(None) => match self.ask_lane_doc(lane) {
+                Some(request) => Ok(request),
+                None => return Ok(Step::GivesWay),
+            },
             Err(error) => Err(error),
         };
         match request {
-            Ok(request) => Ok(Some(request)),
+            Ok(request) => Ok(Step::Ask(request)),
             Err(error) if is_local(&error) => Err(error),
-            Err(_) => Ok(None),
+            Err(_) => Ok(Step::Over),
         }
+    }
+
+    /// `lane` is about to ask the Dispatch `doc` names. Returns whether that one has a place left
+    /// for it.
+    pub(super) fn lane_fits_at(&mut self, lane: &Lane, doc: &IdentityDoc) -> bool {
+        let origin: Arc<str> = doc.inbox().url.as_str().into();
+        if let Some(due) = self.lanes.due.get_mut(&lane.to) {
+            due.server = Some(Arc::clone(&origin));
+        }
+        self.places.fits_at(&lane.mark, &origin, self.now())
+    }
+
+    /// `lane` is about to ask for something that ends only by itself. Returns whether its place is
+    /// one for that ([`App::may_stay`]). If not it waits for such a place.
+    pub(super) fn lane_may_stay(&mut self, lane: &Lane) -> bool {
+        let may_stay = self.may_stay(&lane.mark);
+        if let Some(due) = self.lanes.due.get_mut(&lane.to) {
+            due.is_long = !may_stay;
+        }
+        may_stay
     }
 }
 
 /// Whether `error` says a server gave no answer at all.
 pub(super) fn no_answer(error: &AppError) -> bool {
     matches!(error.unkept(), AppError::Transport(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Each turn that ended no try makes the next one twice as long and puts the counterparty
+    /// behind the others, until a turn is longer than two requests take. One cut short does
+    /// neither, and an answer that ended a try makes it new work again.
+    #[test]
+    fn test_lanes_next_turn_goes_by_the_last_one() {
+        let limit_ms = Some(20 * TURN_MS);
+        let next = |due: &Due| {
+            let turn = due.turn(&[1; 32], &[2; 32]);
+            (due.came, turn.later, turn.turn_ms)
+        };
+        let mut due = Due::new(1);
+        assert_eq!(next(&due), (1, false, TURN_MS));
+        for (came, times) in [(2, 2), (3, 4), (4, 8), (5, 16), (6, 32), (7, 64), (8, 64)] {
+            due.waits_again(Ended::Unserved, came, limit_ms);
+            assert_eq!(next(&due), (came, true, times * TURN_MS));
+            due.waits_again(Ended::CutShort, 100, limit_ms);
+            assert_eq!(next(&due), (came, true, times * TURN_MS));
+        }
+        due.waits_again(Ended::Served, 9, limit_ms);
+        assert_eq!(next(&due), (9, false, TURN_MS));
+        due.waits_again(Ended::Unserved, 10, limit_ms);
+        assert_eq!(next(&due), (10, true, 2 * TURN_MS));
+    }
 }

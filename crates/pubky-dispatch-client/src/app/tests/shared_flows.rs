@@ -6078,6 +6078,10 @@ fn read_to_keys<'a>(
     struct PauseAtKeys(Arc<ScriptedDispatch>);
 
     impl Transport for PauseAtKeys {
+        fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+
         fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
             Box::pin(async move {
                 if request.path_and_query.ends_with("/keys") {
@@ -10038,6 +10042,10 @@ struct SlowDown {
 }
 
 impl Transport for SlowDown {
+    fn sleep(&self, ms: u64) -> crate::transport::BoxFuture<'static, ()> {
+        Box::pin(Arc::clone(&self.clock).sleep(ms))
+    }
+
     fn send(
         &self,
         _: crate::transport::Request,

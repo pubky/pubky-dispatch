@@ -91,6 +91,10 @@ impl Gate {
 }
 
 impl Transport for Gate {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let query = request
@@ -1315,6 +1319,10 @@ struct LostAnswers {
 }
 
 impl Transport for LostAnswers {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let lose = self.on.load(std::sync::atomic::Ordering::SeqCst)
@@ -1531,6 +1539,10 @@ struct Slow {
 }
 
 impl Transport for Slow {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let answer = self.inner.send(request).await;
@@ -2158,6 +2170,10 @@ struct CallsOff {
 }
 
 impl Transport for CallsOff {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let batch = request.method == "POST" && request.path_and_query.ends_with("/ops");
@@ -2323,12 +2339,14 @@ pub(super) struct Latent {
     pauses: Mutex<Option<([u8; 32], Arc<Gate>)>>,
     /// The identities whose reads don't end, while they are in it.
     pub(super) silent: Mutex<BTreeSet<[u8; 32]>>,
+    /// How long after its begin a read of these ends, by the clock.
+    pub(super) slow_ms: Mutex<std::collections::HashMap<[u8; 32], u64>>,
     /// The reads under way, and the most there were at once.
     pub(super) under_way: Mutex<(usize, usize)>,
 }
 
 /// One read under way.
-struct UnderWay<'a>(&'a Mutex<(usize, usize)>);
+pub(super) struct UnderWay<'a>(&'a Mutex<(usize, usize)>);
 
 impl<'a> UnderWay<'a> {
     fn new(reads: &'a Mutex<(usize, usize)>) -> Self {
@@ -2346,6 +2364,11 @@ impl Drop for UnderWay<'_> {
 }
 
 impl Latent {
+    /// Count one more request under way until the result is dropped.
+    pub(super) fn one_under_way(&self) -> impl Drop + Send + '_ {
+        UnderWay::new(&self.under_way)
+    }
+
     fn pause_after(&self, identity: [u8; 32], gate: Arc<Gate>) {
         *self.pauses.lock().unwrap() = Some((identity, gate));
     }
@@ -2356,19 +2379,28 @@ impl crate::app::HomeserverReader for Latent {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         let ms = self.ms.lock().unwrap().get(&identity).copied();
         Box::pin(async move {
             let _under_way = UnderWay::new(&self.under_way);
+            let began_ms = self.clock.now_ms();
             if let Some(ms) = ms {
                 let ends = self.clock.now_ms() + ms;
                 tokio::task::yield_now().await;
                 self.clock.set_ms(ends.max(self.clock.now_ms()));
             }
-            let answer = self.inner.get(identity, path).await;
+            let answer = self.inner.get(identity, path, limit_ms).await;
+            let slow_ms = self.slow_ms.lock().unwrap().get(&identity).copied();
+            let took_ms = || self.clock.now_ms().saturating_sub(began_ms);
             while *self.hangs.lock().unwrap() == Some(identity)
                 || self.silent.lock().unwrap().contains(&identity)
+                || slow_ms.is_some_and(|slow_ms| took_ms() < slow_ms)
             {
+                let took_ms = took_ms();
+                if limit_ms.is_some_and(|limit_ms| took_ms >= limit_ms) {
+                    return Err(TransportError::Timeout);
+                }
                 tokio::task::yield_now().await;
             }
             if let Some((paused, gate)) = &*self.pauses.lock().unwrap()
@@ -2406,6 +2438,7 @@ impl Setup {
             hangs: Mutex::default(),
             pauses: Mutex::default(),
             silent: Mutex::default(),
+            slow_ms: Mutex::default(),
             under_way: Mutex::default(),
         });
         let mut env = self
@@ -2860,6 +2893,10 @@ impl SlowFailing {
 }
 
 impl Transport for SlowFailing {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        Box::pin(Arc::clone(&self.clock).sleep(ms))
+    }
+
     fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             self.clock.advance_ms(self.ms);

@@ -619,6 +619,10 @@ fn feed_wait(text: &str) -> Option<u64> {
 struct Holding(Arc<ScriptedDispatch>);
 
 impl Transport for Holding {
+    fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
     fn send_before<'a>(
         &'a self,
         request: Request,

@@ -239,6 +239,10 @@ struct Rotating {
 }
 
 impl Transport for Rotating {
+    fn sleep(&self, ms: u64) -> crate::transport::BoxFuture<'static, ()> {
+        Box::pin(Arc::clone(&self.clock).sleep(ms))
+    }
+
     fn send(
         &self,
         request: crate::transport::Request,

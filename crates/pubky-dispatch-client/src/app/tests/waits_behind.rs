@@ -38,6 +38,10 @@ struct Stall {
 }
 
 impl Transport for Stall {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             if self.on.load(Ordering::SeqCst) {

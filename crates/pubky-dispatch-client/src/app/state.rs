@@ -608,6 +608,14 @@ pub(crate) struct SourceReads {
 }
 
 impl SourceReads {
+    /// A read of the Homeserver at `at_ms` alone.
+    pub(crate) fn of_homeserver(at_ms: u64) -> Self {
+        Self {
+            homeserver_ms: Some(at_ms),
+            dispatch_ms: None,
+        }
+    }
+
     pub(crate) fn latest(self) -> Option<u64> {
         self.homeserver_ms.max(self.dispatch_ms)
     }

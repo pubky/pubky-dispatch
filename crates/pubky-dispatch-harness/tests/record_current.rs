@@ -503,6 +503,10 @@ struct BatchTransport {
 }
 
 impl Transport for BatchTransport {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         self.sent
             .lock()

@@ -340,12 +340,13 @@ impl HomeserverReader for Lists<'_> {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if self.unanswered.as_ref() == Some(&path) {
             return Box::pin(async { Err(TransportError::Timeout) });
         }
         Box::pin(async move {
-            match self.homeserver.get(identity, path).await? {
+            match self.homeserver.get(identity, path, limit_ms).await? {
                 Some(bytes) => Ok(Some(bytes)),
                 None => (self.absent)(),
             }
@@ -411,10 +412,11 @@ impl HomeserverReader for Refuses<'_> {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         Box::pin(async move {
             self.answer(false)?;
-            self.homeserver.get(identity, path).await
+            self.homeserver.get(identity, path, limit_ms).await
         })
     }
 }

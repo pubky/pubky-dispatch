@@ -1306,7 +1306,11 @@ impl DispatchClient {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .upgrade();
-                let sent = self.transport.send(request);
+                let sent = if self.account == self.credentials.identity() {
+                    self.transport.send(request)
+                } else {
+                    self.transport.send_to_another(request)
+                };
                 match calls {
                     // The request is looked at first: an answer that came isn't given up.
                     Some(calls) => match select(sent, pin!(calls.called())).await {

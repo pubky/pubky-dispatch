@@ -499,6 +499,10 @@ impl PeerDispatch {
 }
 
 impl Transport for PeerDispatch {
+    fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let answer = self.handle(&request);
         Box::pin(async move { answer })

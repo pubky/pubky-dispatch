@@ -79,6 +79,7 @@ fn peer_futures_are_send(
 ) {
     assert_send(&app.flush_outbox_apart());
     assert_send(&app.flush_message_apart(""));
+    assert_send(&app.flush_message_at_once(""));
     assert_send(&app.peer_step(work, Some(answer)));
     assert_send(&ask.ask());
     assert_send(&app.ask_peer_directory(&[0; 32]));

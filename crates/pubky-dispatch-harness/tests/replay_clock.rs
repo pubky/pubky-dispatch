@@ -36,6 +36,10 @@ struct SlowDirectory {
 }
 
 impl Transport for SlowDirectory {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        Box::pin(Arc::clone(&self.clock).sleep(ms))
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let directory = request.method == "GET"

@@ -125,6 +125,10 @@ impl Holding {
 }
 
 impl Transport for Holding {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             if !self.holds(&request) {
@@ -299,6 +303,10 @@ struct Calling {
 }
 
 impl Transport for Calling {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let calls = request.path_and_query.contains(self.path);
