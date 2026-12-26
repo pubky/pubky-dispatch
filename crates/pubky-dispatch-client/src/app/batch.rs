@@ -1189,7 +1189,8 @@ impl App {
     ///
     /// At most [`KEPT_RESENDS_PER_READ`] batches go in one call, as in a read of the feed,
     /// and none starts past the call's time budget. A batch that can't be sent now stays
-    /// kept, with those behind it, and doesn't fail the call, as in a flush.
+    /// kept, with those behind it, and doesn't fail the call, as in a flush. None goes while
+    /// the Dispatch's `retry_after` for an earlier one lasts (Dispatch wire 7.6).
     ///
     /// Returns what is left ([`KeptBatchesLeft`]).
     ///
@@ -1200,6 +1201,9 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
+            if self.kept_wait_now().is_some() && self.kept_ahead().await?.is_some() {
+                return Ok(KeptBatchesLeft::Unsent);
+            }
             let budget = self.begin_budget();
             match self.resume_kept(KEPT_RESENDS_PER_READ, Some(&budget)).await {
                 Err(error) if super::send::is_local(&error) => Err(error),
@@ -1415,15 +1419,11 @@ impl App {
         &mut self,
         budget: Option<&super::CallBudget>,
     ) -> Result<(Option<AppEvent>, bool), AppError> {
-        let now = self.now();
         let waiting = |kept: usize, code: Option<&str>| AppEvent::KeptBatchesWaiting {
             kept: u64::try_from(kept).unwrap_or(u64::MAX),
             code: code.map(str::to_owned),
         };
-        if let Some((from, until, code)) = self.kept_wait.clone()
-            && from <= now
-            && now < until
-        {
+        if let Some(code) = self.kept_wait_now().map(str::to_owned) {
             let kept = self.reader().scan_raw(PENDING_PREFIX).await?.len();
             if kept > 0 {
                 return Ok((Some(waiting(kept, Some(&code))), false));
@@ -1433,10 +1433,18 @@ impl App {
             Ok(left) => Ok((None, left)),
             Err(error @ (AppError::Transport(_) | AppError::Dispatch(_))) => {
                 let kept = self.reader().scan_raw(PENDING_PREFIX).await?.len();
-                Ok((Some(waiting(kept, error.code_text())), false))
+                Ok((Some(waiting(kept, error.waited_code())), false))
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// The code of the answer whose wait for the kept batches lasts now
+    /// ([`App::note_kept_wait`]).
+    fn kept_wait_now(&self) -> Option<&str> {
+        let now = self.now();
+        let (from, until, code) = self.kept_wait.as_ref()?;
+        (*from <= now && now < *until).then_some(code.as_str())
     }
 
     /// Note a kept batch's send answered `429 rate_limited`, or an unknown code that asks to
@@ -1444,7 +1452,7 @@ impl App {
     /// device clock ([`App::resume_batches_before_feed`]).
     fn note_kept_wait(&mut self, error: &AppError) {
         if let Some(wait) = error.asked_wait(self.now()) {
-            let code = error.code_text().unwrap_or_default().to_owned();
+            let code = error.waited_code().unwrap_or_default().to_owned();
             self.kept_wait = Some((wait.start, wait.end, code));
         }
     }

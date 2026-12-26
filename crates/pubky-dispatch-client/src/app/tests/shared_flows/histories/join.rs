@@ -512,6 +512,8 @@ async fn test_history_join_waits_until_the_record_can_be_written() {
         assert_eq!(background(&s, &mut phone).await, 0, "{uploaded}");
         assert_eq!(moved(&s, &phone, "a").await, MOVED_LATER);
         phone.receive(None).await.unwrap();
+        // The listing the loss owes once its steps are done.
+        phone.receive(None).await.unwrap();
         background(&s, &mut phone).await;
         for (natural, file) in ["a", "b"].iter().zip(&files) {
             let listed = Moved::Listed(vec![file.name]);
@@ -849,6 +851,8 @@ async fn test_history_joins_nothing_at_a_service_the_identity_left() {
     phone.finish_history_task(&mut run, written).await.unwrap();
     assert_eq!(background(&s, &mut phone).await, 0);
     assert_eq!(s.w.dispatch.applied().len(), applied);
+    phone.receive(None).await.unwrap();
+    // The listing the loss owes once its steps are done.
     phone.receive(None).await.unwrap();
     background(&s, &mut phone).await;
     let [first, _] = files;

@@ -427,7 +427,8 @@ impl AppError {
 
     /// The wait a Dispatch asks for that answered `429 rate_limited`, or an unknown code that asks
     /// to try again later (Dispatch wire 7.6): from `now`, by the device clock. An answer given
-    /// before the body was read asks for one too, though it is final for nothing.
+    /// before the body was read asks for one too, though it is final for nothing (Dispatch wire
+    /// 7.1). Zero seconds are no wait.
     pub(super) fn asked_wait(&self, now: u64) -> Option<Range<u64>> {
         let AppError::Dispatch(answer) = self else {
             return None;
@@ -446,7 +447,16 @@ impl AppError {
             _ => None,
         };
         let wait_ms = seconds?.saturating_mul(1000);
-        Some(now..now.saturating_add(wait_ms))
+        (wait_ms > 0).then(|| now..now.saturating_add(wait_ms))
+    }
+
+    /// [`AppError::code_text`], and the code of an answer given before the body was read
+    /// ([`ClientError::BodyUnread`]): what an app that waits after the error waits for.
+    pub(super) fn waited_code(&self) -> Option<&str> {
+        match self.unkept() {
+            AppError::Dispatch(ClientError::BodyUnread { code, .. }) => Some(code.as_str()),
+            _ => self.code_text(),
+        }
     }
 
     /// The error, without the [`AppError::Kept`] or [`AppError::Ahead`] around it.
@@ -942,6 +952,7 @@ mod tests {
             (read(limited, Some(5)), Some(7..5_007)),
             (read(limited, Some(u64::MAX)), Some(7..u64::MAX)),
             (read(limited, None), None),
+            (read(limited, Some(0)), None),
             (read(ErrorCode::QuotaExceeded, Some(5)), None),
             (unread(429, limited), Some(7..5_007)),
             (unread(413, ErrorCode::TooLarge), None),

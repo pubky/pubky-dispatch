@@ -244,7 +244,10 @@ async fn test_limited_message_past_its_deadline_is_given_up() {
     let (s, mut app, _, contact) = limited_contact(20).await;
     let old = app.sign_message(note_to(contact.pubky, "old")).unwrap();
     s.w.clock.advance_ms(30 * DAY_MS - 1_800_000);
-    let old = app.queue_stored(old.plaintext()).await.unwrap();
+    let old = app
+        .queue_stored(old.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     app.hold_message("sample", &old).await.unwrap();
     let refusal = ("inbox".to_owned(), rate_limited(3_600));
     contact.dispatch.lock().faults.push_back(refusal);
@@ -267,7 +270,10 @@ async fn test_limited_flush_gives_up_an_expired_message_first() {
     s.w.clock.advance_ms(30 * DAY_MS - 1_800_000);
     queue_to(&s, &mut app, &[contact.pubky]).await;
     s.w.clock.advance_ms(1);
-    let old = app.queue_stored(old.plaintext()).await.unwrap();
+    let old = app
+        .queue_stored(old.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     s.w.clock.advance_ms(1_800_000);
     app.flush_outbox_apart().await.unwrap();
     drive(&mut app).await;
