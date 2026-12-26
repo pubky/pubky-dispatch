@@ -5815,9 +5815,8 @@ impl App {
     async fn ready_local(&mut self) -> Result<(), AppError> {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
-        let reload = self.needs_reload();
-        let told = reload || !self.told_loaded;
-        if reload {
+        if self.needs_reload() {
+            self.told_loaded = false;
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
@@ -5838,7 +5837,7 @@ impl App {
         self.keep_read_decisions().await?;
         self.client
             .hold_own_writes(self.recovery_required().map(|n| n.generation));
-        if told {
+        if !self.told_loaded {
             self.load_told().await?;
         }
         Ok(())
@@ -6136,14 +6135,15 @@ impl App {
     }
 
     /// The batch's operations, signed for the generation the app follows, with the
-    /// deferred cursor move when there is room for it (Dispatch spec 8.2).
+    /// deferred cursor move when there is room for it (Dispatch spec 8.2) and no key bundle
+    /// part to read before it ([`App::key_parts_owed`]).
     pub(crate) fn sign_ops(
         &self,
         ops: Vec<(Vec<Condition>, OpKind)>,
         cursor_to: Option<u64>,
     ) -> Result<Batch, AppError> {
         let cursor = cursor_to
-            .filter(|seq| *seq > self.state.cursor.at_service)
+            .filter(|seq| *seq > self.state.cursor.at_service && !self.key_parts_owed())
             .map(|seq| seq.min(self.put_back_limit(None)))
             .map(|seq| Position {
                 generation: self.state.cursor.generation,

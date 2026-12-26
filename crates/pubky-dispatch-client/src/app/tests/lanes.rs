@@ -726,6 +726,7 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
     for case in [
         "next generation",
         "next generation after a look-up under way",
+        "next generation and an earlier clock after a look-up under way",
         "next generation by a look-up under way",
         "certificate renewed",
         "read failed",
@@ -764,10 +765,12 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
         let mut look_up = None;
         match case {
             "next generation" => next_generation(),
-            "next generation after a look-up under way" => {
+            "next generation after a look-up under way"
+            | "next generation and an earlier clock after a look-up under way" => {
                 look_up = Some(look_up_under_way(&mut app, &carol, &latent).await);
-                // Which read began first isn't told by the clock.
-                s.w.clock.set_ms(s.w.clock.now_ms() - 1);
+                if case.contains("clock") {
+                    s.w.clock.set_ms(s.w.clock.now_ms() - 1);
+                }
                 next_generation();
             }
             "next generation by a look-up under way" => {
