@@ -25,7 +25,7 @@ use crate::app::{
     OutgoingMessage, RecordContent, RecordRead, RecordTarget, Refusal, UNDELIVERABLE_QUICK_MS,
     UNDELIVERABLE_RETRY_MS, UndeliverableReason, Unopened, WriteBase, claim_conflict,
 };
-use crate::error::TransportError;
+use crate::error::{StoreError, TransportError};
 use crate::store::StoreHandle;
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::DISPATCH_ORIGIN as ORIGIN;
@@ -12700,6 +12700,70 @@ async fn test_records_missed_item_listing_failure_consumes_nothing_after_it() {
     let listed = last_request(&s, |l| l.contains("records?collection")).unwrap();
     let read_on = last_request(&s, |l| l.contains("/feed?")).unwrap();
     assert!(listed < read_on, "{:?}", s.log());
+}
+
+/// Dispatch spec 6.4: a write that can't tell from the store whether an earlier one may go
+/// goes nowhere itself. Whichever read of a provider loss's record fails, the last of a block
+/// and an unblock stands once the call is made again.
+#[tokio::test]
+async fn test_write_whose_kept_batch_meets_a_store_failure_never_overtakes_it() {
+    let peer = [22; 32];
+    for blocks_last in [false, true] {
+        for after in 0.. {
+            let s = Setup::new();
+            let (mut app, store) = join_with_faults(&s).await;
+            if blocks_last {
+                app.deny(&peer).await.unwrap();
+            }
+            let change = async |app: &mut App, blocks: bool| {
+                if blocks {
+                    app.deny(&peer).await
+                } else {
+                    app.undeny(&peer).await
+                }
+            };
+            // The first change isn't answered, and was never applied: it is kept.
+            s.w.dispatch.fail_next(Fault::Unanswered {
+                path: "ops".into(),
+                after: 0,
+            });
+            let first = change(&mut app, !blocks_last).await.unwrap_err();
+            assert!(first.kept_batch().is_some(), "{first:?}");
+
+            store.fail_get(crate::app::recovery::keys::LOSS.as_bytes(), after);
+            let answer = change(&mut app, blocks_last).await;
+            let was_never_met = store.withdraw_failing_get();
+            if let Err(error) = answer {
+                let unavailable = AppError::Store(StoreError::Unavailable);
+                assert_eq!(error.unkept(), &unavailable, "read {after}");
+                change(&mut app, blocks_last).await.unwrap();
+            }
+            read_on(&mut app).await;
+            assert!(app.kept_batches().await.unwrap().is_empty());
+            let is_denied = app.allow_list().await.unwrap().deny.contains(&peer);
+            assert_eq!(is_denied, blocks_last, "read {after}");
+            if was_never_met {
+                assert!(after > 1, "the checks before both batches were failed");
+                break;
+            }
+        }
+    }
+}
+
+/// An app on a store that can fail, joined and read to the end of its feed.
+async fn join_with_faults(s: &Setup) -> (App, Arc<FaultStore>) {
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    let request = s.approve(&app_keys("wallet"), &ALL_PERMISSIONS);
+    let mut app = App::join(
+        s.env_on(store.clone()),
+        s.protocol.clone(),
+        World::config(),
+        request,
+    )
+    .await
+    .unwrap();
+    app.receive_known(None).await.unwrap();
+    (app, store)
 }
 
 /// A Dispatch that shows one `missed` item after another can't make a read list again and
