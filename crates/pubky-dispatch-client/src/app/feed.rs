@@ -596,11 +596,10 @@ impl App {
             Either::Left((result, _)) => result,
             Either::Right(((), read)) => read.await,
         };
-        let unanswered = |error: &AppError| {
-            matches!(
-                error.unkept(),
-                AppError::Dispatch(_) | AppError::Transport(_)
-            )
+        // A read the app ended itself waits for no look either ([`App::reads_give_way_to`]).
+        let unanswered = |error: &AppError| match error.unkept() {
+            AppError::Transport(error) => *error != crate::error::TransportError::GaveWay,
+            error => matches!(error, AppError::Dispatch(_)),
         };
         if !(self.state.health.unanswered() && result.as_ref().is_err_and(unanswered)) {
             return (result, None);

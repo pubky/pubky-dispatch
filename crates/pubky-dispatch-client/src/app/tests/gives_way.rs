@@ -1,5 +1,6 @@
-//! A batch whose first try gives way to a call that waits for the app
-//! ([`OpBatch::gives_way_to`]): what an ended try leaves, and which requests are never ended.
+//! What gives way to a call that waits for the app: a batch's first try
+//! ([`OpBatch::gives_way_to`]), and the reads of a call that hasn't written yet
+//! ([`App::reads_give_way_to`]). What an ended request leaves, and which are never ended.
 
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +17,7 @@ use super::*;
 use crate::app::health::ServiceHealth;
 use crate::app::{
     AppError, ClaimOp, KeptBatchesLeft, OpBatch, RecordTarget, Refusal, WaitingCall, WaitingCalls,
+    Woken,
 };
 use crate::client::Submitted;
 use crate::error::TransportError;
@@ -498,4 +500,166 @@ async fn test_batch_that_gives_way_sends_the_same_requests_when_no_call_waits() 
         logs.push(s.router.log().split_off(from));
     }
     assert_eq!(logs[0], logs[1]);
+}
+
+fn read_gave_way<T>(told: Result<T, AppError>) -> bool {
+    told.is_err_and(|error| error == AppError::from(TransportError::GaveWay))
+}
+
+/// A read under way ends for a call that waits, none is begun while one still does, and once none
+/// does the next read gets its answer. All that tells nothing of the service.
+#[tokio::test]
+async fn test_read_gives_way_and_none_is_begun_while_a_call_waits() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let holding = Holding::of(&s);
+    let calls = WaitingCalls::default();
+    let _reads = app.reads_give_way_to(&calls);
+    holding.hold("/feed");
+    let read = holding
+        .while_a_call_waits(app.receive(None), &calls, false)
+        .await;
+    assert!(read_gave_way(read));
+    assert_eq!(app.state.health, ServiceHealth::default());
+
+    let waiting = calls.add();
+    let requests = s.router.log().len();
+    assert!(read_gave_way(app.receive(None).await));
+    assert_eq!(s.router.log().len(), requests, "nothing is asked");
+    drop(waiting);
+    app.receive(None).await.unwrap();
+}
+
+/// Once what [`App::reads_give_way_to`] returned is dropped, a read runs to its answer whoever
+/// waits. The wait for the feed does so all along: it doesn't hold the app.
+#[tokio::test]
+async fn test_other_reads_run_to_their_answer_while_a_call_waits() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let holding = Holding::of(&s);
+    let calls = WaitingCalls::default();
+    let reads = app.reads_give_way_to(&calls);
+    let wait = app.feed_wait(1);
+    holding.hold("/feed");
+    let woken = holding.while_a_call_waits(wait.wait(), &calls, true).await;
+    assert_eq!(woken, Woken::Quiet);
+
+    drop(reads);
+    holding.hold("/feed");
+    let read = holding
+        .while_a_call_waits(app.receive(None), &calls, true)
+        .await;
+    read.unwrap();
+}
+
+/// A new batch and any other write run to their answer though the reads give way.
+#[tokio::test]
+async fn test_writes_run_to_their_answer_while_the_reads_give_way() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let holding = Holding::of(&s);
+    let calls = WaitingCalls::default();
+    let _reads = app.reads_give_way_to(&calls);
+    let (_, batch) = user_write(&s, &mut app, "n1").await;
+    holding.hold("/ops");
+    let told = holding.submit(&mut app, batch, &calls, true).await;
+    assert!(told.is_ok(), "{told:?}");
+    holding.hold("/ops");
+    let told = holding
+        .while_a_call_waits(app.deny(&[9; 32]), &calls, true)
+        .await;
+    assert!(told.is_ok(), "{told:?}");
+}
+
+/// The batches of earlier calls that a read sends again before the feed give way too. They stay
+/// in their order, the same bytes, and each is applied once, whether or not a try of the first
+/// one had arrived.
+#[tokio::test]
+async fn test_kept_batch_sent_again_gives_way_to_a_call_and_goes_once_in_its_place() {
+    for (first_arrives, again_arrives) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let case = format!("{first_arrives} {again_arrives}");
+        let s = Setup::new(false);
+        let mut app = s.join("wallet").await;
+        let before = written(&s).len();
+        let holding = Holding::of(&s);
+        let calls = WaitingCalls::default();
+        holding.arrives.store(first_arrives, Ordering::SeqCst);
+        holding.hold("/ops");
+        let (first, batch) = user_write(&s, &mut app, "n1").await;
+        let batch = batch.gives_way_to(&calls);
+        let told = holding.submit(&mut app, batch, &calls, false).await;
+        assert!(gave_way(&told), "{case}: {told:?}");
+        let (second, batch) = user_write(&s, &mut app, "n2").await;
+        app.submit_batch(batch).await.unwrap_err();
+        let kept = app.kept_in_order().await.unwrap();
+        assert_eq!(kept.len(), 2, "{case}");
+
+        holding.arrives.store(again_arrives, Ordering::SeqCst);
+        holding.hold("/ops");
+        let reads = app.reads_give_way_to(&calls);
+        let read = holding
+            .while_a_call_waits(app.receive(None), &calls, false)
+            .await;
+        assert!(read_gave_way(read), "{case}");
+        assert_eq!(app.state.health, ServiceHealth::default(), "{case}");
+        let bytes = |kept: Vec<([u8; 16], crate::app::batch::PendingBatch)>| {
+            let kept = kept.into_iter().map(|(id, batch)| (id, batch.body));
+            kept.collect::<Vec<_>>()
+        };
+        let still = app.kept_in_order().await.unwrap();
+        assert_eq!(bytes(still), bytes(kept), "{case}");
+        let arrived = usize::from(first_arrives || again_arrives);
+        assert_eq!(written(&s).len(), before + arrived, "{case}");
+
+        drop(reads);
+        send_all(&mut app).await;
+        let keys = ["n1", "n2"].map(|name| app.record_key(&target(name)).unwrap());
+        assert_eq!(written(&s)[before..], keys, "{case}");
+        assert_eq!(s.peer.received(), [first, second], "{case}");
+    }
+}
+
+/// The kept batches a call sends that has begun to write run to their answer.
+#[tokio::test]
+async fn test_kept_batch_sent_again_runs_to_its_answer_once_no_read_gives_way() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let holding = Holding::of(&s);
+    let calls = WaitingCalls::default();
+    holding.hold("/ops");
+    let (_, batch) = user_write(&s, &mut app, "n1").await;
+    let batch = batch.gives_way_to(&calls);
+    let told = holding.submit(&mut app, batch, &calls, false).await;
+    assert!(gave_way(&told), "{told:?}");
+    drop(app.reads_give_way_to(&calls));
+    holding.hold("/ops");
+    let left = holding
+        .while_a_call_waits(app.send_kept_batches(), &calls, true)
+        .await;
+    assert_eq!(left.unwrap(), KeptBatchesLeft::Nothing);
+}
+
+/// The reads still give way after the app presents another certificate or loads its state anew,
+/// as either can happen in the middle of a call.
+#[tokio::test]
+async fn test_reads_go_on_giving_way_with_another_client() {
+    for reloads in [false, true] {
+        let s = Setup::new(false);
+        let mut app = s.join("wallet").await;
+        let holding = Holding::of(&s);
+        let calls = WaitingCalls::default();
+        let _reads = app.reads_give_way_to(&calls);
+        if reloads {
+            app.reload = true;
+        } else {
+            app.rebuild_client().unwrap();
+        }
+        holding.hold("/feed");
+        let read = holding
+            .while_a_call_waits(app.receive(None), &calls, false)
+            .await;
+        assert!(read_gave_way(read), "{reloads}");
+    }
 }

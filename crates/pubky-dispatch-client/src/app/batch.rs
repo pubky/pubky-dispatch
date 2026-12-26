@@ -1268,6 +1268,16 @@ impl App {
         limit: usize,
         budget: Option<&super::CallBudget>,
     ) -> Result<bool, AppError> {
+        let left = Box::pin(self.resume_kept_body(limit, budget)).await;
+        self.client.give_way_to(std::sync::Weak::new());
+        left
+    }
+
+    async fn resume_kept_body(
+        &mut self,
+        limit: usize,
+        budget: Option<&super::CallBudget>,
+    ) -> Result<bool, AppError> {
         match self.refuse_before_upload().await {
             Err(AppError::Refused(_)) => return Ok(false),
             checked => checked?,
@@ -1282,6 +1292,9 @@ impl App {
                 break;
             }
             let batch = self.without_stale_cursor(Batch::from_body(pending.body.clone())?)?;
+            // It is kept whatever becomes of this try, so a call that still reads needn't wait
+            // for its answer ([`App::reads_give_way_to`]).
+            self.client.give_way_as_reads();
             // Never sent, as its record shows: no answer of it can be ambiguous, so it has
             // no window, and goes out as a first send would, an attempt in it only while the
             // app may attempt (Dispatch spec 12.4).

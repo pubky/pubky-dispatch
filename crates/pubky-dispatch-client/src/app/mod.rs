@@ -87,7 +87,7 @@ mod send;
 #[cfg(test)]
 mod tests;
 
-pub use calls::{WaitingCall, WaitingCalls};
+pub use calls::{ReadsGiveWay, WaitingCall, WaitingCalls};
 pub use chain::{HELD_MARKS, STUBS_KEPT_FOR_MS};
 pub use display::{DisplayRead, DisplayReceipt};
 pub use error::{Alarm, AppError, KeptAhead, Refusal, WontDeliver};
@@ -5861,7 +5861,9 @@ impl App {
             self.own_lists = None;
             self.validate_waiting_state()?;
             self.check_saved_records()?;
-            self.client = self.own_read_client()?;
+            let mut client = self.own_read_client()?;
+            client.keep_reads_giving_way(&self.client);
+            self.client = client;
             display::restore(&self.client, &self.state)?;
             self.service_time_dirty = false;
             // The reload is done only once the kept duty events it may owe the host are
@@ -6201,7 +6203,8 @@ impl App {
         Ok(())
     }
 
-    fn install_client(&mut self, client: DispatchClient) {
+    fn install_client(&mut self, mut client: DispatchClient) {
+        client.keep_reads_giving_way(&self.client);
         self.client = client;
         self.client
             .hold_own_writes(self.recovery_required().map(|n| n.generation));

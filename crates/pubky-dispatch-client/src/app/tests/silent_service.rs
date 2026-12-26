@@ -475,6 +475,24 @@ async fn test_silent_service_look_holds_nobody_up() {
     ends(s.app.receive(None)).await.unwrap();
 }
 
+/// Nor does the look hold up a call whose own reads the host no longer waits for.
+#[tokio::test]
+async fn test_silent_service_look_ends_with_a_read_that_gave_way() {
+    let (mut s, net) = without_network().await;
+    *net.hangs.lock().unwrap() = true;
+    let calls = WaitingCalls::default();
+    let _reads = s.app.reads_give_way_to(&calls);
+    let comes = async {
+        while !net.seen("homeserver asked") {
+            tokio::task::yield_now().await;
+        }
+        calls.add()
+    };
+    let (read, _waiting) = ends(join(s.app.receive(None), comes)).await;
+    assert_eq!(read, Err(AppError::Transport(TransportError::GaveWay)));
+    assert!(!net.seen("service failed"));
+}
+
 /// A Homeserver that gave the look no answer isn't waited for a second time, though the own
 /// document tells what an answer the pinned key didn't sign means (Dispatch spec 12.7).
 #[tokio::test]
