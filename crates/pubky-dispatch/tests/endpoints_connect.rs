@@ -22,7 +22,7 @@ use pubky_dispatch_core::records::{
     AppCert, AppCertBody, IdentityBody, IdentityDoc, ListedApp, RenewedCert,
 };
 use pubky_dispatch_core::sig::SignedDoc;
-use serde_json::json;
+use serde_json::{Value, json};
 use support::{code_of as code, revoke_time as at, *};
 
 /// The document hash of the newest `identity.json` alice's account holds.
