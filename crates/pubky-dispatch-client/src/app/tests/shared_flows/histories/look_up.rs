@@ -48,21 +48,18 @@ async fn test_history_look_up_of_a_file_it_cant_read_cant_tell() {
             _ => spoil(&s, StoredKind::File, &second.name, Some(b"{}")),
         }
         let found = look_up(&s, &phone, &["a", "b"]).await;
-        let cant_tell = if spoiled == "down" {
-            FOUND_LATER
+        let expected = if spoiled == "down" {
+            [FOUND_LATER, FOUND_LATER]
         } else {
-            let values = vec![value(&["1"])];
-            Found::CantTell {
-                later: false,
-                values,
-            }
+            [
+                Found::CantTell {
+                    later: false,
+                    values: vec![value(&["1"])],
+                },
+                Found::Values(vec![value(&["2"])]),
+            ]
         };
-        assert_eq!(found.first(), Some(&cant_tell), "{spoiled}");
-        assert_eq!(
-            found.get(1) == Some(&Found::Values(vec![value(&["2"])])),
-            spoiled != "down",
-            "{spoiled}: {found:?}"
-        );
+        assert_eq!(found, expected, "{spoiled}");
     }
 }
 

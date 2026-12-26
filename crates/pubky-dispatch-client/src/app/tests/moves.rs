@@ -229,6 +229,20 @@ pub(crate) async fn join(w: &World, router: &Router) -> App {
     .await
 }
 
+async fn join_with_fresh_store() -> (World, Router, App) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let app = join_on(
+        &w,
+        &router,
+        Arc::new(MemoryStore::new()),
+        w.protocol.clone(),
+        &[Permission::ReplyAdd],
+    )
+    .await;
+    (w, router, app)
+}
+
 pub(crate) fn next_key() -> SigningKey {
     SigningKey::from_bytes(&seed("service/alice/next"))
 }
@@ -267,6 +281,16 @@ pub(crate) fn publish_at(
         .unwrap();
     to.deliver_identity(&doc).unwrap();
     doc
+}
+
+fn publish_generation_two(w: &World, next: &ScriptedDispatch, key: &SigningKey) {
+    publish_at(
+        w,
+        next,
+        Inbox::new(NEXT, key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
 }
 
 /// The transition proof of the first chain item the app wrote at `dispatch`.
@@ -362,13 +386,7 @@ async fn test_move_followed_from_a_frozen_feed() {
     assert!(report.stopped);
     assert_eq!(next.uploads().len(), 1);
     // The signer publishes generation 2 naming the next service.
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
     assert!(!report.stopped, "{:?}", report.events);
     assert!(has(&report.events, |e| matches!(
@@ -441,13 +459,7 @@ async fn test_move_followed_from_a_410_answer() {
     assert_eq!(next.uploads().len(), 1);
     // Nothing was applied at the frozen service.
     assert_eq!(w.effects(), 0);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
@@ -487,13 +499,7 @@ async fn test_move_found_through_the_public_read() {
         ProviderStatus::AwaitingMove { next_generation: 2 }
     );
     assert_eq!(next.uploads().len(), 1);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     assert_eq!(
         app.follow_provider().await.unwrap(),
         ProviderStatus::Followed { generation: 2 }
@@ -791,13 +797,7 @@ async fn test_move_import_conflict_is_reported_and_the_move_goes_on() {
         e,
         AppEvent::EvidenceRefused { code } if code == "conflict"
     )));
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     assert_eq!(
         app.follow_provider().await.unwrap(),
         ProviderStatus::Followed { generation: 2 }
@@ -849,13 +849,7 @@ async fn test_move_compares_the_admission_lists() {
                            "written_by": pubky_dispatch_core::enc::zbase32_encode(&me) }],
     }));
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
@@ -908,13 +902,7 @@ async fn test_sender_disposition_move_keeps_the_flags_and_the_refresh_time() {
     router.add(NEXT, &next);
     w.clock.advance_ms(60_000);
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     app.receive(None).await.unwrap();
     assert_eq!(app.cursor().generation, 2);
     // The export carried the flags: the copy stays as it was, refreshed no sooner.
@@ -950,13 +938,7 @@ async fn test_move_registers_again_a_key_the_next_service_rolled_back() {
         inner.kids.retain(|kid, _| Some(*kid) == first_kid);
     }
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
@@ -992,13 +974,7 @@ async fn test_move_next_service_showing_another_copys_key_pauses() {
         held.receive_n = Some(1);
     }
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let applied = next.applied().len();
     let report = app.receive(None).await.unwrap();
     assert!(report.stopped);
@@ -1118,13 +1094,7 @@ async fn test_move_with_kept_batches_at_the_cap_completes() {
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The switch's one commit carries both kept batches; the move completes.
     app.receive(None).await.unwrap();
     assert_eq!(app.cursor().generation, 2);
@@ -1228,13 +1198,7 @@ async fn moved_world(store: Arc<dyn StateStore>) -> (World, Router, Arc<Scripted
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let seq = note_at(&w, &next, me, "after");
     (w, router, next, seq)
 }
@@ -5077,13 +5041,7 @@ async fn test_move_adds_back_deny_entries_before_kept_peers() {
     }
     router.add(NEXT, &next);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     app.refresh_identity().await.unwrap();
     let _ = app.receive(None).await;
     app.receive(None).await.unwrap();
@@ -5124,13 +5082,7 @@ async fn test_move_without_lists_read_compares_nothing_and_completes() {
     next.lock().shared.kept.remove(&carol);
     router.add(NEXT, &next);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     app.refresh_identity().await.unwrap();
     let _ = app.receive(None).await;
     app.receive(None).await.unwrap();
@@ -6549,13 +6501,7 @@ async fn test_move_reads_the_old_feed_past_pages_of_entries_alone() {
     let report = app.receive_known(None).await.unwrap();
     assert!(report.stopped);
     assert_eq!(next.uploads().len(), 1, "{:?}", report.events);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
@@ -6577,13 +6523,7 @@ async fn test_move_stuck_at_a_gone_next_service_follows_a_newer_loss() {
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The next service is gone before the app re-registers there: the move is stuck.
     router.remove(NEXT);
     let error = app.receive(None).await.unwrap_err();
@@ -6693,13 +6633,7 @@ async fn test_move_carries_kept_batches_to_the_next_service() {
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
@@ -6825,13 +6759,7 @@ async fn test_unseen_move_sends_a_kept_batch_again_and_its_conflict_shows_it_app
     let n_key = next_key();
     let next = w.dispatch.import_into_at(n_key.to_bytes(), NEXT);
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The app learns of the move from its identity.json, before reading the old feed.
     app.refresh_identity().await.unwrap();
     let report = app.receive(None).await.unwrap();
@@ -6873,13 +6801,7 @@ async fn test_unseen_move_after_a_lost_reply_grant_answer_keeps_receiving() {
     let n_key = next_key();
     let next = w.dispatch.import_into_at(n_key.to_bytes(), NEXT);
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     app.refresh_identity().await.unwrap();
     let report = app.receive(None).await.unwrap();
     assert!(
@@ -6921,13 +6843,7 @@ async fn test_move_after_a_lost_reply_removal_answer_forgets_the_grant() {
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
@@ -6965,13 +6881,7 @@ async fn test_move_after_a_lost_reply_grant_answer_grants_again_at_the_next_send
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
@@ -7094,13 +7004,7 @@ async fn test_restore_then_move_keeps_no_peer_the_backup_alone_keeps() {
         )
         .await
         .unwrap();
-        publish_at(
-            &w,
-            &next,
-            Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-            2,
-            None,
-        );
+        publish_generation_two(&w, &next, &n_key);
         restored.refresh_identity().await.unwrap();
         let _ = restored.receive(None).await;
         restored.receive(None).await.unwrap();
@@ -7506,13 +7410,7 @@ async fn test_move_settling_an_applied_effect_clears_its_retry_count() {
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     // Settled at the Dispatch: processed, its count gone, in memory and in the store.
@@ -7544,13 +7442,7 @@ async fn test_move_settles_an_effect_the_old_service_applied() {
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
@@ -8809,13 +8701,7 @@ async fn test_not_current_from_a_service_the_identity_left_follows_the_move() {
     let n_key = next_key();
     let next = w.dispatch.import_into_at(n_key.to_bytes(), NEXT);
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The old service answers `403 not_current`, which says nothing once the identity left
     // it (Dispatch wire 7.2).
     w.dispatch.fail_next(Fault::Error {
@@ -8978,13 +8864,7 @@ async fn test_move_lists_batch_is_kept_and_sent_again_unchanged() {
         "peers": [], "deny": [], "flagged": [], "invite_codes": [],
     }));
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The re-registration goes through; the batch adding carol back doesn't.
     next.fail_next(Fault::Unreachable {
         path: "ops".into(),
@@ -9022,13 +8902,7 @@ async fn test_unsigned_404_with_a_newer_own_document_is_followed_not_erased() {
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The app holds the verified document naming the next service; then the old service
     // drops the account and the Homeserver serves no identity.json.
     assert!(matches!(
@@ -9593,13 +9467,7 @@ async fn test_restore_meeting_a_move_takes_a_later_registration() {
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     let mut events = Vec::new();
     for _ in 0..2 {
@@ -9981,13 +9849,7 @@ async fn test_feed_wait_across_a_move_followed_outside_a_read() {
         app.check_for_move().await.unwrap(),
         ProviderStatus::AwaitingMove { next_generation: 2 }
     );
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The document naming the next generation, taken outside a read: no wait at this
     // service can tell anything, and none is sent.
     app.refresh_identity().await.unwrap();
@@ -10047,13 +9909,7 @@ pub(super) async fn writes_kept_during_a_freeze_reach_the_next_service() {
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     assert!(app.receive_known(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     for _ in 0..6 {
         if !app.receive_known(None).await.unwrap().more {
             break;
@@ -10289,16 +10145,7 @@ async fn test_move_after_a_restore_takes_the_renewal_listed_since_the_backup() {
     // before it registers there (Dispatch spec 12.4 "Certificate"); without a renewal since
     // the backup the move goes as before.
     for renewed_since in [false, true] {
-        let w = World::new();
-        let router = Router::of(&w);
-        let mut app = join_on(
-            &w,
-            &router,
-            Arc::new(MemoryStore::new()),
-            w.protocol.clone(),
-            &[Permission::ReplyAdd],
-        )
-        .await;
+        let (w, router, mut app) = join_with_fresh_store().await;
         let me = app.app_id();
         app.receive(None).await.unwrap();
         let backup = app.backup().await.unwrap();
@@ -10319,13 +10166,7 @@ async fn test_move_after_a_restore_takes_the_renewal_listed_since_the_backup() {
         w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
         let next = w.dispatch.import_into(n_key.to_bytes());
         router.add(NEXT, &next);
-        publish_at(
-            &w,
-            &next,
-            Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-            2,
-            None,
-        );
+        publish_generation_two(&w, &next, &n_key);
         let mut restored = App::restore(
             router.env(&w, Arc::new(MemoryStore::new())),
             w.protocol.clone(),
@@ -10361,16 +10202,7 @@ async fn test_loss_after_a_restore_takes_the_listed_certificate_before_registeri
     // device of the app registered at the next service under the renewal. The restored
     // app reads its entry there and takes the listed certificate before it registers
     // (Dispatch spec 12.4 "Certificate"); its record under the earlier one would be refused.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10420,16 +10252,7 @@ async fn test_loss_after_a_restore_takes_the_listed_certificate_before_registeri
 async fn test_loss_after_a_restore_registers_over_an_entry_that_does_not_verify() {
     // At the next service the app's entry doesn't verify, at two reads: the restored app
     // signs the record it holds again and registers with it, in the same call.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10491,16 +10314,7 @@ async fn test_move_after_a_restore_and_a_document_read_takes_the_listed_certific
     // As above, but the restored app reads its newest identity.json first, so it follows
     // the move without reading the old service: it takes the listed certificate from its
     // entry at the next service before it registers there.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10517,13 +10331,7 @@ async fn test_move_after_a_restore_and_a_document_read_takes_the_listed_certific
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let mut restored = App::restore(
         router.env(&w, Arc::new(MemoryStore::new())),
         w.protocol.clone(),
@@ -10546,16 +10354,7 @@ async fn test_move_after_a_restore_and_a_document_read_takes_the_listed_certific
 /// and the registration goes.
 #[tokio::test]
 async fn test_loss_to_an_empty_service_settles_a_base_left_unread() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10615,16 +10414,7 @@ async fn test_loss_to_an_empty_service_settles_a_base_left_unread() {
 /// read sends the registration under the certificate taken, not the bytes kept before.
 #[tokio::test]
 async fn test_loss_after_a_restore_sends_the_registration_for_the_record_taken() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10699,16 +10489,7 @@ async fn test_loss_after_a_restore_sends_the_registration_for_the_record_taken()
 /// registration for the record taken.
 #[tokio::test]
 async fn test_move_after_a_restore_sends_the_registration_for_the_record_taken() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10724,13 +10505,7 @@ async fn test_move_after_a_restore_sends_the_registration_for_the_record_taken()
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let store = Arc::new(FaultStore::new(
         Arc::new(MemoryStore::new()),
         StoreFault::None,
@@ -10787,16 +10562,7 @@ async fn test_loss_after_a_restore_registers_nothing_at_a_service_named_no_more(
     // After a restore the app follows a loss to the next service and reads its entry there
     // first. That answer carries a newer own identity.json, of a later generation: the
     // app registers nothing there, and the read follows that document.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10843,16 +10609,7 @@ async fn test_loss_after_a_restore_registers_nothing_at_a_service_named_no_more(
 async fn test_move_after_a_restore_registers_nothing_at_a_service_named_no_more() {
     // As above, for a move: the next service's answer carries a document of a later
     // generation, and nothing is registered there.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
     drop(app);
@@ -10925,16 +10682,7 @@ async fn read_into_nothing_here(
     change: Change,
     answer: NothingHere,
 ) -> (Router, App, Result<crate::app::ReceiveReport, AppError>) {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive_known(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -11105,16 +10853,7 @@ async fn test_move_reregister_directory_read_takes_newer_identity_doc() {
         NothingHere::LaterGeneration,
     ] {
         let row = format!("reregister {answer:?}");
-        let w = World::new();
-        let router = Router::of(&w);
-        let mut app = join_on(
-            &w,
-            &router,
-            Arc::new(MemoryStore::new()),
-            w.protocol.clone(),
-            &[Permission::ReplyAdd],
-        )
-        .await;
+        let (w, router, mut app) = join_with_fresh_store().await;
         let me = app.app_id();
         app.receive(None).await.unwrap();
         let n_key = next_key();
@@ -11176,16 +10915,7 @@ async fn test_move_to_destination_without_app_record_reaches_registration() {
     // headless refusal as no entry there and proceed to send the kept registration batch,
     // which is the app's first call at that service.
     for restored_case in [false, true] {
-        let w = World::new();
-        let router = Router::of(&w);
-        let mut app = join_on(
-            &w,
-            &router,
-            Arc::new(MemoryStore::new()),
-            w.protocol.clone(),
-            &[Permission::ReplyAdd],
-        )
-        .await;
+        let (w, router, mut app) = join_with_fresh_store().await;
         let me = app.app_id();
         app.receive(None).await.unwrap();
         let backup = app.backup().await.unwrap();
@@ -11240,16 +10970,7 @@ async fn test_unlisted_app_in_feed_stops_as_not_current() {
     // An `identity.json` delivered in the feed that lists the app in neither `apps` nor
     // `removed` (standing "none", Dispatch wire 3.8) stops the feed at that item, sets
     // `read_short`, emits `AppEvent::Removed`, and marks the app gone.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, _router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let mut body = app.own_identity().body().clone();
@@ -11269,16 +10990,7 @@ async fn test_move_over_an_entry_that_does_not_verify_registers_no_second_fresh_
     // Restored over an entry that doesn't verify, the app went on. A move then takes it to
     // the next service, whose entry doesn't verify either: it registers there as it is,
     // with no other fresh key and no other notice.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -11309,13 +11021,7 @@ async fn test_move_over_an_entry_that_does_not_verify_registers_no_second_fresh_
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     for _ in 0..3 {
         w.clock.advance_ms(1_000);
         restored.receive(None).await.unwrap();
