@@ -3970,3 +3970,81 @@ async fn test_role_signs_over_a_take_over_that_ended() {
         assert_eq!(first.version(), aborted.version() + 1, "{label}");
     }
 }
+
+#[tokio::test]
+async fn test_role_past_a_key_recovery_in_records_that_no_longer_read() {
+    // A recovery with the key alone stopped at its enrollment, and then this device's records
+    // no longer read. Nothing else can go on with that enrollment, so the same calls replace it.
+    for own in [true, false] {
+        let case = Enrolled::new().await;
+        let (world, store) = (&case.world, empty());
+        case.lose_backup("missing");
+        world.dispatch.fail_next(Fault::LoseAnswer {
+            path: "/enroll".into(),
+        });
+        let stopped = case.call(own).on(world, &store).await.unwrap_err();
+        assert!(matches!(stopped, SignerError::Dispatch(_)), "own: {own}");
+        let records = unreadable_state(&snapshot(world, &store));
+        replace(world, &store, &records);
+
+        let mut restored = case.call(own).on(world, &store).await.unwrap();
+        assert!(restored.records_replaced, "own: {own}");
+        assert_eq!(restored.cut_off, [case.lost_id()], "own: {own}");
+        case.signs_with_kept(&mut restored).await;
+    }
+}
+
+/// The next request at `path` gets no answer, and isn't applied.
+fn cut_off(world: &World, path: &str) {
+    world.dispatch.fail_next(Fault::Unanswered {
+        path: path.into(),
+        after: 0,
+    });
+}
+
+/// The Dispatch and the Homeserver hold `doc`, an earlier version, again.
+fn went_back_to(world: &World, doc: &IdentityDoc) {
+    let bytes = serde_json::to_vec(doc.signed()).unwrap();
+    world.homeserver.set(IDENTITY_PATH, bytes);
+    world.dispatch.set_back_to(doc);
+}
+
+#[tokio::test]
+async fn test_role_keeps_an_app_removed_that_only_a_cut_off_enrollment_shows() {
+    // This device removed an app, and was cut off in a provider loss, whose enrollment names
+    // that app revoked. Then its records no longer read, and every other copy is from before the
+    // removal.
+    for backup in ["missing", "current"] {
+        let case = Enrolled::new().await;
+        let (world, store) = (&case.world, &case.store);
+        let before = world.dispatch.identity_doc().unwrap();
+        let earlier = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+        let confirmed = UserConfirmed::shown_and_confirmed;
+        let env = world.env(store.clone());
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        signer.revoke(case.kept, None, confirmed()).await.unwrap();
+        cut_off(world, "/enroll");
+        let started = signer.declare_provider_loss(DISPATCH_ORIGIN, confirmed());
+        started.await.unwrap_err();
+        drop(signer);
+        let records = unreadable_state(&snapshot(world, store));
+        replace(world, store, &records);
+        went_back_to(world, &before);
+        world.dispatch.forget_removal(case.kept);
+        match backup {
+            "missing" => case.lose_backup(backup),
+            _ => world.homeserver.set(SIGNER_BACKUP_PATH, earlier),
+        }
+
+        let mut restored = Call::TakeOver.on(world, store).await.expect(backup);
+        assert!(restored.records_replaced, "{backup}");
+        // A restore from the backup leaves its revocation and removal to the next run.
+        restored.signer.complete_removals().await.unwrap();
+        let revoked = world.dispatch.app(&case.kept).revoked_at;
+        assert!(revoked.is_some(), "{backup}");
+        let doc = restored.signer.identity_doc().unwrap().unwrap();
+        assert!(doc.listed_cert(&case.kept).is_none(), "{backup}");
+        assert!(doc.data_epoch() > before.data_epoch(), "{backup}");
+        signs_on(world, &mut restored.signer).await;
+    }
+}

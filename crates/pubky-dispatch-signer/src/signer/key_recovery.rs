@@ -1573,19 +1573,10 @@ fn loss_found(records: state::ReadRecords, fresh: &SignerState) -> LossFound {
         }) => serde_json::to_vec(backup).ok(),
         _ => None,
     };
-    let enrolled_revoked: Vec<[u8; 16]> = match &flow {
-        Some(Flow::Recover {
-            origin,
-            enrollment: RecoveryEnrollment::Ready { enrollment, .. },
-        }) => Enrollment::verify(enrollment, &identity, origin)
-            .map(|signed| signed.revoked_apps().to_vec())
-            .unwrap_or_default(),
-        Some(Flow::Recover {
-            enrollment: RecoveryEnrollment::Preparing { revoked_apps, .. },
-            ..
-        }) => revoked_apps.clone(),
-        _ => Vec::new(),
-    };
+    let enrolled_revoked = flow
+        .as_ref()
+        .map(|flow| flow.enrolled_revoked(&identity))
+        .unwrap_or_default();
     if let Some(doc) = signed.and_then(|signed| state::stored_identity(signed, &identity).ok()) {
         local.signed_through = Some(local.signed_through.unwrap_or(0).max(doc.version()));
         local.epoch_through = Some(local.epoch_through.unwrap_or(0).max(doc.data_epoch()));
@@ -2576,6 +2567,11 @@ fn fresh_records(mut state: SignerState, local: &RestoreLocal) -> SignerState {
     }
     if local.unusable {
         state.alert(Alert::RecordsReplaced);
+    }
+    for app in &local.flow_revoked {
+        if !state.tombstones.contains(app) {
+            state.tombstones.push(*app);
+        }
     }
     // The removals of a version a damaged flow or a take-over signed, kept as the records' own:
     // as removed App IDs and their times, never as a copy a service must have reached.

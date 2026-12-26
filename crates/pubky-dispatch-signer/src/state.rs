@@ -1511,6 +1511,25 @@ impl Flow {
         }
     }
 
+    /// The App IDs the enrollment of a provider loss names revoked for good, where it verifies
+    /// for `identity` (Dispatch spec 12.6 step 1). They count as the records' own, whose state
+    /// may be the part that no longer reads.
+    pub(crate) fn enrolled_revoked(&self, identity: &[u8; 32]) -> Vec<[u8; 16]> {
+        match self {
+            Self::Recover {
+                origin,
+                enrollment: RecoveryEnrollment::Ready { enrollment, .. },
+            } => Enrollment::verify(enrollment, identity, origin)
+                .map(|signed| signed.revoked_apps().to_vec())
+                .unwrap_or_default(),
+            Self::Recover {
+                enrollment: RecoveryEnrollment::Preparing { revoked_apps, .. },
+                ..
+            } => revoked_apps.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     pub(crate) fn check_state(&self, state: &SignerState) -> Result<()> {
         self.check_copies(&state.identity)?;
         if matches!(self, Self::FirstAccountPresent { .. }) && !state.before_first_version() {
