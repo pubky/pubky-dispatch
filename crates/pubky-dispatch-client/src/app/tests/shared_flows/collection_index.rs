@@ -1,10 +1,13 @@
 //! The index of the held records by their collection (`recc/`): what it saves a read, and
 //! that it never differs from the records. Also the list of those needing care (`rcare/`).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
 use super::*;
-use crate::app::records::{HeldRecord, LIST_DUE, collection_prefix, previous, record_key_of};
+use crate::app::records::{
+    HeldRecord, HeldRow, LIST_DUE, collection_prefix, previous, record_key_of,
+};
 use crate::app::state::SCAN_PAGE;
 use crate::app::uploaded::{DIVERGENT_PREFIX, divergent_key};
 use crate::error::StoreError;
@@ -158,11 +161,40 @@ fn row_of(app: &App, collection: &Collection, key: &[u8; 32]) -> String {
     format!("{index}{}", pubky_dispatch_core::enc::b64(key))
 }
 
+async fn held_row(app: &App, collection: &Collection, key: &[u8; 32]) -> Option<HeldRow> {
+    let row = row_of(app, collection, key);
+    app.reader().get(&row).await.unwrap()
+}
+
 async fn row_is_live(app: &App, collection: &Collection, key: &[u8; 32]) -> Option<bool> {
-    app.reader()
-        .get(&row_of(app, collection, key))
-        .await
-        .unwrap()
+    let row = held_row(app, collection, key).await;
+    row.map(|row| row.live)
+}
+
+/// Every record the app holds has one row, which says of it what the record itself does, and there
+/// is no other row. How many there are.
+pub(super) async fn assert_rows_match(app: &App) -> usize {
+    let mut expected = BTreeMap::new();
+    let records = app.reader().scan::<HeldRecord>("rec/").await.unwrap();
+    for (key, _) in &records {
+        let key = pubky_dispatch_core::enc::unb64_array(key).unwrap();
+        let record = app.shared_record(&key).await.unwrap().unwrap();
+        let collection = Collection::new(&record.collection, record.policy.clone());
+        let row = HeldRow {
+            live: record.content != RecordContent::Deleted,
+            version: record.version,
+            written_at_ms: record.written_at_ms,
+            read_scope: record.policy.read_scope,
+            value_len: record.content.value().map_or(0, <[u8]>::len),
+        };
+        expected.insert(row_of(app, &collection, &key), row);
+    }
+    let rows = app.reader().scan::<HeldRow>("recc/").await.unwrap();
+    let rows = rows
+        .into_iter()
+        .map(|(rest, row)| (format!("recc/{rest}"), row));
+    assert_eq!(rows.collect::<BTreeMap<_, _>>(), expected);
+    records.len()
 }
 
 #[tokio::test]
@@ -246,7 +278,8 @@ async fn test_collection_index_row_without_its_record_is_corrupt() {
     let foreign = fill(&mut app, &other, 1, 0).await;
     // A row naming another collection's record is no better than one naming none.
     let mut tx = app.tx().unwrap();
-    tx.put(&row_of(&app, &read, &foreign[0]), &false).unwrap();
+    let row = held_row(&app, &other, &foreign[0]).await.unwrap();
+    tx.put(&row_of(&app, &read, &foreign[0]), &row).unwrap();
     app.commit(tx).await.unwrap();
     let refused = app.records_of(&read.name).await;
     assert!(matches!(refused, Err(AppError::Store(StoreError::Corrupt))));
@@ -296,14 +329,14 @@ async fn as_deleted(app: &App, key: &[u8; 32]) -> HeldRecord {
 
 #[derive(Clone, Copy, Debug)]
 enum BadRow {
-    NonBoolean,
+    Unreadable,
     MissingRecord,
     OtherCollection,
     WrongFlag,
 }
 
 const BAD_ROWS: [BadRow; 4] = [
-    BadRow::NonBoolean,
+    BadRow::Unreadable,
     BadRow::MissingRecord,
     BadRow::OtherCollection,
     BadRow::WrongFlag,
@@ -318,14 +351,12 @@ async fn with_bad_row(s: &Setup, bad: BadRow) -> App {
     let key = fill(&mut app, &collection, 1, 0).await[0];
     s.w.dispatch.drop_record(&key).unwrap();
     let row = row_of(&app, &items(), &key);
+    let of_record = held_row(&app, &collection, &key).await.unwrap();
     let mut tx = app.tx().unwrap();
     match bad {
-        BadRow::NonBoolean => tx.put(&row, &0).unwrap(),
-        BadRow::MissingRecord => {
-            tx.delete(&record_key_of(&key)).unwrap();
-            tx.put(&row, &true).unwrap();
-        }
-        BadRow::OtherCollection => tx.put(&row, &true).unwrap(),
+        BadRow::Unreadable => tx.put(&row, &true).unwrap(),
+        BadRow::MissingRecord => tx.delete(&record_key_of(&key)).unwrap(),
+        BadRow::OtherCollection => tx.put(&row, &of_record).unwrap(),
         // The record is held as a delete, and its row says that there is a copy.
         BadRow::WrongFlag => {
             tx.put(&record_key_of(&key), &as_deleted(&app, &key).await)
@@ -359,6 +390,42 @@ async fn test_collection_index_note_unlisted_rejects_bad_rows() {
             matches!(result, Err(AppError::Store(StoreError::Corrupt))),
             "{bad:?}"
         );
+    }
+}
+
+/// A row that says something else of its record than the record does isn't its row.
+#[tokio::test]
+async fn test_collection_index_rejects_a_row_that_differs_from_its_record() {
+    let s = Setup::new();
+    let mut app = wallet_on(&s, s.w.store.clone(), vec![items()]).await;
+    let key = fill(&mut app, &items(), 1, 0).await[0];
+    let row = held_row(&app, &items(), &key).await.unwrap();
+    let mut others = vec![row.clone(); 4];
+    others[0].version = RecordVersion::new(1, 0);
+    others[1].written_at_ms = None;
+    others[2].read_scope = "sample-b".into();
+    others[3].value_len += 1;
+    for (other, is_it) in others
+        .iter()
+        .map(|other| (other, false))
+        .chain([(&row, true)])
+    {
+        let mut tx = app.tx().unwrap();
+        tx.put(&row_of(&app, &items(), &key), other).unwrap();
+        app.commit(tx).await.unwrap();
+        let results = [
+            app.records_of(&items().name)
+                .await
+                .map(|records| records.len()),
+            previous_keys(&app).map(|keys| keys.len()),
+        ];
+        for result in results {
+            match result {
+                Ok(count) => assert!(is_it && count == 1, "{other:?}"),
+                Err(AppError::Store(StoreError::Corrupt)) => assert!(!is_it, "{other:?}"),
+                Err(error) => panic!("{other:?}: {error:?}"),
+            }
+        }
     }
 }
 

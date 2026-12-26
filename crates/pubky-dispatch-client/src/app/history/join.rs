@@ -51,6 +51,18 @@ pub(super) struct NewIndex {
     pub(super) root: (Stored, IndexRoot),
 }
 
+impl NewIndex {
+    /// Its files in the order they are written: the history file, the pages, then the root that
+    /// names them.
+    pub(super) fn files(&self) -> Vec<(StoredKind, &Stored)> {
+        let file = self.file.iter().map(|file| (StoredKind::File, file));
+        let pages = self.pages.iter().map(|(page, _)| (StoredKind::Page, page));
+        file.chain(pages)
+            .chain([(StoredKind::Root, &self.root.0)])
+            .collect()
+    }
+}
+
 /// What it takes to have an index at the Homeserver ([`App::plan_index`]).
 pub(super) enum Plan {
     /// Read these of its pages first: the Homeserver may have lost one.
@@ -85,25 +97,19 @@ pub(super) async fn remove(
     Ok(Outcome::Removed(paths))
 }
 
-/// Write the history file, the pages, then the root that names them, and read everything back:
-/// only what the identity's current Homeserver gives back is written.
+/// Write `files`, in this order, and read everything back: only what the identity's current
+/// Homeserver gives back is written. `false` where it takes no history file as large as the one
+/// among them.
 pub(super) async fn write(
     homeserver: &dyn HistoryHomeserver,
     identity: [u8; 32],
     place: &Place,
-    new: Box<NewIndex>,
-) -> Result<Outcome, TransportError> {
-    let file = new.file.iter();
-    let pages = new.pages.iter();
-    let files: Vec<(StoredKind, &Stored)> = file
-        .map(|file| (StoredKind::File, file))
-        .chain(pages.map(|(page, _)| (StoredKind::Page, page)))
-        .chain([(StoredKind::Root, &new.root.0)])
-        .collect();
+    files: &[(StoredKind, &Stored)],
+) -> Result<bool, TransportError> {
     let path = |(kind, file): &(StoredKind, &Stored)| kind.path(&place.folder, &file.name);
     let mut writing = None;
     let written = async {
-        for file in &files {
+        for file in files {
             writing = Some(file.0);
             homeserver
                 .put(identity, path(file), file.1.bytes.clone())
@@ -129,10 +135,8 @@ pub(super) async fn write(
     match written {
         // Another file may be smaller. A page or a root that is too large fails the move, since no
         // file is listed without them.
-        Err(TransportError::TooLarge(_)) if writing == Some(StoredKind::File) => {
-            Ok(Outcome::TooLarge)
-        }
-        written => written.map(|()| Outcome::Written(new)),
+        Err(TransportError::TooLarge(_)) if writing == Some(StoredKind::File) => Ok(false),
+        written => written.map(|()| true),
     }
 }
 

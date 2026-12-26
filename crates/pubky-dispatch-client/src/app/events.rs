@@ -874,8 +874,8 @@ pub enum AppEvent {
     KeptBatchesWaiting {
         /// How many batches are kept now.
         kept: u64,
-        /// The Dispatch's error code, also one this client doesn't know; `None` for the network
-        /// or an answer that didn't verify.
+        /// The Dispatch's error code, also one this client doesn't know or of an answer given
+        /// before the batch was read; `None` for the network or an answer that didn't verify.
         code: Option<String>,
     },
     /// A kept batch wasn't carried to the new service: one holding an `attempt` after a
@@ -1128,7 +1128,8 @@ pub enum AppEvent {
     },
     /// The Dispatch's current write of a shared record the app holds is one it didn't take
     /// on the service's word only, a missing date or the certificate the service chose, or may
-    /// be a delete whose key it doesn't hold yet ([`super::SharedRecord::not_taken`]): it
+    /// be a delete whose key it doesn't hold yet, or is one of a record that belongs to a history
+    /// by an app removed since, distrusted from before it ([`super::SharedRecord::not_taken`]): it
     /// names nobody, the record keeps what the app trusts and reads as
     /// [`super::SharedRecord::not_taken`], and the app's next write builds on that write's
     /// version (Dispatch spec 8.2). Told when the app follows a newer such write; a read

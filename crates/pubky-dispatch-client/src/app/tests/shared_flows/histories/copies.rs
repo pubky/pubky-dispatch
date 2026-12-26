@@ -33,6 +33,43 @@ async fn copy(s: &Setup, app: &App) -> Option<Vec<String>> {
     Some(ids(held.content.value()))
 }
 
+/// A delete made of the very write the app holds shows that nothing was written in between. One made
+/// of a later write doesn't, nor does a record that is absent, whether or not its delete was read.
+#[tokio::test]
+async fn test_history_copy_says_whether_the_delete_was_made_of_it() {
+    for case in ["as held", "changed", "absent", "forgotten"] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let target = s.target("a");
+        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        live.unwrap();
+        tablet.receive(None).await.unwrap();
+        let key = tablet.record_key(&target).unwrap();
+        let held = tablet.shared_record(&key).await.unwrap().unwrap();
+        assert!(!held.deleted && !held.deleted_as_held, "{case}");
+        if case == "changed" {
+            let changed = value(&["1", "2"]);
+            phone.put_record(&target, &changed, vec![]).await.unwrap();
+        }
+        delete_as_moved(&s, &mut phone, "a").await;
+        if case != "absent" {
+            tablet.receive(None).await.unwrap();
+        }
+        if ["absent", "forgotten"].contains(&case) {
+            s.w.dispatch.drop_record(&key).unwrap();
+            tablet.read_record_fresh(&target).await.unwrap();
+        }
+        let held = tablet.shared_record(&key).await.unwrap();
+        let tablet = restarted(&s, tablet).await;
+        assert_eq!(tablet.shared_record(&key).await.unwrap(), held, "{case}");
+        let held = held.unwrap();
+        assert_eq!(ids(held.content.value()), ["1"], "{case}");
+        assert!(held.deleted, "{case}");
+        assert_eq!(held.deleted_as_held, case == "as held", "{case}");
+    }
+}
+
 /// An app that only heard of a record's delete lets nothing go by an index alone, also not what the
 /// protocol keeps beside the record: the file that the index names has to be there, and to have the
 /// record.
@@ -372,7 +409,7 @@ async fn beside(s: &Setup, app: &App) -> Vec<&'static str> {
 }
 
 /// The error that ends `run`.
-async fn error_of(s: &Setup, app: &mut App, mut run: HistoryRun) -> AppError {
+pub(super) async fn error_of(s: &Setup, app: &mut App, mut run: HistoryRun) -> AppError {
     loop {
         let task = match app.next_history_task(&mut run).await {
             Ok(task) => task.expect("the run ended without an error"),
@@ -387,7 +424,8 @@ async fn error_of(s: &Setup, app: &mut App, mut run: HistoryRun) -> AppError {
 
 /// What the protocol keeps beside a record goes with what the app keeps of it, in one commit: in
 /// the app that moved the record, in one with a copy, and in one that only heard of the delete.
-/// Neither goes by the delete alone, nor where the protocol fails or writes too much.
+/// Neither goes by the delete alone, nor where the protocol fails or writes too much. The protocol
+/// is told what the device keeps of the record from its file.
 #[tokio::test]
 async fn test_history_has_the_protocol_let_go_together_with_the_app() {
     let (s, mut phone) = Box::pin(with_finished_records()).await;
@@ -419,10 +457,18 @@ async fn test_history_has_the_protocol_let_go_together_with_the_app() {
             assert!(!live_at_dispatch(&s, app, "r0"));
             assert!(held(&s, app, "r0").await.is_some());
         }
+        s.protocol.told_let_go.lock().unwrap().clear();
         move_all(&s, app).await;
         assert_eq!(beside(&s, app).await, RECORDS[8..]);
+        let told = std::mem::take(&mut *s.protocol.told_let_go.lock().unwrap());
         for natural in &RECORDS[..8] {
             assert_eq!(held(&s, app, natural).await, None, "{natural}");
+            let key = app.record_key(&s.target(natural)).unwrap();
+            let filed = app.filed_record(&items().name, &key).await.unwrap();
+            assert_eq!(filed.len(), 1, "{natural}");
+            let mut of_it = told.iter().filter(|(let_go, _)| *let_go == key);
+            assert_eq!(of_it.next(), Some(&(key, filed)), "{natural}");
+            assert_eq!(of_it.next(), None, "{natural}");
         }
     }
 }

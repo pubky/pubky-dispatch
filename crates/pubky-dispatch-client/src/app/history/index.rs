@@ -25,6 +25,7 @@ use super::super::uploaded::record_reread_key;
 use super::super::{
     App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, Unopened,
 };
+use super::filed::{FILE_PREFIX, VALUE_PREFIX};
 use super::files::Unusable;
 use super::moving::NOTE_PREFIX;
 use super::{Moved, Place};
@@ -34,9 +35,15 @@ pub(super) const INDEX_PREFIX: &str = "hist/";
 /// `histp/<K>/<page>`: an index page the app opened, by its name.
 pub(super) const PAGE_PREFIX: &str = "histp/";
 
-/// What a restore in place leaves of every history: what the device has opened of the index, and
-/// what it wrote for a move. No backup knows of either.
-pub(in crate::app) const KEPT_IN_PLACE: [&str; 3] = [INDEX_PREFIX, PAGE_PREFIX, NOTE_PREFIX];
+/// What a restore in place leaves of every history: what the device has opened of the index and of
+/// the history files, and what it wrote for a move. No backup knows of any of it.
+pub(in crate::app) const KEPT_IN_PLACE: [&str; 5] = [
+    INDEX_PREFIX,
+    PAGE_PREFIX,
+    NOTE_PREFIX,
+    VALUE_PREFIX,
+    FILE_PREFIX,
+];
 
 /// Remove what the app keeps of every history (Dispatch spec 12.3).
 pub(in crate::app) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
@@ -127,6 +134,9 @@ impl Standing {
     }
 }
 
+/// The first bytes of the keys that files list, by the names of the files.
+pub(super) type FileKeys = BTreeMap<[u8; 32], Vec<[u8; KEY_PREFIX_LEN]>>;
+
 /// A current index as the device has it.
 pub(super) struct KeptIndex {
     /// The name of its root.
@@ -195,6 +205,23 @@ impl KeptIndex {
         self.files.iter().take(self.own).any(|own| own == file)
     }
 
+    /// The first bytes of the keys that each of `files` lists, but for a file it doesn't know. It
+    /// goes through all keys, unless there is none of these files.
+    pub(super) fn keys_in<T>(&self, files: &BTreeMap<[u8; 32], T>) -> FileKeys {
+        let mut keys = FileKeys::new();
+        if files.is_empty() {
+            return keys;
+        }
+        for listed in &self.keys {
+            if let Some(file) = self.files.get(listed.file)
+                && files.contains_key(file)
+            {
+                keys.entry(*file).or_default().push(listed.prefix);
+            }
+        }
+        keys
+    }
+
     /// Whether the index the history record names lists the record at `key` in `file`.
     pub(super) fn lists(&self, file: &[u8; 32], key: &[u8; 32]) -> bool {
         self.listed_in(key).contains(file)
@@ -216,6 +243,22 @@ impl KeptIndex {
         files.copied().collect()
     }
 
+    /// The names of the index's files, the one it took last first, then of the others.
+    pub(super) fn latest_first(&self) -> impl Iterator<Item = &[u8; 32]> {
+        let own = self.files.iter().take(self.own).rev();
+        own.chain(self.files.iter().skip(self.own))
+    }
+
+    /// The first bytes of the keys that a file other than `files` lists.
+    pub(super) fn listed_beside(
+        &self,
+        files: &BTreeSet<[u8; 32]>,
+    ) -> BTreeSet<[u8; KEY_PREFIX_LEN]> {
+        let named = |at: usize| self.files.get(at).is_some_and(|file| files.contains(file));
+        let others = self.keys.iter().filter(|listed| !named(listed.file));
+        others.map(|listed| listed.prefix).collect()
+    }
+
     fn listed(&self, key: &[u8; 32]) -> impl Iterator<Item = &ListedKey> {
         let prefix = key_prefix(key);
         let first = self.keys.partition_point(|listed| listed.prefix < prefix);
@@ -224,10 +267,10 @@ impl KeptIndex {
     }
 }
 
-/// The current index of each history that was asked about, by its history record's key, in memory
-/// only: opening one reads every page the device keeps of it, which grow with what has moved. The
-/// store's rows decide. An index is dropped before each commit that changes them, and once the
-/// history record names another root.
+/// The newest index the device has whole ([`last_index`]) of each history that was asked about, by
+/// its history record's key, in memory only: opening one reads every page the device keeps of it,
+/// which grow with what has moved. The store's rows decide: an index is dropped before each commit
+/// that changes them. The history record may name a newer one by then.
 #[derive(Clone, Default)]
 pub(in crate::app) struct OpenIndexes(Arc<Mutex<BTreeMap<[u8; 32], Arc<KeptIndex>>>>);
 
@@ -238,11 +281,8 @@ impl OpenIndexes {
 
     /// The open index of the history `key`, when its root is `root`.
     fn get(&self, key: &[u8; 32], root: &[u8; 32]) -> Option<Arc<KeptIndex>> {
-        let mut open = self.lock();
-        if open.get(key).is_some_and(|index| index.name != *root) {
-            open.remove(key);
-        }
-        open.get(key).cloned()
+        let open = self.lock();
+        open.get(key).filter(|index| index.name == *root).cloned()
     }
 
     fn close(&self, key: &[u8; 32]) {
@@ -267,6 +307,8 @@ pub(in crate::app) struct WithheldIndexes {
     /// The files the app noted and can't read yet, by their names instead. It writes no other for
     /// their history while that lasts.
     closed_notes: BTreeMap<[u8; 32], Unusable>,
+    /// The history files it didn't give, by their names.
+    pub(super) files: BTreeMap<[u8; 32], Unusable>,
 }
 
 /// An answer without the index. Background work doesn't ask the same again: nothing else would
@@ -355,7 +397,7 @@ fn pages(
 ) -> Result<BTreeMap<[u8; 32], IndexPage>, AppError> {
     let mut pages = BTreeMap::new();
     for (rest, value) in cx.committed_under(&page_prefix(place))? {
-        pages.insert(page_name(&rest)?, read_page(&value)?);
+        pages.insert(row_name(&rest)?, read_page(&value)?);
     }
     Ok(pages)
 }
@@ -374,19 +416,24 @@ pub(super) fn is_index_row(_: &str, value: &[u8]) -> bool {
 /// Whether `value` reads as the row `histp/<K>/<page>` it is under, `rest` being its key after the
 /// prefix.
 pub(super) fn is_page_row(rest: &str, value: &[u8]) -> bool {
-    let name = rest.rsplit('/').next().unwrap_or_default();
-    page_name(name.as_bytes()).is_ok() && read_page(value).is_ok()
+    row_names(rest).is_some() && read_page(value).is_ok()
 }
 
 /// The names alone of the pages the device keeps of the history `K`: reading what is in them
 /// takes longer the more has moved.
 fn page_names(cx: &ReceiveContext<'_>, place: &Place) -> Result<BTreeSet<[u8; 32]>, AppError> {
     let names = cx.committed_keys_under(&page_prefix(place))?;
-    names.iter().map(|rest| page_name(rest)).collect()
+    names.iter().map(|rest| row_name(rest)).collect()
 }
 
-/// The page a row is of, by the rest of its key after [`page_prefix`].
-fn page_name(rest: &[u8]) -> Result<[u8; 32], AppError> {
+/// The two names a row is under, by the rest of its key after the prefix, and nothing else.
+pub(super) fn row_names(rest: &str) -> Option<([u8; 32], [u8; 32])> {
+    let (first, second) = rest.split_once('/')?;
+    unb64_array(first).ok().zip(unb64_array(second).ok())
+}
+
+/// The name a row is under, by the rest of its key after the prefix.
+pub(super) fn row_name(rest: &[u8]) -> Result<[u8; 32], AppError> {
     let name = std::str::from_utf8(rest).ok();
     let name = name.and_then(|name| unb64_array(name).ok());
     name.ok_or_else(store_corrupt)
@@ -482,15 +529,31 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
     if let Some(open) = cx.state().open_indexes.get(&place.key, &name) {
         return Ok(Standing::Whole(open));
     }
-    let row = index_row(cx, place)?;
-    let Some(root) = row.root.filter(|root| root.name == name) else {
+    let last = index_row(cx, place)?.root;
+    if last.is_none_or(|root| root.name != name) {
         return Ok(Standing::Behind(name));
+    }
+    Ok(last_index(cx, place)?.map_or(Standing::Behind(name), Standing::Whole))
+}
+
+/// The newest index of `place` whose every page the device keeps, which may not be the current one.
+pub(super) fn last_index(
+    cx: &ReceiveContext<'_>,
+    place: &Place,
+) -> Result<Option<Arc<KeptIndex>>, AppError> {
+    let row = index_row(cx, place)?;
+    let Some(root) = row.root else {
+        return Ok(None);
     };
-    let root = root.read()?;
+    let indexes = &cx.state().open_indexes;
+    if let Some(open) = indexes.get(&place.key, &root.name) {
+        return Ok(Some(open));
+    }
+    let (name, root) = (root.name, root.read()?);
     let mut kept = pages(cx, place)?;
     let named: Option<Vec<IndexPage>> = root.pages().iter().map(|name| kept.remove(name)).collect();
     let Some(named) = named else {
-        return Ok(Standing::Behind(name));
+        return Ok(None);
     };
     let index = Index::new(root, named).map_err(|_| store_corrupt())?;
     let others: Vec<_> = kept
@@ -498,9 +561,8 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
         .flat_map(|page| page.files().to_vec())
         .collect();
     let open = Arc::new(KeptIndex::open(name, &index, &others, row.lost_before));
-    let indexes = &cx.state().open_indexes;
     indexes.lock().insert(place.key, Arc::clone(&open));
-    Ok(Standing::Whole(open))
+    Ok(Some(open))
 }
 
 /// Where the app saw a write of the history record that it didn't take, later than what it holds of

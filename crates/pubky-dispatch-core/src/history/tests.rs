@@ -162,6 +162,40 @@ fn test_history_stored_file_waits_for_the_key_of_its_own_history_only() {
     }
 }
 
+/// The same content gives the same file again, and nothing comes of any other: one more seal under
+/// the same key and nonce must not leave the device.
+#[test]
+fn test_history_stored_file_is_sealed_again_only_to_the_same_bytes() {
+    let (identity, keys) = keys();
+    let kind = StoredKind::File;
+    let history = binding(&identity);
+    let json = br#"{"v":1}"#;
+    let stored = history.seal(kind, &keys, 2, json).unwrap();
+    let sealing = Sealing::of(&stored.bytes).unwrap();
+    let kept: Sealing = serde_json::from_slice(&serde_json::to_vec(&sealing).unwrap()).unwrap();
+    let again = history.seal_again(kind, &keys, &stored.name, &kept, json);
+    assert_eq!(again.unwrap().unwrap(), stored);
+
+    let other = history.seal(kind, &keys, 2, json).unwrap();
+    let elsewhere = Binding {
+        record_key: &[9; 32],
+        ..history
+    };
+    let none = ScopeKeys::default();
+    let another = Sealing::of(&other.bytes).unwrap();
+    for refused in [
+        history.seal_again(kind, &keys, &stored.name, &sealing, br#"{"v":2}"#),
+        history.seal_again(kind, &keys, &other.name, &sealing, json),
+        history.seal_again(kind, &keys, &stored.name, &another, json),
+        history.seal_again(StoredKind::Page, &keys, &stored.name, &sealing, json),
+        elsewhere.seal_again(kind, &keys, &stored.name, &sealing, json),
+        history.seal_again(kind, &none, &stored.name, &sealing, json),
+    ] {
+        assert_eq!(refused.unwrap(), None);
+    }
+    assert!(Sealing::of(b"{}").is_err());
+}
+
 #[test]
 fn test_history_stored_file_is_an_object() {
     let (identity, keys) = keys();

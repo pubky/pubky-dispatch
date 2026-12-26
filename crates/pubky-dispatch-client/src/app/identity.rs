@@ -194,6 +194,7 @@ impl App {
         answer: OwnIdentityAnswer,
     ) -> Result<IdentityRefresh, AppError> {
         let OwnIdentityAnswer { start, read } = answer;
+        self.own_doc_tried = Some(start.clone());
         let doc = match read {
             Ok(Some(doc)) => doc,
             Ok(None) => return Ok(IdentityRefresh::Missing),
@@ -224,6 +225,32 @@ impl App {
         } else {
             IdentityRefresh::Current { confirmed_at }
         })
+    }
+
+    /// Read the own `identity.json` from the Homeserver, noted as tried now
+    /// ([`App::own_look_due`]). The request holds nothing of the app.
+    pub(super) fn read_own_doc(
+        &mut self,
+    ) -> impl Future<Output = Result<Option<IdentityDoc>, AppError>> + Send + use<> {
+        self.own_doc_tried = Some(self.clock.sample());
+        let homeserver = Arc::clone(&self.env.homeserver);
+        let identity = self.state.meta.identity;
+        async move { read_homeserver(homeserver.as_ref(), &identity, None).await }
+    }
+
+    /// Whether a read of the feed has the Homeserver asked for the own `identity.json`: the
+    /// service didn't answer the last call, so the account may have started again elsewhere,
+    /// and no such read was tried within [`DOC_CACHE_MS`] (Dispatch spec 12.6 "A service that
+    /// doesn't answer").
+    pub(super) fn own_look_due(&self) -> bool {
+        self.state.health.unanswered()
+            && self.refuse_when_stopped().is_ok()
+            && self.not_current_here().is_none()
+            && self
+                .own_doc_tried
+                .as_ref()
+                .and_then(|tried| self.clock.elapsed(tried))
+                .is_none_or(|age| age >= DOC_CACHE_MS)
     }
 
     /// When a Homeserver read last confirmed the own `identity.json` the app holds now, on
@@ -260,8 +287,8 @@ pub trait HomeserverReader: Send + Sync {
     /// The app may have several reads of different identities under way at the same time
     /// ([`super::App::flush_outbox`]), and a host may run some beside the app's other calls
     /// ([`super::PeerAsk`]). The app itself reads its own identity's beside a call to its
-    /// Dispatch ([`super::App::read_claim_and_identity`]), and drops the read when that call
-    /// fails.
+    /// Dispatch, and drops the read when that call fails
+    /// ([`super::App::read_claim_and_identity`]) or is answered ([`super::App::receive`]).
     ///
     /// With `limit_ms` the read has to end by itself after so many milliseconds, as
     /// [`TransportError::Timeout`], whether the app still waits for it or not. Many people's

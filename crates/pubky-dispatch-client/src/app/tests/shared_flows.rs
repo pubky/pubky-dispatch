@@ -47,6 +47,8 @@ const HOUR: u64 = 3_600_000;
 #[derive(Default)]
 pub(crate) struct ItemsProtocol {
     pub(crate) sample: SampleProtocol,
+    /// Whether it holds back its messages.
+    pub(crate) holds_back: std::sync::atomic::AtomicBool,
     /// Bytes added to each mark, and to each rule a regression gives.
     pub(crate) pad: std::sync::Mutex<usize>,
     /// Bytes added to the next marks, one each, ahead of `pad`.
@@ -99,6 +101,10 @@ pub(crate) struct ItemsProtocol {
     previous_must_be_empty: std::sync::atomic::AtomicBool,
     previous_read_count: std::sync::atomic::AtomicUsize,
     large_receipt: std::sync::atomic::AtomicBool,
+    /// The records it was told to let go of, in order, each with what the files had of it.
+    told_let_go: Mutex<Vec<([u8; 32], Vec<crate::app::FiledCopy>)>>,
+    /// The bytes it writes back for each of them, like one that keeps a list of its records.
+    list_bytes: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) fn items() -> Collection {
@@ -155,6 +161,10 @@ impl Protocol for ItemsProtocol {
 
     fn sent_between_own_apps(&self, kind: &str) -> bool {
         self.sample.sent_between_own_apps(kind)
+    }
+
+    fn may_send(&self, _: &crate::app::DeliveryView<'_>) -> Result<bool, crate::app::StoreFailure> {
+        Ok(!self.holds_back.load(std::sync::atomic::Ordering::Relaxed))
     }
 
     fn check_scopes(
@@ -389,8 +399,11 @@ impl Protocol for ItemsProtocol {
     fn record_let_go(
         &self,
         record: &crate::app::RecordMarkContext<'_>,
+        filed: &[crate::app::FiledCopy],
         cx: &crate::app::ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
+        let told = (record.key, filed.to_vec());
+        self.told_let_go.lock().unwrap().push(told);
         let key = kept_beside(&record.key);
         let Some(mut value) = cx.local_get(&key).unwrap() else {
             return Ok(Vec::new());
@@ -404,7 +417,13 @@ impl Protocol for ItemsProtocol {
             value.resize(crate::app::MAX_STEP_LOCAL_BYTES + 1, 0);
             return Ok(vec![LocalWrite::Put { key, value }]);
         }
-        Ok(vec![LocalWrite::Delete { key }])
+        let mut writes = vec![LocalWrite::Delete { key }];
+        let list = self.list_bytes.load(SeqCst);
+        writes.extend((list > 0).then(|| LocalWrite::Put {
+            key: b"list".to_vec(),
+            value: vec![1; list],
+        }));
+        Ok(writes)
     }
 
     fn record_seen(&self, _: &str, seen: Option<&[u8]>, value: Option<&[u8]>) -> Option<Vec<u8>> {
@@ -6054,10 +6073,12 @@ fn read_to_keys<'a>(
     s: &Setup,
     app: &'a mut App,
 ) -> crate::transport::BoxFuture<'a, Result<crate::app::ReceiveReport, AppError>> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use crate::transport::{BoxFuture, Request, Response};
     use futures_util::FutureExt;
 
-    struct PauseAtKeys(Arc<ScriptedDispatch>);
+    struct PauseAtKeys(Arc<ScriptedDispatch>, Arc<AtomicBool>);
 
     impl Transport for PauseAtKeys {
         fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
@@ -6066,7 +6087,7 @@ fn read_to_keys<'a>(
 
         fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
             Box::pin(async move {
-                if request.path_and_query.ends_with("/keys") {
+                while request.path_and_query.ends_with("/keys") && !self.1.load(Ordering::SeqCst) {
                     tokio::task::yield_now().await;
                 }
                 self.0.handle(&request)
@@ -6075,11 +6096,13 @@ fn read_to_keys<'a>(
     }
 
     store_parts_for(s, app.cert());
-    s.router
-        .add(ORIGIN, Arc::new(PauseAtKeys(s.w.dispatch.clone())));
+    let goes_on = Arc::new(AtomicBool::new(false));
+    let pauses = PauseAtKeys(s.w.dispatch.clone(), Arc::clone(&goes_on));
+    s.router.add(ORIGIN, Arc::new(pauses));
     let mut read = Box::pin(app.receive(None));
     assert!(read.as_mut().now_or_never().is_none());
     assert!(s.log().last().unwrap().ends_with("/keys"));
+    goes_on.store(true, Ordering::SeqCst);
     s.router.add_dispatch(ORIGIN, &s.w.dispatch);
     read
 }
@@ -8617,15 +8640,28 @@ async fn keep_lost_batch(s: &Setup, app: &mut App, pubky: [u8; 32]) {
     assert!(error.kept_batch().is_some(), "{error:?}");
 }
 
+/// A kept batch waits out the `retry_after` of a `429`, also of one given before the batch was
+/// read, and each read meanwhile names the code (Dispatch wire 7.1, 7.6).
 #[tokio::test]
 async fn test_receive_waits_out_the_retry_after_of_a_kept_batch() {
+    for unread in [false, true] {
+        waits_out_the_retry_after(unread).await;
+    }
+}
+
+async fn waits_out_the_retry_after(unread: bool) {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
     keep_lost_batch(&s, &mut app, [9; 32]).await;
-    s.w.dispatch.fail_next(Fault::Error {
-        path: "ops".into(),
-        code: ErrorCode::RateLimited,
-        current: json!(null),
+    let (path, code) = ("ops".to_owned(), ErrorCode::RateLimited);
+    s.w.dispatch.fail_next(if unread {
+        Fault::BeforeTheBody { path, code }
+    } else {
+        Fault::Error {
+            path,
+            code,
+            current: json!(null),
+        }
     });
     let report = app.receive(None).await.unwrap();
     let limited = Some(ErrorCode::RateLimited);
@@ -8644,6 +8680,11 @@ async fn test_receive_waits_out_the_retry_after_of_a_kept_batch() {
         report.events
     );
     assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+    // Nor does the call that sends the kept batches alone.
+    let sent = s.router.log().len();
+    let left = app.send_kept_batches().await.unwrap();
+    assert_eq!(left, crate::app::KeptBatchesLeft::Unsent);
+    assert_eq!(s.router.log().len(), sent, "unread {unread}");
     // Once it passed, the next read sends it, and its original proof settles it.
     s.w.clock.advance_ms(1_000);
     let report = app.receive(None).await.unwrap();
@@ -12404,6 +12445,51 @@ async fn test_receive_position_after_a_failed_save_and_reload_is_the_stored_one(
     assert_eq!(app.told("sample"), stored);
     app.receive(None).await.unwrap();
     assert_eq!(app.told("sample").1, seq);
+}
+
+/// A collection is told as current by the positions the store holds: while they can't be read
+/// after a failed save the call fails, and the next one reads them.
+#[tokio::test]
+async fn test_current_collection_waits_for_the_stored_positions() {
+    use crate::app::{order::TOLD_PREFIX, state::key};
+    let s = Setup::new();
+    let (mut app, store) = join_with_faults(&s).await;
+    let report = app.receive(None).await.unwrap();
+    let unavailable = AppError::Store(StoreError::Unavailable);
+    store.fail_put_once(key::DEVICE.as_bytes());
+    assert_eq!(app.set_multi_device(true).await.unwrap_err(), unavailable);
+    store.fail_scan(TOLD_PREFIX.as_bytes(), 0);
+    assert_eq!(app.pending_duty_events().await.unwrap_err(), unavailable);
+
+    store.fail_scan(TOLD_PREFIX.as_bytes(), 0);
+    let current = app.current_collection(&items(), &report).await;
+    assert_eq!(current.unwrap_err(), unavailable);
+    let current = app.current_collection(&items(), &report).await.unwrap();
+    assert!(current.is_some());
+}
+
+/// A backup holds no protocol's position, so a position that doesn't read stops the reads and
+/// not the backup, also where that first reads the app's state again.
+#[tokio::test]
+async fn test_backup_of_an_app_whose_position_does_not_read() {
+    let s = Setup::new();
+    let (mut app, store) = join_with_faults(&s).await;
+    let id = app.app_id();
+    let mut tx = app.tx().unwrap();
+    let position = format!("{}sample", crate::app::order::TOLD_PREFIX);
+    tx.put(&position, &json!("not a position")).unwrap();
+    app.commit(tx).await.unwrap();
+    drop((app, store));
+    for interrupted in [false, true] {
+        let mut app = s.load(id).await.unwrap();
+        app.interrupted.store(interrupted, SeqCst);
+        app.backup().await.unwrap();
+        assert!(!app.needs_reload());
+        assert_eq!(
+            app.receive(None).await.unwrap_err(),
+            AppError::Store(StoreError::Corrupt)
+        );
+    }
 }
 
 /// Dispatch spec 8.2, 8.3: a failed save followed by a failed reload hands a message to the
@@ -18850,6 +18936,52 @@ fn lose_to_another_service(s: &Setup) -> Arc<crate::testing::ScriptedDispatch> {
     );
     s.w.dispatch.lock().not_hosted_unpinned = true;
     next
+}
+
+/// A loss that has ended owes the listing of every collection: the next read makes it, once,
+/// whether a read or the host's call ran the steps, and a read that ran them says that there
+/// is more to do (Dispatch spec 12.6 step 4, 8.3).
+#[tokio::test]
+async fn test_provider_loss_lists_the_collections_again_once() {
+    for by_call in [false, true] {
+        let s = Setup::new();
+        let other = Collection::new("sample.other", Policy::new("sample-a", &["sample-a"]));
+        let collections = vec![items(), other];
+        *s.protocol.collections.lock().unwrap() = Some(collections.clone());
+        let mut app = s.join("wallet").await;
+        app.put_record(&s.target("kept"), &value(&["a"]), vec![])
+            .await
+            .unwrap();
+        app.receive(None).await.unwrap();
+
+        let next = lose_to_another_service(&s);
+        app.refresh_identity().await.unwrap();
+        if by_call {
+            app.follow_provider().await.unwrap();
+        } else {
+            let report = app.receive(None).await.unwrap();
+            assert!(report.more);
+            assert!(report.coverage.is_none(), "the listing is owed");
+            assert!(app.last_collection_read.is_none());
+        }
+        assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+        assert!(app.listing_owed().await.unwrap(), "by_call {by_call}");
+        assert!(!app.may_tell("sample"), "by_call {by_call}");
+
+        let report = app.receive(None).await.unwrap();
+        assert!(!report.more, "by_call {by_call}");
+        assert!(!app.listing_owed().await.unwrap(), "by_call {by_call}");
+        for collection in &collections {
+            let current = app.current_collection(collection, &report).await.unwrap();
+            assert!(current.is_some(), "by_call {by_call}: {collection:?}");
+        }
+        let listed = next.lock().shared.listings;
+        assert!(listed > 0);
+        for _ in 0..2 {
+            app.receive(None).await.unwrap();
+        }
+        assert_eq!(next.lock().shared.listings, listed, "by_call {by_call}");
+    }
 }
 
 #[tokio::test]

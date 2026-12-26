@@ -45,6 +45,11 @@ pub(crate) struct ServiceHealth {
 }
 
 impl ServiceHealth {
+    /// Whether the last call to the service got no answer that counts.
+    pub(super) fn unanswered(self) -> bool {
+        self.outage.is_some()
+    }
+
     pub(super) async fn read(reader: &Reader, generation: u64) -> Result<Self, AppError> {
         let health: Self = reader.get(HEALTH).await?.unwrap_or_default();
         if health

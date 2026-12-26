@@ -2734,6 +2734,80 @@ async fn owed_after_a_landed_upload() -> (
     (w, router, next, app, phone, carol, dave)
 }
 
+/// The next service answers an owed upload with `fault`, which is on its way for `late_ms`. From
+/// then on no call sends the upload again before the wait is over that it asks for, a minute where
+/// it `names_no_wait`, and the next one after that does (Dispatch wire 7.1, 7.6).
+async fn upload_waits(fault: Fault, late_ms: u64, names_no_wait: bool) {
+    let what = format!("{fault:?}, {late_ms} ms late, names none: {names_no_wait}");
+    let wait_ms = if names_no_wait {
+        60_000
+    } else {
+        crate::testing::SCRIPTED_RETRY_AFTER_S * 1000
+    };
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    let (w, router, next, mut app) = owed_upload_of(&[Permission::ListsRead], &[], &[dave]).await;
+    next.lock().unread_names_no_wait = names_no_wait;
+    next.fail_next(fault);
+    let (service, clock) = (Arc::clone(&next), Arc::clone(&w.clock));
+    let answers = move |request: &crate::transport::Request| {
+        let answer = service.handle(request);
+        if request.path_and_query.contains("recovery/upload") {
+            clock.advance_ms(late_ms);
+        }
+        answer
+    };
+    let transport = crate::transport::MockTransport::with_handler(answers);
+    router.add_transport(NEXT, Arc::new(transport));
+    assert!(app.follow_provider().await.is_err(), "{what}");
+    let sent = upload_requests(&router);
+    for passed_ms in [0, wait_ms - 1_000] {
+        w.clock.advance_ms(passed_ms);
+        let waits = app.follow_provider().await;
+        assert!(waits.is_err(), "{what}: {waits:?}");
+        assert_eq!(upload_requests(&router), sent, "{what}");
+    }
+    w.clock.advance_ms(1_000);
+    app.follow_provider().await.unwrap();
+    assert!(upload_requests(&router) > sent, "{what}");
+    assert!(next.lock().shared.deny.contains(&dave), "{what}");
+}
+
+#[tokio::test]
+async fn test_loss_upload_waits_out_the_retry_after_of_a_rate_limit() {
+    // Also of one given before the upload was read, and from when the answer came.
+    let (path, code) = ("recovery/upload".to_owned(), ErrorCode::RateLimited);
+    let read = Fault::Error {
+        path: path.clone(),
+        code,
+        current: serde_json::Value::Null,
+    };
+    let unread = Fault::BeforeTheBody { path, code };
+    for fault in [read, unread] {
+        for late_ms in [0, 20_000] {
+            upload_waits(fault.clone(), late_ms, false).await;
+        }
+    }
+}
+
+/// An answer that asks for a wait and doesn't say for how long asks for a minute.
+#[tokio::test]
+async fn test_loss_upload_waits_a_minute_where_a_rate_limit_names_no_time() {
+    let path = "recovery/upload".to_owned();
+    let unread = Fault::BeforeTheBody {
+        path: path.clone(),
+        code: ErrorCode::RateLimited,
+    };
+    let unknown = Fault::UnknownCode {
+        path,
+        status: 429,
+        code: "teapot".into(),
+        retry_after: None,
+    };
+    for fault in [unread, unknown] {
+        upload_waits(fault, 0, true).await;
+    }
+}
+
 #[tokio::test]
 async fn test_loss_list_step_waits_past_a_deny_change_not_checked_yet() {
     // The phone unblocks dave and then removes carol; this app no longer holds the phone's
@@ -3582,14 +3656,16 @@ async fn test_loss_list_upload_waits_for_the_whole_feed() {
         "not with more of the feed to read"
     );
     let mut reads = 1;
-    while report.more {
-        assert_eq!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+    while recovery_step(&app).await == crate::app::RecoveryStep::Lists {
+        assert!(report.more);
+        assert_eq!(list_uploads(&next), uploads);
         reads += 1;
         assert!(reads < 20, "the feed never ends");
         report = app.receive(None).await.unwrap();
     }
     assert_eq!(list_uploads(&next), uploads + 1);
-    assert_ne!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+    // The listing the loss owes once its steps are done.
+    assert!(report.more);
     let held = next.lock();
     assert!(!held.shared.kept.contains(&carol), "kept again");
     assert!(fillers.iter().all(|p| held.shared.kept.contains(p)));
@@ -5425,7 +5501,7 @@ async fn unreachable_read(app: &mut App) {
 }
 
 /// Tries spaced as the erasure wait counts them, up to the last one before it concludes.
-async fn erasure_tries_but_the_last(w: &World, app: &mut App) {
+pub(super) async fn erasure_tries_but_the_last(w: &World, app: &mut App) {
     unreachable_read(app).await;
     for _ in 2..crate::app::provider::ERASURE_TRIES {
         w.clock
@@ -8597,9 +8673,12 @@ async fn test_unsigned_404_with_a_newer_own_document_is_followed_not_erased() {
     w.dispatch.lock().not_hosted_unpinned = true;
     w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
     let over = app
-        .take_over(Err(AppError::Dispatch(ClientError::BadServiceSignature {
-            status: 404,
-        })))
+        .take_over(
+            Err(AppError::Dispatch(ClientError::BadServiceSignature {
+                status: 404,
+            })),
+            None,
+        )
         .await;
     assert!(matches!(over, crate::app::provider::TakeOver::ReadAgain));
     assert_eq!(
