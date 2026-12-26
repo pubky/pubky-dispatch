@@ -1537,8 +1537,7 @@ impl App {
                 )?;
             }
             tx.put(key::BUNDLE, &app.state.bundle)?;
-            let taken =
-                identity::take_copy(&app.reader(), &mut tx, &doc, None, Default::default()).await?;
+            let taken = identity::take_copy(&app.reader(), &mut tx, &doc, None).await?;
             if taken.is_err() {
                 return Err(AppError::InvalidData(
                     "Dispatch spec 4.3: the approval's identity.json equivocates".into(),

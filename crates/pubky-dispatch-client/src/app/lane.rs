@@ -757,11 +757,13 @@ impl App {
         if *to == self.state.meta.identity {
             return Ok(Some(self.state.own_doc.clone()));
         }
-        self.refuse_equivocated(to).await?;
         let now = self.now();
         let was_read = self.lanes.just_read(to, now).is_some();
         match identity::held_copy(&self.reader(), to).await? {
-            Some((doc, reads)) if was_read || reads.is_fresh(now) => Ok(Some(doc)),
+            Some((doc, reads)) if was_read || reads.is_fresh(now) => {
+                self.refuse_equivocated(to).await?;
+                Ok(Some(doc))
+            }
             None if was_read => Err(Refusal::NotNow(
                 "Dispatch spec 4.3: no identity.json of the counterparty can be read".into(),
             )

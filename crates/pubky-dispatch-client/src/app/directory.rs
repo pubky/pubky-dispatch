@@ -540,18 +540,21 @@ impl App {
         if *pubky == self.state.meta.identity {
             return Ok(self.state.own_doc.clone());
         }
-        self.refuse_equivocated(pubky).await?;
         let held = identity::held_copy(&self.reader(), pubky).await?;
         let now = self.now();
         if let Some((doc, reads)) = &held
             && !force
             && reads.is_fresh(now)
         {
+            self.refuse_equivocated(pubky).await?;
             return Ok(doc.clone());
         }
         match self.read_once(pubky).await {
             Some((fetched, source)) => self.take_peer_copy(pubky, fetched, source).await,
-            None => held.map(|(doc, _)| doc).ok_or_else(no_copy),
+            None => {
+                self.refuse_equivocated(pubky).await?;
+                held.map(|(doc, _)| doc).ok_or_else(no_copy)
+            }
         }
     }
 
@@ -618,7 +621,6 @@ impl App {
     pub(super) async fn read_is_due(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         let (reader, now) = (self.reader(), self.now());
         Ok(*pubky != self.state.meta.identity
-            && !self.has_equivocated(pubky).await?
             && !identity::held_copy(&reader, pubky)
                 .await?
                 .is_some_and(|(_, reads)| reads.is_fresh(now)))
@@ -637,11 +639,9 @@ impl App {
         if read.cut {
             return Ok(());
         }
-        // No copy is taken of an identity seen equivocating since, nor ever of the own one
-        // here, whose copies have checks of their own.
+        // No copy is ever taken of the own one here, whose copies have checks of their own.
         if let Some(copy) = &read.copy
             && read.pubky != self.state.meta.identity
-            && !self.has_equivocated(&read.pubky).await?
         {
             let source = CopySource::Homeserver(read.began.clone());
             let copy = copy.clone();
@@ -666,9 +666,9 @@ impl App {
     /// under 10 minutes old ([`super::DOC_CACHE_MS`]), unless `refresh`; otherwise the
     /// Homeserver copy, then the public copy of the Dispatch the newest document names
     /// (following a freeze once to the next service), the higher version taken. Every copy
-    /// goes through the version floor and the equivocation check the app keeps (Dispatch spec
-    /// 4.3): another body at a version seen marks the identity, reported as
-    /// [`super::AppEvent::PeerEquivocation`], and no copy of it is used from then on.
+    /// is checked against the one held (Dispatch spec 4.3): another body at its version marks
+    /// the identity, reported as [`super::AppEvent::PeerEquivocation`], and no copy of it is
+    /// used from then on but a newer one, which ends that.
     ///
     /// The call holds the app until both reads end. A caller that keeps the app free
     /// meanwhile, or waits for the Dispatch at most a grace after the Homeserver's read, as
@@ -738,7 +738,8 @@ impl App {
         Box::pin(self.continue_inner(answer)).await
     }
 
-    /// Whether `pubky` was seen equivocating: no copy of its `identity.json` counts then.
+    /// Whether `pubky` was seen equivocating, and no newer copy of its `identity.json` was
+    /// taken since: none that the app holds counts then.
     pub(super) async fn has_equivocated(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         let mark = super::state::key::ident_equivocated(pubky);
         self.reader().exists(&mark).await
@@ -792,7 +793,6 @@ impl App {
     ) -> Result<IdentityLookup, AppError> {
         self.ready_local().await?;
         self.refuse_own(pubky)?;
-        self.refuse_equivocated(pubky).await?;
         if refresh {
             self.ask_identity_anew(pubky);
         }
@@ -805,6 +805,7 @@ impl App {
             && let Some((doc, reads)) = &held
             && reads.is_fresh(now)
         {
+            self.refuse_equivocated(pubky).await?;
             if let Some(last) = last
                 && last.version == doc.version()
                 && fresh(last.at_ms)
@@ -855,7 +856,6 @@ impl App {
             });
         }
         let read = answer.identity()?;
-        self.refuse_equivocated(&read.pubky).await?;
         let homeserver = match read.copy.clone() {
             Some(copy) => {
                 let source = CopySource::Homeserver(read.began.clone());
@@ -878,6 +878,7 @@ impl App {
         pubky: &[u8; 32],
         homeserver: HomeserverCopy,
     ) -> Result<IdentityLookup, AppError> {
+        self.refuse_equivocated(pubky).await?;
         let (named, _) = identity::held_copy(&self.reader(), pubky)
             .await?
             .ok_or_else(no_copy)?;
@@ -924,11 +925,11 @@ impl App {
         homeserver: HomeserverCopy,
     ) -> Result<PeerIdentity, AppError> {
         let pubky = answer.pubky;
-        self.refuse_equivocated(&pubky).await?;
         for (copy, read_ms) in answer.copies {
-            self.take_peer_copy(&pubky, copy, CopySource::Dispatch(read_ms))
+            self.observe_peer_copy(&pubky, copy, CopySource::Dispatch(read_ms))
                 .await?;
         }
+        self.refuse_equivocated(&pubky).await?;
         // An answer of a lookup begun before the last outcome does not replace it: a
         // lookup begun later, perhaps on a newer copy, that failed still counts until the
         // reader looks up again (Dispatch spec 4.3). The order is the lookups' numbers, not
@@ -1085,6 +1086,7 @@ impl App {
         let held = identity::held_copy(&reader, pubky).await?;
         let now = self.now();
         let version = doc.version();
+        let equivocated = self.has_equivocated(pubky).await?;
         let mut tx = self.tx()?;
         let mut observed = SourceReads::default();
         match &source {
@@ -1092,32 +1094,32 @@ impl App {
             CopySource::Dispatch(at) => observed.dispatch_ms = Some((*at).min(now)),
             CopySource::Directory => {}
         }
-        let taken = identity::take_peer_read(&reader, &mut tx, doc, held, observed, now).await?;
+        let (newest, reads, equivocates) =
+            identity::take_peer_read(&mut tx, doc, held, equivocated, observed, now)?;
         self.commit(tx).await?;
         // Only now can an entry be judged by it, if it is still fresh.
-        let now = self.now();
+        let is_fresh = reads.is_fresh(self.now());
         if let CopySource::Homeserver(began) = source {
-            let end = match &taken {
-                Ok((_, reads)) if reads.is_fresh(now) => ReadEnd::Taken,
-                Ok((held, _)) if held.version() == version => ReadEnd::Aged,
-                Ok(_) => ReadEnd::Older,
-                Err(_) => ReadEnd::Taken,
+            let end = if is_fresh {
+                ReadEnd::Taken
+            } else if newest.version() == version {
+                ReadEnd::Aged
+            } else {
+                ReadEnd::Older
             };
             self.peer_read_ended(pubky, began, end);
         }
-        match taken {
-            Ok((doc, reads)) => {
-                self.sender_read(pubky, reads.is_fresh(now).then(|| doc.version()));
-                Ok(Some(doc))
-            }
-            Err(equivocation) => {
+        if equivocates {
+            if !equivocated {
                 self.events.push(AppEvent::PeerEquivocation {
                     identity: *pubky,
-                    version: equivocation.version,
+                    version: newest.version(),
                 });
-                Ok(None)
             }
+            return Ok(None);
         }
+        self.sender_read(pubky, is_fresh.then(|| newest.version()));
+        Ok(Some(newest))
     }
 
     // ---------------------------------------------------------------------------------
@@ -1262,7 +1264,6 @@ impl App {
     ) -> Result<(), AppError> {
         if let Ok(directory) = &read.result
             && *pubky != self.state.meta.identity
-            && !self.has_equivocated(pubky).await?
         {
             let copy = directory.identity.clone();
             self.observe_peer_copy(pubky, copy, CopySource::Directory)
@@ -1344,10 +1345,9 @@ impl App {
     /// otherwise since the ask, as by a send: this answer may be older.
     ///
     /// Only that copy counts where what the request was made under no longer stands (the
-    /// counterparty moved to another Dispatch, or this app acts by another certificate or
-    /// `identity.json` of its own), and where another app value asked, such as this app before it
-    /// was closed. The answer changes nothing where it brought no directory, and for a
-    /// counterparty seen equivocating.
+    /// counterparty moved to another Dispatch or was seen equivocating, or this app acts by
+    /// another certificate or `identity.json` of its own), and where another app value asked, such
+    /// as this app before it was closed. The answer changes nothing where it brought no directory.
     ///
     /// # Errors
     ///

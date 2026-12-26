@@ -266,7 +266,8 @@ async fn resolve_first_alarm(
             origin: REPLACEMENT.into()
         }
     );
-    assert!(recovered.alerts().contains(alarm));
+    // The user confirmed the loss over every copy, so the alarm ended when it was declared.
+    assert!(!recovered.alerts().contains(alarm));
     let first_hold_after_reopen = recovered.alerts().contains(&first_hold);
     Box::pin(recovered.resume()).await?;
     let doc = recovered

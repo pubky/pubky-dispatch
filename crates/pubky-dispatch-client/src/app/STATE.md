@@ -434,9 +434,9 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
 | `scope/<epoch>/<scope>` | one scope key | yes |
 | `bundle` | `keys_through`, and when a full bundle was requested (the service's `requested` time), until no key is missing or the feed shows a part stored at or after that time, which asks again for a key still missing: at most once per such part (Dispatch wire 7.4.11). While it is requested, an entry that waits for a key fetches nothing: the answer comes as a part the feed shows. A backup carries it and a restore drops it, so the restored app's first read fetches and asks once if a key is still missing. So does the commit that takes a certificate, since the parts made for it can be read from then on. While a key is missing and none is requested, the service is given no later cursor, which would let it drop those parts | |
 | `ident/<pubky>/doc` | the newest `identity.json` taken for an identity, own or a sender's, with the Homeserver and public Dispatch read times for that exact version, if any | |
-| `ident/<pubky>/floor` | the highest version and generation seen | |
-| `ident/<pubky>/body/<version>` | the body hash seen at a version, for equivocation | |
-| `ident/<pubky>/equivocated` | the version at which another body was seen | |
+| `ident/<pubky>/floor` | the highest version and generation seen of the own document. Of a counterparty's the copy held is the newest seen | |
+| `ident/<pubky>/body/<version>` | the body hash seen at a version of the own document, for equivocation. A counterparty's goes by the copy held | |
+| `ident/<pubky>/equivocated` | the version at which another body was seen, for a counterparty that of the copy held. A counterparty's goes in the commit that takes a newer document of theirs (Dispatch spec 11) | |
 | `ident/<pubky>/dispatch_read` | the version covered by the lookup, its starting time capped by the signed time of each service needed to complete it, its number, and whether the Dispatch copy was read, stale or unavailable | |
 | `ident/<pubky>/dispatch_lookups` | the number of the last Dispatch lookup begun for a counterparty, which orders the lookups whatever the clock reads | |
 | `rk/<n>` | a held receive key: secret, signed record, registration `seq` and service time, whether the service followed is known to hold its registration (`registered`: not while unanswered, nor after a provider loss until the next service registers one), pending batch | yes |

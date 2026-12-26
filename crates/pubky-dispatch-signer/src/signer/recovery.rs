@@ -513,6 +513,9 @@ impl Signer {
         for app in &owed {
             body.close_renewals(app, until);
         }
+        if let Some(loss) = &state.key_loss {
+            super::key_recovery::take_earliest_ends(&mut body, &loss.ends);
+        }
         Self::apply_earlier_distrust(state, &mut body);
         Self::measured_recovery(state, body)
     }
@@ -627,18 +630,20 @@ impl Signer {
         // has won, as a racing delivery's is, by the version that drops those certificates
         // (Dispatch spec 12.8). So is one built on a copy another install signed, or on none:
         // it races whatever install signed that copy, and a backup that install wrote is
-        // below its version only once it has won.
-        let unheld = self.names_unheld(&doc)?
+        // below its version only once it has won. And one declared with the key alone leaves
+        // the backup it read until then, which nothing else may show any more.
+        let after_delivery = self.names_unheld(&doc)?
+            || state.key_loss.is_some()
             || base
                 .as_ref()
                 .is_none_or(|base| base.body().signer != self.state.install);
-        state.backup_owed |= unheld;
+        state.backup_owed |= after_delivery;
         let flow = Flow::Deliver {
             account: service,
             doc: doc.signed().clone(),
             prev: None,
             backup: None,
-            step: if unheld {
+            step: if after_delivery {
                 DeliverStep::BackupWritten
             } else {
                 DeliverStep::Signed
@@ -971,6 +976,7 @@ impl Signer {
     /// service with no recovery sends nothing and owes nothing more, and an install that no
     /// longer signs stops there.
     pub(super) async fn end_owed_admission(&mut self) -> Result<()> {
+        self.check_named()?;
         let staged = |read: &super::DispatchRead| {
             read.answer
                 .recovery

@@ -661,8 +661,8 @@ async fn test_peers_older_answer_after_a_newer_copy() {
     assert_eq!(received(&report.events), [second]);
 }
 
-/// An identity seen equivocating while its request was out: the answer counts for nothing, and
-/// it is asked no more.
+/// An identity seen equivocating while its request was out: an answer with one of those two
+/// documents counts for nothing, and it isn't asked again right after.
 #[tokio::test]
 async fn test_peers_equivocation_while_the_ask_is_out() {
     let s = Setup::new(false);
@@ -1247,34 +1247,107 @@ async fn restored(w: &World) -> (App, Sender, u64) {
 
 /// A sender's Homeserver serves an older document than the app holds: no message can be judged
 /// by it, so it was asked in vain. It holds a restored app up for one request, and has it read
-/// again at once only that one time, however often and long it goes on.
+/// again at once only that one time, however often and long it goes on. The same goes for one
+/// seen equivocating, whose messages only a later document judges.
 #[tokio::test]
 async fn test_peers_older_document_holds_a_restored_app_up_once() {
-    let w = World::new();
-    let (mut app, carol, seq) = restored(&w).await;
-    let older = w.homeserver.identity_doc(&carol.pubky()).unwrap();
-    carol.publish(&w, &[&carol.cert]);
-    let newer = w.homeserver.identity_doc(&carol.pubky()).unwrap();
-    app.observe_peer_copy(&carol.pubky(), newer.clone(), CopySource::Directory)
+    for equivocates in [false, true] {
+        let w = World::new();
+        let (mut app, carol, seq) = restored(&w).await;
+        let older = w.homeserver.identity_doc(&carol.pubky()).unwrap();
+        carol.publish(&w, &[&carol.cert]);
+        let newer = w.homeserver.identity_doc(&carol.pubky()).unwrap();
+        app.observe_peer_copy(&carol.pubky(), newer.clone(), CopySource::Directory)
+            .await
+            .unwrap();
+        if equivocates {
+            contradict(&mut app, &carol, &newer).await;
+        }
+        w.homeserver.publish(&older).unwrap();
+        drive(&mut app).await;
+        assert_eq!(app.feed_wait(1).wait().await, Woken::Ready);
+        for wait_ms in [0, 0, DOC_CACHE_MS] {
+            w.clock.advance_ms(wait_ms);
+            let report = app.receive(None).await.unwrap();
+            assert_eq!(held(&report.events), [seq], "{:?}", report.events);
+            assert_eq!(report.senders_awaited, 1, "asked again all the same");
+            assert!(!app.awaits_first_answers(), "{equivocates}");
+            drive(&mut app).await;
+            assert!(!app.peer_requests.to_judge(), "read again once");
+        }
+        w.homeserver.publish(&newer).unwrap();
+        if equivocates {
+            carol.publish(&w, &[&carol.cert]);
+        }
+        app.receive(None).await.unwrap();
+        drive(&mut app).await;
+        let report = app.receive(None).await.unwrap();
+        assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+    }
+}
+
+/// A message of a sender seen equivocating waits at a restored app, on the feed or stored
+/// locally. Whatever their Homeserver gives from then on, an older document, either body of the
+/// version held or nothing, a host in its loop pauses, and the app is caught up. After either
+/// body it asks nobody for 10 minutes.
+#[tokio::test]
+async fn test_peers_equivocating_sender_makes_no_loop() {
+    let given = ["older", "held", "other", "nothing"];
+    for (gives, stored) in given.into_iter().flat_map(|g| [(g, false), (g, true)]) {
+        let w = World::new();
+        let (mut app, carol, seq) = restored(&w).await;
+        if stored {
+            app.config.park_after_ms = 0;
+        }
+        let pubky = carol.pubky();
+        let older = w.homeserver.identity_doc(&pubky).unwrap();
+        carol.publish(&w, &[&carol.cert]);
+        let held_doc = w.homeserver.identity_doc(&pubky).unwrap();
+        app.observe_peer_copy(&pubky, held_doc.clone(), CopySource::Directory)
+            .await
+            .unwrap();
+        let other = contradict(&mut app, &carol, &held_doc).await;
+        match gives {
+            "older" => w.homeserver.publish(&older).unwrap(),
+            "held" => w.homeserver.publish(&held_doc).unwrap(),
+            "other" => w.homeserver.publish(&other).unwrap(),
+            _ => w.homeserver.set_down(true),
+        }
+        let mut asked = Vec::new();
+        for wait_ms in [0, DOC_CACHE_MS - 1, 1] {
+            w.clock.advance_ms(wait_ms);
+            let before = w.homeserver.identity_reads(&pubky);
+            for reads in 0.. {
+                assert!(reads < 5, "{gives} {stored}: no pause");
+                let report = app.receive(None).await.unwrap();
+                assert!(received(&report.events).is_empty(), "{gives}");
+                drive(&mut app).await;
+                if !report.more && app.feed_wait(1).wait().await != Woken::Ready {
+                    break;
+                }
+            }
+            asked.push(w.homeserver.identity_reads(&pubky) - before);
+            assert_eq!(app.stored_seqs() == [seq], stored, "{gives}");
+            assert_eq!(app.state.held.contains_key(&seq), !stored, "{gives}");
+            assert!(app.reconcile_mode() && !app.awaits_first_answers());
+        }
+        let is_fresh = ["held", "other"].contains(&gives);
+        let expected = if is_fresh { [1, 0, 1] } else { [2, 1, 1] };
+        assert_eq!(asked, expected, "{gives} {stored}");
+    }
+}
+
+/// `app`, which holds `doc` of `sender`, takes another body of theirs at its version.
+async fn contradict(app: &mut App, sender: &Sender, doc: &IdentityDoc) -> IdentityDoc {
+    let mut body = doc.body().clone();
+    body.policy.connect_requests.push = !body.policy.connect_requests.push;
+    let other = IdentityDoc::sign(&sender.key, body).unwrap();
+    let taken = app
+        .observe_peer_copy(&sender.pubky(), other.clone(), CopySource::Directory)
         .await
         .unwrap();
-    w.homeserver.publish(&older).unwrap();
-    drive(&mut app).await;
-    assert_eq!(app.feed_wait(1).wait().await, Woken::Ready);
-    for wait_ms in [0, 0, DOC_CACHE_MS] {
-        w.clock.advance_ms(wait_ms);
-        let report = app.receive(None).await.unwrap();
-        assert_eq!(held(&report.events), [seq], "{:?}", report.events);
-        assert_eq!(report.senders_awaited, 1, "asked again all the same");
-        assert!(!app.awaits_first_answers());
-        drive(&mut app).await;
-        assert!(!app.peer_requests.to_judge(), "read again once");
-    }
-    w.homeserver.publish(&newer).unwrap();
-    app.receive(None).await.unwrap();
-    drive(&mut app).await;
-    let report = app.receive(None).await.unwrap();
-    assert_eq!(received(&report.events), [seq], "{:?}", report.events);
+    assert!(taken.is_none());
+    other
 }
 
 /// A hostile sender's Homeserver serves a document of a higher version but a lower generation
