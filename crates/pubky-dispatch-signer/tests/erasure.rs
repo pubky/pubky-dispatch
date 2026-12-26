@@ -6,12 +6,15 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+#[path = "common/erasure_setup.rs"]
+mod erasure_setup;
 
 use std::sync::Arc;
 
 use pubky_dispatch_client::clock::Clock;
 
 use common::*;
+use erasure_setup::*;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
 use pubky_dispatch_client::transport::{MockTransport, Response};
@@ -68,24 +71,6 @@ fn erase_requests(world: &World) -> usize {
         .iter()
         .filter(|r| r.method == "POST" && r.path_and_query.ends_with("/erase"))
         .count()
-}
-
-/// The keys of the app that [`with_an_app`] approves.
-fn app_keys() -> AppKeys {
-    AppKeys::from_secrets([3; 32], [4; 32])
-}
-
-/// An enrolled signer with one app approved, whose record the Homeserver publishes, and the
-/// signer's store.
-async fn with_an_app(world: &World) -> (Signer, [u8; 16], Arc<MemoryStore>) {
-    let (mut signer, store) = world.enrolled().await;
-    let app = App::with_keys(app_keys(), &["notes"], None, [9; 32]);
-    world.approve(&mut signer, &app).await;
-    let id = app.keys.app_id_bytes();
-    world
-        .homeserver
-        .set(&app_record_path(&id), b"the app's record".to_vec());
-    (signer, id, store)
 }
 
 #[tokio::test]
@@ -1323,52 +1308,6 @@ async fn test_erasure_held_request_landing_after_a_passing_rollback_erases_with_
     assert_eq!(transport.requests().len(), before, "nothing sent");
 }
 
-/// A copy of `signer`'s install, as on a cloned device, delivers the next version at the Dispatch
-/// and writes the signer backup holding it: `signer`'s records are behind. Returns that version.
-fn a_clone_delivers_and_backs_up(world: &World, signer: &Signer) -> IdentityDoc {
-    a_clone_backs_up(world, signer, true)
-}
-
-/// As [`a_clone_delivers_and_backs_up`], the delivery made only if `delivers`: a clone writes
-/// its backup first (Dispatch wire 3.13).
-fn a_clone_backs_up(world: &World, signer: &Signer, delivers: bool) -> IdentityDoc {
-    let mark = signer.identity_doc().unwrap().unwrap();
-    a_clone_signs_on(world, &mark, signer.install_id(), delivers)
-}
-
-/// A clone of `install` signs the version after `on`: its backup written, then, if `delivers`,
-/// its delivery made.
-fn a_clone_signs_on(
-    world: &World,
-    on: &IdentityDoc,
-    install: [u8; 16],
-    delivers: bool,
-) -> IdentityDoc {
-    use pubky_dispatch_core::keys::IdentityKey;
-    use pubky_dispatch_core::records::{SignerBackup, SignerRecords};
-    let next = world.other_install_version(on, install);
-    if delivers {
-        world.dispatch.deliver_identity(&next).unwrap();
-    }
-    let held = world.backup();
-    let records = SignerRecords::new(
-        IdentityKey::from_secret(world.key.secret_bytes()),
-        next.clone(),
-        world.backup().account_created(),
-        held.revoked_apps(),
-        held.certs(),
-        *held.limits(),
-        held.bundle_parts(),
-        Some(on.hash()),
-    )
-    .unwrap();
-    let backup = SignerBackup::seal(&world.key, &records).unwrap();
-    world
-        .homeserver
-        .set(SIGNER_BACKUP_PATH, serde_json::to_vec(&backup).unwrap());
-    next
-}
-
 #[tokio::test]
 async fn test_erasure_records_behind_ends_once_a_new_install_takes_over() {
     // A request is in doubt; a clone of this install then delivers and backs up the next
@@ -1644,29 +1583,11 @@ async fn test_erasure_signed_answer_ends_the_wait_and_the_request_goes_again() {
     // erased but unconfirmed. Once the Dispatch answers again, signed, the wait ends: the
     // account is there, and the erasure goes on with its request, the same body, naming the
     // mark; it lands (Dispatch wire 7.4.16).
-    use std::sync::atomic::{AtomicBool, Ordering};
     let world = World::new();
     let (signer, _, store) = with_an_app(&world).await;
     let mark = signer.identity_doc().unwrap().unwrap();
     drop(signer);
-    let intermediary = Arc::new(AtomicBool::new(false));
-    let answering = Arc::clone(&intermediary);
-    let dispatch = Arc::clone(&world.dispatch);
-    let transport = Arc::new(MockTransport::with_handler(move |request| {
-        if answering.load(Ordering::SeqCst)
-            && request.method == "GET"
-            && request.path_and_query.ends_with("/apps")
-        {
-            return Ok(Response {
-                status: 404,
-                headers: Vec::new(),
-                body: b"{}".to_vec(),
-            });
-        }
-        dispatch.handle(request)
-    }));
-    let mut env = world.env(store);
-    env.transport = transport.clone();
+    let (env, transport, intermediary) = apps_answers(&world, store);
     let mut signer = Signer::open(env, world.keyring()).await.unwrap();
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/erase".into(),
@@ -1674,12 +1595,12 @@ async fn test_erasure_signed_answer_ends_the_wait_and_the_request_goes_again() {
     });
     signer.close_account(confirmed()).await.unwrap_err();
     assert!(!world.dispatch.erased());
-    intermediary.store(true, Ordering::SeqCst);
+    *intermediary.lock().unwrap() = Some(404);
     assert!(matches!(
         signer.resume().await.unwrap_err(),
         SignerError::Refused(Refusal::ErasureUnconfirmed { .. })
     ));
-    intermediary.store(false, Ordering::SeqCst);
+    *intermediary.lock().unwrap() = None;
     // The signed check ends the wait; the request it sends again goes unanswered.
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/erase".into(),
@@ -1850,38 +1771,6 @@ async fn test_erasure_in_doubt_ending_erased_raises_no_account_not_hosted() {
     assert!(world.dispatch.erased());
     confirm_erasure(&mut signer).await;
     assert!(!signer.alerts().contains(&Alert::AccountNotHosted));
-}
-
-/// An environment whose every `GET /apps` gets an unsigned answer with the status the
-/// returned cell holds, while it holds one; the Dispatch answers the rest.
-fn apps_answers(
-    world: &World,
-    store: Arc<MemoryStore>,
-) -> (
-    SignerEnv,
-    Arc<MockTransport>,
-    Arc<std::sync::Mutex<Option<u16>>>,
-) {
-    let dispatch = Arc::clone(&world.dispatch);
-    let unsigned = Arc::new(std::sync::Mutex::new(None));
-    let status = Arc::clone(&unsigned);
-    let transport = Arc::new(MockTransport::with_handler(move |request| {
-        let held = *status.lock().unwrap();
-        if request.method == "GET"
-            && request.path_and_query.ends_with("/apps")
-            && let Some(status) = held
-        {
-            return Ok(Response {
-                status,
-                headers: Vec::new(),
-                body: b"{}".to_vec(),
-            });
-        }
-        dispatch.handle(request)
-    }));
-    let mut env = world.env(store);
-    env.transport = transport.clone();
-    (env, transport, unsigned)
 }
 
 /// `world`'s env, whose transport answers `GET /apps` number `nth`, counted from 1, with an

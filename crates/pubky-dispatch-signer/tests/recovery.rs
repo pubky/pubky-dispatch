@@ -31,11 +31,35 @@ fn confirmed() -> UserConfirmed {
     UserConfirmed::shown_and_confirmed()
 }
 
+async fn interrupt_recovery_delivery(
+    signer: &mut Signer,
+    service: &ScriptedDispatch,
+) -> Result<pubky_dispatch_core::records::IdentityDoc, SignerError> {
+    service.fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    signer.declare_provider_loss(NEW_ORIGIN, confirmed()).await
+}
+
+fn fail_restore_reads(service: &ScriptedDispatch) {
+    for path in ["/apps", "/identity"] {
+        service.fail_next(Fault::Unreachable {
+            path: path.into(),
+            after: 0,
+        });
+    }
+}
+
 /// The new service at [`NEW_ORIGIN`], and a router that reaches it and the lost one.
 fn new_service(world: &World) -> (Arc<ScriptedDispatch>, Arc<Router>) {
+    new_service_with_seed(world, 0x5e)
+}
+
+fn new_service_with_seed(world: &World, seed: u8) -> (Arc<ScriptedDispatch>, Arc<Router>) {
     let service = ScriptedDispatch::unenrolled_at(
         &world.key,
-        [0x5e; 32],
+        [seed; 32],
         Arc::clone(&world.clock),
         NEW_ORIGIN,
     );
@@ -378,10 +402,7 @@ async fn test_provider_loss_admission_end_is_resumed_after_a_failure() {
     // it, and the end stays owed, sent at the next run (Dispatch spec 12.6 step 2).
     let world = World::new();
     let (mut signer, service, _) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/recovery/admission".into(),
-        after: 0,
-    });
+    fail_the_admissions_end(&service);
     let recovered = signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -700,11 +721,7 @@ async fn test_provider_loss_declared_again_after_a_refused_version() {
     // declaration elsewhere comes out at a higher version (Dispatch spec 12.6 step 1).
     let world = World::new();
     let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -748,12 +765,7 @@ async fn test_provider_loss_declared_again_while_the_version_is_in_flight() {
     // (Dispatch spec 4.3).
     let world = World::new();
     let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     let first = world.backup().identity_doc().clone();
@@ -796,10 +808,7 @@ async fn test_provider_loss_second_loss_starts_the_next_generation() {
     // recovers from the first recovery's generation (Dispatch spec 12.6).
     let world = World::new();
     let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/recovery/admission".into(),
-        after: 0,
-    });
+    fail_the_admissions_end(&service);
     let first = signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -1176,21 +1185,14 @@ async fn test_provider_loss_admission_end_owed_after_a_restore() {
     // step 2, wire 7.4.12).
     let world = World::new();
     let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/recovery/admission".into(),
-        after: 0,
-    });
+    fail_the_admissions_end(&service);
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
         .unwrap();
     assert!(service.admission_staged());
     drop(signer);
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     restored.resume().await.unwrap();
     assert!(!service.admission_staged());
 }
@@ -1218,11 +1220,7 @@ async fn test_provider_loss_keeps_its_base_after_a_refused_version() {
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
     let mut signer = reopened(&world, store, &router, notes()).await;
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -1413,11 +1411,7 @@ async fn test_provider_loss_keeps_the_claim_of_an_approval_in_flight() {
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
     let mut signer = reopened(&world, store, &router, notes()).await;
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -1590,11 +1584,7 @@ async fn refused_after_its_backup(
 ) {
     let (mut signer, service, router) = lost_with_an_app(world, notes()).await;
     let lost = signer.identity_doc().unwrap().unwrap();
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -1612,11 +1602,7 @@ async fn test_provider_loss_restored_mid_recovery_on_a_new_install_declares_agai
     let world = World::new();
     let (signer, service, router, lost, refused) = refused_after_its_backup(&world).await;
     drop(signer);
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     let store = Arc::new(MemoryStore::new());
     let mut env = world.env_with(store.clone(), notes());
     env.transport = router.clone();
@@ -1652,11 +1638,7 @@ async fn test_provider_loss_restored_mid_recovery_in_place_declares_again() {
     // refused, and the recovery is declared again elsewhere (Dispatch spec 12.6 step 1).
     let world = World::new();
     let (mut signer, service, router, lost, refused) = refused_after_its_backup(&world).await;
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     let restored = signer.restore(confirmed()).await.unwrap();
     assert_eq!(restored.hash(), refused.hash());
     assert_eq!(
@@ -1689,11 +1671,7 @@ async fn test_provider_loss_restored_mid_recovery_is_returned_by_each_call() {
         drop(signer);
         let origin = NEW_ORIGIN.to_owned();
         let status = if refuses {
-            service.fail_next(Fault::Error {
-                path: "/identity".into(),
-                code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-                current: serde_json::Value::Null,
-            });
+            service.fail_next(refusal_400());
             SignerStatus::RecoveryRefused { origin }
         } else {
             router.remove(NEW_ORIGIN);
@@ -1810,21 +1788,12 @@ async fn test_provider_loss_restored_mid_recovery_completes_it() {
     // ended (Dispatch spec 12.6, wire 3.13).
     let world = World::new();
     let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     let backed_up = world.backup().identity_doc().clone();
     drop(signer);
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     restored.resume().await.unwrap();
     let held = service.identity_doc().unwrap();
     assert_eq!(held.generation(), backed_up.generation());
@@ -1842,10 +1811,7 @@ async fn test_provider_loss_admission_end_owed_after_a_restore_in_place() {
     // wait from the service's `GET /apps`, and ends it (Dispatch spec 12.6 step 2).
     let world = World::new();
     let (mut signer, service, _) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/recovery/admission".into(),
-        after: 0,
-    });
+    fail_the_admissions_end(&service);
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -1917,11 +1883,7 @@ async fn test_provider_loss_refused_for_an_app_limit_restored_on_a_new_install()
     let world = World::new();
     let (signer, _, router) = refused_for_its_app_limit(&world).await;
     drop(signer);
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     let third = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
     let recovered = restored
         .declare_provider_loss(THIRD_ORIGIN, confirmed())
@@ -1938,21 +1900,12 @@ async fn test_provider_loss_restored_mid_recovery_with_the_service_gone() {
     // the loss again elsewhere (Dispatch spec 12.6 step 1, wire 3.13).
     let world = World::new();
     let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     drop(signer);
     router.remove(NEW_ORIGIN);
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     assert_eq!(
         restored.status(),
         SignerStatus::Recovering {
@@ -2235,11 +2188,7 @@ async fn test_provider_loss_admission_end_owed_after_restores_while_it_fails() {
             signer
         } else {
             drop(signer);
-            let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-            env.transport = router.clone();
-            Signer::restore_new(env, world.keyring(), confirmed())
-                .await
-                .unwrap()
+            restored_from_the_backup(&world, &router).await
         };
         for _ in 0..4 {
             let _ = signer.resume().await;
@@ -2256,12 +2205,7 @@ async fn test_provider_loss_takes_its_own_earlier_version_the_service_holds() {
     // never records behind (Dispatch spec 12.6 step 1, wire 7.4.2).
     let world = World::new();
     let (mut signer, service, _) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     let in_flight = world.backup().identity_doc().clone();
@@ -2452,12 +2396,7 @@ async fn test_provider_loss_ends_a_delivery_whose_held_copy_names_another_key() 
     // loss is declared again (Dispatch spec 12.6 step 1).
     let world = World::new();
     let (mut signer, service, _) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     let in_flight = world.backup().identity_doc().clone();
@@ -2487,12 +2426,7 @@ async fn test_provider_loss_takes_a_newer_own_version_as_records_behind() {
     // signed is no version of this recovery: the records are behind (Dispatch spec 4.3).
     let world = World::new();
     let (mut signer, service, _) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     let in_flight = world.backup().identity_doc().clone();
@@ -2541,11 +2475,7 @@ async fn test_provider_loss_restored_recovery_taken_later_names_the_restored_ins
         path: "/identity".into(),
         after: 0,
     });
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     assert_eq!(
         restored.status(),
         SignerStatus::Recovering {
@@ -2795,10 +2725,7 @@ async fn test_provider_loss_in_place_restored_on_a_new_install_before_its_delive
     let world = World::new();
     let (signer, _, lost, backed_up) = in_place_stopped_before_its_delivery(&world).await;
     drop(signer);
-    let env = world.env(Arc::new(MemoryStore::new()));
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restore_on_fresh_store(&world).await.unwrap();
     restored.resume().await.unwrap();
     let held = world.dispatch.identity_doc().unwrap();
     assert_eq!(held.generation(), lost.generation() + 1);
@@ -2827,10 +2754,7 @@ async fn test_provider_loss_in_place_restored_while_the_service_fails_stop() {
         code: pubky_dispatch_core::http::ErrorCode::RecoveryRequired,
         current: notice.to_current(),
     });
-    let env = world.env(Arc::new(MemoryStore::new()));
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restore_on_fresh_store(&world).await.unwrap();
     restored.resume().await.unwrap();
     assert_eq!(world.dispatch.generation(), lost.generation() + 1);
     assert_eq!(restored.status(), SignerStatus::Signing);
@@ -2896,11 +2820,7 @@ async fn test_provider_loss_in_place_refused_delivery_is_refused_for_good() {
     let world = World::new();
     let (mut signer, _) = world.enrolled().await;
     let lost = signer.identity_doc().unwrap().unwrap();
-    world.dispatch.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal_400());
     let error = signer
         .declare_provider_loss(DISPATCH_ORIGIN, confirmed())
         .await
@@ -2982,15 +2902,8 @@ async fn test_provider_loss_in_place_restored_and_refused_is_refused_for_good() 
     let world = World::new();
     let (signer, _, lost, _) = in_place_stopped_before_its_delivery(&world).await;
     drop(signer);
-    world.dispatch.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
-    let env = world.env(Arc::new(MemoryStore::new()));
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    world.dispatch.fail_next(refusal_400());
+    let mut restored = restore_on_fresh_store(&world).await.unwrap();
     let refused = SignerStatus::RecoveryRefused {
         origin: DISPATCH_ORIGIN.into(),
     };
@@ -3044,16 +2957,9 @@ async fn test_provider_loss_in_place_restored_refused_and_declared_again_there()
     let (signer, _, lost, _) = in_place_stopped_before_its_delivery(&world).await;
     drop(signer);
     for _ in 0..2 {
-        world.dispatch.fail_next(Fault::Error {
-            path: "/identity".into(),
-            code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-            current: serde_json::Value::Null,
-        });
+        world.dispatch.fail_next(refusal_400());
     }
-    let env = world.env(Arc::new(MemoryStore::new()));
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restore_on_fresh_store(&world).await.unwrap();
     let error = restored
         .declare_provider_loss(DISPATCH_ORIGIN, confirmed())
         .await
@@ -3216,12 +3122,7 @@ async fn test_provider_loss_declared_again_resends_the_version_in_flight() {
     // version goes out again, with no new enrollment (Dispatch spec 12.6 step 1).
     let world = World::new();
     let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     let in_flight = world.backup().identity_doc().clone();
@@ -3258,16 +3159,8 @@ async fn test_provider_loss_restored_then_declared_again_where_the_version_was_t
         .await
         .unwrap_err();
     let backed_up = world.backup().identity_doc().clone();
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    service.fail_next(refusal_400());
+    let mut restored = restored_from_the_backup(&world, &router).await;
     assert_eq!(
         restored.status(),
         SignerStatus::RecoveryRefused {
@@ -3284,6 +3177,15 @@ async fn test_provider_loss_restored_then_declared_again_where_the_version_was_t
     assert_eq!(held.body().signer, restored.install_id());
     assert_eq!(held.generation(), backed_up.generation());
     assert_eq!(restored.status(), SignerStatus::Signing);
+}
+
+async fn restore_on_fresh_store(world: &World) -> Result<Signer, SignerError> {
+    Signer::restore_new(
+        world.env(Arc::new(MemoryStore::new())),
+        world.keyring(),
+        confirmed(),
+    )
+    .await
 }
 
 /// The new install restored from the backup on the Homeserver, reaching `router`.
@@ -3303,20 +3205,10 @@ async fn test_provider_loss_restored_install_and_its_source_end_with_one_signer(
     // other doesn't (Dispatch spec 12.6 step 1, wire 3.13).
     let world = World::new();
     let (mut first, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    first
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut first, &service)
         .await
         .unwrap_err();
-    for path in ["/apps", "/identity"] {
-        service.fail_next(Fault::Unreachable {
-            path: path.into(),
-            after: 0,
-        });
-    }
+    fail_restore_reads(&service);
     let mut restored = restored_from_the_backup(&world, &router).await;
     restored
         .declare_provider_loss("https://unanswered.example", confirmed())
@@ -3352,11 +3244,7 @@ async fn test_provider_loss_restored_in_place_keeps_its_earlier_services() {
     let taken = service.identity_doc().unwrap();
     let second = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
     for _ in 0..2 {
-        second.fail_next(Fault::Error {
-            path: "/identity".into(),
-            code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-            current: serde_json::Value::Null,
-        });
+        second.fail_next(refusal_400());
     }
     signer
         .declare_provider_loss(THIRD_ORIGIN, confirmed())
@@ -3427,20 +3315,10 @@ async fn test_provider_loss_owed_own_version_checks_the_copies_first() {
     // version has two bodies (Dispatch wire 3.13, spec 4.3).
     let world = World::new();
     let (mut first, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    first
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut first, &service)
         .await
         .unwrap_err();
-    for path in ["/apps", "/identity"] {
-        service.fail_next(Fault::Unreachable {
-            path: path.into(),
-            after: 0,
-        });
-    }
+    fail_restore_reads(&service);
     let mut restored = restored_from_the_backup(&world, &router).await;
     let third = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
     let elsewhere = first
@@ -3463,22 +3341,12 @@ async fn test_provider_loss_owed_own_version_waits_for_a_held_alarm() {
     // (Dispatch wire 3.13, spec 4.3).
     let world = World::new();
     let (mut first, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    first
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut first, &service)
         .await
         .unwrap_err();
     let backed_up = world.backup().identity_doc().clone();
     drop(first);
-    for path in ["/apps", "/identity"] {
-        service.fail_next(Fault::Unreachable {
-            path: path.into(),
-            after: 0,
-        });
-    }
+    fail_restore_reads(&service);
     let mut restored = restored_from_the_backup(&world, &router).await;
     // Another body at that version on the Homeserver: the alarm, raised before the owed
     // version is signed.
@@ -3677,20 +3545,10 @@ async fn test_provider_loss_owed_own_version_judges_the_backup() {
     // it signs there, and the restored install still signs nothing (Dispatch wire 3.13).
     let world = World::new();
     let (mut first, service, router) = lost_with_an_app(&world, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    first
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut first, &service)
         .await
         .unwrap_err();
-    for path in ["/apps", "/identity"] {
-        service.fail_next(Fault::Unreachable {
-            path: path.into(),
-            after: 0,
-        });
-    }
+    fail_restore_reads(&service);
     let mut restored = restored_from_the_backup(&world, &router).await;
     service_on(&world, &router, THIRD_ORIGIN, 0x6e);
     *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.into());
@@ -3719,12 +3577,7 @@ async fn recovery_backed_up_with_a_revocation_pending(
         .revoke(notes_app_id(), None, confirmed())
         .await
         .unwrap_err();
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     let backed_up = world.backup().identity_doc().clone();
@@ -3761,12 +3614,7 @@ async fn test_provider_loss_restore_on_a_new_install_keeps_a_pending_revocation(
     let world = World::new();
     let (signer, service, router) = recovery_backed_up_with_a_revocation_pending(&world).await;
     drop(signer);
-    for path in ["/apps", "/identity"] {
-        service.fail_next(Fault::Unreachable {
-            path: path.into(),
-            after: 0,
-        });
-    }
+    fail_restore_reads(&service);
     let mut restored = restored_from_the_backup(&world, &router).await;
     assert!(restored.alerts().contains(&Alert::RevocationPending {
         app_id: notes_app_id(),
@@ -3795,11 +3643,7 @@ async fn test_provider_loss_restore_in_place_keeps_a_pending_revocation() {
         .revoke(notes_app_id(), Some(picked), confirmed())
         .await
         .unwrap_err();
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -3843,13 +3687,7 @@ async fn test_restore_keeps_a_revocation_asked_for_before_any_loss() {
     signer.set_record_max_age(Some(9)).await.unwrap();
     assert!(world.backup().identity_doc().listed_cert(&id).is_some());
     drop(signer);
-    let mut restored = Signer::restore_new(
-        world.env(Arc::new(MemoryStore::new())),
-        world.keyring(),
-        confirmed(),
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_on_fresh_store(&world).await.unwrap();
     assert!(restored.complete_removals().await.unwrap());
     let held = world.dispatch.identity_doc().unwrap();
     assert!(held.listed_cert(&id).is_none());
@@ -3877,13 +3715,7 @@ async fn test_restore_leaves_a_removed_apps_tombstone_alone() {
             .count()
     };
     let before = revokes(&world);
-    let mut restored = Signer::restore_new(
-        world.env(Arc::new(MemoryStore::new())),
-        world.keyring(),
-        confirmed(),
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_on_fresh_store(&world).await.unwrap();
     assert!(!restored.complete_removals().await.unwrap());
     assert_eq!(revokes(&world), before, "not revoked again");
     assert!(
@@ -3914,21 +3746,11 @@ async fn test_provider_loss_restore_on_a_new_install_keeps_the_picked_distrust_t
         .revoke(notes_app_id(), Some(picked), confirmed())
         .await
         .unwrap_err();
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     drop(signer);
-    for path in ["/apps", "/identity"] {
-        service.fail_next(Fault::Unreachable {
-            path: path.into(),
-            after: 0,
-        });
-    }
+    fail_restore_reads(&service);
     let mut restored = restored_from_the_backup(&world, &router).await;
     restored.resume().await.unwrap();
     assert!(restored.complete_removals().await.unwrap());
@@ -3968,13 +3790,7 @@ async fn test_restore_in_place_takes_another_installs_pending_revocation() {
     let world = World::new();
     let (first, first_store) = world.enrolled().await;
     drop(first);
-    let mut other = Signer::restore_new(
-        world.env(Arc::new(MemoryStore::new())),
-        world.keyring(),
-        confirmed(),
-    )
-    .await
-    .unwrap();
+    let mut other = restore_on_fresh_store(&world).await.unwrap();
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut other, &app).await;
     let id = app.keys.app_id_bytes();
@@ -4091,13 +3907,7 @@ async fn test_restore_in_place_takes_an_earlier_time_after_another_install_remov
         .await
         .unwrap_err();
     drop(first);
-    let mut other = Signer::restore_new(
-        world.env(Arc::new(MemoryStore::new())),
-        world.keyring(),
-        confirmed(),
-    )
-    .await
-    .unwrap();
+    let mut other = restore_on_fresh_store(&world).await.unwrap();
     let later = world.clock.now_ms() - 2_000;
     other.revoke(id, Some(later), confirmed()).await.unwrap();
     drop(other);
@@ -4161,13 +3971,7 @@ async fn test_restore_in_place_keeps_the_earlier_picked_distrust_time() {
         first.revoke(id, Some(own), confirmed()).await.unwrap_err();
         assert_eq!(picked_distrust(&first, id), Some(own));
         drop(first);
-        let mut other = Signer::restore_new(
-            world.env(Arc::new(MemoryStore::new())),
-            world.keyring(),
-            confirmed(),
-        )
-        .await
-        .unwrap();
+        let mut other = restore_on_fresh_store(&world).await.unwrap();
         world.dispatch.fail_next(Fault::Unreachable {
             path: "/revoke".into(),
             after: 0,
@@ -4402,11 +4206,7 @@ async fn test_provider_loss_refused_recovery_of_a_users_reduction_clears_once_de
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
     let mut signer = reopened(&world, store, &router, notes()).await;
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -4605,21 +4405,9 @@ async fn test_provider_loss_restored_in_place_then_elsewhere_then_in_place_again
     let world = World::new();
     let (signer, _, lost, _) = in_place_stopped_before_its_delivery(&world).await;
     drop(signer);
-    let other = ScriptedDispatch::unenrolled_at(
-        &world.key,
-        [0x5f; 32],
-        Arc::clone(&world.clock),
-        NEW_ORIGIN,
-    );
-    let router = Arc::new(Router::new());
-    router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
-    router.add_dispatch(NEW_ORIGIN, &other);
+    let (other, router) = new_service_with_seed(&world, 0x5f);
     world.dispatch.fail_next(refusal_400());
-    let mut env = world.env(Arc::new(MemoryStore::new()));
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     assert_eq!(restored.status(), refused_at(DISPATCH_ORIGIN));
     other.fail_next(Fault::Unreachable {
         path: "/identity".into(),
@@ -4706,13 +4494,7 @@ async fn test_provider_loss_revocation_backed_up_survives_a_refused_restored_in_
     assert!(world.backup().identity_doc().listed_cert(&app_id).is_some());
     drop(signer);
     world.dispatch.fail_next(refusal_400());
-    let mut restored = Signer::restore_new(
-        world.env(Arc::new(MemoryStore::new())),
-        world.keyring(),
-        confirmed(),
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_on_fresh_store(&world).await.unwrap();
     assert_eq!(restored.status(), refused_at(DISPATCH_ORIGIN));
     restored.resume().await.unwrap();
     assert_eq!(restored.status(), refused_at(DISPATCH_ORIGIN));
@@ -4750,13 +4532,7 @@ async fn test_provider_loss_second_in_place_restored_in_its_window() {
         .await
         .unwrap_err();
     drop(signer);
-    let mut restored = Signer::restore_new(
-        world.env(Arc::new(MemoryStore::new())),
-        world.keyring(),
-        confirmed(),
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_on_fresh_store(&world).await.unwrap();
     restored.resume().await.unwrap();
     assert_eq!(world.dispatch.generation(), first.generation() + 1);
     assert_eq!(restored.status(), SignerStatus::Signing);
@@ -4769,13 +4545,7 @@ async fn test_provider_loss_source_install_finds_the_restore_that_completed_in_p
     // `409 stale_identity`, under its one key, shows the take-over (Dispatch wire 3.12, 3.13).
     let world = World::new();
     let (mut source, _, lost, _) = in_place_stopped_before_its_delivery(&world).await;
-    let mut restored = Signer::restore_new(
-        world.env(Arc::new(MemoryStore::new())),
-        world.keyring(),
-        confirmed(),
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_on_fresh_store(&world).await.unwrap();
     restored.resume().await.unwrap();
     assert_eq!(world.dispatch.generation(), lost.generation() + 1);
     let install = restored.install_id();
@@ -4813,11 +4583,7 @@ async fn test_provider_loss_source_install_finds_the_restore_that_completed_else
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
         .unwrap_err();
-    let mut env = world.env(Arc::new(MemoryStore::new()));
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     restored.resume().await.unwrap();
     let install = restored.install_id();
     let resumed = source.resume().await;
@@ -4919,21 +4685,9 @@ async fn test_provider_loss_restored_in_place_keeps_its_key_through_a_bad_answer
     let world = World::new();
     let (signer, _, lost, _) = in_place_stopped_before_its_delivery(&world).await;
     drop(signer);
-    let other = ScriptedDispatch::unenrolled_at(
-        &world.key,
-        [0x5f; 32],
-        Arc::clone(&world.clock),
-        NEW_ORIGIN,
-    );
-    let router = Arc::new(Router::new());
-    router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
-    router.add_dispatch(NEW_ORIGIN, &other);
+    let (other, router) = new_service_with_seed(&world, 0x5f);
     world.dispatch.fail_next(refusal_400());
-    let mut env = world.env(Arc::new(MemoryStore::new()));
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     assert_eq!(restored.status(), refused_at(DISPATCH_ORIGIN));
     other.fail_next(Fault::ErrorSignedWith {
         path: "/identity".into(),
@@ -4966,21 +4720,9 @@ async fn test_provider_loss_restored_in_place_reads_a_refusal_elsewhere_under_th
     let world = World::new();
     let (signer, _, _, _) = in_place_stopped_before_its_delivery(&world).await;
     drop(signer);
-    let other = ScriptedDispatch::unenrolled_at(
-        &world.key,
-        [0x5f; 32],
-        Arc::clone(&world.clock),
-        NEW_ORIGIN,
-    );
-    let router = Arc::new(Router::new());
-    router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
-    router.add_dispatch(NEW_ORIGIN, &other);
+    let (other, router) = new_service_with_seed(&world, 0x5f);
     world.dispatch.fail_next(refusal_400());
-    let mut env = world.env(Arc::new(MemoryStore::new()));
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     other.fail_next(refusal_400());
     let error = restored
         .declare_provider_loss(NEW_ORIGIN, confirmed())
@@ -5002,15 +4744,7 @@ async fn refused_in_place_then_elsewhere(
 ) -> (Signer, Arc<ScriptedDispatch>, Arc<Router>) {
     let (signer, store) = world.enrolled().await;
     drop(signer);
-    let other = ScriptedDispatch::unenrolled_at(
-        &world.key,
-        [0x5f; 32],
-        Arc::clone(&world.clock),
-        NEW_ORIGIN,
-    );
-    let router = Arc::new(Router::new());
-    router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
-    router.add_dispatch(NEW_ORIGIN, &other);
+    let (other, router) = new_service_with_seed(world, 0x5f);
     let mut signer = signer_on_router(world, store, &router).await;
     world.dispatch.fail_next(refusal_400());
     let error = signer
@@ -5037,11 +4771,7 @@ async fn test_provider_loss_new_install_from_a_backup_elsewhere_then_in_place_re
     let (signer, other, router) = refused_in_place_then_elsewhere(&world).await;
     drop(signer);
     other.fail_next(refusal_400());
-    let mut env = world.env(Arc::new(MemoryStore::new()));
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     assert_eq!(restored.status(), refused_at(NEW_ORIGIN));
     world.dispatch.fail_next(refusal_400());
     world.dispatch.fail_next(refusal_400());
@@ -5085,15 +4815,7 @@ async fn taken_then_elsewhere_then_back(refusal: Option<Fault>) {
     let (signer, store) = world.enrolled().await;
     let lost = signer.identity_doc().unwrap().unwrap();
     drop(signer);
-    let other = ScriptedDispatch::unenrolled_at(
-        &world.key,
-        [0x5f; 32],
-        Arc::clone(&world.clock),
-        NEW_ORIGIN,
-    );
-    let router = Arc::new(Router::new());
-    router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
-    router.add_dispatch(NEW_ORIGIN, &other);
+    let (other, router) = new_service_with_seed(&world, 0x5f);
     let mut signer = signer_on_router(&world, store, &router).await;
     world.dispatch.fail_next(Fault::LoseAnswer {
         path: "/identity".into(),
@@ -5508,12 +5230,7 @@ async fn test_provider_loss_delivers_its_version_beside_a_revoked_renewed_app_at
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
     let mut signer = reopened(&world, store, &router, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     let recovery = world.backup().identity_doc().clone();
@@ -5572,12 +5289,7 @@ async fn test_provider_loss_restored_mid_recovery_revokes_a_removal_found_on_res
     let (mut signer, service, router) = lost_with_an_app(&world, notes()).await;
     let lost = signer.identity_doc().unwrap().unwrap();
     let id = lost.body().apps[0].app_id;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     drop(signer);
@@ -5585,11 +5297,7 @@ async fn test_provider_loss_restored_mid_recovery_revokes_a_removal_found_on_res
         path: "/identity".into(),
         after: 0,
     });
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut restored = restored_from_the_backup(&world, &router).await;
     assert_eq!(
         restored.status(),
         SignerStatus::Recovering {
@@ -5618,12 +5326,7 @@ async fn test_provider_loss_restored_in_place_owes_again_a_revocation_the_lost_s
     // step 1).
     let world = World::new();
     let (mut signer, store) = world.enrolled().await;
-    let app = App::with_keys(
-        AppKeys::from_secrets([3; 32], [4; 32]),
-        &["notes"],
-        None,
-        [9; 32],
-    );
+    let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let other = App::with_keys(
         AppKeys::from_secrets([5; 32], [6; 32]),
@@ -5633,11 +5336,7 @@ async fn test_provider_loss_restored_in_place_owes_again_a_revocation_the_lost_s
     );
     world.approve(&mut signer, &other).await;
     let id = app.keys.app_id_bytes();
-    world.dispatch.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal_400());
     signer.revoke(id, None, confirmed()).await.unwrap_err();
     let revoked_at = world.dispatch.app(&id).revoked_at.unwrap();
     assert_eq!(picked_distrust(&signer, id), None);
@@ -5645,20 +5344,11 @@ async fn test_provider_loss_restored_in_place_owes_again_a_revocation_the_lost_s
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
     let mut signer = reopened(&world, store, &router, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     assert!(world.backup().identity_doc().body().recovery_from.is_some());
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer.resume().await.unwrap_err();
     assert_eq!(
         signer.status(),
@@ -5773,11 +5463,7 @@ async fn test_provider_loss_restored_after_the_new_service_took_it_revokes_first
     let world = World::new();
     let (router, _, _) = recovered_but_unpublished(&world).await;
     let seen = log_at_publication(&world, &router);
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    restored_from_the_backup(&world, &router).await;
     let sent = seen
         .lock()
         .unwrap()
@@ -6237,12 +5923,7 @@ async fn restored_mid_recovery_with_a_revocation(world: &World) -> (Signer, Arc<
         .revoke(notes_app_id(), None, confirmed())
         .await
         .unwrap_err();
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     drop(signer);
@@ -6250,11 +5931,7 @@ async fn restored_mid_recovery_with_a_revocation(world: &World) -> (Signer, Arc<
         path: "/identity".into(),
         after: 0,
     });
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    let restored = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let restored = restored_from_the_backup(world, &router).await;
     assert_eq!(
         restored.status(),
         SignerStatus::Recovering {
@@ -6745,12 +6422,7 @@ async fn test_provider_loss_restored_in_place_revokes_after_its_replay_while_the
     // 3.13).
     let world = World::new();
     let (mut signer, store) = world.enrolled().await;
-    let app = App::with_keys(
-        AppKeys::from_secrets([3; 32], [4; 32]),
-        &["notes"],
-        None,
-        [9; 32],
-    );
+    let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let other = App::with_keys(
         AppKeys::from_secrets([5; 32], [6; 32]),
@@ -6760,11 +6432,7 @@ async fn test_provider_loss_restored_in_place_revokes_after_its_replay_while_the
     );
     world.approve(&mut signer, &other).await;
     let id = app.keys.app_id_bytes();
-    world.dispatch.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal_400());
     signer.revoke(id, None, confirmed()).await.unwrap_err();
     let revoked_at = world.dispatch.app(&id).revoked_at.unwrap();
     assert_eq!(picked_distrust(&signer, id), None);
@@ -6772,20 +6440,11 @@ async fn test_provider_loss_restored_in_place_revokes_after_its_replay_while_the
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
     let mut signer = reopened(&world, store, &router, notes()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     assert!(world.backup().identity_doc().body().recovery_from.is_some());
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer.resume().await.unwrap_err();
     assert_eq!(
         signer.status(),
@@ -6950,11 +6609,7 @@ async fn test_provider_loss_restored_in_place_from_its_own_recovery_backs_up_wha
         Some(picked)
     );
     drop(signer);
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    let mut fresh = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut fresh = restored_from_the_backup(&world, &router).await;
     let _ = fresh.resume().await;
     assert!(fresh.complete_removals().await.unwrap());
     let removed = service.identity_doc().unwrap().body().removed.clone();
@@ -6978,15 +6633,7 @@ async fn test_provider_loss_restored_in_place_from_its_own_recovery_signs_an_ear
     // naming this install is signed next with it, and backed up (Dispatch spec 12.2, wire
     // 3.13).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     let listed = world.approve(&mut signer, &app).await;
     let removing = signer
@@ -7005,11 +6652,7 @@ async fn test_provider_loss_restored_in_place_from_its_own_recovery_signs_an_ear
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
     let mut signer = reopened(&world, store, &router, notes()).await;
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -7022,26 +6665,11 @@ async fn test_provider_loss_restored_in_place_from_its_own_recovery_signs_an_ear
             .iter()
             .any(|r| r.app_id == notes_app_id())
     );
-    let mut body = listed.body().clone();
-    body.apps.retain(|a| a.app_id != notes_app_id());
-    body.removed.push(pubky_dispatch_core::records::RemovedApp {
-        app_id: notes_app_id(),
-        distrust_from: earlier,
-    });
-    let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
-    world
-        .homeserver
-        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    publish_earlier_removal(&world, &listed, earlier);
     let _ = signer.restore(confirmed()).await;
     let _ = signer.resume().await;
     let held = service.identity_doc().unwrap();
-    let time = |doc: &pubky_dispatch_core::records::IdentityDoc| {
-        doc.body()
-            .removed
-            .iter()
-            .find(|r| r.app_id == notes_app_id())
-            .map(|r| r.distrust_from)
-    };
+    let time = notes_removed_from;
     assert!(held.version() > refused.version());
     assert_eq!(time(&held), Some(earlier));
     assert_eq!(world.backup().identity_doc().hash(), held.hash());
@@ -7057,15 +6685,7 @@ async fn test_provider_loss_restored_in_place_keeps_the_older_copy_while_its_ear
     // a version carrying it, with no app listed to remove, and that one is published
     // (Dispatch spec 12.2, wire 3.13).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     let listed = world.approve(&mut signer, &app).await;
     let removing = signer
@@ -7084,11 +6704,7 @@ async fn test_provider_loss_restored_in_place_keeps_the_older_copy_while_its_ear
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
     let mut signer = reopened(&world, store, &router, notes()).await;
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -7101,26 +6717,13 @@ async fn test_provider_loss_restored_in_place_keeps_the_older_copy_while_its_ear
             .iter()
             .any(|r| r.app_id == notes_app_id())
     );
-    let mut body = listed.body().clone();
-    body.apps.retain(|a| a.app_id != notes_app_id());
-    body.removed.push(pubky_dispatch_core::records::RemovedApp {
-        app_id: notes_app_id(),
-        distrust_from: earlier,
-    });
-    let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
-    world
-        .homeserver
-        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    let older = publish_earlier_removal(&world, &listed, earlier);
     service.fail_next(Fault::Unreachable {
         path: "/identity".into(),
         after: 1,
     });
     let _ = signer.restore(confirmed()).await;
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     let _ = signer.resume().await;
     let _ = signer.resume().await;
     let _ = signer.resume().await;
@@ -7133,19 +6736,32 @@ async fn test_provider_loss_restored_in_place_keeps_the_older_copy_while_its_ear
             .any(|alert| matches!(alert, Alert::EarlierRemovalNotPublished { .. }))
     );
     assert!(refused.body().apps.is_empty());
-    let time = |doc: &pubky_dispatch_core::records::IdentityDoc| {
-        doc.body()
-            .removed
-            .iter()
-            .find(|r| r.app_id == notes_app_id())
-            .map(|r| r.distrust_from)
-    };
+    let time = notes_removed_from;
     let _ = signer.run_due().await;
     let _ = signer.resume().await;
     let held = service.identity_doc().unwrap();
     assert!(held.version() > refused.version());
     assert_eq!(time(&held), Some(earlier));
     assert_eq!(world.published().unwrap().hash(), held.hash());
+}
+
+#[track_caller]
+fn publish_earlier_removal(
+    world: &World,
+    listed: &pubky_dispatch_core::records::IdentityDoc,
+    earlier: u64,
+) -> pubky_dispatch_core::records::IdentityDoc {
+    let mut body = listed.body().clone();
+    body.apps.retain(|a| a.app_id != notes_app_id());
+    body.removed.push(pubky_dispatch_core::records::RemovedApp {
+        app_id: notes_app_id(),
+        distrust_from: earlier,
+    });
+    let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+    world
+        .homeserver
+        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+    older
 }
 
 /// The time `doc` removes the notes app from, if it does.
@@ -7209,21 +6825,8 @@ async fn test_provider_loss_restored_in_place_keeps_the_older_copy_once_the_serv
         removed_then_recovered(&world, Arc::new(MemoryStore::new())).await;
     let time = notes_removed_from;
     let earlier = time(&taken).unwrap() - 5_000;
-    let mut body = listed.body().clone();
-    body.apps.retain(|a| a.app_id != notes_app_id());
-    body.removed.push(pubky_dispatch_core::records::RemovedApp {
-        app_id: notes_app_id(),
-        distrust_from: earlier,
-    });
-    let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
-    world
-        .homeserver
-        .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    let older = publish_earlier_removal(&world, &listed, earlier);
+    service.fail_next(refusal_400());
     signer.restore(confirmed()).await.unwrap_err();
     let _ = signer.resume().await;
     assert_eq!(service.identity_doc().unwrap().hash(), taken.hash());
@@ -7264,16 +6867,7 @@ async fn test_provider_loss_restored_in_place_publishes_an_earlier_time_found_la
         assert_ne!(world.published().unwrap().hash(), taken.hash());
         *world.homeserver.failing_path.lock().unwrap() = None;
         let earlier = notes_removed_from(&taken).unwrap() - 5_000;
-        let mut body = listed.body().clone();
-        body.apps.retain(|a| a.app_id != notes_app_id());
-        body.removed.push(pubky_dispatch_core::records::RemovedApp {
-            app_id: notes_app_id(),
-            distrust_from: earlier,
-        });
-        let older = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
-        world
-            .homeserver
-            .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
+        publish_earlier_removal(&world, &listed, earlier);
         if let Some(commits) = stop {
             drop(signer);
             let faulty: Arc<dyn StateStore> = Arc::new(FaultStore::new(
@@ -7309,11 +6903,7 @@ async fn test_provider_loss_declared_again_keeps_what_a_backup_of_the_same_versi
     // version removing the app carries that time (Dispatch spec 12.6 step 1, 12.8).
     let world = World::new();
     let (mut signer, service, router, _, refused) = refused_after_its_backup(&world).await;
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer.restore(confirmed()).await.unwrap();
     let picked = world.clock.now_ms() - 5_000;
     let held = world.backup();
@@ -7366,11 +6956,7 @@ async fn test_provider_loss_restored_in_place_from_its_own_recovery_publishes_af
     let store = Arc::new(MemoryStore::new());
     let (mut signer, service, router) = lost_with_an_app_in(&world, notes(), store.clone()).await;
     let lost = signer.identity_doc().unwrap().unwrap();
-    service.fail_next(Fault::Error {
-        path: "/identity".into(),
-        code: pubky_dispatch_core::http::ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    service.fail_next(refusal_400());
     signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -7410,11 +6996,7 @@ async fn test_provider_loss_restored_in_place_from_its_own_recovery_publishes_af
         backup.identity_doc().hash()
     );
     drop(signer);
-    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
-    env.transport = router.clone();
-    let mut fresh = Signer::restore_new(env, world.keyring(), confirmed())
-        .await
-        .unwrap();
+    let mut fresh = restored_from_the_backup(&world, &router).await;
     let _ = fresh.resume().await;
     assert!(fresh.complete_removals().await.unwrap());
     let removed = service.identity_doc().unwrap().body().removed.clone();
@@ -7478,15 +7060,7 @@ async fn test_provider_loss_declared_again_over_an_enrollment_keeps_a_tombstone_
     // with one more removed App ID. Declared again elsewhere, the new enrollment refuses both,
     // and nothing is saved against the one it replaces (Dispatch spec 12.6 step 1, 12.8).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let gone = App::with_keys(
         AppKeys::from_secrets([5; 32], [6; 32]),
         &["notes"],
@@ -7514,23 +7088,9 @@ async fn test_provider_loss_declared_again_over_an_enrollment_keeps_a_tombstone_
         .unwrap_err();
     let added = [0x0b; 16];
     let held = world.backup();
-    let mut revoked = held.revoked_apps().to_vec();
-    revoked.push(added);
-    let records = pubky_dispatch_core::records::SignerRecords::new(
-        pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
-        held.identity_doc().clone(),
-        held.account_created(),
-        &revoked,
-        held.certs(),
-        *held.limits(),
-        held.bundle_parts(),
-        held.prev(),
-    )
-    .unwrap();
-    let sealed = pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
     world.homeserver.set(
         pubky_dispatch_core::records::SIGNER_BACKUP_PATH,
-        serde_json::to_vec(&sealed).unwrap(),
+        backup_revoking(&world, &held, added),
     );
     let third = service_on(&world, &router, THIRD_ORIGIN, 0x6e);
     // Stopped after the backup is read: the App ID it adds waits for the enrollment that
@@ -7874,15 +7434,7 @@ async fn test_provider_loss_declared_again_over_an_enrollment_keeps_what_each_ba
     // enrollment and the backup written after it hold both (Dispatch spec 12.6 step 1, 12.8;
     // wire 3.13).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let gone = App::with_keys(
         AppKeys::from_secrets([5; 32], [6; 32]),
         &["notes"],
@@ -7909,24 +7461,7 @@ async fn test_provider_loss_declared_again_over_an_enrollment_keeps_what_each_ba
         .await
         .unwrap_err();
     let held = world.backup();
-    let sealed_with = |extra: [u8; 16]| {
-        let mut revoked = held.revoked_apps().to_vec();
-        revoked.push(extra);
-        let records = pubky_dispatch_core::records::SignerRecords::new(
-            pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
-            held.identity_doc().clone(),
-            held.account_created(),
-            &revoked,
-            held.certs(),
-            *held.limits(),
-            held.bundle_parts(),
-            held.prev(),
-        )
-        .unwrap();
-        let sealed =
-            pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
-        serde_json::to_vec(&sealed).unwrap()
-    };
+    let sealed_with = |extra| backup_revoking(&world, &held, extra);
     let (first, second) = ([0x0b; 16], [0x0c; 16]);
     world.homeserver.set(
         pubky_dispatch_core::records::SIGNER_BACKUP_PATH,
@@ -7984,23 +7519,9 @@ async fn test_provider_loss_declared_again_where_it_was_taken_keeps_what_the_bac
         .homeserver
         .file(pubky_dispatch_core::records::SIGNER_BACKUP_PATH)
         .unwrap();
-    let mut revoked = held.revoked_apps().to_vec();
-    revoked.push(added);
-    let records = pubky_dispatch_core::records::SignerRecords::new(
-        pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
-        held.identity_doc().clone(),
-        held.account_created(),
-        &revoked,
-        held.certs(),
-        *held.limits(),
-        held.bundle_parts(),
-        held.prev(),
-    )
-    .unwrap();
-    let sealed = pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
     world.homeserver.set(
         pubky_dispatch_core::records::SIGNER_BACKUP_PATH,
-        serde_json::to_vec(&sealed).unwrap(),
+        backup_revoking(&world, &held, added),
     );
     let homeserver = Arc::clone(&world.homeserver);
     *world.homeserver.after_get.lock().unwrap() = Some((
@@ -8467,12 +7988,7 @@ async fn test_provider_loss_held_apart_after_its_backup_was_written_is_written_a
     let world = World::new();
     let store = Arc::new(MemoryStore::new());
     let (mut signer, service, router) = lost_with_an_app_in(&world, notes(), store.clone()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     let written = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
@@ -8516,12 +8032,7 @@ async fn test_provider_loss_held_apart_once_its_backup_was_written_stays_revoked
     let world = World::new();
     let store = Arc::new(MemoryStore::new());
     let (mut signer, service, router) = lost_with_an_app_in(&world, notes(), store.clone()).await;
-    service.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .declare_provider_loss(NEW_ORIGIN, confirmed())
+    interrupt_recovery_delivery(&mut signer, &service)
         .await
         .unwrap_err();
     let added = [0x0d; 16];
