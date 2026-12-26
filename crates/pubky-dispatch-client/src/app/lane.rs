@@ -36,6 +36,7 @@
 //! flushes the outbox.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -218,6 +219,8 @@ pub(super) struct Lane {
 #[derive(Default)]
 pub(super) struct Lanes {
     due: BTreeMap<[u8; 32], Due>,
+    /// The counterparties whom nothing is sent for now, as their Dispatch asked for it.
+    limited: BTreeMap<[u8; 32], Limited>,
     /// The number of the last work that came to wait for its turn.
     came: u64,
     /// The service time the last turn of a lane went by, which the next goes by too while it
@@ -229,6 +232,15 @@ pub(super) struct Lanes {
     /// Why the own Dispatch couldn't be asked what a message needs, since a call last asked to
     /// send: no other message asks it, as the app would be held for each.
     pub(super) own_silent: Option<String>,
+}
+
+/// The wait a counterparty's Dispatch asked for with a refusal ([`AppError::asked_wait`]). Whatever
+/// the clock says, it ends with a flush or a read alone ([`Lanes::end_waits`]), which notes what
+/// waited.
+struct Limited {
+    wait: Range<u64>,
+    /// The Dispatch that asked for it: another one may take the messages.
+    at: Address,
 }
 
 /// What a read of a counterparty's `identity.json` for its lane brought.
@@ -255,7 +267,8 @@ struct Due {
     /// [`Lane::reread`], for the turns that follow such a read.
     reread: bool,
     /// The messages a call sends by themselves, in the order of the calls, and whether each goes
-    /// at once ([`Turn::at_once`]). They go before the others.
+    /// at once ([`Turn::at_once`]). They go before the others, and so do those of a flush whose
+    /// time is over, as they ask nobody anything.
     now: Vec<(String, bool)>,
     /// The messages of a flush.
     messages: BTreeSet<Place>,
@@ -368,6 +381,19 @@ impl Lanes {
             Some((_, goes)) => *goes |= at_once,
             None => due.now.push((msg_id.to_owned(), at_once)),
         }
+    }
+
+    /// End the waits that are over at `now`.
+    pub(super) fn end_waits(&mut self, now: u64) {
+        self.limited
+            .retain(|_, limited| limited.wait.contains(&now));
+    }
+
+    /// Whose waits are over at `later`.
+    pub(super) fn waits_over(&self, later: u64) -> BTreeSet<[u8; 32]> {
+        let limited = self.limited.iter();
+        let over = limited.filter(|(_, limited)| !limited.wait.contains(&later));
+        over.map(|(to, _)| *to).collect()
     }
 
     /// `to`'s Dispatch is owed the own `identity.json`.
@@ -615,6 +641,36 @@ impl App {
         self.hand_over_owed(lane).await
     }
 
+    /// Who is sent nothing at `now` yet, as their Dispatch asked for it.
+    pub(super) async fn limited(&self, now: u64) -> Result<BTreeSet<[u8; 32]>, AppError> {
+        let mut limited = BTreeSet::new();
+        for (to, Limited { wait, at }) in &self.lanes.limited {
+            if wait.contains(&now) && self.is_at(to, at).await? {
+                limited.insert(*to);
+            }
+        }
+        Ok(limited)
+    }
+
+    /// Whether the message `msg_id` to `to` waits, or without one the own `identity.json` owed
+    /// there, as `to`'s Dispatch asked for it. A message a call sends at once doesn't.
+    pub(super) async fn is_limited(
+        &self,
+        to: &[u8; 32],
+        msg_id: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let at_once = |due: &Due| {
+            let mut now = due.now.iter();
+            now.any(|(id, at_once)| *at_once && Some(id.as_str()) == msg_id)
+        };
+        match self.lanes.limited.get(to) {
+            Some(limited) if !self.lanes.due.get(to).is_some_and(at_once) => {
+                self.is_at(to, &limited.at).await
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// Whether the app looked at its own entry, as it does before the first write after a load
     /// or a provider loss ([`App::check_own_key`]): once for all lanes, since a call last asked
     /// to send. When the own Dispatch gives no answer, `Err` says why, and nobody else is asked
@@ -671,7 +727,24 @@ impl App {
                 }
                 self.take_identity(answer).await
             }
-            LaneAnswer::Called(called) => self.take_called(lane, *called).await,
+            LaneAnswer::Called(called) => {
+                let at = called.at.clone();
+                let taken = self.take_called(lane, *called).await;
+                // Noted whatever became of the message meanwhile.
+                let wait = match (&taken, &lane.appended) {
+                    (Err(error), _) | (_, Some(Err(error))) => error.asked_wait(self.now()),
+                    _ => None,
+                };
+                // Zero seconds are no wait.
+                if let Some(wait) = wait.filter(|wait| !wait.is_empty()) {
+                    self.lanes.limited.insert(lane.to, Limited { wait, at });
+                    // What a flush noted waits in the outbox.
+                    if let Some(due) = self.lanes.due.get_mut(&lane.to) {
+                        due.messages.clear();
+                    }
+                }
+                taken
+            }
         };
         match taken {
             Ok(()) => Ok(None),
@@ -847,9 +920,13 @@ impl App {
 
     /// The delivery of the own `identity.json` that `lane` still owes once its messages went. It
     /// is due until its answer is taken, so a request the host drops is made again. When there is
-    /// none to make the lane ends, and the next message to the counterparty brings it.
+    /// none to make the lane ends, and the next message to the counterparty brings it. It waits as
+    /// the messages do ([`App::is_limited`]).
     async fn hand_over_owed(&mut self, lane: &mut Lane) -> Result<Step, AppError> {
-        if !self.lanes.owes_identity(&lane.to) || lane.silent.is_some() {
+        if !self.lanes.owes_identity(&lane.to)
+            || lane.silent.is_some()
+            || self.is_limited(&lane.to, None).await?
+        {
             return Ok(Step::Over);
         }
         self.ask_owed(lane).await

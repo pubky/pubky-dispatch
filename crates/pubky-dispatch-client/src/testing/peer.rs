@@ -68,6 +68,10 @@ pub(crate) struct PeerInner {
     /// Invite codes and their uses left.
     pub(crate) codes: HashMap<String, u64>,
     pub(crate) connects: Vec<[u8; 32]>,
+    /// How many appends with `notify` a sender may make a minute, if there is a limit, and those
+    /// of each sender and minute.
+    pub(crate) notify_per_min: Option<u64>,
+    notified: HashMap<([u8; 32], u64), u64>,
     pub(crate) faults: VecDeque<(String, (u16, Value))>,
     /// Every request, as (method, route).
     pub(crate) requests: Vec<(String, String)>,
@@ -108,6 +112,13 @@ pub(crate) fn bad(code: ErrorCode, current: Value) -> (u16, Value) {
         body["current"] = current;
     }
     (code.status(), body)
+}
+
+/// `429 rate_limited`, to be tried again after `seconds` (Dispatch wire 7.6).
+pub(crate) fn rate_limited(seconds: u64) -> (u16, Value) {
+    let (status, mut body) = bad(ErrorCode::RateLimited, json!(null));
+    body["retry_after"] = json!(seconds);
+    (status, body)
 }
 
 /// `409 identity_needed`, with `known_version` as in `current` (Dispatch wire 7.1, 7.6).
@@ -153,6 +164,8 @@ impl PeerDispatch {
                 admitted: None,
                 codes: HashMap::new(),
                 connects: Vec::new(),
+                notify_per_min: None,
+                notified: HashMap::new(),
                 faults: VecDeque::new(),
                 requests: Vec::new(),
                 down: false,
@@ -635,6 +648,14 @@ impl PeerInner {
         let Ok(parsed) = parse_header(&request.body) else {
             return bad(ErrorCode::BadRequest, json!(null));
         };
+        if let Some(limit) = self.notify_per_min.filter(|_| parsed.notify) {
+            let now_s = self.clock.now_ms() / 1000;
+            let count = self.notified.entry((sender, now_s / 60)).or_default();
+            *count += 1;
+            if *count > limit {
+                return rate_limited(60 - now_s % 60);
+            }
+        }
         let kids: Vec<[u8; 8]> = parsed.kids().collect();
         let mut stale = Vec::new();
         let mut unknown = Vec::new();

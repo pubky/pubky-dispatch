@@ -2116,8 +2116,12 @@ impl App {
     /// After an own `identity.json` that removes an app or closes a renewal, note that it goes
     /// to the Dispatches the app wrote to in the last 30 days whose copy is older, by the
     /// `known_version` they last answered (Dispatch spec 12.2 step 5, 3.2). Each goes in its
-    /// counterparty's lane. One that fails stays owed, and the next flush notes it again.
-    pub(super) async fn note_owed_identities(&mut self) -> Result<(), AppError> {
+    /// counterparty's lane, of whom it `may_go` to. One that doesn't go or fails stays owed, and
+    /// the next flush notes it again.
+    pub(super) async fn note_owed_identities(
+        &mut self,
+        may_go: impl Fn(&[u8; 32]) -> bool,
+    ) -> Result<(), AppError> {
         let own = self.state.own_doc.clone();
         let mut judged: PeersDoc = self.reader().get(PEERS_DOC).await?.unwrap_or_default();
         let before = judged.clone();
@@ -2163,7 +2167,9 @@ impl App {
             let sent = self.peer_dispatch(&pubky).await?.last_sent_ms;
             let is_recent = sent.is_some_and(|at| now.saturating_sub(at) < PEER_DELIVERY_MS);
             if is_recent && self.owes_identity(&pubky).await? {
-                self.lanes.identity_due(pubky);
+                if may_go(&pubky) {
+                    self.lanes.identity_due(pubky);
+                }
                 judged.owed.push(rest);
             }
         }

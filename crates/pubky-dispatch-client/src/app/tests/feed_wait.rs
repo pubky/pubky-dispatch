@@ -288,6 +288,34 @@ async fn test_feed_wait_is_ready_quiet_or_read_now() {
     assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
 }
 
+/// A kept batch that was refused for a rate goes by itself on a quiet feed: a wait that ends after
+/// the `retry_after` is a read.
+#[tokio::test]
+async fn test_feed_wait_reads_once_a_kept_batch_may_go() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let (path, after) = ("/ops".to_owned(), 0);
+    s.w.dispatch.fail_next(Fault::Unanswered { path, after });
+    let deny = OpBatch::new().op(OpKind::DenyPut { pubky: [9; 32] });
+    app.submit_batch(deny).await.unwrap_err();
+    s.w.dispatch.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::RateLimited,
+        current: json!(null),
+    });
+    app.receive(None).await.unwrap();
+    let retry_ms = crate::testing::SCRIPTED_RETRY_AFTER_S * 1000;
+    assert_eq!(app.feed_wait(25).wait().await, Woken::Quiet);
+    s.w.clock.advance_ms(retry_ms - 25_000);
+    assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
+    s.w.clock.advance_ms(25_000);
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+    app.receive(None).await.unwrap();
+    assert!(app.kept_batches().await.unwrap().is_empty());
+    s.settle(&mut app).await;
+    assert_eq!(app.feed_wait(25).wait().await, Woken::Quiet);
+}
+
 fn feed_recovery_notice(permanent: bool) -> Fault {
     use pubky_dispatch_core::http::{ErrorCode, NoticeReason, RecoveryNotice};
     Fault::Error {

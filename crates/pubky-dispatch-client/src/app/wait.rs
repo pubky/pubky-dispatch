@@ -122,7 +122,7 @@ pub(crate) struct WaitFrom {
 /// loop {
 ///     match app.receive(None).await {
 ///         Ok(report) if report.more => continue,   // a per-call budget stopped the read
-///         Ok(report) if report.senders_awaited > 0 => {
+///         Ok(_) if !app.work_due().is_empty() => {
 ///             // drive_peers in a task of its own: an answer ends the wait below
 ///         }
 ///         Ok(_) => {}
@@ -340,12 +340,16 @@ impl App {
         let upkeep = self
             .read_done_ms
             .is_none_or(|done| ends >= done.saturating_add(UPKEEP_READ_MS));
+        // So is one that ends when a refused kept batch may go again, unless a read came since.
+        let kept = self.kept_wait.as_ref().is_some_and(|(_, until, _)| {
+            *until <= ends && self.read_done_ms.is_none_or(|done| done < *until)
+        });
         let client = self.own_read_client().map_err(|_| Woken::ReadNow)?;
         Ok(Held {
             client,
             after,
             seconds,
-            read_after: again || cut || upkeep,
+            read_after: again || cut || upkeep || kept || !self.lanes.waits_over(ends).is_empty(),
         })
     }
 

@@ -33,6 +33,7 @@ use crate::testing::DISPATCH_ORIGIN as ORIGIN;
 use crate::testing::{Fault, PeerDispatch};
 use crate::transport::{BoxFuture, Request, Response, Transport};
 
+mod limited;
 mod turns;
 
 /// The requests of a first message to a contact, in the order its lane makes them: its

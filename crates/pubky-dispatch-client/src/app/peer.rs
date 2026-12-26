@@ -845,7 +845,7 @@ impl PeerTurn {
 /// `run` gives a turn the app: it locks the app, or sends the turn to the task that owns it,
 /// and runs it there with [`PeerTurn::run`]. The app is free between the turns. The function
 /// starts no task and holds no timer: the host runs it beside its other work, best in a task
-/// of its own, after each [`App::receive`] whose [`ReceiveReport::senders_awaited`] isn't 0,
+/// of its own, after each [`App::receive`] that leaves [`App::work_due`] something,
 /// and after each [`App::flush_outbox_apart`] and [`App::flush_message_apart`]. Another one
 /// may still run then: no counterparty is asked twice at the same time, and what is due to one
 /// that is being asked goes with that.
