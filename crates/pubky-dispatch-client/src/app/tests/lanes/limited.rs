@@ -9,9 +9,12 @@ use crate::testing::rate_limited;
 
 /// A joined app and a contact it has written to, whose Dispatch takes `limit` messages with
 /// `notify` a minute, from a new minute on.
-async fn limited_contact(limit: u64) -> (Setup, App, Arc<MemoryStore>, Contact) {
+async fn limited_contact(limit: u64) -> (Setup, App, Arc<FaultStore>, Contact) {
     let s = Setup::new(false);
-    let store = Arc::new(MemoryStore::new());
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
     let mut app = s.join_on("wallet", Arc::clone(&store) as _).await;
     let contact = Contact::new(&s, "carol");
     app.send(note_to(contact.pubky, "first")).await.unwrap();
@@ -150,6 +153,26 @@ async fn test_limited_wait_counts_for_each_request() {
         drive(&mut app).await;
         assert_eq!(contact.dispatch.received(), ids, "{route}");
     }
+}
+
+/// Neither the flush that finds the limit reached nor the next one looks at each message that
+/// waits.
+#[tokio::test]
+async fn test_limited_messages_are_not_read_one_by_one() {
+    let mut reads = Vec::new();
+    for waiting in [2, 100] {
+        let (s, mut app, store, contact) = limited_contact(0).await;
+        queue_to(&s, &mut app, &vec![contact.pubky; waiting]).await;
+        for _ in 0..2 {
+            let before = store.gets();
+            app.flush_outbox_apart().await.unwrap();
+            drive(&mut app).await;
+            assert!(app.messages_to_send().is_empty());
+            reads.push(store.gets() - before);
+        }
+        assert_eq!(refused(&contact), 1);
+    }
+    assert_eq!(reads[..2], reads[2..]);
 }
 
 /// The time of a message runs on while its contact waits: a held one that is past it is given up

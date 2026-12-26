@@ -3262,6 +3262,7 @@ impl App {
         items.sort_by_cached_key(OutboxItem::place);
         self.note_owed_identities().await?;
         self.lanes.end_waits(self.now());
+        let limited = self.limited().await?;
         let cutoff = self.now().saturating_sub(SENT_RETENTION_MS);
         let mut msg_ids = Vec::new();
         for item in items {
@@ -3273,6 +3274,8 @@ impl App {
                     self.commit(tx).await?;
                     continue;
                 }
+                // One that waits is due only once its time is over.
+                _ if limited.contains(&item.to) && !self.is_too_old(&item) => {}
                 _ => self.note_owed(&item),
             }
             msg_ids.push(item.msg_id);

@@ -630,6 +630,17 @@ impl App {
         self.hand_over_owed(lane).await
     }
 
+    /// Whose messages wait, as their Dispatch asked for it.
+    pub(super) async fn limited(&self) -> Result<BTreeSet<[u8; 32]>, AppError> {
+        let mut limited = BTreeSet::new();
+        for (to, Limited { at, .. }) in &self.lanes.limited {
+            if self.is_at(to, at).await? {
+                limited.insert(*to);
+            }
+        }
+        Ok(limited)
+    }
+
     /// Whether the message `msg_id` to `to` waits, as `to`'s Dispatch asked for it. One a call
     /// sends at once doesn't.
     pub(super) async fn is_limited(&self, to: &[u8; 32], msg_id: &str) -> Result<bool, AppError> {
@@ -703,6 +714,10 @@ impl App {
                 };
                 if let Some(wait) = wait {
                     self.lanes.limited.insert(lane.to, Limited { wait, at });
+                    // What a flush noted waits in the outbox.
+                    if let Some(due) = self.lanes.due.get_mut(&lane.to) {
+                        due.messages.clear();
+                    }
                 }
                 taken
             }
