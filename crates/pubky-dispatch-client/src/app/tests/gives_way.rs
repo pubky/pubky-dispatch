@@ -319,9 +319,9 @@ impl Transport for Calling {
     }
 }
 
-/// Nothing is sent for a call that waits already: not when it came before the batch was saved,
-/// which is then one never sent, nor when it came with the answer to an earlier request of the
-/// batch, which is taken. With the batch's own answer it ends nothing.
+/// For a call that waits already the batch isn't sent, and stays one never sent: when the call
+/// came before the batch was saved, and when it came with the answer to a read before the send,
+/// which is taken. With the batch's own answer it ends nothing.
 #[tokio::test]
 async fn test_call_that_waits_already_keeps_the_next_request_from_being_sent() {
     for comes_with in ["", "limit=0", "/ops"] {
@@ -354,9 +354,7 @@ async fn test_call_that_waits_already_keeps_the_next_request_from_being_sent() {
             assert_eq!(sent.is_empty(), comes_with.is_empty(), "{sent:?}");
             assert!(!posted, "{sent:?}");
             let kept = app.kept_in_order().await.unwrap();
-            if comes_with.is_empty() {
-                assert!(kept[0].1.kept_ms.is_none());
-            }
+            assert!(kept[0].1.kept_ms.is_none(), "{comes_with}");
         }
         drop(waits);
         send_all(&mut app).await;

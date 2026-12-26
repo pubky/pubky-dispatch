@@ -1677,6 +1677,10 @@ impl App {
         let first_send = pending.kept_ms.is_none();
         let pending = if first_send {
             self.stamp_service_time().await?;
+            // One that gives way here was never sent, so it isn't stamped.
+            if self.client.call_waits() {
+                return Err(crate::error::TransportError::GaveWay.into());
+            }
             stamped = PendingBatch {
                 kept_ms: Some(self.kept_stamp()),
                 ..pending.clone()

@@ -863,6 +863,15 @@ impl DispatchClient {
             .unwrap_or_else(PoisonError::into_inner) = calls;
     }
 
+    /// Whether a call waits now that the requests give way to.
+    pub(crate) fn call_waits(&self) -> bool {
+        self.gives_way_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .is_some_and(|calls| calls.any())
+    }
+
     /// Consume only the evidence from the own signed request just taken by the app.
     pub(crate) fn take_own_answer(&self) -> Option<OwnAnswer> {
         self.call_times
@@ -1297,18 +1306,14 @@ impl DispatchClient {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .upgrade();
+                let sent = self.transport.send(request);
                 match calls {
-                    // Nothing is sent for a call that waits already.
-                    Some(calls) if calls.any() => Err(TransportError::GaveWay),
                     // The request is looked at first: an answer that came isn't given up.
-                    Some(calls) => {
-                        let sent = self.transport.send(request);
-                        match select(sent, pin!(calls.called())).await {
-                            Either::Left((answer, _)) => answer,
-                            Either::Right(_) => Err(TransportError::GaveWay),
-                        }
-                    }
-                    None => self.transport.send(request).await,
+                    Some(calls) => match select(sent, pin!(calls.called())).await {
+                        Either::Left((answer, _)) => answer,
+                        Either::Right(_) => Err(TransportError::GaveWay),
+                    },
+                    None => sent.await,
                 }
             }
         }
