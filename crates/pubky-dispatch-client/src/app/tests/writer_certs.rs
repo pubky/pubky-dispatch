@@ -8,7 +8,9 @@ use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::labels;
 use pubky_dispatch_core::ops::{OpKind, SignedOp};
-use pubky_dispatch_core::records::{AppCert, AppRecord, ListedApp, RemovedApp, RenewedCert};
+use pubky_dispatch_core::records::{
+    AppCert, AppRecord, ListedApp, RemovedApp, RenewedCert, Standing,
+};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::signing::Signs;
@@ -512,6 +514,27 @@ async fn test_own_entry_comes_with_the_certificate_in_force_when_it_was_taken() 
     adopt_replacement(&w, &mut app, &renewed, &again).await;
     assert_eq!(cert_of_entry(&app, &CLAIM).await, *old.signed());
     assert_eq!(cert_of_entry(&app, &later).await, *renewed.signed());
+}
+
+/// The own `identity.json` no longer names the certificate the entry was written under, and
+/// those since have the same key without the permission: they don't stand in for it.
+#[tokio::test]
+async fn test_own_entry_comes_with_the_certificate_that_held_the_permission() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, _, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.receive(None).await.unwrap();
+    let first = app.cert().clone();
+    for _ in 0..2 {
+        w.clock.advance_ms(1_000);
+        let before = app.cert().clone();
+        let reduced = reissued_without_claims_write(&w, &before, w.clock.now_ms());
+        adopt_replacement(&w, &mut app, &before, &reduced).await;
+    }
+    w.next_doc(|body| body.renewed.retain(|renewed| renewed.cert != first.hash()));
+    app.receive(None).await.unwrap();
+    let standing = app.state.own_doc.standing(&app.app_id(), &first.hash());
+    assert_eq!(standing, Standing::None);
+    assert_eq!(cert_of_entry(&app, &CLAIM).await, *first.signed());
 }
 
 #[tokio::test]

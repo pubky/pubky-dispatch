@@ -114,8 +114,10 @@ impl App {
     ///
     /// A renewal keeps the app's keys, so several certificates can verify one entry. The one
     /// taken was in force and held the permission when the service took the entry, at `proof`'s
-    /// time, as far as the app holds it (Dispatch wire 6.2 step 4); otherwise it is the first
-    /// one, the current ones before the others.
+    /// time, as far as the app holds it (Dispatch wire 6.2 step 4). Where none shows as such, by
+    /// the newest own `identity.json` or by its time, it is one that held the permission, so a
+    /// renewal without it doesn't stand in for the one that signed; and else the first one. The
+    /// current ones come before the others.
     pub(crate) async fn entry_writer_cert(
         &self,
         op: &SignedDoc,
@@ -129,17 +131,21 @@ impl App {
         let taken = SignedOp::peek(op)
             .ok()
             .zip(TransitionProof::peek(proof).ok());
-        let counts = |cert: &&AppCert| {
-            taken.as_ref().is_some_and(|(entry, proof)| {
+        let permitted = |cert: &&AppCert| {
+            taken.as_ref().is_some_and(|(entry, _)| {
+                check_permission(&entry.body().kind, Writer::App(cert)).is_ok()
+            })
+        };
+        let counted = |cert: &&AppCert| {
+            taken.as_ref().is_some_and(|(_, proof)| {
                 let at = proof.envelope().server_time;
-                cert.issued_at() <= at
-                    && in_force(&self.state.own_doc, cert, Some(at))
-                    && check_permission(&entry.body().kind, Writer::App(cert)).is_ok()
+                cert.issued_at() <= at && in_force(&self.state.own_doc, cert, Some(at))
             })
         };
         Ok(certs
             .iter()
-            .find(|cert| counts(cert) && verifies(cert))
+            .find(|cert| counted(cert) && permitted(cert) && verifies(cert))
+            .or_else(|| certs.iter().find(|cert| permitted(cert) && verifies(cert)))
             .or_else(|| certs.iter().find(verifies))
             .cloned())
     }
