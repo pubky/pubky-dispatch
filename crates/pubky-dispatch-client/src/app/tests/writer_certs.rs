@@ -8,7 +8,9 @@ use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::labels;
 use pubky_dispatch_core::ops::{OpKind, SignedOp};
-use pubky_dispatch_core::records::{AppCert, AppRecord, ListedApp, RemovedApp, RenewedCert};
+use pubky_dispatch_core::records::{
+    AppCert, AppRecord, ListedApp, RemovedApp, RenewedCert, Standing,
+};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::signing::Signs;
@@ -468,14 +470,105 @@ async fn test_claim_evidence_retained_proof_survives_permission_reduction() {
         .next()
         .unwrap();
     let proof = held.proof.unwrap();
-    let current = reissued_without_claims_write(&w, app.cert(), app.cert().issued_at());
-    app.state.cert = current.clone();
+    app.state.cert = reissued_without_claims_write(&w, app.cert(), app.cert().issued_at());
 
     let evidence = app.shared_evidence().await.unwrap();
     assert_eq!(evidence.claim_entries_left_out, 0);
     assert_eq!(evidence.ops.len(), 1, "{evidence:?}");
-    assert_eq!(evidence.ops[0].cert, *current.signed());
+    // It keeps the certificate that held the permission.
+    assert_eq!(evidence.ops[0].cert, held.cert);
     assert!(app.kept_proofs(None).await.unwrap().contains(&proof));
+}
+
+/// The certificate the one kept entry of `claim` comes with: the same read by its key as,
+/// for the uploads, with everything else.
+async fn cert_of_entry(app: &App, claim: &[u8; 32]) -> SignedDoc {
+    let mut ops = app.kept_claim_ops(claim).await.unwrap();
+    assert_eq!(ops.len(), 1);
+    let op = ops.remove(0);
+    assert!(app.shared_evidence().await.unwrap().ops.contains(&op));
+    op.cert
+}
+
+#[tokio::test]
+async fn test_own_entry_comes_with_the_certificate_in_force_when_it_was_taken() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, _, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.receive(None).await.unwrap();
+    let old = app.cert().clone();
+    w.clock.advance_ms(1_000);
+    let renewed = reissued_with_permissions(&w, &old, &Permission::ALL, w.clock.now_ms());
+    adopt_replacement(&w, &mut app, &old, &renewed).await;
+    w.clock.advance_ms(1_000);
+    let later = [8; 32];
+    let attempt = ClaimOp::attempt(later, 0, [9; 16], 3600, None);
+    w.dispatch
+        .app_op(&app_keys("wallet"), attempt.kind())
+        .unwrap();
+    app.receive(None).await.unwrap();
+    assert_eq!(cert_of_entry(&app, &CLAIM).await, *old.signed());
+    assert_eq!(cert_of_entry(&app, &later).await, *renewed.signed());
+    // A second renewal changes neither.
+    w.clock.advance_ms(1_000);
+    let again = reissued_with_permissions(&w, &old, &Permission::ALL, w.clock.now_ms());
+    adopt_replacement(&w, &mut app, &renewed, &again).await;
+    assert_eq!(cert_of_entry(&app, &CLAIM).await, *old.signed());
+    assert_eq!(cert_of_entry(&app, &later).await, *renewed.signed());
+}
+
+/// The own `identity.json` no longer names the certificate the entry was written under, and
+/// those since have the same key without the permission: they don't stand in for it.
+#[tokio::test]
+async fn test_own_entry_comes_with_the_certificate_that_held_the_permission() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, _, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.receive(None).await.unwrap();
+    let first = app.cert().clone();
+    for _ in 0..2 {
+        w.clock.advance_ms(1_000);
+        let before = app.cert().clone();
+        let reduced = reissued_without_claims_write(&w, &before, w.clock.now_ms());
+        adopt_replacement(&w, &mut app, &before, &reduced).await;
+    }
+    w.next_doc(|body| body.renewed.retain(|renewed| renewed.cert != first.hash()));
+    app.receive(None).await.unwrap();
+    let standing = app.state.own_doc.standing(&app.app_id(), &first.hash());
+    assert_eq!(standing, Standing::None);
+    assert_eq!(cert_of_entry(&app, &CLAIM).await, *first.signed());
+}
+
+#[tokio::test]
+async fn test_entry_of_another_app_comes_with_the_certificate_in_force_when_it_was_taken() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, mut app) = joined_after_the_writer(&store).await;
+    app.receive(None).await.unwrap();
+    let old = app.writer_certs_held(&phone()).await.unwrap().remove(0);
+    // The renewed certificate stands before the old one in the store.
+    let renewed = (1..)
+        .map(|ms| reissued_with_permissions(&w, &old, &Permission::ALL, w.clock.now_ms() + ms))
+        .find(|cert| b64(&cert.hash()) < b64(&old.hash()))
+        .unwrap();
+    w.next_doc(|body| {
+        body.apps.retain(|entry| entry.app_id != phone());
+        body.apps.push(ListedApp {
+            app_id: phone(),
+            cert: renewed.hash(),
+        });
+        body.renewed.push(RenewedCert {
+            app_id: phone(),
+            cert: old.hash(),
+            until: None,
+        });
+    });
+    let mut tx = app.tx().unwrap();
+    app.keep_cert(&renewed, &mut tx).unwrap();
+    app.commit(tx).await.unwrap();
+    app.receive(None).await.unwrap();
+    assert_eq!(
+        app.writer_certs_held(&phone()).await.unwrap(),
+        [renewed, old.clone()]
+    );
+    assert_eq!(cert_of_entry(&app, &CLAIM).await, *old.signed());
 }
 
 #[tokio::test]
@@ -505,6 +598,33 @@ async fn test_claim_evidence_retains_the_pre_reduction_certificate() {
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].cert, *old.signed());
+}
+
+#[tokio::test]
+async fn test_entry_from_before_two_renewals_is_uploaded_with_its_own_certificate() {
+    let store = Arc::new(MemoryStore::new());
+    let (w, router, mut app) = joined_with_entry(&store, None, "wallet").await;
+    app.retain_loss_uploads().await.unwrap();
+    app.receive(None).await.unwrap();
+    let first = app.cert().clone();
+    for _ in 0..2 {
+        w.clock.advance_ms(1_000);
+        let before = app.cert().clone();
+        let next = reissued_with_permissions(&w, &before, &Permission::ALL, w.clock.now_ms());
+        adopt_replacement(&w, &mut app, &before, &next).await;
+    }
+
+    let app = follow_loss_at_next(app, &w, &router, &store).await;
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.claim_entries_left_out, 0);
+    // The new service took it with the certificate it came with.
+    assert_eq!(info.loss.unverified, 0);
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    assert!(details.omitted.is_empty());
+    assert_eq!(input.claims.len(), 1);
+    assert_eq!(input.claims[0].cert, *first.signed());
 }
 
 #[tokio::test]
@@ -774,7 +894,6 @@ async fn test_claim_evidence_restore_keeps_the_newer_live_certificate() {
     adopt_replacement(&w, &mut app, &qualifying, &reduced).await;
     let held = app.writer_certs_held(&app.app_id()).await.unwrap();
     assert!(held.contains(&qualifying));
-    assert!(!held.contains(&old));
     let mut restored = App::restore(
         router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
         w.protocol.clone(),
@@ -820,6 +939,8 @@ async fn test_claim_evidence_host_only_unqualified_without_proof_is_counted_with
     let mut tx = app.tx().unwrap();
     tx.put(crate::app::state::key::CERT, reduced.signed())
         .unwrap();
+    // The app holds no certificate with the permission.
+    tx.delete_prefix("ocert/").unwrap();
     app.commit(tx).await.unwrap();
     app.state.cert = reduced.clone();
     app.keep_evidence(vec![Evidence::Op {
@@ -1130,6 +1251,8 @@ async fn test_writer_cert_not_named_by_the_own_document_isnt_kept() {
         app.shared_evidence().await.unwrap().claim_entries_left_out,
         1
     );
+    // Read by its claim's key it is left out too.
+    assert!(app.kept_claim_ops(&CLAIM).await.unwrap().is_empty());
 }
 
 #[tokio::test]
