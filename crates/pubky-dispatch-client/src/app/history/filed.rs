@@ -19,6 +19,7 @@ use super::super::{App, AppError, ReceiveContext};
 use super::Place;
 use super::files::{Opened, Unusable};
 use super::index::{KeptIndex, Standing, covers, last_index, row_name, row_names, standing};
+use super::moving::Folder;
 use super::run::{FilesFor, Reads, Work};
 
 /// `histr/<collection ID>/<key>/<file>`: what this history file has of the record at this key.
@@ -121,7 +122,7 @@ impl App {
     /// A store failure, or [`super::super::Refusal::NotNow`] after a failed save until the next
     /// [`App::receive`].
     pub async fn filed_records(&self, collection: &str) -> Result<Vec<FiledCopy>, AppError> {
-        self.filed_under(collection, None).await
+        self.filed_under(collection, "").await
     }
 
     /// As [`App::filed_records`], for the record at `key` alone.
@@ -134,7 +135,7 @@ impl App {
         collection: &str,
         key: &[u8; 32],
     ) -> Result<Vec<FiledCopy>, AppError> {
-        self.filed_under(collection, Some(key)).await
+        self.filed_under(collection, &b64(key)).await
     }
 
     /// How many records the device may lack in [`App::filed_records`]: those the index lists in a
@@ -190,14 +191,10 @@ impl App {
         Ok(left)
     }
 
-    async fn filed_under(
-        &self,
-        collection: &str,
-        key: Option<&[u8; 32]>,
-    ) -> Result<Vec<FiledCopy>, AppError> {
+    /// [`App::filed_records`] whose keys begin with `head`, in base64url.
+    async fn filed_under(&self, collection: &str, head: &str) -> Result<Vec<FiledCopy>, AppError> {
         self.require_loaded()?;
-        let head = key.map_or_else(String::new, |key| format!("{}/", b64(key)));
-        let prefix = values_prefix(&self.collection_id(collection)) + &head;
+        let prefix = values_prefix(&self.collection_id(collection)) + head;
         let rows: Vec<(_, ValueRow)> = self.reader().scan(&prefix).await?;
         let mut members = BTreeMap::new();
         let mut copies = Vec::new();
@@ -278,6 +275,43 @@ impl App {
             !kept.contains(*file) && !answer.is_some_and(|a| a.lasts(&self.state, place))
         });
         Ok(next.map(|file| Work::Read(Reads::Files(FilesFor::Listed), vec![*file])))
+    }
+
+    /// What the device keeps of the next file of `index` that is missing at the Homeserver, to be
+    /// written again; `None` when there is none left. It leaves out each value that a file there
+    /// has too: the index lists the missing file for good, so this may have been done before. Only
+    /// the rows of the missing file's records are read.
+    pub(super) async fn next_missing(
+        &self,
+        place: &Place,
+        index: &KeptIndex,
+        folder: &mut Folder,
+    ) -> Result<Option<HistoryFile>, AppError> {
+        let kept = kept_files(&self.history_view(), place)?;
+        while let Some(name) = folder.missing.pop_last() {
+            if !kept.contains(&name) {
+                continue;
+            }
+            let mut file = HistoryFile::default();
+            for collection in self.collections_of(place) {
+                for prefix in index.keys_in(&name) {
+                    let copies = self.filed_under(&collection, &b64(prefix)).await?;
+                    for copy in copies.iter().filter(|copy| copy.file == name) {
+                        let is_there = copies.iter().any(|other| {
+                            let is_same = other.key == copy.key && other.value == copy.value;
+                            is_same && folder.there.contains(&other.file)
+                        });
+                        if !is_there {
+                            file.add(&collection, copy.key, &copy.value)?;
+                        }
+                    }
+                }
+            }
+            if !file.records().is_empty() {
+                return Ok(Some(file));
+            }
+        }
+        Ok(None)
     }
 
     /// Keep what these files, read under `certificate`, have of each record, before the app gives

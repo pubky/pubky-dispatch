@@ -18,13 +18,13 @@ async fn filed(s: &Setup, app: &App, natural: &str) -> Vec<FiledCopy> {
 }
 
 /// The values of [`filed`].
-async fn filed_values(s: &Setup, app: &App, natural: &str) -> Vec<Vec<u8>> {
+pub(super) async fn filed_values(s: &Setup, app: &App, natural: &str) -> Vec<Vec<u8>> {
     let copies = filed(s, app, natural).await;
     copies.into_iter().map(|copy| copy.value).collect()
 }
 
 /// How many records a list of `app` lacks, which shows those it has a value of.
-async fn left(app: &App) -> usize {
+pub(super) async fn left(app: &App) -> usize {
     let held = app.records_of(&items().name).await.unwrap();
     let filed = app.filed_records(&items().name).await.unwrap();
     let held = held.into_iter().filter(|r| r.content.value().is_some());
@@ -54,7 +54,7 @@ async fn shown(s: &Setup, app: &App, natural: &str) -> BTreeSet<Vec<u8>> {
 }
 
 /// A run with nothing to move, which gets what the device lacks of the files.
-async fn fill(s: &Setup, app: &mut App) -> usize {
+pub(super) async fn fill(s: &Setup, app: &mut App) -> usize {
     finish(s, app, &mut HistoryRun::moving(vec![])).await
 }
 

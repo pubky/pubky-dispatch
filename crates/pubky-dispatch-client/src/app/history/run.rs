@@ -160,6 +160,10 @@ impl HistoryRun {
     /// fill one stay at the Dispatch. Records of a collection without a history, or that this app
     /// may not delete, stay too.
     ///
+    /// A run that moved records lists the history files at the Homeserver once. What the device
+    /// keeps of one that the index names and that is missing there, it writes again, in another
+    /// file and one in each task.
+    ///
     /// Where the Homeserver refuses the app access to the folder, it writes and removes nothing
     /// there until the app takes a renewed certificate or is loaded again. It then only deletes
     /// records that it reads in a listed file.
@@ -933,8 +937,11 @@ impl App {
             Outcome::Listed(kind, names) => match names.iter().map(|n| unb64_array(n)).collect() {
                 Ok(names) => _ = run.at.listed.insert(kind, names),
                 Err(_) => {
-                    let asked = run.at.asked.as_ref();
-                    self.note_withheld(&place, asked, unusable(None), Rests::All);
+                    // One for the files that are missing after a move holds up no later move.
+                    if kind != StoredKind::File || run.at.moving.made.is_empty() {
+                        let asked = run.at.asked.as_ref();
+                        self.note_withheld(&place, asked, unusable(None), Rests::All);
+                    }
                     run.leave();
                 }
             },

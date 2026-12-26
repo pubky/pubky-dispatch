@@ -86,6 +86,29 @@ pub(super) struct Moving {
     filed: BTreeSet<([u8; 32], [u8; 32])>,
     /// The file this app wrote that no history record names yet.
     written: Option<Written>,
+    /// The names of the files this run made.
+    pub(super) made: BTreeSet<[u8; 32]>,
+    /// What the Homeserver has of the files the index names, once this run listed them.
+    folder: Option<Folder>,
+}
+
+/// The files an index names, as the Homeserver has them.
+pub(super) struct Folder {
+    pub(super) there: BTreeSet<[u8; 32]>,
+    /// Those that are missing and that the run hasn't gone through yet.
+    pub(super) missing: BTreeSet<[u8; 32]>,
+}
+
+impl Folder {
+    /// The files of `index`, with the `names` a listing gave. One that lacks a file of `made`,
+    /// which the Homeserver gave back in this run, isn't whole: nothing is missing by it.
+    fn new(index: &KeptIndex, names: &BTreeSet<[u8; 32]>, made: &BTreeSet<[u8; 32]>) -> Self {
+        let is_whole = made.is_subset(names);
+        let (there, missing) = index
+            .own_files()
+            .partition(|file| !is_whole || names.contains(*file));
+        Self { there, missing }
+    }
 }
 
 struct Due {
@@ -266,7 +289,23 @@ impl App {
             {
                 return Ok(step);
             }
-            let Some(file) = self.full_file(at).await? else {
+            let mut file = self.full_file(at).await?;
+            // After the moves, which make room at the Dispatch, and only in a run that made a file.
+            if let Some(index) = index
+                && file.is_none()
+                && !at.moving.made.is_empty()
+            {
+                if at.moving.folder.is_none() {
+                    let Some(names) = at.listed.get(&StoredKind::File) else {
+                        return Ok(Step::Task(Work::List(StoredKind::File)));
+                    };
+                    at.moving.folder = Some(Folder::new(index, names, &at.moving.made));
+                }
+                if let Some(folder) = &mut at.moving.folder {
+                    file = self.next_missing(place, index, folder).await?;
+                }
+            }
+            let Some(file) = file else {
                 // No file begins another index yet in place of one of which nothing is left.
                 if index.is_none() && at.lost.everything.is_some() {
                     let answer = self.unusable(None);
@@ -275,6 +314,10 @@ impl App {
                 return Ok(Step::Done);
             };
             let sealed = self.seal_history(place, StoredKind::File, &file.to_json()?)?;
+            at.moving.made.insert(sealed.name);
+            if let Some(folder) = &mut at.moving.folder {
+                folder.there.insert(sealed.name);
+            }
             at.moving.written = Some(Written {
                 file: file.listed(sealed.name)?,
                 filed: self.filed_in(&file, &at.moving).await?,

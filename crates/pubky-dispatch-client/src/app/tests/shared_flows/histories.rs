@@ -28,6 +28,7 @@ mod join;
 mod look_up;
 mod lost;
 mod meanwhile;
+mod missing;
 mod movable;
 mod moved;
 mod moving;
@@ -321,7 +322,8 @@ fn put_closed(s: &Setup, app: &App, kind: StoredKind, json: &[u8]) -> [u8; 32] {
 /// What a read of the Homeserver gives.
 type Answer = fn() -> Result<Option<Vec<u8>>, TransportError>;
 
-/// The Homeserver, but that its listings give other names, or that one file isn't answered for.
+/// The Homeserver, but that its listings give other names or no answer, or that one file isn't
+/// answered for.
 struct Lists<'a> {
     homeserver: &'a TestHomeserver,
     /// The names, by how many listings came before and what the Homeserver has.
@@ -329,6 +331,8 @@ struct Lists<'a> {
     /// What a read gives of a file that isn't there.
     absent: Answer,
     listings: AtomicU64,
+    /// Whether it doesn't answer a listing.
+    unlisted: bool,
     unanswered: Option<String>,
 }
 
@@ -339,6 +343,7 @@ impl<'a> Lists<'a> {
             names,
             absent: || Ok(None),
             listings: AtomicU64::new(0),
+            unlisted: false,
             unanswered: None,
         }
     }
@@ -390,6 +395,9 @@ impl HistoryHomeserver for Lists<'_> {
     ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
         let before = self.listings.fetch_add(1, SeqCst);
         Box::pin(async move {
+            if self.unlisted {
+                return Err(TransportError::Timeout);
+            }
             let names = self.homeserver.list(identity, folder).await?;
             Ok((self.names)(before, names))
         })

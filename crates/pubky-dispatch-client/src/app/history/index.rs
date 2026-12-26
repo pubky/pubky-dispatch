@@ -197,9 +197,21 @@ impl KeptIndex {
         }
     }
 
+    /// The history files of the index the history record names.
+    pub(super) fn own_files(&self) -> impl Iterator<Item = &[u8; 32]> {
+        self.files.iter().take(self.own)
+    }
+
     /// Whether the index the history record names has the history file.
     pub(super) fn has_file(&self, file: &[u8; 32]) -> bool {
-        self.files.iter().take(self.own).any(|own| own == file)
+        self.own_files().any(|own| own == file)
+    }
+
+    /// The first bytes of the keys that `file` lists.
+    pub(super) fn keys_in(&self, file: &[u8; 32]) -> impl Iterator<Item = &[u8; KEY_PREFIX_LEN]> {
+        let at = self.files.iter().position(|named| named == file);
+        let listed = self.keys.iter().filter(move |key| Some(key.file) == at);
+        listed.map(|listed| &listed.prefix)
     }
 
     /// Whether the index the history record names lists the record at `key` in `file`.

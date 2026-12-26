@@ -80,7 +80,7 @@ impl App {
 
     /// The names of the registered collections that can have records of the history `place`, each
     /// once also where several policies share one.
-    fn collections_of(&self, place: &Place) -> BTreeSet<String> {
+    pub(super) fn collections_of(&self, place: &Place) -> BTreeSet<String> {
         let collections = self.protocols.collections().into_iter();
         let members = collections.filter_map(|c| c.at_scope(place.read_scope()));
         let own = members.filter(|member| self.belongs_to(place, &member.name, &member.policy));
