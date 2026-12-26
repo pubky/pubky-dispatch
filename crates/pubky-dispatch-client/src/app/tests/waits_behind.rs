@@ -6,6 +6,7 @@
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use futures_util::future::{Either, select};
 use pubky_dispatch_core::admission::PeerReason;
@@ -489,15 +490,16 @@ async fn test_writes_of_one_stall_reach_the_others_past_a_silent_contact() {
 
         let shared = &tokio::sync::Mutex::new(app);
         let driving = drive_peers(|turn| async move { turn.run(&mut *shared.lock().await).await });
-        let reached = async {
+        let reached = tokio::time::timeout(Duration::from_secs(10), async {
             while others.iter().any(|one| one.dispatch.received().is_empty()) {
                 tokio::task::yield_now().await;
             }
-        };
+        });
         let (driving, reached) = (pin!(driving), pin!(reached));
-        let Either::Right(((), driving)) = select(driving, reached).await else {
+        let Either::Right((reached, driving)) = select(driving, reached).await else {
             panic!("{part}: the silent contact gave no answer")
         };
+        assert!(reached.is_ok(), "{part}: the others wait for nobody");
         assert!(silent.dispatch.received().is_empty(), "{part}");
         silent.answer(&latent);
         driving.await.unwrap();

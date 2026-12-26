@@ -231,6 +231,10 @@ pub(super) struct Lanes {
     pub(super) own_silent: Option<String>,
 }
 
+/// The number of a read ([`super::peer::ReadBegan::number`]) and the hash of the copy it brought,
+/// `None` if it failed. The app may hold a newer copy.
+type Brought = Option<(u64, [u8; 32])>;
+
 /// What is due to one counterparty.
 struct Due {
     /// The message whose try gave way: the next turn begins with it.
@@ -249,9 +253,9 @@ struct Due {
     identity: bool,
     /// Its servers gave no answer in the last try of a message.
     unreached: bool,
-    /// The last read of its `identity.json` made for the lane, and whether it failed. The lane
+    /// The last read of its `identity.json` made for the lane, and what it brought. The lane
     /// makes no other while a copy read then would be fresh.
-    read: Option<(SourceReads, bool)>,
+    read: Option<(SourceReads, Brought)>,
     /// The last turn of its lane ended by itself, so the next goes by what it read.
     goes_on: bool,
     /// Its number in the line.
@@ -412,11 +416,11 @@ impl Lanes {
     }
 
     /// Whether the lane to `to` read its `identity.json` so lately that a copy read then would be
-    /// fresh at `now`, and then whether that failed.
-    pub(super) fn just_read(&self, to: &[u8; 32], now: u64) -> Option<bool> {
+    /// fresh at `now`, and then what that brought.
+    pub(super) fn just_read(&self, to: &[u8; 32], now: u64) -> Option<Brought> {
         let read = self.due.get(to)?.read;
-        let (_, failed) = read.filter(|(read, _)| read.is_fresh(now))?;
-        Some(failed)
+        let (_, copy) = read.filter(|(read, _)| read.is_fresh(now))?;
+        Some(copy)
     }
 
     fn next_message(&self, to: &[u8; 32]) -> Option<&str> {
@@ -630,7 +634,7 @@ impl App {
         if let Some(due) = self.lanes.due.get_mut(to) {
             due.is_long = held.is_none();
             if held.is_some() {
-                due.read = Some((SourceReads::of_homeserver(read.began.at_ms), true));
+                due.read = Some((SourceReads::of_homeserver(read.began.at_ms), None));
             }
         }
         Ok(())
@@ -648,7 +652,8 @@ impl App {
                 let answer = answer.identity()?;
                 let read = SourceReads::of_homeserver(answer.began.at_ms);
                 if let Some(due) = self.lanes.due.get_mut(&lane.to) {
-                    due.read = Some((read, answer.copy.is_none()));
+                    let copy = answer.copy.as_ref();
+                    due.read = Some((read, copy.map(|copy| (answer.began.number, copy.hash()))));
                 }
                 self.take_identity(answer).await
             }

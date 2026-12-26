@@ -610,7 +610,8 @@ impl App {
         if self.read_failed(pubky) {
             return Some(true);
         }
-        self.lanes.just_read(pubky, now)
+        let read = self.lanes.just_read(pubky, now);
+        read.map(|copy| copy.is_none())
     }
 
     /// Whether a send to `pubky` would read its `identity.json` ([`App::peer_identity`]).

@@ -78,7 +78,7 @@ use pubky_dispatch_core::http::{ErrorCode, Retry};
 use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc, Inbox};
+use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc};
 use pubky_dispatch_core::scopes::Permission;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1535,6 +1535,8 @@ pub(super) struct Trying {
     resealed: usize,
     /// What waits for the recipient's `identity.json` to be read again.
     reread: Option<Reread>,
+    /// That read, begun after what the try came to, brought the same document again.
+    confirmed: bool,
     /// [`OutboxDelivery::unreached`].
     pub(super) unreached: bool,
 }
@@ -1553,10 +1555,19 @@ enum OwnIdentity {
 
 /// Why a try has the recipient's `identity.json` read again, whatever the age of the copy held.
 enum Reread {
-    /// What this service answered at this generation, as this text says, puts it in doubt. If the
-    /// newest copy names another of either the message goes there. Otherwise it stays queued, and
-    /// if the service said that it doesn't host the recipient (`true`), that counts now.
-    Address(Inbox, u64, String, bool),
+    /// What the service it names answered puts it in doubt.
+    Refused {
+        /// The hash of that copy, and what the app acted by ([`App::authority`]). If the app holds
+        /// a newer one now, or acts by another, the message goes by what stands now.
+        by: ([u8; 32], [[u8; 32]; 2]),
+        /// The number of the last read asked for when the answer came
+        /// ([`super::peer::ReadBegan::number`]): only one with a higher number began after it.
+        reads: u64,
+        /// What the answer said, as a text.
+        why: String,
+        /// It said that the service doesn't host the recipient.
+        gone: bool,
+    },
     /// `409 stale_key` names an app the copy held doesn't list: its `current`.
     NewApp(Value),
 }
@@ -1575,6 +1586,7 @@ impl Trying {
             unkept: false,
             resealed: 0,
             reread: None,
+            confirmed: false,
             unreached: false,
         }
     }
@@ -3479,6 +3491,13 @@ impl App {
             Tried::Withdraw => ends = true,
             Tried::Accepted(answer) => return self.accepted(trying, item, &answer).await,
             Tried::Queued(why) | Tried::Untimed(why) => item.last_error = Some(why),
+            // Only a read of the recipient's `identity.json` begun after it that brings the same
+            // again shows that the recipient isn't at another Dispatch: until then the message
+            // stays queued as it was. The app follows its own by itself, so one to the own
+            // identity never counts.
+            Tried::Undeliverable(why, UndeliverableReason::NotHosted) if !trying.confirmed => {
+                item.last_error = Some(why);
+            }
             Tried::Undeliverable(why, reason) => {
                 item.last_error = Some(why);
                 item.count_undeliverable(self.now(), reason);
@@ -3783,7 +3802,7 @@ impl App {
         // A fresh copy that another read brought meanwhile stands for the one the lane couldn't
         // read.
         trying.unreached =
-            self.lanes.just_read(&to, self.now()) == Some(true) && self.read_is_due(&to).await?;
+            self.lanes.just_read(&to, self.now()) == Some(None) && self.read_is_due(&to).await?;
         let is_in_doubt = trying.rereads() && self.lanes.just_read(&to, self.now()).is_none();
         let doc = match self.lane_doc(&to).await {
             Ok(Some(doc)) if !is_in_doubt => doc,
@@ -3792,11 +3811,28 @@ impl App {
         };
         match trying.reread.take() {
             None => {}
-            Some(Reread::Address(answered, generation, why, gone)) => {
+            Some(Reread::Refused {
+                by,
+                reads,
+                why,
+                gone,
+            }) => {
                 self.peer_rereads.insert(to, self.now());
-                if *doc.inbox() == answered && doc.generation() == generation {
-                    let was_read = self.lanes.just_read(&to, self.now()) == Some(false);
-                    return Ok(if gone && was_read {
+                if by == (doc.hash(), self.authority()) {
+                    let read = self.lanes.just_read(&to, self.now()).flatten();
+                    let same = read.filter(|(_, copy)| *copy == by.0);
+                    // One that began before the answer is followed by another.
+                    if same.is_some_and(|(number, _)| number <= reads) {
+                        trying.reread = Some(Reread::Refused {
+                            by,
+                            reads,
+                            why,
+                            gone,
+                        });
+                        return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask));
+                    }
+                    trying.confirmed = same.is_some();
+                    return Ok(if gone {
                         Tried::Undeliverable(why, UndeliverableReason::NotHosted)
                     } else {
                         Tried::Queued(why)
@@ -4074,8 +4110,9 @@ impl App {
 
     /// Have the recipient's `identity.json` read again, once while anything is due to it: the
     /// service at the address held is no longer its own. The next turn begins with that read, as
-    /// this one may have no time left for a whole one. [`Reread::Address`] says how the try goes on
-    /// then.
+    /// this one may have no time left for a whole one. The try goes on by a newer copy, or comes to
+    /// what the service said if there is none. A read under way is waited for, and followed by
+    /// another if it shows none.
     async fn read_again(
         &mut self,
         lane: &mut Lane,
@@ -4088,8 +4125,12 @@ impl App {
         let Some((held, _)) = held.filter(|_| !lane.reread) else {
             return Ok(Tried::Queued(why));
         };
-        let (inbox, generation) = (held.inbox().clone(), held.generation());
-        trying.reread = Some(Reread::Address(inbox, generation, why, gone));
+        trying.reread = Some(Reread::Refused {
+            by: (held.hash(), self.authority()),
+            reads: self.peer_requests.reads,
+            why,
+            gone,
+        });
         Ok(Tried::GivesBack)
     }
 
