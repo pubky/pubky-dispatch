@@ -2907,6 +2907,28 @@ impl App {
         self.flush_message_as(msg_id, true).await
     }
 
+    /// [`App::flush_message_apart`] for a message that the last [`App::peer_step`] left queued as
+    /// its protocol held it back ([`super::Protocol::may_send`]), and that may go now: it goes
+    /// again before the others due to the same recipient, those of earlier calls included, but for
+    /// one being sent already. It goes at once if it was to ([`App::flush_message_at_once`]). Of
+    /// several, the one noted last goes first.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::flush_message_apart`].
+    pub async fn flush_message_first(&mut self, msg_id: &str) -> Result<(), AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            let at_once = self.lanes.went_at_once(msg_id);
+            if let Some(to) = self.note_message(msg_id, at_once).await? {
+                self.lanes.put_first(&to, msg_id);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn flush_message_as(&mut self, msg_id: &str, at_once: bool) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
