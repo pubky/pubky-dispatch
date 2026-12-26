@@ -8621,15 +8621,28 @@ async fn keep_lost_batch(s: &Setup, app: &mut App, pubky: [u8; 32]) {
     assert!(error.kept_batch().is_some(), "{error:?}");
 }
 
+/// A kept batch waits out the `retry_after` of a `429`, also of one given before the batch was
+/// read, and each read meanwhile names the code (Dispatch wire 7.1, 7.6).
 #[tokio::test]
 async fn test_receive_waits_out_the_retry_after_of_a_kept_batch() {
+    for unread in [false, true] {
+        waits_out_the_retry_after(unread).await;
+    }
+}
+
+async fn waits_out_the_retry_after(unread: bool) {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
     keep_lost_batch(&s, &mut app, [9; 32]).await;
-    s.w.dispatch.fail_next(Fault::Error {
-        path: "ops".into(),
-        code: ErrorCode::RateLimited,
-        current: json!(null),
+    let (path, code) = ("ops".to_owned(), ErrorCode::RateLimited);
+    s.w.dispatch.fail_next(if unread {
+        Fault::BeforeTheBody { path, code }
+    } else {
+        Fault::Error {
+            path,
+            code,
+            current: json!(null),
+        }
     });
     let report = app.receive(None).await.unwrap();
     let limited = Some(ErrorCode::RateLimited);
@@ -8648,6 +8661,11 @@ async fn test_receive_waits_out_the_retry_after_of_a_kept_batch() {
         report.events
     );
     assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+    // Nor does the call that sends the kept batches alone.
+    let sent = s.router.log().len();
+    let left = app.send_kept_batches().await.unwrap();
+    assert_eq!(left, crate::app::KeptBatchesLeft::Unsent);
+    assert_eq!(s.router.log().len(), sent, "unread {unread}");
     // Once it passed, the next read sends it, and its original proof settles it.
     s.w.clock.advance_ms(1_000);
     let report = app.receive(None).await.unwrap();
@@ -12408,6 +12426,47 @@ async fn test_receive_position_after_a_failed_save_and_reload_is_the_stored_one(
     assert_eq!(app.told("sample"), stored);
     app.receive(None).await.unwrap();
     assert_eq!(app.told("sample").1, seq);
+}
+
+/// A collection is told as current by the positions the store holds: while they can't be read
+/// after a failed save the call fails, and the next one reads them.
+#[tokio::test]
+async fn test_current_collection_waits_for_the_stored_positions() {
+    use crate::app::{order::TOLD_PREFIX, state::key};
+    let s = Setup::new();
+    let (mut app, store) = join_with_faults(&s).await;
+    let report = app.receive(None).await.unwrap();
+    let unavailable = AppError::Store(StoreError::Unavailable);
+    store.fail_put_once(key::DEVICE.as_bytes());
+    assert_eq!(app.set_multi_device(true).await.unwrap_err(), unavailable);
+    store.fail_scan(TOLD_PREFIX.as_bytes(), 0);
+    assert_eq!(app.pending_duty_events().await.unwrap_err(), unavailable);
+
+    store.fail_scan(TOLD_PREFIX.as_bytes(), 0);
+    let current = app.current_collection(&items(), &report).await;
+    assert_eq!(current.unwrap_err(), unavailable);
+    let current = app.current_collection(&items(), &report).await.unwrap();
+    assert!(current.is_some());
+}
+
+/// A backup holds no protocol's position, so a position that doesn't read stops the reads and
+/// not the backup.
+#[tokio::test]
+async fn test_backup_of_an_app_whose_position_does_not_read() {
+    let s = Setup::new();
+    let (mut app, store) = join_with_faults(&s).await;
+    let id = app.app_id();
+    let mut tx = app.tx().unwrap();
+    let position = format!("{}sample", crate::app::order::TOLD_PREFIX);
+    tx.put(&position, &json!("not a position")).unwrap();
+    app.commit(tx).await.unwrap();
+    drop((app, store));
+    let mut app = s.load(id).await.unwrap();
+    app.backup().await.unwrap();
+    assert_eq!(
+        app.receive(None).await.unwrap_err(),
+        AppError::Store(StoreError::Corrupt)
+    );
 }
 
 /// Dispatch spec 8.2, 8.3: a failed save followed by a failed reload hands a message to the
@@ -18877,7 +18936,10 @@ async fn test_provider_loss_lists_the_collections_again_once() {
         if by_call {
             app.follow_provider().await.unwrap();
         } else {
-            assert!(app.receive(None).await.unwrap().more);
+            let report = app.receive(None).await.unwrap();
+            assert!(report.more);
+            assert!(report.coverage.is_none(), "the listing is owed");
+            assert!(app.last_collection_read.is_none());
         }
         assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
         assert!(app.listing_owed().await.unwrap(), "by_call {by_call}");

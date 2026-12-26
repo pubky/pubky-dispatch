@@ -1169,8 +1169,17 @@ impl App {
         // unread page may hold a removal the upload must leave out. A read a protocol holds,
         // at a deny gap or a key wait, still runs it, since only the protocol's answer ends
         // that (Dispatch spec 12.6 step 3).
-        if !report.more && !report.page_kept && !unfinished && !self.read_short {
-            report.more = self.list_step_after_read().await? && !report.stopped;
+        if !report.more
+            && !report.page_kept
+            && !unfinished
+            && !self.read_short
+            && self.list_step_after_read().await?
+            && !report.stopped
+        {
+            // The listing is owed again, so this read covers no collection.
+            report.more = true;
+            report.coverage = None;
+            self.last_collection_read = None;
         }
         // Also for what a spent time budget leaves unsaid, such as the entries stored locally:
         // the host reads on once the calls that waited are done.
