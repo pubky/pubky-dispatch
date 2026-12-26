@@ -43,6 +43,8 @@
 //! apply immediately to all protocols, and the highest verified service time remains
 //! current. None of these current views establishes cross-protocol event order.
 
+use std::collections::BTreeSet;
+
 use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::message::{Message, MessagePlaintext};
 use pubky_dispatch_core::ops::{Condition, OpKind, RecordVersion};
@@ -1613,10 +1615,41 @@ pub trait Protocol: Send + Sync {
         None
     }
 
+    /// Leave out of a layered backup what the protocol doesn't need after a restore: of `state`,
+    /// its local state as committed, and of `marks`, the seen mark of each record the backup
+    /// would carry one for, by record key (Dispatch spec 12.4 "Seen marks"). Returns the records
+    /// whose marks stay out, which doesn't make the marks incomplete.
+    /// [`super::App::backup_layered`] calls it before [`Protocol::backup_layer`] and leaves the
+    /// store as it is. [`super::App::restore_from_store`] makes its backup the same way and puts
+    /// it in the store's place, so there what is left out is gone. By default nothing is left
+    /// out.
+    ///
+    /// `marks` are those of every protocol's records, as a mark is kept without its collection:
+    /// a protocol goes by what it reads in one, and names no record whose mark it didn't write.
+    /// Where not all marks fit, the backup carries others in the room of those left out, which
+    /// no protocol was asked about.
+    /// `cert` is the app's certificate, the one the backup carries. `blind` is
+    /// [`super::App::blind`].
+    ///
+    /// **Security:** after a restore the app checks a record without a mark as new, so it takes
+    /// a write that goes back on what the backed-up app had seen of that record. A protocol
+    /// leaves out only the marks of records on which nothing it does depends.
+    fn leave_out_of_backup(
+        &self,
+        cert: &AppCert,
+        state: &mut Vec<KeyValue>,
+        marks: &[([u8; 32], &[u8])],
+        blind: &dyn Fn(&[u8]) -> [u8; 32],
+    ) -> BTreeSet<[u8; 32]> {
+        let _ = (cert, state, marks, blind);
+        BTreeSet::new()
+    }
+
     /// The bytes of the protocol's backup layer from its local state as committed: every
-    /// key and value it holds, in key order, read by [`super::App::backup_layered`] in the
-    /// same call as the app's own state. [`Protocol::restore_layer`] reads them back. By
-    /// default the whole state, as [`encode_local_state`] gives it.
+    /// key and value it holds, in key order, but those [`Protocol::leave_out_of_backup`] left
+    /// out, read by [`super::App::backup_layered`] in the same call as the app's own state.
+    /// [`Protocol::restore_layer`] reads them back. By default the whole state, as
+    /// [`encode_local_state`] gives it.
     ///
     /// # Errors
     ///

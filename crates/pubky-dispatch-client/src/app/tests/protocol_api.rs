@@ -3576,7 +3576,10 @@ async fn test_queue_stored_restored_app_delivers_a_kept_batchs_message_once() {
     assert_eq!(plaintext, *signed.plaintext());
     let alice = p.alice.identity().public();
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0);
-    let msg_id = restored.queue_stored(&plaintext).await.unwrap();
+    let msg_id = restored
+        .queue_stored(&plaintext, ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     assert_eq!(msg_id, signed.msg_id());
     let delivery = restored.flush_message(&msg_id).await.unwrap();
     assert!(
@@ -3584,7 +3587,13 @@ async fn test_queue_stored_restored_app_delivers_a_kept_batchs_message_once() {
         "{delivery:?}"
     );
     // Queued again, it is left as it is: sent, it goes once.
-    assert_eq!(restored.queue_stored(&plaintext).await.unwrap(), msg_id);
+    assert_eq!(
+        restored
+            .queue_stored(&plaintext, ReplyGrantOnRelease::IfOwed)
+            .await
+            .unwrap(),
+        msg_id
+    );
     restored.flush_outbox().await.unwrap();
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
     shop.receive_and_look_up(None).await.unwrap();
@@ -3677,7 +3686,10 @@ async fn test_queue_stored_refuses_a_message_this_app_didnt_sign() {
         ("from another identity", from_other),
         ("another signature", forged),
     ] {
-        let error = wallet.queue_stored(&plaintext).await.unwrap_err();
+        let error = wallet
+            .queue_stored(&plaintext, ReplyGrantOnRelease::IfOwed)
+            .await
+            .unwrap_err();
         assert!(
             matches!(error, AppError::Refused(Refusal::Usage(_))),
             "{name}: {error:?}"
@@ -3704,13 +3716,25 @@ async fn test_queue_stored_leaves_a_message_the_outbox_holds_or_sent() {
     let msg_id = wallet.queue_signed(signed).await.unwrap();
     let delivery = wallet.flush_message(&msg_id).await.unwrap().unwrap();
     assert!(queued_with(&delivery, "not_admitted"), "{delivery:?}");
-    assert_eq!(wallet.queue_stored(&plaintext).await.unwrap(), msg_id);
+    assert_eq!(
+        wallet
+            .queue_stored(&plaintext, ReplyGrantOnRelease::IfOwed)
+            .await
+            .unwrap(),
+        msg_id
+    );
     assert_eq!(wallet.delivery(&msg_id).await.unwrap(), Some(delivery));
     shop.invite(&alice).await.unwrap();
     wallet.flush_outbox().await.unwrap();
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
     // Sent: left as it is too.
-    assert_eq!(wallet.queue_stored(&plaintext).await.unwrap(), msg_id);
+    assert_eq!(
+        wallet
+            .queue_stored(&plaintext, ReplyGrantOnRelease::IfOwed)
+            .await
+            .unwrap(),
+        msg_id
+    );
     let report = wallet.flush_outbox().await.unwrap();
     assert!(
         report.done.is_empty() && report.queued.is_empty(),
@@ -3740,7 +3764,10 @@ async fn test_queue_stored_past_the_replay_window_is_refused_and_queues_nothing(
     p.clock
         .advance_ms(SENT_RETENTION_MS - CLOCK_TOLERANCE_MS + MINUTE);
     wallet.take_events();
-    let error = wallet.queue_stored(signed.plaintext()).await.unwrap_err();
+    let error = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             error,
@@ -3758,7 +3785,10 @@ async fn test_queue_stored_past_the_replay_window_is_refused_and_queues_nothing(
     let fresh = wallet.sign_message(Pair::note(&p.bob, "fresh")).unwrap();
     p.clock
         .advance_ms(SENT_RETENTION_MS - CLOCK_TOLERANCE_MS - MINUTE);
-    let msg_id = wallet.queue_stored(fresh.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(fresh.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     let delivery = wallet.flush_message(&msg_id).await.unwrap();
     assert!(
         matches!(delivery, Some(Delivery::Accepted { .. })),
@@ -3796,14 +3826,20 @@ async fn test_queue_stored_given_up_once_is_refused_after() {
     let alice = p.alice.identity().public();
     let signed = wallet.sign_message(Pair::note(&p.bob, "old")).unwrap();
     p.clock.advance_ms(25 * DAY_MS);
-    let msg_id = wallet.queue_stored(signed.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     wallet.flush_outbox().await.unwrap();
     p.clock.advance_ms(5 * DAY_MS);
     let report = wallet.flush_outbox().await.unwrap();
     assert_eq!(report.unknown, vec![msg_id.clone()]);
     assert_eq!(unknown(&wallet.take_events(), &msg_id), 1);
     for _ in 0..2 {
-        let error = wallet.queue_stored(signed.plaintext()).await.unwrap_err();
+        let error = wallet
+            .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+            .await
+            .unwrap_err();
         assert!(
             matches!(
                 error,
@@ -3824,7 +3860,10 @@ async fn test_queue_stored_given_up_once_is_refused_after() {
     // Past the mark's month, the replay deadline refuses it.
     p.clock.advance_ms(SENT_RETENTION_MS + MINUTE);
     wallet.flush_outbox().await.unwrap();
-    let error = wallet.queue_stored(signed.plaintext()).await.unwrap_err();
+    let error = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             error,
@@ -3843,7 +3882,10 @@ async fn test_queue_stored_resend_past_the_deadline_is_given_up() {
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
     p.clock.advance_ms(25 * DAY_MS);
-    let msg_id = wallet.queue_stored(signed.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     let delivery = wallet.flush_message(&msg_id).await.unwrap();
     assert!(
         matches!(delivery, Some(Delivery::Accepted { .. })),
@@ -3861,7 +3903,10 @@ async fn test_queue_stored_resend_past_the_deadline_is_given_up() {
     );
     // Within the deadline a re-send goes.
     let fresh = wallet.sign_message(Pair::note(&p.bob, "fresh")).unwrap();
-    let msg_id = wallet.queue_stored(fresh.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(fresh.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     wallet.flush_message(&msg_id).await.unwrap();
     p.clock.advance_ms(DAY_MS);
     let delivery = wallet.resend(&msg_id).await.unwrap();
@@ -3880,7 +3925,10 @@ async fn test_queue_stored_after_the_sent_copy_is_forgotten_is_refused() {
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-    let msg_id = wallet.queue_stored(signed.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     let delivery = wallet.flush_message(&msg_id).await.unwrap();
     assert!(
         matches!(delivery, Some(Delivery::Accepted { .. })),
@@ -3890,7 +3938,10 @@ async fn test_queue_stored_after_the_sent_copy_is_forgotten_is_refused() {
     wallet.flush_outbox().await.unwrap();
     assert_eq!(wallet.delivery(&msg_id).await.unwrap(), None);
     wallet.take_events();
-    let error = wallet.queue_stored(signed.plaintext()).await.unwrap_err();
+    let error = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             error,
@@ -3913,7 +3964,10 @@ async fn test_queue_stored_refuses_a_plaintext_that_isnt_a_message() {
     let json = br#"{"v":1,"kind":"sample.note"}"#.to_vec();
     let signature = keys.sign(pubky_dispatch_core::labels::sig::MSG, &[&bob, &json]);
     let plaintext = MessagePlaintext::from_parts(wallet.app_id(), signature, json).unwrap();
-    let error = wallet.queue_stored(&plaintext).await.unwrap_err();
+    let error = wallet
+        .queue_stored(&plaintext, ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap_err();
     assert!(
         matches!(&error, AppError::Refused(Refusal::Usage(why)) if why.contains("without valid message fields")),
         "{error:?}"
@@ -3935,7 +3989,10 @@ async fn test_queue_stored_reads_the_protocols_opaque_members() {
     body.insert("score".into(), json!(1.5));
     let message = OutgoingMessage::new(p.bob.identity().public(), "sample.note", body);
     let signed = wallet.sign_message(message).unwrap();
-    let msg_id = wallet.queue_stored(signed.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     assert_eq!(msg_id, signed.msg_id());
     assert!(wallet.outbox_record(&msg_id).await.is_some());
 }
@@ -3958,7 +4015,10 @@ async fn test_queue_stored_narrowed_opaque_members_still_deliver() {
     let message = OutgoingMessage::new(p.bob.identity().public(), "sample.note", body);
     let signed = wallet.sign_message(message).unwrap();
     protocol.opaque.lock().unwrap().clear();
-    let msg_id = wallet.queue_stored(signed.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     let delivery = wallet.flush_message(&msg_id).await;
     assert!(
         matches!(delivery, Ok(Some(Delivery::Accepted { .. }))),
@@ -3973,7 +4033,10 @@ async fn test_queue_stored_copy_notifies_and_adds_the_reply_grant() {
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-    let msg_id = wallet.queue_stored(signed.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     let item = wallet.outbox_record(&msg_id).await.unwrap();
     assert_eq!(item.notify_and_grant_reply(), (true, true));
     wallet.flush_message(&msg_id).await.unwrap();
@@ -4001,13 +4064,19 @@ async fn test_queue_stored_after_a_too_large_give_up_is_refused() {
     let protocol = ApiProtocol::new(Mode::Plain);
     let (mut wallet, _shop, store) = wallet_on_a_fault_store(&p, &protocol).await;
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-    let msg_id = wallet.queue_stored(signed.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     store.refuse_puts_as_too_large_once(format!("out/{msg_id}").as_bytes());
     wallet.take_events();
     let report = wallet.flush_outbox().await.unwrap();
     assert_eq!(report.unknown, vec![msg_id.clone()], "{report:?}");
     assert_eq!(unknown(&wallet.take_events(), &msg_id), 1);
-    let error = wallet.queue_stored(signed.plaintext()).await.unwrap_err();
+    let error = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             error,
@@ -4018,7 +4087,10 @@ async fn test_queue_stored_after_a_too_large_give_up_is_refused() {
     // A message whose own record doesn't fit: refused, nothing written, nothing told.
     store.refuse_puts_as_too_large(Some(b"out/"));
     let fresh = wallet.sign_message(Pair::note(&p.bob, "fresh")).unwrap();
-    let error = wallet.queue_stored(fresh.plaintext()).await.unwrap_err();
+    let error = wallet
+        .queue_stored(fresh.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             error,
@@ -4051,7 +4123,10 @@ async fn test_queue_stored_left_out_by_a_restore_is_refused() {
     drop(wallet);
     let mut restored = restored_wallet(&p, &protocol, &backup).await;
     assert_eq!(restored.delivery(&msg_id).await.unwrap(), None);
-    let error = restored.queue_stored(&last).await.unwrap_err();
+    let error = restored
+        .queue_stored(&last, ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             error,
@@ -4086,7 +4161,10 @@ async fn test_queue_stored_given_up_then_its_kept_batch_settles_queues_nothing()
         .await
         .unwrap_err();
     assert!(error.kept_batch().is_some(), "{error:?}");
-    let msg_id = wallet.queue_stored(signed.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     p.clock.set_ms(start + SENT_RETENTION_MS);
     for _ in 0..6 {
         p.alice.dispatch().fail_next(Fault::Unreachable {
@@ -4171,7 +4249,10 @@ async fn test_queue_stored_give_up_mark_is_pruned_after_its_month() {
     let (p, _protocol, mut wallet, _shop) = wallet_and_shop().await;
     let signed = wallet.sign_message(Pair::note(&p.bob, "old")).unwrap();
     p.clock.advance_ms(25 * DAY_MS);
-    wallet.queue_stored(signed.plaintext()).await.unwrap();
+    wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     p.clock.advance_ms(5 * DAY_MS);
     wallet.flush_outbox().await.unwrap();
     let marks = |app: &App| {
@@ -7468,7 +7549,10 @@ async fn test_withdraw_queued_gives_up_queued_and_kept_batch_messages() {
             .all(|e| !matches!(e, AppEvent::MessageUndelivered { .. })),
         "told once"
     );
-    let error = wallet.queue_stored(first.plaintext()).await.unwrap_err();
+    let error = wallet
+        .queue_stored(first.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             error,
@@ -7530,7 +7614,10 @@ async fn test_hold_queued_copy_past_its_deadline_is_given_up_once() {
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "old")).unwrap();
     p.clock.advance_ms(25 * DAY_MS);
-    let msg_id = wallet.queue_stored(signed.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     wallet.hold_queued(&bob).await.unwrap();
     wallet.flush_outbox().await.unwrap();
     p.clock.advance_ms(6 * DAY_MS);
@@ -7906,7 +7993,10 @@ async fn test_hold_message_past_its_deadline_is_given_up_and_the_hold_ends() {
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "old")).unwrap();
     p.clock.advance_ms(25 * DAY_MS);
-    let msg_id = wallet.queue_stored(signed.plaintext()).await.unwrap();
+    let msg_id = wallet
+        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap();
     assert!(wallet.hold_message("sample", &msg_id).await.unwrap());
     wallet.flush_outbox().await.unwrap();
     p.clock.advance_ms(6 * DAY_MS);
@@ -8379,7 +8469,10 @@ async fn kept_batch_message_queued_again(signed_again: bool) {
     if signed_again {
         wallet.queue_signed(signed.clone()).await.unwrap();
     } else {
-        wallet.queue_stored(signed.plaintext()).await.unwrap();
+        wallet
+            .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+            .await
+            .unwrap();
     }
     assert_eq!(
         wallet.held_messages("sample").await.unwrap(),
@@ -9202,7 +9295,10 @@ async fn test_release_message_withheld_holds_for_a_copy_queued_before_the_batch_
         if signed_again {
             wallet.queue_signed(signed.clone()).await.unwrap();
         } else {
-            wallet.queue_stored(signed.plaintext()).await.unwrap();
+            wallet
+                .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                .await
+                .unwrap();
         }
         wallet.flush_outbox().await.unwrap();
         wallet.receive(None).await.unwrap();
@@ -9212,6 +9308,76 @@ async fn test_release_message_withheld_holds_for_a_copy_queued_before_the_batch_
             reply_grants_for(p.alice.dispatch(), bob),
             (0, 0),
             "queued from its signed copy: {signed_again}"
+        );
+    }
+}
+
+/// A stored message queued again with its reply grant withheld is so from the one commit that
+/// queues it: an app loaded right after it writes no grant.
+#[tokio::test]
+async fn test_queue_stored_withheld_is_in_the_commit_that_queues() {
+    for (choice, grants) in [
+        (ReplyGrantOnRelease::Withheld, (0, 0)),
+        (ReplyGrantOnRelease::IfOwed, (1, 0)),
+    ] {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let (mut wallet, _shop, store) = wallet_on_a_fault_store(&p, &protocol).await;
+        let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
+        let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
+        let commits = store.commits();
+        wallet
+            .queue_stored(signed.plaintext(), choice)
+            .await
+            .unwrap();
+        assert_eq!(store.commits(), commits + 1, "{choice:?}");
+        let id = wallet.app_id();
+        drop(wallet);
+        let env = p.env(&p.alice, store as Arc<dyn StateStore>);
+        let mut loaded = App::load(env, protocol, config(), id).await.unwrap();
+        loaded.flush_outbox().await.unwrap();
+        assert_eq!(p.bob.dispatch().entries_from(&alice), 1, "delivered");
+        assert_eq!(
+            reply_grants_for(p.alice.dispatch(), bob),
+            grants,
+            "{choice:?}"
+        );
+    }
+}
+
+/// Queued again with its reply grant withheld, a message the outbox or a kept batch holds
+/// owes no grant either, and a later call that asks for one if owed doesn't bring it back.
+#[tokio::test]
+async fn test_queue_stored_withheld_holds_for_a_copy_the_app_has() {
+    for kept in [false, true] {
+        let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
+        let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
+        shop.invite(&alice).await.unwrap();
+        let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
+        if kept {
+            kept_with(&p, &mut wallet, &signed).await;
+        } else {
+            wallet.queue_signed(signed.clone()).await.unwrap();
+        }
+        for choice in [ReplyGrantOnRelease::Withheld, ReplyGrantOnRelease::IfOwed] {
+            let msg_id = wallet
+                .queue_stored(signed.plaintext(), choice)
+                .await
+                .unwrap();
+            assert_eq!(msg_id, signed.msg_id());
+        }
+        for batch in wallet.kept_batches().await.unwrap() {
+            for item in batch.1.queued {
+                assert_eq!(item.notify_and_grant_reply(), (true, false));
+            }
+        }
+        wallet.receive(None).await.unwrap();
+        wallet.flush_outbox().await.unwrap();
+        assert_eq!(p.bob.dispatch().entries_from(&alice), 1, "delivered");
+        assert_eq!(
+            reply_grants_for(p.alice.dispatch(), bob),
+            (0, 0),
+            "in a kept batch: {kept}"
         );
     }
 }
@@ -9385,7 +9551,10 @@ async fn test_backup_outbox_restore_in_place_keeps_the_sent_copy_of_a_message_ac
     assert!(undelivered(&events, &msg_id).is_empty() && unknown(&events, &msg_id) == 0);
     // Queued again from its stored plaintext, it is known as sent: nothing is queued.
     assert_eq!(
-        restored.queue_stored(signed.plaintext()).await.unwrap(),
+        restored
+            .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+            .await
+            .unwrap(),
         msg_id
     );
     assert!(restored.queued_messages("sample").await.unwrap().is_empty());
@@ -9605,7 +9774,10 @@ async fn test_withdraw_message_gives_up_one_message() {
     let report = wallet.flush_outbox().await.unwrap();
     assert_eq!(report.done, vec![other.msg_id().to_owned()]);
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
-    let error = wallet.queue_stored(gone.plaintext()).await.unwrap_err();
+    let error = wallet
+        .queue_stored(gone.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             error,

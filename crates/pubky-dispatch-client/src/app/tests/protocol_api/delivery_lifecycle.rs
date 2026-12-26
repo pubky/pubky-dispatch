@@ -938,7 +938,10 @@ async fn test_hold_message_expiry_removes_retained_producers_past_give_up_retent
             .queue(signed.clone())
             .queue(other.clone());
         keep_unsent(&p, &mut wallet, batch, true).await;
-        wallet.queue_stored(signed.plaintext()).await.unwrap();
+        wallet
+            .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+            .await
+            .unwrap();
         wallet
             .hold_message("sample", signed.msg_id())
             .await
@@ -1461,7 +1464,10 @@ async fn test_delivery_lifecycle_expiry_commits_producers_with_its_notice() {
                 })
                 .queue(signed.clone());
             keep_unsent(&p, &mut wallet, batch, true).await;
-            wallet.queue_stored(signed.plaintext()).await.unwrap();
+            wallet
+                .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                .await
+                .unwrap();
             wallet
                 .hold_message("sample", signed.msg_id())
                 .await

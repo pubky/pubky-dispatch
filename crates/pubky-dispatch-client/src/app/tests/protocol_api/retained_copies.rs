@@ -322,7 +322,12 @@ async fn test_outbox_damaged_copy_is_refused_by_every_call_about_its_message() {
             assert_corrupt(wallet.queue_again(&msg_id).await, &key);
             assert_corrupt(wallet.outbox_delivery(&msg_id).await, &key);
             assert_corrupt(wallet.queue_signed(signed.clone()).await, &key);
-            assert_corrupt(wallet.queue_stored(signed.plaintext()).await, &key);
+            assert_corrupt(
+                wallet
+                    .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                    .await,
+                &key,
+            );
             assert_corrupt(
                 wallet
                     .queue_signed_with("sample", signed.clone(), &[])

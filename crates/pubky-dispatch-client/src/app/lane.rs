@@ -735,8 +735,7 @@ impl App {
                     (Err(error), _) | (_, Some(Err(error))) => error.asked_wait(self.now()),
                     _ => None,
                 };
-                // Zero seconds are no wait.
-                if let Some(wait) = wait.filter(|wait| !wait.is_empty()) {
+                if let Some(wait) = wait {
                     self.lanes.limited.insert(lane.to, Limited { wait, at });
                     // What a flush noted waits in the outbox.
                     if let Some(due) = self.lanes.due.get_mut(&lane.to) {

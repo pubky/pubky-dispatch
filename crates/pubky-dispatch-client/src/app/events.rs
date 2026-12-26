@@ -874,8 +874,8 @@ pub enum AppEvent {
     KeptBatchesWaiting {
         /// How many batches are kept now.
         kept: u64,
-        /// The Dispatch's error code, also one this client doesn't know; `None` for the network
-        /// or an answer that didn't verify.
+        /// The Dispatch's error code, also one this client doesn't know or of an answer given
+        /// before the batch was read; `None` for the network or an answer that didn't verify.
         code: Option<String>,
     },
     /// A kept batch wasn't carried to the new service: one holding an `attempt` after a
