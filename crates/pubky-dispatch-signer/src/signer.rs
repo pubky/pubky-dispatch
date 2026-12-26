@@ -5219,25 +5219,34 @@ mod tests {
     /// `[6; 16]`'s closed entries because the conservatively priced delivery already fits.
     fn removals_at_the_cap(listed: u128) -> Vec<(SignerState, IdentityBody)> {
         let prev = [8; 32];
+        let mut previous = None;
         (0..48)
             .map(|pad| {
                 let (mut state, body) = removal_at_roll_over(listed, pad);
-                let fits_move = |state: &SignerState| {
-                    let kept = Signer::select_removal_entries(state, body.clone(), prev).unwrap();
-                    Signer::over_limit(state, &kept, SizeCheck::Growing)
+                let mut fits_move = |count| {
+                    state.tombstones = tombstones(count);
+                    let kept = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
+                    Signer::over_limit(&state, &kept, SizeCheck::Growing)
                         .unwrap()
                         .is_none()
                 };
-                let (mut low, mut high): (u128, u128) = (1, 12_000);
-                while low < high {
-                    let mid = (low + high).div_ceil(2);
-                    state.tombstones = tombstones(mid);
-                    if fits_move(&state) {
-                        low = mid;
-                    } else {
-                        high = mid - 1;
-                    }
-                }
+                // One more byte of URL usually leaves the same number of tombstones.
+                // Use that count only if this pad still straddles the cap there.
+                let low = previous
+                    .filter(|&n| fits_move(n) && !fits_move(n + 1))
+                    .unwrap_or_else(|| {
+                        let (mut low, mut high): (u128, u128) = (1, 12_000);
+                        while low < high {
+                            let mid = (low + high).div_ceil(2);
+                            if fits_move(mid) {
+                                low = mid;
+                            } else {
+                                high = mid - 1;
+                            }
+                        }
+                        low
+                    });
+                previous = Some(low);
                 assert!(low > 1 && low < 12_000, "pad {pad}");
                 // One tombstone over the move cap: dropping buys no enrollment fit while the
                 // conservatively priced delivery already fits, so all closed entries of `[6; 16]`

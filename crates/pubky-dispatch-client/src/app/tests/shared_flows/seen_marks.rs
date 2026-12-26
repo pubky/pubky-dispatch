@@ -266,12 +266,10 @@ async fn fill_to(app: &mut App, build: Build, left: i64) {
         room_left(app, build).await
     };
     let at_zero = set(app, 0).await;
-    let guess = at_zero - left;
-    let at_guess = set(app, guess).await;
-    let slope = ((at_zero - at_guess) / guess.max(1)).max(1);
-    let mut size = (at_zero - left) / slope;
+    let mut size = at_zero - left;
     room = set(app, size).await;
-    for _ in 0..8 {
+    let slope = ((at_zero - room) / size.max(1)).max(1);
+    for _ in 0..=8 {
         if (room - left).abs() <= 1 {
             return;
         }
