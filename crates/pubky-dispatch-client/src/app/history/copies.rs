@@ -12,7 +12,8 @@ use super::super::{
     App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, WriteBase,
 };
 use super::Place;
-use super::files::{Opened, Unusable};
+use super::filed::kept_files;
+use super::files::{Opened, READS_AT_ONCE, Unusable};
 use super::index::{KeptIndex, Standing, covers, standing};
 use super::run::{FilesFor, Reads, Step, Work};
 
@@ -58,7 +59,10 @@ impl Compared {
 impl App {
     /// Read the history files of a deleted record the app keeps something of, by `index`, which the
     /// history record names as far as `known`. That is one file, unless the record moved more than
-    /// once, so that no call has the copies of many files to let go.
+    /// once, so that no call has the copies of many files to let go. Of more than [`READS_AT_ONCE`]
+    /// files a step reads that many, those first that the device doesn't have all of. What was read
+    /// stays on the device, so once that has each, one that accounts for the copy lets it go
+    /// ([`App::let_copies_go`]).
     pub(super) async fn compare_copies(
         &self,
         place: &Place,
@@ -67,10 +71,16 @@ impl App {
     ) -> Result<Step, AppError> {
         let kept = self.kept_deleted(place, index, known).await?;
         let mut files = kept.iter().map(|copy| self.uncompared(place, index, copy));
-        Ok(match files.find(|files| !files.is_empty()) {
-            Some(files) => Step::Task(Work::Read(Reads::Files(FilesFor::Listed), files)),
-            None => Step::Done,
-        })
+        let Some(mut files) = files.find(|files| !files.is_empty()) else {
+            return Ok(Step::Done);
+        };
+        if files.len() > READS_AT_ONCE {
+            let on_device = kept_files(&self.history_view(), place)?;
+            files.sort_by_key(|name| on_device.contains(name));
+            files.truncate(READS_AT_ONCE);
+        }
+        let reads = Reads::Files(FilesFor::Listed);
+        Ok(Step::Task(Work::Read(reads, files)))
     }
 
     /// The files `index` lists the record of `copy` in that it is still to be compared with.
@@ -147,8 +157,9 @@ impl App {
 
     /// Let what the app keeps of each deleted record go that one of these files, read under
     /// `certificate`, accounts for: its value there goes back on nothing the app has seen of the
-    /// record. One that is listed in another file too waits until that is read with them, since the
-    /// device is to have each. All that go do so together ([`App::let_all_go`]).
+    /// record. One that is listed in another file too, which neither is one of these nor all on the
+    /// device, waits for that, since the device is to have each. All that go do so together
+    /// ([`App::let_all_go`]).
     pub(super) async fn let_copies_go(
         &mut self,
         place: &Place,
@@ -159,12 +170,11 @@ impl App {
         let (Standing::Whole(index), known) = standing(&self.history_view(), place)? else {
             return Ok(());
         };
+        let on_device = kept_files(&self.history_view(), place)?;
         let mut accounted = Vec::new();
         for record in self.kept_deleted(place, &index, known).await? {
-            let left = self.uncompared(place, &index, &record);
-            if left.iter().any(|name| !files.contains_key(name)) {
-                continue;
-            }
+            let mut left = self.uncompared(place, &index, &record).into_iter();
+            let has_each = left.all(|name| files.contains_key(&name) || on_device.contains(&name));
             for name in index.listed_in(&record.key) {
                 let unread = match files.get(&name) {
                     // It wasn't read this time.
@@ -176,8 +186,11 @@ impl App {
                             && filed.collection == record.collection
                             && self.accounts_for(&record, filed.value()).await?
                         {
-                            accounted.push(record);
-                            break;
+                            if has_each {
+                                accounted.push(record);
+                                break;
+                            }
+                            continue;
                         }
                         None
                     }

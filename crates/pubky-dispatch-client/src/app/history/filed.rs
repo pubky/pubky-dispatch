@@ -142,7 +142,10 @@ fn file_rows(
 }
 
 /// The names of the files of `place` that the device has all of.
-fn kept_files(cx: &ReceiveContext<'_>, place: &Place) -> Result<BTreeSet<[u8; 32]>, AppError> {
+pub(super) fn kept_files(
+    cx: &ReceiveContext<'_>,
+    place: &Place,
+) -> Result<BTreeSet<[u8; 32]>, AppError> {
     let rows = file_rows(cx, place)?.into_iter();
     let whole = rows.filter_map(|(name, row)| row.whole.then_some(name));
     Ok(whole.collect())

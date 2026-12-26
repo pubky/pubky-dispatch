@@ -9,8 +9,8 @@ use super::super::{App, AppState};
 use super::{HistoryHomeserver, Place};
 use crate::error::TransportError;
 
-/// How many files one call reads at the same time. A stored file is at most 343 KiB, so they
-/// take less than 3 MiB of memory together.
+/// How many files are read at the same time, and the most that one task reads for the app. A stored
+/// file is at most 343 KiB, so they take less than 3 MiB of memory together.
 pub(super) const READS_AT_ONCE: usize = 8;
 
 /// What a read of one file gave: its bytes, `None` where it isn't there.
