@@ -66,33 +66,14 @@ async fn test_own_record_restore_under_a_refused_renewal_leaves_the_base_unread(
     let id = app.app_id();
     let old = app.cert().clone();
     drop(app);
-    w.clock.advance_ms(1_000);
-    let renewed = cert_for(
-        &w.alice,
-        &app_keys("wallet"),
-        w.clock.now_ms(),
-        &["sample-a", "news"],
-    );
-    w.dispatch
-        .signer_batch(vec![OpKind::CertPut {
-            target_app_id: id,
-            cert: renewed.signed().clone(),
-        }])
-        .unwrap();
+    let renewed = renew_without_listing(&w, id, &["sample-a", "news"]);
     list_renewal(&w, id, &old, &renewed);
     w.clock.advance_ms(1_000);
     let mut body = AppRecordBody::new(&renewed, vec![], w.clock.now_ms());
     let theirs = member(json!({ "a": 7 })).unwrap();
     body.protocols.insert(PROTO.into(), theirs.clone());
     let other = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: other.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &other);
     let puts = w.app_puts();
     let mut restored = restored_publishing(&w, &backup).await;
     restored.receive(None).await.unwrap();
@@ -169,19 +150,7 @@ async fn test_own_record_kept_renewal_on_an_unread_base_takes_the_record_under_i
         [RecordBaseCause::OtherCertificate]
     );
 
-    w.clock.advance_ms(1_000);
-    let renewed = cert_for(
-        &w.alice,
-        &app_keys("wallet"),
-        w.clock.now_ms(),
-        &["sample-a"],
-    );
-    w.dispatch
-        .signer_batch(vec![OpKind::CertPut {
-            target_app_id: id,
-            cert: renewed.signed().clone(),
-        }])
-        .unwrap();
+    let renewed = renew_without_listing(&w, id, &["sample-a"]);
     list_renewal(&w, id, &old, &renewed);
     for _ in 0..2 {
         w.clock.advance_ms(1_000);
@@ -198,14 +167,7 @@ async fn test_own_record_kept_renewal_on_an_unread_base_takes_the_record_under_i
     let theirs = member(json!({ "a": 8 })).unwrap();
     body.protocols.insert(PROTO.into(), theirs.clone());
     let later = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     w.clock.advance_ms(1_000);
     restored.receive(None).await.unwrap();
     assert_eq!(restored.cert().hash(), renewed.hash());
@@ -308,33 +270,14 @@ async fn test_own_record_restore_after_a_renewal_another_device_took_builds_on_i
     let id = app.app_id();
     let old = app.cert().clone();
     drop(app);
-    w.clock.advance_ms(1_000);
-    let renewed = cert_for(
-        &w.alice,
-        &app_keys("wallet"),
-        w.clock.now_ms(),
-        &["sample-a"],
-    );
-    w.dispatch
-        .signer_batch(vec![OpKind::CertPut {
-            target_app_id: id,
-            cert: renewed.signed().clone(),
-        }])
-        .unwrap();
+    let renewed = renew_without_listing(&w, id, &["sample-a"]);
     list_renewal(&w, id, &old, &renewed);
     w.clock.advance_ms(1_000);
     let mut body = AppRecordBody::new(&renewed, w.protocol.accepts(&renewed), w.clock.now_ms());
     let theirs = member(json!({ "a": 9 })).unwrap();
     body.protocols.insert(PROTO.into(), theirs.clone());
     let other = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: other.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &other);
     let mut restored = restored_publishing(&w, &backup).await;
     restored.receive(None).await.unwrap();
     assert_eq!(restored.cert().hash(), renewed.hash());
@@ -358,31 +301,12 @@ async fn test_own_record_second_refused_renewal_keeps_the_way_out() {
     let id = app.app_id();
     let old = app.cert().clone();
     drop(app);
-    w.clock.advance_ms(1_000);
-    let first = cert_for(
-        &w.alice,
-        &app_keys("wallet"),
-        w.clock.now_ms(),
-        &["sample-a", "news"],
-    );
-    w.dispatch
-        .signer_batch(vec![OpKind::CertPut {
-            target_app_id: id,
-            cert: first.signed().clone(),
-        }])
-        .unwrap();
+    let first = renew_without_listing(&w, id, &["sample-a", "news"]);
     list_renewal(&w, id, &old, &first);
     w.clock.advance_ms(1_000);
     let body = AppRecordBody::new(&first, vec![], w.clock.now_ms());
     let other = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: other.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &other);
     let mut restored = restored_publishing(&w, &backup).await;
     restored.receive(None).await.unwrap();
     assert_eq!(
@@ -481,7 +405,7 @@ async fn test_own_record_record_under_a_certificate_with_other_keys_is_another_c
 
 /// A certificate of the app's App ID, issued now, with its signing key and another bundle
 /// key: no renewal of the one it presents.
-fn other_keys_cert(w: &World, scopes: &[&str]) -> AppCert {
+pub(super) fn other_keys_cert(w: &World, scopes: &[&str]) -> AppCert {
     let spec = crate::app::tests::sample_app(scopes);
     let issued = w.clock.now_ms();
     let body = pubky_dispatch_core::records::AppCertBody::new(

@@ -1427,11 +1427,37 @@ impl Pair {
             .await
     }
 
+    async fn wallet_with_store(&self, protocol: &Arc<ApiProtocol>) -> (Arc<MemoryStore>, App) {
+        let store = Arc::new(MemoryStore::new());
+        let wallet = self
+            .join_on(&self.alice, "wallet", protocol.clone(), store.clone())
+            .await;
+        (store, wallet)
+    }
+
+    async fn restore_on(
+        &self,
+        store: &Arc<impl StateStore + 'static>,
+        protocol: &Arc<ApiProtocol>,
+        backup: &AppBackup,
+    ) -> Result<App, AppError> {
+        let env = self.env(&self.alice, store.clone());
+        App::restore(env, protocol.clone(), config(), backup).await
+    }
+
     pub(super) fn note(to: &TestSigner, text: &str) -> OutgoingMessage {
         let mut body = Map::new();
         body.insert("text".into(), json!(text));
         OutgoingMessage::new(to.identity().public(), "sample.note", body)
     }
+}
+
+async fn wallet_and_shop() -> (Pair, Arc<ApiProtocol>, App, App) {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let wallet = p.join(&p.alice, "wallet", &protocol).await;
+    let shop = p.join(&p.bob, "shop", &protocol).await;
+    (p, protocol, wallet, shop)
 }
 
 fn queued_with(delivery: &Delivery, code: &str) -> bool {
@@ -1440,10 +1466,7 @@ fn queued_with(delivery: &Delivery, code: &str) -> bool {
 
 #[tokio::test]
 async fn test_scripted_inbox_refuses_a_sender_not_admitted() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let _shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, _shop) = wallet_and_shop().await;
     let (_, delivery) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
     assert!(queued_with(&delivery, "not_admitted"), "{delivery:?}");
     assert_eq!(
@@ -1999,10 +2022,7 @@ async fn test_send_after_a_recipients_provider_loss_resends_with_a_directory_too
 
 #[tokio::test]
 async fn test_scripted_inbox_admits_after_an_invite_and_delivers() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     shop.invite(&p.alice.identity().public()).await.unwrap();
     let (msg_id, delivery) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
     assert!(
@@ -2024,10 +2044,7 @@ async fn test_scripted_inbox_admits_after_an_invite_and_delivers() {
 
 #[tokio::test]
 async fn test_scripted_inbox_invite_code_admits_once_with_its_hash() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let code = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
     let mut first = Pair::note(&p.bob, "order");
     first.invite_code = Some(code.code.clone());
@@ -2057,10 +2074,7 @@ async fn test_scripted_inbox_invite_code_admits_once_with_its_hash() {
 /// An accepted message resends under ordinary admission. An unanswered first append retries the invited envelope and its single-use code.
 #[tokio::test]
 async fn test_invited_append_retry_and_resend() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let code = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
     let mut note = Pair::note(&p.bob, "order");
     note.invite_code = Some(code.code.clone());
@@ -2202,10 +2216,7 @@ fn record_bob(p: &Pair) -> Arc<crate::transport::MockTransport> {
 /// reference (Dispatch spec 11).
 #[tokio::test]
 async fn test_send_refused_invite_code_goes_without_it_once_admitted() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let mut phone = p.join(&p.carol, "phone", &protocol).await;
     let transport = record_bob(&p);
     let code = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
@@ -2273,10 +2284,7 @@ async fn test_send_refused_invite_code_goes_without_it_once_admitted() {
 /// recipient admits it the message goes by ordinary admission (Dispatch spec 11).
 #[tokio::test]
 async fn test_send_directory_read_refused_with_invite_code_goes_without_it() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let mut phone = p.join(&p.carol, "phone", &protocol).await;
     p.bob
         .next_doc(|body| body.policy.connect_requests.enabled = true)
@@ -2338,10 +2346,7 @@ async fn test_send_directory_read_refused_with_invite_code_goes_without_it() {
 /// again without the code, and it is accepted (Dispatch spec 11).
 #[tokio::test]
 async fn test_send_refused_invite_code_resends_the_same_envelope_without_it() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let transport = record_bob(&p);
     let code = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
     let mut first = Pair::note(&p.bob, "order");
@@ -2391,10 +2396,7 @@ async fn test_send_refused_invite_code_resends_the_same_envelope_without_it() {
 /// refused `403 not_admitted`, as when the code runs out or expires in between: the code is
 /// dropped there as well, and the next flush sends the message without it (Dispatch spec 11).
 async fn refused_on_the_retry_in_the_try(append: ErrorCode, current: Value, retried: &str) {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     // The first message reads bob's directory and delivers alice's `identity.json`, so the
@@ -3146,10 +3148,7 @@ async fn test_peer_reason_limits_are_independent_and_refusals_leave_prior_rows()
 
 #[tokio::test]
 async fn test_scripted_inbox_stale_key_names_an_app_added_since() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     shop.invite(&p.alice.identity().public()).await.unwrap();
     wallet.send(Pair::note(&p.bob, "one")).await.unwrap();
     // Bob adds an app; alice's cached directory predates it.
@@ -3195,10 +3194,7 @@ async fn test_stale_key_answer_missing_a_member_reads_the_directory_again() {
     ];
     for member in members {
         for null in [false, true] {
-            let p = Pair::new();
-            let protocol = ApiProtocol::new(Mode::Plain);
-            let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-            let mut shop = p.join(&p.bob, "shop", &protocol).await;
+            let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
             shop.invite(&p.alice.identity().public()).await.unwrap();
             wallet.send(Pair::note(&p.bob, "one")).await.unwrap();
             let mut current = json!({
@@ -3229,10 +3225,7 @@ async fn test_stale_key_answer_missing_a_member_reads_the_directory_again() {
 
 #[tokio::test]
 async fn test_scripted_inbox_identity_needed_delivers_the_copy_again() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     shop.invite(&p.alice.identity().public()).await.unwrap();
     wallet.send(Pair::note(&p.bob, "one")).await.unwrap();
     let alice = p.alice.identity().public();
@@ -3248,10 +3241,7 @@ async fn test_scripted_inbox_identity_needed_delivers_the_copy_again() {
 
 #[tokio::test]
 async fn test_scripted_inbox_connect_requests_follow_the_policy() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let _shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let alice = p.alice.identity().public();
     // Off by default: a stranger can't ask.
@@ -3272,10 +3262,7 @@ async fn test_scripted_inbox_connect_requests_follow_the_policy() {
 async fn test_scripted_inbox_connect_requests_full_refuse_before_the_deny_list() {
     // At `max_pending` 0 the list is always full: `429 quota_exceeded` naming connect
     // requests, the same for a denied sender, as at the service (Dispatch wire 7.4.7).
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let alice = p.alice.identity().public();
     p.bob
@@ -3297,10 +3284,7 @@ async fn test_scripted_inbox_connect_requests_full_refuse_before_the_deny_list()
 #[tokio::test]
 async fn test_scripted_inbox_connect_request_of_a_denied_sender_is_pending_and_not_kept() {
     // A denied sender is answered as anyone else, and its request isn't kept.
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     p.bob
         .next_doc(|body| body.policy.connect_requests.enabled = true)
@@ -3321,10 +3305,7 @@ async fn test_scripted_inbox_connect_request_of_a_denied_sender_is_pending_and_n
 async fn test_scripted_inbox_connect_requests_full_keep_the_one_waiting() {
     // At `max_pending` 1 the one waiting fills the list, stays, and asking again is
     // answered pending.
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     p.bob
         .next_doc(|body| {
@@ -3346,10 +3327,7 @@ async fn test_scripted_inbox_connect_request_is_answered_by_each_entry_and_a_dec
     // As at the service: a kept peer, a reply grant, a deny list entry, a decline and
     // the reply grant an invite code's first append writes each answer the request;
     // a sender the lists admit asks without a request kept.
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let alice = p.alice.identity().public();
     p.bob
@@ -3431,10 +3409,7 @@ async fn test_scripted_inbox_takes_own_apps_kinds_between_them() {
 
 #[tokio::test]
 async fn test_signed_message_queued_with_the_record_built_from_its_hash() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     shop.invite(&p.alice.identity().public()).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
     // Nothing is kept by signing.
@@ -3512,10 +3487,7 @@ async fn test_signed_message_not_queued_when_its_batch_is_refused() {
 
 #[tokio::test]
 async fn test_signed_message_queued_twice_is_sent_once() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     shop.invite(&p.alice.identity().public()).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
     let msg_id = wallet.queue_signed(signed.clone()).await.unwrap();
@@ -3561,10 +3533,7 @@ fn stored_value(signed: &SignedMessage) -> Vec<u8> {
 /// same `msg_id` and bytes.
 #[tokio::test]
 async fn test_queue_stored_restored_app_delivers_a_kept_batchs_message_once() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     shop.invite(&p.alice.identity().public()).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
     let target = RecordTarget::new(items(), &signed.hash());
@@ -3723,10 +3692,7 @@ async fn test_queue_stored_refuses_a_message_this_app_didnt_sign() {
 /// queued twice, and goes once.
 #[tokio::test]
 async fn test_queue_stored_leaves_a_message_the_outbox_holds_or_sent() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     // Queued: the recipient doesn't admit the sender yet.
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -3763,10 +3729,7 @@ async fn test_queue_stored_leaves_a_message_the_outbox_holds_or_sent() {
 /// unsent, and the protocol told.
 #[tokio::test]
 async fn test_queue_stored_past_the_replay_window_is_refused_and_queues_nothing() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "old")).unwrap();
@@ -3825,10 +3788,7 @@ async fn test_queue_stored_given_up_once_is_refused_after() {
     // Queued within its window to a recipient that doesn't admit the sender, so it stays
     // queued until the deadline: given up once, the protocol told once; every later call is
     // refused, queues nothing and tells nothing.
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let _shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, _shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let signed = wallet.sign_message(Pair::note(&p.bob, "old")).unwrap();
     p.clock.advance_ms(25 * DAY_MS);
@@ -3874,10 +3834,7 @@ async fn test_queue_stored_given_up_once_is_refused_after() {
 async fn test_queue_stored_resend_past_the_deadline_is_given_up() {
     // The copy is accepted at day 25. Ten days later a re-send asked of it is past the
     // message's replay deadline: given up with `resend: true`, nothing delivered again.
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -3915,10 +3872,7 @@ async fn test_queue_stored_resend_past_the_deadline_is_given_up() {
 async fn test_queue_stored_after_the_sent_copy_is_forgotten_is_refused() {
     // The copy is accepted, and forgotten from the sent messages 30 days later: by then it
     // is past the replay deadline, so a later call is refused and tells nothing.
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -4010,10 +3964,7 @@ async fn test_queue_stored_narrowed_opaque_members_still_deliver() {
 
 #[tokio::test]
 async fn test_queue_stored_copy_notifies_and_adds_the_reply_grant() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -4162,10 +4113,7 @@ async fn test_queue_stored_given_up_then_its_kept_batch_settles_queues_nothing()
 /// by the network, is given up 30 days after it, not delivered at 40.
 #[tokio::test]
 async fn test_resend_past_30_days_from_first_acceptance_is_given_up() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let (msg_id, delivery) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
@@ -4197,10 +4145,7 @@ async fn test_resend_past_30_days_from_first_acceptance_is_given_up() {
 /// it isn't queued again (Dispatch spec 11).
 #[tokio::test]
 async fn test_queue_again_past_30_days_from_first_acceptance_is_given_up() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let (msg_id, delivery) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
@@ -4219,10 +4164,7 @@ async fn test_queue_again_past_30_days_from_first_acceptance_is_given_up() {
 
 #[tokio::test]
 async fn test_queue_stored_give_up_mark_is_pruned_after_its_month() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let _shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, _shop) = wallet_and_shop().await;
     let signed = wallet.sign_message(Pair::note(&p.bob, "old")).unwrap();
     p.clock.advance_ms(25 * DAY_MS);
     wallet.queue_stored(signed.plaintext()).await.unwrap();
@@ -4386,10 +4328,7 @@ async fn test_signed_message_crash_at_each_commit_point_sends_and_writes_once() 
 
 #[tokio::test]
 async fn test_identity_of_takes_the_dispatch_copy_when_higher() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let _shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, _shop) = wallet_and_shop().await;
     // The Dispatch holds a version the Homeserver doesn't publish yet.
     let mut body = p.bob.body();
     body.version += 1;
@@ -4414,10 +4353,7 @@ async fn test_identity_of_takes_the_dispatch_copy_when_higher() {
 
 #[tokio::test]
 async fn test_identity_of_without_the_dispatch_stands_on_the_homeserver() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let _shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, _shop) = wallet_and_shop().await;
     p.router.remove(BOB_ORIGIN);
     let bob = p.bob.identity().public();
     let found = wallet.identity_of(&bob, true).await.unwrap();
@@ -4433,10 +4369,7 @@ async fn test_identity_of_without_the_dispatch_stands_on_the_homeserver() {
 
 #[tokio::test]
 async fn test_identity_of_refuses_an_equivocating_counterparty() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let _shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, _shop) = wallet_and_shop().await;
     // Another body at the version the Homeserver publishes.
     let mut body = p.bob.body();
     body.apps.clear();
@@ -4936,10 +4869,7 @@ async fn test_lists_too_large_refresh_is_tried_again_after_a_restore() {
 
 #[tokio::test]
 async fn test_sender_disposition_sees_an_undeny_earlier_in_the_same_read() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let mut kiosk = p.join(&p.bob, "kiosk", &protocol).await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -5040,10 +4970,7 @@ async fn test_scripted_feed_visibility_by_kind_and_currency() {
     use pubky_dispatch_core::records::{
         AppRecord, AppRecordBody, ListedApp, RenewedCert, seal_bundle_parts,
     };
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let dispatch = Arc::clone(p.bob.dispatch());
     let bob = p.bob.identity().clone();
     let register = |name: &str, scopes: &[&str], permissions: &[Permission]| {
@@ -5472,10 +5399,7 @@ async fn test_backup_outbox_restore_never_delivers_a_message_withdrawn_since() {
 /// so the deadline is the one the restore gives it.
 #[tokio::test]
 async fn test_backup_outbox_restore_held_message_is_given_up_at_its_deadline() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
     assert_eq!(
         wallet
@@ -5639,10 +5563,7 @@ async fn test_outbox_crash_after_the_acceptance_leaves_nothing_queued() {
 /// "unknown", and here the recipient's Dispatch does hold it.
 #[tokio::test]
 async fn test_withdraw_message_after_a_lost_answer_is_unknown() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     p.bob.dispatch().fail_next(Fault::LoseAnswer {
@@ -5663,10 +5584,7 @@ async fn test_withdraw_message_after_a_lost_answer_is_unknown() {
 /// message is given up as unknown and is not sent a second time.
 #[tokio::test]
 async fn test_outbox_first_send_lost_answer_gives_up_as_unknown_past_replay_deadline() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     p.bob.dispatch().fail_next(Fault::LoseAnswer {
@@ -5719,15 +5637,7 @@ async fn test_outbox_first_send_lost_answer_gives_up_as_unknown_past_replay_dead
 async fn test_outbox_first_send_retry_reopen_and_restore_keep_replay_deadline() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let store = Arc::new(MemoryStore::new());
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::clone(&store) as Arc<dyn StateStore>,
-        )
-        .await;
+    let (store, mut wallet) = p.wallet_with_store(&protocol).await;
     let mut shop = p.join(&p.bob, "shop", &protocol).await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -5820,10 +5730,7 @@ async fn test_outbox_first_send_retry_reopen_and_restore_keep_replay_deadline() 
 /// hold found later keeps both: the message may have arrived, and withdrawn it is told so.
 #[tokio::test]
 async fn test_outbox_first_send_commits_its_replay_deadline_before_transport() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -5882,10 +5789,7 @@ fn remove_app(p: &Pair, app: &App) {
 /// recipient has then, so none it removed meanwhile gets one.
 #[tokio::test]
 async fn test_outbox_envelope_kept_unsent_is_sealed_again() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let phone = p.join(&p.bob, "phone", &protocol).await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -5926,10 +5830,7 @@ async fn test_outbox_envelope_kept_unsent_is_sealed_again() {
 /// retry's acceptance time.
 #[tokio::test]
 async fn test_outbox_first_send_lost_answer_accepted_on_retry_keeps_replay_deadline() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     p.bob.dispatch().fail_next(Fault::LoseAnswer {
@@ -5979,10 +5880,7 @@ async fn test_outbox_first_send_lost_answer_accepted_on_retry_keeps_replay_deadl
 /// inside 30 days from acceptance goes even past the pre-send clock-tolerance margin.
 #[tokio::test]
 async fn test_send_clean_first_acceptance_clears_replay_deadline() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -6014,15 +5912,7 @@ async fn test_send_clean_first_acceptance_clears_replay_deadline() {
 async fn test_send_first_attempt_succeeds_without_fresh_service_time() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let store = Arc::new(MemoryStore::new());
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::clone(&store) as Arc<dyn StateStore>,
-        )
-        .await;
+    let (store, mut wallet) = p.wallet_with_store(&protocol).await;
     let mut shop = p.join(&p.bob, "shop", &protocol).await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
@@ -6081,10 +5971,7 @@ async fn test_send_first_attempt_succeeds_without_fresh_service_time() {
 /// gets the full window anchored at its first possible send, not its creation time.
 #[tokio::test]
 async fn test_send_held_before_first_attempt_gets_full_replay_window_from_first_send() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "held")).unwrap();
@@ -6207,15 +6094,7 @@ async fn test_outbox_first_send_preserves_existing_restored_replay_deadline() {
 async fn test_outbox_validation_refuses_attempted_item_without_replay_deadline() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let store = Arc::new(MemoryStore::new());
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::clone(&store) as Arc<dyn StateStore>,
-        )
-        .await;
+    let (store, mut wallet) = p.wallet_with_store(&protocol).await;
     let mut shop = p.join(&p.bob, "shop", &protocol).await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
@@ -6321,10 +6200,7 @@ async fn test_outbox_validation_refuses_attempted_item_without_replay_deadline()
 /// waits with `last_error` recorded even when the recipient's Dispatch is reachable.
 #[tokio::test]
 async fn test_outbox_first_send_retry_waits_when_own_dispatch_is_unreachable() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     // First send commits `envelope_sent` and its replay deadline, then fails at bob's inbox.
@@ -6386,10 +6262,7 @@ async fn test_outbox_first_send_retry_waits_when_own_dispatch_is_unreachable() {
 /// unknown without another append.
 #[tokio::test]
 async fn test_outbox_first_send_403_on_append_gives_up_at_replay_deadline() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     // Directory read succeeds, the envelope commits with its replay deadline, and the
@@ -6465,10 +6338,7 @@ async fn test_outbox_first_send_403_on_append_gives_up_at_replay_deadline() {
 /// re-sends run for 30 days from that acceptance.
 #[tokio::test]
 async fn test_send_first_try_stale_key_reseal_clears_replay_deadline() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -6509,10 +6379,7 @@ async fn test_send_first_try_stale_key_reseal_clears_replay_deadline() {
 /// any try, is still told undelivered.
 #[tokio::test]
 async fn test_backup_outbox_give_up_without_a_known_acceptance_is_unknown() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let _shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, _shop) = wallet_and_shop().await;
     let mut ids = Vec::new();
     for text in ["carried", "gone"] {
         let signed = wallet.sign_message(Pair::note(&p.bob, text)).unwrap();
@@ -7033,10 +6900,7 @@ async fn test_backup_outbox_resend_after_its_deadline_is_given_up() {
 /// A re-send queued from `sent/` and given up past the window is told as a re-send.
 #[tokio::test]
 async fn test_backup_outbox_resend_given_up_says_resend() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     shop.invite(&p.alice.identity().public()).await.unwrap();
     let (msg_id, delivery) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
     assert!(
@@ -7064,10 +6928,7 @@ async fn test_backup_outbox_resend_given_up_says_resend() {
 /// acknowledged that carries it, for the restore to tell again.
 #[tokio::test]
 async fn test_backup_outbox_carries_failed_messages() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     shop.invite(&p.alice.identity().public()).await.unwrap();
     p.bob.dispatch().fail_next(Fault::Error {
         path: "/inbox".into(),
@@ -7102,10 +6963,7 @@ async fn test_backup_outbox_restore_in_place_keeps_a_give_up_told_since() {
     let backup = wallet.backup().await.unwrap();
     assert!(wallet.withdraw_message("sample", &msg_id).await.unwrap());
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     assert_eq!(restored.delivery(&msg_id).await.unwrap(), None);
     let pending = crate::app::tests::pending_events(&mut restored)
         .await
@@ -7130,10 +6988,7 @@ async fn test_backup_outbox_restore_in_place_keeps_a_refused_record_told_unknown
     assert!(matches!(delivery, Delivery::Failed { .. }), "{delivery:?}");
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     assert!(matches!(
         restored.delivery(&msg_id).await.unwrap(),
         Some(Delivery::Failed { .. })
@@ -7203,15 +7058,7 @@ async fn wallet_with_queued_notes(
     protocol: &Arc<ApiProtocol>,
     count: usize,
 ) -> (App, Arc<MemoryStore>, AppBackup, Vec<String>) {
-    let store = Arc::new(MemoryStore::new());
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::clone(&store) as Arc<dyn StateStore>,
-        )
-        .await;
+    let (store, mut wallet) = p.wallet_with_store(protocol).await;
     let backup = wallet.backup().await.unwrap();
     let text = "x".repeat(40_000);
     let mut queued = Vec::new();
@@ -7235,10 +7082,7 @@ async fn test_backup_outbox_restore_in_place_holds_a_full_outbox() {
         "more than a backup carries"
     );
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     let events = restored.take_events();
     let mut expected = queued.clone();
     expected.sort();
@@ -7258,10 +7102,7 @@ async fn test_backup_outbox_restore_in_place_holds_an_outbox_larger_than_one_com
     let protocol = ApiProtocol::new(Mode::Plain);
     let (wallet, store, backup, queued) = wallet_with_queued_notes(&p, &protocol, 700).await;
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     let events = restored.take_events();
     let mut expected = queued.clone();
     expected.sort();
@@ -7510,10 +7351,7 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
 
 #[tokio::test]
 async fn test_backup_clock_resend_waits_without_a_fresh_time() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let (msg_id, delivery) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
@@ -7587,10 +7425,7 @@ async fn test_scripted_invite_codes_spent_or_expired_go_at_the_minutes_sweep() {
     // As at the service (Dispatch wire 9.1): once a minute of the Dispatch's clock, at a
     // request, the codes that expired or ran out go; a live one stays, and a spent one
     // stays until the next sweep.
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let spent = shop.register_invite_code(START + DAY_MS, 1).await.unwrap();
     let expiring = shop
         .register_invite_code(START + 10 * MINUTE, 1)
@@ -7639,10 +7474,7 @@ async fn test_scripted_invite_codes_sweep_with_the_clock_behind_its_mark() {
 
 #[tokio::test]
 async fn test_hold_queued_holds_a_message_until_released() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -7668,10 +7500,7 @@ async fn test_hold_queued_holds_a_message_until_released() {
 /// the message is in the outbox, held, while the batch's other operation is applied.
 #[tokio::test]
 async fn test_hold_queued_holds_what_a_kept_batch_queues() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -7711,10 +7540,7 @@ async fn test_hold_queued_holds_what_a_kept_batch_queues() {
 /// would queue, each told once; none is delivered or queued again.
 #[tokio::test]
 async fn test_withdraw_queued_gives_up_queued_and_kept_batch_messages() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     wallet.hold_queued(&bob).await.unwrap();
@@ -7808,10 +7634,7 @@ async fn test_hold_queued_survives_a_restore() {
         .unwrap();
     first.hold_queued(&bob).await.unwrap();
     drop(first);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let in_place = App::restore(env, protocol.clone(), config(), &before)
-        .await
-        .unwrap();
+    let in_place = p.restore_on(&store, &protocol, &before).await.unwrap();
     assert_eq!(in_place.held_counterparties().await.unwrap(), vec![bob]);
 }
 
@@ -7819,10 +7642,7 @@ async fn test_hold_queued_survives_a_restore() {
 /// held.
 #[tokio::test]
 async fn test_hold_queued_copy_past_its_deadline_is_given_up_once() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -7845,10 +7665,7 @@ async fn test_hold_queued_copy_past_its_deadline_is_given_up_once() {
 /// goes once.
 #[tokio::test]
 async fn test_hold_queued_holds_a_resend_until_released() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -7877,10 +7694,7 @@ async fn test_hold_queued_holds_a_resend_until_released() {
 /// delivery.
 #[tokio::test]
 async fn test_hold_queued_counts_no_try_and_writes_no_reply_grant() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -7919,10 +7733,7 @@ async fn test_hold_queued_counts_no_try_and_writes_no_reply_grant() {
 /// held.
 #[tokio::test]
 async fn test_hold_queued_holds_what_a_kept_batch_queues_when_a_write_settles_it() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -7989,10 +7800,7 @@ async fn test_hold_queued_set_after_a_backup_isnt_carried_to_another_store() {
 /// counterparty's provider loss (`resend_since`).
 #[tokio::test]
 async fn test_withdraw_queued_resend_isnt_queued_again_after_a_provider_loss() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
@@ -8070,10 +7878,7 @@ async fn test_hold_queued_refuses_the_own_identity() {
 /// goes once released.
 #[tokio::test]
 async fn test_hold_message_holds_one_message_while_another_to_the_counterparty_goes() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let held = wallet.sign_message(Pair::note(&p.bob, "held")).unwrap();
@@ -8114,10 +7919,7 @@ async fn test_hold_message_holds_one_message_while_another_to_the_counterparty_g
 /// one never queued here.
 #[tokio::test]
 async fn test_hold_message_of_a_message_not_owed_holds_nothing() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let (delivered, delivery) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
@@ -8147,10 +7949,7 @@ async fn test_hold_message_of_a_message_not_owed_holds_nothing() {
 /// by itself, it waits until its own release, whatever holds its counterparty.
 #[tokio::test]
 async fn test_hold_message_holds_a_resend_until_released() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -8201,10 +8000,7 @@ async fn test_hold_message_holds_a_resend_until_released() {
 /// other operation is applied.
 #[tokio::test]
 async fn test_hold_message_holds_what_a_kept_batch_queues() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -8255,10 +8051,7 @@ async fn test_hold_message_holds_what_a_kept_batch_queues() {
 /// and its hold ends with the give-up.
 #[tokio::test]
 async fn test_hold_message_past_its_deadline_is_given_up_and_the_hold_ends() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "old")).unwrap();
@@ -8356,10 +8149,7 @@ async fn test_hold_message_survives_a_restore() {
     );
     assert!(first.hold_message("sample", signed.msg_id()).await.unwrap());
     drop(first);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut in_place = App::restore(env, protocol.clone(), config(), &before)
-        .await
-        .unwrap();
+    let mut in_place = p.restore_on(&store, &protocol, &before).await.unwrap();
     assert_eq!(
         in_place.held_messages("sample").await.unwrap(),
         vec![signed.msg_id().to_owned()]
@@ -8404,10 +8194,7 @@ async fn test_hold_message_backup_naming_a_message_outside_its_outbox_is_refused
 /// across both, and `withdraw_message` clears both (Dispatch spec 11, 12.4).
 #[tokio::test]
 async fn test_restore_hold_is_separate_from_host_hold() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let bob = p.bob.identity().public();
     let host_only = wallet.queue(Pair::note(&p.bob, "host only")).await.unwrap();
@@ -8717,10 +8504,7 @@ async fn test_hold_message_of_a_kept_batch_message_holds_its_copy_queued_again()
 }
 
 async fn kept_batch_message_queued_again(signed_again: bool) {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -8762,10 +8546,7 @@ async fn kept_batch_message_queued_again(signed_again: bool) {
 /// queued: rebuilt with the same signed message, the batch puts it in the outbox unheld.
 #[tokio::test]
 async fn test_hold_message_of_a_dropped_kept_batch_ends_with_it() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -8804,10 +8585,7 @@ async fn test_hold_message_of_a_dropped_kept_batch_ends_with_it() {
 /// the outbox's delivery goes on, held.
 #[tokio::test]
 async fn test_hold_message_outlives_a_dropped_kept_batch_while_the_outbox_holds_it() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -8846,10 +8624,7 @@ async fn test_backup_outbox_restore_in_place_holds_a_message_queued_since() {
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
     let msg_id = wallet.queue_signed(signed).await.unwrap();
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut wallet = App::restore(env, protocol.clone(), config(), &before)
-        .await
-        .unwrap();
+    let mut wallet = p.restore_on(&store, &protocol, &before).await.unwrap();
     assert!(matches!(
         wallet.delivery(&msg_id).await.unwrap(),
         Some(Delivery::Queued { .. })
@@ -8862,10 +8637,7 @@ async fn test_backup_outbox_restore_in_place_holds_a_message_queued_since() {
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0, "held");
     // A second restore finds it held by the store: it stays held, and nothing new is told.
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut wallet = App::restore(env, protocol.clone(), config(), &before)
-        .await
-        .unwrap();
+    let mut wallet = p.restore_on(&store, &protocol, &before).await.unwrap();
     let pending = crate::app::tests::pending_events(&mut wallet)
         .await
         .unwrap();
@@ -8902,10 +8674,7 @@ async fn test_backup_outbox_restore_in_place_keeps_an_acknowledged_give_up() {
         .await
         .unwrap();
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     assert_eq!(restored.delivery(&msg_id).await.unwrap(), None);
     let pending = crate::app::tests::pending_events(&mut restored)
         .await
@@ -8920,10 +8689,7 @@ async fn test_backup_outbox_restore_in_place_keeps_an_acknowledged_give_up() {
     );
     // The store's mark of the give-up outlives the restore: a second one finds it too.
     drop(restored);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut again = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut again = p.restore_on(&store, &protocol, &backup).await.unwrap();
     assert_eq!(again.delivery(&msg_id).await.unwrap(), None);
     let pending = crate::app::tests::pending_events(&mut again).await.unwrap();
     assert!(held_at_restore(&pending).is_empty());
@@ -8958,10 +8724,7 @@ async fn test_backup_outbox_restore_in_place_keeps_a_refusal_over_an_older_owed_
     let newer = other.backup().await.unwrap();
     drop(other);
     let newer = AppBackup::from_bytes(&newer.to_bytes().unwrap()).unwrap();
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &newer)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &newer).await.unwrap();
     assert!(matches!(
         restored.delivery(&msg_id).await.unwrap(),
         Some(Delivery::Failed { .. })
@@ -9004,10 +8767,7 @@ async fn test_backup_outbox_restore_in_place_leaves_a_record_it_cant_take() {
     tx.put_raw("out/unreadable", b"{".to_vec()).unwrap();
     wallet.commit(tx).await.unwrap();
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     let events = restored.take_events();
     assert_eq!(held_at_restore(&events), vec![vec![good.clone()]]);
     assert_eq!(
@@ -9027,10 +8787,7 @@ async fn test_backup_outbox_restore_in_place_leaves_a_record_it_cant_take() {
         .unwrap();
     assert!(marked.is_some());
     drop(restored);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let again = App::restore(env, protocol.clone(), config(), &carrying)
-        .await
-        .unwrap();
+    let again = p.restore_on(&store, &protocol, &carrying).await.unwrap();
     assert_eq!(
         again.restore_held_messages("sample").await.unwrap(),
         vec![good]
@@ -9064,10 +8821,7 @@ async fn test_backup_outbox_restore_in_place_holds_a_resend_queued_since() {
     let backup = wallet.backup().await.unwrap();
     resend_left_owed(&p, &mut wallet, &msg_id).await;
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     assert_eq!(
         held_at_restore(&restored.take_events()),
         vec![vec![msg_id.clone()]]
@@ -9109,10 +8863,7 @@ async fn test_backup_outbox_restore_in_place_keeps_a_resend_of_a_message_accepte
     assert_eq!(report.done, vec![msg_id.clone()]);
     resend_left_owed(&p, &mut wallet, &msg_id).await;
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     assert!(held_at_restore(&restored.take_events()).is_empty());
     let listed = restored.queued_messages("sample").await.unwrap();
     assert_eq!(listed.len(), 1);
@@ -9154,8 +8905,8 @@ async fn test_backup_outbox_restore_in_place_twice_leaves_an_accepted_message() 
         let alice = p.alice.identity().public();
         let bob = p.bob.identity().public();
         for which in order {
-            let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-            let mut restored = App::restore(env, protocol.clone(), config(), backups[which])
+            let mut restored = p
+                .restore_on(&store, &protocol, backups[which])
                 .await
                 .unwrap();
             assert!(restored.outbox_record(&msg_id).await.is_none(), "{order:?}");
@@ -9185,15 +8936,7 @@ async fn test_backup_outbox_restore_in_place_twice_leaves_an_accepted_message() 
 async fn test_backup_outbox_restore_in_place_keeps_the_earliest_deadline_of_both_copies() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let store = Arc::new(MemoryStore::new());
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::clone(&store) as Arc<dyn StateStore>,
-        )
-        .await;
+    let (store, mut wallet) = p.wallet_with_store(&protocol).await;
     let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
     let first = wallet.backup().await.unwrap();
     drop(wallet);
@@ -9208,10 +8951,7 @@ async fn test_backup_outbox_restore_in_place_keeps_the_earliest_deadline_of_both
     let second = other.backup().await.unwrap();
     drop(other);
     let second = AppBackup::from_bytes(&second.to_bytes().unwrap()).unwrap();
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let restored = App::restore(env, protocol.clone(), config(), &second)
-        .await
-        .unwrap();
+    let restored = p.restore_on(&store, &protocol, &second).await.unwrap();
     assert_eq!(
         restored
             .outbox_record(&msg_id)
@@ -9236,10 +8976,7 @@ async fn test_backup_outbox_restore_hold_survives_a_crash_and_a_second_restore()
     drop(wallet);
     shop.invite(&p.alice.identity().public()).await.unwrap();
     let store = Arc::new(MemoryStore::new());
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     let id = restored.app_id();
     drop(restored);
     let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
@@ -9256,10 +8993,7 @@ async fn test_backup_outbox_restore_hold_survives_a_crash_and_a_second_restore()
     );
     assert!(loaded.held_messages("sample").await.unwrap().is_empty());
     drop(loaded);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut again = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut again = p.restore_on(&store, &protocol, &backup).await.unwrap();
     assert_eq!(
         again.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]
@@ -9291,19 +9025,13 @@ async fn test_backup_outbox_restore_in_place_ends_a_delivery_its_backup_gave_up(
     drop(wallet);
     // A store that still owes the delivery: the earlier backup, restored onto it.
     let store = Arc::new(MemoryStore::new());
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let earlier = App::restore(env, protocol.clone(), config(), &owed)
-        .await
-        .unwrap();
+    let earlier = p.restore_on(&store, &protocol, &owed).await.unwrap();
     assert_eq!(
         earlier.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]
     );
     drop(earlier);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &given_up)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &given_up).await.unwrap();
     assert_eq!(restored.delivery(&msg_id).await.unwrap(), None);
     assert!(
         restored
@@ -9342,10 +9070,7 @@ async fn test_backup_outbox_restore_in_place_keeps_a_message_its_backup_left_out
         .collect();
     assert!(!left_out.is_empty() && left_out.len() < queued.len());
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     let events = restored.take_events();
     for msg_id in &left_out {
         assert!(matches!(
@@ -9521,10 +9246,7 @@ async fn test_release_message_withheld_survives_a_reload_and_a_restore_in_place(
     drop(loaded);
     // Both the store and the backup owe the delivery: the store's record goes on, under
     // the restore hold the backup carries.
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut again = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut again = p.restore_on(&store, &protocol, &backup).await.unwrap();
     assert_eq!(
         again.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]
@@ -9544,10 +9266,7 @@ async fn test_release_message_withheld_survives_a_reload_and_a_restore_in_place(
 /// it.
 #[tokio::test]
 async fn test_release_message_withheld_leaves_an_existing_reply_grant() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
     shop.invite(&alice).await.unwrap();
     wallet.invite(&bob).await.unwrap();
@@ -9584,10 +9303,7 @@ async fn test_release_message_withheld_leaves_an_existing_reply_grant() {
 /// settles.
 #[tokio::test]
 async fn test_release_message_withheld_holds_for_a_kept_batchs_copy() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -9614,10 +9330,7 @@ async fn test_release_message_withheld_holds_for_a_kept_batchs_copy() {
 #[tokio::test]
 async fn test_release_message_withheld_holds_for_a_copy_queued_before_the_batch_settles() {
     for signed_again in [false, true] {
-        let p = Pair::new();
-        let protocol = ApiProtocol::new(Mode::Plain);
-        let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-        let mut shop = p.join(&p.bob, "shop", &protocol).await;
+        let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
         let (alice, bob) = (p.alice.identity().public(), p.bob.identity().public());
         shop.invite(&alice).await.unwrap();
         let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -9676,10 +9389,7 @@ async fn test_backup_outbox_restore_of_a_newer_backup_keeps_the_stores_earlier_d
     let protocol = ApiProtocol::new(Mode::Plain);
     let (older, newer, msg_id) = backups_before_and_after_a_resend(&p, &protocol).await;
     let store = Arc::new(MemoryStore::new());
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let first = App::restore(env, protocol.clone(), config(), &older)
-        .await
-        .unwrap();
+    let first = p.restore_on(&store, &protocol, &older).await.unwrap();
     let until = first
         .outbox_record(&msg_id)
         .await
@@ -9687,10 +9397,7 @@ async fn test_backup_outbox_restore_of_a_newer_backup_keeps_the_stores_earlier_d
         .replay_until_ms()
         .unwrap();
     drop(first);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let restored = App::restore(env, protocol.clone(), config(), &newer)
-        .await
-        .unwrap();
+    let restored = p.restore_on(&store, &protocol, &newer).await.unwrap();
     let listed = restored.queued_messages("sample").await.unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(
@@ -9733,10 +9440,7 @@ async fn test_backup_outbox_restore_of_a_newer_backup_holds_a_resend_the_store_n
     let alice = p.alice.identity().public();
     // A store that delivered the message and owes nothing more of it.
     let store = Arc::new(MemoryStore::new());
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut first = App::restore(env, protocol.clone(), config(), &older)
-        .await
-        .unwrap();
+    let mut first = p.restore_on(&store, &protocol, &older).await.unwrap();
     release_held(&mut first, "sample").await;
     first.flush_outbox().await.unwrap();
     assert!(matches!(
@@ -9746,10 +9450,7 @@ async fn test_backup_outbox_restore_of_a_newer_backup_holds_a_resend_the_store_n
     assert!(first.queued_messages("sample").await.unwrap().is_empty());
     drop(first);
     let delivered = p.bob.dispatch().entries_from(&alice);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &newer)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &newer).await.unwrap();
     let listed = restored.queued_messages("sample").await.unwrap();
     assert_eq!(listed.len(), 1, "the re-send isn't lost");
     assert_eq!(
@@ -9798,17 +9499,11 @@ async fn test_backup_outbox_restore_in_place_never_undoes_a_give_up_over_a_resen
     let both = AppBackup::from_bytes(&serde_json::to_vec(&both).unwrap()).unwrap();
     // A store that owes the first delivery, released by its protocol.
     let store = Arc::new(MemoryStore::new());
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut first = App::restore(env, protocol.clone(), config(), &older)
-        .await
-        .unwrap();
+    let mut first = p.restore_on(&store, &protocol, &older).await.unwrap();
     release_held(&mut first, "sample").await;
     drop(first);
     let delivered = p.bob.dispatch().entries_from(&alice);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &both)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &both).await.unwrap();
     assert!(restored.queued_messages("sample").await.unwrap().is_empty());
     assert!(restored.held_messages("sample").await.unwrap().is_empty());
     assert!(restored.outbox_record(&msg_id).await.is_none());
@@ -9840,10 +9535,7 @@ async fn test_backup_outbox_restore_in_place_keeps_the_sent_copy_of_a_message_ac
     let accepted = wallet.delivery(&msg_id).await.unwrap();
     assert!(matches!(accepted, Some(Delivery::Accepted { .. })));
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     assert_eq!(restored.delivery(&msg_id).await.unwrap(), accepted);
     let sent = restored.sent_to(&bob, 0, u64::MAX).await.unwrap();
     assert_eq!(sent.len(), 1);
@@ -9882,10 +9574,7 @@ async fn test_backup_outbox_restore_in_place_keeps_an_acknowledged_give_up_of_a_
     drop(wallet);
     let alice = p.alice.identity().public();
     let delivered = p.bob.dispatch().entries_from(&alice);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     assert!(restored.queued_messages("sample").await.unwrap().is_empty());
     assert!(restored.held_messages("sample").await.unwrap().is_empty());
     let pending = crate::app::tests::pending_events(&mut restored)
@@ -9912,10 +9601,7 @@ async fn test_backup_outbox_restore_in_place_clears_marks_that_dont_read() {
     tx.put_raw("outgone/untimed", b"\"soon\"".to_vec()).unwrap();
     wallet.commit(tx).await.unwrap();
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     let reader = restored.reader();
     assert!(reader.scan_raw("sent/").await.unwrap().is_empty());
     assert!(reader.scan_raw("sentt/").await.unwrap().is_empty());
@@ -9952,10 +9638,7 @@ async fn test_backup_outbox_restore_onto_another_store_wipes_its_delivery_state(
     }
     store.commit(left).unwrap();
     drop(wallet);
-    let env = p.env(&p.alice, Arc::clone(&store) as Arc<dyn StateStore>);
-    let restored = App::restore(env, protocol.clone(), config(), &backup)
-        .await
-        .unwrap();
+    let restored = p.restore_on(&store, &protocol, &backup).await.unwrap();
     let reader = restored.reader();
     let outbox = reader.scan_raw("out/").await.unwrap();
     assert_eq!(outbox.len(), 1);
@@ -10051,10 +9734,7 @@ async fn test_hold_message_of_an_unregistered_protocol_is_refused() {
 /// to the same counterparty still goes; its hold ends with it.
 #[tokio::test]
 async fn test_withdraw_message_gives_up_one_message() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     let gone = wallet.sign_message(Pair::note(&p.bob, "gone")).unwrap();
     wallet.queue_signed(gone.clone()).await.unwrap();
@@ -10099,10 +9779,7 @@ async fn test_withdraw_message_gives_up_one_message() {
 /// operation is applied and the message isn't queued.
 #[tokio::test]
 async fn test_withdraw_message_gives_up_a_kept_batch_message() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -10153,10 +9830,7 @@ async fn test_withdraw_message_gives_up_a_kept_batch_message() {
 #[tokio::test]
 async fn test_withdraw_unsent_message_gives_up_one_that_never_left() {
     for case in ["held", "unreachable", "kept batch"] {
-        let p = Pair::new();
-        let protocol = ApiProtocol::new(Mode::Plain);
-        let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-        let mut shop = p.join(&p.bob, "shop", &protocol).await;
+        let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
         let alice = p.alice.identity().public();
         shop.invite(&alice).await.unwrap();
         let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
@@ -10218,10 +9892,7 @@ async fn test_withdraw_unsent_message_gives_up_one_that_never_left() {
 #[tokio::test]
 async fn test_withdraw_unsent_message_leaves_one_that_may_have_left() {
     for case in ["no answer", "resend", "restored"] {
-        let p = Pair::new();
-        let protocol = ApiProtocol::new(Mode::Plain);
-        let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-        let mut shop = p.join(&p.bob, "shop", &protocol).await;
+        let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
         shop.invite(&p.alice.identity().public()).await.unwrap();
         let msg_id = match case {
             "no answer" => {
@@ -10263,10 +9934,7 @@ async fn test_withdraw_unsent_message_leaves_one_that_may_have_left() {
 /// Withdrawing a message the app owes no delivery of changes nothing.
 #[tokio::test]
 async fn test_withdraw_message_of_a_delivered_message_changes_nothing() {
-    let p = Pair::new();
-    let protocol = ApiProtocol::new(Mode::Plain);
-    let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
-    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    let (p, _protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let (msg_id, _) = wallet.send(Pair::note(&p.bob, "hello")).await.unwrap();
@@ -10294,15 +9962,7 @@ async fn test_withdraw_message_of_a_delivered_message_changes_nothing() {
 async fn test_raise_rollback_stops_the_app_and_is_kept() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let store = Arc::new(MemoryStore::new());
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::clone(&store) as Arc<dyn StateStore>,
-        )
-        .await;
+    let (store, mut wallet) = p.wallet_with_store(&protocol).await;
     wallet.take_events();
     let long = "x".repeat(300);
     let alarm = wallet.raise_rollback("sample", long).await.unwrap();

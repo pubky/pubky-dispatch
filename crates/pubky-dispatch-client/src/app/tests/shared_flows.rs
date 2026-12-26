@@ -2,6 +2,7 @@
 //! Dispatch as the counterparty's, and a neutral protocol with one collection.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
 
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, ClaimView, RECONCILIATION_MS};
@@ -106,6 +107,17 @@ pub(crate) fn items() -> Collection {
 
 pub(crate) fn value(ids: &[&str]) -> Vec<u8> {
     json!({ "items": ids }).to_string().into_bytes()
+}
+
+async fn put_items(app: &mut App, target: &RecordTarget, ids: &[&str]) {
+    app.put_record(target, &value(ids), vec![])
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "app {:?} putting {ids:?} at {target:?}: {error:?}",
+                app.app_id()
+            )
+        });
 }
 
 pub(crate) fn ids(bytes: Option<&[u8]>) -> Vec<String> {
@@ -302,19 +314,13 @@ impl Protocol for ItemsProtocol {
     }
 
     fn mark_ends_at_delete(&self, collection: &str) -> bool {
-        collection == items().name
-            && self
-                .end_mark_at_delete
-                .load(std::sync::atomic::Ordering::SeqCst)
+        collection == items().name && self.end_mark_at_delete.load(SeqCst)
     }
 
     fn history_of(&self, collection: &str, policy: &Policy) -> Option<crate::app::History> {
         let sub_scope = pubky_dispatch_core::scopes::split(&policy.read_scope).and_then(|s| s.1);
         if matches!(collection, "sample.history" | "sample.closed")
-            || (sub_scope.is_none()
-                && self
-                    .only_sub_histories
-                    .load(std::sync::atomic::Ordering::SeqCst))
+            || (sub_scope.is_none() && self.only_sub_histories.load(SeqCst))
         {
             return None;
         }
@@ -333,20 +339,17 @@ impl Protocol for ItemsProtocol {
             .unwrap_or_else(|| own(policy));
         let other = self.history_record.lock().unwrap().clone();
         let record = other.unwrap_or(record);
-        self.has_history
-            .load(std::sync::atomic::Ordering::SeqCst)
-            .then(|| crate::app::History {
-                record: RecordTarget::new(record, b""),
-                folder: sub_scope.map_or("/priv/sample/history/".into(), |sub| {
-                    format!("/priv/sample/history/{sub}/")
-                }),
-            })
+        self.has_history.load(SeqCst).then(|| crate::app::History {
+            record: RecordTarget::new(record, b""),
+            folder: sub_scope.map_or("/priv/sample/history/".into(), |sub| {
+                format!("/priv/sample/history/{sub}/")
+            }),
+        })
     }
 
     fn delete_forbidden(&self, collection: &str) -> bool {
         let _ = collection;
-        self.forbids_deletes
-            .load(std::sync::atomic::Ordering::SeqCst)
+        self.forbids_deletes.load(SeqCst)
     }
 
     fn record_lifetime_ended(
@@ -355,7 +358,6 @@ impl Protocol for ItemsProtocol {
         version: RecordVersion,
         cx: &crate::app::ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
-        use std::sync::atomic::Ordering::SeqCst;
         assert_eq!(record.collection.name, items().name);
         if self.observation_unavailable.load(SeqCst) {
             return Err(crate::app::StoreFailure::unavailable(
@@ -380,7 +382,6 @@ impl Protocol for ItemsProtocol {
         record: &crate::app::RecordMarkContext<'_>,
         cx: &crate::app::ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
-        use std::sync::atomic::Ordering::SeqCst;
         let key = kept_beside(&record.key);
         let Some(mut value) = cx.local_get(&key).unwrap() else {
             return Ok(Vec::new());
@@ -418,8 +419,7 @@ impl Protocol for ItemsProtocol {
         successor: &crate::app::RecordSuccessor<'_>,
         _: &crate::app::ReceiveContext<'_>,
     ) -> Result<crate::app::PutBackSuccessor, crate::app::StoreFailure> {
-        self.successor_calls
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.successor_calls.fetch_add(1, SeqCst);
         let current = ids(Some(successor.value));
         let covered = *self.pending_publication.lock().unwrap() != Some(deletion.version)
             && deletion
@@ -427,9 +427,7 @@ impl Protocol for ItemsProtocol {
                 .is_some_and(|v| ids(Some(v)).iter().all(|id| current.contains(id)));
         Ok(if covered {
             crate::app::PutBackSuccessor::Covered
-        } else if self
-            .publish_records
-            .load(std::sync::atomic::Ordering::SeqCst)
+        } else if self.publish_records.load(SeqCst)
             && let Some(prior) = deletion.exact_value
             && deletion.exact_version_authenticated
         {
@@ -453,7 +451,6 @@ impl Protocol for ItemsProtocol {
         deletion: &crate::app::RecordDeletion<'_>,
         cx: &crate::app::ReceiveContext<'_>,
     ) -> Result<Option<crate::app::PutBack>, crate::app::StoreFailure> {
-        use std::sync::atomic::Ordering::SeqCst;
         self.deletion_calls.fetch_add(1, SeqCst);
         *self.put_back_time.lock().unwrap() = deletion.base.written_at_ms;
         if self.publish_records.load(SeqCst)
@@ -523,15 +520,11 @@ impl Protocol for ItemsProtocol {
         restoring: &crate::app::RestoreContext<'_>,
     ) -> Result<Vec<LocalWrite>, String> {
         let mut writes = self.sample.restore_layer(layer, restoring)?;
-        if self.read_previous.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.read_previous.load(SeqCst) {
             for record in restoring.previous_records_of("sample.items") {
                 let record = record.map_err(|e| e.to_string())?;
-                self.previous_read_count
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if self
-                    .previous_must_be_empty
-                    .load(std::sync::atomic::Ordering::SeqCst)
-                {
+                self.previous_read_count.fetch_add(1, SeqCst);
+                if self.previous_must_be_empty.load(SeqCst) {
                     return Err("the destination unexpectedly supplied records".into());
                 }
                 writes.push(LocalWrite::Put {
@@ -542,7 +535,7 @@ impl Protocol for ItemsProtocol {
                 });
             }
         }
-        if self.keep_receipts.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.keep_receipts.load(SeqCst) {
             for (key, value) in restoring
                 .previous_local_scan(b"delete receipts")
                 .map_err(|e| e.to_string())?
@@ -563,13 +556,8 @@ impl Protocol for ItemsProtocol {
         let is_fixed = *self.fixed_where_held.lock().unwrap() == Some(base.held);
         self.bases.lock().unwrap().push(base);
         let Some(value) = value else {
-            return ((seen.is_some()
-                && self
-                    .deletes_regress
-                    .load(std::sync::atomic::Ordering::SeqCst))
-                || self
-                    .refuses_deletes
-                    .load(std::sync::atomic::Ordering::SeqCst))
+            return ((seen.is_some() && self.deletes_regress.load(SeqCst))
+                || self.refuses_deletes.load(SeqCst))
             .then(|| "sample: a record seen was deleted".to_owned());
         };
         let held = ids(Some(value));
@@ -651,6 +639,29 @@ impl Setup {
 
     async fn join(&self, name: &str) -> App {
         self.join_with(name, &ALL_PERMISSIONS).await
+    }
+
+    fn load(&self, app_id: [u8; 16]) -> impl Future<Output = Result<App, AppError>> {
+        App::load(self.env(), self.protocol.clone(), World::config(), app_id)
+    }
+
+    fn restore_in_place(
+        &self,
+        backup: &crate::app::AppBackup,
+    ) -> impl Future<Output = Result<App, AppError>> {
+        App::restore(self.env(), self.protocol.clone(), World::config(), backup)
+    }
+
+    fn restore_fresh(
+        &self,
+        backup: &crate::app::AppBackup,
+    ) -> impl Future<Output = Result<App, AppError>> {
+        App::restore(
+            self.env_on(Arc::new(MemoryStore::new())),
+            self.protocol.clone(),
+            World::config(),
+            backup,
+        )
     }
 
     fn note(&self, text: &str) -> OutgoingMessage {
@@ -1243,9 +1254,7 @@ async fn test_flush_outbox_tries_a_refused_message_once_after_each_load() {
     let app_id = app.app_id();
     drop(app);
     for _ in 0..2 {
-        let mut app = App::load(s.env(), s.protocol.clone(), World::config(), app_id)
-            .await
-            .unwrap();
+        let mut app = s.load(app_id).await.unwrap();
         assert!(flush_asks_bob(&s, &mut app).await);
         assert!(!flush_asks_bob(&s, &mut app).await);
     }
@@ -1417,9 +1426,7 @@ async fn test_send_not_admitted_is_deleted_after_30_days() {
         "the protocol is told"
     );
     // Durably: a load tells it again until it is acknowledged.
-    let mut loaded = App::load(s.env(), s.protocol.clone(), World::config(), app.app_id())
-        .await
-        .unwrap();
+    let mut loaded = s.load(app.app_id()).await.unwrap();
     let told = loaded.take_events();
     assert!(
         told.iter().any(|e| matches!(
@@ -1899,9 +1906,7 @@ async fn test_pause_before_the_own_identity_goes_to_recent_peers() {
     remove_app(&s, phone);
     other_copy_registers(&s.w.dispatch, &app.cert().clone(), 1);
     drop(app);
-    let mut app = App::load(s.env(), s.protocol.clone(), World::config(), me)
-        .await
-        .unwrap();
+    let mut app = s.load(me).await.unwrap();
     app.refresh_identity().await.unwrap();
     s.peer.lock().requests.clear();
     assert_eq!(
@@ -2300,14 +2305,7 @@ async fn test_record_conflict_stored_retry_takes_the_competing_write() {
         .await
         .unwrap();
 
-    let mut wallet = App::load(
-        s.env(),
-        s.protocol.clone(),
-        World::config(),
-        wallet.app_id(),
-    )
-    .await
-    .unwrap();
+    let mut wallet = s.load(wallet.app_id()).await.unwrap();
     wallet.resume_batches().await.unwrap();
     assert_eq!(
         wallet.shared_record(&winner.key).await.unwrap(),
@@ -2331,10 +2329,7 @@ async fn test_record_conflict_overtaken_by_a_later_read_keeps_the_later_write() 
         .await
         .unwrap();
     let batch = wallet.sign_ops(vec![entry], None).unwrap();
-    phone
-        .put_record(&target, &value(&["second"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["second"]).await;
     let service_key = wallet.client.pinned_key().unwrap();
     let failure = wallet
         .client
@@ -2415,10 +2410,7 @@ async fn test_records_put_conflict_reads_again_and_recomputes() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     // The phone holds nothing yet: its create conflicts, then it builds on what it reads.
     let mut calls = 0;
     let written = phone
@@ -2460,9 +2452,7 @@ async fn test_records_delete_then_create_again() {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
     let target = s.target("n1");
-    app.put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut app, &target, &["a"]).await;
     let deleted = app.delete_record(&target, vec![]).await.unwrap();
     assert_eq!(deleted.content, RecordContent::Deleted);
     let again = app
@@ -2512,9 +2502,7 @@ async fn test_records_value_that_isnt_json_is_refused_before_it_is_sent() {
             .is_none()
     );
     // A JSON value goes as before.
-    app.put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut app, &target, &["a"]).await;
 }
 
 #[tokio::test]
@@ -2577,9 +2565,7 @@ async fn test_records_mark_as_large_as_a_record_is_kept() {
     let mut app = s.join("wallet").await;
     let target = s.target("n1");
     *s.protocol.pad.lock().unwrap() = 255 * 1024;
-    app.put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut app, &target, &["a"]).await;
     let key = app.record_key(&target).unwrap();
     let mark = app.record_seen(&key).await.unwrap().unwrap();
     assert!(mark.len() > 255 * 1024, "{}", mark.len());
@@ -2602,16 +2588,10 @@ async fn test_records_unmarkable_write_from_another_app_keeps_the_mark_held() {
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
     let key = wallet.record_key(&target).unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     phone.receive(None).await.unwrap();
     // The wallet's next write is one the phone's mark of can't be kept.
-    wallet
-        .put_record(&target, &value(&["a", "b", "c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b", "c"]).await;
     *s.protocol.pad.lock().unwrap() = MAX_SEEN_MARK_BYTES;
     let report = phone.receive(None).await.unwrap();
     *s.protocol.pad.lock().unwrap() = 0;
@@ -2623,10 +2603,7 @@ async fn test_records_unmarkable_write_from_another_app_keeps_the_mark_held() {
     let held = phone.record_seen(&key).await.unwrap().unwrap();
     assert_eq!(ids(Some(&held)), ["a", "b"]);
     // So a later write that drops what was seen before is still flagged.
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let report = phone.receive(None).await.unwrap();
     assert!(
         report
@@ -2656,10 +2633,7 @@ async fn test_records_own_write_whose_mark_wont_fit_is_refused() {
     assert!(s.w.dispatch.record(&key).is_none());
     // Within the bound, it is sent.
     *s.protocol.pad.lock().unwrap() = 0;
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     assert!(s.w.dispatch.record(&key).is_some());
 }
 
@@ -2670,10 +2644,7 @@ async fn test_records_own_write_unmarkable_once_taken_drops_the_mark_held() {
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
     let key = wallet.record_key(&target).unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     phone.receive(None).await.unwrap();
     // The phone drops b itself. Its mark fits when the write is built, not once taken.
     s.protocol
@@ -2681,10 +2652,7 @@ async fn test_records_own_write_unmarkable_once_taken_drops_the_mark_held() {
         .lock()
         .unwrap()
         .extend([0, MAX_SEEN_MARK_BYTES]);
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     assert!(s.protocol.pads.lock().unwrap().is_empty());
     assert!(uncheckable(
         &phone.unacknowledged_events().await.unwrap(),
@@ -2693,10 +2661,7 @@ async fn test_records_own_write_unmarkable_once_taken_drops_the_mark_held() {
     assert_eq!(phone.record_seen(&key).await.unwrap(), None);
     // The wallet builds on the phone's write, honestly: nothing it drops was seen after it.
     wallet.receive(None).await.unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "c"]).await;
     let report = phone.receive(None).await.unwrap();
     assert!(
         !report
@@ -2722,16 +2687,10 @@ async fn test_records_regression_check_sees_the_write_base() {
     let target = s.target("n1");
     let key = wallet.record_key(&target).unwrap();
     let version = |record: Option<crate::app::SharedRecord>| record.unwrap().version;
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     phone.receive(None).await.unwrap();
     let first = version(phone.shared_record(&key).await.unwrap());
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     phone.receive(None).await.unwrap();
     let second = version(phone.shared_record(&key).await.unwrap());
     assert_eq!(
@@ -2755,15 +2714,9 @@ async fn test_records_regression_check_sees_the_write_base() {
     );
     // Two writes later, the phone reads only the record's current view: it builds on the
     // write after the one the phone holds.
-    wallet
-        .put_record(&target, &value(&["a", "b", "c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b", "c"]).await;
     let third = version(wallet.shared_record(&key).await.unwrap());
-    wallet
-        .put_record(&target, &value(&["a", "b", "c", "d"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b", "c", "d"]).await;
     let fourth = version(phone.read_record(&target).await.unwrap());
     assert!(second < third && third < fourth);
     assert_eq!(
@@ -2983,10 +2936,7 @@ async fn test_recovery_write_base_between_bound_and_authenticated_version() {
         .await
         .unwrap()
         .unwrap();
-    writer
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["a", "b"]).await;
 }
 
 #[tokio::test]
@@ -3107,10 +3057,7 @@ async fn test_recovery_write_base_receipt_after_unproved_upload() {
         .unwrap();
     assert_eq!(dated.installed_version, original.version);
     assert!(!dated.record.authenticated);
-    reader
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut reader, &target, &["a", "b"]).await;
 }
 
 #[tokio::test]
@@ -3133,10 +3080,7 @@ async fn test_recovery_scoped_receipt_withdraws_the_held_copy_and_dates_replays(
             .unwrap()
             .key;
         let first = writer.client.record(&key).await.unwrap().view;
-        writer
-            .put_record(&target, &value(&["first", "second"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &target, &["first", "second"]).await;
         let second = writer.client.record(&key).await.unwrap().view;
         let lost = s.w.dispatch.identity_doc().unwrap().signed().clone();
         s.w.clock.advance_ms(HOUR);
@@ -3226,10 +3170,7 @@ async fn scripted_corrupt_parent(prove_child: bool) {
         .await
         .unwrap();
     let competing = writer.sign_ops(vec![op], None).unwrap();
-    writer
-        .put_record(&target, &value(&["one", "two"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["one", "two"]).await;
     let child = writer.client.record(&key).await.unwrap().view;
     let other_key = writer
         .put_record(&s.target("other"), &value(&["three"]), vec![])
@@ -3307,15 +3248,10 @@ async fn test_recovery_write_base_unseen_upload() {
         let s = Setup::new();
         let (mut writer, mut reader, target, current) = Box::pin(record_after_one_loss(&s)).await;
         if delete {
-            s.protocol
-                .observe_deletes
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            s.protocol.observe_deletes.store(true, SeqCst);
             writer.delete_record(&target, vec![]).await.unwrap();
         } else {
-            writer
-                .put_record(&target, &value(&["a", "b"]), vec![])
-                .await
-                .unwrap();
+            put_items(&mut writer, &target, &["a", "b"]).await;
         }
         s.protocol.bases.lock().unwrap().clear();
         reader.refresh_identity().await.unwrap();
@@ -3347,10 +3283,7 @@ async fn test_recovery_write_base_unseen_upload() {
 async fn test_recovery_write_base_unseen_upload_different_hash() {
     let s = Setup::new();
     let (mut writer, mut reader, target, current) = Box::pin(record_after_one_loss(&s)).await;
-    writer
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["a", "b"]).await;
     let mut answer = writer.client.record(&current.record.key).await.unwrap();
     let mut body = SignedOp::peek(&answer.view.op).unwrap().body().clone();
     let [Condition::RecordCurrent { revision, .. }] = &mut body.conditions[..] else {
@@ -3378,10 +3311,7 @@ async fn test_recovery_write_base_unseen_upload_different_hash() {
 async fn test_recovery_write_base_received_put() {
     let s = Setup::new();
     let (mut writer, mut reader, target, current) = Box::pin(record_after_two_losses(&s)).await;
-    writer
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["a", "b"]).await;
     s.protocol.bases.lock().unwrap().clear();
     reader.receive(None).await.unwrap();
     let base = s.protocol.bases.lock().unwrap().last().unwrap().clone();
@@ -3393,9 +3323,7 @@ async fn test_recovery_write_base_received_put() {
 async fn test_recovery_write_base_received_delete() {
     let s = Setup::new();
     let (mut writer, mut reader, target, current) = Box::pin(record_after_two_losses(&s)).await;
-    s.protocol
-        .observe_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
     writer.delete_record(&target, vec![]).await.unwrap();
     s.protocol.bases.lock().unwrap().clear();
     reader.receive(None).await.unwrap();
@@ -3418,9 +3346,7 @@ async fn test_recovery_write_base_delete_names_another_application() {
     let mut answer = reader.client.record(&current.record.key).await.unwrap();
     answer.view.revision.seq += 1;
     take_record_answer(&mut reader, &target, &answer).await;
-    s.protocol
-        .observe_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
     writer.delete_record(&target, vec![]).await.unwrap();
     s.protocol.bases.lock().unwrap().clear();
     reader.read_record(&target).await.unwrap().unwrap();
@@ -3441,17 +3367,11 @@ async fn test_records_regression_base_of_a_write_over_a_held_delete_is_held() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     phone.receive(None).await.unwrap();
     let deleted = wallet.delete_record(&target, vec![]).await.unwrap().version;
     phone.receive(None).await.unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     phone.receive(None).await.unwrap();
     let last = s.protocol.bases.lock().unwrap().last().unwrap().clone();
     assert_eq!(
@@ -3474,23 +3394,14 @@ async fn test_records_regression_base_of_a_write_on_a_flagged_one_isnt_held() {
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
     let key = wallet.record_key(&target).unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     phone.receive(None).await.unwrap();
     // The wallet drops b, which the phone flags and follows; then writes on it.
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     phone.receive(None).await.unwrap();
     assert!(phone.shared_record(&key).await.unwrap().unwrap().flagged);
     let flagged = version_of(&wallet, &key).await;
-    wallet
-        .put_record(&target, &value(&["a", "b", "c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b", "c"]).await;
     phone.receive(None).await.unwrap();
     let last = s.protocol.bases.lock().unwrap().last().unwrap().clone();
     assert_eq!(
@@ -3514,10 +3425,7 @@ async fn test_records_regression_check_sees_the_write_conditions() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     phone.receive(None).await.unwrap();
     let now = s.w.clock.now_ms();
     let conditions = vec![
@@ -3550,17 +3458,11 @@ async fn test_records_flagged_rule_is_cut_to_its_bound() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     phone.receive(None).await.unwrap();
     // A rule of two-byte characters, well over the bound.
     *s.protocol.pad.lock().unwrap() = 300;
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let report = phone.receive(None).await.unwrap();
     let reason = report
         .events
@@ -3585,10 +3487,7 @@ async fn test_records_flagged_write_is_refused_on_use_and_followed() {
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
     let key = wallet.record_key(&target).unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     phone.receive(None).await.unwrap();
     assert_eq!(
         ids(phone
@@ -3601,10 +3500,7 @@ async fn test_records_flagged_write_is_refused_on_use_and_followed() {
         vec!["a", "b"]
     );
     // The wallet drops an item the phone has seen.
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let report = phone.receive(None).await.unwrap();
     assert!(
         report.events.iter().any(
@@ -3634,10 +3530,7 @@ async fn test_records_flagged_write_is_refused_on_use_and_followed() {
     assert!(!written.flagged);
     // A write that drops nothing is taken.
     wallet.receive(None).await.unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b", "c", "d"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b", "c", "d"]).await;
     phone.receive(None).await.unwrap();
     let held = phone.shared_record(&key).await.unwrap().unwrap();
     assert!(!held.flagged);
@@ -3698,9 +3591,7 @@ async fn test_records_followed_write_survives_an_overtaken_read_and_reload() {
     );
     let id = phone.app_id();
     drop(phone);
-    let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut phone = s.load(id).await.unwrap();
     assert_eq!(
         phone.shared_record(&held.key).await.unwrap(),
         Some(displayed)
@@ -3832,9 +3723,7 @@ async fn test_records_followed_upload_keeps_its_application_across_an_earlier_vi
     phone.commit(tx).await.unwrap();
     let id = phone.app_id();
     drop(phone);
-    let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut phone = s.load(id).await.unwrap();
     assert_eq!(phone.shared_record(&key).await.unwrap(), Some(displayed));
     assert_eq!(phone.record_condition(&key).await.unwrap(), condition);
     if phone.reconcile_mode() {
@@ -3894,9 +3783,7 @@ async fn test_records_followed_proof_upgrades_and_survives_a_proofless_read() {
     }
     let id = phone.app_id();
     drop(phone);
-    let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut phone = s.load(id).await.unwrap();
     let stored =
         serde_json::to_value(phone.held_record(&held.key).await.unwrap().unwrap()).unwrap();
     assert_eq!(stored["follow"]["proof"], json!(proved));
@@ -3966,10 +3853,7 @@ async fn test_current_collection_uses_completed_pages_and_subsequent_writes() {
     );
 
     let local = s.target("new-local");
-    reader
-        .put_record(&local, &value(&["placed"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut reader, &local, &["placed"]).await;
     let current = reader
         .current_collection(&items(), &report)
         .await
@@ -4078,10 +3962,7 @@ async fn test_records_listed_at_join_and_other_collections_left_alone() {
     let s = Setup::new();
     let mut wallet = s.join("wallet").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let mut phone = s.join("phone").await;
     phone.receive(None).await.unwrap();
     let key = phone.record_key(&target).unwrap();
@@ -4144,14 +4025,8 @@ async fn test_records_same_write_without_its_proof_stays_authenticated() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     phone.receive(None).await.unwrap();
     let key = phone.record_key(&target).unwrap();
     let held = phone.shared_record(&key).await.unwrap().unwrap();
@@ -4170,16 +4045,10 @@ async fn test_records_older_write_shown_as_newer_without_a_proof_is_not_taken() 
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     let older = s.w.dispatch.record(&key).unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     phone.receive(None).await.unwrap();
     let held = phone.shared_record(&key).await.unwrap().unwrap();
     // The Dispatch shows the first write again, at a version past the newest, without proof.
@@ -4208,16 +4077,10 @@ async fn older_write_held() -> (
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     let older = s.w.dispatch.record(&key).unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     phone.receive_known(None).await.unwrap();
     let held = phone.shared_record(&key).await.unwrap().unwrap();
     assert!(held.authenticated);
@@ -4376,15 +4239,9 @@ async fn test_records_two_views_of_one_key_on_a_page_are_judged_together() {
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
     let key = wallet.record_key(&target).unwrap();
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let first = raw_view(&wallet, &key).await;
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     let second = raw_view(&wallet, &key).await;
     assert!(phone.shared_record(&key).await.unwrap().is_none());
     s.w.dispatch.fail_next(Fault::Replace {
@@ -4476,19 +4333,13 @@ async fn test_records_regression_base_carries_the_write_time() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let first = s.w.clock.now_ms();
     s.w.clock.advance_ms(60_000);
     phone.read_record(&target).await.unwrap();
     let last = || s.protocol.bases.lock().unwrap().last().unwrap().clone();
     assert_eq!(last().written_at_ms, Some(first));
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     let second = s.w.clock.now_ms();
     s.w.clock.advance_ms(60_000);
     phone.receive(None).await.unwrap();
@@ -4508,10 +4359,7 @@ async fn test_records_regression_check_runs_on_a_first_read() {
     *s.protocol.forbidden.lock().unwrap() = Some("x".into());
     let target = s.target("n1");
     let key = wallet.record_key(&target).unwrap();
-    wallet
-        .put_record(&target, &value(&["x"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["x"]).await;
     let refused = s.w.dispatch.record(&key).unwrap().state.version;
     phone.take_events();
     let RecordRead::Kept {
@@ -4533,9 +4381,7 @@ async fn test_records_regression_check_runs_on_a_first_read() {
     );
     let id = phone.app_id();
     drop(phone);
-    let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut phone = s.load(id).await.unwrap();
     assert_eq!(
         phone.read_record_fresh(&target).await.unwrap(),
         RecordRead::Kept {
@@ -4556,10 +4402,7 @@ async fn test_records_regression_check_runs_on_a_first_read() {
     };
     assert_eq!(put.expected_version, refused);
     let other = s.target("n2");
-    wallet
-        .put_record(&other, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &other, &["a"]).await;
     assert!(matches!(
         phone.read_record_fresh(&other).await.unwrap(),
         RecordRead::Fresh(_)
@@ -4572,10 +4415,7 @@ async fn test_records_first_refusal_after_writer_removal_keeps_the_version() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let writer = wallet.app_id();
     s.w.next_doc(|body| {
         body.apps.retain(|app| app.app_id != writer);
@@ -4682,9 +4522,7 @@ async fn test_records_first_refused_write_promotes_authenticated_metadata() {
     assert_eq!(phone.read_record_fresh(&target).await.unwrap(), expected);
     let id = phone.app_id();
     drop(phone);
-    let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut phone = s.load(id).await.unwrap();
     assert_eq!(
         phone.shared_record(&key).await.unwrap(),
         Some(proved.clone())
@@ -4756,9 +4594,7 @@ async fn check_refused_first_write(
         if reload {
             let id = phone.app_id();
             drop(phone);
-            phone = App::load(s.env(), s.protocol.clone(), World::config(), id)
-                .await
-                .unwrap();
+            phone = s.load(id).await.unwrap();
         }
         let read = phone.read_record_fresh(target).await.unwrap();
         let RecordRead::Kept {
@@ -4824,10 +4660,7 @@ async fn test_records_write_by_a_removed_app_after_distrust_is_flagged() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     phone.receive(None).await.unwrap();
     // The signer removes the wallet, distrusted from an hour ago, and publishes the document
     // before the Dispatch takes it: the wallet's write the Dispatch still accepts has no
@@ -4843,10 +4676,7 @@ async fn test_records_write_by_a_removed_app_after_distrust_is_flagged() {
                 })
             })
             .unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "z"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "z"]).await;
     assert!(matches!(
         phone.refresh_identity().await.unwrap(),
         IdentityRefresh::Newer { .. }
@@ -5067,9 +4897,7 @@ async fn test_record_address_survives_data_epoch_and_both_restores() {
         )
     };
     let first = address(&app);
-    app.put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut app, &target, &["a"]).await;
     let blind = app.naming_key().record_blind(&first.0, &target.natural_key);
     let old_key = app.scope_key(1, "sample-a").unwrap();
     s.w.next_doc(|body| body.data_epoch = 2);
@@ -5112,10 +4940,7 @@ async fn test_records_split_role_create_and_update_the_same_record() {
         updater.put_record(&target, &value(&["a"]), vec![]).await,
         Err(AppError::Refused(Refusal::Usage(_)))
     ));
-    creator
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut creator, &target, &["a"]).await;
     let key = creator.record_key(&target).unwrap();
     assert_eq!(updater.record_key(&target).unwrap(), key);
     assert!(
@@ -5128,19 +4953,9 @@ async fn test_records_split_role_create_and_update_the_same_record() {
             .await,
         Err(AppError::Refused(Refusal::Usage(_)))
     ));
-    updater
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut updater, &target, &["a", "b"]).await;
 
-    let mut creator = App::load(
-        s.env(),
-        s.protocol.clone(),
-        World::config(),
-        creator.app_id(),
-    )
-    .await
-    .unwrap();
+    let mut creator = s.load(creator.app_id()).await.unwrap();
     assert!(
         matches!(creator.read_record_fresh(&target).await.unwrap(), RecordRead::Fresh(record)
         if ids(record.content.value()) == ["a", "b"])
@@ -5183,9 +4998,7 @@ async fn test_rule_reader_automatic_update_undated() {
     ));
     let id = editor.app_id();
     drop(editor);
-    let mut editor = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut editor = s.load(id).await.unwrap();
     let mut called = false;
     let Some(updated) = editor
         .update_record(&target, vec![], |prior| {
@@ -5224,10 +5037,7 @@ async fn test_rule_reader_views_undated() {
     let target = split_role_target(&s);
     let mut writer = join_scoped(&s, "creator", &["sample-a", "sample-create"]).await;
     let mut reader = join_scoped(&s, "phone", &["sample-a"]).await;
-    writer
-        .put_record(&target, &value(&["original"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["original"]).await;
     reader.refresh_identity().await.unwrap();
     reader.refresh_own_apps().await.unwrap();
     s.w.dispatch.lock().shared.hide_proofs = true;
@@ -5239,14 +5049,7 @@ async fn test_rule_reader_views_undated() {
     let accepted = reader.shared_record(&key).await.unwrap().unwrap();
     assert!(!accepted.not_taken && !accepted.flagged);
     assert_eq!(ids(accepted.content.value()), ["original"]);
-    let mut reader = App::load(
-        s.env(),
-        s.protocol.clone(),
-        World::config(),
-        reader.app_id(),
-    )
-    .await
-    .unwrap();
+    let mut reader = s.load(reader.app_id()).await.unwrap();
     assert!(matches!(
         reader.read_record_fresh(&target).await.unwrap(),
         RecordRead::Fresh(_)
@@ -5264,10 +5067,7 @@ async fn test_records_restored_own_key_accepts_undated_role() {
     let target = split_role_target(&s);
     let mut writer = join_scoped(&s, "creator", &["sample-a", "sample-create"]).await;
     let backup = writer.backup().await.unwrap();
-    writer
-        .put_record(&target, &value(&["original"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["original"]).await;
     let key = writer.record_key(&target).unwrap();
     let id = writer.app_id();
     let original = writer.cert().clone();
@@ -5336,10 +5136,7 @@ async fn test_records_split_role_keeps_the_grant_issued_by_the_original_write_ti
     let mut reader = s.join("phone").await;
     reader.receive(None).await.unwrap();
     reader.refresh_own_apps().await.unwrap();
-    writer
-        .put_record(&target, &value(&["original"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["original"]).await;
 
     s.w.clock.advance_ms(HOUR);
     let renewed = renewed_cert(
@@ -5413,10 +5210,7 @@ async fn delete_scoped_record() -> (Setup, App, App, RecordTarget) {
     let target = RecordTarget::new(collection, b"shared");
     let mut creator = join_scoped(&s, "creator", &["sample-a", "sample-c"]).await;
     let mut phone = s.join("phone").await;
-    creator
-        .put_record(&target, &value(&["original"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut creator, &target, &["original"]).await;
     phone.read_record_fresh(&target).await.unwrap();
     let key = phone.record_key(&target).unwrap();
     assert_eq!(
@@ -5510,10 +5304,7 @@ async fn test_delete_scope_reader_requires_the_grant_at_the_delete() {
             .iter()
             .any(|f| f.writer == creator.app_id())
     );
-    editor
-        .put_record(&target, &value(&["repair"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut editor, &target, &["repair"]).await;
 }
 
 #[tokio::test]
@@ -5603,10 +5394,7 @@ async fn refuse_undated_value(settle: bool) {
     )
     .await;
     let mut reader = s.join("phone").await;
-    writer
-        .put_record(&target, &value(&["original"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["original"]).await;
     reader.read_record_fresh(&target).await.unwrap();
     let (_, update) = writer
         .record_op(&target, Some(&value(&["original", "update"])), vec![])
@@ -5717,9 +5505,7 @@ async fn test_records_prepared_delete_checks_the_current_grant_before_signing() 
 async fn test_rule_reader_delete_callback_undated() {
     let (s, mut creator, mut reader, target) = Box::pin(delete_scoped_record()).await;
     read_on(&mut reader).await;
-    s.protocol
-        .observe_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
     creator.delete_record(&target, vec![]).await.unwrap();
     s.w.dispatch.lock().shared.hide_proofs = true;
     reader.read_record_fresh(&target).await.unwrap();
@@ -5730,7 +5516,6 @@ async fn test_rule_reader_delete_callback_undated() {
 
 #[tokio::test]
 async fn test_reopened_delete_without_acknowledgement_calls_owner_once() {
-    use std::sync::atomic::Ordering::SeqCst;
     let (s, mut creator, mut reader, target) = Box::pin(delete_scoped_record()).await;
     let key = creator.delete_record(&target, vec![]).await.unwrap().key;
     let mut answer = reader.client.record(&key).await.unwrap();
@@ -5766,15 +5551,10 @@ async fn test_rule_reader_delete_callback_dated_within() {
     for feed_first in [false, true] {
         let (s, mut creator, mut reader, target) = Box::pin(delete_scoped_record()).await;
         read_on(&mut reader).await;
-        s.protocol
-            .observe_deletes
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.observe_deletes.store(true, SeqCst);
         creator.delete_record(&target, vec![]).await.unwrap();
         let next = RecordTarget::new(target.collection.clone(), b"another key");
-        creator
-            .put_record(&next, &value(&["new"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut creator, &next, &["new"]).await;
         // With only the closed certificate granting delete, the undated view
         // follows the version. The earlier feed entry still owes the callback.
         let original = creator.cert().clone();
@@ -5836,10 +5616,7 @@ async fn test_rule_reader_automatic_update_at_feed_date() {
             .await
             .unwrap();
         let other = RecordTarget::new(target.collection.clone(), b"newer");
-        creator
-            .put_record(&other, &value(&["live"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut creator, &other, &["live"]).await;
         s.w.dispatch.lock().shared.hide_proofs = true;
         assert!(
             matches!(reader.read_record_fresh(&target).await.unwrap(), RecordRead::Fresh(r)
@@ -5904,10 +5681,7 @@ async fn test_rule_reader_automatic_update_dated_outside_withdrawn_base_is_retir
         let key = reader.record_key(&target).unwrap();
         let trusted = reader.shared_record(&key).await.unwrap().unwrap();
         assert_eq!(ids(trusted.content.value()), ["original"]);
-        writer
-            .put_record(&target, &value(&["temporary"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &target, &["temporary"]).await;
         let provisional = writer.client.record(&key).await.unwrap().view;
         let lost = s.w.dispatch.identity_doc().unwrap().signed().clone();
         s.w.clock.advance_ms(HOUR);
@@ -5989,10 +5763,7 @@ async fn test_rule_reader_automatic_update_dated_outside_withdrawn_base_is_retir
             .await
             .unwrap();
         assert!(called);
-        reader
-            .put_record(&target, &value(&["original", "restored"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut reader, &target, &["original", "restored"]).await;
     }
 }
 
@@ -6006,19 +5777,10 @@ async fn test_rule_reader_automatic_update_promoted_upload_replaces_the_base() {
     let mut reader = s.join("reader").await;
     let target = s.target("promoted");
     let key = writer.record_key(&target).unwrap();
-    writer
-        .put_record(&target, &value(&["trusted", "earlier"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["trusted", "earlier"]).await;
     let first = writer.client.record(&key).await.unwrap().view;
-    writer
-        .put_record(&target, &value(&["middle"]), vec![])
-        .await
-        .unwrap();
-    writer
-        .put_record(&target, &value(&["trusted"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["middle"]).await;
+    put_items(&mut writer, &target, &["trusted"]).await;
     // The reader can upload the signed write after the loss, but lacks its receipt.
     s.w.dispatch.lock().shared.hide_proofs = true;
     let trusted = reader.read_record(&target).await.unwrap().unwrap();
@@ -6542,10 +6304,7 @@ async fn test_scripted_record_view_keeps_the_certificate_the_write_was_checked_a
     let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
     let phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.clock.advance_ms(DAY_MS);
     let earlier = wallet.cert().clone();
@@ -6578,10 +6337,7 @@ async fn test_records_write_before_a_reduction_is_kept_by_every_reader() {
     let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     phone.receive(None).await.unwrap();
     let held = phone.shared_record(&key).await.unwrap().unwrap();
@@ -6663,10 +6419,7 @@ async fn test_records_write_after_a_reduction_closed_is_flagged_by_every_reader(
             .unwrap();
     s.w.clock.advance_ms(2 * CLOCK_TOLERANCE_MS);
     let target = s.target("n2");
-    wallet
-        .put_record(&target, &value(&["late"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["late"]).await;
     let key = wallet.record_key(&target).unwrap();
     assert_eq!(
         s.w.dispatch.record(&key).unwrap().cert.as_ref(),
@@ -6735,10 +6488,7 @@ async fn test_records_feed_write_before_a_reduction_is_taken() {
     phone.receive(None).await.unwrap();
     phone.refresh_own_apps().await.unwrap();
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
 
     s.w.clock.advance_ms(DAY_MS);
@@ -6772,10 +6522,7 @@ async fn test_records_feed_write_keeps_the_best_standing_certificate_in_force() 
     phone.receive(None).await.unwrap();
     phone.refresh_own_apps().await.unwrap();
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
 
     s.w.clock.advance_ms(HOUR);
     let earlier = wallet.cert().clone();
@@ -6817,10 +6564,7 @@ async fn test_records_feed_write_after_an_expiry_renewal_is_taken() {
     wallet.receive(None).await.unwrap();
     assert_eq!(wallet.cert().hash(), renewed.hash());
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
 
     phone.refresh_identity().await.unwrap();
@@ -6857,10 +6601,7 @@ async fn test_records_feed_write_after_a_renewal_closed_is_taken() {
     s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
     s.w.clock.advance_ms(HOUR);
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
 
     phone.refresh_identity().await.unwrap();
@@ -6893,10 +6634,7 @@ async fn test_records_feed_write_under_a_scope_a_renewal_added_is_taken() {
     wallet.receive(None).await.unwrap();
     assert_eq!(wallet.cert().hash(), renewed.hash());
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
 
     phone.refresh_identity().await.unwrap();
@@ -6917,10 +6655,7 @@ async fn test_records_renewal_adding_a_read_scope_lists_the_collection() {
     let mut wallet = join_scoped(&s, "wallet", &["sample-c"]).await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     let key = phone.record_key(&target).unwrap();
     wallet.receive(None).await.unwrap();
     assert!(wallet.shared_record(&key).await.unwrap().is_none());
@@ -6966,10 +6701,7 @@ async fn test_records_renewal_adding_a_sub_scope_lists_its_records() {
     let mut wallet = join_scoped(&s, "wallet", &["sample-a:kiosk"]).await;
     let mut phone = s.join("phone").await;
     let target = RecordTarget::new(family.sub_scope("till").unwrap(), b"t1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     let key = phone.record_key(&target).unwrap();
     wallet.receive(None).await.unwrap();
     assert!(wallet.shared_record(&key).await.unwrap().is_none());
@@ -7104,10 +6836,7 @@ async fn test_records_feed_write_under_a_certificate_never_held_is_judged_by_its
     let mut phone = s.join("phone").await;
     phone.receive(None).await.unwrap();
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
 
     s.w.clock.advance_ms(DAY_MS);
@@ -7144,10 +6873,7 @@ async fn test_records_feed_write_whose_view_lacks_the_write_scope_names_no_app()
     let mut phone = s.join("phone").await;
     phone.receive(None).await.unwrap();
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
 
     s.w.clock.advance_ms(DAY_MS);
@@ -7193,10 +6919,7 @@ async fn test_records_undated_write_is_judged_with_a_certificate_holding_a_write
     phone.receive(None).await.unwrap();
     phone.refresh_own_apps().await.unwrap();
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
 
     s.w.clock.advance_ms(HOUR);
@@ -7230,10 +6953,7 @@ async fn writes_before_a_reduction(s: &Setup, count: usize) -> (App, App, Vec<[u
     let mut keys = Vec::new();
     for n in 0..count {
         let target = s.target(&format!("n{n}"));
-        wallet
-            .put_record(&target, &value(&["a"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut wallet, &target, &["a"]).await;
         keys.push(wallet.record_key(&target).unwrap());
     }
     s.w.clock.advance_ms(DAY_MS);
@@ -7413,10 +7133,7 @@ async fn test_records_proofless_view_of_a_removed_writers_late_feed_write_is_fla
             .unwrap();
     s.w.clock.advance_ms(HOUR);
     let late = s.target("late");
-    wallet
-        .put_record(&late, &value(&["l"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &late, &["l"]).await;
     s.w.dispatch.deliver_identity(&doc).unwrap();
     let key = phone.record_key(&late).unwrap();
     s.w.dispatch.lock().shared.hide_proofs = true;
@@ -7453,16 +7170,10 @@ async fn test_records_feed_write_whose_view_is_of_a_later_write_judges_only_that
     let mut phone = s.join("phone").await;
     phone.receive(None).await.unwrap();
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     let first = s.w.dispatch.record(&key).unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     let later = s.w.dispatch.record(&key).unwrap();
     s.w.clock.advance_ms(DAY_MS);
     let earlier = wallet.cert().clone();
@@ -7522,10 +7233,7 @@ async fn test_records_feed_write_under_held_certificates_reads_no_view() {
             .unwrap();
     s.w.clock.advance_ms(2 * CLOCK_TOLERANCE_MS);
     let target = s.target("n2");
-    wallet
-        .put_record(&target, &value(&["late"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["late"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.dispatch
         .signer_op(OpKind::CertPut {
@@ -7566,10 +7274,7 @@ async fn test_records_feed_write_by_a_removed_writer_never_held_is_judged_by_its
     tablet.receive(None).await.unwrap();
     tablet.refresh_own_apps().await.unwrap();
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.clock.advance_ms(HOUR);
     let me = wallet.app_id();
@@ -7612,10 +7317,7 @@ async fn test_records_feed_write_while_the_directory_fails_is_judged_by_its_view
     let mut phone = s.join("phone").await;
     phone.receive(None).await.unwrap();
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.dispatch.fail_next(Fault::Unreachable {
         path: "/directory".into(),
@@ -7643,10 +7345,7 @@ async fn test_records_removed_writer_is_judged_by_distrust_from_by_every_reader(
     phone.receive(None).await.unwrap();
     phone.refresh_own_apps().await.unwrap();
     let early = s.target("early");
-    wallet
-        .put_record(&early, &value(&["e"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &early, &["e"]).await;
     s.w.clock.advance_ms(HOUR);
     let distrust_from = s.w.clock.now_ms();
     let me = wallet.app_id();
@@ -7662,10 +7361,7 @@ async fn test_records_removed_writer_is_judged_by_distrust_from_by_every_reader(
             .unwrap();
     s.w.clock.advance_ms(HOUR);
     let late = s.target("late");
-    wallet
-        .put_record(&late, &value(&["l"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &late, &["l"]).await;
     s.w.dispatch.deliver_identity(&doc).unwrap();
     let early_key = phone.record_key(&early).unwrap();
     let late_key = phone.record_key(&late).unwrap();
@@ -7882,10 +7578,7 @@ async fn test_records_write_within_a_reductions_tolerance_is_taken_by_every_read
             .unwrap();
     s.w.clock.advance_ms(CLOCK_TOLERANCE_MS / 2);
     let target = s.target("n2");
-    wallet
-        .put_record(&target, &value(&["late"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["late"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.dispatch
         .signer_op(OpKind::CertPut {
@@ -7942,10 +7635,7 @@ async fn test_records_view_cert_no_identity_json_lists_is_refused() {
             .unwrap();
     s.w.clock.advance_ms(2 * CLOCK_TOLERANCE_MS);
     let target = s.target("n2");
-    wallet
-        .put_record(&target, &value(&["late"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["late"]).await;
     let key = wallet.record_key(&target).unwrap();
     let unlisted = renewal_of(&s, "wallet", &["sample-a", "sample-c"]);
     s.w.dispatch
@@ -8010,10 +7700,7 @@ async fn rules_for_a_write_before_until(before: u64) -> (Vec<String>, bool) {
             .unwrap();
     s.w.clock.set_ms(until - before);
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.dispatch
         .signer_op(OpKind::CertPut {
@@ -8126,9 +7813,7 @@ async fn settled(s: &Setup) -> (App, u64) {
 async fn test_claims_and_records_hand_over_their_evidence() {
     let s = Setup::new();
     let (mut app, deadline) = settled(&s).await;
-    app.put_record(&s.target("n1"), &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut app, &s.target("n1"), &["a"]).await;
     let evidence = app.shared_evidence().await.unwrap();
     // The record write and the two claim entries, each with its certificate and proof, and
     // the SETTLED proof.
@@ -8200,9 +7885,7 @@ async fn test_shared_evidence_of_one_record_or_claim_is_read_by_its_key() {
 async fn test_shared_evidence_goes_into_the_uploads() {
     let s = Setup::new();
     let (mut app, _) = settled(&s).await;
-    app.put_record(&s.target("n1"), &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut app, &s.target("n1"), &["a"]).await;
     // A move's or a loss's uploads carry the shared state's proofs with the evidence kept
     // on its own (Dispatch spec 12.5 step 3, 12.6 step 3).
     let shared = app.shared_evidence().await.unwrap();
@@ -8766,9 +8449,7 @@ async fn test_claims_open_missing_tells_its_pin_once_until_found_again() {
         report_as(&mut phone, [other; 32], 1, ATTEMPT, true).await;
         let id = wallet.app_id();
         drop(wallet);
-        wallet = App::load(s.env(), s.protocol.clone(), World::config(), id)
-            .await
-            .unwrap();
+        wallet = s.load(id).await.unwrap();
         let from = s.log().len();
         let report = wallet.receive(None).await.unwrap();
         assert_eq!(claim_reads(&s, from), 1);
@@ -9526,9 +9207,7 @@ async fn test_batch_kept_and_refused_for_good_later_is_reported() {
     app.flush_outbox().await.unwrap();
     assert_eq!(denied(&s, [9; 32]), 0);
     // A duty event: a load delivers it again until it is acknowledged.
-    let mut loaded = App::load(s.env(), s.protocol.clone(), World::config(), app.app_id())
-        .await
-        .unwrap();
+    let mut loaded = s.load(app.app_id()).await.unwrap();
     let again = loaded.take_events();
     assert!(
         again.iter().any(|e| e.is_duty()
@@ -9793,9 +9472,7 @@ async fn test_claims_read_again_that_fails_stays_marked() {
     // though its feed shows nothing new.
     let me = phone.app_id();
     drop(phone);
-    let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), me)
-        .await
-        .unwrap();
+    let mut phone = s.load(me).await.unwrap();
     let from = s.log().len();
     let report = phone.receive(None).await.unwrap();
     assert_eq!(claim_reads(&s, from), 1);
@@ -10571,9 +10248,7 @@ async fn test_records_listing_page_of_full_marks_commits_early() {
     store.fail_put_once(crate::app::records::record_key_of(last).as_bytes());
     assert!(phone.list_collection(&items()).await.is_err());
     drop(phone);
-    let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut phone = s.load(id).await.unwrap();
     assert!(phone.shared_record(first).await.unwrap().is_some());
     assert!(phone.shared_record(last).await.unwrap().is_none());
     assert!(matches!(
@@ -10632,10 +10307,7 @@ async fn write_under_a_renewal_closed_to(
 ) -> (App, RecordTarget, [u8; 32], AppCert) {
     let mut wallet = join_scoped(s, "wallet", &["sample-a", "sample-c"]).await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.clock.advance_ms(DAY_MS);
     let earlier = wallet.cert().clone();
@@ -10777,10 +10449,7 @@ async fn test_records_unverified_write_names_no_app() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     let key = phone.record_key(&target).unwrap();
     wallet.receive(None).await.unwrap();
     let held = wallet.shared_record(&key).await.unwrap();
@@ -10812,10 +10481,7 @@ async fn test_records_implausible_version_names_no_app() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     let key = phone.record_key(&target).unwrap();
     {
         let mut dispatch = s.w.dispatch.lock();
@@ -10847,10 +10513,7 @@ async fn test_records_write_of_another_record_names_no_app() {
     let mut phone = s.join("phone").await;
     let (one, two) = (s.target("n1"), s.target("n2"));
     for target in [&one, &two] {
-        phone
-            .put_record(target, &value(&["a"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut phone, target, &["a"]).await;
     }
     let (key_one, key_two) = (
         phone.record_key(&one).unwrap(),
@@ -10913,10 +10576,7 @@ async fn test_records_listing_named_generations_waits_for_the_new_child_or_paren
             Collection::new(&family.name, family.policy.clone().permanent(Some(1))),
             b"shop",
         );
-        writer
-            .put_record(&target, &value(&["issued"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &target, &["issued"]).await;
         let key = writer.record_key(&target).unwrap();
         let mut reader = join_scoped(&s, "wallet", &["sample-a:other"]).await;
         reader.receive(None).await.unwrap();
@@ -10952,10 +10612,7 @@ async fn test_records_retained_child_key_reads_the_same_collection_after_a_paren
     let member = Collection::new(&family.name, family.policy.clone().permanent(Some(1)));
     let mut writer = join_scoped(&s, "phone", &["sample-a"]).await;
     let first = RecordTarget::new(member.clone(), b"first");
-    writer
-        .put_record(&first, &value(&["one"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &first, &["one"]).await;
     let mut reader = join_scoped(&s, "wallet", &["sample-a:shop"]).await;
     reader.receive(None).await.unwrap();
     let key = reader.record_key(&first).unwrap();
@@ -10970,10 +10627,7 @@ async fn test_records_retained_child_key_reads_the_same_collection_after_a_paren
     assert!(!reader.listing_owed().await.unwrap());
 
     let second = RecordTarget::new(member, b"second");
-    writer
-        .put_record(&second, &value(&["two"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &second, &["two"]).await;
     reader.receive(None).await.unwrap();
     let key = reader.record_key(&second).unwrap();
     let held = reader.shared_record(&key).await.unwrap().unwrap();
@@ -11238,10 +10892,7 @@ fn scripted_answer(s: &Setup, app: Option<[u8; 16]>, rest: &str) -> (u16, Value,
 /// A record in `sample.items`, written by the phone; the record's key, as text.
 async fn phone_record(s: &Setup, phone: &mut App) -> String {
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(phone, &target, &["a"]).await;
     pubky_dispatch_core::enc::b64(&phone.record_key(&target).unwrap())
 }
 
@@ -11380,10 +11031,7 @@ async fn test_scripted_records_list_after_compares_the_key_text() {
     let mut phone = s.join("phone").await;
     let first = phone_record(&s, &mut phone).await;
     let target = s.target("n2");
-    phone
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["b"]).await;
     let id = items().id(&s.w.alice.public(), &s.w.alice.naming_key());
     let all = phone.client.records(&id, None, None).await.unwrap();
     let keys: Vec<String> = all
@@ -11508,10 +11156,7 @@ async fn record_at_a_new_epoch(s: &Setup, wallet: &mut App, phone: &mut App) -> 
     store_parts_for(s, &phone.cert().clone());
     phone.receive_known(None).await.unwrap();
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(phone, &target, &["a"]).await;
     phone.record_key(&target).unwrap()
 }
 
@@ -11813,9 +11458,7 @@ async fn test_records_fresh_read_after_a_list_ending_at_an_inbox_entry() {
     for reopen in [false, true] {
         if reopen {
             drop(wallet);
-            wallet = App::load(s.env(), s.protocol.clone(), World::config(), id)
-                .await
-                .unwrap();
+            wallet = s.load(id).await.unwrap();
         }
         match wallet.read_record_fresh(&target).await.unwrap() {
             RecordRead::Fresh(record) => {
@@ -11827,10 +11470,7 @@ async fn test_records_fresh_read_after_a_list_ending_at_an_inbox_entry() {
     }
     // A later hosted absence carries a newer chain head even when the key
     // doesn't have a cached row. Remember it across a cold start.
-    phone
-        .put_record(&s.target("another"), &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &s.target("another"), &["b"]).await;
     assert!(matches!(
         wallet.read_record_fresh(&s.target("absent")).await.unwrap(),
         RecordRead::Kept {
@@ -11839,9 +11479,7 @@ async fn test_records_fresh_read_after_a_list_ending_at_an_inbox_entry() {
         }
     ));
     drop(wallet);
-    let mut wallet = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut wallet = s.load(id).await.unwrap();
     s.w.dispatch.fail_next(Fault::Head {
         path: "/records/".into(),
         at: Some(page.head.seq),
@@ -11894,10 +11532,7 @@ async fn test_records_key_read_remembers_a_new_head_after_an_interrupted_list() 
             .more
     );
 
-    phone
-        .put_record(&s.target("another"), &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &s.target("another"), &["b"]).await;
     let later = wallet.client.record(&written.key).await.unwrap().head;
     assert!(later.seq > inbox);
     // The page arrives, but the local certificate read fails before its first commit.
@@ -11927,9 +11562,7 @@ async fn test_records_key_read_remembers_a_new_head_after_an_interrupted_list() 
         RecordRead::Fresh(_)
     ));
     drop(wallet);
-    let mut wallet = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut wallet = s.load(id).await.unwrap();
     s.w.dispatch.fail_next(Fault::Head {
         path: "/records/".into(),
         at: Some(earlier.seq),
@@ -11955,10 +11588,7 @@ async fn test_records_read_fresh_tells_a_fresh_read_from_a_kept_copy() {
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
     let key = wallet.record_key(&target).unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     // Read now.
     match phone.read_record_fresh(&target).await.unwrap() {
         RecordRead::Fresh(record) => assert_eq!(ids(record.content.value()), ["a", "b"]),
@@ -11966,10 +11596,7 @@ async fn test_records_read_fresh_tells_a_fresh_read_from_a_kept_copy() {
     }
     // The wallet drops b, which the phone has seen: the newer write is refused, and the
     // phone keeps its copy.
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     match phone.read_record_fresh(&target).await.unwrap() {
         RecordRead::Kept {
             record: Some(record),
@@ -12058,10 +11685,7 @@ async fn test_records_read_fresh_without_the_read_scope_is_inconclusive_on_a_404
         limited.read_record_fresh(&target).await.unwrap(),
         kept(KeptReason::Inconclusive)
     );
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     assert_eq!(
         limited.read_record_fresh(&target).await.unwrap(),
         kept(KeptReason::DispatchRefused {
@@ -12076,10 +11700,7 @@ async fn test_records_read_fresh_keeps_a_copy_past_a_write_that_fails_a_check() 
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     assert!(matches!(
         wallet.read_record_fresh(&target).await.unwrap(),
         RecordRead::Fresh(_)
@@ -12379,10 +12000,7 @@ async fn test_records_read_fresh_tells_a_refusal_from_an_unreachable_dispatch() 
     let mut wallet = join_scoped(&s, "wallet", &["sample-c"]).await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     // Without the record's read scope: 403 permission_missing.
     assert_eq!(
         wallet.read_record_fresh(&target).await.unwrap(),
@@ -12424,9 +12042,7 @@ async fn test_records_read_fresh_tells_a_refusal_from_an_unreachable_dispatch() 
 
 /// The key of `target`'s record, created by `app` and then deleted.
 async fn created_and_deleted(app: &mut App, target: &RecordTarget) -> [u8; 32] {
-    app.put_record(target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(app, target, &["a"]).await;
     app.delete_record(target, vec![]).await.unwrap();
     app.record_key(target).unwrap()
 }
@@ -12440,9 +12056,7 @@ async fn test_records_refused_first_delete_is_written_over_after_a_forget() {
     let mut wallet = s.join("wallet").await;
     let target = s.target("n1");
     let key = created_and_deleted(&mut wallet, &target).await;
-    s.protocol
-        .refuses_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.refuses_deletes.store(true, SeqCst);
     let mut phone = s.join("phone").await;
     let read = phone.read_record_fresh(&target).await.unwrap();
     assert!(
@@ -12450,9 +12064,7 @@ async fn test_records_refused_first_delete_is_written_over_after_a_forget() {
             if held.flagged && held.content == RecordContent::Unreadable(Unopened::Refused)),
         "{read:?}"
     );
-    s.protocol
-        .refuses_deletes
-        .store(false, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.refuses_deletes.store(false, SeqCst);
     read_on(&mut wallet).await;
     read_on(&mut phone).await;
     assert!(!held_at_dispatch(&s, &key), "forgotten");
@@ -12568,10 +12180,7 @@ async fn test_scripted_records_create_after_a_forget_is_taken_only_at_its_newer_
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     let key = phone.record_key(&target).unwrap();
     read_on(&mut wallet).await;
     let old = wallet.shared_record(&key).await.unwrap().unwrap();
@@ -12623,10 +12232,7 @@ async fn test_scripted_records_create_after_a_forget_is_refused_where_the_mark_r
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     let key = phone.record_key(&target).unwrap();
     read_on(&mut wallet).await;
     phone.delete_record(&target, vec![]).await.unwrap();
@@ -13261,14 +12867,7 @@ async fn test_records_listing_owed_until_a_listing_runs() {
     assert!(!app.listing_owed().await.unwrap(), "after the listing ran");
     // A restore owes one too.
     let backup = app.backup().await.unwrap();
-    let restored = App::restore(
-        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let restored = s.restore_fresh(&backup).await.unwrap();
     assert!(restored.listing_owed().await.unwrap(), "after a restore");
 }
 
@@ -13773,10 +13372,7 @@ async fn test_records_entry_after_the_key_on_its_page_is_taken_once_the_record_o
     let mut phone = s.join("phone").await;
     record_at_a_new_epoch(&s, &mut wallet, &mut phone).await;
     let shared = RecordTarget::new(items(), b"shared");
-    phone
-        .put_record(&shared, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &shared, &["a"]).await;
     wallet.receive(None).await.unwrap();
     let key = wallet.record_key(&shared).unwrap();
     assert!(
@@ -13855,10 +13451,7 @@ async fn test_records_entry_whose_own_fetch_takes_the_key_is_taken_once_the_reco
     store_parts_for(&s, &phone.cert().clone());
     phone.receive(None).await.unwrap();
     let shared = RecordTarget::new(items(), b"shared");
-    phone
-        .put_record(&shared, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &shared, &["a"]).await;
     let held = wallet.read_record(&shared).await.unwrap().unwrap();
     assert!(held.content.value().is_none(), "{:?}", held.content);
     let key = wallet.record_key(&shared).unwrap();
@@ -14041,10 +13634,7 @@ async fn test_records_key_on_the_same_page_as_the_unreadable_write_opens_it() {
     store_parts_for(&s, &phone.cert().clone());
     phone.receive(None).await.unwrap();
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     let key = phone.record_key(&target).unwrap();
     // The wallet's key comes after the write, and both are read in one page.
     store_parts_for(&s, &wallet.cert().clone());
@@ -14085,10 +13675,7 @@ async fn test_scripted_records_condition_zero_names_only_an_absent_key() {
         .submit_batch(fenced(RecordVersion::NONE, 7))
         .await
         .unwrap();
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     assert!(
         wallet
             .submit_batch(fenced(RecordVersion::NONE, 9))
@@ -14156,10 +13743,7 @@ async fn test_scripted_records_deleted_key_doesnt_wait_for_a_revoked_app() {
         .unwrap()
         .departed = true;
     // The Dispatch judges at a cursor move: the wallet's next write gives it one.
-    wallet
-        .put_record(&s.target("n2"), &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &s.target("n2"), &["b"]).await;
     read_on(&mut wallet).await;
     assert!(!held_at_dispatch(&s, &key));
 }
@@ -14175,10 +13759,7 @@ async fn test_scripted_records_refused_delete_is_written_over_after_a_forget() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     read_on(&mut phone).await;
     let me = wallet.app_id();
@@ -14231,15 +13812,10 @@ async fn test_scripted_records_delete_flagged_as_a_regression_is_written_over_af
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     read_on(&mut phone).await;
-    s.protocol
-        .deletes_regress
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.deletes_regress.store(true, SeqCst);
     wallet.delete_record(&target, vec![]).await.unwrap();
     read_on(&mut phone).await;
     let held = phone.shared_record(&key).await.unwrap().unwrap();
@@ -14295,10 +13871,7 @@ async fn test_scripted_records_deleted_key_doesnt_wait_for_a_kept_app_id() {
     read_on(&mut wallet).await;
     assert!(held_at_dispatch(&s, &key), "the phone hasn't passed it");
     s.w.dispatch.lock().kept_app_ids.push(phone.app_id());
-    wallet
-        .put_record(&s.target("n2"), &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &s.target("n2"), &["b"]).await;
     read_on(&mut wallet).await;
     assert!(!held_at_dispatch(&s, &key));
 }
@@ -14385,9 +13958,7 @@ async fn test_records_hosted_absence_covers_the_write_the_wallet_follows() {
             .unwrap();
         phone.read_record(&target).await.unwrap();
         phone.delete_record(&target, vec![]).await.unwrap();
-        s.protocol
-            .refuses_deletes
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.refuses_deletes.store(true, SeqCst);
         read_on(&mut wallet).await;
         read_on(&mut phone).await;
         assert!(!held_at_dispatch(&s, &first.key));
@@ -14411,9 +13982,7 @@ async fn test_records_hosted_absence_covers_the_write_the_wallet_follows() {
         );
         let id = wallet.app_id();
         drop(wallet);
-        let mut wallet = App::load(s.env(), s.protocol.clone(), World::config(), id)
-            .await
-            .unwrap();
+        let mut wallet = s.load(id).await.unwrap();
         assert_eq!(wallet.shared_record(&first.key).await.unwrap(), Some(held));
 
         // Both readers passed the actual delete. The current hosted answer now covers
@@ -14590,7 +14159,6 @@ async fn unread_deletion(
     s: &Setup,
     original: &[u8],
 ) -> (App, App, RecordTarget, [u8; 32], RecordVersion) {
-    use std::sync::atomic::Ordering::SeqCst;
     let mut writer = s.join("wallet").await;
     let mut reader = s.join("phone").await;
     let target = s.target("collection item");
@@ -14653,7 +14221,6 @@ enum DeletionInstall {
 }
 
 async fn resume_deletion(install: DeletionInstall) {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let original = value(&["first"]);
     let (mut writer, mut reader, target, hash, _) = unread_deletion(&s, &original).await;
@@ -14680,33 +14247,12 @@ async fn resume_deletion(install: DeletionInstall) {
         Some(successor.as_slice())
     );
     let mut restored = match install {
-        DeletionInstall::Original => App::load(
-            s.env(),
-            s.protocol.clone(),
-            World::config(),
-            reader.app_id(),
-        )
-        .await
-        .unwrap(),
+        DeletionInstall::Original => s.load(reader.app_id()).await.unwrap(),
         DeletionInstall::Fresh => {
             let backup = reader.backup_layered().await.unwrap();
-            Box::pin(App::restore(
-                s.env_on(Arc::new(MemoryStore::new())),
-                s.protocol.clone(),
-                World::config(),
-                &backup,
-            ))
-            .await
-            .unwrap()
+            Box::pin(s.restore_fresh(&backup)).await.unwrap()
         }
-        DeletionInstall::OlderInPlace => Box::pin(App::restore(
-            s.env(),
-            s.protocol.clone(),
-            World::config(),
-            &older,
-        ))
-        .await
-        .unwrap(),
+        DeletionInstall::OlderInPlace => Box::pin(s.restore_in_place(&older)).await.unwrap(),
     };
     assert_eq!(restored.state.deletions.len(), 1);
     s.protocol.observation_unavailable.store(false, SeqCst);
@@ -14739,14 +14285,7 @@ async fn test_record_deletion_layered_receipt_survives_a_fresh_read_of_the_same_
     let saved = deletion_receipts(&reader).await;
     assert_eq!(saved.len(), 1);
     let backup = reader.backup_layered().await.unwrap();
-    let mut restored = Box::pin(App::restore(
-        s.env_on(Arc::new(MemoryStore::new())),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    ))
-    .await
-    .unwrap();
+    let mut restored = Box::pin(s.restore_fresh(&backup)).await.unwrap();
     restored.refresh_identity().await.unwrap();
     read_on(&mut restored).await;
     let current = restored.read_record(&target).await.unwrap().unwrap();
@@ -14756,7 +14295,6 @@ async fn test_record_deletion_layered_receipt_survives_a_fresh_read_of_the_same_
 
 #[tokio::test]
 async fn test_record_deletion_restore_reads_the_existing_installation_without_the_feed() {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let mut writer = s.join("wallet").await;
     let mut reader = s.join("phone").await;
@@ -14780,22 +14318,12 @@ async fn test_record_deletion_restore_reads_the_existing_installation_without_th
         held.content
     );
     writer.delete_record(&target, vec![]).await.unwrap();
-    writer
-        .put_record(&target, &value(&["successor"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["successor"]).await;
     s.protocol.read_previous.store(true, SeqCst);
     s.protocol.previous_must_be_empty.store(true, SeqCst);
     reader.backup().await.unwrap();
     reader.backup_layered().await.unwrap();
-    let fresh = Box::pin(App::restore(
-        s.env_on(Arc::new(MemoryStore::new())),
-        s.protocol.clone(),
-        World::config(),
-        &older,
-    ))
-    .await
-    .unwrap();
+    let fresh = Box::pin(s.restore_fresh(&older)).await.unwrap();
     assert!(
         fresh
             .protocol_get("sample", &written.key)
@@ -14829,14 +14357,7 @@ async fn test_record_deletion_restore_reads_the_existing_installation_without_th
     );
     assert_eq!(s.protocol.previous_read_count.load(SeqCst), 0);
     s.protocol.previous_must_be_empty.store(false, SeqCst);
-    let restored = Box::pin(App::restore(
-        s.env(),
-        s.protocol.clone(),
-        World::config(),
-        &older,
-    ))
-    .await
-    .unwrap();
+    let restored = Box::pin(s.restore_in_place(&older)).await.unwrap();
     let preserved: serde_json::Value = serde_json::from_slice(
         &restored
             .protocol_get("sample", &written.key)
@@ -14861,7 +14382,6 @@ async fn test_record_deletion_restore_reads_the_existing_installation_without_th
 
 #[tokio::test]
 async fn test_record_deletion_restore_preserves_an_unproved_version_on_an_open_signed_value() {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let mut writer = s.join("wallet").await;
     let mut reader = s.join("phone").await;
@@ -14874,14 +14394,7 @@ async fn test_record_deletion_restore_preserves_an_unproved_version_on_an_open_s
     assert!(!held.authenticated);
     assert_eq!(held.content.value(), Some(source.as_slice()));
     s.protocol.read_previous.store(true, SeqCst);
-    let restored = Box::pin(App::restore(
-        s.env(),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    ))
-    .await
-    .unwrap();
+    let restored = Box::pin(s.restore_in_place(&backup)).await.unwrap();
     let prior: serde_json::Value = serde_json::from_slice(
         &restored
             .protocol_get("sample", &written.key)
@@ -14896,7 +14409,6 @@ async fn test_record_deletion_restore_preserves_an_unproved_version_on_an_open_s
 
 #[tokio::test]
 async fn test_record_deletion_restore_refuses_content_changed_after_the_signed_write() {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let mut writer = s.join("wallet").await;
     let mut reader = s.join("phone").await;
@@ -14940,7 +14452,6 @@ async fn test_record_deletion_restore_refuses_content_changed_after_the_signed_w
 }
 
 async fn scope_of_previous_record(selected_wider: bool) {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let mut writer = s.join("wallet").await;
     let broad = &["sample-a", "sample-c"][..];
@@ -14983,14 +14494,7 @@ async fn scope_of_previous_record(selected_wider: bool) {
     );
     s.protocol.read_previous.store(true, SeqCst);
     s.protocol.previous_must_be_empty.store(true, SeqCst);
-    let restored = Box::pin(App::restore(
-        s.env(),
-        s.protocol.clone(),
-        World::config(),
-        &older,
-    ))
-    .await
-    .unwrap();
+    let restored = Box::pin(s.restore_in_place(&older)).await.unwrap();
     assert!(
         restored
             .protocol_get("sample", &written.key)
@@ -15016,14 +14520,7 @@ async fn test_record_deletion_earlier_layer_can_observe_the_current_delete_again
     let older = reader.backup_layered().await.unwrap();
     read_on(&mut reader).await;
     assert_eq!(deletion_receipts(&reader).await.len(), 1);
-    let mut restored = Box::pin(App::restore(
-        s.env(),
-        s.protocol.clone(),
-        World::config(),
-        &older,
-    ))
-    .await
-    .unwrap();
+    let mut restored = Box::pin(s.restore_in_place(&older)).await.unwrap();
     assert!(deletion_receipts(&restored).await.is_empty());
     restored.refresh_identity().await.unwrap();
     restored.read_record(&target).await.unwrap();
@@ -15036,17 +14533,13 @@ async fn test_record_deletion_earlier_layer_can_observe_the_current_delete_again
 
 #[tokio::test]
 async fn test_record_deletion_owner_keeps_an_issued_receipt_when_installing_an_earlier_layer() {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let (mut writer, mut reader, target, _, _) = unread_deletion(&s, &value(&["issued"])).await;
     let older = reader.backup_layered().await.unwrap();
     read_on(&mut reader).await;
     let saved = deletion_receipts(&reader).await;
     assert_eq!(saved.len(), 1);
-    writer
-        .put_record(&target, &value(&["issued", "renewed"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["issued", "renewed"]).await;
     read_on(&mut reader).await;
     assert!(reader.state.deletion_receipts.is_empty());
     s.protocol.keep_receipts.store(true, SeqCst);
@@ -15086,10 +14579,7 @@ async fn test_record_deletion_next_delete_has_its_own_receipt_and_hosted_absence
     let (mut writer, mut reader, target, first, _) = unread_deletion(&s, &value(&["issued"])).await;
     read_on(&mut reader).await;
     assert_eq!(reader.state.deletion_receipts.len(), 1);
-    writer
-        .put_record(&target, &value(&["issued", "another"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["issued", "another"]).await;
     reader.read_record(&target).await.unwrap();
     assert!(reader.state.deletion_receipts.is_empty());
     let key = writer.delete_record(&target, vec![]).await.unwrap().key;
@@ -15106,7 +14596,6 @@ async fn test_record_deletion_next_delete_has_its_own_receipt_and_hosted_absence
 
 #[tokio::test]
 async fn test_record_deletion_large_owner_write_keeps_the_original_observation() {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let (_, mut reader, _, hash, _) = unread_deletion(&s, &value(&["issued"])).await;
     s.protocol.large_receipt.store(true, SeqCst);
@@ -15147,7 +14636,6 @@ async fn observe_deletion(
     target: &RecordTarget,
     hold: bool,
 ) -> crate::app::AppBackup {
-    use std::sync::atomic::Ordering::SeqCst;
     let key = writer.record_key(target).unwrap();
     let revision = s.w.dispatch.record(&key).unwrap().revision;
     read_on(reader).await;
@@ -15178,9 +14666,7 @@ async fn observe_deletion(
 async fn test_record_deletion_zero_base_leaves_only_that_observation_behind() {
     let s = Setup::new();
     let (writer, mut reader, _, _, _) = unread_deletion(&s, &value(&["live"])).await;
-    s.protocol
-        .observation_unavailable
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.observation_unavailable.store(true, SeqCst);
     read_on(&mut reader).await;
     let mut backup = reader.backup_layered().await.unwrap();
     let valid = backup.deletions[0].id();
@@ -15201,17 +14687,8 @@ async fn test_record_deletion_zero_base_leaves_only_that_observation_behind() {
     reader.commit(tx).await.unwrap();
     let id = reader.app_id();
     drop(reader);
-    let loaded = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
-    let restored = Box::pin(App::restore(
-        s.env_on(Arc::new(MemoryStore::new())),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    ))
-    .await
-    .unwrap();
+    let loaded = s.load(id).await.unwrap();
+    let restored = Box::pin(s.restore_fresh(&backup)).await.unwrap();
     for mut app in [loaded, restored] {
         assert_eq!(app.state.deletions.keys().collect::<Vec<_>>(), [&valid]);
         assert!(
@@ -15224,7 +14701,6 @@ async fn test_record_deletion_zero_base_leaves_only_that_observation_behind() {
 
 #[tokio::test]
 async fn test_pause_before_a_put_back_is_kept_after_a_load() {
-    use std::sync::atomic::Ordering::SeqCst;
     let (s, _writer, reader, _) = Box::pin(scoped_deletion_backup(true)).await;
     s.protocol.hold_deletes.store(false, SeqCst);
     s.protocol.publish_records.store(true, SeqCst);
@@ -15235,9 +14711,7 @@ async fn test_pause_before_a_put_back_is_kept_after_a_load() {
     assert!(kept.is_some());
     other_copy_of("phone", &s.w.dispatch, &reader.cert().clone(), 1);
     drop(reader);
-    let mut app = App::load(s.env(), s.protocol.clone(), World::config(), me)
-        .await
-        .unwrap();
+    let mut app = s.load(me).await.unwrap();
     let applied = s.w.dispatch.applied().len();
     assert!(app.receive(None).await.unwrap().stopped);
     assert_eq!(app.pause().map(|pause| pause.n), Some(1));
@@ -15248,7 +14722,6 @@ async fn test_pause_before_a_put_back_is_kept_after_a_load() {
 
 #[tokio::test]
 async fn test_record_deletion_disqualified_hold_preserves_its_sent_replacement() {
-    use std::sync::atomic::Ordering::SeqCst;
     let (s, writer, mut reader, _) = Box::pin(scoped_deletion_backup(true)).await;
     s.protocol.hold_deletes.store(false, SeqCst);
     s.protocol.publish_records.store(true, SeqCst);
@@ -15275,25 +14748,9 @@ async fn test_record_deletion_disqualified_hold_preserves_its_sent_replacement()
     drop(reader);
     let mut fresh = backup.clone();
     fresh.own_doc = removed.signed().clone();
-    let restored = Box::pin(App::restore(
-        s.env_on(Arc::new(MemoryStore::new())),
-        s.protocol.clone(),
-        World::config(),
-        &fresh,
-    ))
-    .await
-    .unwrap();
-    let loaded = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
-    let in_place = Box::pin(App::restore(
-        s.env(),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    ))
-    .await
-    .unwrap();
+    let restored = Box::pin(s.restore_fresh(&fresh)).await.unwrap();
+    let loaded = s.load(id).await.unwrap();
+    let in_place = Box::pin(s.restore_in_place(&backup)).await.unwrap();
     for mut app in [restored, loaded, in_place] {
         assert_eq!(app.take_events().iter().filter(|e| matches!(e, AppEvent::KeptBatchDropped { batch_id, .. } if *batch_id == batch)).count(), 1);
         assert_eq!(app.app_id(), id);
@@ -15310,8 +14767,6 @@ async fn test_record_deletion_disqualified_hold_preserves_its_sent_replacement()
 }
 
 async fn assert_released_skipped_replacement_end_is_restored_once(expired: bool) {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let (s, writer, mut reader, _) = Box::pin(scoped_deletion_backup(true)).await;
     s.protocol.hold_deletes.store(false, SeqCst);
     s.protocol.publish_records.store(true, SeqCst);
@@ -15437,7 +14892,6 @@ async fn test_record_deletion_restore_leaves_distrusted_work_behind() {
 
 #[tokio::test]
 async fn test_deletion_retry_rechecks_the_scoped_delete_after_removal() {
-    use std::sync::atomic::Ordering::SeqCst;
     let (s, writer, mut reader, _) = Box::pin(scoped_deletion_backup(false)).await;
     remove_app(&s, writer.app_id());
     reader.refresh_identity().await.unwrap();
@@ -15474,7 +14928,6 @@ fn remove_with_closure(s: &Setup, cert: &AppCert, until: u64, distrust_from: u64
 }
 
 async fn removed_uniform_deletion(restore: bool) {
-    use std::sync::atomic::Ordering::SeqCst;
     let at = START + HOUR;
     for (until, distrust_from, counts) in [
         (at + 1, at, true),
@@ -15544,7 +14997,6 @@ async fn test_deletion_retry_checks_removed_writer_cutoffs() {
 #[tokio::test]
 async fn test_deletion_omits_a_removed_predecessor_at_its_closure() {
     use crate::app::deletion;
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let mut source = s.join("wallet").await;
     let mut writer = s.join("tablet").await;
@@ -15597,7 +15049,6 @@ async fn test_deletion_omits_a_removed_predecessor_at_its_closure() {
 
 #[tokio::test]
 async fn test_rule_put_back_hold_dated_outside() {
-    use std::sync::atomic::Ordering::SeqCst;
     for removed in [false, true] {
         let (s, writer, mut reader, _) = Box::pin(scoped_deletion_backup(true)).await;
         let hold = reader.state.put_backs.values().next().unwrap().clone();
@@ -15631,7 +15082,6 @@ async fn test_rule_put_back_hold_dated_outside() {
 
 #[tokio::test]
 async fn test_deletion_listed_app_closed_until_applies_to_uniform_policy() {
-    use std::sync::atomic::Ordering::SeqCst;
     let at = START + HOUR;
     for restore in [true, false] {
         for (until, counts) in [(at + 1, true), (at, false)] {
@@ -15684,7 +15134,6 @@ async fn test_deletion_listed_app_closed_until_applies_to_uniform_policy() {
 
 #[tokio::test]
 async fn test_put_back_rechecks_original_delete_before_notifying_successor() {
-    use std::sync::atomic::Ordering::SeqCst;
     for revoked in [false, true] {
         let (s, mut writer, mut reader, target) = Box::pin(delete_scoped_record()).await;
         let _ = Box::pin(observe_deletion(
@@ -15701,10 +15150,7 @@ async fn test_put_back_rechecks_original_delete_before_notifying_successor() {
         let id = hold.observation.id();
         let key = hold.observation.key;
         // Another current app writes a qualifying successor over the delete.
-        third
-            .put_record(&target, &value(&["original"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut third, &target, &["original"]).await;
         if revoked {
             remove_app(&s, writer.app_id());
             reader.refresh_identity().await.unwrap();
@@ -15731,7 +15177,6 @@ async fn test_put_back_rechecks_original_delete_before_notifying_successor() {
 
 #[tokio::test]
 async fn test_bare_feed_stub_dates_retained_deletion_and_rechecks_grant() {
-    use std::sync::atomic::Ordering::SeqCst;
     let at = START + HOUR;
     for (until, counts) in [(at + 1, true), (at, false)] {
         let s = Setup::new();
@@ -15760,10 +15205,7 @@ async fn test_bare_feed_stub_dates_retained_deletion_and_rechecks_grant() {
         // verified envelope carries the original write time `at`.
         let _ = third.read_record_fresh(&target).await.unwrap();
         s.w.clock.set_ms(at + 15);
-        third
-            .put_record(&target, &value(&["other"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut third, &target, &["other"]).await;
         // Close the writer's earlier certificate while keeping the writer listed.
         let old_cert = writer.cert().clone();
         let renewed_cert =
@@ -15796,7 +15238,6 @@ async fn test_bare_feed_stub_dates_retained_deletion_and_rechecks_grant() {
 
 #[tokio::test]
 async fn test_put_back_reread_dates_the_delete_before_its_callback() {
-    use std::sync::atomic::Ordering::SeqCst;
     let (s, _, mut reader, _) = Box::pin(scoped_deletion_backup(true)).await;
     let mut hold = reader.state.put_backs.values().next().unwrap().clone();
     let proved = hold.observation.written_at_ms.unwrap();
@@ -15828,9 +15269,7 @@ async fn test_record_deletion_load_drops_distrusted_work_once() {
         let id = reader.app_id();
         drop(reader);
         for _ in 0..2 {
-            let mut loaded = App::load(s.env(), s.protocol.clone(), World::config(), id)
-                .await
-                .unwrap();
+            let mut loaded = s.load(id).await.unwrap();
             assert!(loaded.state.deletions.is_empty() && loaded.state.put_backs.is_empty());
             assert_eq!(
                 loaded
@@ -15886,18 +15325,9 @@ async fn undated_stored_duties(source: UndatedDutySource) {
                 let app_id = reader.app_id();
                 drop(reader);
                 if matches!(source, UndatedDutySource::Load) {
-                    App::load(s.env(), s.protocol.clone(), World::config(), app_id)
-                        .await
-                        .unwrap()
+                    s.load(app_id).await.unwrap()
                 } else {
-                    Box::pin(App::restore(
-                        s.env(),
-                        s.protocol.clone(),
-                        World::config(),
-                        &earlier,
-                    ))
-                    .await
-                    .unwrap()
+                    Box::pin(s.restore_in_place(&earlier)).await.unwrap()
                 }
             }
             UndatedDutySource::Backup => {
@@ -15944,7 +15374,6 @@ async fn test_rule_restore_in_place_undated() {
 async fn test_rule_put_back_hold_undated() {
     let (s, mut creator, mut reader, target) = Box::pin(delete_scoped_record()).await;
     read_on(&mut reader).await;
-    use std::sync::atomic::Ordering::SeqCst;
     s.protocol.observe_deletes.store(true, SeqCst);
     s.protocol.hold_deletes.store(true, SeqCst);
     s.protocol.prepare_with_receipt.store(true, SeqCst);
@@ -16027,7 +15456,6 @@ async fn test_rule_restore_fresh_undated() {
 
 #[tokio::test]
 async fn test_record_deletion_restored_named_source_needs_its_own_version_proof() {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let mut writer = s.join("wallet").await;
     let mut reader = s.join("phone").await;
@@ -16056,14 +15484,7 @@ async fn test_record_deletion_restored_named_source_needs_its_own_version_proof(
         .unwrap()
         .source
         .proof = None;
-    let mut restored = Box::pin(App::restore(
-        s.env_on(Arc::new(MemoryStore::new())),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    ))
-    .await
-    .unwrap();
+    let mut restored = Box::pin(s.restore_fresh(&backup)).await.unwrap();
     s.protocol.observation_unavailable.store(false, SeqCst);
     restored.refresh_identity().await.unwrap();
     read_on(&mut restored).await;
@@ -16074,20 +15495,13 @@ async fn test_record_deletion_restored_named_source_needs_its_own_version_proof(
 
 #[tokio::test]
 async fn test_record_deletion_restore_an_older_signed_source_is_not_the_exact_predecessor() {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let mut writer = s.join("wallet").await;
     let mut reader = s.join("phone").await;
     let target = s.target("protected");
-    writer
-        .put_record(&target, &value(&["older"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["older"]).await;
     let older = writer.shared_evidence().await.unwrap().ops.pop().unwrap();
-    writer
-        .put_record(&target, &value(&["older", "current"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["older", "current"]).await;
     read_on(&mut reader).await;
     s.protocol.observe_deletes.store(true, SeqCst);
     s.protocol.observation_unavailable.store(true, SeqCst);
@@ -16095,14 +15509,7 @@ async fn test_record_deletion_restore_an_older_signed_source_is_not_the_exact_pr
     read_on(&mut reader).await;
     let mut backup = reader.backup().await.unwrap();
     backup.deletions[0].predecessor.as_mut().unwrap().source = older;
-    let mut restored = Box::pin(App::restore(
-        s.env_on(Arc::new(MemoryStore::new())),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    ))
-    .await
-    .unwrap();
+    let mut restored = Box::pin(s.restore_fresh(&backup)).await.unwrap();
     restored.refresh_identity().await.unwrap();
     s.protocol.observation_unavailable.store(false, SeqCst);
     read_on(&mut restored).await;
@@ -16113,7 +15520,6 @@ async fn test_record_deletion_restore_an_older_signed_source_is_not_the_exact_pr
 
 #[tokio::test]
 async fn test_record_deletion_an_earlier_view_preserves_the_restored_acknowledgement() {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let mut writer = s.join("wallet").await;
     let mut reader = s.join("phone").await;
@@ -16132,14 +15538,7 @@ async fn test_record_deletion_an_earlier_view_preserves_the_restored_acknowledge
     let receipts = deletion_receipts(&reader).await;
     assert_eq!(receipts.len(), 1);
     let backup = reader.backup_layered().await.unwrap();
-    let mut restored = Box::pin(App::restore(
-        s.env_on(Arc::new(MemoryStore::new())),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    ))
-    .await
-    .unwrap();
+    let mut restored = Box::pin(s.restore_fresh(&backup)).await.unwrap();
     restored.refresh_identity().await.unwrap();
     let current = s.w.dispatch.record(&key).unwrap();
     show_older(&s, &restored, &target, prior, true);
@@ -16163,7 +15562,6 @@ enum OwnTarget {
 }
 
 async fn own_write_while_deletion_is_owed(which: OwnTarget) {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let original = value(&["issued"]);
     let (mut writer, mut reader, deleted, hash, _) = unread_deletion(&s, &original).await;
@@ -16173,10 +15571,7 @@ async fn own_write_while_deletion_is_owed(which: OwnTarget) {
         s.target("another record")
     };
     if which == OwnTarget::Existing {
-        reader
-            .put_record(&target, &value(&["older"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut reader, &target, &["older"]).await;
     }
     s.protocol.observation_unavailable.store(true, SeqCst);
     read_on(&mut reader).await;
@@ -16308,10 +15703,7 @@ async fn test_records_delete_view_requires_the_signed_operation_hash() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("bob");
-    wallet
-        .put_record(&target, &value(&["one"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["one"]).await;
     let before = phone.read_record(&target).await.unwrap().unwrap();
     let key = wallet.delete_record(&target, vec![]).await.unwrap().key;
     let observed = phone
@@ -16409,10 +15801,7 @@ async fn recovery_after_delete_upload(uploaded: UploadedDelete) {
     };
     let writer = offline_writer.as_mut().unwrap_or(&mut wallet);
     let target = s.target("bob");
-    writer
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(writer, &target, &["a"]).await;
     let key = writer.delete_record(&target, vec![]).await.unwrap().key;
     if without_receipt {
         s.w.dispatch.lock().shared.hide_proofs = true;
@@ -16420,9 +15809,7 @@ async fn recovery_after_delete_upload(uploaded: UploadedDelete) {
     }
     let original_delete = s.w.dispatch.record(&key).unwrap();
     assert!(original_delete.state.deleted);
-    s.protocol
-        .observe_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
     let held = reader.read_record(&target).await.unwrap().unwrap();
     assert_eq!(held.content, RecordContent::Deleted);
     assert_eq!(reader.state.deletion_receipts.len(), 1);
@@ -16639,17 +16026,11 @@ async fn renewal_widening_a_listing(split: bool) {
     let mut wallet = join_scoped(&s, "wallet", &["sample-a:kiosk"]).await;
     let mut phone = s.join("phone").await;
     let till = RecordTarget::new(family.sub_scope("till").unwrap(), b"t1");
-    phone
-        .put_record(&till, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &till, &["a"]).await;
     let key = phone.record_key(&till).unwrap();
     for n in 0..crate::app::LISTING_PAGES_PER_READ + 2 {
         let target = RecordTarget::new(big.sub_scope("kiosk").unwrap(), format!("b{n}").as_bytes());
-        phone
-            .put_record(&target, &value(&["b"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut phone, &target, &["b"]).await;
     }
     wallet.receive_known(None).await.unwrap();
     s.w.clock.advance_ms(3_000);
@@ -16952,9 +16333,7 @@ async fn test_records_listing_that_goes_on_still_publishes_what_is_owed_once_a_r
     // four reads.
     for n in 0..3 * crate::app::LISTING_PAGES_PER_READ + 2 {
         let target = RecordTarget::new(items(), format!("n{n}").as_bytes());
-        app.put_record(&target, &value(&["a"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut app, &target, &["a"]).await;
     }
     app.receive_known(None).await.unwrap();
     s.w.clock.advance_ms(3_000);
@@ -17037,10 +16416,7 @@ async fn test_records_renewal_another_device_took_that_widens_lists_the_family()
     let mut wallet = join_scoped(&s, "wallet", &["sample-a:kiosk"]).await;
     let mut phone = s.join("phone").await;
     let till = RecordTarget::new(family.sub_scope("till").unwrap(), b"t1");
-    phone
-        .put_record(&till, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &till, &["a"]).await;
     let key = phone.record_key(&till).unwrap();
     wallet.receive(None).await.unwrap();
     s.w.clock.advance_ms(3_000);
@@ -17105,10 +16481,7 @@ async fn test_records_own_delete_keeps_what_was_seen() {
         let mut wallet = s.join("wallet").await;
         let mut phone = s.join("phone").await;
         let target = s.target("n1");
-        phone
-            .put_record(&target, &value(&["a"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut phone, &target, &["a"]).await;
         wallet.receive(None).await.unwrap();
         let key = wallet.record_key(&target).unwrap();
         let before = wallet.record_seen(&key).await.unwrap();
@@ -17156,10 +16529,7 @@ async fn seen_then_deleted(s: &Setup) -> (App, App, RecordTarget, [u8; 32]) {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     wallet.receive_known(None).await.unwrap();
     let key = wallet.record_key(&target).unwrap();
     wallet.delete_record(&target, vec![]).await.unwrap();
@@ -17175,9 +16545,7 @@ fn lifetime_version(version: RecordVersion) -> Vec<u8> {
 #[tokio::test]
 async fn test_record_lifetime_ends_for_the_deleting_app_and_its_reader() {
     let s = Setup::new();
-    s.protocol
-        .end_mark_at_delete
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.end_mark_at_delete.store(true, SeqCst);
     let (wallet, mut phone, target, key) = seen_then_deleted(&s).await;
     let wallet_id = wallet.app_id();
     assert_eq!(wallet.record_seen(&key).await.unwrap(), None);
@@ -17194,19 +16562,11 @@ async fn test_record_lifetime_ends_for_the_deleting_app_and_its_reader() {
         Some(ended.clone())
     );
     drop(wallet);
-    let mut wallet = App::load(s.env(), s.protocol.clone(), World::config(), wallet_id)
-        .await
-        .unwrap();
-    phone
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    let mut wallet = s.load(wallet_id).await.unwrap();
+    put_items(&mut phone, &target, &["b"]).await;
     assert!(matches!(wallet.read_record_fresh(&target).await.unwrap(),
         RecordRead::Fresh(r) if ids(r.content.value()) == ["b"]));
-    phone
-        .put_record(&target, &value(&["c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["c"]).await;
     assert!(matches!(
         wallet.read_record_fresh(&target).await.unwrap(),
         RecordRead::Kept {
@@ -17227,15 +16587,11 @@ async fn test_record_lifetime_ends_for_the_deleting_app_and_its_reader() {
 #[tokio::test]
 async fn test_record_lifetime_keeps_its_mark_through_an_unreadable_value_and_reload() {
     let s = Setup::new();
-    s.protocol
-        .end_mark_at_delete
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.end_mark_at_delete.store(true, SeqCst);
     let (wallet, _phone, target, key) = second_device_write_unopened(&s).await;
     let id = wallet.app_id();
     drop(wallet);
-    let mut wallet = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut wallet = s.load(id).await.unwrap();
     assert!(matches!(
         wallet.shared_record(&key).await.unwrap().unwrap().content,
         RecordContent::Unreadable(Unopened::KeyNotHeld { .. })
@@ -17258,17 +16614,12 @@ async fn test_record_lifetime_keeps_its_mark_through_an_unreadable_value_and_rel
 async fn test_record_lifetime_waits_for_a_delete_view_covering_the_upload() {
     Box::pin(async {
         let s = Setup::new();
-        s.protocol
-            .end_mark_at_delete
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.end_mark_at_delete.store(true, SeqCst);
         let mut wallet = s.join("wallet").await;
         let mut phone = s.join("phone").await;
         let target = s.target("shared");
         let key = wallet.record_key(&target).unwrap();
-        phone
-            .put_record(&target, &value(&["a"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut phone, &target, &["a"]).await;
         wallet.read_record_fresh(&target).await.unwrap();
         let mark = wallet.record_seen(&key).await.unwrap().unwrap();
         phone.delete_record(&target, vec![]).await.unwrap();
@@ -17301,9 +16652,7 @@ async fn test_record_lifetime_waits_for_a_delete_view_covering_the_upload() {
         ));
         let id = wallet.app_id();
         drop(wallet);
-        let mut wallet = App::load(s.env(), s.protocol.clone(), World::config(), id)
-            .await
-            .unwrap();
+        let mut wallet = s.load(id).await.unwrap();
         assert_eq!(
             wallet.record_seen(&key).await.unwrap().as_deref(),
             Some(mark.as_slice())
@@ -17343,9 +16692,7 @@ async fn test_record_lifetime_waits_for_a_delete_view_covering_the_upload() {
 #[tokio::test]
 async fn test_record_lifetime_commits_the_deleted_value_and_mark_together() {
     let s = Setup::new();
-    s.protocol
-        .end_mark_at_delete
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.end_mark_at_delete.store(true, SeqCst);
     let store = Arc::new(FailingRecordCommit {
         inner: MemoryStore::new(),
         armed: std::sync::Mutex::new(None),
@@ -17362,10 +16709,7 @@ async fn test_record_lifetime_commits_the_deleted_value_and_mark_together() {
     let mut phone = s.join("phone").await;
     let target = s.target("shared");
     let key = wallet.record_key(&target).unwrap();
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     wallet.read_record_fresh(&target).await.unwrap();
     phone.delete_record(&target, vec![]).await.unwrap();
     *store.armed.lock().unwrap() = Some(0);
@@ -17404,17 +16748,13 @@ async fn test_record_lifetime_commits_the_deleted_value_and_mark_together() {
 /// verified deletion. A callback failure or oversized local write leaves it for retry.
 #[tokio::test]
 async fn test_record_lifetime_owner_can_retry_a_deletion_without_a_native_mark() {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     s.protocol.end_mark_at_delete.store(true, SeqCst);
     let mut phone = s.join("phone").await;
     let mut wallet = s.join("wallet").await;
     let target = s.target("shared");
     let key = wallet.record_key(&target).unwrap();
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     phone.delete_record(&target, vec![]).await.unwrap();
     assert_eq!(wallet.record_seen(&key).await.unwrap(), None);
     for setting in [
@@ -17481,10 +16821,7 @@ async fn test_records_own_delete_twice_keeps_the_mark() {
     let held = wallet.record_seen(&key).await.unwrap().unwrap();
     assert_eq!(ids(Some(&held)), ["a"]);
     phone.receive(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["b"]).await;
     let report = wallet.receive(None).await.unwrap();
     assert!(
         flagged_by(&report.events, &key, phone.app_id()),
@@ -17503,20 +16840,14 @@ async fn test_records_another_apps_delete_keeps_the_mark() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     wallet.receive(None).await.unwrap();
     let key = wallet.record_key(&target).unwrap();
     phone.delete_record(&target, vec![]).await.unwrap();
     wallet.receive(None).await.unwrap();
     let held = wallet.record_seen(&key).await.unwrap().unwrap();
     assert_eq!(ids(Some(&held)), ["a"]);
-    phone
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["b"]).await;
     let report = wallet.receive(None).await.unwrap();
     assert!(
         flagged_by(&report.events, &key, phone.app_id()),
@@ -17539,10 +16870,7 @@ async fn test_records_own_delete_of_a_record_never_seen_keeps_no_mark() {
     let _ = wallet.delete_record(&target, vec![]).await;
     assert_eq!(wallet.record_seen(&key).await.unwrap(), None);
     phone.receive(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["b"]).await;
     let report = wallet.receive(None).await.unwrap();
     assert!(
         !report
@@ -17565,23 +16893,13 @@ async fn test_records_own_delete_mark_is_carried_by_a_backup() {
     let (mut wallet, mut phone, target, key) = seen_then_deleted(&s).await;
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
-    let mut restored = App::restore(
-        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = s.restore_fresh(&backup).await.unwrap();
     assert_eq!(
         ids(restored.record_seen(&key).await.unwrap().as_deref()),
         ["a"]
     );
     phone.receive(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["b"]).await;
     let report = restored.receive(None).await.unwrap();
     assert!(
         flagged_by(&report.events, &key, phone.app_id()),
@@ -17598,10 +16916,7 @@ async fn test_records_own_delete_is_never_refused_for_its_mark() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     wallet.receive(None).await.unwrap();
     let key = wallet.record_key(&target).unwrap();
     *s.protocol.pad.lock().unwrap() = MAX_SEEN_MARK_BYTES;
@@ -17625,10 +16940,7 @@ async fn test_records_own_delete_put_back_over_a_flagged_write_keeps_the_mark() 
     let (mut wallet, mut phone, target, key) = seen_then_deleted(&s).await;
     let deleted = wallet.shared_record(&key).await.unwrap().unwrap().version;
     phone.receive(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["b"]).await;
     s.protocol.bases.lock().unwrap().clear();
     let report = wallet.receive(None).await.unwrap();
     assert!(flagged_by(&report.events, &key, phone.app_id()));
@@ -17647,10 +16959,7 @@ async fn test_records_own_delete_put_back_over_a_flagged_write_keeps_the_mark() 
     let held = wallet.record_seen(&key).await.unwrap().unwrap();
     assert_eq!(ids(Some(&held)), ["a"]);
     phone.receive(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["c"]).await;
     let report = wallet.receive(None).await.unwrap();
     assert!(
         flagged_by(&report.events, &key, phone.app_id()),
@@ -17706,10 +17015,7 @@ async fn test_records_own_write_read_in_the_feed_first_isnt_flagged() {
     let s = Setup::new();
     let mut wallet = s.join("wallet").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
@@ -17773,19 +17079,14 @@ async fn test_records_own_write_read_in_the_feed_first_marks_what_it_wrote() {
     let s = Setup::new();
     let mut wallet = s.join("wallet").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a", "x"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "x"]).await;
     let key = wallet.record_key(&target).unwrap();
     own_write_read_in_the_feed_first(&s, &mut wallet, &target, &["b"]).await;
     let held = wallet.record_seen(&key).await.unwrap().unwrap();
     let mark = ids(Some(&held));
     let mut till = s.join("till").await;
     till.receive(None).await.unwrap();
-    till.put_record(&target, &value(&["b", "c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut till, &target, &["b", "c"]).await;
     let report = wallet.receive(None).await.unwrap();
     assert!(
         !flagged_by(&report.events, &key, till.app_id()),
@@ -17806,9 +17107,7 @@ async fn test_records_own_write_back_read_in_the_feed_first_marks_what_it_wrote(
     let mark = ids(Some(&held));
     let mut till = s.join("till").await;
     till.receive(None).await.unwrap();
-    till.put_record(&target, &value(&["b", "c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut till, &target, &["b", "c"]).await;
     let report = wallet.receive(None).await.unwrap();
     assert!(
         !flagged_by(&report.events, &key, till.app_id()),
@@ -17828,10 +17127,7 @@ async fn test_records_second_device_write_is_the_apps_own() {
     let mut phone = s.join("phone").await;
     a.set_multi_device(true).await.unwrap();
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a", "x"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a", "x"]).await;
     a.receive(None).await.unwrap();
     let key = a.record_key(&target).unwrap();
     let backup = a.backup().await.unwrap();
@@ -17848,7 +17144,7 @@ async fn test_records_second_device_write_is_the_apps_own() {
     b.end_reconcile_all().await.unwrap();
     a.take_device_keys(b.device_keys()).await.unwrap();
     assert_eq!(a.app_id(), b.app_id());
-    b.put_record(&target, &value(&["a"]), vec![]).await.unwrap();
+    put_items(&mut b, &target, &["a"]).await;
     let report = a.receive(None).await.unwrap();
     assert!(
         !flagged_by(&report.events, &key, a.app_id()),
@@ -17876,15 +17172,9 @@ async fn test_records_receive_checks_the_mark_of_the_preceding_write() {
     let key = wallet.record_key(&target).unwrap();
     wallet.receive_known(None).await.unwrap();
     phone.receive_known(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["n1", "first"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["n1", "first"]).await;
     wallet.receive_known(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["n1", "first", "second"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["n1", "first", "second"]).await;
     s.protocol.append_item_on_note.store(true, Relaxed);
     {
         let bob = s.peer.lock();
@@ -17962,9 +17252,7 @@ async fn test_records_qualified_mark_holds_an_incomplete_own_write_across_load()
     assert!(held.not_taken);
     assert_eq!(held.content.value(), Some(original.as_slice()));
     drop(wallet);
-    let mut wallet = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut wallet = s.load(id).await.unwrap();
     assert!(wallet.shared_record(&key).await.unwrap().unwrap().not_taken);
     assert_eq!(
         wallet.record_seen(&key).await.unwrap().as_deref(),
@@ -17999,10 +17287,7 @@ async fn second_device(s: &Setup) -> (App, App, RecordTarget, [u8; 32]) {
     let mut phone = s.join("phone").await;
     a.set_multi_device(true).await.unwrap();
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a", "x"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a", "x"]).await;
     a.receive_known(None).await.unwrap();
     let key = a.record_key(&target).unwrap();
     let backup = a.backup().await.unwrap();
@@ -18027,7 +17312,7 @@ async fn second_device(s: &Setup) -> (App, App, RecordTarget, [u8; 32]) {
 async fn test_records_second_device_write_read_in_a_view_is_the_apps_own() {
     let s = Setup::new();
     let (mut a, mut b, target, key) = second_device(&s).await;
-    b.put_record(&target, &value(&["a"]), vec![]).await.unwrap();
+    put_items(&mut b, &target, &["a"]).await;
     let read = a.read_record(&target).await.unwrap().unwrap();
     assert_eq!(ids(read.content.value()), ["a"]);
     assert!(!read.flagged);
@@ -18049,7 +17334,7 @@ async fn test_records_second_device_write_read_in_a_listing_is_the_apps_own() {
     let (mut a, mut b, target, key) = second_device(&s).await;
     let now = s.w.clock.now_ms();
     s.w.dispatch.push_missed(1, now, now);
-    b.put_record(&target, &value(&["a"]), vec![]).await.unwrap();
+    put_items(&mut b, &target, &["a"]).await;
     let report = a.receive(None).await.unwrap();
     assert!(
         !flagged_by(&report.events, &key, a.app_id()),
@@ -18070,10 +17355,7 @@ async fn test_records_own_delete_read_in_the_feed_first_keeps_the_mark() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     wallet.receive(None).await.unwrap();
     let key = wallet.record_key(&target).unwrap();
     s.w.dispatch
@@ -18119,29 +17401,17 @@ async fn test_records_second_device_write_waiting_for_its_key_keeps_the_mark() {
     let mut phone = s.join("phone").await;
     a.set_multi_device(true).await.unwrap();
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a", "x"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a", "x"]).await;
     a.receive(None).await.unwrap();
     let key = a.record_key(&target).unwrap();
     let backup = a.backup().await.unwrap();
-    let mut b = App::restore(
-        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut b = s.restore_fresh(&backup).await.unwrap();
     b.receive(None).await.unwrap();
     b.end_reconcile_all().await.unwrap();
     a.take_device_keys(b.device_keys()).await.unwrap();
     rotate_data_epoch(&s, &[&a, &phone]);
     // B keeps everything, at the new epoch.
-    b.put_record(&target, &value(&["a", "x", "y"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut b, &target, &["a", "x", "y"]).await;
     assert_eq!(b.data_epoch(), 2);
     let read = a.read_record(&target).await.unwrap().unwrap();
     assert!(
@@ -18155,10 +17425,7 @@ async fn test_records_second_device_write_waiting_for_its_key_keeps_the_mark() {
     let after_b = ids(a.record_seen(&key).await.unwrap().as_deref());
     // The phone drops x and y, and A reads that unopened too before its feed.
     phone.receive(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     a.read_record(&target).await.unwrap();
     let report = a.receive(None).await.unwrap();
     let held = a.shared_record(&key).await.unwrap().unwrap();
@@ -18184,21 +17451,12 @@ async fn test_records_protocol_observations_follow_the_record_and_its_selected_b
     let key = wallet.record_key(&target).unwrap();
     wallet.receive(None).await.unwrap();
     phone.receive(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["first"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["first"]).await;
     // A superseded record is served as a stub (Dispatch wire 7.5). Read the first
     // value before its replacement, then read two still-live writes in one page.
     wallet.receive(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["first", "second"]), vec![])
-        .await
-        .unwrap();
-    phone
-        .put_record(&s.target("n2"), &value(&["other"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["first", "second"]).await;
+    put_items(&mut phone, &s.target("n2"), &["other"]).await;
     wallet.receive(None).await.unwrap();
     assert_eq!(
         ids(wallet
@@ -18208,10 +17466,7 @@ async fn test_records_protocol_observations_follow_the_record_and_its_selected_b
             .as_deref()),
         ["first", "second", "other"]
     );
-    wallet
-        .put_record(&target, &value(&["third"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["third"]).await;
     assert!(matches!(
         wallet.read_record_fresh(&target).await.unwrap(),
         RecordRead::Fresh(_)
@@ -18244,14 +17499,7 @@ async fn test_records_protocol_observations_follow_the_record_and_its_selected_b
         ]
     );
     let backup = wallet.backup_layered().await.unwrap();
-    let restored = App::restore(
-        s.env_on(Arc::new(MemoryStore::new())),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let restored = s.restore_fresh(&backup).await.unwrap();
     assert_eq!(
         ids(restored
             .protocol_get("sample", b"accepted-items")
@@ -18273,10 +17521,7 @@ async fn test_records_protocol_observation_waits_for_its_local_writes() {
     let target = s.target("n1");
     let key = wallet.record_key(&target).unwrap();
     wallet.receive(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["first"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["first"]).await;
     s.protocol.observe_values.store(true, Relaxed);
     s.protocol
         .observation_bytes
@@ -18300,9 +17545,7 @@ async fn test_records_protocol_observation_waits_for_its_local_writes() {
     let me = wallet.app_id();
     drop(wallet);
     s.protocol.observation_bytes.store(0, Relaxed);
-    let mut wallet = App::load(s.env(), s.protocol.clone(), World::config(), me)
-        .await
-        .unwrap();
+    let mut wallet = s.load(me).await.unwrap();
     wallet.receive(None).await.unwrap();
     assert_eq!(
         ids(wallet
@@ -18332,10 +17575,7 @@ async fn test_records_own_write_read_in_the_feed_first_marks_b_before_and_after_
     let s = Setup::new();
     let mut wallet = s.join("wallet").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     let me = wallet.app_id();
     s.w.dispatch
@@ -18372,9 +17612,7 @@ async fn test_records_own_write_read_in_the_feed_first_marks_b_before_and_after_
     // Another app, which took ["b"], writes ["b", "c"] on top of it.
     let mut till = s.join("till").await;
     till.receive(None).await.unwrap();
-    till.put_record(&target, &value(&["b", "c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut till, &target, &["b", "c"]).await;
     let report = wallet.receive(None).await.unwrap();
     assert!(
         !flagged_by(&report.events, &key, till.app_id()),
@@ -18395,28 +17633,16 @@ async fn second_device_write_unopened(s: &Setup) -> (App, App, RecordTarget, [u8
     let mut phone = s.join("phone").await;
     a.set_multi_device(true).await.unwrap();
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a", "x"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a", "x"]).await;
     a.receive_known(None).await.unwrap();
     let key = a.record_key(&target).unwrap();
     let backup = a.backup().await.unwrap();
-    let mut b = App::restore(
-        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut b = s.restore_fresh(&backup).await.unwrap();
     b.receive_known(None).await.unwrap();
     b.end_reconcile_all().await.unwrap();
     a.take_device_keys(b.device_keys()).await.unwrap();
     rotate_data_epoch(s, &[&a, &phone]);
-    b.put_record(&target, &value(&["a", "x", "y"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut b, &target, &["a", "x", "y"]).await;
     assert_eq!(b.data_epoch(), 2);
     let read = a.read_record(&target).await.unwrap().unwrap();
     assert!(
@@ -18470,10 +17696,7 @@ async fn test_records_second_device_write_reopened_with_its_key_marks_its_value(
         ["a", "x", "y"],
         "the mark once the record reopens"
     );
-    phone
-        .put_record(&target, &value(&["a", "x"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a", "x"]).await;
     let report = a.receive(None).await.unwrap();
     assert!(
         flagged_by(&report.events, &key, phone.app_id()),
@@ -18490,9 +17713,7 @@ async fn test_records_second_device_write_reopened_with_its_key_marks_its_value(
 async fn test_records_second_device_write_reopened_by_a_key_fetch_marks_its_value() {
     let s = Setup::new();
     let (mut a, mut phone, target, key) = second_device_write_unopened(&s).await;
-    a.put_record(&s.target("n2"), &value(&["z"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut a, &s.target("n2"), &["z"]).await;
     assert_eq!(a.data_epoch(), 2, "the key taken by the write");
     let held = a.shared_record(&key).await.unwrap().unwrap();
     assert_eq!(ids(held.content.value()), ["a", "x", "y"], "reopened");
@@ -18501,10 +17722,7 @@ async fn test_records_second_device_write_reopened_by_a_key_fetch_marks_its_valu
         ["a", "x", "y"],
         "the mark once the record reopens"
     );
-    phone
-        .put_record(&target, &value(&["a", "x"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a", "x"]).await;
     let report = a.receive(None).await.unwrap();
     assert!(
         flagged_by(&report.events, &key, phone.app_id()),
@@ -18624,10 +17842,7 @@ async fn test_records_own_key_write_after_its_removal_cutoff_isnt_trusted() {
     let s = Setup::new();
     let (mut wallet, mut device, _) = removed_app_and_its_second_device(&s).await;
     let late = s.target("late");
-    wallet
-        .put_record(&late, &value(&["l"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &late, &["l"]).await;
     let key = wallet.record_key(&late).unwrap();
     device.read_record(&late).await.unwrap();
     let held = device.shared_record(&key).await.unwrap();
@@ -18641,10 +17856,7 @@ async fn test_records_own_key_undated_write_after_its_removal_is_doubtful() {
     let s = Setup::new();
     let (mut wallet, mut device, _) = removed_app_and_its_second_device(&s).await;
     let late = s.target("late");
-    wallet
-        .put_record(&late, &value(&["l"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &late, &["l"]).await;
     let key = wallet.record_key(&late).unwrap();
     s.w.dispatch.lock().shared.hide_proofs = true;
     device.read_record(&late).await.unwrap();
@@ -18678,16 +17890,10 @@ async fn test_records_regression_shown_at_an_implausible_version_is_caught_later
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     let key = phone.record_key(&target).unwrap();
     wallet.receive(None).await.unwrap();
-    phone
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["b"]).await;
     let honest = s.w.dispatch.record(&key).unwrap();
     {
         let mut dispatch = s.w.dispatch.lock();
@@ -18708,10 +17914,7 @@ async fn test_records_regression_shown_at_an_implausible_version_is_caught_later
         rules.iter().any(|rule| rule.contains("dropped")),
         "{rules:?}"
     );
-    phone
-        .put_record(&target, &value(&["b", "c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["b", "c"]).await;
     wallet.receive(None).await.unwrap();
     let held = wallet.shared_record(&key).await.unwrap().unwrap();
     assert_eq!(ids(held.content.value()), vec!["a"]);
@@ -18735,10 +17938,7 @@ async fn test_records_write_served_with_an_earlier_cert_names_no_app() {
     let mut phone = s.join("phone").await;
     let (mut wallet, _, _, earlier) = own_write_under_a_closed_renewal(&s).await;
     let target = s.target("n2");
-    wallet
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["b"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.dispatch
         .lock()
@@ -18786,10 +17986,7 @@ async fn earlier_cert_view() -> (Setup, App, RecordTarget, [u8; 32]) {
     let mut phone = s.join("phone").await;
     let (mut wallet, _, _, earlier) = own_write_under_a_closed_renewal(&s).await;
     let target = s.target("n2");
-    wallet
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["b"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.dispatch
         .lock()
@@ -18885,10 +18082,7 @@ async fn test_records_flagged_writes_are_bounded_per_record() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     wallet.receive(None).await.unwrap();
     let mut versions = Vec::new();
     let mut flags = 0;
@@ -18920,17 +18114,11 @@ async fn test_records_upload_under_a_reduced_renewal_is_written_over() {
     let mut phone = s.join("phone").await;
     let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     let key = wallet.record_key(&target).unwrap();
     phone.receive(None).await.unwrap();
     assert!(phone.shared_record(&key).await.unwrap().is_some());
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     s.w.clock.advance_ms(DAY_MS);
     let earlier = wallet.cert().clone();
     let renewed = renewal_of(&s, "wallet", &["sample-c"]);
@@ -18980,10 +18168,7 @@ async fn test_records_write_of_another_collection_at_the_key_read_is_flagged() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    phone
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &target, &["a"]).await;
     let key = phone.record_key(&target).unwrap();
     let genuine = s.w.dispatch.lock().shared.records[&key].op.clone();
     let mut body = SignedOp::peek(&genuine).unwrap().body().clone();
@@ -19017,10 +18202,7 @@ async fn test_records_failing_directory_is_asked_once_a_minute() {
     let mut phone = s.join("phone").await;
     let (mut wallet, _, _, earlier) = own_write_under_a_closed_renewal(&s).await;
     let target = s.target("n2");
-    wallet
-        .put_record(&target, &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["b"]).await;
     let key = wallet.record_key(&target).unwrap();
     s.w.dispatch
         .lock()
@@ -19067,10 +18249,7 @@ async fn test_records_unnamed_write_follows_the_version_its_proof_gives() {
     phone.read_record(&target).await.unwrap();
     let taken = phone.shared_record(&key).await.unwrap().unwrap();
     assert!(!taken.not_taken && !taken.flagged);
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     let proven = {
         let mut dispatch = s.w.dispatch.lock();
         let held = dispatch.shared.records.get_mut(&key).unwrap();
@@ -19110,10 +18289,7 @@ async fn test_records_undated_write_under_a_closed_renewal_is_not_taken_until_on
     let (mut wallet, target, key, earlier) = own_write_under_a_closed_renewal(&s).await;
     phone.refresh_identity().await.unwrap();
     phone.read_record(&target).await.unwrap();
-    wallet
-        .put_record(&target, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b"]).await;
     let (cert, proof) = {
         let mut dispatch = s.w.dispatch.lock();
         let held = dispatch.shared.records.get_mut(&key).unwrap();
@@ -19147,10 +18323,7 @@ async fn test_records_undated_write_under_a_closed_renewal_is_not_taken_until_on
         held.cert = cert;
         held.proof = proof;
     }
-    wallet
-        .put_record(&target, &value(&["a", "b", "c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a", "b", "c"]).await;
     phone.read_record(&target).await.unwrap();
     let shared = phone.shared_record(&key).await.unwrap().unwrap();
     assert!(!shared.not_taken, "{shared:?}");
@@ -19177,10 +18350,7 @@ async fn with_kept_records() -> (Setup, App, App, RecordTarget, RecordTarget) {
     let ordinary = s.target("n1");
     let kept = RecordTarget::new(kept_items(), b"n1");
     for target in [&ordinary, &kept] {
-        wallet
-            .put_record(target, &value(&["a"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut wallet, target, &["a"]).await;
     }
     phone.receive_known(None).await.unwrap();
     (s, wallet, phone, ordinary, kept)
@@ -19415,16 +18585,10 @@ async fn unheld_write_at_a_kept_record() -> (Setup, App, [u8; 32]) {
     let mut phone = s.join("phone").await;
     phone.receive_known(None).await.unwrap();
     let kept = RecordTarget::new(kept_items(), b"n1");
-    phone
-        .put_record(&kept, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &kept, &["a"]).await;
     let key = phone.record_key(&kept).unwrap();
     wallet.receive_known(None).await.unwrap();
-    wallet
-        .put_record(&kept, &value(&["a", "b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &kept, &["a", "b"]).await;
     s.w.clock.advance_ms(DAY_MS);
     let earlier = wallet.cert().clone();
     let renewed = renewed_cert(&s, "wallet", &["sample-c"]);
@@ -19532,10 +18696,7 @@ async fn test_permanent_listing_across_pages_judges_each_page_by_its_range() {
     let mut targets = vec![kept];
     for natural in [b"n2", b"n3"] {
         let target = RecordTarget::new(kept_items(), natural);
-        wallet
-            .put_record(&target, &value(&["a"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut wallet, &target, &["a"]).await;
         targets.push(target);
     }
     phone.receive(None).await.unwrap();
@@ -19594,10 +18755,7 @@ async fn test_permanent_listing_waits_for_the_service_reader_across_load() {
     let mut wallet = join_scoped(&s, "wallet", &["sample-a"]).await;
     let mut phone = s.join("phone").await;
     let till = RecordTarget::new(family.sub_scope("till").unwrap(), b"t1");
-    phone
-        .put_record(&till, &value(&["first"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &till, &["first"]).await;
     let key = phone.record_key(&till).unwrap();
     wallet.receive(None).await.unwrap();
     assert!(wallet.shared_record(&key).await.unwrap().is_some());
@@ -19662,10 +18820,7 @@ async fn test_wider_record_reader_lists_from_the_start_before_delivering_after_l
     let mut wallet = join_scoped(&s, "wallet", &["sample-a:kiosk"]).await;
     let mut phone = s.join("phone").await;
     let till = RecordTarget::new(family.sub_scope("till").unwrap(), b"t1");
-    phone
-        .put_record(&till, &value(&["sale"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &till, &["sale"]).await;
     let key = phone.record_key(&till).unwrap();
     let empty = wallet.list_collection(&family).await.unwrap();
     assert_eq!(empty.records, 0);
@@ -19863,10 +19018,7 @@ async fn test_permanent_listing_after_a_narrowing_raises_no_alarm() {
     let mut wallet = join_scoped(&s, "wallet", &["sample-a:kiosk", "sample-a:till"]).await;
     let mut phone = s.join("phone").await;
     let till = RecordTarget::new(family.sub_scope("till").unwrap(), b"t1");
-    phone
-        .put_record(&till, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut phone, &till, &["a"]).await;
     let key = phone.record_key(&till).unwrap();
     wallet.receive(None).await.unwrap();
     s.w.clock.advance_ms(3_000);
@@ -19900,10 +19052,7 @@ async fn test_permanent_create_over_a_record_seen_live_raises_the_alarm() {
     for target in [&ordinary, &kept] {
         let key = phone.record_key(target).unwrap();
         s.w.dispatch.drop_record(&key).unwrap();
-        tablet
-            .put_record(target, &value(&["a", "b"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut tablet, target, &["a", "b"]).await;
         let _ = phone.receive(None).await;
         if target == &ordinary {
             assert!(phone.alarm().is_none(), "{:?}", phone.alarm());
@@ -19933,14 +19082,9 @@ async fn delete_for_put_back(s: &Setup) -> (App, App, RecordTarget, u64) {
     let mut writer = s.join("wallet").await;
     let mut reader = s.join("phone").await;
     let target = s.target("protected");
-    writer
-        .put_record(&target, &value(&["trusted"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["trusted"]).await;
     read_on(&mut reader).await;
-    s.protocol
-        .hold_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.hold_deletes.store(true, SeqCst);
     let deleted = writer.delete_record(&target, vec![]).await.unwrap();
     read_on(&mut writer).await;
     (writer, reader, target, deleted.version.version)
@@ -19967,10 +19111,7 @@ async fn test_record_put_back_release_from_prior_wait_notice_respects_its_delete
             _ => None,
         })
         .unwrap();
-    writer
-        .put_record(&target, &value(&["trusted", "next"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["trusted", "next"]).await;
     read_on(&mut reader).await;
     writer.delete_record(&target, vec![]).await.unwrap();
     let second = reader
@@ -20019,12 +19160,8 @@ async fn test_record_put_back_release_from_prior_wait_notice_respects_its_delete
             .await
             .is_err()
     );
-    s.protocol
-        .hold_deletes
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    s.protocol
-        .observe_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
     reader
         .release_put_back(&second.0, second.2, &second.1)
         .await
@@ -20194,14 +19331,9 @@ async fn test_receive_after_a_loss_tells_every_item_beside_a_call_from_before() 
         read_to_the_end(app).await;
     }
     let target = s.target("protected");
-    writer
-        .put_record(&target, &value(&["trusted"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["trusted"]).await;
     read_to_the_end(&mut reader).await;
-    s.protocol
-        .hold_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.hold_deletes.store(true, SeqCst);
     writer.delete_record(&target, vec![]).await.unwrap();
     read_to_the_end(&mut reader).await;
     assert_ne!(reader.put_back_limit(None), u64::MAX);
@@ -20772,14 +19904,7 @@ async fn test_record_put_back_restored_hold_ends_once_at_a_key_change() {
         assert!(replacement_at(&reader, &key).is_some());
         let backup = reader.backup().await.unwrap();
         drop(reader);
-        let mut restored = App::restore(
-            s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-            s.protocol.clone(),
-            World::config(),
-            &backup,
-        )
-        .await
-        .unwrap();
+        let mut restored = s.restore_fresh(&backup).await.unwrap();
         let changed = change_the_key_in_place(&s);
         let mut events = read_put_back_events(&mut restored, 6).await;
         assert_eq!(restored.cursor().generation, 2, "{events:?}");
@@ -20839,7 +19964,6 @@ async fn test_record_put_back_layered_backup_in_place_after_a_loss_keeps_the_hol
     // backup's copy for the loss, merges the store's back, and the loss ends it, told
     // (Dispatch spec 10.3).
     use super::moves::{NEXT, next_key, publish_at};
-    use std::sync::atomic::Ordering::SeqCst;
     Box::pin(async {
         let s = Setup::new();
         s.protocol.prepare_with_receipt.store(true, SeqCst);
@@ -20870,9 +19994,7 @@ async fn test_record_put_back_layered_backup_in_place_after_a_loss_keeps_the_hol
         s.w.dispatch.lock().not_hosted_unpinned = true;
         reader.refresh_identity().await.unwrap();
         drop(reader);
-        let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &backup)
-            .await
-            .unwrap();
+        let mut restored = s.restore_in_place(&backup).await.unwrap();
         assert!(replacement_at(&restored, &key).is_some());
         restored.refresh_identity().await.unwrap();
         let _ = restored.follow_provider().await;
@@ -20916,7 +20038,6 @@ async fn test_record_put_back_newer_layered_backup_in_place_names_a_replacement_
 /// written again in generation 1 after the delete: the change leaves the hold as it is, and
 /// the next read meets that successor before any try.
 async fn successor_after_a_change(publish: bool) -> (Setup, App, [u8; 32], [u8; 16]) {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let (mut writer, mut reader, target, _) = delete_for_put_back(&s).await;
     let key = reader.record_key(&target).unwrap();
@@ -20944,13 +20065,8 @@ async fn successor_after_a_change(publish: bool) -> (Setup, App, [u8; 32], [u8; 
     s.protocol.hold_deletes.store(true, SeqCst);
     let id = reader.app_id();
     drop(reader);
-    let mut reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
-    writer
-        .put_record(&target, &value(&["trusted", "later"]), vec![])
-        .await
-        .unwrap();
+    let mut reader = s.load(id).await.unwrap();
+    put_items(&mut writer, &target, &["trusted", "later"]).await;
     read_on(&mut writer).await;
     let hold_id = replacement_at(&reader, &key).unwrap().observation.id();
     let mut hold = reader.state.put_backs.get(&hold_id).unwrap().clone();
@@ -20970,9 +20086,7 @@ async fn successor_after_a_change(publish: bool) -> (Setup, App, [u8; 32], [u8; 
     changed.lock().faults.clear();
     let id = reader.app_id();
     drop(reader);
-    let reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let reader = s.load(id).await.unwrap();
     assert_eq!(reader.state.meta.generation, 2);
     assert!(replacement_at(&reader, &key).is_some_and(|hold| hold.observing));
     // One read lists the collections again and stops before the feed.
@@ -21041,7 +20155,6 @@ async fn test_record_put_back_earlier_generation_successor_to_merge_ends_the_hol
     // merged in, one of an earlier generation: the owner isn't asked to merge, nothing is
     // signed against that generation, and the hold ends, the reads going on (Dispatch spec
     // 10.3).
-    use std::sync::atomic::Ordering::SeqCst;
     Box::pin(async {
         let (s, mut restored, key, _) = newer_backup_in_place(false, true, true, true).await;
         s.protocol.publish_records.store(true, SeqCst);
@@ -21109,7 +20222,6 @@ async fn newer_backup_in_place(
     fork_sends: bool,
     successor: bool,
 ) -> (Setup, App, [u8; 32], Option<[u8; 16]>) {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let (mut writer, mut reader, target, _) = delete_for_put_back(&s).await;
     let key = reader.record_key(&target).unwrap();
@@ -21155,10 +20267,7 @@ async fn newer_backup_in_place(
     }
     drop(copy);
     if successor {
-        writer
-            .put_record(&target, &value(&["trusted", "later"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &target, &["trusted", "later"]).await;
         read_on(&mut writer).await;
     }
     change_the_key_in_place(&s);
@@ -21248,12 +20357,8 @@ async fn replacement_sent(
     drop(writer);
     let key = reader.record_key(&target).unwrap();
     read_on(&mut reader).await;
-    s.protocol
-        .hold_deletes
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    s.protocol
-        .publish_records
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.publish_records.store(true, SeqCst);
     for fault in faults {
         s.w.dispatch.fail_next(fault);
     }
@@ -21615,12 +20720,8 @@ async fn test_record_put_back_key_change_in_place_resends_an_unanswered_replacem
         let (_writer, mut reader, target, deleted) = delete_for_put_back(&s).await;
         let key = reader.record_key(&target).unwrap();
         read_on(&mut reader).await;
-        s.protocol
-            .hold_deletes
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        s.protocol
-            .publish_records
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.hold_deletes.store(false, SeqCst);
+        s.protocol.publish_records.store(true, SeqCst);
         let count = s.w.dispatch.applied().len();
         s.w.dispatch.fail_next(Fault::Unanswered {
             path: "ops".into(),
@@ -21818,14 +20919,7 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
     read_on(&mut reader).await;
     ack_all(&mut reader).await;
     let held = reader.backup().await.unwrap();
-    let mut restored = Box::pin(App::restore(
-        s.env(),
-        s.protocol.clone(),
-        World::config(),
-        &before,
-    ))
-    .await
-    .unwrap();
+    let mut restored = Box::pin(s.restore_in_place(&before)).await.unwrap();
     assert!(replacement_at(&restored, &key).is_some());
     let observation = replacement_at(&restored, &key).unwrap().observation.clone();
     let id = observation.id();
@@ -21838,12 +20932,8 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
             .await
             .is_err()
     );
-    s.protocol
-        .hold_deletes
-        .store(false, std::sync::atomic::Ordering::SeqCst);
-    s.protocol
-        .observe_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.observe_deletes.store(true, SeqCst);
     restored
         .release_put_back(&key, delete.version, &delete.item_hash)
         .await
@@ -21851,14 +20941,7 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
     restored.refresh_identity().await.unwrap();
     read_on(&mut restored).await;
     ack_all(&mut restored).await;
-    let mut restored = Box::pin(App::restore(
-        s.env(),
-        s.protocol.clone(),
-        World::config(),
-        &held,
-    ))
-    .await
-    .unwrap();
+    let mut restored = Box::pin(s.restore_in_place(&held)).await.unwrap();
     assert!(replacement_at(&restored, &key).is_none());
     assert!(restored.state.deletion_receipts.contains_key(&id));
     let sent = s.w.dispatch.record_writes_sent();
@@ -21871,7 +20954,6 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
 
 async fn assert_released_put_back_survives_a_fresh_layered_restore(explicit_release: bool) {
     use crate::app::{KeptBatchDrop, KeptBatchStatus};
-    use std::sync::atomic::Ordering::SeqCst;
 
     let (s, mut reader, _, _, key, batch_id) = replacement_sent(vec![Fault::Unanswered {
         path: "ops".into(),
@@ -21903,14 +20985,7 @@ async fn assert_released_put_back_survives_a_fresh_layered_restore(explicit_rele
     ));
     let backup = reader.backup_layered().await.unwrap();
     assert!(backup.cursor.seq < delete.version.version);
-    let mut restored = App::restore(
-        s.env_on(Arc::new(MemoryStore::new())),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = s.restore_fresh(&backup).await.unwrap();
     s.protocol.hold_deletes_without_value.store(true, SeqCst);
     s.protocol.observe_deletes.store(false, SeqCst);
     let sent = s.w.dispatch.record_writes_sent();
@@ -21944,8 +21019,6 @@ async fn test_record_put_back_later_observe_survives_a_fresh_layered_restore() {
 
 #[tokio::test]
 async fn test_record_put_back_first_observe_writes_no_release_tombstone() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let s = Setup::new();
     let (_writer, mut reader, _, _) = delete_for_put_back(&s).await;
     s.protocol.hold_deletes.store(false, SeqCst);
@@ -21974,7 +21047,6 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
     explicit_release: bool,
 ) {
     use crate::app::{KeptBatchDrop, KeptBatchStatus};
-    use std::sync::atomic::Ordering::SeqCst;
 
     let (s, reader, target, key, batch_id) = match setup {
         OlderRelease::Prepared => {
@@ -22100,9 +21172,7 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
     ack_all(&mut reader).await;
     drop(reader);
 
-    let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
-        .await
-        .unwrap();
+    let mut restored = s.restore_in_place(&older).await.unwrap();
     let hold_recreated = replacement_at(&restored, &key).is_some();
     let release_preserved = restored.state.deletion_receipts.contains_key(&id);
     restored.read_record_fresh(&target).await.unwrap();
@@ -22130,10 +21200,7 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
         _ => true,
     };
 
-    writer
-        .put_record(&target, &value(&["different"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["different"]).await;
     s.protocol.observe_deletes.store(false, SeqCst);
     s.protocol.publish_records.store(true, SeqCst);
     let sent = s.w.dispatch.record_writes_sent();
@@ -22184,8 +21251,6 @@ async fn test_record_put_back_signed_unsent_release_survives_an_older_in_place_r
 
 #[tokio::test]
 async fn test_record_put_back_in_place_restore_keeps_exact_local_receipt_position() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let s = Setup::new();
     let (mut writer, mut reader, target, _) = delete_for_put_back(&s).await;
     let key = reader.record_key(&target).unwrap();
@@ -22219,9 +21284,7 @@ async fn test_record_put_back_in_place_restore_keeps_exact_local_receipt_positio
     reader.commit(tx).await.unwrap();
     drop(reader);
 
-    let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
-        .await
-        .unwrap();
+    let mut restored = s.restore_in_place(&older).await.unwrap();
     let raw = restored
         .reader()
         .get_raw(receipt_key.as_bytes())
@@ -22230,10 +21293,7 @@ async fn test_record_put_back_in_place_restore_keeps_exact_local_receipt_positio
         .unwrap();
     let restored_receipt: serde_json::Value = serde_json::from_slice(&raw).unwrap();
     let position_preserved = restored_receipt["d"]["seq"] == exact["d"]["seq"];
-    writer
-        .put_record(&target, &value(&["different"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["different"]).await;
     restored.read_record_fresh(&target).await.unwrap();
     let receipt_after_write = restored.state.deletion_receipts.contains_key(&id);
     s.protocol.observe_deletes.store(false, SeqCst);
@@ -22258,8 +21318,6 @@ async fn test_record_put_back_in_place_restore_keeps_exact_local_receipt_positio
 
 #[tokio::test]
 async fn test_record_put_back_hold_free_in_place_restore_preserves_the_tombstone() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let s = Setup::new();
     let (mut writer, mut reader, target, _) = delete_for_put_back(&s).await;
     let key = reader.record_key(&target).unwrap();
@@ -22281,9 +21339,7 @@ async fn test_record_put_back_hold_free_in_place_restore_preserves_the_tombstone
     let newer = reader.backup_layered().await.unwrap();
     assert!(newer.put_backs.is_empty());
     drop(reader);
-    let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &newer)
-        .await
-        .unwrap();
+    let mut restored = s.restore_in_place(&newer).await.unwrap();
     let tombstone_key = observation.key_in(super::super::put_back::RELEASED_PREFIX);
     let survived_hold_free = restored.reader().exists(&tombstone_key).await.unwrap();
     writer.delete_record(&target, vec![]).await.unwrap();
@@ -22291,9 +21347,7 @@ async fn test_record_put_back_hold_free_in_place_restore_preserves_the_tombstone
     assert!(!restored.state.deletion_receipts.contains_key(&id));
     drop(restored);
 
-    let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
-        .await
-        .unwrap();
+    let mut restored = s.restore_in_place(&older).await.unwrap();
     let survived_older = restored.reader().exists(&tombstone_key).await.unwrap();
     let hold_recreated = replacement_at(&restored, &key).is_some();
     s.protocol.observe_deletes.store(false, SeqCst);
@@ -22314,21 +21368,12 @@ async fn test_record_put_back_hold_free_in_place_restore_preserves_the_tombstone
         (true, true, false, 0, 0),
         "{events:?}"
     );
-    let fresh = App::restore(
-        s.env_on(Arc::new(MemoryStore::new())),
-        s.protocol.clone(),
-        World::config(),
-        &older,
-    )
-    .await
-    .unwrap();
+    let fresh = s.restore_fresh(&older).await.unwrap();
     assert!(!fresh.reader().exists(&tombstone_key).await.unwrap());
 }
 
 #[tokio::test]
 async fn test_record_put_back_local_release_does_not_count_as_left_behind() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let (s, writer, mut reader, mut older) = Box::pin(scoped_deletion_backup(true)).await;
     let observation = older.put_backs[0].observation.clone();
     let key = observation.key;
@@ -22356,9 +21401,7 @@ async fn test_record_put_back_local_release_does_not_count_as_left_behind() {
     }
     ack_all(&mut reader).await;
     drop(reader);
-    let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
-        .await
-        .unwrap();
+    let mut restored = s.restore_in_place(&older).await.unwrap();
     let events = restored.take_events();
     assert!(!events.iter().any(|event| matches!(
         event,
@@ -22368,8 +21411,6 @@ async fn test_record_put_back_local_release_does_not_count_as_left_behind() {
 
 #[tokio::test]
 async fn test_record_put_back_in_place_restore_refuses_invalid_local_receipts() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     for (field, invalid) in [("seq", json!(0)), ("read_scope", json!("not a scope"))] {
         let s = Setup::new();
         let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
@@ -22413,8 +21454,6 @@ async fn test_record_put_back_in_place_restore_refuses_invalid_local_receipts() 
 
 #[tokio::test]
 async fn test_record_put_back_tombstone_only_release_does_not_count_as_left_behind() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let (s, writer, mut reader, mut older) = Box::pin(scoped_deletion_backup(true)).await;
     let observation = older.put_backs[0].observation.clone();
     let id = observation.id();
@@ -22442,9 +21481,7 @@ async fn test_record_put_back_tombstone_only_release_does_not_count_as_left_behi
     assert!(!reader.state.deletion_receipts.contains_key(&id));
     ack_all(&mut reader).await;
     drop(reader);
-    let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
-        .await
-        .unwrap();
+    let mut restored = s.restore_in_place(&older).await.unwrap();
     let events = restored.take_events();
     assert!(!events.iter().any(|event| matches!(
         event,
@@ -22457,8 +21494,6 @@ async fn restore_tombstone_only_hold(
     contradictory: bool,
     carried_position: bool,
 ) -> (Setup, App, super::super::deletion::Id, Option<(u64, u64)>) {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let (s, writer, mut reader, mut older) = Box::pin(scoped_deletion_backup(true)).await;
     let observation = older.put_backs[0].observation.clone();
     let id = observation.id();
@@ -22507,9 +21542,7 @@ async fn restore_tombstone_only_hold(
     reader.commit(tx).await.unwrap();
     assert!(!reader.state.deletion_receipts.contains_key(&id));
     drop(reader);
-    let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
-        .await
-        .unwrap();
+    let restored = s.restore_in_place(&older).await.unwrap();
     (s, restored, id, position)
 }
 
@@ -22537,8 +21570,6 @@ async fn test_record_put_back_tombstone_only_release_preserves_carried_receipt_p
 
 #[tokio::test]
 async fn test_record_put_back_leave_deletes_only_its_own_release_tombstones() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let s = Setup::new();
     let (writer, mut reader, target, _) = delete_for_put_back(&s).await;
     let key = reader.record_key(&target).unwrap();
@@ -22575,15 +21606,11 @@ async fn test_record_put_back_leave_deletes_only_its_own_release_tombstones() {
             .is_empty()
     );
     drop(writer);
-    App::load(s.env(), s.protocol.clone(), World::config(), other)
-        .await
-        .unwrap();
+    s.load(other).await.unwrap();
 }
 
 #[tokio::test]
 async fn test_record_put_back_in_place_restore_requires_durable_release_evidence() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let (s, mut reader, target, _, key, batch_id) = replacement_sent(vec![Fault::Unanswered {
         path: "ops".into(),
         after: 0,
@@ -22616,9 +21643,7 @@ async fn test_record_put_back_in_place_restore_requires_durable_release_evidence
     reader.commit(tx).await.unwrap();
     drop(reader);
 
-    let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
-        .await
-        .unwrap();
+    let restored = s.restore_in_place(&older).await.unwrap();
     assert!(replacement_at(&restored, &key).is_some());
     assert!(!restored.state.deletion_receipts.contains_key(&id));
     assert!(
@@ -22632,8 +21657,6 @@ async fn test_record_put_back_in_place_restore_requires_durable_release_evidence
 
 #[tokio::test]
 async fn test_record_put_back_in_place_restore_uses_exact_receipt_reads() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let s = Setup::new();
     let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
     let key = reader.record_key(&target).unwrap();
@@ -22663,8 +21686,6 @@ async fn test_record_put_back_in_place_restore_uses_exact_receipt_reads() {
 
 #[tokio::test]
 async fn test_record_put_back_in_place_restore_coalesces_only_identical_receipts() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let s = Setup::new();
     s.protocol.prepare_with_receipt.store(true, SeqCst);
     let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
@@ -22694,9 +21715,7 @@ async fn test_record_put_back_in_place_restore_coalesces_only_identical_receipts
         .await
         .unwrap();
     drop(reader);
-    let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
-        .await
-        .unwrap();
+    let mut restored = s.restore_in_place(&older).await.unwrap();
     assert_eq!(restored.state.deletion_receipts.len(), 1);
     let receipt_key = restored
         .state
@@ -22813,9 +21832,7 @@ async fn test_record_publication_keeps_the_cursor_until_a_read_covers_an_upload(
             );
             assert!(s.w.dispatch.app(&id).cursor < deleted);
             drop(reader);
-            let mut reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-                .await
-                .unwrap();
+            let mut reader = s.load(id).await.unwrap();
             // Enter through the public app to load its saved protocol positions before a retry.
             reader.flush_cursor().await.unwrap();
             assert!(s.w.dispatch.app(&id).cursor < deleted);
@@ -22899,10 +21916,7 @@ async fn test_record_publication_protection_covers_the_interval_before_a_later_r
             .unwrap()
             .observation
             .generation;
-        writer
-            .put_record(&s.target("other"), &value(&["new"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &s.target("other"), &["new"]).await;
         reader.read_record(&target).await.unwrap();
         let latest = reader
             .record_view(&key, &target.collection)
@@ -22937,9 +21951,7 @@ async fn test_record_publication_waits_for_the_owner_before_changing_divergence(
         let s = Setup::new();
         let (mut writer, mut reader, target, _, _) = unread_deletion(&s, &value(&["first"])).await;
         let key = reader.record_key(&target).unwrap();
-        s.protocol
-            .observation_unavailable
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.observation_unavailable.store(true, SeqCst);
         read_on(&mut reader).await;
         let mut tx = reader.tx().unwrap();
         reader
@@ -22947,16 +21959,11 @@ async fn test_record_publication_waits_for_the_owner_before_changing_divergence(
             .await
             .unwrap();
         reader.commit(tx).await.unwrap();
-        writer
-            .put_record(&target, &value(&["first", "next"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &target, &["first", "next"]).await;
 
         let id = reader.app_id();
         drop(reader);
-        let mut reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-            .await
-            .unwrap();
+        let mut reader = s.load(id).await.unwrap();
         let waiting = reader.read_record_fresh(&target).await.unwrap();
         assert!(matches!(
             waiting,
@@ -22966,9 +21973,7 @@ async fn test_record_publication_waits_for_the_owner_before_changing_divergence(
             }
         ));
         assert!(reader.is_divergent(&key).await.unwrap());
-        s.protocol
-            .observation_unavailable
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.observation_unavailable.store(false, SeqCst);
         read_on(&mut reader).await;
         assert!(matches!(
             reader.read_record_fresh(&target).await.unwrap(),
@@ -22993,9 +21998,7 @@ async fn test_record_publication_listing_preserves_the_deletion_returned_by_key(
     assert!(!page.more);
     drop(reader);
 
-    let mut reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut reader = s.load(id).await.unwrap();
     let read = reader.read_record_fresh(&target).await.unwrap();
     assert!(
         matches!(&read, RecordRead::Fresh(record) if record.content == RecordContent::Deleted
@@ -23008,10 +22011,7 @@ async fn test_record_publication_listing_preserves_the_deletion_returned_by_key(
     );
     reader.flush_cursor().await.unwrap();
     assert!(s.w.dispatch.app(&id).cursor < deleted);
-    writer
-        .put_record(&target, &value(&["trusted", "next"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["trusted", "next"]).await;
     read_on(&mut reader).await;
     assert!(replacement_at(&reader, &key).is_none());
     assert!(s.w.dispatch.app(&id).cursor >= deleted);
@@ -23022,7 +22022,6 @@ async fn test_record_publication_listing_preserves_the_deletion_returned_by_key(
 #[tokio::test]
 async fn test_record_publication_kept_batch_rechecks_its_cursor_after_reload() {
     use crate::app::KeptBatchStatus;
-    use std::sync::atomic::Ordering::SeqCst;
 
     for covered in [false, true] {
         let s = Setup::new();
@@ -23031,10 +22030,7 @@ async fn test_record_publication_kept_batch_rechecks_its_cursor_after_reload() {
         let app_id = app.app_id();
         let target = s.target("protected");
         read_on(&mut app).await;
-        writer
-            .put_record(&target, &value(&["trusted"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &target, &["trusted"]).await;
         app.receive(None).await.unwrap();
         let cursor = app.cursor().seq;
         assert!(app.service_cursor().seq < cursor);
@@ -23067,10 +22063,7 @@ async fn test_record_publication_kept_batch_rechecks_its_cursor_after_reload() {
         assert_eq!(replacement_at(&app, &key).unwrap().observation.seq, deleted);
         assert!(cursor < deleted);
         if covered {
-            writer
-                .put_record(&target, &value(&["trusted", "next"]), vec![])
-                .await
-                .unwrap();
+            put_items(&mut writer, &target, &["trusted", "next"]).await;
             unavailable();
             app.receive(None).await.unwrap();
             assert!(replacement_at(&app, &key).is_none());
@@ -23078,9 +22071,7 @@ async fn test_record_publication_kept_batch_rechecks_its_cursor_after_reload() {
             assert!(app.service_cursor().seq > cursor);
         }
         drop(app);
-        let mut app = App::load(s.env(), s.protocol.clone(), World::config(), app_id)
-            .await
-            .unwrap();
+        let mut app = s.load(app_id).await.unwrap();
         s.w.clock.set_ms(before);
         let start = s.router.log().len();
         if covered {
@@ -23112,9 +22103,7 @@ async fn test_record_publication_shared_store_handoff_keeps_the_real_service_cur
     drop(reader);
     let host = StoreHandle::inline(Arc::clone(&s.w.store) as Arc<dyn StateStore>);
     let owner = host.acquire("host/phone/session").await.unwrap();
-    let mut reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut reader = s.load(id).await.unwrap();
     read_on(&mut reader).await;
     let key = reader.record_key(&target).unwrap();
     let delete = replacement_at(&reader, &key).unwrap().observation.delete;
@@ -23126,9 +22115,7 @@ async fn test_record_publication_shared_store_handoff_keeps_the_real_service_cur
     drop(reader);
     drop(owner);
     let _new_owner = host.acquire("host/phone/session").await.unwrap();
-    let mut next = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut next = s.load(id).await.unwrap();
     assert_eq!(
         replacement_at(&next, &key).unwrap().observation.delete,
         delete
@@ -23137,10 +22124,7 @@ async fn test_record_publication_shared_store_handoff_keeps_the_real_service_cur
     next.flush_cursor().await.unwrap();
     assert!(s.w.dispatch.app(&id).cursor < delete.version.version);
     assert!(held_at_dispatch(&s, &key));
-    writer
-        .put_record(&target, &value(&["trusted", "next"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut writer, &target, &["trusted", "next"]).await;
     read_on(&mut next).await;
     next.flush_cursor().await.unwrap();
     assert!(s.w.dispatch.app(&id).cursor >= delete.version.version);
@@ -23148,7 +22132,6 @@ async fn test_record_publication_shared_store_handoff_keeps_the_real_service_cur
 
 #[tokio::test]
 async fn test_record_publication_waits_for_the_qualified_successor_after_a_lifetime_ends() {
-    use std::sync::atomic::Ordering::SeqCst;
     Box::pin(async {
         let s = Setup::new();
         s.protocol.qualify_items.store(true, SeqCst);
@@ -23180,10 +22163,7 @@ async fn test_record_publication_waits_for_the_qualified_successor_after_a_lifet
         assert!(replacement_at(&reader, &key).is_some());
 
         // Both earlier items are present, but this value names a different record.
-        writer
-            .put_record(&target, &value(&["n2", "n1", "first"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &target, &["n2", "n1", "first"]).await;
         reader.read_record_fresh(&target).await.unwrap();
         assert!(replacement_at(&reader, &key).is_some());
         assert_eq!(
@@ -23237,9 +22217,7 @@ async fn test_record_publication_retries_the_signed_merge_after_reopening() {
             },
             deleted: false,
         };
-        s.protocol
-            .publish_records
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.publish_records.store(true, SeqCst);
         let count = s.w.dispatch.applied().len();
         s.w.dispatch.fail_next(Fault::Unanswered {
             path: "ops".into(),
@@ -23256,9 +22234,7 @@ async fn test_record_publication_retries_the_signed_merge_after_reopening() {
         let item = batch.ops()[0].item_hash().unwrap();
         let id = reader.app_id();
         drop(reader);
-        let mut reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-            .await
-            .unwrap();
+        let mut reader = s.load(id).await.unwrap();
         read_on(&mut reader).await;
         reader.flush_cursor().await.unwrap();
         let current = writer.read_record_fresh(&target).await.unwrap();
@@ -23296,9 +22272,7 @@ async fn test_record_publication_lost_reply_keeps_one_signed_replacement() {
             deleted: true,
         };
         let count = s.w.dispatch.applied().len();
-        s.protocol
-            .publish_records
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.publish_records.store(true, SeqCst);
         s.w.dispatch
             .fail_next(Fault::LoseAnswer { path: "ops".into() });
         read_on(&mut reader).await;
@@ -23316,9 +22290,7 @@ async fn test_record_publication_lost_reply_keeps_one_signed_replacement() {
         assert_eq!(s.w.dispatch.app(&reader.app_id()).cursor, deleted);
         let id = reader.app_id();
         drop(reader);
-        let mut reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-            .await
-            .unwrap();
+        let mut reader = s.load(id).await.unwrap();
         read_on(&mut reader).await;
         reader.flush_cursor().await.unwrap();
         assert!(replacement_at(&reader, &key).is_none());
@@ -23345,9 +22317,7 @@ async fn test_record_publication_restores_an_original_result_after_a_complete_su
             let s = Setup::new();
             let (mut writer, mut reader, target, deleted) = delete_for_put_back(&s).await;
             let key = reader.record_key(&target).unwrap();
-            s.protocol
-                .publish_records
-                .store(true, std::sync::atomic::Ordering::SeqCst);
+            s.protocol.publish_records.store(true, SeqCst);
             s.w.dispatch.fail_next(if applied {
                 Fault::LoseAnswer { path: "ops".into() }
             } else {
@@ -23372,24 +22342,14 @@ async fn test_record_publication_restores_an_original_result_after_a_complete_su
             );
             let now = writer.read_record(&target).await.unwrap().unwrap();
             assert_eq!(now.content.value().is_some(), applied);
-            writer
-                .put_record(&target, &value(&["trusted", "other"]), vec![])
-                .await
-                .unwrap();
+            put_items(&mut writer, &target, &["trusted", "other"]).await;
             let count = s.w.dispatch.applied().len();
             let current = reader.read_record_fresh(&target).await.unwrap();
             assert!(matches!(current, RecordRead::Fresh(_)));
             assert!(replacement_at(&reader, &key).is_none());
             let backup = reader.backup_layered().await.unwrap();
             drop(reader);
-            let mut reader = App::restore(
-                s.env_on(Arc::new(MemoryStore::new())),
-                s.protocol.clone(),
-                World::config(),
-                &backup,
-            )
-            .await
-            .unwrap();
+            let mut reader = s.restore_fresh(&backup).await.unwrap();
             let batches = reader.kept_batches().await.unwrap();
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].0, id);
@@ -23419,9 +22379,7 @@ async fn test_record_publication_commits_the_acknowledged_cursor_with_the_signed
         let key = reader.record_key(&target).unwrap();
         read_on(&mut reader).await;
         assert!(reader.service_cursor().seq < deleted);
-        s.protocol
-            .publish_records
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.publish_records.store(true, SeqCst);
         let id = reader.app_id();
         let hold = replacement_at(&reader, &key).unwrap().clone();
         reader.try_put_back(hold).await.unwrap();
@@ -23430,9 +22388,7 @@ async fn test_record_publication_commits_the_acknowledged_cursor_with_the_signed
         assert_eq!(s.w.dispatch.app(&id).cursor, deleted);
         // Reopen at the submission commit before a later feed page could advance it.
         drop(reader);
-        let mut reopened = App::load(s.env(), s.protocol.clone(), World::config(), id)
-            .await
-            .unwrap();
+        let mut reopened = s.load(id).await.unwrap();
         assert!(replacement_at(&reopened, &key).is_none());
         assert_eq!(reopened.service_cursor().seq, deleted);
         assert_eq!(reopened.cursor().seq, deleted);
@@ -23456,17 +22412,11 @@ async fn test_record_publication_restoring_an_earlier_merge_keeps_only_its_origi
                 .delete
                 .version,
         );
-        writer
-            .put_record(&first, &value(&["trusted"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &first, &["trusted"]).await;
         read_on(&mut reader).await;
         let target = s.target("other watched record");
         let key = reader.record_key(&target).unwrap();
-        writer
-            .put_record(&target, &value(&["trusted"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &target, &["trusted"]).await;
         read_on(&mut reader).await;
         reader.read_record(&target).await.unwrap().unwrap();
         let deleted = writer
@@ -23481,9 +22431,7 @@ async fn test_record_publication_restoring_an_earlier_merge_keeps_only_its_origi
             .put_record(&target, &value(&["next"]), vec![])
             .await
             .unwrap();
-        s.protocol
-            .publish_records
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.publish_records.store(true, SeqCst);
         s.w.dispatch.fail_next(Fault::Unanswered {
             path: "ops".into(),
             after: 0,
@@ -23500,10 +22448,7 @@ async fn test_record_publication_restoring_an_earlier_merge_keeps_only_its_origi
                 if revision.seq == expected_seq
         ));
         let backup = reader.backup_layered().await.unwrap();
-        writer
-            .put_record(&target, &value(&["next", "trusted"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &target, &["next", "trusted"]).await;
         reader.read_record_fresh(&target).await.unwrap();
         assert!(replacement_at(&reader, &key).is_none());
         assert!(reader.service_cursor().seq < deleted);
@@ -23512,14 +22457,7 @@ async fn test_record_publication_restoring_an_earlier_merge_keeps_only_its_origi
             original.body
         );
         drop(reader);
-        let mut restored = Box::pin(App::restore(
-            s.env(),
-            s.protocol.clone(),
-            World::config(),
-            &backup,
-        ))
-        .await
-        .unwrap();
+        let mut restored = Box::pin(s.restore_in_place(&backup)).await.unwrap();
         let queued = restored.kept_batches().await.unwrap();
         assert!(replacement_at(&restored, &key).is_none());
         assert!(replacement_at(&restored, &first_key).is_some());
@@ -23542,7 +22480,6 @@ async fn test_record_publication_restoring_an_earlier_merge_keeps_only_its_origi
 
 #[tokio::test]
 async fn test_record_publication_qualifies_the_value_before_its_conditional_send() {
-    use std::sync::atomic::Ordering::SeqCst;
     Box::pin(async {
         let s = Setup::new();
         s.protocol.qualify_items.store(true, SeqCst);
@@ -23735,7 +22672,6 @@ async fn test_record_put_back_failed_observation_of_an_earlier_generation_tells_
     // The owner's observation of a hold of an earlier generation fails: the hold waits for
     // the observation again, and no wait is told for it, since it can only end (Dispatch spec
     // 10.3). Its next observation ends it, and its owner is told.
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
     let key = reader.record_key(&target).unwrap();
@@ -23794,9 +22730,7 @@ async fn test_record_put_back_holds_ended_per_commit_are_bounded() {
             .unwrap();
     }
     read_on(&mut reader).await;
-    s.protocol
-        .hold_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.hold_deletes.store(true, SeqCst);
     for target in &targets {
         writer.delete_record(target, vec![]).await.unwrap();
     }
@@ -23847,12 +22781,8 @@ async fn test_record_put_back_release_keeps_the_move_an_unanswered_replacement_c
         let hold = replacement_at(&reader, &key).unwrap().clone();
         assert!(hold.cursor_generation.is_some());
         let seq = hold.observation.seq;
-        s.protocol
-            .publish_records
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        s.protocol
-            .observe_deletes
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.publish_records.store(false, SeqCst);
+        s.protocol.observe_deletes.store(true, SeqCst);
         reader
             .release_put_back(
                 &key,
@@ -23878,7 +22808,6 @@ async fn test_record_put_back_release_keeps_the_move_an_unanswered_replacement_c
 #[tokio::test]
 async fn test_record_put_back_goes_while_a_call_waits_at_every_read() {
     // Each read ends as early as it may, and still tries one record to put back.
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let (_writer, mut reader, target, _) = delete_for_put_back(&s).await;
     let key = reader.record_key(&target).unwrap();
@@ -23926,10 +22855,7 @@ async fn test_record_put_back_older_backup_in_place_tells_the_gap_a_kept_move_hi
         let mut writer = s.join("wallet").await;
         let mut reader = s.join("phone").await;
         let target = s.target("protected");
-        writer
-            .put_record(&target, &value(&["trusted"]), vec![])
-            .await
-            .unwrap();
+        put_items(&mut writer, &target, &["trusted"]).await;
         read_on(&mut reader).await;
         let older = reader.backup().await.unwrap();
         let me = reader.app_id();
@@ -23937,19 +22863,13 @@ async fn test_record_put_back_older_backup_in_place_tells_the_gap_a_kept_move_hi
             super::moves::note_at(&s.w, &s.w.dispatch, me, &format!("after the backup {n}"));
         }
         read_on(&mut reader).await;
-        s.protocol
-            .hold_deletes
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.hold_deletes.store(true, SeqCst);
         writer.delete_record(&target, vec![]).await.unwrap();
         read_on(&mut writer).await;
         read_on(&mut reader).await;
         let key = reader.record_key(&target).unwrap();
-        s.protocol
-            .hold_deletes
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        s.protocol
-            .publish_records
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.hold_deletes.store(false, SeqCst);
+        s.protocol.publish_records.store(true, SeqCst);
         s.w.dispatch
             .fail_next(Fault::LoseAnswer { path: "ops".into() });
         s.w.dispatch.fail_next(Fault::Unreachable {
@@ -23982,9 +22902,7 @@ async fn test_record_put_back_older_backup_in_place_tells_the_gap_a_kept_move_hi
         );
         drop(reader);
         changed.lock().faults.clear();
-        let mut restored = App::restore(s.env(), s.protocol.clone(), World::config(), &older)
-            .await
-            .unwrap();
+        let mut restored = s.restore_in_place(&older).await.unwrap();
         s.protocol.sample.missed.lock().unwrap().clear();
         let events = read_put_back_events(&mut restored, 4).await;
         // The protocol is handed the gap from the restored cursor on.
@@ -24034,9 +22952,7 @@ async fn kept_with_a_move() -> (
     // The follow's unanswered commit leaves the app to read its store again.
     let id = reader.app_id();
     drop(reader);
-    let reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let reader = s.load(id).await.unwrap();
     (s, reader, key, batch_id, changed)
 }
 
@@ -24086,9 +23002,7 @@ async fn test_record_put_back_restored_settlement_copies_keep_the_move() {
         let edited =
             crate::app::AppBackup::from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
         drop(reader);
-        let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &edited)
-            .await
-            .unwrap();
+        let restored = s.restore_in_place(&edited).await.unwrap();
         assert!(
             restored
                 .kept_batches()
@@ -24206,24 +23120,15 @@ async fn test_record_put_back_holds_ended_first_are_those_with_a_replacement_sen
             .unwrap();
         let waiting_key = reader.record_key(&waiting_target).unwrap();
         for target in [&sent_target, &waiting_target] {
-            writer
-                .put_record(target, &value(&["trusted"]), vec![])
-                .await
-                .unwrap();
+            put_items(&mut writer, target, &["trusted"]).await;
         }
         read_on(&mut reader).await;
-        s.protocol
-            .hold_deletes
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.hold_deletes.store(true, SeqCst);
         writer.delete_record(&sent_target, vec![]).await.unwrap();
         read_on(&mut writer).await;
         read_on(&mut reader).await;
-        s.protocol
-            .hold_deletes
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        s.protocol
-            .publish_records
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.hold_deletes.store(false, SeqCst);
+        s.protocol.publish_records.store(true, SeqCst);
         for _ in 0..8 {
             s.w.dispatch.fail_next(Fault::Unanswered {
                 path: "ops".into(),
@@ -24236,12 +23141,8 @@ async fn test_record_put_back_holds_ended_first_are_those_with_a_replacement_sen
                 .and_then(|hold| hold.pending.as_ref())
                 .is_some_and(|pending| pending.kept_ms.is_some())
         );
-        s.protocol
-            .publish_records
-            .store(false, std::sync::atomic::Ordering::SeqCst);
-        s.protocol
-            .hold_deletes
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        s.protocol.publish_records.store(false, SeqCst);
+        s.protocol.hold_deletes.store(true, SeqCst);
         s.w.dispatch.lock().faults.clear();
         writer.delete_record(&waiting_target, vec![]).await.unwrap();
         read_on(&mut writer).await;
@@ -24255,9 +23156,7 @@ async fn test_record_put_back_holds_ended_first_are_those_with_a_replacement_sen
         s.w.dispatch.lock().faults.clear();
         let id = reader.app_id();
         drop(reader);
-        let mut reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-            .await
-            .unwrap();
+        let mut reader = s.load(id).await.unwrap();
         assert!(replacement_at(&reader, &waiting_key).is_some());
         assert!(
             replacement_at(&reader, &sent_key)
@@ -24277,9 +23176,7 @@ async fn test_record_put_back_holds_ended_first_are_those_with_a_replacement_sen
         let id = reader.app_id();
         let mut meta = reader.state.meta.clone();
         drop(reader);
-        let mut reloaded = App::load(s.env(), s.protocol.clone(), World::config(), id)
-            .await
-            .unwrap();
+        let mut reloaded = s.load(id).await.unwrap();
         assert!(replacement_at(&reloaded, &waiting_key).is_some());
         meta.generation = reloaded.state.meta.generation + 1;
         reloaded.state.meta.generation = meta.generation;
@@ -24302,7 +23199,6 @@ async fn two_replacements_sent() -> (Setup, App, [[u8; 32]; 2]) {
 /// them. The keys come back in their order, the order a generation change ends them in,
 /// and the n-th key's record holds `padding[n]` bytes more.
 async fn replacements_sent(padding: &[usize]) -> (Setup, App, Vec<[u8; 32]>) {
-    use std::sync::atomic::Ordering::SeqCst;
     let s = Setup::new();
     let mut writer = s.join("wallet").await;
     let mut reader = s.join("phone").await;
@@ -24351,9 +23247,7 @@ async fn replacements_sent(padding: &[usize]) -> (Setup, App, Vec<[u8; 32]>) {
     s.w.dispatch.lock().faults.clear();
     let id = reader.app_id();
     drop(reader);
-    let mut reader = App::load(s.env(), s.protocol.clone(), World::config(), id)
-        .await
-        .unwrap();
+    let mut reader = s.load(id).await.unwrap();
     for key in &keys {
         assert!(
             replacement_at(&reader, key)
@@ -24572,9 +23466,7 @@ async fn test_record_put_back_try_ends_only_the_hold_it_meets() {
             .unwrap();
     }
     read_on(&mut reader).await;
-    s.protocol
-        .hold_deletes
-        .store(true, std::sync::atomic::Ordering::SeqCst);
+    s.protocol.hold_deletes.store(true, SeqCst);
     for target in &targets {
         writer.delete_record(target, vec![]).await.unwrap();
     }
@@ -24633,14 +23525,7 @@ async fn test_restore_duties_carried_give_up_is_not_delivered_again() {
     give_up_unknown(&mut app, &msg_id).await;
     let backup = app.backup().await.unwrap();
     assert!(backup.outbox.iter().any(|item| item.msg_id() == msg_id));
-    let mut restored = App::restore(
-        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = s.restore_fresh(&backup).await.unwrap();
     restored.flush_outbox().await.unwrap();
     assert!(s.peer.received().is_empty());
     let events = restored.unacknowledged_events().await.unwrap();
@@ -24668,14 +23553,7 @@ async fn test_restore_duties_give_up_past_the_outbox_budget_is_not_named_left_ou
     let backup = app.backup().await.unwrap();
     assert!(!backup.outbox_left_out.iter().any(|(id, _)| *id == last));
     assert!(!backup.outbox.iter().any(|item| item.msg_id() == last));
-    let mut restored = App::restore(
-        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = s.restore_fresh(&backup).await.unwrap();
     let events = restored.unacknowledged_events().await.unwrap();
     assert_eq!(told_unknown(&events, &last), 1, "{events:?}");
 }
@@ -24882,14 +23760,7 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_th
     drop(wallet);
 
     // Restore from the older backup (holding only n = 0 and the pre-reduction certificate).
-    let mut restored = App::restore(
-        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        s.protocol.clone(),
-        World::config(),
-        &old_backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = s.restore_fresh(&old_backup).await.unwrap();
 
     // The first read finds the reduced certificate ahead in the feed, delivers app.put with
     // it, learns `highest_n = 3` from the 409 conflict, and registers n = 4; then it reads
@@ -24944,14 +23815,7 @@ async fn test_restore_not_ended_by_a_key_of_its_backup_in_the_feed() {
     s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
     drop(wallet);
 
-    let mut restored = App::restore(
-        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = s.restore_fresh(&backup).await.unwrap();
     for _ in 0..2 {
         restored.receive(None).await.unwrap();
         assert_eq!(restored.pause(), None);
@@ -25370,14 +24234,7 @@ async fn test_rotate_before_first_read_after_restore_does_not_mark_key_checked()
     drop(wallet);
 
     // Restore from the older backup and rotate before the first read.
-    let mut restored = App::restore(
-        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        s.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = s.restore_fresh(&backup).await.unwrap();
     assert!(restored.rotate().await.unwrap());
 
     // The restore key check is still pending, so record changes stay refused until receive().
@@ -25418,8 +24275,6 @@ async fn test_rotate_before_first_read_after_restore_does_not_mark_key_checked()
 
 #[tokio::test]
 async fn test_delete_forbidden_refuses_authorized_delete_without_alarm_and_keeps_held_copy() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let (s, mut creator, reader, target) = Box::pin(delete_scoped_record()).await;
     let key = reader.record_key(&target).unwrap();
     assert_eq!(
@@ -25488,10 +24343,7 @@ async fn test_delete_forbidden_refuses_authorized_delete_without_alarm_and_keeps
     );
     // Following the refused delete's version lets the reader write a successor over the
     // service's kept delete without looping on 409 conflict.
-    guarded
-        .put_record(&target, &value(&["original", "next"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut guarded, &target, &["original", "next"]).await;
     assert_eq!(
         ids(guarded
             .shared_record(&key)
@@ -25523,10 +24375,7 @@ async fn test_records_written_in_a_dropped_part_of_the_feed_are_listed() {
         let mut reader = s.join_with("reader", &permissions).await;
         let [changed, new, deleted] = ["changed", "new", "deleted"].map(|name| s.target(name));
         for target in [&changed, &deleted] {
-            writer
-                .put_record(target, &value(&["a"]), vec![])
-                .await
-                .unwrap();
+            put_items(&mut writer, target, &["a"]).await;
         }
         reader.receive(None).await.unwrap();
         writer.receive(None).await.unwrap();
@@ -25542,10 +24391,7 @@ async fn test_records_written_in_a_dropped_part_of_the_feed_are_listed() {
         for _ in 0..2 {
             s.w.clock.advance_ms(31 * DAY_MS);
             writer.receive(None).await.unwrap();
-            writer
-                .put_record(&s.target("later"), &value(&["c"]), vec![])
-                .await
-                .unwrap();
+            put_items(&mut writer, &s.target("later"), &["c"]).await;
         }
         let (_, dropped) = s.w.dispatch.retained();
         assert!(last <= dropped, "the feed still has them");
@@ -25579,8 +24425,6 @@ async fn test_moved_record_alarms_only_on_proved_delete_without_delete_scope() {
 /// In a collection whose deletes the protocol forbids, or one whose finished records move to
 /// history files (`history`).
 async fn alarms_only_on_proved_delete_without_delete_scope(history: bool) {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let (s, _creator, reader, target) = Box::pin(delete_scoped_record()).await;
     let key = reader.record_key(&target).unwrap();
     let reader_protocol = Arc::new(ItemsProtocol::default());
@@ -25731,8 +24575,6 @@ async fn test_moved_record_alarms_when_view_cert_is_closed_renewal_that_dropped_
 /// In a collection whose deletes the protocol forbids, or one whose finished records move to
 /// history files (`history`).
 async fn alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope(history: bool) {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let (s, creator, _reader, target) = Box::pin(delete_scoped_record()).await;
     let key = creator.record_key(&target).unwrap();
     let original_cert = creator.cert().clone();
@@ -25900,8 +24742,6 @@ async fn alarms_when_view_cert_is_closed_renewal_that_dropped_delete_scope(histo
 
 #[tokio::test]
 async fn test_delete_forbidden_does_not_alarm_on_removed_writers_pre_removal_delete() {
-    use std::sync::atomic::Ordering::SeqCst;
-
     let (s, mut creator, _reader, target) = Box::pin(delete_scoped_record()).await;
     let key = creator.record_key(&target).unwrap();
     let creator_id = creator.app_id();
@@ -26061,21 +24901,12 @@ async fn test_records_read_fresh_with_head_gives_the_answers_head() {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
-    wallet
-        .put_record(&s.target("n2"), &value(&["b"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
+    put_items(&mut wallet, &s.target("n2"), &["b"]).await;
     let earlier = tip_position(&s);
     phone.receive(None).await.unwrap();
     // A later write elsewhere moves the head past the phone's cursor.
-    wallet
-        .put_record(&s.target("n3"), &value(&["c"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &s.target("n3"), &["c"]).await;
     // Verified at the head the phone last read, before the later write: that head's
     // position.
     s.w.dispatch.fail_next(Fault::Head {
@@ -26111,10 +24942,7 @@ async fn test_records_read_fresh_with_head_absent_record_gives_the_answers_head(
     let mut phone = s.join("phone").await;
     let absent = s.target("absent");
     let earlier = tip_position(&s);
-    wallet
-        .put_record(&s.target("n1"), &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &s.target("n1"), &["a"]).await;
     let not_found = RecordRead::Kept {
         record: None,
         reason: KeptReason::NotFound,
@@ -26145,10 +24973,7 @@ async fn test_records_read_fresh_with_head_forked_absence_at_the_newest_head_ala
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     let absent = s.target("absent");
-    wallet
-        .put_record(&s.target("n1"), &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &s.target("n1"), &["a"]).await;
     let (_, head) = phone.read_record_fresh_with_head(&absent).await.unwrap();
     assert_eq!(head, Some(tip_position(&s)));
     assert!(phone.cursor().seq < tip_position(&s).seq);
@@ -26175,10 +25000,7 @@ async fn test_records_read_fresh_with_head_forked_absence_before_the_newest_head
         let mut phone = s.join("phone").await;
         let absent = s.target("absent");
         for name in ["n1", "n2"] {
-            wallet
-                .put_record(&s.target(name), &value(&["a"]), vec![])
-                .await
-                .unwrap();
+            put_items(&mut wallet, &s.target(name), &["a"]).await;
         }
         phone.read_record_fresh_with_head(&absent).await.unwrap();
         let between = tip_position(&s).seq - 1;
@@ -26191,9 +25013,7 @@ async fn test_records_read_fresh_with_head_forked_absence_before_the_newest_head
         phone.read_record_fresh_with_head(&absent).await.unwrap();
         let id = phone.app_id();
         drop(phone);
-        let mut phone = App::load(s.env(), s.protocol.clone(), World::config(), id)
-            .await
-            .unwrap();
+        let mut phone = s.load(id).await.unwrap();
         let received = phone.receive(None).await;
         assert_eq!(phone.alarm().is_some(), forked, "{received:?}");
     }
@@ -26209,10 +25029,7 @@ async fn test_records_read_fresh_with_head_absence_before_the_held_write_gives_n
     let mut phone = s.join("phone").await;
     let target = s.target("n1");
     let before = tip_position(&s);
-    wallet
-        .put_record(&target, &value(&["a"]), vec![])
-        .await
-        .unwrap();
+    put_items(&mut wallet, &target, &["a"]).await;
     phone.receive(None).await.unwrap();
     let key = phone.record_key(&target).unwrap();
     let held = phone.shared_record(&key).await.unwrap().unwrap();
