@@ -1677,8 +1677,10 @@ impl App {
         let first_send = pending.kept_ms.is_none();
         let pending = if first_send {
             self.stamp_service_time().await?;
-            // One that gives way here was never sent, so it isn't stamped.
+            // One that gives way here was never sent, so it isn't stamped. The service time
+            // just read is kept, as the stamp's commit keeps it.
             if self.client.call_waits() {
+                self.keep_observations().await?;
                 return Err(crate::error::TransportError::GaveWay.into());
             }
             stamped = PendingBatch {

@@ -355,6 +355,7 @@ async fn test_call_that_waits_already_keeps_the_next_request_from_being_sent() {
             assert!(!posted, "{sent:?}");
             let kept = app.kept_in_order().await.unwrap();
             assert!(kept[0].1.kept_ms.is_none(), "{comes_with}");
+            assert!(!app.service_time_dirty, "the time it read is kept");
         }
         drop(waits);
         send_all(&mut app).await;
