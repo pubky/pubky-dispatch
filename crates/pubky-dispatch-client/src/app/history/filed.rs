@@ -141,7 +141,9 @@ impl App {
     /// file the device has nothing of, but for the ones whose keys are in `here`, of which the
     /// caller has a value, as from [`App::records_of`] and [`App::filed_records`]. A run of
     /// [`HistoryRun::moving`] reads those files. The index doesn't say which collection a record is
-    /// of, so those of the others with the same history count too.
+    /// of, so those of the others with the same history count too. It covers what the app knows
+    /// from its last complete read of the feed: a record that another app wrote and moved since
+    /// counts after the next one.
     ///
     /// Until the device has read the current index, the last one it had counts, with the records it
     /// knows only as deleted: it keeps a copy of any other that moved since. After a provider loss

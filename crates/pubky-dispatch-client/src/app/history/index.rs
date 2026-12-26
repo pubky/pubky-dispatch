@@ -247,10 +247,10 @@ impl KeptIndex {
     }
 }
 
-/// The current index of each history that was asked about, by its history record's key, in memory
-/// only: opening one reads every page the device keeps of it, which grow with what has moved. The
-/// store's rows decide. An index is dropped before each commit that changes them, and once the
-/// history record names another root.
+/// The newest index the device has whole ([`last_index`]) of each history that was asked about, by
+/// its history record's key, in memory only: opening one reads every page the device keeps of it,
+/// which grow with what has moved. The store's rows decide: an index is dropped before each commit
+/// that changes them. The history record may name a newer one by then.
 #[derive(Clone, Default)]
 pub(in crate::app) struct OpenIndexes(Arc<Mutex<BTreeMap<[u8; 32], Arc<KeptIndex>>>>);
 
@@ -261,11 +261,8 @@ impl OpenIndexes {
 
     /// The open index of the history `key`, when its root is `root`.
     fn get(&self, key: &[u8; 32], root: &[u8; 32]) -> Option<Arc<KeptIndex>> {
-        let mut open = self.lock();
-        if open.get(key).is_some_and(|index| index.name != *root) {
-            open.remove(key);
-        }
-        open.get(key).cloned()
+        let open = self.lock();
+        open.get(key).filter(|index| index.name == *root).cloned()
     }
 
     fn close(&self, key: &[u8; 32]) {
@@ -516,12 +513,7 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
     if last.is_none_or(|root| root.name != name) {
         return Ok(Standing::Behind(name));
     }
-    let Some(open) = last_index(cx, place)? else {
-        return Ok(Standing::Behind(name));
-    };
-    let indexes = &cx.state().open_indexes;
-    indexes.lock().insert(place.key, Arc::clone(&open));
-    Ok(Standing::Whole(open))
+    Ok(last_index(cx, place)?.map_or(Standing::Behind(name), Standing::Whole))
 }
 
 /// The newest index of `place` whose every page the device keeps, which may not be the current one.
@@ -533,6 +525,10 @@ pub(super) fn last_index(
     let Some(root) = row.root else {
         return Ok(None);
     };
+    let indexes = &cx.state().open_indexes;
+    if let Some(open) = indexes.get(&place.key, &root.name) {
+        return Ok(Some(open));
+    }
     let (name, root) = (root.name, root.read()?);
     let mut kept = pages(cx, place)?;
     let named: Option<Vec<IndexPage>> = root.pages().iter().map(|name| kept.remove(name)).collect();
@@ -544,8 +540,9 @@ pub(super) fn last_index(
         .into_values()
         .flat_map(|page| page.files().to_vec())
         .collect();
-    let open = KeptIndex::open(name, &index, &others, row.lost_before);
-    Ok(Some(Arc::new(open)))
+    let open = Arc::new(KeptIndex::open(name, &index, &others, row.lost_before));
+    indexes.lock().insert(place.key, Arc::clone(&open));
+    Ok(Some(open))
 }
 
 /// Where the app saw a write of the history record that it didn't take, later than what it holds of

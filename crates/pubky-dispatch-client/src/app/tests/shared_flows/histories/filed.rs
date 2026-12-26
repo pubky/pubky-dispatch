@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use super::super::collection_index::{Counting, wallet_on};
 use super::copies::error_of;
 use super::moving::{
     RECORDS, big, finished_since, held, live_at_dispatch, move_all, with_finished_records,
@@ -240,6 +241,41 @@ async fn test_history_counts_no_move_that_the_device_followed_as_lacking() {
     assert_eq!(left(&tablet).await, 1);
     fill(&s, &mut tablet).await;
     assert_eq!(left(&tablet).await, 0);
+}
+
+/// A list asks at each refresh, also while the Homeserver doesn't give the newer index. It then
+/// goes by the last one, which it opens once: asking again reads as much, however many have moved.
+#[tokio::test]
+async fn test_history_counts_what_is_lacking_without_opening_the_index_again() {
+    let mut costs = Vec::new();
+    for each in [10, 100] {
+        let s = with_history();
+        let store = Arc::new(Counting::default());
+        let collections = vec![items(), history().collection];
+        let mut phone = wallet_on(&s, store.clone(), collections).await;
+        phone.receive(None).await.unwrap();
+        let mut files = Vec::new();
+        for file in 0..5 {
+            let named: Vec<_> = (0..each).map(|n| format!("{file}-{n}")).collect();
+            let records: Vec<(_, &[&str])> =
+                named.iter().map(|n| (n.as_str(), &["1"][..])).collect();
+            files.push(put_file(&s, &phone, &records));
+        }
+        let root = put_index(&s, &phone, &files);
+        name_root(&mut phone, root).await;
+        assert_eq!(left(&phone).await, 1);
+        fill(&s, &mut phone).await;
+        name_root(&mut phone, [7; 32]).await;
+        let filed = phone.filed_records(&items().name).await.unwrap();
+        assert_eq!(filed.len(), 5 * each);
+        let here = filed.into_iter().map(|copy| copy.key).collect();
+        let name = items().name;
+        assert_eq!(phone.filed_left(&name, &here).await.unwrap(), 0);
+        store.take();
+        assert_eq!(phone.filed_left(&name, &here).await.unwrap(), 0);
+        costs.push(store.take());
+    }
+    assert_eq!(costs[0], costs[1]);
 }
 
 /// What moved is read first: a write that the Dispatch refuses, of a record that would move, holds
