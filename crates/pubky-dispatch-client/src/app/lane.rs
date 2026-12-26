@@ -749,6 +749,13 @@ impl App {
         }
     }
 
+    /// Whether an answer that puts the copy held of the counterparty's `identity.json` in doubt has
+    /// `lane` read it again: once a lane, and not after a read that failed or was cut short, which
+    /// would be made anew in each next turn. The message waits for the next flush then.
+    pub(super) fn lane_may_reread(&self, lane: &Lane) -> bool {
+        !lane.reread && self.lanes.just_read(&lane.to, self.now()) != Some(true)
+    }
+
     /// The read of the counterparty's `identity.json`, for `lane`. `None` if its turn has no time
     /// left for it.
     pub(super) fn ask_lane_doc(&mut self, lane: &Lane) -> Option<LaneRequest> {

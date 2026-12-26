@@ -5,6 +5,7 @@
 use std::cell::Cell;
 
 use super::*;
+use crate::app::OutboxReport;
 use crate::app::tests::peers::Sender;
 use crate::app::turns::{READ_LIMIT_MS, TURN_MS};
 
@@ -574,6 +575,67 @@ async fn test_turns_call_that_holds_the_app_keeps_nobody_from_giving_way() {
         Either::Right((took_ms, _)) => took_ms,
     };
     assert!(took_ms <= TURN_MS + 2 * TICK_MS, "{took_ms} ms");
+}
+
+/// The report of a flush that holds the app, which ends before a request to a silent server would.
+async fn flush_in_time(s: &Setup, app: &mut App) -> OutboxReport {
+    let began_ms = s.w.clock.now_ms();
+    let ticking = pin!(async {
+        while s.w.clock.now_ms() - began_ms < LIMIT_MS {
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            s.w.clock.advance_ms(TICK_MS);
+        }
+    });
+    let sending = pin!(app.flush_outbox());
+    let Either::Left((report, _)) = select(sending, ticking).await else {
+        panic!("the call never ends");
+    };
+    report.unwrap()
+}
+
+/// The Dispatch of a contact says that it doesn't host the contact, whose Homeserver takes longer
+/// than a turn. Another driver has all places for whole reads, and their answers wait for the
+/// app, which a call that sends holds. The read that would confirm the refusal is cut short, and
+/// isn't made anew in each next turn: the call ends, and the refusal counts once a later call has
+/// a whole read.
+#[tokio::test]
+async fn test_turns_read_that_confirms_a_refusal_is_cut_short_once() {
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let carol = Contact::new(&s, "carol");
+    app.know(&carol.pubky).await;
+    latent.slow_ms.lock().unwrap().insert(carol.pubky, 3_000);
+    for _ in 0..100 {
+        let gone = pubky_dispatch_core::http::not_hosted_current();
+        carol.dispatch.fail_next("peers", ErrorCode::NotFound, gone);
+    }
+    let senders = silent_senders(&s, &latent, PEERS_ASKED_AT_ONCE / 2);
+    write_all(&s, &mut app, &senders).await;
+    latent.silent.lock().unwrap().clear();
+    let mut answers = Vec::new();
+    for work in app.work_due() {
+        let ask = app.peer_step(&work, None).await.unwrap().unwrap();
+        answers.push(ask.ask().await);
+    }
+    assert_eq!(answers.len(), PEERS_ASKED_AT_ONCE / 2);
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    for (whole, reads) in [(false, 2), (true, 3)] {
+        if whole {
+            answers.clear();
+        }
+        assert_eq!(flush_in_time(&s, &mut app).await.queued, ids);
+        assert_eq!(s.reads_of(&carol.pubky), reads);
+        let delivery = app.delivery(&ids[0]).await.unwrap();
+        let Some(Delivery::Queued {
+            undeliverable_since_ms,
+            ..
+        }) = delivery
+        else {
+            panic!("{delivery:?}");
+        };
+        assert_eq!(undeliverable_since_ms.is_some(), whole);
+    }
 }
 
 /// Another driver has all places but one, for people whose Homeservers never answer, and one more

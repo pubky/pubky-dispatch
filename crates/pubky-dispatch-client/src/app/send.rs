@@ -4082,7 +4082,7 @@ impl App {
         tried: Tried,
     ) -> Result<Tried, AppError> {
         let held = identity::held_copy(&self.reader(), &item.to).await?;
-        let Some((held, _)) = held.filter(|_| !lane.reread) else {
+        let Some((held, _)) = held.filter(|_| self.lane_may_reread(lane)) else {
             return Ok(tried.not_confirmed());
         };
         lane.reread = true;
@@ -4248,7 +4248,8 @@ impl App {
                     Some((doc, _)) if !own => doc,
                     _ => self.state.own_doc.clone(),
                 };
-                if !own && !lane.reread && names_unlisted_app(&item.to, &doc, &current) {
+                let is_new = !own && names_unlisted_app(&item.to, &doc, &current);
+                if is_new && self.lane_may_reread(lane) {
                     lane.reread = true;
                     trying.reread = Some(Reread::NewApp(current));
                     return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask));
