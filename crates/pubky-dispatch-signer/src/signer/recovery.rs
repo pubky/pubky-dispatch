@@ -399,16 +399,16 @@ impl Signer {
             }
             return Err(Refusal::HomeserverCopyMissing.into());
         };
-        let verifies = serde_json::from_slice::<SignedDoc>(&bytes)
+        let copy = serde_json::from_slice::<SignedDoc>(&bytes)
             .ok()
-            .is_some_and(|signed| IdentityDoc::verify(&signed, &self.state.identity).is_ok());
-        if !verifies {
+            .and_then(|signed| IdentityDoc::verify(&signed, &self.state.identity).ok());
+        if copy.is_none() {
             if records_confirmed {
                 return Ok(true);
             }
             return Err(Refusal::HomeserverCopyUnreadable.into());
         }
-        match self.judge_homeserver(newest).await {
+        match self.judge_homeserver_copy(newest, copy).await {
             Ok(_) | Err(SignerError::Alarm(_)) => Ok(false),
             Err(error) => Err(error),
         }
