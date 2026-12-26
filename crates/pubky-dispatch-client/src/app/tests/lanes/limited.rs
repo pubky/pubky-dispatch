@@ -143,7 +143,8 @@ async fn test_limited_wait_outlasts_its_message() {
     assert!(app.work_due().is_empty());
 }
 
-/// The wait counts whichever request of a message the contact's Dispatch refused.
+/// The wait counts whichever request of a message the contact's Dispatch refused. The first flush
+/// after it sends what waited.
 #[tokio::test]
 async fn test_limited_wait_counts_for_each_request() {
     for route in ["peers", "directory"] {
@@ -158,7 +159,7 @@ async fn test_limited_wait_counts_for_each_request() {
         drive(&mut app).await;
         assert!(contact.dispatch.received().is_empty(), "{route}");
         s.w.clock.advance_ms(60_000);
-        app.receive(None).await.unwrap();
+        app.flush_outbox_apart().await.unwrap();
         drive(&mut app).await;
         assert_eq!(contact.dispatch.received(), ids, "{route}");
     }
