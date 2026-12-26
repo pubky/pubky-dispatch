@@ -9,12 +9,7 @@
 mod support;
 
 use pubky_dispatch::http::{DispatchResponse, Handler};
-use pubky_dispatch_core::{
-    admission::PeerReason,
-    keys::AppKeys,
-    ops::{OpKind, OpsRequest, sign_batch},
-    sig::SignedDoc,
-};
+use pubky_dispatch_core::{admission::PeerReason, ops::OpKind, sig::SignedDoc};
 use serde_json::{Value, json};
 use sqlx::Connection;
 use support::*;
@@ -23,18 +18,9 @@ fn directory_path() -> String {
     format!("/v1/{}/directory", alice_id())
 }
 
-/// The directory `http.json` signs for bob's shop.
-fn vector_answer() -> Value {
-    named(
-        &vectors("http.json")["responses"],
-        "app of another identity: directory, known_version in the body",
-    )
-    .clone()
-}
-
 /// The time of the vector's answer.
 fn vector_time() -> String {
-    vector_answer()["headers"]["dispatch-server-time"]
+    directory_answer()["headers"]["dispatch-server-time"]
         .as_str()
         .expect("time")
         .to_string()
@@ -58,33 +44,7 @@ async fn sql(replay: &Replay, query: &str) {
 
 /// A batch of `ops` from alice's app `name`, signed with its keys.
 async fn app_ops(replay: &Replay, name: &str, ops: Vec<OpKind>, batch: u8) {
-    let keys = vectors("keys.json");
-    let me = app(&keys, name);
-    let signed = sign_batch(
-        &AppKeys::from_secrets(
-            hex32(&me["signing_secret_hex"]),
-            hex32(&me["bundle_secret_hex"]),
-        ),
-        &hex32(&alice(&keys)["public_hex"]),
-        Some(
-            pubky_dispatch_core::enc::app_id_decode(me["app_id"].as_str().expect("id"))
-                .expect("id"),
-        ),
-        1,
-        [batch; 16],
-        ops.into_iter().map(|op| (Vec::new(), op)).collect(),
-    )
-    .expect("batch");
-    let answer = replay
-        .service
-        .handle(app_request(
-            me,
-            "POST",
-            &format!("/v1/{}/ops", alice_id()),
-            OpsRequest::new(&signed, None).to_json(),
-            ms(&setup_time()),
-        ))
-        .await;
+    let answer = app_batch(replay, name, batch, ops, ms(&setup_time())).await;
     assert_eq!(
         answer.status,
         200,
@@ -106,44 +66,6 @@ fn bob_public() -> [u8; 32] {
             .find(|identity| identity["name"] == "bob")
             .expect("bob")["public_hex"],
     )
-}
-
-/// alice's account after `chain.json` up to seq 8, before the phone's revocation, with the
-/// phone and the executor registered with the records of `http.json`'s directory.
-async fn alice_with_three_apps(replay: &Replay) {
-    let chain = vectors("chain.json");
-    serve_alice(replay).await;
-    replay_batch(replay, &chain, &[3, 4]).await;
-    assert_eq!(replay.db.give_out_seq(&alice_id()).await.expect("seq"), 5);
-    replay_batch(replay, &chain, &[6]).await;
-    replay_batch(replay, &chain, &[7, 8]).await;
-    set_time(&replay.clock, &setup_time());
-    let expected: Value =
-        serde_json::from_str(vector_answer()["body"].as_str().expect("body")).expect("json");
-    let keys = vectors("keys.json");
-    for (name, batch) in [("phone", 101), ("executor", 102)] {
-        let id = app(&keys, name)["app_id"].clone();
-        let listed = expected["apps"]
-            .as_array()
-            .expect("apps")
-            .iter()
-            .find(|listed| listed["app_id"] == id)
-            .expect("listed");
-        app_ops(
-            replay,
-            name,
-            vec![
-                OpKind::AppPut {
-                    record: signed(&listed["record"]),
-                },
-                OpKind::ReceiveKeyPut {
-                    record: signed(&listed["receive_key"]),
-                },
-            ],
-            batch,
-        )
-        .await;
-    }
 }
 
 /// bob a kept peer of alice's, his `identity.json` version 1 held, delivered by his shop.
@@ -193,7 +115,7 @@ fn from_shop(code: Option<&str>, at: &str) -> pubky_dispatch::http::DispatchRequ
 #[tokio::test]
 async fn test_directory_vector() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     with_bob(&replay).await;
     // The counters the generator's history reached, which this replay's shorter one
     // doesn't: they count changes, and every other member comes from the state above.
@@ -213,11 +135,11 @@ async fn test_directory_vector() {
             .and_then(|value| value.to_str().ok()),
         named(
             &vectors("http.json")["requests"],
-            vector_answer()["request"].as_str().expect("request")
+            directory_answer()["request"].as_str().expect("request")
         )["headers"]["dispatch-signature"]
             .as_str()
     );
-    assert_matches(&replay.service.handle(request).await, &vector_answer());
+    assert_matches(&replay.service.handle(request).await, &directory_answer());
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -282,15 +204,6 @@ async fn deliver_bob_version(
     );
 }
 
-fn shop_app_id() -> [u8; 16] {
-    pubky_dispatch_core::enc::app_id_decode(
-        app(&vectors("keys.json"), "shop")["app_id"]
-            .as_str()
-            .expect("id"),
-    )
-    .expect("app id")
-}
-
 fn app_ids(answer: &DispatchResponse) -> Vec<Value> {
     body(answer)["apps"]
         .as_array()
@@ -303,7 +216,7 @@ fn app_ids(answer: &DispatchResponse) -> Vec<Value> {
 #[tokio::test]
 async fn test_directory_own_apps_and_the_signer() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     let keys = vectors("keys.json");
     let at = setup_time();
     // An own app: the directory with the head, and no known_version.
@@ -356,7 +269,7 @@ async fn test_directory_own_apps_and_the_signer() {
 #[tokio::test]
 async fn test_directory_lists_current_apps_only() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     let keys = vectors("keys.json");
     let at = setup_time();
     let read = |at: String| {
@@ -400,7 +313,7 @@ async fn test_directory_lists_current_apps_only() {
 #[tokio::test]
 async fn test_directory_keeps_an_app_whose_certificate_lapsed() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     let keys = vectors("keys.json");
     let read = |at: &str| {
         app_request(
@@ -436,7 +349,7 @@ async fn test_directory_keeps_an_app_whose_certificate_lapsed() {
     assert_eq!(after["apps_version"], before["apps_version"]);
     // A delivery after the lapse moves the directory's version, and not apps_version: the
     // lapsed apps are still reachable.
-    deliver_after(&replay, between, &alice_v3(), |body| {
+    deliver_next(&replay, &alice_version_3(), ms(between), |body| {
         body.policy.connect_requests.enabled = true;
     })
     .await;
@@ -452,7 +365,7 @@ async fn test_directory_keeps_an_app_whose_certificate_lapsed() {
 #[tokio::test]
 async fn test_directory_admission() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     let at = setup_time();
     // Not a kept peer: 403 not_admitted.
     let answer = replay.service.handle(from_shop(None, &at)).await;
@@ -504,7 +417,7 @@ async fn test_directory_admission() {
 #[tokio::test]
 async fn test_directory_known_version_is_the_copy_held() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     with_bob(&replay).await;
     let answer = replay.service.handle(from_shop(None, &setup_time())).await;
     assert_eq!(body(&answer)["known_version"], 1);
@@ -550,7 +463,7 @@ async fn test_directory_invite_code_admits_without_use_at_its_rate() {
     let Some(replay) = replay_with(limits).await else {
         return;
     };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     put_code(&replay, 120).await;
     let at = setup_time();
     // A live code admits a stranger's read, and isn't used.
@@ -606,10 +519,10 @@ async fn test_directory_invite_code_admits_without_use_at_its_rate() {
 #[tokio::test]
 async fn test_directory_removed_app_counts_only_a_code() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     with_bob(&replay).await;
     put_code(&replay, 121).await;
-    let shop = shop_app_id();
+    let shop = app_id_of("shop");
     deliver_bob_version(&replay, |body| {
         body.apps.retain(|listed| listed.app_id != shop);
         body.removed.push(pubky_dispatch_core::records::RemovedApp {
@@ -638,7 +551,7 @@ async fn test_directory_removed_app_counts_only_a_code() {
 #[tokio::test]
 async fn test_directory_expired_certificate_of_another_identity() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     with_bob(&replay).await;
     let expired = "2026-12-01T00:00:00.000Z";
     set_time(&replay.clock, expired);
@@ -679,48 +592,6 @@ async fn read_as(replay: &Replay, name: &str, at: &str) -> Value {
     body(&answer)
 }
 
-/// `prev` with `change` applied, at the next version, delivered by alice's signer; the
-/// delivered document.
-async fn deliver_after(
-    replay: &Replay,
-    at: &str,
-    prev: &SignedDoc,
-    change: impl FnOnce(&mut pubky_dispatch_core::records::IdentityBody),
-) -> SignedDoc {
-    let mut body: pubky_dispatch_core::records::IdentityBody =
-        serde_json::from_slice(&prev.body_bytes().expect("body")).expect("body");
-    body.version += 1;
-    change(&mut body);
-    let key = pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(
-        &alice(&vectors("keys.json"))["secret_hex"],
-    ));
-    let next = pubky_dispatch_core::records::IdentityDoc::sign(&key, body)
-        .expect("sign")
-        .signed()
-        .clone();
-    let delivery = pubky_dispatch_core::http::IdentityDelivery {
-        identity: next.clone(),
-        prev: Some(prev.doc_hash().expect("hash")),
-    }
-    .to_json();
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "PUT",
-            &format!("/v1/{}/identity", alice_id()),
-            delivery,
-            ms(at),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-    next
-}
-
 fn versions(read: &Value) -> (Value, Value) {
     (
         read["directory_version"].clone(),
@@ -732,24 +603,6 @@ fn moved(before: &Value, after: &Value) -> (bool, bool) {
     let (d0, a0) = versions(before);
     let (d1, a1) = versions(after);
     (d0 != d1, a0 != a1)
-}
-
-fn alice_v3() -> SignedDoc {
-    signed(
-        &named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"],
-    )
-}
-
-fn app_id_of(name: &str) -> [u8; 16] {
-    pubky_dispatch_core::enc::app_id_decode(
-        app(&vectors("keys.json"), name)["app_id"]
-            .as_str()
-            .expect("id"),
-    )
-    .expect("id")
 }
 
 #[tokio::test]
@@ -764,7 +617,7 @@ async fn test_directory_versions_at_each_event() {
     let at = setup_time();
     set_time(&replay.clock, &at);
     let expected: Value =
-        serde_json::from_str(vector_answer()["body"].as_str().expect("body")).expect("json");
+        serde_json::from_str(directory_answer()["body"].as_str().expect("body")).expect("json");
     let listed = |name: &str| {
         expected["apps"]
             .as_array()
@@ -802,7 +655,7 @@ async fn test_directory_versions_at_each_event() {
     assert_eq!(ids_of(&again).len(), 2);
     // A delivery that changes only the policy: the identity member changes, so the
     // directory moves; the reachable apps don't.
-    let v4 = deliver_after(&replay, &at, &alice_v3(), |body| {
+    let v4 = deliver_next(&replay, &alice_version_3(), ms(&at), |body| {
         body.policy.connect_requests.enabled = true;
     })
     .await;
@@ -816,7 +669,7 @@ async fn test_directory_versions_at_each_event() {
         signed(&named(&vectors("documents.json")["documents"], "phone certificate")["signed"])
             .doc_hash()
             .expect("hash");
-    let v5 = deliver_after(&replay, &at, &v4, |body| {
+    let v5 = deliver_next(&replay, &v4, ms(&at), |body| {
         if let Some(entry) = body.apps.iter_mut().find(|entry| entry.app_id == phone) {
             entry.cert = [7; 32];
         }
@@ -833,7 +686,7 @@ async fn test_directory_versions_at_each_event() {
     assert_eq!(ids_of(&open).len(), 2);
     // The renewal closed: the earlier certificate no longer counts, the phone isn't
     // current, it leaves the directory and stops being reachable.
-    deliver_after(&replay, &at, &v5, |body| {
+    deliver_next(&replay, &v5, ms(&at), |body| {
         if let Some(renewed) = body.renewed.iter_mut().find(|r| r.app_id == phone) {
             renewed.until = Some(ms(&at));
         }
@@ -851,12 +704,12 @@ async fn test_directory_versions_at_each_event() {
 #[tokio::test]
 async fn test_directory_versions_at_a_removal_and_a_revocation() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     let at = setup_time();
     let before = read_as(&replay, "wallet", &at).await;
     // A delivery that moves the executor to removed, with no revocation first.
     let executor = app_id_of("executor");
-    deliver_after(&replay, &at, &alice_v3(), |body| {
+    deliver_next(&replay, &alice_version_3(), ms(&at), |body| {
         body.apps.retain(|listed| listed.app_id != executor);
         body.removed.push(pubky_dispatch_core::records::RemovedApp {
             app_id: executor,
@@ -901,13 +754,9 @@ async fn test_directory_versions_at_a_removal_and_a_revocation() {
 #[tokio::test]
 async fn test_directory_versions_at_a_cert_put() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     let at = setup_time();
     let keys = vectors("keys.json");
-    let phone_keys = AppKeys::from_secrets(
-        hex32(&app(&keys, "phone")["signing_secret_hex"]),
-        hex32(&app(&keys, "phone")["bundle_secret_hex"]),
-    );
     let identity =
         pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
     let old = pubky_dispatch_core::records::AppCert::verify(
@@ -915,28 +764,13 @@ async fn test_directory_versions_at_a_cert_put() {
         &identity.public(),
     )
     .expect("cert");
-    let issue = |issued: u64| {
-        pubky_dispatch_core::records::AppCert::issue(
-            &identity,
-            pubky_dispatch_core::records::AppCertBody::new(
-                identity.public(),
-                phone_keys.signing_public(),
-                phone_keys.bundle_public(),
-                old.scopes().to_vec(),
-                old.permissions(),
-                issued,
-                issued + 180 * 86_400_000,
-            ),
-        )
-        .expect("cert")
-    };
-    let b = issue(old.issued_at() + 60_000);
-    let c = issue(old.issued_at() + 120_000);
+    let b = renewal_of("phone", old.issued_at() + 60_000);
+    let c = renewal_of("phone", old.issued_at() + 120_000);
     // A version listing renewal B for the phone and closing the earlier certificate its
     // record carries, before B is stored: the phone isn't current, and leaves.
     let phone = app_id_of("phone");
     let (old_hash, b_hash) = (old.hash(), b.hash());
-    deliver_after(&replay, &at, &alice_v3(), |body| {
+    deliver_next(&replay, &alice_version_3(), ms(&at), |body| {
         if let Some(entry) = body.apps.iter_mut().find(|entry| entry.app_id == phone) {
             entry.cert = b_hash;
         }
@@ -976,7 +810,7 @@ async fn test_directory_versions_at_a_cert_put() {
 #[tokio::test]
 async fn test_directory_versions_at_a_renewal_after_a_lapse() {
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     // The executor's certificate lapses on 2026-12-01; it stays current and reachable.
     let between = "2026-12-15T00:00:00.000Z";
     set_time(&replay.clock, between);
@@ -1002,7 +836,7 @@ async fn test_directory_versions_at_a_renewal_after_a_lapse() {
         "a cert.put not yet listed"
     );
     let new_hash = renewed.hash();
-    deliver_after(&replay, between, &alice_v3(), |body| {
+    deliver_next(&replay, &alice_version_3(), ms(between), |body| {
         if let Some(entry) = body.apps.iter_mut().find(|entry| entry.app_id == executor) {
             entry.cert = new_hash;
         }
@@ -1030,7 +864,7 @@ async fn test_directory_leave_is_treated_as_a_revocation() {
     // at its other calls (Dispatch spec 12.3, 7; Dispatch wire 7.4.10, 7.4.12).
     use sqlx::Connection;
     let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
+    register_three_apps(&replay).await;
     put_code(&replay, 120).await;
     let at = setup_time();
     let before = read_as(&replay, "phone", &at).await;

@@ -20,12 +20,10 @@ use pubky_dispatch_core::{
     http::{IdentityDelivery, header},
     keys::{AppKeys, HandoverKey, IdentityKey},
     labels,
-    ops::{OpKind, OpsRequest, sign_batch},
     records::{
         AppCert, AppRequest, AppRequestBody, AuthRequest, IdentityDoc, Limits, SignerHandover,
         SignerRecords, app_record_path,
     },
-    sig::SignedDoc,
 };
 use serde_json::{Value, json};
 use support::{doc as document, *};
@@ -108,89 +106,9 @@ fn app_keys(name: &str) -> AppKeys {
     )
 }
 
-/// A batch of `ops` from alice's app `name`, signed with its keys, at `at`.
-async fn app_ops(replay: &Replay, name: &str, ops: Vec<OpKind>, batch: u8, at: &str) {
-    let keys = vectors("keys.json");
-    let me = app(&keys, name);
-    let signed = sign_batch(
-        &app_keys(name),
-        &hex32(&alice(&keys)["public_hex"]),
-        Some(
-            pubky_dispatch_core::enc::app_id_decode(me["app_id"].as_str().expect("id"))
-                .expect("id"),
-        ),
-        1,
-        [batch; 16],
-        ops.into_iter().map(|op| (Vec::new(), op)).collect(),
-    )
-    .expect("batch");
-    let answer = replay
-        .service
-        .handle(app_request(
-            me,
-            "POST",
-            &format!("/v1/{}/ops", alice_id()),
-            OpsRequest::new(&signed, None).to_json(),
-            ms(at),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{name}: {}",
-        String::from_utf8_lossy(&answer.body)
-    );
-}
-
-/// alice's account after `chain.json` up to `seq` 8, before the phone's revocation, with the
-/// phone and the executor registered with the records of `http.json`'s directory: three
-/// current apps. The clock is at the vectors' time.
+/// Register three current apps, then advance the clock to the handover vectors' time.
 async fn alice_with_three_apps(replay: &Replay) {
-    let chain = vectors("chain.json");
-    serve_alice(replay).await;
-    replay_batch(replay, &chain, &[3, 4]).await;
-    // `seq` 5 is the inbox entry's.
-    assert_eq!(replay.db.give_out_seq(&alice_id()).await.expect("seq"), 5);
-    replay_batch(replay, &chain, &[6]).await;
-    replay_batch(replay, &chain, &[7, 8]).await;
-    let at = item_time(chain_item(&chain, 8));
-    set_time(&replay.clock, &at);
-    let directory: Value = serde_json::from_str(
-        http_case(
-            "responses",
-            "app of another identity: directory, known_version in the body",
-        )["body"]
-            .as_str()
-            .expect("body"),
-    )
-    .expect("json");
-    let keys = vectors("keys.json");
-    for (name, batch) in [("phone", 101), ("executor", 102)] {
-        let id = app(&keys, name)["app_id"].clone();
-        let listed = directory["apps"]
-            .as_array()
-            .expect("apps")
-            .iter()
-            .find(|listed| listed["app_id"] == id)
-            .expect("listed");
-        let signed =
-            |value: &Value| -> SignedDoc { serde_json::from_value(value.clone()).expect("signed") };
-        app_ops(
-            replay,
-            name,
-            vec![
-                OpKind::AppPut {
-                    record: signed(&listed["record"]),
-                },
-                OpKind::ReceiveKeyPut {
-                    record: signed(&listed["receive_key"]),
-                },
-            ],
-            batch,
-            &at,
-        )
-        .await;
-    }
+    register_three_apps(replay).await;
     set_time(&replay.clock, &vector_time());
 }
 
@@ -699,28 +617,7 @@ async fn test_handover_dropped_at_the_next_version_not_at_a_retry() {
     );
     assert_eq!(get(&replay, "phone").await.body, phone_body());
     let held = IdentityDoc::verify(&version_3, &alice).expect("version 3");
-    let mut next = held.body().clone();
-    next.version = 4;
-    let next = IdentityDoc::sign(&identity_key(), next).expect("sign");
-    let delivered = replay
-        .service
-        .handle(signer_request(
-            "PUT",
-            &path,
-            IdentityDelivery {
-                identity: next.signed().clone(),
-                prev: Some(held.hash()),
-            }
-            .to_json(),
-            ms(&vector_time()),
-        ))
-        .await;
-    assert_eq!(
-        delivered.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&delivered.body)
-    );
+    deliver_next(&replay, held.signed(), ms(&vector_time()), |_| {}).await;
     assert_eq!(
         code_of(&get(&replay, "phone").await),
         (404, json!("not_found"))
@@ -792,46 +689,14 @@ async fn test_handover_stored_again_after_the_next_version_is_kept() {
     assert_eq!(put(&replay, phone_body()).await.status, 200);
     let alice = identity_key().public();
     let version_3 = IdentityDoc::verify(&document("alice identity.json"), &alice).expect("v3");
-    let path = format!("/v1/{}/identity", alice_id());
-    let deliver = |held: &IdentityDoc, version: u64| {
-        let mut next = held.body().clone();
-        next.version = version;
-        let next = IdentityDoc::sign(&identity_key(), next).expect("sign");
-        let body = IdentityDelivery {
-            identity: next.signed().clone(),
-            prev: Some(held.hash()),
-        }
-        .to_json();
-        (next, body)
-    };
-    let (four, body) = deliver(&version_3, 4);
-    let answer = replay
-        .service
-        .handle(signer_request("PUT", &path, body, ms(&vector_time())))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    let four = deliver_next(&replay, version_3.signed(), ms(&vector_time()), |_| {}).await;
     assert_eq!(
         code_of(&get(&replay, "phone").await),
         (404, json!("not_found"))
     );
     assert_eq!(put(&replay, phone_body()).await.status, 200);
     assert_eq!(get(&replay, "phone").await.body, phone_body());
-    let (_, body) = deliver(&four, 5);
-    let answer = replay
-        .service
-        .handle(signer_request("PUT", &path, body, ms(&vector_time())))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    deliver_next(&replay, &four, ms(&vector_time()), |_| {}).await;
     assert_eq!(
         code_of(&get(&replay, "phone").await),
         (404, json!("not_found"))

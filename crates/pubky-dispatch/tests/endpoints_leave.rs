@@ -14,9 +14,8 @@ use pubky_dispatch::http::{DispatchResponse, Handler};
 use pubky_dispatch_core::{
     chain::{ServiceTransition, SignedHead, TransitionProof},
     enc::app_id_decode,
-    http::{IdentityDelivery, header},
-    keys::IdentityKey,
-    records::{IdentityBody, IdentityDoc, RemovedApp},
+    http::header,
+    records::RemovedApp,
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
@@ -225,37 +224,16 @@ async fn test_leave_rotation_is_done_once_removed_above_its_epoch() {
     let answer = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
     assert_ok(&answer);
     let wallet = app_id_decode(&app_id("wallet")).expect("app id");
-    let keys = vectors("keys.json");
-    let key = IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
-    let v3: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 3");
-    let mut next: IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("identity body");
-    next.version = 4;
-    next.apps.retain(|listed| listed.app_id != wallet);
-    next.removed.push(RemovedApp {
-        app_id: wallet,
-        distrust_from: ms(&at),
-    });
-    next.data_epoch = 3;
-    let v4 = IdentityDoc::sign(&key, next).expect("sign");
-    let held = IdentityDoc::verify(&v3, &key.public()).expect("version 3");
-    let delivery = IdentityDelivery {
-        identity: v4.signed().clone(),
-        prev: Some(held.hash()),
-    };
-    let path = format!("/v1/{}/identity", alice_id());
-    let answer = replay
-        .service
-        .handle(signer_request("PUT", &path, delivery.to_json(), ms(&at)))
-        .await;
-    assert_ok(&answer);
+    let held = verified_alice_version_3();
+    deliver_next(&replay, held.signed(), ms(&at), |next| {
+        next.apps.retain(|listed| listed.app_id != wallet);
+        next.removed.push(RemovedApp {
+            app_id: wallet,
+            distrust_from: ms(&at),
+        });
+        next.data_epoch = 3;
+    })
+    .await;
     assert_eq!(
         wallet_status(&replay, &at).await["awaiting_rotation"],
         false

@@ -15,7 +15,6 @@ use pubky_dispatch::{
     limits::Limits,
 };
 use pubky_dispatch_core::{
-    admission::PeerReason,
     keys::IdentityKey,
     labels,
     ops::OpKind,
@@ -24,34 +23,8 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
+use support::peers::*;
 use support::{code_of as status_and_code, *};
-
-fn identity(name: &str) -> Value {
-    vectors("keys.json")["identities"]
-        .as_array()
-        .expect("identities")
-        .iter()
-        .find(|identity| identity["name"] == name)
-        .cloned()
-        .expect("identity")
-}
-
-/// `doc` as a `PUT /peers` body.
-fn delivery(doc: &SignedDoc) -> Vec<u8> {
-    serde_json::to_vec(doc).expect("body")
-}
-
-/// `name`'s document `base` with `change` applied, signed by `name`'s identity key.
-fn changed(name: &str, base: &SignedDoc, change: impl FnOnce(&mut IdentityBody)) -> SignedDoc {
-    let mut body: IdentityBody =
-        serde_json::from_slice(&base.body_bytes().expect("body")).expect("identity body");
-    change(&mut body);
-    let key = IdentityKey::from_secret(hex32(&identity(name)["secret_hex"]));
-    IdentityDoc::sign(&key, body)
-        .expect("sign")
-        .signed()
-        .clone()
-}
 
 #[tokio::test]
 async fn test_peers_vectors_at_bobs_dispatch() {
@@ -123,52 +96,6 @@ async fn test_peers_vectors_at_bobs_dispatch() {
     replay.db.drop_database().await.expect("drop");
 }
 
-/// alice's wallet, holding `lists.manage`, adds `pubky` as a kept peer.
-async fn keep_peer(replay: &Replay, pubky: [u8; 32], batch: u8, at: &str) {
-    wallet_op_at(
-        replay,
-        OpKind::AllowPut {
-            pubky,
-            reason: PeerReason::Kept,
-        },
-        batch,
-        at,
-    )
-    .await;
-}
-
-fn alice_path() -> String {
-    format!(
-        "/v1/{}/peers",
-        identity("alice")["pubky_id"].as_str().expect("id")
-    )
-}
-
-async fn from_shop(replay: &Replay, doc: &SignedDoc, at: &str) -> DispatchResponse {
-    let request = other_request(
-        "shop",
-        ORIGIN,
-        "PUT",
-        &alice_path(),
-        delivery(doc),
-        None,
-        ms(at),
-    );
-    replay.service.handle(request).await
-}
-
-async fn from_wallet(replay: &Replay, doc: &SignedDoc, at: &str) -> DispatchResponse {
-    let keys = vectors("keys.json");
-    let request = app_request(
-        app(&keys, "wallet"),
-        "PUT",
-        &alice_path(),
-        delivery(doc),
-        ms(at),
-    );
-    replay.service.handle(request).await
-}
-
 #[tokio::test]
 async fn test_peers_admission_and_own_apps() {
     let Some(replay) = replay().await else { return };
@@ -178,33 +105,40 @@ async fn test_peers_admission_and_own_apps() {
     // alice admits nobody yet and takes no connect requests: bob's shop is refused, and so
     // is a delivery of another identity's document.
     assert_eq!(
-        status_and_code(&from_shop(&replay, &bob_v1, &at).await),
+        status_and_code(&from_shop(&replay, &bob_v1, None, &at).await),
         (403, json!("not_admitted"))
     );
-    keep_peer(&replay, hex32(&identity("bob")["public_hex"]), 51, &at).await;
-    let answer = from_shop(&replay, &bob_v1, &at).await;
+    keep_peer(
+        &replay,
+        hex32(&identity("bob")["public_hex"]),
+        true,
+        51,
+        &at,
+    )
+    .await;
+    let answer = from_shop(&replay, &bob_v1, None, &at).await;
     assert_eq!(body(&answer), json!({ "known_version": 1, "version": 1 }));
     // An answer to another identity's app carries no head.
     assert!(header_text(&answer, "dispatch-head").is_none());
     assert_eq!(
-        status_and_code(&from_shop(&replay, &doc("alice identity.json"), &at).await),
+        status_and_code(&from_shop(&replay, &doc("alice identity.json"), None, &at).await),
         (403, json!("not_admitted"))
     );
     // Not even another admitted identity's: only its own identity's document.
     let (carol, carol_v1) = stranger_doc(79);
-    keep_peer(&replay, carol, 52, &at).await;
+    keep_peer(&replay, carol, true, 52, &at).await;
     assert_eq!(
-        status_and_code(&from_shop(&replay, &carol_v1, &at).await),
+        status_and_code(&from_shop(&replay, &carol_v1, None, &at).await),
         (403, json!("not_admitted"))
     );
     // A newer version is kept; the older one is then stale, another body at the version
     // held is equivocation.
     let bob_v2 = changed("bob", &bob_v1, |body| body.version = 2);
     assert_eq!(
-        body(&from_shop(&replay, &bob_v2, &at).await),
+        body(&from_shop(&replay, &bob_v2, None, &at).await),
         json!({ "known_version": 2, "version": 2 })
     );
-    let stale = from_shop(&replay, &bob_v1, &at).await;
+    let stale = from_shop(&replay, &bob_v1, None, &at).await;
     assert_eq!(stale.status, 409);
     assert_eq!(
         (
@@ -217,7 +151,7 @@ async fn test_peers_admission_and_own_apps() {
         body.version = 2;
         body.data_epoch = 2;
     });
-    let equivocation = body(&from_shop(&replay, &other, &at).await);
+    let equivocation = body(&from_shop(&replay, &other, None, &at).await);
     assert_eq!(
         equivocation["current"],
         json!({ "version": 2, "identity": bob_v2 })
@@ -242,27 +176,6 @@ async fn test_peers_admission_and_own_apps() {
     replay.db.drop_database().await.expect("drop");
 }
 
-/// A first document of a new identity from `seed`, signed by it.
-fn stranger_doc(seed: u8) -> ([u8; 32], SignedDoc) {
-    let key = IdentityKey::from_secret([seed; 32]);
-    let body = IdentityBody::first(
-        key.public(),
-        [seed; 16],
-        Inbox {
-            url: "https://inbox.other.example".into(),
-            service_key: [seed; 32],
-        },
-        IdentityPolicy::default(),
-    );
-    (
-        key.public(),
-        IdentityDoc::sign(&key, body)
-            .expect("sign")
-            .signed()
-            .clone(),
-    )
-}
-
 /// alice's account's count of changed commits and her mark's.
 async fn counts(replay: &Replay) -> (u64, u64) {
     let id = identity("alice")["pubky_id"]
@@ -278,15 +191,21 @@ async fn counts(replay: &Replay) -> (u64, u64) {
 
 #[tokio::test]
 async fn test_peers_removal_lost_to_a_restore_is_behind_the_mark() {
-    use pubky_dispatch_core::records::RemovedApp;
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     let at = item_time(chain_item(&vectors("chain.json"), 9));
     let bob_v1 = doc("bob identity.json");
-    keep_peer(&replay, hex32(&identity("bob")["public_hex"]), 51, &at).await;
+    keep_peer(
+        &replay,
+        hex32(&identity("bob")["public_hex"]),
+        true,
+        51,
+        &at,
+    )
+    .await;
     // bob's shop is admitted, and delivers bob's version 1.
     assert_eq!(
-        body(&from_shop(&replay, &bob_v1, &at).await),
+        body(&from_shop(&replay, &bob_v1, None, &at).await),
         json!({ "known_version": 1, "version": 1 })
     );
     let mut conn = replay.fresh_connection().await;
@@ -298,21 +217,14 @@ async fn test_peers_removal_lost_to_a_restore_is_behind_the_mark() {
     assert_eq!(marked, count, "the mark covers the shop's delivery");
     // alice's wallet delivers bob's version 2, which removes the shop: acknowledged with
     // the head, and covered by the mark before the answer goes out (Dispatch wire 7.3).
-    let removed = changed("bob", &bob_v1, |body| {
-        let app = body.apps.remove(0);
-        body.removed.push(RemovedApp {
-            app_id: app.app_id,
-            distrust_from: ms(&at),
-        });
-        body.version = 2;
-    });
+    let removed = shop_removed(&bob_v1, &at);
     assert_eq!(
         body(&from_wallet(&replay, &removed, &at).await),
         json!({ "version": 2 })
     );
     assert_eq!(counts(&replay).await, (count + 1, count + 1));
     assert_eq!(
-        status_and_code(&from_shop(&replay, &bob_v1, &at).await),
+        status_and_code(&from_shop(&replay, &bob_v1, None, &at).await),
         (403, json!("not_admitted"))
     );
     // A restore that loses only that write: bob's copy back at version 1, the count back,
@@ -335,7 +247,7 @@ async fn test_peers_removal_lost_to_a_restore_is_behind_the_mark() {
     conn.close().await.expect("close");
     // The removed shop isn't admitted on the older list: the account answers the notice,
     // `behind` (Dispatch wire 7.3, Table 1).
-    let answer = from_shop(&replay, &bob_v1, &at).await;
+    let answer = from_shop(&replay, &bob_v1, None, &at).await;
     assert_eq!(
         (
             answer.status,
@@ -368,7 +280,7 @@ async fn test_peers_limit_drops_strangers_first_and_leaves_floors() {
     replay_chain_through_revoke(&replay).await;
     let at = item_time(chain_item(&vectors("chain.json"), 9));
     let bob = hex32(&identity("bob")["public_hex"]);
-    keep_peer(&replay, bob, 61, &at).await;
+    keep_peer(&replay, bob, true, 61, &at).await;
     let bob_v1 = doc("bob identity.json");
     assert_eq!(from_wallet(&replay, &bob_v1, &at).await.status, 200);
     // A stranger's new copy never pushes out an admitted identity's: it drops itself.
@@ -377,7 +289,7 @@ async fn test_peers_limit_drops_strangers_first_and_leaves_floors() {
     assert_eq!(held_copies(&replay).await, vec![bob.to_vec()]);
     // Admitted, carol's copy pushes out bob's, the least recently delivered, which leaves
     // a floor: another body at its version is refused, its own document held again.
-    keep_peer(&replay, carol, 62, &at).await;
+    keep_peer(&replay, carol, true, 62, &at).await;
     assert_eq!(from_wallet(&replay, &carol_v1, &at).await.status, 200);
     assert_eq!(held_copies(&replay).await, vec![carol.to_vec()]);
     let other = changed("bob", &bob_v1, |body| body.data_epoch = 2);
@@ -393,7 +305,7 @@ async fn test_peers_limit_drops_strangers_first_and_leaves_floors() {
 
 #[tokio::test]
 async fn test_peers_certificates_invite_codes_and_removed_apps() {
-    use pubky_dispatch_core::{ident::invite_code_hash, ops::InviteCodePut, records::RemovedApp};
+    use pubky_dispatch_core::{ident::invite_code_hash, ops::InviteCodePut};
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     let at = item_time(chain_item(&vectors("chain.json"), 9));
@@ -457,14 +369,7 @@ async fn test_peers_certificates_invite_codes_and_removed_apps() {
     );
     // bob's version 2 lists the shop as removed: answered like a stranger, the version it
     // delivered whatever is held, and kept only while newer.
-    let removed = changed("bob", &bob_v1, |body| {
-        let app = body.apps.remove(0);
-        body.removed.push(RemovedApp {
-            app_id: app.app_id,
-            distrust_from: ms(&at),
-        });
-        body.version = 2;
-    });
+    let removed = shop_removed(&bob_v1, &at);
     assert_eq!(
         body(&replay.service.handle(with_code(&removed)).await),
         json!({ "known_version": 2, "version": 2 })
@@ -475,7 +380,7 @@ async fn test_peers_certificates_invite_codes_and_removed_apps() {
     );
     // Without the code a removed app counts nothing else.
     assert_eq!(
-        status_and_code(&from_shop(&replay, &removed, &at).await),
+        status_and_code(&from_shop(&replay, &removed, None, &at).await),
         (403, json!("not_admitted"))
     );
     // The newer document stayed held: an own app's delivery of version 1 is stale.
@@ -633,7 +538,7 @@ async fn test_peers_limit_drops_a_strangers_copy_before_an_admitted_one() {
     replay_chain_through_revoke(&replay).await;
     let at = item_time(chain_item(&vectors("chain.json"), 9));
     let bob = hex32(&identity("bob")["public_hex"]);
-    keep_peer(&replay, bob, 81, &at).await;
+    keep_peer(&replay, bob, true, 81, &at).await;
     // bob's copy (admitted) first, then carol's (a stranger): both held.
     assert_eq!(
         from_wallet(&replay, &doc("bob identity.json"), &at)
@@ -645,7 +550,7 @@ async fn test_peers_limit_drops_a_strangers_copy_before_an_admitted_one() {
     assert_eq!(from_wallet(&replay, &carol_v1, &at).await.status, 200);
     // dave, admitted, is one too many: carol's goes, the stranger's, though bob's is older.
     let (dave, dave_v1) = stranger_doc(78);
-    keep_peer(&replay, dave, 82, &at).await;
+    keep_peer(&replay, dave, true, 82, &at).await;
     assert_eq!(from_wallet(&replay, &dave_v1, &at).await.status, 200);
     let mut held = vec![bob.to_vec(), dave.to_vec()];
     held.sort();
@@ -722,7 +627,7 @@ async fn test_peers_document_that_doesnt_verify_is_400_for_every_caller() {
     tampered.sig = doc("alice identity.json").sig;
     // The shop isn't admitted, and still gets the same 400 an own app gets: the check comes
     // before admission and reads nothing held.
-    assert_eq!(from_shop(&replay, &tampered, &at).await.status, 400);
+    assert_eq!(from_shop(&replay, &tampered, None, &at).await.status, 400);
     assert_eq!(from_wallet(&replay, &tampered, &at).await.status, 400);
     // A document that verifies, in a body that isn't strict JSON (Dispatch wire 1.1).
     let sent = delivery(&doc("bob identity.json"));
@@ -804,7 +709,7 @@ async fn test_peers_copy_at_a_serving_account_without_a_chain_lost_to_a_restore_
     let Some(replay) = replay().await else { return };
     let (id, own, at) = serving_without_a_chain(&replay).await;
     save_image(&replay, &id, "before_copy").await;
-    let answer = from_shop(&replay, &doc("bob identity.json"), &at).await;
+    let answer = from_shop(&replay, &doc("bob identity.json"), None, &at).await;
     assert_ok(&answer);
     let mark = mark_now(&replay, &id).await;
     let count = state_version_of(&replay, &id).await;
@@ -821,7 +726,7 @@ async fn test_peers_copy_at_a_serving_account_without_a_chain_lost_to_a_restore_
     assert_eq!(last_seq(&replay, &id).await, 0);
     restore_image(&replay, &id, "before_copy").await;
     assert_eq!(
-        notice_reason(&from_shop(&replay, &doc("bob identity.json"), &at).await),
+        notice_reason(&from_shop(&replay, &doc("bob identity.json"), None, &at).await),
         (503, json!("recovery_required"), json!("behind"))
     );
     // The signer's next version would take `seq` 1: it gets the notice, and no `seq` goes.
@@ -859,7 +764,7 @@ async fn test_peers_account_without_a_chain_lost_entirely_is_lost() {
     // Table 1, row "None").
     let Some(replay) = replay().await else { return };
     let (id, _, at) = serving_without_a_chain(&replay).await;
-    let answer = from_shop(&replay, &doc("bob identity.json"), &at).await;
+    let answer = from_shop(&replay, &doc("bob identity.json"), None, &at).await;
     assert_eq!(answer.status, 200);
     assert!(mark_now(&replay, &id).await.state_version > 0);
     assert_eq!(
@@ -867,7 +772,7 @@ async fn test_peers_account_without_a_chain_lost_entirely_is_lost() {
         1
     );
     assert_eq!(
-        notice_reason(&from_shop(&replay, &doc("bob identity.json"), &at).await),
+        notice_reason(&from_shop(&replay, &doc("bob identity.json"), None, &at).await),
         (503, json!("recovery_required"), json!("behind"))
     );
     replay.db.drop_database().await.expect("drop");

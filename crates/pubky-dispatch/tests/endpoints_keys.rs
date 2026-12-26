@@ -354,9 +354,8 @@ async fn test_keys_refused_to_an_expired_or_unregistered_app() {
 /// the earlier one open in `renewed` (Dispatch wire 3.8). Returns the stored parts' bundles.
 async fn renew_wallet(replay: &Replay, at: &str) -> Vec<KeyBundle> {
     use pubky_dispatch_core::{
-        http::IdentityDelivery,
         keys::AppKeys,
-        records::{AppCertBody, IdentityBody, IdentityDoc, RenewedCert, seal_bundle_parts},
+        records::{AppCertBody, RenewedCert, seal_bundle_parts},
     };
     let keys = vectors("keys.json");
     let wallet = app(&keys, "wallet");
@@ -413,44 +412,21 @@ async fn renew_wallet(replay: &Replay, at: &str) -> Vec<KeyBundle> {
         ))
         .await;
     assert_ok(&answer);
-    let v3: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 3");
-    let mut next: IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("identity body");
-    next.version = 4;
-    let listed = next
-        .apps
-        .iter_mut()
-        .find(|listed| listed.app_id == renewed.app_id())
-        .expect("the wallet is listed");
-    listed.cert = renewed.hash();
-    next.renewed.push(RenewedCert {
-        app_id: renewed.app_id(),
-        cert: earlier.hash(),
-        until: None,
-    });
-    let v4 = IdentityDoc::sign(&identity, next).expect("sign");
-    let held = IdentityDoc::verify(&v3, &identity.public()).expect("version 3");
-    let delivery = IdentityDelivery {
-        identity: v4.signed().clone(),
-        prev: Some(held.hash()),
-    };
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "PUT",
-            &format!("/v1/{}/identity", alice_id()),
-            delivery.to_json(),
-            ms(at),
-        ))
-        .await;
-    assert_ok(&answer);
+    let held = verified_alice_version_3();
+    deliver_next(replay, held.signed(), ms(at), |next| {
+        let listed = next
+            .apps
+            .iter_mut()
+            .find(|listed| listed.app_id == renewed.app_id())
+            .expect("the wallet is listed");
+        listed.cert = renewed.hash();
+        next.renewed.push(RenewedCert {
+            app_id: renewed.app_id(),
+            cert: earlier.hash(),
+            until: None,
+        });
+    })
+    .await;
     bundles
 }
 
@@ -491,34 +467,10 @@ async fn test_keys_staged_account_is_unavailable() {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
-    let v3: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 3");
-    let mut moved: pubky_dispatch_core::records::IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("body");
-    moved.version = 4;
-    moved.inbox.url = "https://other.example".into();
-    let key = IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]));
-    let moved = pubky_dispatch_core::records::IdentityDoc::sign(&key, moved)
-        .expect("sign")
-        .signed()
-        .clone();
-    let delivery = pubky_dispatch_core::http::IdentityDelivery {
-        identity: moved,
-        prev: Some(v3.doc_hash().expect("hash")),
-    }
-    .to_json();
-    let path = format!("/v1/{}/identity", alice_id());
-    let delivered = replay
-        .service
-        .handle(signer_request("PUT", &path, delivery, ms(&at)))
-        .await;
-    assert_ok(&delivered);
+    deliver_next(&replay, &alice_version_3(), ms(&at), |next| {
+        next.inbox.url = "https://other.example".into();
+    })
+    .await;
     for method in ["GET", "POST"] {
         let answer = keys_call(&replay, "wallet", method, "wallet", Vec::new(), &at).await;
         assert_eq!(code(&answer), (503, json!("staged")), "{method}");

@@ -1689,66 +1689,9 @@ async fn test_claims_expired_owner_is_not_current_for_the_claim_rules() {
         return;
     };
     // The phone registers; its certificate runs to 2027-01-01, the wallet's to 2026-12-01.
-    let register = phone_batch(
-        40,
-        vec![
-            (
-                Vec::new(),
-                OpKind::AppPut {
-                    record: document("phone app record"),
-                },
-            ),
-            (
-                Vec::new(),
-                OpKind::ReceiveKeyPut {
-                    record: document("phone receive key record"),
-                },
-            ),
-        ],
-    );
-    let (status, body) = post_app(&replay, "phone", &register, None, AT).await;
-    assert_eq!(status, 200, "{body}");
-    // The wallet opens an attempt that its age won't orphan.
-    let attempt = (
-        Vec::new(),
-        OpKind::Claim(ClaimFields {
-            claim_key: vec![9; 32],
-            kind: ClaimType::Attempt,
-            expected_step: 0,
-            attempt_id: vec![8; 16],
-            orphan_after: Some(1_000_000_000),
-            deadline: None,
-            basis: None,
-            evidence_ref: None,
-        }),
-    );
-    let (status, body) = post_app(
-        &replay,
-        "wallet",
-        &wallet_batch(41, 1, vec![attempt]),
-        None,
-        AT,
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    let failed = |id: u8| {
-        phone_batch(
-            id,
-            vec![(
-                Vec::new(),
-                OpKind::Claim(ClaimFields {
-                    claim_key: vec![9; 32],
-                    kind: ClaimType::Failed,
-                    expected_step: 1,
-                    attempt_id: vec![8; 16],
-                    orphan_after: None,
-                    deadline: None,
-                    basis: None,
-                    evidence_ref: None,
-                }),
-            )],
-        )
-    };
+    register_phone(&replay, 40).await;
+    wallet_attempt(&replay, 9, 41).await;
+    let failed = |id: u8| phone_batch(id, vec![claim_at(9, ClaimType::Failed, 1, None)]);
     let view = |at: &'static str| {
         let keys = vectors("keys.json");
         let path = format!(
@@ -1862,9 +1805,9 @@ async fn test_own_app_refusals_carry_the_head_at_every_call() {
 }
 
 /// The phone registers, with the records of `documents.json`.
-async fn register_phone(replay: &Replay) {
+async fn register_phone(replay: &Replay, batch: u8) {
     let register = phone_batch(
-        80,
+        batch,
         vec![
             (
                 Vec::new(),
@@ -1992,12 +1935,12 @@ async fn renew_wallet_with(replay: &Replay, expires_ms: u64, permissions: Vec<St
     assert_eq!(status, 200, "{body}");
 }
 
-/// The wallet opens an attempt its age won't orphan, on claim key `[10; 32]`.
-async fn wallet_attempt(replay: &Replay) {
+/// The wallet opens an attempt its age won't orphan, on claim key `[key; 32]`.
+async fn wallet_attempt(replay: &Replay, key: u8, batch: u8) {
     let attempt = (
         Vec::new(),
         OpKind::Claim(ClaimFields {
-            claim_key: vec![10; 32],
+            claim_key: vec![key; 32],
             kind: ClaimType::Attempt,
             expected_step: 0,
             attempt_id: vec![8; 16],
@@ -2010,7 +1953,7 @@ async fn wallet_attempt(replay: &Replay) {
     let (status, body) = post_app(
         replay,
         "wallet",
-        &wallet_batch(82, 1, vec![attempt]),
+        &wallet_batch(batch, 1, vec![attempt]),
         None,
         AT,
     )
@@ -2055,19 +1998,7 @@ async fn served_as_the_phone_sees_it(replay: &Replay, at: &str, id: u8) -> (Valu
     let (_, conflict) = post_app(replay, "phone", &unmet, None, at).await;
     let failed = phone_batch(
         id.wrapping_add(1),
-        vec![(
-            Vec::new(),
-            OpKind::Claim(ClaimFields {
-                claim_key: vec![10; 32],
-                kind: ClaimType::Failed,
-                expected_step: 1,
-                attempt_id: vec![8; 16],
-                orphan_after: None,
-                deadline: None,
-                basis: None,
-                evidence_ref: None,
-            }),
-        )],
+        vec![claim_at(10, ClaimType::Failed, 1, None)],
     );
     let (status, _) = post_app(replay, "phone", &failed, None, at).await;
     (
@@ -2087,7 +2018,7 @@ async fn test_ops_unknown_permission_grants_nothing() {
     let permissions = ["claims.admin", "claims.write"].map(str::to_owned).to_vec();
     renew_wallet_with(&replay, ms("2027-06-01T00:00:00.000Z"), permissions).await;
     // claims.write, which it names, works.
-    wallet_attempt(&replay).await;
+    wallet_attempt(&replay, 10, 82).await;
     // claims.read, which it doesn't, is refused.
     let (status, body) = read_claim(&replay, AT).await;
     assert_eq!(
@@ -2116,8 +2047,8 @@ async fn test_claims_served_judges_the_certificate_authentication_uses() {
     let Some(replay) = registered(Limits::default(), false).await else {
         return;
     };
-    register_phone(&replay).await;
-    wallet_attempt(&replay).await;
+    register_phone(&replay, 80).await;
+    wallet_attempt(&replay, 10, 82).await;
     // A shorter renewal, listed, its closing pending: the earlier certificate is still
     // open and unexpired when the renewal expires.
     renew_wallet_open(&replay, ms(AT) + 30 * 86_400_000, true).await;
@@ -2153,8 +2084,8 @@ async fn test_claims_served_through_a_longer_renewal_past_the_earlier_expiry() {
     let Some(replay) = registered(Limits::default(), false).await else {
         return;
     };
-    register_phone(&replay).await;
-    wallet_attempt(&replay).await;
+    register_phone(&replay, 80).await;
+    wallet_attempt(&replay, 10, 82).await;
     // A renewal that outlives the earlier certificate (2026-12-01), listed, the earlier
     // one still open.
     renew_wallet_open(&replay, ms("2027-06-01T00:00:00.000Z"), true).await;
