@@ -168,6 +168,41 @@ async fn test_limited_wait_counts_for_each_request() {
     }
 }
 
+/// The own `identity.json` owed to the contact waits as the messages do: one that comes while the
+/// user sends a message meanwhile, and one that met the limit itself, with nothing else to send.
+/// Then it goes without a flush.
+#[tokio::test]
+async fn test_limited_own_identity_waits_too() {
+    for (route, asked) in [("inbox", 1), ("peers", 2)] {
+        let (s, mut app, _, contact) = limited_contact(20).await;
+        let refusal = (route.to_owned(), rate_limited(60));
+        contact.dispatch.lock().faults.push_back(refusal);
+        if route == "inbox" {
+            send_apart(&s, &mut app, contact.pubky, 1).await;
+            drive(&mut app).await;
+            let ids = queue_to(&s, &mut app, &[contact.pubky]).await;
+            app.flush_message_at_once(&ids[0]).await.unwrap();
+            let (work, ask) = lane_after(&mut app, &contact.pubky, 0).await;
+            s.remove_an_app(&mut app).await;
+            finish(&mut app, &work, ask).await;
+            assert_eq!(contact.dispatch.received()[1..], ids);
+        } else {
+            s.remove_an_app(&mut app).await;
+            app.flush_outbox_apart().await.unwrap();
+            drive(&mut app).await;
+        }
+        assert_eq!(contact.asked("PUT peers"), asked, "{route}");
+        app.flush_outbox_apart().await.unwrap();
+        assert!(app.work_due().is_empty(), "{route}");
+        s.w.clock.advance_ms(60_000);
+        app.receive(None).await.unwrap();
+        drive(&mut app).await;
+        assert_eq!(contact.asked("PUT peers"), asked + 1, "{route}");
+        let copy = contact.dispatch.peer_copy(&s.w.alice.public()).unwrap();
+        assert_eq!(copy.version(), app.own_identity().version(), "{route}");
+    }
+}
+
 /// Neither the flush that finds the limit reached nor the next one looks at each message that
 /// waits.
 #[tokio::test]

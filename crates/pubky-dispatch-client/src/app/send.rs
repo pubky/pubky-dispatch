@@ -3204,9 +3204,10 @@ impl App {
     /// A message whose try failed stays queued for the host's next flush, on the triggers of
     /// Dispatch spec 11: on start, on returning to the foreground, when the network comes back,
     /// or on a timer of the host's own. A send or a read doesn't flush what is queued for
-    /// others. After `429 rate_limited` the messages to that counterparty wait for the `retry_after`
-    /// of the answer: until the first flush or [`App::receive`] after that time none is tried but
-    /// those a call sends at once. That read notes all the outbox owes the counterparty.
+    /// others. After `429 rate_limited` the messages to that counterparty, and the own
+    /// `identity.json` still owed there, wait for the `retry_after` of the answer: until the first
+    /// flush or [`App::receive`] after that time none is tried but those a call sends at once. That
+    /// read notes all the outbox owes the counterparty.
     ///
     /// # Errors
     ///
@@ -3260,9 +3261,10 @@ impl App {
             items.push(item);
         }
         items.sort_by_cached_key(OutboxItem::place);
-        self.note_owed_identities().await?;
         let now = self.now();
         let limited = self.limited(now).await?;
+        self.note_owed_identities(|to| !limited.contains(to))
+            .await?;
         let cutoff = now.saturating_sub(SENT_RETENTION_MS);
         let mut msg_ids = Vec::new();
         for item in items {
@@ -3288,14 +3290,16 @@ impl App {
     }
 
     /// At a read, for each recipient whose wait is over: note that everything the outbox owes them
-    /// is to be sent, as a flush does.
+    /// is to be sent, and the own `identity.json` if their Dispatch is owed it, as a flush does.
     pub(super) async fn note_waited(&mut self) -> Result<(), AppError> {
         let now = self.now();
-        if !self.lanes.wait_ends_by(now) {
+        let over = self.lanes.waits_over(now);
+        if over.is_empty() {
             return Ok(());
         }
         let items = self.reader().scan::<OutboxItem>(OUT_PREFIX).await?;
-        let over = self.lanes.end_waits(now);
+        self.note_owed_identities(|to| over.contains(to)).await?;
+        self.lanes.end_waits(now);
         self.lanes.asked_to_send();
         for (_, item) in items {
             if over.contains(&item.to) {
@@ -3486,7 +3490,7 @@ impl App {
             return Ok(Step::Over);
         }
         // Nor does a try begin while the recipient's Dispatch has the messages wait.
-        if !trying.begun && (held || self.is_limited(&item.to, &item.msg_id).await?) {
+        if !trying.begun && (held || self.is_limited(&item.to, Some(&item.msg_id)).await?) {
             return Ok(Step::Over);
         }
         // Without an answer to its look at its own entry the app asks nobody: the message

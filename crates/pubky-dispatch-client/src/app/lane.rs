@@ -219,7 +219,7 @@ pub(super) struct Lane {
 #[derive(Default)]
 pub(super) struct Lanes {
     due: BTreeMap<[u8; 32], Due>,
-    /// The counterparties whose messages wait, as their Dispatch asked for it.
+    /// The counterparties whom nothing is sent for now, as their Dispatch asked for it.
     limited: BTreeMap<[u8; 32], Limited>,
     /// The number of the last work that came to wait for its turn.
     came: u64,
@@ -383,18 +383,17 @@ impl Lanes {
         }
     }
 
-    /// End the waits that are over at `now`. Returns whose.
-    pub(super) fn end_waits(&mut self, now: u64) -> BTreeSet<[u8; 32]> {
-        let mut over = BTreeSet::new();
+    /// End the waits that are over at `now`.
+    pub(super) fn end_waits(&mut self, now: u64) {
         self.limited
-            .retain(|to, limited| limited.wait.contains(&now) || !over.insert(*to));
-        over
+            .retain(|_, limited| limited.wait.contains(&now));
     }
 
-    /// Whether a wait is over at `later`.
-    pub(super) fn wait_ends_by(&self, later: u64) -> bool {
-        let mut limited = self.limited.values();
-        limited.any(|limited| !limited.wait.contains(&later))
+    /// Whose waits are over at `later`.
+    pub(super) fn waits_over(&self, later: u64) -> BTreeSet<[u8; 32]> {
+        let limited = self.limited.iter();
+        let over = limited.filter(|(_, limited)| !limited.wait.contains(&later));
+        over.map(|(to, _)| *to).collect()
     }
 
     /// `to`'s Dispatch is owed the own `identity.json`.
@@ -642,7 +641,7 @@ impl App {
         self.hand_over_owed(lane).await
     }
 
-    /// Whose messages still wait at `now`, as their Dispatch asked for it.
+    /// Who is sent nothing at `now` yet, as their Dispatch asked for it.
     pub(super) async fn limited(&self, now: u64) -> Result<BTreeSet<[u8; 32]>, AppError> {
         let mut limited = BTreeSet::new();
         for (to, Limited { wait, at }) in &self.lanes.limited {
@@ -653,10 +652,17 @@ impl App {
         Ok(limited)
     }
 
-    /// Whether the message `msg_id` to `to` waits, as `to`'s Dispatch asked for it. One a call
-    /// sends at once doesn't.
-    pub(super) async fn is_limited(&self, to: &[u8; 32], msg_id: &str) -> Result<bool, AppError> {
-        let at_once = |due: &Due| due.now.iter().any(|(id, now)| *now && id == msg_id);
+    /// Whether the message `msg_id` to `to` waits, or without one the own `identity.json` owed
+    /// there, as `to`'s Dispatch asked for it. A message a call sends at once doesn't.
+    pub(super) async fn is_limited(
+        &self,
+        to: &[u8; 32],
+        msg_id: Option<&str>,
+    ) -> Result<bool, AppError> {
+        let at_once = |due: &Due| {
+            let mut now = due.now.iter();
+            now.any(|(id, at_once)| *at_once && Some(id.as_str()) == msg_id)
+        };
         match self.lanes.limited.get(to) {
             Some(limited) if !self.lanes.due.get(to).is_some_and(at_once) => {
                 self.is_at(to, &limited.at).await
@@ -913,9 +919,13 @@ impl App {
 
     /// The delivery of the own `identity.json` that `lane` still owes once its messages went. It
     /// is due until its answer is taken, so a request the host drops is made again. When there is
-    /// none to make the lane ends, and the next message to the counterparty brings it.
+    /// none to make the lane ends, and the next message to the counterparty brings it. It waits as
+    /// the messages do ([`App::is_limited`]).
     async fn hand_over_owed(&mut self, lane: &mut Lane) -> Result<Step, AppError> {
-        if !self.lanes.owes_identity(&lane.to) || lane.silent.is_some() {
+        if !self.lanes.owes_identity(&lane.to)
+            || lane.silent.is_some()
+            || self.is_limited(&lane.to, None).await?
+        {
             return Ok(Step::Over);
         }
         self.ask_owed(lane).await

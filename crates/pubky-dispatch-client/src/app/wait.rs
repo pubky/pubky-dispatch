@@ -349,7 +349,7 @@ impl App {
             client,
             after,
             seconds,
-            read_after: again || cut || upkeep || kept || self.lanes.wait_ends_by(ends),
+            read_after: again || cut || upkeep || kept || !self.lanes.waits_over(ends).is_empty(),
         })
     }
 
