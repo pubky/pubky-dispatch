@@ -1433,7 +1433,7 @@ impl App {
             Ok(left) => Ok((None, left)),
             Err(error @ (AppError::Transport(_) | AppError::Dispatch(_))) => {
                 let kept = self.reader().scan_raw(PENDING_PREFIX).await?.len();
-                Ok((Some(waiting(kept, error.code_text())), false))
+                Ok((Some(waiting(kept, error.waited_code())), false))
             }
             Err(error) => Err(error),
         }
@@ -1444,7 +1444,7 @@ impl App {
     /// device clock ([`App::resume_batches_before_feed`]).
     fn note_kept_wait(&mut self, error: &AppError) {
         if let Some(wait) = error.asked_wait(self.now()) {
-            let code = error.code_text().unwrap_or_default().to_owned();
+            let code = error.waited_code().unwrap_or_default().to_owned();
             self.kept_wait = Some((wait.start, wait.end, code));
         }
     }

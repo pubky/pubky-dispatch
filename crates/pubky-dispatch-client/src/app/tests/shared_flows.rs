@@ -8621,15 +8621,28 @@ async fn keep_lost_batch(s: &Setup, app: &mut App, pubky: [u8; 32]) {
     assert!(error.kept_batch().is_some(), "{error:?}");
 }
 
+/// A kept batch waits out the `retry_after` of a `429`, also of one given before the batch was
+/// read, and each read meanwhile names the code (Dispatch wire 7.1, 7.6).
 #[tokio::test]
 async fn test_receive_waits_out_the_retry_after_of_a_kept_batch() {
+    for unread in [false, true] {
+        waits_out_the_retry_after(unread).await;
+    }
+}
+
+async fn waits_out_the_retry_after(unread: bool) {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
     keep_lost_batch(&s, &mut app, [9; 32]).await;
-    s.w.dispatch.fail_next(Fault::Error {
-        path: "ops".into(),
-        code: ErrorCode::RateLimited,
-        current: json!(null),
+    let (path, code) = ("ops".to_owned(), ErrorCode::RateLimited);
+    s.w.dispatch.fail_next(if unread {
+        Fault::BeforeTheBody { path, code }
+    } else {
+        Fault::Error {
+            path,
+            code,
+            current: json!(null),
+        }
     });
     let report = app.receive(None).await.unwrap();
     let limited = Some(ErrorCode::RateLimited);
