@@ -37,6 +37,15 @@ fn refused(contact: &Contact) -> usize {
     contact.asked("POST inbox") - contact.dispatch.received().len()
 }
 
+/// Whether the app gave `msg_id` up and told its protocol.
+async fn is_given_up(app: &mut App, msg_id: &str) -> bool {
+    let told = app.take_events().into_iter().any(|event| match event {
+        AppEvent::DeliveryUnknown { msg_id: id, .. } => id == msg_id,
+        _ => false,
+    });
+    told && app.outbox_delivery(msg_id).await.unwrap().is_none()
+}
+
 /// The loop of a host whose feed is quiet, for `ms`: it waits, reads when it is told to, and
 /// sends what is due. It never flushes.
 async fn wait_and_read(s: &Setup, app: &mut App, ms: u64) {
@@ -193,14 +202,56 @@ async fn test_limited_message_past_its_deadline_is_given_up() {
     app.take_events();
     app.flush_outbox_apart().await.unwrap();
     drive(&mut app).await;
-    let mut events = app.take_events().into_iter();
-    let given_up = events.any(|event| match event {
-        AppEvent::DeliveryUnknown { msg_id, .. } => msg_id == old,
-        _ => false,
-    });
-    assert!(given_up);
-    assert!(app.outbox_delivery(&old).await.unwrap().is_none());
+    assert!(is_given_up(&mut app, &old).await);
     assert_eq!(refused(&contact), 1);
+}
+
+/// It is given up also when another message of the same flush finds the limit reached.
+#[tokio::test]
+async fn test_limited_flush_gives_up_an_expired_message_first() {
+    let (s, mut app, _, contact) = limited_contact(0).await;
+    let old = app.sign_message(note_to(contact.pubky, "old")).unwrap();
+    s.w.clock.advance_ms(30 * DAY_MS - 1_800_000);
+    queue_to(&s, &mut app, &[contact.pubky]).await;
+    s.w.clock.advance_ms(1);
+    let old = app.queue_stored(old.plaintext()).await.unwrap();
+    s.w.clock.advance_ms(1_800_000);
+    app.flush_outbox_apart().await.unwrap();
+    drive(&mut app).await;
+    assert!(is_given_up(&mut app, &old).await);
+    assert_eq!(refused(&contact), 1);
+}
+
+/// A flush that fails before it noted what is due ends no wait: the next read still sends what
+/// waited.
+#[tokio::test]
+async fn test_limited_messages_go_after_a_flush_that_failed() {
+    let (s, mut app, store, contact) = limited_contact(1).await;
+    let ids = send_apart(&s, &mut app, contact.pubky, 2).await;
+    let other = Contact::new(&s, "dave");
+    let refusal = ("inbox".to_owned(), rate_limited(3_600));
+    other.dispatch.lock().faults.push_back(refusal);
+    send_apart(&s, &mut app, other.pubky, 1).await;
+    drive(&mut app).await;
+    assert_eq!((refused(&contact), refused(&other)), (1, 1));
+    s.w.clock.advance_ms(60_000);
+    // The copy of the other contact's document can't be read for a moment.
+    let ns = crate::store::client_namespace(&app.app_id());
+    let key = crate::app::state::key::ident_doc(&other.pubky);
+    let held = store.get(&ns, key.as_bytes()).unwrap().unwrap();
+    let put = |value: &[u8]| {
+        let mut batch = crate::store::WriteBatch::new();
+        let key = key.as_bytes().to_vec();
+        batch.put(&ns, key, value.to_vec()).unwrap();
+        store.commit(batch).unwrap();
+    };
+    put(b"unreadable");
+    let failed = app.flush_outbox_apart().await.unwrap_err();
+    assert!(matches!(failed, AppError::Store(_)), "{failed:?}");
+    put(&held);
+    app.receive(None).await.unwrap();
+    drive(&mut app).await;
+    assert_eq!(contact.dispatch.received()[1..], ids);
 }
 
 /// What the user sends is tried once meanwhile, and nothing else with it. The others go on

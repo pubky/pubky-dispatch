@@ -258,7 +258,8 @@ struct Due {
     /// [`Lane::reread`], for the turns that follow such a read.
     reread: bool,
     /// The messages a call sends by themselves, in the order of the calls, and whether each goes
-    /// at once ([`Turn::at_once`]). They go before the others.
+    /// at once ([`Turn::at_once`]). They go before the others, and so do those of a flush whose
+    /// time is over, as they ask nobody anything.
     now: Vec<(String, bool)>,
     /// The messages of a flush.
     messages: BTreeSet<Place>,
@@ -630,11 +631,11 @@ impl App {
         self.hand_over_owed(lane).await
     }
 
-    /// Whose messages wait, as their Dispatch asked for it.
-    pub(super) async fn limited(&self) -> Result<BTreeSet<[u8; 32]>, AppError> {
+    /// Whose messages still wait at `now`, as their Dispatch asked for it.
+    pub(super) async fn limited(&self, now: u64) -> Result<BTreeSet<[u8; 32]>, AppError> {
         let mut limited = BTreeSet::new();
-        for (to, Limited { at, .. }) in &self.lanes.limited {
-            if self.is_at(to, at).await? {
+        for (to, Limited { wait, at }) in &self.lanes.limited {
+            if wait.contains(&now) && self.is_at(to, at).await? {
                 limited.insert(*to);
             }
         }

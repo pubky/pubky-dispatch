@@ -3261,9 +3261,9 @@ impl App {
         }
         items.sort_by_cached_key(OutboxItem::place);
         self.note_owed_identities().await?;
-        self.lanes.end_waits(self.now());
-        let limited = self.limited().await?;
-        let cutoff = self.now().saturating_sub(SENT_RETENTION_MS);
+        let now = self.now();
+        let limited = self.limited(now).await?;
+        let cutoff = now.saturating_sub(SENT_RETENTION_MS);
         let mut msg_ids = Vec::new();
         for item in items {
             match &item.failed {
@@ -3280,6 +3280,8 @@ impl App {
             }
             msg_ids.push(item.msg_id);
         }
+        // Not before all that waited is noted: a failure until here leaves it to the next read.
+        self.lanes.end_waits(now);
         self.prune_sent().await?;
         self.prune_kept_ends().await?;
         Ok(msg_ids)
@@ -3303,9 +3305,16 @@ impl App {
         Ok(())
     }
 
-    /// Note that `item` is to be sent, unless it was refused for good or rests.
+    /// Note that `item` is to be sent, unless it was refused for good or rests. One whose time is
+    /// over goes first, so nothing its recipient answers to another keeps it from its end.
     fn note_owed(&mut self, item: &OutboxItem) {
-        if item.delivery_pending() && !self.rests(item) {
+        if !item.delivery_pending() || self.rests(item) {
+            return;
+        }
+        if self.is_too_old(item) {
+            self.lanes
+                .send_now(item.to, &item.msg_id, item.unreached, false);
+        } else {
             self.lanes
                 .message_due(item.to, item.place(), item.unreached);
         }
