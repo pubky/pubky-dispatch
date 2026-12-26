@@ -90,7 +90,8 @@ async fn test_limited_messages_arrive_once_and_in_order() {
     assert_eq!(contact.dispatch.received(), ids);
 }
 
-/// What waited goes without a flush or a new message, on a feed where nothing happens.
+/// What waited goes without a flush or a new message, on a feed where nothing happens. A message
+/// to somebody else that is only queued doesn't go with it.
 #[tokio::test]
 async fn test_limited_messages_go_by_themselves() {
     let (s, mut app, _, contact) = limited_contact(2).await;
@@ -103,9 +104,11 @@ async fn test_limited_messages_go_by_themselves() {
     app.receive(None).await.unwrap();
     drive(&mut app).await;
     assert_eq!(refused(&contact), 1);
+    let queued = app.queue(note_to_bob(&s, "not yet")).await.unwrap();
     wait_and_read(&s, &mut app, 180_000).await;
     assert_eq!(contact.dispatch.received(), ids);
     assert!(refused(&contact) <= 3, "{}", refused(&contact));
+    assert_eq!(tries(&app, &[queued]).await, [0]);
 }
 
 /// The wait ends with the first flush or read after it, and not while messages are being sent: so
