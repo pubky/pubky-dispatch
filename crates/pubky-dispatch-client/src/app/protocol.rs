@@ -1551,7 +1551,9 @@ pub trait Protocol: Send + Sync {
     /// record that moved since.
     ///
     /// All records that go together, such as those of a history file, are told in one commit, so
-    /// return only what lets go.
+    /// return only what lets go. Where the writes for all of them are more than a commit takes
+    /// ([`crate::store::MAX_BATCH_BYTES`]), it is called again for each, which then goes in a
+    /// commit of its own.
     ///
     /// Nothing else calls it: where a file is missing or lacks something, the copy stays, and an
     /// erasure or a restore tells nothing of a file. It can be called for the same record again, as

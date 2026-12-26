@@ -305,6 +305,39 @@ async fn test_history_lets_the_copies_of_a_file_go_in_one_commit() {
     assert_settled(&tablet, "the end").await;
 }
 
+/// The protocol writes 3 MiB for each record it lets go, which is more than one commit takes for a
+/// whole file. The copies then go one by one, each with what the protocol keeps beside it.
+#[tokio::test]
+async fn test_history_lets_copies_go_one_by_one_where_one_commit_cant_take_them() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    Box::pin(put_small(&s, &mut phone)).await;
+    tablet.receive(None).await.unwrap();
+    let beside = SMALL.map(|n| kept_beside(&tablet.record_key(&s.target(n)).unwrap()));
+    let writes = beside.clone().map(|key| LocalWrite::Put {
+        key,
+        value: b"kept".to_vec(),
+    });
+    tablet.protocol_commit("sample", &writes).await.unwrap();
+    Box::pin(move_small(&s, &mut phone)).await;
+    tablet.receive(None).await.unwrap();
+    assert_eq!(copies(&s, &tablet, &SMALL).await, 16);
+
+    s.protocol.told_let_go.lock().unwrap().clear();
+    s.protocol.list_bytes.store(3 << 20, SeqCst);
+    background(&s, &mut tablet).await;
+    // Some of them twice: first for the commit that didn't fit.
+    assert!(s.protocol.told_let_go.lock().unwrap().len() > 16);
+    assert_eq!(copies(&s, &tablet, &SMALL).await, 0);
+    for (at, key) in beside.iter().enumerate() {
+        let kept = tablet.protocol_get("sample", key).await.unwrap();
+        // The last record didn't move.
+        assert_eq!(kept.is_some(), at == 16, "{at}");
+    }
+    assert_settled(&tablet, "the end").await;
+}
+
 /// No call has the copies of more than one file to let go.
 #[tokio::test]
 async fn test_history_lets_the_copies_of_one_file_go_in_each_step() {

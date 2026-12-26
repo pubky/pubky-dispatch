@@ -101,6 +101,8 @@ pub(crate) struct ItemsProtocol {
     large_receipt: std::sync::atomic::AtomicBool,
     /// The records it was told to let go of, in order, each with what the files had of it.
     told_let_go: Mutex<Vec<([u8; 32], Vec<crate::app::FiledCopy>)>>,
+    /// The bytes it writes back for each of them, like one that keeps a list of its records.
+    list_bytes: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) fn items() -> Collection {
@@ -409,7 +411,13 @@ impl Protocol for ItemsProtocol {
             value.resize(crate::app::MAX_STEP_LOCAL_BYTES + 1, 0);
             return Ok(vec![LocalWrite::Put { key, value }]);
         }
-        Ok(vec![LocalWrite::Delete { key }])
+        let mut writes = vec![LocalWrite::Delete { key }];
+        let list = self.list_bytes.load(SeqCst);
+        writes.extend((list > 0).then(|| LocalWrite::Put {
+            key: b"list".to_vec(),
+            value: vec![1; list],
+        }));
+        Ok(writes)
     }
 
     fn record_seen(&self, _: &str, seen: Option<&[u8]>, value: Option<&[u8]>) -> Option<Vec<u8>> {

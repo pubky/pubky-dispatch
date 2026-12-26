@@ -148,7 +148,7 @@ impl App {
     /// Let what the app keeps of each deleted record go that one of these files, read under
     /// `certificate`, accounts for: its value there goes back on nothing the app has seen of the
     /// record. One that is listed in another file too waits until that is read with them, since the
-    /// device is to have each. All that go do so in one commit.
+    /// device is to have each. All that go do so together ([`App::let_all_go`]).
     pub(super) async fn let_copies_go(
         &mut self,
         place: &Place,

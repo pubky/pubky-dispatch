@@ -2326,8 +2326,19 @@ impl App {
     /// from now on the app is as one that joined after they moved, and has what the file holds
     /// (Dispatch spec 10.4). Nothing else may, since the protocol is told so
     /// ([`super::Protocol::record_let_go`]). It all goes in one commit, with what the protocol
-    /// writes for each.
+    /// writes for each. Where that is more than a commit takes, each record goes in one of its own.
     pub(super) async fn let_all_go(&mut self, copies: &[SharedRecord]) -> Result<(), AppError> {
+        match self.let_go_together(copies).await {
+            Err(AppError::Store(crate::error::StoreError::TooLarge { .. })) => {}
+            done => return done,
+        }
+        for copy in copies {
+            self.let_go_together(std::slice::from_ref(copy)).await?;
+        }
+        Ok(())
+    }
+
+    async fn let_go_together(&mut self, copies: &[SharedRecord]) -> Result<(), AppError> {
         if copies.is_empty() {
             return Ok(());
         }
