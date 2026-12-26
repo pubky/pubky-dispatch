@@ -3582,14 +3582,16 @@ async fn test_loss_list_upload_waits_for_the_whole_feed() {
         "not with more of the feed to read"
     );
     let mut reads = 1;
-    while report.more {
-        assert_eq!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+    while recovery_step(&app).await == crate::app::RecoveryStep::Lists {
+        assert!(report.more);
+        assert_eq!(list_uploads(&next), uploads);
         reads += 1;
         assert!(reads < 20, "the feed never ends");
         report = app.receive(None).await.unwrap();
     }
     assert_eq!(list_uploads(&next), uploads + 1);
-    assert_ne!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+    // The listing the loss owes once its steps are done.
+    assert!(report.more);
     let held = next.lock();
     assert!(!held.shared.kept.contains(&carol), "kept again");
     assert!(fillers.iter().all(|p| held.shared.kept.contains(p)));

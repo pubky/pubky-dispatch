@@ -3129,9 +3129,9 @@ impl App {
     /// Whether a listing of the collections is owed (`list_due`): from joining or a restore,
     /// a certificate taken that reads a collection the one before didn't, a load whose
     /// protocols register a collection, or policies of one, that they didn't before, a
-    /// `missed` item, a gap in the chain before a checkpoint, or an `upload` transition past
-    /// [`super::MAX_RECORD_MARKS`], until a listing has run (Dispatch spec 8.2, 8.3, 10.3,
-    /// 12.1 step 3). While it is true, the app's copy of the shared
+    /// `missed` item, a gap in the chain before a checkpoint, an `upload` transition past
+    /// [`super::MAX_RECORD_MARKS`], or a provider loss once the app's own steps of it are
+    /// done, until a listing has run (Dispatch spec 8.2, 8.3, 10.3, 12.1 step 3, 12.6). While it is true, the app's copy of the shared
     /// records may lack records the Dispatch holds: a record's absence from the copy decides
     /// nothing. Read-only; the app makes the listing itself, at its next read.
     ///
