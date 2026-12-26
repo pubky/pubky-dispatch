@@ -987,6 +987,33 @@ async fn test_moved_record_delete_by_a_removed_app_goes_by_its_newest_certificat
     assert_names_its_writer(&mut late, &target).await;
 }
 
+/// Where the service shows no certificate, one that grants the delete decides before a newer one
+/// that doesn't. So after a provider loss the app uploads the delete, and never its copy.
+#[tokio::test]
+async fn test_moved_record_delete_by_a_removed_app_goes_by_a_certificate_that_grants_it() {
+    let (s, mut reader, mut phone, target, delete) = Box::pin(guarded_record()).await;
+    let key = phone.record_key(&target).unwrap();
+    let mut delete = Some(delete);
+    for scopes in [&["sample-a", "sample-c"][..], &["sample-a"]] {
+        s.w.clock.advance_ms(HOUR);
+        let earlier = reader.cert().clone();
+        let renewed = renewed_cert(&s, "reader", scopes);
+        s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
+        reader.receive(None).await.unwrap();
+        if let Some(delete) = delete.take() {
+            s.w.dispatch.app_op(&app_keys("reader"), delete).unwrap();
+        }
+        phone.refresh_identity().await.unwrap();
+        phone.refresh_own_apps().await.unwrap();
+    }
+    remove_app(&s, reader.app_id());
+    phone.refresh_identity().await.unwrap();
+    let events = phone.receive(None).await.unwrap().events;
+    assert_not_taken(&phone, &key, &events, true).await;
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+    assert_eq!(uploaded(&phone, &key).await, Some(true));
+}
+
 /// `app` doesn't take the delete that the service shows, and names its writer. Whether it has a
 /// copy makes no difference.
 async fn assert_names_its_writer(app: &mut App, target: &RecordTarget) {

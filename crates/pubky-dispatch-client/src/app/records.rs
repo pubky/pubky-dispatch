@@ -4874,8 +4874,8 @@ impl App {
     /// counts, so a renewal later doesn't change what an earlier write is judged with;
     /// else a known certificate, of those the one in the best standing now, which still
     /// authorizes the write when nothing dates it, as after an upload. When none counts,
-    /// the view's `cert`, or a known certificate in force, or the newest in the best standing
-    /// now, whose failure the checks give.
+    /// the view's `cert`, or a known certificate in force, or the one in the best standing now,
+    /// whose failure the checks give: the newest of those that hold the scopes, if any does.
     fn write_cert(
         &self,
         certs: &WriterCerts,
@@ -4919,8 +4919,8 @@ impl App {
             return Some(cert.clone());
         }
         counting.first().map(|cert| (*cert).clone()).or_else(|| {
-            let newest = |cert: &&AppCert| (rank(cert), Reverse(cert.issued_at()));
-            certs.known.iter().min_by_key(newest).cloned()
+            let order = |c: &&AppCert| (rank(c), !grants(c), Reverse(c.issued_at()));
+            certs.known.iter().min_by_key(order).cloned()
         })
     }
 
