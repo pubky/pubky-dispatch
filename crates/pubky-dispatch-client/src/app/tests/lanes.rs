@@ -665,6 +665,57 @@ async fn test_lanes_contact_no_longer_hosted_is_looked_up_again() {
     }
 }
 
+/// A Dispatch that says the contact moved, or whose answer doesn't verify, has the contact's
+/// `identity.json` read again, and the message goes to the one named there now. As long as it names
+/// the same one, that isn't asked again before the next flush, also if the document changed in
+/// something else, or the app took a renewed certificate during the read.
+#[tokio::test]
+async fn test_lanes_dispatch_still_named_is_not_asked_again() {
+    for moved in [true, false] {
+        for case in ["new service", "newer document", "certificate renewed"] {
+            let s = Setup::new(false);
+            let (mut app, _) = latent_app(&s).await;
+            let old = Contact::new(&s, "carol");
+            let ids = queue_to(&s, &mut app, &[old.pubky]).await;
+            app.flush_outbox_apart().await.unwrap();
+            let (work, ask) = lane_after(&mut app, &old.pubky, APPEND).await;
+            if moved {
+                old.dispatch
+                    .fail_next("inbox", ErrorCode::Moved, json!(null));
+            } else {
+                old.dispatch.sign_with(Some([7; 32]));
+            }
+            let answer = ask.ask().await;
+            old.dispatch.sign_with(None);
+            let next = next_ask(&mut app, &work, answer).await;
+            let ask = next.expect("the contact is looked up");
+            let new = || Contact::at(&s, "carol", "https://new.example");
+            let mut at_new = None;
+            match case {
+                "new service" => at_new = Some(new()),
+                "newer document" => old.next_doc(|_| {}),
+                _ => renew(&s, &mut app).await,
+            }
+            finish(&mut app, &work, ask).await;
+            assert_eq!(old.asked("POST inbox"), 1, "{case}, moved: {moved}");
+            let at_new = if let Some(at_new) = at_new {
+                at_new
+            } else {
+                let left = app.delivery(&ids[0]).await.unwrap();
+                assert!(
+                    matches!(left, Some(Delivery::Queued { tries: 1, .. })),
+                    "{case}, moved: {moved}: {left:?}"
+                );
+                let at_new = new();
+                s.w.clock.advance_ms(DOC_CACHE_MS);
+                app.flush_outbox().await.unwrap();
+                at_new
+            };
+            assert_eq!(at_new.dispatch.received(), ids, "{case}, moved: {moved}");
+        }
+    }
+}
+
 /// A look-up of `contact` by the host, whose answer from the Homeserver is there but comes only
 /// once somebody waits for it.
 async fn look_up_under_way(
