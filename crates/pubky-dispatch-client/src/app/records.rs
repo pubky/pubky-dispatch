@@ -613,6 +613,10 @@ pub struct SharedRecord {
     /// write may lie between the copy and the delete that this app never saw. The next
     /// write builds on the delete, or creates the record where the service forgot that.
     pub deleted: bool,
+    /// [`Self::deleted`] by a delete made of [`Self::version`]: no write lies between the copy and
+    /// that delete. After a provider loss two uploads can share a version, as for
+    /// [`Self::different_write_at_held_version`].
+    pub deleted_as_held: bool,
     /// The next write builds on a different signed operation at [`Self::version`] than the
     /// one that supplied [`Self::content`]. Two uploads after a provider loss can share a
     /// record version (Dispatch spec 8.2, 12.6).
@@ -1184,6 +1188,8 @@ impl HeldRecord {
         let (base_version, base_application, _) = self.base_write();
         let deleted = self.kept_over_delete(protocols);
         let not_taken = !deleted && self.follow.as_ref().is_some_and(|f| !f.named);
+        let follow = self.follow.as_ref().filter(|f| f.delete.is_some());
+        let of_this = follow.is_some_and(|f| f.version.expected_version == self.version);
         SharedRecord {
             key: *key,
             collection: self.collection.clone(),
@@ -1208,6 +1214,7 @@ impl HeldRecord {
             not_taken,
             may_be_deleted: not_taken && self.followed_delete().is_some(),
             deleted,
+            deleted_as_held: deleted && !self.gone && of_this,
             different_write_at_held_version: !self.gone
                 && base_version == self.version
                 && base_application.item_hash != self.item_hash,
