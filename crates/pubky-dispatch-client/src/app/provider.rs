@@ -200,6 +200,9 @@ pub enum ProviderStatus {
     Gone,
 }
 
+/// What a look for the own `identity.json` came to ([`App::read_feed`]).
+pub(crate) type Looked = Result<Option<IdentityDoc>, AppError>;
+
 /// What `receive` does after a read (`feed.rs`).
 pub(crate) enum TakeOver {
     /// This is the read's result.
@@ -625,9 +628,9 @@ impl App {
     pub(crate) async fn take_over(
         &mut self,
         result: Result<ReceiveReport, AppError>,
-        found: Option<IdentityDoc>,
+        looked: Option<Looked>,
     ) -> TakeOver {
-        match self.take_over_inner(result, found).await {
+        match self.take_over_inner(result, looked).await {
             Ok(over) => over,
             Err(error) => TakeOver::Done(Err(error)),
         }
@@ -636,7 +639,7 @@ impl App {
     async fn take_over_inner(
         &mut self,
         result: Result<ReceiveReport, AppError>,
-        found: Option<IdentityDoc>,
+        looked: Option<Looked>,
     ) -> Result<TakeOver, AppError> {
         let error = match result {
             Ok(report) => {
@@ -650,6 +653,8 @@ impl App {
         // Before the error is read, which may ask the Homeserver again and get another answer.
         // The document held already says nothing new, but that it is published starts an erasure
         // wait over (Dispatch spec 12.7).
+        let no_answer = matches!(looked, Some(Err(_)));
+        let found = looked.and_then(Result::ok).flatten();
         let counts = |doc: &IdentityDoc| *doc != self.state.own_doc || self.state.erasing.is_some();
         if let Some(doc) = found.filter(counts) {
             self.reload_now().await?;
@@ -733,6 +738,11 @@ impl App {
                     Unknown::Moved => Ok(TakeOver::ReadAgain),
                     Unknown::Waiting(_) | Unknown::Unexplained => Ok(TakeOver::Done(Err(error))),
                 }
+            }
+            // Without the Homeserver's answer this one says nothing. It just gave the look none, so
+            // the read waits for no second one.
+            AppError::Dispatch(ClientError::BadServiceSignature { .. }) if no_answer => {
+                Ok(TakeOver::Done(Err(error)))
             }
             AppError::Dispatch(ClientError::BadServiceSignature { status }) => {
                 // An answer the pinned key didn't sign: the pinned service key changed, or the

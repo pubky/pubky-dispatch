@@ -105,7 +105,7 @@ use super::protocol::{
     ResendReason, StoreFailure, local_writes_bytes,
 };
 use super::protocols::Rules;
-use super::provider::TakeOver;
+use super::provider::{Looked, TakeOver};
 use super::records::{Collection, LISTING_PAGES_PER_READ, Listing, pending_name_key};
 use super::rotation::RegistrationStep;
 use super::state::{
@@ -520,12 +520,12 @@ impl App {
             let mut budget = self.begin_budget();
             budget.calls = calls.cloned();
             let mut admission_declined = BTreeSet::new();
-            let (result, found) = self
+            let (result, looked) = self
                 .receive_and_look(wait, &budget, &mut admission_declined)
                 .await;
             // A move, a provider change, a revocation or an erasure met during the read is
             // followed (`provider.rs`), and the read goes on once at the service followed.
-            let result = match self.take_over(result, found).await {
+            let result = match self.take_over(result, looked).await {
                 TakeOver::Done(result) => result,
                 TakeOver::ReadAgain => {
                     self.receive_once(None, &budget, &mut admission_declined)
@@ -573,15 +573,15 @@ impl App {
     }
 
     /// [`App::receive_once`], and beside it, when due ([`App::own_look_due`]), a look for the
-    /// own `identity.json` at the Homeserver, returned only if the read failed without the
-    /// service's answer. The two go at the same time, so a device without network waits for one
-    /// time-out, not for two. A call that waits ends a look still under way.
+    /// own `identity.json` at the Homeserver. What that came to is returned only if the read
+    /// failed without the service's answer. The two go at the same time, so a device without
+    /// network waits for one time-out, not for two. A call that waits ends a look still under way.
     async fn receive_and_look(
         &mut self,
         wait: Option<u32>,
         budget: &super::CallBudget,
         admission_declined: &mut BTreeSet<u64>,
-    ) -> (Result<ReceiveReport, AppError>, Option<IdentityDoc>) {
+    ) -> (Result<ReceiveReport, AppError>, Option<Looked>) {
         if !self.own_look_due() {
             let result = self.receive_once(wait, budget, admission_declined).await;
             return (result, None);
@@ -607,8 +607,7 @@ impl App {
             }
             None => look.as_mut().await,
         }
-        let found = look.as_mut().take_output();
-        (result, found.and_then(Result::ok).flatten())
+        (result, look.as_mut().take_output())
     }
 
     /// A failed read discards wait observations made on that pass. The next read asks

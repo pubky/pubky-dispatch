@@ -411,6 +411,22 @@ async fn test_silent_service_look_holds_nobody_up() {
     ends(s.app.receive(None)).await.unwrap();
 }
 
+/// A Homeserver that gave the look no answer isn't waited for a second time, though the own
+/// document tells what an answer the pinned key didn't sign means (Dispatch spec 12.7).
+#[tokio::test]
+async fn test_silent_service_homeserver_without_an_answer_is_waited_for_once() {
+    let mut s = Setup::new().await;
+    s.silence(Silence::Unavailable);
+    assert_eq!(s.unanswered().await, 0);
+    s.w.dispatch.lock().not_hosted_unpinned = true;
+    s.w.homeserver.set_down(true);
+    let looks = s.looks();
+    let read = s.app.receive(None).await;
+    let unsigned = ClientError::BadServiceSignature { status: 404 };
+    assert_eq!(read, Err(AppError::Dispatch(unsigned)));
+    assert_eq!(s.looks() - looks, 1);
+}
+
 /// A Homeserver that gives a file only so often, once told how often.
 struct Fades {
     home: Arc<TestHomeserver>,
