@@ -6,6 +6,7 @@
 
 use std::sync::Mutex;
 
+use super::flows::{restore_fresh, restore_on};
 use super::*;
 use crate::app::{
     AppBackup, AppError, AppEvent, BackupRefusal, DeferCustody, Need, ParkReason, Peeked,
@@ -194,6 +195,20 @@ async fn load_flaky(w: &World, protocol: &Arc<FlakyProtocol>, app: [u8; 16]) -> 
     App::load(w.env(), protocol.clone(), flaky_config(), app)
         .await
         .unwrap()
+}
+
+async fn restore_flaky_fresh(
+    w: &World,
+    protocol: Arc<dyn Protocol>,
+    backup: &AppBackup,
+) -> Result<App, AppError> {
+    App::restore(
+        w.env_on(Arc::new(MemoryStore::new())),
+        protocol,
+        flaky_config(),
+        backup,
+    )
+    .await
 }
 
 fn store_failing(events: &[AppEvent]) -> Vec<(u64, u32)> {
@@ -979,15 +994,6 @@ async fn journaled(
     (app, backup)
 }
 
-async fn restore_on(
-    w: &World,
-    protocol: Arc<dyn Protocol>,
-    store: Arc<dyn StateStore>,
-    backup: &AppBackup,
-) -> Result<App, AppError> {
-    App::restore(w.env_on(store), protocol, World::config(), backup).await
-}
-
 fn snapshot(store: &MemoryStore, app: &[u8; 16]) -> Vec<(Vec<u8>, Vec<u8>)> {
     let ns = crate::store::client_namespace(app);
     store.scan(&ns, b"", None, u32::MAX).unwrap()
@@ -1025,15 +1031,9 @@ async fn test_restore_of_a_backup_taken_during_a_hold_hands_no_entry_over_twice(
     // The layer reflects the note applied past the held one.
     let backup = layered(&mut app).await;
     let again = FlakyProtocol::new(0);
-    let store = Arc::new(MemoryStore::new());
-    let mut restored = App::restore(
-        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
-        again.clone(),
-        flaky_config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_flaky_fresh(&w, again.clone(), &backup)
+        .await
+        .unwrap();
     // The processed pair came back with the layer.
     let pair: Option<crate::app::state::Processed> = restored
         .reader()
@@ -1065,14 +1065,9 @@ async fn test_restore_of_a_layered_backup_keeps_the_entries_stored_locally() {
     let backup = layered(&mut app).await;
     // Restored with a store that works: the entry the cursor passed is still processed.
     let again = FlakyProtocol::new(0);
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        again.clone(),
-        flaky_config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_flaky_fresh(&w, again.clone(), &backup)
+        .await
+        .unwrap();
     let report = restored.receive_known(None).await.unwrap();
     assert!(
         report
@@ -1095,14 +1090,9 @@ async fn test_restore_of_a_layered_backup_stores_the_next_entry_under_a_new_id()
     let backup = layered(&mut app).await;
     // Restored into an empty store, whose protocol still fails: the next entry stored
     // takes an ID past the restored one's, so neither replaces the other.
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        protocol.clone(),
-        flaky_config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_flaky_fresh(&w, protocol.clone(), &backup)
+        .await
+        .unwrap();
     let (second, _) = w.note(restored.app_id(), FLAKY);
     restored.receive_known(None).await.unwrap();
     assert_eq!(restored.stored_id_at(first), Some(first_id));
@@ -1352,15 +1342,7 @@ async fn test_restore_layer_is_given_the_identitys_naming_key() {
     .unwrap();
     // The layered backup checks the restore, with the same key.
     let backup = layered(&mut app).await;
-    let store = Arc::new(MemoryStore::new());
-    let restored = restore_on(
-        &w,
-        protocol.clone(),
-        Arc::clone(&store) as Arc<dyn StateStore>,
-        &backup,
-    )
-    .await
-    .unwrap();
+    let restored = restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     assert_eq!(
         restored.protocol_get("sample", JOURNAL_KEY).await.unwrap(),
         Some(journal.to_vec())
@@ -1548,14 +1530,9 @@ async fn restored_left_out(
     protocol: &Arc<FlakyProtocol>,
     backup: &crate::app::AppBackup,
 ) -> Option<crate::app::ListsLeftOut> {
-    let mut restored = App::restore(
-        w.env_on(Arc::new(crate::store::MemoryStore::new())),
-        protocol.clone(),
-        flaky_config(),
-        backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_flaky_fresh(w, protocol.clone(), backup)
+        .await
+        .unwrap();
     restored
         .take_events()
         .into_iter()
@@ -1899,14 +1876,7 @@ async fn test_backup_after_a_failed_commit_is_refused_until_the_store_is_read_ag
         1
     );
     let backup = app.backup().await.unwrap();
-    let restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        protocol,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let restored = restore_fresh(&w, protocol, &backup).await.unwrap();
     assert!(restored.cursor().seq >= seq);
 }
 
@@ -1943,15 +1913,7 @@ async fn test_backup_layered_after_a_failed_commit_is_of_the_store_not_memory() 
     // without it.
     let backup = app.backup_layered().await.unwrap();
     let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
-    let store = Arc::new(MemoryStore::new());
-    let mut restored = App::restore(
-        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
-        protocol,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, protocol, &backup).await.unwrap();
     assert!(restored.cursor().seq < seq);
     assert_eq!(restored.protocol_get("sample", COUNT).await.unwrap(), None);
     // So the restored app applies the note.
@@ -1999,14 +1961,9 @@ async fn test_backup_layered_right_after_a_read_restores_exactly_that_state() {
     );
     let before = restorable(&app).await;
     let backup = layered(&mut app).await;
-    let restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        FlakyProtocol::new(0),
-        flaky_config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let restored = restore_flaky_fresh(&w, FlakyProtocol::new(0), &backup)
+        .await
+        .unwrap();
     assert_eq!(restorable(&restored).await, before);
 }
 
@@ -2085,14 +2042,9 @@ async fn test_restore_of_a_current_backup_gives_out_no_id_of_an_entry_processed_
     // A backup of that state, restored onto a new store: the next entry stored takes an
     // ID past the processed one's, which the host may have been handed.
     let backup = layered(&mut app).await;
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        protocol.clone(),
-        flaky_config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_flaky_fresh(&w, protocol.clone(), &backup)
+        .await
+        .unwrap();
     restored.receive_known(None).await.unwrap();
     let new_id = stored_for_good(&w, &mut restored, "refused again").await;
     assert!(new_id > processed, "ID {new_id} given out again");
@@ -2227,14 +2179,9 @@ async fn test_restore_tells_the_protocol_again_of_an_entry_forgotten_after_the_b
     assert_eq!(app.forget_parked(id, &entry.hash).await.unwrap(), 1);
     drop(app);
     // Restored onto a new store: the entry is back, and the protocol is told of it again.
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        protocol.clone(),
-        flaky_config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_flaky_fresh(&w, protocol.clone(), &backup)
+        .await
+        .unwrap();
     assert!(restored.stored_id_at(entry.seq).is_some());
     let events = restored.unacknowledged_events().await.unwrap();
     assert_eq!(retold(&events, id), 1, "{events:?}");
@@ -2538,10 +2485,7 @@ async fn test_restore_refused_on_its_cert_from_a_plain_backup_writes_nothing() {
     refused_on_its_cert(&w, None, &Arc::new(MemoryStore::new()), &backup, &cert).await;
     // The same protocol, taking the certificate, restores it.
     let taking = CertCheckProtocol::new(None, Some("sample-a"));
-    let empty = Arc::new(MemoryStore::new());
-    restore_on(&w, taking.clone(), empty as Arc<dyn StateStore>, &backup)
-        .await
-        .unwrap();
+    restore_fresh(&w, taking.clone(), &backup).await.unwrap();
     assert_eq!(taking.given(), vec![cert]);
 }
 
@@ -2655,14 +2599,7 @@ async fn test_restore_in_place_refused_for_what_it_carries_says_so_and_writes_no
     assert_eq!(fault.commits(), 0);
     assert_eq!(snapshot(&store, &app_id), before);
     // Onto an empty store, which carries nothing, the same backup restores.
-    restore_on(
-        &w,
-        protocol.clone(),
-        Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
-        &backup,
-    )
-    .await
-    .unwrap();
+    restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
 }
 
 /// A duty event of `len` bytes of message ID, carried by a backup.
@@ -2797,14 +2734,7 @@ async fn test_backup_check_counts_a_duty_the_store_also_holds_as_the_backups_own
         let protocol = CertCheckProtocol::new(Some(JOURNAL), None);
         let mut app = app_at_the_size_edge(&w, &protocol, &store, 64, false, 0).await;
         let fits = layered(&mut app).await;
-        restore_on(
-            &w,
-            protocol.clone(),
-            Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
-            &fits,
-        )
-        .await
-        .unwrap();
+        restore_fresh(&w, protocol.clone(), &fits).await.unwrap();
         let mut tx = app.tx().unwrap();
         app.keep_duty(&mut tx, padding_duty(&w, 256)).unwrap();
         app.commit(tx).await.unwrap();
@@ -2834,14 +2764,7 @@ async fn test_backup_check_passes_a_backup_that_fits_beside_nothing_of_the_store
         }
         app.backup().await.unwrap();
         let backup = layered(&mut app).await;
-        restore_on(
-            &w,
-            protocol.clone(),
-            Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
-            &backup,
-        )
-        .await
-        .unwrap();
+        restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     })
     .await;
 }
@@ -3039,23 +2962,12 @@ async fn test_restore_onto_an_empty_store_counts_the_backups_held_gap_as_its_own
         let protocol = CertCheckProtocol::new(Some(JOURNAL), None);
         let mut app = app_at_the_size_edge(&w, &protocol, &store, 20, false, 0).await;
         let mut backup = layered(&mut app).await;
-        let onto_empty = |backup: AppBackup| {
-            let protocol = protocol.clone();
-            let w = &w;
-            async move {
-                restore_on(
-                    w,
-                    protocol,
-                    Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
-                    &backup,
-                )
-                .await
-                .map(|_| ())
-            }
-        };
-        onto_empty(backup.clone()).await.unwrap();
+        restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
         backup.beyond_cursor.as_mut().unwrap().held_gap = Some((0, u64::MAX));
-        let error = onto_empty(backup).await.unwrap_err();
+        let error = restore_fresh(&w, protocol.clone(), &backup)
+            .await
+            .map(|_| ())
+            .unwrap_err();
         assert!(
             matches!(error, AppError::Store(StoreError::TooLarge { .. })),
             "{error:?}"
@@ -3105,14 +3017,7 @@ async fn test_restore_in_place_refused_for_the_stores_own_state_says_it_carries_
             })
         );
         assert_eq!(snapshot(&store, &app_id), before);
-        restore_on(
-            &w,
-            protocol.clone(),
-            Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
-            &backup,
-        )
-        .await
-        .unwrap();
+        restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     })
     .await;
 }
@@ -3158,14 +3063,7 @@ async fn test_restore_in_place_refused_when_newly_held_messages_overflow_the_com
             "{error:?}"
         );
         assert_eq!(snapshot(&store, &app_id), before);
-        restore_on(
-            &w,
-            protocol.clone(),
-            Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
-            &backup,
-        )
-        .await
-        .unwrap();
+        restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     })
     .await;
 }
@@ -3277,14 +3175,7 @@ async fn test_restore_of_a_backup_whose_app_record_carries_another_cert_writes_n
         assert!(checking.given().is_empty());
     }
     // The backup as taken restores.
-    restore_on(
-        &w,
-        protocol.clone(),
-        Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
-        &backup,
-    )
-    .await
-    .unwrap();
+    restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
 }
 
 #[tokio::test]
@@ -3314,14 +3205,9 @@ async fn test_restore_past_31_days_of_a_kept_effect_past_a_held_entry_hands_only
         .advance_ms(31 * pubky_dispatch_core::records::DAY_MS);
     w.dispatch.lock().batches.clear();
     let again = FlakyProtocol::new(0);
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        again.clone(),
-        flaky_config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_flaky_fresh(&w, again.clone(), &backup)
+        .await
+        .unwrap();
     assert!(restored.state.seen.contains(&past));
     let report = restored.receive_known(None).await.unwrap();
     assert_eq!(handed(&again), vec![held_message.msg_id.clone()]);
@@ -3613,14 +3499,9 @@ async fn test_restore_cutoff_registration_unanswered_is_sent_before_the_feed() {
     // doesn't reach the service, no read passes an entry (Dispatch spec 12.4).
     let w = World::new();
     let (backup, me) = cut_off_backup(&w).await;
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new())),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, w.protocol.clone(), &backup)
+        .await
+        .unwrap();
     let start = restored.cursor();
     // The first key goes unanswered. Sent again, it is answered with `highest_n = 3`, and
     // the key above that goes unanswered twice.

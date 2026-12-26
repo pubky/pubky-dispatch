@@ -224,18 +224,7 @@ impl Setup {
     /// A notice from alice's other app `phone` to `to`: an entry that applies nothing, so
     /// its cursor move is deferred.
     fn notice(&self, phone: &App, to: [u8; 16]) -> u64 {
-        self.w
-            .dispatch
-            .send(
-                &self.w.alice,
-                &app_keys("phone"),
-                phone.cert(),
-                "sample.notice",
-                json!({ "text": "hi" }),
-                &[to],
-            )
-            .unwrap()
-            .0
+        super::flows::notice(&self.w, phone, to, "hi").0
     }
 }
 
@@ -806,19 +795,7 @@ async fn test_receive_sends_kept_batches_again_oldest_first_within_its_budget() 
     // are left; the next read sends the rest.
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
-    let next = SigningKey::from_bytes(&seed("service/alice/next"));
-    let freeze = Freeze::sign(
-        &s.w.alice,
-        FreezeBody {
-            identity: s.w.alice.public(),
-            inbox: Inbox::new("https://next.example", next.verifying_key().to_bytes()),
-            next_generation: 2,
-            issued_at: s.w.clock.now_ms(),
-            nonce: [2; 16],
-        },
-    )
-    .unwrap();
-    s.w.dispatch.freeze(&freeze).unwrap();
+    let freeze = s.freeze();
     let before = allow_puts(&s.w).len();
     for n in 0..6u8 {
         s.w.clock.advance_ms(1_000);
@@ -1274,19 +1251,7 @@ async fn test_feed_wait_on_a_frozen_account_is_read_now() {
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
     s.settle(&mut app).await;
-    let next = SigningKey::from_bytes(&seed("service/alice/next"));
-    let freeze = Freeze::sign(
-        &s.w.alice,
-        FreezeBody {
-            identity: s.w.alice.public(),
-            inbox: Inbox::new("https://next.example", next.verifying_key().to_bytes()),
-            next_generation: 2,
-            issued_at: s.w.clock.now_ms(),
-            nonce: [2; 16],
-        },
-    )
-    .unwrap();
-    s.w.dispatch.freeze(&freeze).unwrap();
+    s.freeze();
     let sent = s.gate.waits().len();
     assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
     assert_eq!(s.gate.waits().len(), sent + 1, "the wait was sent");
@@ -1444,19 +1409,7 @@ async fn test_receive_says_more_only_past_the_kept_batch_budget() {
     ] {
         let s = Setup::new(false);
         let mut app = s.join("wallet").await;
-        let next = SigningKey::from_bytes(&seed("service/alice/next"));
-        let freeze = Freeze::sign(
-            &s.w.alice,
-            FreezeBody {
-                identity: s.w.alice.public(),
-                inbox: Inbox::new("https://next.example", next.verifying_key().to_bytes()),
-                next_generation: 2,
-                issued_at: s.w.clock.now_ms(),
-                nonce: [2; 16],
-            },
-        )
-        .unwrap();
-        s.w.dispatch.freeze(&freeze).unwrap();
+        let freeze = s.freeze();
         for n in 0..writes {
             s.w.clock.advance_ms(1_000);
             let pubky = [u8::try_from(n).unwrap() + 10; 32];
@@ -1577,20 +1530,7 @@ impl Setup {
 
     /// Freeze alice's account, so every write is kept and answered `410 moved`.
     pub(super) fn freeze(&self) -> Freeze {
-        let next = SigningKey::from_bytes(&seed("service/alice/next"));
-        let freeze = Freeze::sign(
-            &self.w.alice,
-            FreezeBody {
-                identity: self.w.alice.public(),
-                inbox: Inbox::new("https://next.example", next.verifying_key().to_bytes()),
-                next_generation: 2,
-                issued_at: self.w.clock.now_ms(),
-                nonce: [2; 16],
-            },
-        )
-        .unwrap();
-        self.w.dispatch.freeze(&freeze).unwrap();
-        freeze
+        self.freeze_again(2)
     }
 }
 

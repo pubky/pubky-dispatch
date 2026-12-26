@@ -4,7 +4,9 @@ use std::sync::{Arc, Mutex};
 
 use pubky_dispatch_core::http::{ErrorCode, sign_webhook, verify_webhook, webhook_body};
 
-use super::moves::{NEXT, Router, freeze_for, has, join, join_on, next_key, publish_at};
+use super::moves::{
+    NEXT, Router, freeze_for, has, join_on, join_with_world_store, next_key, publish_at,
+};
 use super::*;
 use crate::app::{
     ApnsEnv, AppError, AppEvent, HttpPushRelay, MAX_DEVICE_TOKEN_BYTES, MAX_HANDLE_BYTES,
@@ -121,9 +123,7 @@ async fn test_dropped_push_reloads_before_the_next_call() {
 
 #[tokio::test]
 async fn test_push_starts_registers_with_the_relay_and_sets_the_handle() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
     let registration = app.register_push(&relay, RELAY, "device-1").await.unwrap();
@@ -146,9 +146,7 @@ async fn test_push_starts_registers_with_the_relay_and_sets_the_handle() {
 
 #[tokio::test]
 async fn test_push_sets_the_handles_merged_with_the_other_devices() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
     // Another device registered first, under the push key both share.
@@ -177,9 +175,7 @@ async fn test_push_sets_the_handles_merged_with_the_other_devices() {
 
 #[tokio::test]
 async fn test_push_leaves_out_handles_of_another_push_key_or_too_many() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
     let stale = crate::app::PushHandles {
@@ -202,9 +198,7 @@ async fn test_push_leaves_out_handles_of_another_push_key_or_too_many() {
 
 #[tokio::test]
 async fn test_push_start_again_keeps_the_registration() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let relay = FakeRelay::default();
     let first = app.register_push(&relay, RELAY, "device-1").await.unwrap();
     let again = app.register_push(&relay, RELAY, "device-1").await.unwrap();
@@ -214,9 +208,7 @@ async fn test_push_start_again_keeps_the_registration() {
 
 #[tokio::test]
 async fn test_push_rotation_names_the_key_it_replaces() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
     let first = app.register_push(&relay, RELAY, "device-1").await.unwrap();
@@ -235,9 +227,7 @@ async fn test_push_rotation_names_the_key_it_replaces() {
 
 #[tokio::test]
 async fn test_push_rotation_after_a_lost_answer_takes_the_current_key() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
     let first = app.register_push(&relay, RELAY, "device-1").await.unwrap();
@@ -257,9 +247,7 @@ async fn test_push_rotation_after_a_lost_answer_takes_the_current_key() {
 
 #[tokio::test]
 async fn test_push_moves_to_another_relay() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
     let first = app.register_push(&relay, RELAY, "device-1").await.unwrap();
@@ -275,9 +263,7 @@ async fn test_push_moves_to_another_relay() {
 
 #[tokio::test]
 async fn test_push_start_for_another_relays_registration_names_it() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     // Another device of the app registered for another relay; this device holds nothing.
     let relay = FakeRelay::default();
@@ -299,9 +285,7 @@ async fn test_push_start_for_another_relays_registration_names_it() {
 
 #[tokio::test]
 async fn test_push_handles_conflict_starts_again() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
     app.register_push(&relay, RELAY, "device-1").await.unwrap();
@@ -317,9 +301,7 @@ async fn test_push_handles_conflict_starts_again() {
 
 #[tokio::test]
 async fn test_push_refuses_a_relay_url_or_handle_it_doesnt_keep() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (_w, _router, mut app) = join_with_world_store().await;
     let relay = FakeRelay::default();
     for url in [
         "http://push.example/hook",
@@ -346,9 +328,7 @@ async fn test_push_refuses_a_relay_url_or_handle_it_doesnt_keep() {
 
 #[tokio::test]
 async fn test_push_registers_again_after_a_move() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
     let before = app.register_push(&relay, RELAY, "device-1").await.unwrap();
@@ -472,9 +452,7 @@ fn snapshot(store: &MemoryStore, app: &[u8; 16]) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 #[tokio::test]
 async fn test_peek_shows_a_note_and_changes_nothing() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     // Bob's identity.json is held fresh once a first note was read.
     w.note(me, "first");
@@ -511,9 +489,7 @@ async fn test_peek_shows_a_note_and_changes_nothing() {
 
 #[tokio::test]
 async fn test_peek_without_a_fresh_sender_copy_is_generic() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let app = join(&w, &router).await;
+    let (w, _router, app) = join_with_world_store().await;
     let me = app.app_id();
     // No copy of bob's identity.json held: the peek fetches none.
     let seq = w.note(me, "hello").0;
@@ -523,9 +499,7 @@ async fn test_peek_without_a_fresh_sender_copy_is_generic() {
 
 #[tokio::test]
 async fn test_peek_of_a_body_the_protocol_refuses_is_generic() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     w.note(me, "first");
     app.receive_known(None).await.unwrap();
@@ -555,9 +529,7 @@ async fn test_peek_of_a_body_the_protocol_refuses_is_generic() {
 
 #[tokio::test]
 async fn test_peek_of_a_processed_message_shows_nothing() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let (_, message) = w.note(me, "once");
     app.receive_known(None).await.unwrap();
@@ -572,9 +544,7 @@ async fn test_peek_of_a_processed_message_shows_nothing() {
 
 #[tokio::test]
 async fn test_peek_on_a_chain_that_doesnt_verify_is_generic_and_raises_nothing() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let phone = w.other_app("phone", &[Permission::ListsManage]);
     w.note(me, "first");
@@ -641,9 +611,7 @@ fn current_key(current: &serde_json::Value) -> Option<[u8; 32]> {
 #[tokio::test]
 async fn test_push_dispatch_start_and_set_cases_as_the_service() {
     // The scripted Dispatch answers 8.1's cases as the service does (`endpoints_push.rs`).
-    let w = World::new();
-    let router = Router::of(&w);
-    let app = join(&w, &router).await;
+    let (w, _router, app) = join_with_world_store().await;
     let (code, current) = put_raw(&app, RELAY, &[], None, Some([9; 32]))
         .await
         .unwrap_err();
@@ -690,9 +658,7 @@ type Case<'a> = (&'a str, &'a [&'a str], Option<[u8; 32]>, Option<[u8; 32]>);
 async fn test_push_dispatch_refuses_what_the_service_refuses() {
     // The core's checks: handles on a start, more than 8, `replaces` with `push_key`, and
     // relay URLs that aren't https on 443 without user info or name a private literal.
-    let w = World::new();
-    let router = Router::of(&w);
-    let app = join(&w, &router).await;
+    let (w, _router, app) = join_with_world_store().await;
     let nine = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
     let cases: [Case<'_>; 6] = [
         (RELAY, &["a"], None, None),
@@ -715,9 +681,7 @@ async fn test_push_dispatch_refuses_what_the_service_refuses() {
 async fn test_push_dispatch_drops_the_registration_when_the_app_leaves() {
     // A departure ends the app's currency, and with it its registration (8.1), as at the
     // service; a later call is `403 not_current`.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     app.register_push(&FakeRelay::default(), RELAY, "device-1")
         .await
@@ -734,9 +698,7 @@ async fn test_push_handles_past_8_at_one_relay_host_are_refused() {
     // Another app of the account holds 8 handles at the relay's host, spelt otherwise: this
     // app's handle there is refused, as at the service. With 7 there, it is taken.
     for (held, taken) in [(8, false), (7, true)] {
-        let w = World::new();
-        let router = Router::of(&w);
-        let mut app = join(&w, &router).await;
+        let (w, _router, mut app) = join_with_world_store().await;
         let me = app.app_id();
         w.dispatch.lock().push.insert(
             [7; 16],
@@ -799,9 +761,7 @@ async fn test_http_push_relay_registers_platforms_and_apns_env() {
     ];
 
     for (platform, expected_platform, expected_env, token) in cases {
-        let w = World::new();
-        let router = Router::of(&w);
-        let mut app = join(&w, &router).await;
+        let (w, _router, mut app) = join_with_world_store().await;
         let me = app.app_id();
         let mock = Arc::new(crate::transport::MockTransport::new());
         mock.push_response(json_response(
@@ -844,9 +804,7 @@ async fn test_http_push_relay_registers_platforms_and_apns_env() {
 
 #[tokio::test]
 async fn test_http_push_relay_new_device_token_and_rotated_push_key() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let mock = Arc::new(crate::transport::MockTransport::new());
     let relay = HttpPushRelay::new(
@@ -959,9 +917,7 @@ async fn test_http_push_relay_rejects_bad_origin_and_inputs_before_sending() {
 
 #[tokio::test]
 async fn test_http_push_relay_distinguishes_refusal_from_transient_and_transport_failure() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (_w, _router, mut app) = join_with_world_store().await;
     let mock = Arc::new(crate::transport::MockTransport::new());
     let relay = HttpPushRelay::new(
         RELAY_ORIGIN,
@@ -1238,9 +1194,7 @@ async fn test_http_push_relay_redacts_secrets_from_debug_and_errors() {
 
 #[tokio::test]
 async fn test_push_unregister_clears_handles_and_local_setting() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
 
@@ -1273,9 +1227,7 @@ async fn test_push_unregister_clears_handles_and_local_setting() {
 
 #[tokio::test]
 async fn test_push_unregister_keeps_other_devices_handles() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
 
@@ -1306,9 +1258,7 @@ async fn test_push_unregister_keeps_other_devices_handles() {
 
 #[tokio::test]
 async fn test_push_unregister_handles_conflict_failure_and_post_move_setting() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
 
@@ -1361,9 +1311,7 @@ async fn test_push_unregister_handles_conflict_failure_and_post_move_setting() {
 
 #[tokio::test]
 async fn test_push_unregister_after_interrupted_reregistration_rotation_or_relay_change() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
 
@@ -1480,9 +1428,7 @@ async fn test_push_unregister_after_interrupted_reregistration_rotation_or_relay
 
 #[tokio::test]
 async fn test_push_unregister_after_bad_request_start_deletes_unregistered_but_keeps_live_key() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
     let relay = FakeRelay::default();
 

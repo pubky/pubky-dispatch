@@ -117,9 +117,7 @@ async fn test_history_joins_without_roots_that_are_no_index() {
     for (case, absent) in answers.into_iter().enumerate() {
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
-        let file = put_file(&s, &phone, &[("a", &["1"])]);
-        let root = put_index(&s, &phone, std::slice::from_ref(&file));
-        name_root(&mut phone, root).await;
+        let (file, _) = name_index_with_a(&s, &mut phone).await;
         background(&s, &mut phone).await;
         lose_service(&s, 1);
         follow_the_loss(&mut phone).await;

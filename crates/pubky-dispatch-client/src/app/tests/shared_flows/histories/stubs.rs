@@ -152,9 +152,7 @@ async fn interrupted_history_read(dropped: bool) {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&first));
-    name_root(&mut phone, root).await;
+    let (first, _) = name_index_with_a(&s, &mut phone).await;
     let target = s.target("b");
     phone
         .put_record(&target, &value(&["2"]), vec![])
@@ -241,9 +239,7 @@ async fn test_history_after_a_dropped_receive_keeps_the_earlier_stub() {
 async fn test_history_offline_uses_the_saved_index() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, _) = name_index_with_a(&s, &mut phone).await;
     phone.receive(None).await.unwrap();
     background(&s, &mut phone).await;
     // Only "c" was found absent after the last read of the history record.
@@ -562,9 +558,7 @@ async fn test_history_record_not_taken_is_read_again_after_no_answer() {
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
         if case == "earlier record" {
-            let file = put_file(&s, &phone, &[("a", &["1"])]);
-            let root = put_index(&s, &phone, &[file]);
-            name_root(&mut phone, root).await;
+            name_index_with_a(&s, &mut phone).await;
         }
         let before = at_the_dispatch(&s, &phone);
         let file = put_file(&s, &phone, &[("b", &["1"])]);

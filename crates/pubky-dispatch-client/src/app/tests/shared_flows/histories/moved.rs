@@ -102,9 +102,7 @@ async fn test_history_record_that_may_be_old_cant_tell() {
     for listing in [true, false] {
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
-        let file = put_file(&s, &phone, &[("a", &["1"])]);
-        let root = put_index(&s, &phone, std::slice::from_ref(&file));
-        name_root(&mut phone, root).await;
+        let (_file, _) = name_index_with_a(&s, &mut phone).await;
         background(&s, &mut phone).await;
         assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
         let mut tx = phone.tx().unwrap();
@@ -182,9 +180,7 @@ async fn test_history_goes_by_where_a_delete_that_waits_for_its_key_was_read() {
     let target = s.target("a");
     let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
     live.unwrap();
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, _) = name_index_with_a(&s, &mut phone).await;
     s.w.next_doc(|body| body.data_epoch = 2);
     store_parts_for(&s, &phone.cert().clone());
     phone.receive(None).await.unwrap();
@@ -223,9 +219,7 @@ async fn test_history_of_a_record_found_absent_goes_by_the_history_record_since(
         let mut tablet = joined(&s, "tablet").await;
         let mut before = Moved::NoHistory;
         if record != "none" {
-            let file = put_file(&s, &phone, &[("a", &["1"])]);
-            let root = put_index(&s, &phone, &[file]);
-            name_root(&mut phone, root).await;
+            name_index_with_a(&s, &mut phone).await;
             before = Moved::NotListed;
         }
         tablet.receive(None).await.unwrap();
@@ -465,9 +459,7 @@ async fn test_history_is_current_to_a_message_after_the_delete() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, &[file]);
-    name_root(&mut phone, root).await;
+    name_index_with_a(&s, &mut phone).await;
     let target = s.target("b");
     phone
         .put_record(&target, &value(&["1"]), vec![])
@@ -533,9 +525,7 @@ async fn test_history_without_access_to_the_folder_has_nothing_to_wait_for() {
     for lost in [false, true] {
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
-        let file = put_file(&s, &phone, &[("a", &["1"])]);
-        let root = put_index(&s, &phone, std::slice::from_ref(&file));
-        name_root(&mut phone, root).await;
+        let (file, _) = name_index_with_a(&s, &mut phone).await;
         if lost {
             lose_service(&s, 1);
             follow_the_loss(&mut phone).await;
@@ -581,9 +571,7 @@ async fn test_history_without_access_to_the_folder_has_nothing_to_wait_for() {
 async fn test_history_root_named_while_an_earlier_one_was_read_may_be_read_later() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    let earlier = put_index(&s, &phone, std::slice::from_ref(&first));
-    name_root(&mut phone, earlier).await;
+    let (first, earlier) = name_index_with_a(&s, &mut phone).await;
     let mut run = HistoryRun::reading();
     let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
     let second = put_file(&s, &phone, &[("b", &["2"])]);
@@ -625,9 +613,7 @@ async fn test_history_index_that_is_lost_has_nothing_to_wait_for() {
         for changed in [false, true] {
             let s = with_history();
             let mut phone = joined(&s, "phone").await;
-            let file = put_file(&s, &phone, &[("a", &["1"])]);
-            let root = put_index(&s, &phone, std::slice::from_ref(&file));
-            name_root(&mut phone, root).await;
+            let (file, _) = name_index_with_a(&s, &mut phone).await;
             let identity = s.w.alice.public();
             let path =
                 s.w.homeserver
@@ -748,9 +734,7 @@ async fn test_history_keeps_the_time_of_a_lost_part_that_a_later_root_leaves_out
 async fn test_history_index_is_opened_once_until_it_changes() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&first));
-    name_root(&mut phone, root).await;
+    let (first, _) = name_index_with_a(&s, &mut phone).await;
     background(&s, &mut phone).await;
     let listed = Moved::Listed(vec![first.name]);
     assert_eq!(moved(&s, &phone, "a").await, listed);
@@ -780,9 +764,7 @@ async fn test_history_index_is_opened_once_until_it_changes() {
 async fn test_history_index_lists_a_file_that_a_later_one_left_out() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&first));
-    name_root(&mut phone, root).await;
+    let (first, _) = name_index_with_a(&s, &mut phone).await;
     background(&s, &mut phone).await;
     let second = put_file(&s, &phone, &[("b", &["2"])]);
     let root = put_index(&s, &phone, std::slice::from_ref(&second));
