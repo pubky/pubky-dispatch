@@ -602,14 +602,22 @@ async fn test_lanes_contact_no_longer_hosted_is_looked_up_again() {
 }
 
 /// The `404` of a Dispatch that doesn't host the contact counts only with a read of the
-/// contact's `identity.json` after it that shows no change. At what would be the last refusal
-/// of a message, the contact is there again under the next generation, the read failed, or
-/// another message had it made just before: none of them ends the message.
+/// contact's `identity.json` after it that shows no change, by the app the answer was for. At
+/// what would be the last refusal of a message, the contact is there again under the next
+/// generation, also where a look-up already under way still shows the earlier one, the app takes
+/// a renewed certificate meanwhile, the read failed, or another message had it made just before:
+/// none of them ends the message.
 #[tokio::test]
 async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again() {
-    for case in ["next generation", "read failed", "read just before"] {
+    for case in [
+        "next generation",
+        "look-up under way",
+        "certificate renewed",
+        "read failed",
+        "read just before",
+    ] {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
+        let (mut app, latent) = latent_app(&s).await;
         let carol = Contact::new(&s, "carol");
         let gone = || {
             let gone = pubky_dispatch_core::http::not_hosted_current();
@@ -630,17 +638,35 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
         }
         app.flush_message_apart(&ids[0]).await.unwrap();
         let answered = usize::from(case != "read just before");
-        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let (work, mut ask) = lane_after(&mut app, &carol.pubky, answered).await;
         gone();
         let published = s.w.homeserver.file(carol.pubky, IDENTITY_PATH).unwrap();
+        let mut look_up = None;
         match case {
             "next generation" => carol.next_doc(|body| body.generation += 1),
+            "look-up under way" => {
+                let begun = app.begin_identity_lookup(&carol.pubky, true).await;
+                let asked = begun.unwrap().ask.unwrap();
+                carol.silence(&latent, FIRST_MESSAGE[0]);
+                let mut under_way: BoxFuture<'static, _> = Box::pin(asked.ask());
+                assert!(under_way.as_mut().now_or_never().is_none());
+                carol.next_doc(|body| body.generation += 1);
+                carol.answer(&latent);
+                look_up = Some(under_way);
+            }
+            "certificate renewed" => {
+                let refused = ask.ask().await;
+                let next = app.peer_step(&work, Some(refused)).await.unwrap();
+                ask = next.expect("the contact is looked up");
+                renew(&s, &mut app).await;
+            }
             "read failed" => s.w.homeserver.remove(carol.pubky, IDENTITY_PATH),
             _ => {}
         }
         finish(&mut app, &work, ask).await;
-        if case == "next generation" {
-            assert_eq!(carol.dispatch.received(), ids);
+        drop(look_up);
+        if !case.starts_with("read") {
+            assert_eq!(carol.dispatch.received(), ids, "{case}");
             continue;
         }
         let delivery = app.delivery(&ids[0]).await.unwrap();
