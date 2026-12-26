@@ -113,6 +113,10 @@ pub enum TransportError {
     /// The call took longer than its timeout.
     #[error("timed out")]
     Timeout,
+    /// The app stopped waiting for the answer, as another call waited for the app
+    /// ([`crate::app::OpBatch::gives_way_to`]). The request may have arrived.
+    #[error("gave way to another call")]
+    GaveWay,
     /// The answer is larger than the transport accepts.
     #[error("the answer is over {0} bytes")]
     TooLarge(u64),

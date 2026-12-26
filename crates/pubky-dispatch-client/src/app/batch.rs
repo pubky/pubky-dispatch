@@ -180,6 +180,8 @@ pub struct OpBatch {
     kept_id_key: Option<KeptIdKey>,
     /// See [`OpBatch::may_wait`].
     may_wait: bool,
+    /// See [`OpBatch::gives_way_to`].
+    gives_way_to: Option<super::WaitingCalls>,
     /// See [`OpBatch::moving_records`].
     moves_records: bool,
 }
@@ -377,6 +379,21 @@ impl OpBatch {
     /// ([`super::AppEvent::BatchRefused`]).
     pub fn may_wait(mut self) -> Self {
         self.may_wait = true;
+        self
+    }
+
+    /// The batch's first try gives way to a call that waits in `calls`: the app ends the request
+    /// it waits for then, as one that got no answer, and the call returns [`AppError::Kept`]
+    /// around [`crate::error::TransportError::GaveWay`]. So a call behind this one gets the app
+    /// at once also while the Dispatch doesn't answer. The batch goes again in its turn, the
+    /// same bytes, and the Dispatch applies it once, whether or not the first try arrived.
+    ///
+    /// Count in `calls` only those that save their own batch at once ([`OpBatch::may_wait`]):
+    /// for another, this one's answer would be given up for nothing. It has an effect only on a
+    /// batch that may wait too, and none on one with an own `attempt` or a deadline for its
+    /// first send ([`OpBatch::first_send_before`]).
+    pub fn gives_way_to(mut self, calls: &super::WaitingCalls) -> Self {
+        self.gives_way_to = Some(calls.clone());
         self
     }
 
@@ -800,6 +817,13 @@ impl App {
                 Refusal::Usage("Dispatch wire 6.4: a batch has 1 to 8 entries".into()).into(),
             );
         }
+        // Held until this returns: only the requests for this batch give way, none that a
+        // later step of the call makes, such as the reads that seal it again.
+        let gives_way = batch
+            .gives_way_to
+            .clone()
+            .filter(|_| batch.waits() && batch.first_send_before_ms.is_none())
+            .map(std::sync::Arc::new);
         // Local writes over the bound are refused at hand-over, before anything is signed
         // or kept (`Protocol`, "Limits a receive step plans for").
         let marker = match &batch.kept_id_key {
@@ -930,7 +954,12 @@ impl App {
         // the caller can tell its own batch kept from an earlier one that couldn't be sent:
         // a commit answered `StoreError::Unknown` may have kept it too.
         let result = match self.commit(tx).await {
-            Ok(()) => self.run_pending(&id, &pending, &signed, false).await,
+            Ok(()) => {
+                if let Some(calls) = &gives_way {
+                    self.client.give_way_to(calls);
+                }
+                self.run_pending(&id, &pending, &signed, false).await
+            }
             Err(error) => Err(error),
         };
         match result {
