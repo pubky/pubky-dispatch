@@ -10815,6 +10815,51 @@ async fn test_records_retained_child_key_reads_the_same_collection_after_a_paren
 }
 
 #[tokio::test]
+async fn test_records_listing_switching_fixed_policies_covers_the_new_member() {
+    let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
+    let family =
+        Collection::with_sub_scopes("sample.items", Policy::new("sample-a", &["sample-a"]));
+    let alpha = family.sub_scope("alpha").unwrap();
+    let beta = family.sub_scope("beta").unwrap();
+    for switch in [false, true] {
+        let s = Setup::new();
+        *s.protocol.collections.lock().unwrap() = Some(vec![alpha.clone(), beta.clone()]);
+        let mut reader = s.join("wallet").await;
+        let mut writer = s.join("phone").await;
+        for n in 0..budget + 2 {
+            let target = RecordTarget::new(beta.clone(), format!("item-{n}").as_bytes());
+            writer
+                .put_record(&target, &value(&["issued"]), vec![])
+                .await
+                .unwrap();
+        }
+        s.w.dispatch.lock().max_page_bytes = 1;
+        let first = reader
+            .list_collection(if switch { &alpha } else { &beta })
+            .await
+            .unwrap();
+        assert!(first.more);
+        assert_eq!(first.records, budget);
+        let held = reader.records_of(&family.name).await.unwrap();
+        assert_eq!(held.len() as u64, if switch { 0 } else { budget });
+
+        // Only a pass that already admitted beta may resume after the first pages.
+        let mut page = reader.list_collection(&beta).await.unwrap();
+        if page.more {
+            page = reader.list_collection(&beta).await.unwrap();
+        }
+        assert!(!page.more);
+        let found = reader.records_of(&family.name).await.unwrap();
+        assert_eq!(found.len() as u64, budget + 2, "policy changed: {switch}");
+        assert!(
+            found
+                .iter()
+                .all(|r| r.policy == beta.policy && r.content.value().is_some())
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_records_listing_named_permanent_generations_restarts_a_narrow_scan() {
     let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
     let s = Setup::new();
