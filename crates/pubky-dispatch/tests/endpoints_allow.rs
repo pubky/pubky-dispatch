@@ -18,40 +18,13 @@ use pubky_dispatch_core::{
     admission::PeerReason,
     enc::unb64,
     envelope::{Recipient, seal},
-    keys::AppKeys,
-    ops::{InviteCodePut, OpKind, OpsRequest, sign_batch},
-    sig::SignedDoc,
+    ops::{InviteCodePut, OpKind},
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
+use support::{revoke_time as at, *};
 
 const CODE: &str = "IRrC78oNIjZ4hcet2fYnJQ";
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-fn at() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code_of(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
-}
-
-fn doc(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
-}
 
 fn identity_named(name: &str) -> Value {
     vectors("keys.json")["identities"]
@@ -95,47 +68,6 @@ async fn sql(replay: &Replay, query: &str) {
         .execute(&mut conn)
         .await
         .expect("sql");
-}
-
-/// A batch of `op` from alice's wallet.
-async fn wallet_op(replay: &Replay, op: OpKind, batch: u8) {
-    let answer = wallet_ops(replay, vec![op], batch).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-}
-
-async fn wallet_ops(replay: &Replay, kinds: Vec<OpKind>, batch: u8) -> DispatchResponse {
-    let keys = vectors("keys.json");
-    let wallet = app(&keys, "wallet");
-    let ops = sign_batch(
-        &AppKeys::from_secrets(
-            hex32(&wallet["signing_secret_hex"]),
-            hex32(&wallet["bundle_secret_hex"]),
-        ),
-        &hex32(&alice(&keys)["public_hex"]),
-        Some(
-            pubky_dispatch_core::enc::app_id_decode(wallet["app_id"].as_str().expect("id"))
-                .expect("app id"),
-        ),
-        1,
-        [batch; 16],
-        kinds.into_iter().map(|op| (Vec::new(), op)).collect(),
-    )
-    .expect("batch");
-    replay
-        .service
-        .handle(app_request(
-            wallet,
-            "POST",
-            &format!("/v1/{}/ops", alice_id()),
-            OpsRequest::new(&ops, None).to_json(),
-            ms(&at()),
-        ))
-        .await
 }
 
 fn put_code(code: &str, expires_at: u64, max_uses: u64) -> OpKind {
@@ -414,7 +346,14 @@ async fn test_allow_shows_each_list_whole() {
         pubky: peer,
         reason: PeerReason::Reply,
     };
-    let answer = wallet_ops(&replay, vec![keep, prune.clone(), grant], 83).await;
+    let answer = app_batch(
+        &replay,
+        "wallet",
+        83,
+        vec![keep, prune.clone(), grant],
+        ms(&at()),
+    )
+    .await;
     assert_eq!(
         answer.status,
         200,
@@ -483,44 +422,7 @@ async fn test_allow_needs_lists_read() {
     replay_batch(&replay, &chain, &[7, 8]).await;
     set_time(&replay.clock, &at());
     // The executor registers; its certificate has no lists.read.
-    let keys = vectors("keys.json");
-    let executor = app(&keys, "executor");
-    let ops = sign_batch(
-        &AppKeys::from_secrets(
-            hex32(&executor["signing_secret_hex"]),
-            hex32(&executor["bundle_secret_hex"]),
-        ),
-        &hex32(&alice(&keys)["public_hex"]),
-        Some(
-            pubky_dispatch_core::enc::app_id_decode(executor["app_id"].as_str().expect("id"))
-                .expect("app id"),
-        ),
-        1,
-        [80; 16],
-        vec![(
-            Vec::new(),
-            OpKind::AppPut {
-                record: doc("executor app record"),
-            },
-        )],
-    )
-    .expect("batch");
-    let answer = replay
-        .service
-        .handle(app_request(
-            executor,
-            "POST",
-            &format!("/v1/{}/ops", alice_id()),
-            OpsRequest::new(&ops, None).to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    register_executor(&replay).await;
     let answer = read_as(&replay, "executor", &at()).await;
     assert_eq!(code_of(&answer), (403, json!("permission_missing")));
     assert!(
@@ -669,38 +571,16 @@ async fn test_allow_reads_the_state_under_the_lock_not_after() {
 
 /// The executor registers at alice's account: an own app without `lists.read`.
 async fn register_executor(replay: &Replay) {
-    let keys = vectors("keys.json");
-    let executor = app(&keys, "executor");
-    let ops = sign_batch(
-        &AppKeys::from_secrets(
-            hex32(&executor["signing_secret_hex"]),
-            hex32(&executor["bundle_secret_hex"]),
-        ),
-        &hex32(&alice(&keys)["public_hex"]),
-        Some(
-            pubky_dispatch_core::enc::app_id_decode(executor["app_id"].as_str().expect("id"))
-                .expect("app id"),
-        ),
-        1,
-        [80; 16],
-        vec![(
-            Vec::new(),
-            OpKind::AppPut {
-                record: doc("executor app record"),
-            },
-        )],
+    let answer = app_batch(
+        replay,
+        "executor",
+        80,
+        vec![OpKind::AppPut {
+            record: doc("executor app record"),
+        }],
+        ms(&at()),
     )
-    .expect("batch");
-    let answer = replay
-        .service
-        .handle(app_request(
-            executor,
-            "POST",
-            &format!("/v1/{}/ops", alice_id()),
-            OpsRequest::new(&ops, None).to_json(),
-            ms(&at()),
-        ))
-        .await;
+    .await;
     assert_eq!(
         answer.status,
         200,

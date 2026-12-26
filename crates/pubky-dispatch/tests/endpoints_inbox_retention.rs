@@ -24,32 +24,7 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-fn at() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code_of(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
-}
-
-fn doc(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
-}
+use support::{revoke_time as at, *};
 
 fn receive_public(name: &str) -> [u8; 32] {
     let keys = vectors("keys.json");
@@ -61,15 +36,6 @@ fn receive_public(name: &str) -> [u8; 32] {
     .expect("b64")
     .try_into()
     .expect("32")
-}
-
-fn app_id_of(name: &str) -> [u8; 16] {
-    pubky_dispatch_core::enc::app_id_decode(
-        app(&vectors("keys.json"), name)["app_id"]
-            .as_str()
-            .expect("id"),
-    )
-    .expect("app id")
 }
 
 fn sealed_to(publics: &[[u8; 32]], byte: u8) -> Vec<u8> {
@@ -124,40 +90,6 @@ async fn from_wallet(replay: &Replay, envelope: Vec<u8>, apps_version: i64) -> D
             ms(&at()),
         ))
         .await
-}
-
-async fn wallet_op(replay: &Replay, op: OpKind, batch: u8) {
-    let keys = vectors("keys.json");
-    let wallet = app(&keys, "wallet");
-    let ops = sign_batch(
-        &AppKeys::from_secrets(
-            hex32(&wallet["signing_secret_hex"]),
-            hex32(&wallet["bundle_secret_hex"]),
-        ),
-        &hex32(&alice(&keys)["public_hex"]),
-        Some(app_id_of("wallet")),
-        1,
-        [batch; 16],
-        vec![(Vec::new(), op)],
-    )
-    .expect("batch");
-    let path = format!("/v1/{}/ops", alice_id());
-    let answer = replay
-        .service
-        .handle(app_request(
-            wallet,
-            "POST",
-            &path,
-            OpsRequest::new(&ops, None).to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
 }
 
 async fn move_cursor(replay: &Replay, name: &str, seq: u64) {
@@ -1045,88 +977,6 @@ async fn move_cursor_at(replay: &Replay, name: &str, seq: u64, at: &str) {
     );
 }
 
-/// A renewal of the wallet's certificate by alice, issued at `issued_ms`.
-fn wallet_renewal(issued_ms: u64) -> pubky_dispatch_core::records::AppCert {
-    let keys = vectors("keys.json");
-    let wallet = app(&keys, "wallet");
-    let app_keys = AppKeys::from_secrets(
-        hex32(&wallet["signing_secret_hex"]),
-        hex32(&wallet["bundle_secret_hex"]),
-    );
-    let identity =
-        pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
-    let old = pubky_dispatch_core::records::AppCert::verify(
-        &doc("wallet certificate"),
-        &identity.public(),
-    )
-    .expect("old");
-    pubky_dispatch_core::records::AppCert::issue(
-        &identity,
-        pubky_dispatch_core::records::AppCertBody::new(
-            identity.public(),
-            app_keys.signing_public(),
-            app_keys.bundle_public(),
-            old.scopes().to_vec(),
-            old.permissions(),
-            issued_ms,
-            issued_ms + 180 * 86_400_000,
-        ),
-    )
-    .expect("cert")
-}
-
-/// The signer stores `cert` as its app's renewed certificate, with a key bundle part made
-/// for it (`cert.put`, Dispatch wire 7.4.12).
-async fn store_renewal(replay: &Replay, cert: &pubky_dispatch_core::records::AppCert, batch: u8) {
-    let identity = pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(
-        &alice(&vectors("keys.json"))["secret_hex"],
-    ));
-    let part = pubky_dispatch_core::records::seal_bundle_parts(&identity, cert, 1, 1, &|_| true)
-        .expect("bundle")
-        .remove(0);
-    let ops = sign_batch(
-        &identity,
-        &identity.public(),
-        None,
-        1,
-        [batch; 16],
-        vec![
-            (
-                Vec::new(),
-                OpKind::CertPut {
-                    target_app_id: cert.app_id(),
-                    cert: cert.signed().clone(),
-                },
-            ),
-            (
-                Vec::new(),
-                OpKind::KeyBundlePut(pubky_dispatch_core::ops::KeyBundlePut {
-                    target_app_id: cert.app_id(),
-                    bundle: part.bundle,
-                    first_epoch: part.first_epoch,
-                    last_epoch: part.last_epoch,
-                }),
-            ),
-        ],
-    )
-    .expect("batch");
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "POST",
-            &format!("/v1/{}/ops", alice_id()),
-            OpsRequest::new(&ops, None).to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-}
-
 /// alice's signer delivers the version after `prev`, with `change`.
 async fn deliver_after(
     replay: &Replay,
@@ -1196,12 +1046,12 @@ async fn test_inbox_an_entry_waits_while_a_cert_put_leaves_its_target_not_curren
         &identity.public(),
     )
     .expect("old");
-    let b = wallet_renewal(old.issued_at() + 60_000);
-    let c = wallet_renewal(old.issued_at() + 120_000);
+    let b = renewal_of("wallet", old.issued_at() + 60_000);
+    let c = renewal_of("wallet", old.issued_at() + 120_000);
     let wallet = app_id_of("wallet");
     // The signer stores renewal B, then lists it and closes the certificate the wallet's
     // record carries: the wallet is current through B alone.
-    store_renewal(&replay, &b, 95).await;
+    cert_put(&replay, &b, 95, &at()).await;
     let listed_b = deliver_after(&replay, &doc("alice identity.json"), |body| {
         if let Some(listed) = body.apps.iter_mut().find(|listed| listed.app_id == wallet) {
             listed.cert = b.hash();
@@ -1236,7 +1086,7 @@ async fn test_inbox_an_entry_waits_while_a_cert_put_leaves_its_target_not_curren
     // The signer stores renewal C, which no document lists: the wallet stops being current
     // with no departure, and the entry, wrapped to it alone, waits as an entry (Dispatch wire
     // 7.4.4 "Unreadable items").
-    store_renewal(&replay, &c, 96).await;
+    cert_put(&replay, &c, 96, &at()).await;
     assert_eq!(
         status_of(&apps_status(&replay).await, "wallet")["current"],
         json!(false)

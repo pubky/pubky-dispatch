@@ -28,22 +28,10 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
+use support::{body as json_of, *};
 
 fn revoke_time() -> u64 {
     ms(&item_time(chain_item(&vectors("chain.json"), 9)))
-}
-
-fn json_of(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
 }
 
 /// Whether the service still holds the wallet's record: its status names its certificate.
@@ -528,11 +516,6 @@ async fn test_purge_deletes_the_documents_of_its_record_and_parts() {
         );
     }
     replay.db.drop_database().await.expect("drop");
-}
-
-fn doc(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
 }
 
 /// The executor's first receive key record, for the wallet's receive key: the same

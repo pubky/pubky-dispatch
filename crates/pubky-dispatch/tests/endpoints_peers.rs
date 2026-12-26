@@ -18,18 +18,13 @@ use pubky_dispatch_core::{
     admission::PeerReason,
     keys::IdentityKey,
     labels,
-    ops::{OpKind, OpsRequest, sign_batch},
+    ops::OpKind,
     records::{IdentityBody, IdentityDoc, IdentityPolicy, Inbox, MAX_CERT_BODY_BYTES},
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
-
-fn doc(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
-}
+use support::{code_of as status_and_code, *};
 
 fn identity(name: &str) -> Value {
     vectors("keys.json")["identities"]
@@ -39,15 +34,6 @@ fn identity(name: &str) -> Value {
         .find(|identity| identity["name"] == name)
         .cloned()
         .expect("identity")
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn status_and_code(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
 }
 
 /// `doc` as a `PUT /peers` body.
@@ -144,7 +130,7 @@ async fn test_peers_vectors_at_bobs_dispatch() {
 
 /// alice's wallet, holding `lists.manage`, adds `pubky` as a kept peer.
 async fn keep_peer(replay: &Replay, pubky: [u8; 32], batch: u8, at: &str) {
-    wallet_op(
+    wallet_op_at(
         replay,
         OpKind::AllowPut {
             pubky,
@@ -154,45 +140,6 @@ async fn keep_peer(replay: &Replay, pubky: [u8; 32], batch: u8, at: &str) {
         at,
     )
     .await;
-}
-
-/// A batch of `op` from alice's wallet.
-async fn wallet_op(replay: &Replay, op: OpKind, batch: u8, at: &str) {
-    let alice = identity("alice");
-    let keys = vectors("keys.json");
-    let wallet = app(&keys, "wallet");
-    let wallet_keys = pubky_dispatch_core::keys::AppKeys::from_secrets(
-        hex32(&wallet["signing_secret_hex"]),
-        hex32(&wallet["bundle_secret_hex"]),
-    );
-    let app_id = pubky_dispatch_core::enc::app_id_decode(wallet["app_id"].as_str().expect("id"))
-        .expect("app id");
-    let ops = sign_batch(
-        &wallet_keys,
-        &hex32(&alice["public_hex"]),
-        Some(app_id),
-        1,
-        [batch; 16],
-        vec![(Vec::new(), op)],
-    )
-    .expect("batch");
-    let path = format!("/v1/{}/ops", alice["pubky_id"].as_str().expect("id"));
-    let answer = replay
-        .service
-        .handle(app_request(
-            wallet,
-            "POST",
-            &path,
-            OpsRequest::new(&ops, None).to_json(),
-            ms(at),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
 }
 
 fn alice_path() -> String {
@@ -491,7 +438,7 @@ async fn test_peers_certificates_invite_codes_and_removed_apps() {
     );
     // An invite code admits the shop, without using it.
     let code = "IRrC78oNIjZ4hcet2fYnJQ";
-    wallet_op(
+    wallet_op_at(
         &replay,
         OpKind::InviteCodePut(InviteCodePut {
             code_hash: invite_code_hash(code).expect("hash"),

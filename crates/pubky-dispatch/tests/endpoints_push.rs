@@ -34,17 +34,10 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
+use support::{code_of as code, revoke_time as at, *};
 
 const RELAY: &str = "https://push.example/v1/hook";
 const OTHER_RELAY: &str = "https://push.other.example/hook";
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
 
 fn app_id(name: &str) -> String {
     app(&vectors("keys.json"), name)["app_id"]
@@ -55,19 +48,6 @@ fn app_id(name: &str) -> String {
 
 fn wallet() -> [u8; 16] {
     app_id_decode(&app_id("wallet")).expect("app id")
-}
-
-fn at() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
 }
 
 fn key_of(text: &Value) -> [u8; 32] {

@@ -31,17 +31,10 @@ use pubky_dispatch_core::{
 };
 use serde_json::Value;
 use sqlx::Connection;
-use support::*;
+use support::{doc as document, *};
 
 /// The time of the tests' batches, after the registration.
 const AT: &str = "2026-01-01T00:01:00.000Z";
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
 
 fn alice_key() -> [u8; 32] {
     pubky_key(&alice_id()).expect("key")
@@ -1702,11 +1695,6 @@ fn phone_batch(id: u8, kinds: Vec<(Vec<Condition>, OpKind)>) -> Vec<SignedOp> {
     let app_id = pubky_dispatch_core::enc::app_id_decode(phone["app_id"].as_str().expect("id"))
         .expect("app id");
     sign_batch(&key, &alice_key(), Some(app_id), 1, [id; 16], kinds).expect("batch")
-}
-
-fn document(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
 }
 
 #[tokio::test]

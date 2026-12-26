@@ -34,18 +34,6 @@ use support::*;
 // finite, so a wait that never ends fails the test.
 const LONG_WAIT: Duration = Duration::from_secs(60);
 
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-/// The service time of `chain.json`'s revoke at seq 9, which the reads below are sent at.
-fn revoke_time() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
 /// `app`'s feed read with `query`, at `at`.
 async fn read(replay: &Replay, app_name: &str, query: &str, at: &str) -> DispatchResponse {
     let keys = vectors("keys.json");
@@ -56,11 +44,6 @@ async fn read(replay: &Replay, app_name: &str, query: &str, at: &str) -> Dispatc
         app_request(app(&keys, app_name), "GET", &path, Vec::new(), ms(at))
     };
     replay.service.handle(request).await
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
 }
 
 fn seqs(page: &Value) -> Vec<u64> {

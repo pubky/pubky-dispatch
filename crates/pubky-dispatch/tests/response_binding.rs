@@ -16,17 +16,6 @@ use pubky_dispatch_core::http::header;
 use serde_json::{Value, json};
 use support::*;
 
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-fn revoke_time() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
 /// alice's service key, from `keys.json`.
 fn alice_service_key() -> [u8; 32] {
     let keys = vectors("keys.json");
