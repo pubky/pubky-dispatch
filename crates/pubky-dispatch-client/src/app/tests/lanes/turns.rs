@@ -1238,6 +1238,35 @@ async fn test_turns_document_held_stands_for_a_read_cut_short() {
     assert_eq!(s.reads_of(&carol.pubky) - reads, 1);
 }
 
+/// A contact showed two documents of one version, so the one held doesn't count, and published a
+/// later one since. Its Homeserver takes 3 seconds, and more people without a document than there
+/// are places for whole reads come before it: its first read is cut short, and the next one is
+/// whole, so the message goes by the later document.
+#[tokio::test]
+async fn test_turns_read_cut_short_of_a_contact_seen_equivocating_is_made_again() {
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let carol = Contact::new(&s, "carol");
+    app.know(&carol.pubky).await;
+    contradict(&s, &mut app, "carol").await;
+    carol.next_doc(|_| {});
+    s.w.clock.advance_ms(DOC_CACHE_MS);
+    let nobody = |n| identity(&format!("nobody {n}")).public();
+    let mut to: Vec<_> = (0..PEERS_ASKED_AT_ONCE / 2 + 8).map(nobody).collect();
+    latent.silent.lock().unwrap().extend(&to);
+    latent.slow_ms.lock().unwrap().insert(carol.pubky, 3_000);
+    to.push(carol.pubky);
+    let ids = queue_to(&s, &mut app, &to).await;
+    for id in &ids {
+        app.flush_message_apart(id).await.unwrap();
+    }
+    let reads = s.reads_of(&carol.pubky);
+    let received = || carol.dispatch.received() == ids[ids.len() - 1..];
+    let took_ms = drive_until(&s, &mut app, received).await;
+    let bound_ms = TURN_MS + 2 * (READ_LIMIT_MS + TICK_MS);
+    assert!(took_ms <= bound_ms, "{took_ms} ms");
+    assert_eq!(s.reads_of(&carol.pubky) - reads, 2);
+}
+
 /// A Homeserver that takes 9 seconds, before a crowd whose Homeservers never answer: its first
 /// read is cut short, and it has the next place for a whole one. None of theirs cut short later
 /// comes before it, whether the crowd is to be sent to or looked up.

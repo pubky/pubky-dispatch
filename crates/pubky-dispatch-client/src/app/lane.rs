@@ -624,14 +624,16 @@ impl App {
         Ok(failed.map_or(Ok(()), Err))
     }
 
-    /// The read of the `identity.json` for `lane` had to end with its turn. With a copy held the
-    /// next turn goes on by that, as after a read that failed. Without one it makes a whole read.
+    /// The read of the `identity.json` for `lane` had to end with its turn. With a copy held that
+    /// counts the next turn goes on by that, as after a read that failed. Without one, also for a
+    /// counterparty seen equivocating, it makes a whole read.
     async fn lane_read_cut(&mut self, read: &IdentityRead) -> Result<(), AppError> {
         let to = &read.pubky;
         let held = identity::held_copy(&self.reader(), to).await?;
+        let goes_on = held.is_some() && !self.has_equivocated(to).await?;
         if let Some(due) = self.lanes.due.get_mut(to) {
-            due.is_long = held.is_none();
-            if held.is_some() {
+            due.is_long = !goes_on;
+            if goes_on {
                 due.read = Some((SourceReads::of_homeserver(read.began.at_ms), None));
             }
         }
