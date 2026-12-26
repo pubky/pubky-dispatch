@@ -2422,12 +2422,14 @@ impl Signer {
     /// ([`Signer::judge_backup`]). Another install's backup that builds on what the mark built
     /// on and isn't the mark itself is a losing delivery's, whatever its version, and is
     /// written over.
-    /// One that doesn't open, or none where this signer has written one, is written over only
-    /// while the Dispatch still holds the newest version this signer delivered: then no other
-    /// install has taken over, since one that takes over delivers before it writes its
-    /// backup. Returns the alert the write raises, if any, and the proof the write takes: a
-    /// backup there that opens and passes is a verified copy, and its removals, its revoked
-    /// App IDs and picked times included, are kept in the records first (Dispatch spec 12.8).
+    /// Another install's that passes, one that doesn't open, or none where this signer has
+    /// written one, is written over only while the Dispatch still holds the newest version this
+    /// signer delivered: then no other install has taken over, since one that takes over
+    /// delivers before it writes its backup, and no earlier account or version is back at the
+    /// service, where another install may sign. Returns the alert the write raises, if any, and
+    /// the proof the write takes: a backup there that opens and passes is a verified copy, and
+    /// its removals, its revoked App IDs and picked times included, are kept in the records
+    /// first (Dispatch spec 12.8).
     ///
     /// The Homeserver has no conditional write, so a backup written between this read and
     /// the write can't be told apart: the check narrows the race to that window.
@@ -2466,6 +2468,14 @@ impl Signer {
             Some(bytes) => match self.open_backup(&bytes)? {
                 Some(found) => {
                     self.judge_backup(&found).await?;
+                    // The backup alone doesn't show that the service still serves the mark: one
+                    // with an earlier account or version back may serve the install that wrote
+                    // it. A recovery can't ask the lost service.
+                    if found.identity_doc.body().signer != self.state.install
+                        && !self.state.recovering
+                    {
+                        self.dispatch_at_mark().await?;
+                    }
                     Ok((None, Some(found)))
                 }
                 None if self.state.newest.is_none() => {

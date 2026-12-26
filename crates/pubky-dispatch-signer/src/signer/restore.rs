@@ -2009,10 +2009,10 @@ impl Signer {
     /// (Dispatch wire 3.13 "When it is written"), or again when the one written lacks a removal
     /// the records hold ([`SignerState::backup_behind`]). It passes the checks of every backup write
     /// first ([`Signer::check_backup_write`]): a backup there that another install wrote at or
-    /// past the mark, or a newer one of this install's own, is never written over, and the
-    /// install stops as those checks say. A write, or a check, that fails on the Homeserver or
-    /// the Dispatch raises [`Alert::BackupNotWritten`] and stays owed; nothing is held back by
-    /// it.
+    /// past the mark, or while the Dispatch no longer holds the mark, or a newer one of this
+    /// install's own, is never written over, and the install stops as those checks say. A
+    /// write, or a check, that fails on the Homeserver or the Dispatch raises
+    /// [`Alert::BackupNotWritten`] and stays owed; nothing is held back by it.
     pub(super) async fn write_owed_backup(&mut self) -> Result<()> {
         Box::pin(self.write_owed_backup_steps()).await
     }
