@@ -1941,9 +1941,13 @@ impl App {
     pub async fn backup(&mut self) -> Result<AppBackup, AppError> {
         self.require_loaded()?;
         // An interrupted feed page may have advanced the cursor in memory before its save. A
-        // backup holds no protocol's position, so one that doesn't read stops no backup.
-        if self.needs_reload() {
-            Box::pin(self.ready_local()).await?;
+        // backup holds no protocol's position, so one that doesn't read stops no backup, once
+        // the state itself is read again.
+        if self.needs_reload()
+            && let Err(error) = Box::pin(self.ready_local()).await
+            && self.needs_reload()
+        {
+            return Err(error);
         }
         if self.state.leave.is_some() {
             return Err(Refusal::Left.into());

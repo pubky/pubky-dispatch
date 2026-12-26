@@ -12463,7 +12463,7 @@ async fn test_current_collection_waits_for_the_stored_positions() {
 }
 
 /// A backup holds no protocol's position, so a position that doesn't read stops the reads and
-/// not the backup.
+/// not the backup, also where that first reads the app's state again.
 #[tokio::test]
 async fn test_backup_of_an_app_whose_position_does_not_read() {
     let s = Setup::new();
@@ -12474,12 +12474,16 @@ async fn test_backup_of_an_app_whose_position_does_not_read() {
     tx.put(&position, &json!("not a position")).unwrap();
     app.commit(tx).await.unwrap();
     drop((app, store));
-    let mut app = s.load(id).await.unwrap();
-    app.backup().await.unwrap();
-    assert_eq!(
-        app.receive(None).await.unwrap_err(),
-        AppError::Store(StoreError::Corrupt)
-    );
+    for interrupted in [false, true] {
+        let mut app = s.load(id).await.unwrap();
+        app.interrupted.store(interrupted, SeqCst);
+        app.backup().await.unwrap();
+        assert!(!app.needs_reload());
+        assert_eq!(
+            app.receive(None).await.unwrap_err(),
+            AppError::Store(StoreError::Corrupt)
+        );
+    }
 }
 
 /// Dispatch spec 8.2, 8.3: a failed save followed by a failed reload hands a message to the
