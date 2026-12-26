@@ -19,6 +19,10 @@ enum Learned {
     Forgotten,
 }
 
+impl Learned {
+    const ALL: [Self; 4] = [Self::Read, Self::Feed, Self::Listing, Self::Forgotten];
+}
+
 /// A live record both apps hold, and the creator's delete of it, not sent yet. From then on
 /// the collection's records belong to a history.
 async fn moving_record() -> (Setup, App, App, RecordTarget, OpKind) {
@@ -80,12 +84,7 @@ fn is_conflict(error: &AppError) -> bool {
 
 #[tokio::test]
 async fn test_moved_record_keeps_the_copy_and_names_nobody() {
-    for how in [
-        Learned::Read,
-        Learned::Feed,
-        Learned::Listing,
-        Learned::Forgotten,
-    ] {
+    for how in Learned::ALL {
         let (s, _creator, mut phone, target, delete) = Box::pin(moving_record()).await;
         // Neither of the protocol's own checks of a delete is asked.
         s.protocol.forbids_deletes.store(true, SeqCst);
@@ -241,12 +240,7 @@ async fn test_moved_record_opened_late_still_needs_care() {
 
 #[tokio::test]
 async fn test_moved_record_is_written_again_from_the_copy() {
-    for how in [
-        Learned::Read,
-        Learned::Feed,
-        Learned::Listing,
-        Learned::Forgotten,
-    ] {
+    for how in Learned::ALL {
         let (s, _creator, mut phone, target, delete) = Box::pin(moving_record()).await;
         phone.receive(None).await.unwrap();
         let key = phone.record_key(&target).unwrap();
@@ -498,12 +492,7 @@ fn deleted_at_service(s: &Setup, key: &[u8; 32]) -> Option<bool> {
 /// nothing for a record it only found gone: the copy would make the record live again.
 #[tokio::test]
 async fn test_moved_record_stays_deleted_after_a_provider_loss() {
-    for how in [
-        Learned::Read,
-        Learned::Feed,
-        Learned::Listing,
-        Learned::Forgotten,
-    ] {
+    for how in Learned::ALL {
         let (s, _creator, mut phone, target, delete) = Box::pin(moving_record()).await;
         phone.receive(None).await.unwrap();
         let key = phone.record_key(&target).unwrap();
@@ -859,12 +848,7 @@ async fn test_moved_record_uploaded_live_and_deleted_is_deleted() {
 /// app with a copy and for one without.
 #[tokio::test]
 async fn test_moved_record_put_back_after_a_provider_loss_is_live_again() {
-    for how in [
-        Learned::Read,
-        Learned::Feed,
-        Learned::Listing,
-        Learned::Forgotten,
-    ] {
+    for how in Learned::ALL {
         for listed in [false, true] {
             let (s, _creator, mut phone, target, delete) = Box::pin(moving_record()).await;
             phone.receive(None).await.unwrap();
@@ -1347,12 +1331,7 @@ async fn test_moved_record_gives_its_delete_as_evidence() {
 /// A moved record is no member of its collection any more, and leaves nothing uncertain.
 #[tokio::test]
 async fn test_moved_record_is_not_in_the_current_collection() {
-    for how in [
-        Learned::Read,
-        Learned::Feed,
-        Learned::Listing,
-        Learned::Forgotten,
-    ] {
+    for how in Learned::ALL {
         let (s, mut creator, mut phone, target, delete) = Box::pin(moving_record()).await;
         let other = s.target("other");
         let stays = value(&["stays"]);
@@ -1496,12 +1475,7 @@ async fn test_moved_record_settles_a_batch_whose_answer_was_lost() {
 /// may be of a later write that the app never saw.
 #[tokio::test]
 async fn test_moved_record_is_updated_from_the_copy() {
-    for how in [
-        Learned::Read,
-        Learned::Feed,
-        Learned::Listing,
-        Learned::Forgotten,
-    ] {
+    for how in Learned::ALL {
         let (s, _creator, mut phone, target, delete) = Box::pin(moving_record()).await;
         phone.receive(None).await.unwrap();
         send_delete(&s, delete);

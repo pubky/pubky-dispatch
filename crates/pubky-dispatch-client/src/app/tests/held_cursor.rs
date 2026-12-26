@@ -28,6 +28,12 @@ async fn restored_into(
     app
 }
 
+async fn backup_after_flush(app: &mut App) -> crate::app::AppBackup {
+    app.receive(None).await.unwrap();
+    app.flush_cursor().await.unwrap();
+    app.backup().await.unwrap()
+}
+
 /// `app` reads its feed and is backed up with the move of its cursor still deferred, so the
 /// service holds the cursor behind the backup's position. What it passed last, another app's
 /// registration, applies nothing, so no batch of its own carried the move.
@@ -133,9 +139,7 @@ async fn test_held_cursor_restore_with_nothing_passed_since_is_clean() {
     let mut app = w.join("wallet").await;
     let me = app.app_id();
     w.note(me, "one");
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     w.note(me, "two");
     let mut restored = restored(&w, &backup).await;
     assert_eq!(restored.restore_held_cursor(), None);
@@ -150,9 +154,7 @@ async fn test_held_cursor_restore_after_progress_since_the_backup_is_ahead() {
     let w = World::new();
     let mut app = w.join("wallet").await;
     let me = app.app_id();
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     let position = backup.cursor.seq;
     w.note(me, "two");
     app.receive(None).await.unwrap();
@@ -178,9 +180,7 @@ async fn test_held_cursor_restore_after_progress_since_the_backup_is_ahead() {
 async fn test_held_cursor_restore_waits_for_the_current_document() {
     let w = World::new();
     let mut app = w.join("wallet").await;
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     let mut app = restored(&w, &backup).await;
     let newer = w.next_doc(|_| {});
     app.take_own_copy(newer.clone()).await.unwrap();
@@ -371,9 +371,7 @@ async fn test_held_cursor_restore_after_a_rotation_since_the_backup_is_unknown()
     // restored app lacks.
     let w = World::new();
     let mut app = w.join("wallet").await;
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     assert!(app.rotate().await.unwrap());
     let mut restored = restored(&w, &backup).await;
     restored.receive(None).await.ok();
@@ -387,9 +385,7 @@ async fn test_held_cursor_later_ahead_ends_a_clean_restore() {
     // comparing, and a later report ahead ends the clean verdict.
     let w = World::new();
     let mut app = w.join("wallet").await;
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     let mut restored = restored(&w, &backup).await;
     let me = restored.app_id();
     restored.receive(None).await.unwrap();
@@ -445,9 +441,7 @@ async fn test_held_cursor_restore_from_a_sequence_a_loss_ended_is_unknown() {
     let w = World::new();
     let router = Router::of(&w);
     let mut app = moves::join(&w, &router).await;
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     declare_loss(&w, &router);
     let mut restored = restored_on(&w, &router, &backup).await;
     restored.receive(None).await.unwrap();
@@ -476,9 +470,7 @@ async fn test_held_cursor_restore_before_following_the_newest_identity_isnt_clea
     let w = World::new();
     let router = Router::of(&w);
     let mut app = moves::join(&w, &router).await;
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     declare_loss(&w, &router);
     let mut restored = restored_on(&w, &router, &backup).await;
     restored.receive(None).await.unwrap();
@@ -492,9 +484,7 @@ async fn test_held_cursor_clean_restore_followed_by_a_loss_reads_unknown() {
     let w = World::new();
     let router = Router::of(&w);
     let mut app = moves::join(&w, &router).await;
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     let mut restored = restored_on(&w, &router, &backup).await;
     restored.refresh_identity().await.unwrap();
     restored.receive(None).await.unwrap();
@@ -542,9 +532,7 @@ async fn test_held_cursor_restore_judged_at_a_frozen_service_waits_for_the_next(
     let w = World::new();
     let router = Router::of(&w);
     let mut app = moves::join(&w, &router).await;
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     move_and_read_on(&w, &router, &mut app, backup.cursor.seq).await;
     let mut restored = restored_on(&w, &router, &backup).await;
     let _ = restored.receive(None).await;
@@ -565,9 +553,7 @@ async fn test_held_cursor_restore_of_a_shared_cursor_judged_at_a_frozen_service_
     let router = Router::of(&w);
     let mut app = moves::join(&w, &router).await;
     app.set_multi_device(true).await.unwrap();
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     move_and_read_on(&w, &router, &mut app, backup.cursor.seq).await;
     let mut restored = restored_on(&w, &router, &backup).await;
     restored.refresh_identity().await.unwrap();
@@ -644,30 +630,13 @@ async fn test_held_cursor_restore_verdict_survives_a_load() {
     let w = World::new();
     let mut app = w.join("wallet").await;
     let me = app.app_id();
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     let store = Arc::new(MemoryStore::new());
-    let mut restored = App::restore(
-        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
-    restored.refresh_identity().await.unwrap();
+    let mut restored = restored_into(&w, Arc::clone(&store) as _, &backup).await;
     restored.receive(None).await.unwrap();
     assert_eq!(restored.restore_held_cursor(), Some(HeldCursor::Clean));
     drop(restored);
-    let mut loaded = App::load(
-        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        me,
-    )
-    .await
-    .unwrap();
+    let mut loaded = load_on(&w, Arc::clone(&store) as _).await.unwrap();
     assert_eq!(loaded.restore_held_cursor(), Some(HeldCursor::Clean));
     // A later report ahead, after the load, still ends it.
     let position = loaded.cursor().seq;
@@ -811,9 +780,7 @@ async fn test_held_cursor_restore_settles_only_once_its_identity_is_confirmed() 
     // the restore, no page settles the verdict, which reads None.
     let w = World::new();
     let mut app = w.join("wallet").await;
-    app.receive(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
-    let backup = app.backup().await.unwrap();
+    let backup = backup_after_flush(&mut app).await;
     let mut restored = App::restore(
         w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
         w.protocol.clone(),
@@ -840,9 +807,7 @@ async fn test_held_cursor_restore_settled_late_still_moves_the_cursor_after_a_st
         let w = World::new();
         let mut app = w.join("wallet").await;
         let me = app.app_id();
-        app.receive(None).await.unwrap();
-        app.flush_cursor().await.unwrap();
-        let backup = app.backup().await.unwrap();
+        let backup = backup_after_flush(&mut app).await;
         drop(app);
         let store = Arc::new(MemoryStore::new());
         let mut restored = App::restore(

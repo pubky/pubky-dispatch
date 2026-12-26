@@ -371,15 +371,18 @@ async fn test_testing_injected_record_conflict_changes_nothing() {
 
 /// A feed read by `app` past everything it has read, with `wait`, as the client sends it.
 fn waiting_read(s: &Setup, app: &App, wait: &str) -> Request {
-    let cursor = app.cursor();
+    waiting_read_after(s, app, app.cursor().seq, wait)
+}
+
+/// A feed read by `app` after `seq`, with `wait`.
+fn waiting_read_after(s: &Setup, app: &App, seq: u64, wait: &str) -> Request {
     Request {
         method: "GET".into(),
         origin: DISPATCH_ORIGIN.into(),
         path_and_query: format!(
-            "/v1/{}/feed?after={}:{}&wait={wait}",
+            "/v1/{}/feed?after={}:{seq}&wait={wait}",
             s.alice.identity().key().id(),
-            cursor.generation,
-            cursor.seq
+            app.cursor().generation
         ),
         headers: vec![Header::new(
             "dispatch-app",
@@ -457,15 +460,7 @@ async fn test_testing_holding_transport_holds_a_waiting_read_until_an_item_comes
     assert!(poll_once(&mut read).is_none());
     assert_eq!(dispatch.held_reads(), 1);
     // An entry for the app comes: the read is woken and answered with it.
-    s.bob
-        .send_to(
-            dispatch,
-            s.shop,
-            "notes.note",
-            json!({ "text": "hello" }),
-            &[me],
-        )
-        .unwrap();
+    note(&s, &[me]);
     assert_eq!(dispatch.held_reads(), 0, "the entry woke the read");
     let answer = poll_once(&mut read).expect("answered");
     assert_eq!((answer.status, items_of(&answer)), (200, 1));
@@ -558,15 +553,7 @@ async fn test_testing_waiting_read_is_not_held_without_cause() {
     let answer = poll_once(&mut read).expect("answered at once");
     assert_eq!((answer.status, items_of(&answer)), (200, 0));
     // With something to show, a waiting read is answered at once.
-    s.bob
-        .send_to(
-            dispatch,
-            s.shop,
-            "notes.note",
-            json!({ "text": "hello" }),
-            &[me],
-        )
-        .unwrap();
+    note(&s, &[me]);
     let mut read = holding.send(waiting_read(&s, &app, "25"));
     let answer = poll_once(&mut read).expect("answered at once");
     assert_eq!((answer.status, items_of(&answer)), (200, 1));
@@ -622,8 +609,7 @@ fn note(s: &Setup, to: &[[u8; 16]]) -> u64 {
 async fn test_testing_entry_goes_once_its_reader_passed_it() {
     let s = Setup::new();
     let mut app = s.join("wallet").await;
-    app.receive_and_look_up(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
+    read_and_pass(&mut app).await;
     let before = app.cursor().seq;
     // Read and not yet passed: the entry waits for its target (Dispatch wire 9.1).
     note(&s, &[app.app_id()]);
@@ -636,8 +622,7 @@ async fn test_testing_entry_goes_once_its_reader_passed_it() {
     s.alice.dispatch().keep_passed_entries();
     let before = app.cursor().seq;
     note(&s, &[app.app_id()]);
-    app.receive_and_look_up(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
+    read_and_pass(&mut app).await;
     assert_eq!(feed_past(&s, &app, before).await.0, ["entry"]);
 }
 
@@ -647,26 +632,18 @@ async fn test_testing_lagging_app_is_marked_and_told_what_it_missed() {
     let dispatch = s.alice.dispatch();
     // Two apps share 4 KiB: more than one unread note of 1 KiB and its overhead passes a
     // share (Dispatch wire 7.4.4).
-    dispatch.set_inbox_quota(4096);
-    let mut wallet = s.join("wallet").await;
-    let mut phone = s.join("phone").await;
-    for app in [&mut wallet, &mut phone] {
-        app.receive_and_look_up(None).await.unwrap();
-        app.flush_cursor().await.unwrap();
-    }
+    let (mut wallet, phone) = two_apps_at_a_small_quota(&s).await;
     let both = [wallet.app_id(), phone.app_id()];
     let start = phone.cursor().seq;
 
     // The wallet reads each note; the phone reads none.
     note(&s, &both);
-    wallet.receive_and_look_up(None).await.unwrap();
-    wallet.flush_cursor().await.unwrap();
+    read_and_pass(&mut wallet).await;
     assert!(!dispatch.app(&phone.app_id()).lagging, "within its share");
     note(&s, &both);
     assert!(dispatch.app(&phone.app_id()).lagging, "past its share");
     assert!(!dispatch.app(&wallet.app_id()).lagging, "the wallet reads");
-    wallet.receive_and_look_up(None).await.unwrap();
-    wallet.flush_cursor().await.unwrap();
+    read_and_pass(&mut wallet).await;
 
     // One `missed` item covers both notes, shown to the phone alone.
     let (types, page) = feed_past(&s, &phone, start).await;
@@ -690,8 +667,7 @@ async fn test_testing_entry_without_a_reader_becomes_unreadable_with_its_entry_i
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     for app in [&mut wallet, &mut phone] {
-        app.receive_and_look_up(None).await.unwrap();
-        app.flush_cursor().await.unwrap();
+        read_and_pass(app).await;
     }
     let start = wallet.cursor().seq;
     // A note for the phone alone, which the phone never reads.
@@ -752,11 +728,27 @@ fn code_of(answer: &Response) -> String {
     body["code"].as_str().unwrap_or_default().to_owned()
 }
 
+fn erase_request(s: &Setup) -> Request {
+    let dispatch = s.alice.dispatch();
+    let mut erase = Request {
+        method: "POST".into(),
+        origin: DISPATCH_ORIGIN.into(),
+        path_and_query: format!("/v1/{}/erase", s.alice.identity().key().id()),
+        headers: Vec::new(),
+        body: pubky_dispatch_core::http::erase_body(
+            Some(dispatch.created()),
+            dispatch.identity_doc().map(|doc| doc.hash()).as_ref(),
+        ),
+        timeout: pubky_dispatch_client::transport::TimeoutClass::Bulk,
+    };
+    sign_signer_request(s, &mut erase);
+    erase
+}
+
 /// A wallet that has read to the end, and its read with `wait`, held by the Dispatch.
 async fn held_read(s: &Setup) -> (App, Request) {
     let mut app = s.join("wallet").await;
-    app.receive_and_look_up(None).await.unwrap();
-    app.flush_cursor().await.unwrap();
+    read_and_pass(&mut app).await;
     let request = waiting_read(s, &app, "25");
     (app, request)
 }
@@ -807,18 +799,7 @@ async fn test_testing_held_read_of_an_erased_account_gets_the_not_hosted_404() {
     let mut read = transport.send(request.clone());
     assert!(poll_once(&mut read).is_none());
     // The signer erases the account while the read is held (Dispatch wire 7.4.16).
-    let mut erase = Request {
-        method: "POST".into(),
-        origin: DISPATCH_ORIGIN.into(),
-        path_and_query: format!("/v1/{}/erase", s.alice.identity().key().id()),
-        headers: Vec::new(),
-        body: pubky_dispatch_core::http::erase_body(
-            Some(dispatch.created()),
-            dispatch.identity_doc().map(|doc| doc.hash()).as_ref(),
-        ),
-        timeout: pubky_dispatch_client::transport::TimeoutClass::Bulk,
-    };
-    sign_signer_request(&s, &mut erase);
+    let erase = erase_request(&s);
     let erased = dispatch.transport().send(erase).await.unwrap();
     assert_eq!(erased.status, 200);
     assert_eq!(dispatch.held_reads(), 0, "the erasure woke the read");
@@ -860,17 +841,6 @@ async fn test_testing_held_read_of_an_erased_account_gets_the_not_hosted_404() {
     assert!(verifies(&dispatch.service_key()), "signed with the one key");
 }
 
-/// A feed read by `app` after `seq`, with `wait`.
-fn waiting_read_after(s: &Setup, app: &App, seq: u64, wait: &str) -> Request {
-    let mut request = waiting_read(s, app, wait);
-    request.path_and_query = format!(
-        "/v1/{}/feed?after={}:{seq}&wait={wait}",
-        s.alice.identity().key().id(),
-        app.cursor().generation
-    );
-    request
-}
-
 /// Two apps of alice that have read to the end, sharing a quota of 4 KiB: a share holds one
 /// unread note of 1 KiB with its overhead, not two.
 async fn two_apps_at_a_small_quota(s: &Setup) -> (App, App) {
@@ -878,8 +848,7 @@ async fn two_apps_at_a_small_quota(s: &Setup) -> (App, App) {
     let mut wallet = s.join("wallet").await;
     let mut phone = s.join("phone").await;
     for app in [&mut wallet, &mut phone] {
-        app.receive_and_look_up(None).await.unwrap();
-        app.flush_cursor().await.unwrap();
+        read_and_pass(app).await;
     }
     (wallet, phone)
 }
@@ -963,18 +932,7 @@ async fn test_testing_waiting_read_of_a_gone_account_or_app_is_answered_at_once(
         (403, "not_current")
     );
     // An account erased before the read: the not-hosted `404` at once.
-    let mut erase = Request {
-        method: "POST".into(),
-        origin: DISPATCH_ORIGIN.into(),
-        path_and_query: format!("/v1/{}/erase", s.alice.identity().key().id()),
-        headers: Vec::new(),
-        body: pubky_dispatch_core::http::erase_body(
-            Some(dispatch.created()),
-            dispatch.identity_doc().map(|doc| doc.hash()).as_ref(),
-        ),
-        timeout: pubky_dispatch_client::transport::TimeoutClass::Bulk,
-    };
-    sign_signer_request(&s, &mut erase);
+    let erase = erase_request(&s);
     assert_eq!(dispatch.transport().send(erase).await.unwrap().status, 200);
     let mut read = transport.send(request);
     let answer = poll_once(&mut read).expect("answered at once");

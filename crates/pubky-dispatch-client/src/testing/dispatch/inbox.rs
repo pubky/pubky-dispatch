@@ -637,6 +637,8 @@ fn identity_needed(version: Option<u64>) -> Answer {
 
 #[cfg(test)]
 mod tests {
+    use pubky_dispatch_core::records::{IdentityBody, IdentityPolicy, Inbox};
+
     use super::*;
 
     /// A request of `method` to `path` from another identity's app carrying `cert`.
@@ -684,6 +686,28 @@ mod tests {
         (dispatch, cert)
     }
 
+    fn stranger_sender(cert: &AppCert) -> Sender {
+        Sender {
+            identity: cert.identity(),
+            app: Some(cert.app_id()),
+            code: None,
+        }
+    }
+
+    fn enable_connect(inner: &mut Inner) {
+        let own = pubky_dispatch_core::keys::IdentityKey::from_secret([1; 32]);
+        let mut policy = IdentityPolicy::default();
+        policy.connect_requests.enabled = true;
+        let key = inner.service.verifying_key().to_bytes();
+        let body = IdentityBody::first(
+            own.public(),
+            [0; 16],
+            Inbox::new(crate::testing::DISPATCH_ORIGIN, key),
+            policy,
+        );
+        inner.doc = Some(IdentityDoc::sign(&own, body).unwrap());
+    }
+
     #[test]
     fn test_scripted_other_identity_reads_only_own_apps_make_are_refused() {
         // `403 permission_missing` at the reads only own apps make, as at the service
@@ -691,11 +715,7 @@ mod tests {
         // `403 not_admitted` (Dispatch wire 6.4 step 1, 7.4.4, 7.6).
         let (dispatch, cert) = dispatch_and_stranger();
         let mut inner = dispatch.lock();
-        let sender = Sender {
-            identity: cert.identity(),
-            app: Some(cert.app_id()),
-            code: None,
-        };
+        let sender = stranger_sender(&cert);
         let key = b64(&[3; 32]);
         let calls = [
             ("GET", "feed".to_owned(), "permission_missing"),
@@ -728,11 +748,7 @@ mod tests {
         // at the service (`crates/pubky-dispatch/src/service/rules.rs`, `other_app_refusal`).
         let (dispatch, cert) = dispatch_and_stranger();
         let mut inner = dispatch.lock();
-        let sender = Sender {
-            identity: cert.identity(),
-            app: Some(cert.app_id()),
-            code: None,
-        };
+        let sender = stranger_sender(&cert);
         let app = zbase32_encode(&cert.app_id());
         let calls = [
             ("GET", format!("apps/{app}/keys")),
@@ -764,11 +780,7 @@ mod tests {
         // not_admitted`.
         let (dispatch, cert) = dispatch_and_stranger();
         let mut inner = dispatch.lock();
-        let sender = Sender {
-            identity: cert.identity(),
-            app: Some(cert.app_id()),
-            code: None,
-        };
+        let sender = stranger_sender(&cert);
         for rest in [
             "inbox?apps_version=0&apps_version=0",
             "inbox?apps_version=%zz",
@@ -794,11 +806,7 @@ mod tests {
         let (dispatch, cert) = dispatch_and_stranger();
         let mut inner = dispatch.lock();
         inner.open_admission = true;
-        let sender = Sender {
-            identity: cert.identity(),
-            app: Some(cert.app_id()),
-            code: None,
-        };
+        let sender = stranger_sender(&cert);
         let rest = "inbox?apps_version=0";
         let request = foreign("POST", &format!("/{rest}"), &cert);
         let (status, body) = inner.route_foreign(&request, &sender, rest).unwrap();
@@ -813,30 +821,9 @@ mod tests {
         // An app of another identity at a call only own apps or the signer make gets
         // `403 permission_missing`, as at the service; at a batch, `403 not_admitted`
         // (Dispatch wire 6.4 step 1, 7.6).
-        let identity = pubky_dispatch_core::keys::IdentityKey::from_secret([1; 32]);
-        let dispatch = ScriptedDispatch::new(
-            &identity,
-            [2; 32],
-            std::sync::Arc::new(crate::clock::TestClock::new(1_000)),
-        );
+        let (dispatch, cert) = dispatch_and_stranger();
         let mut inner = dispatch.lock();
-        let other = pubky_dispatch_core::keys::IdentityKey::from_secret([7; 32]);
-        let keys = pubky_dispatch_core::keys::AppKeys::from_secrets([8; 32], [9; 32]);
-        let body = pubky_dispatch_core::records::AppCertBody::new(
-            other.public(),
-            keys.signing_public(),
-            keys.bundle_public(),
-            vec!["notes".into()],
-            &[],
-            0,
-            86_400_000,
-        );
-        let cert = AppCert::issue(&other, body).unwrap();
-        let sender = Sender {
-            identity: other.public(),
-            app: Some(cert.app_id()),
-            code: None,
-        };
+        let sender = stranger_sender(&cert);
         for (method, rest, code) in [
             ("POST", "recovery/upload", "permission_missing"),
             ("GET", "feed", "permission_missing"),
@@ -861,33 +848,9 @@ mod tests {
         // otherwise admit gets `503 staged` at `PUT /peers`, the inbox and the directory,
         // and `403 not_admitted` once it ends, `POST /connect` included, whatever the policy
         // (Dispatch spec 12.6 step 2; wire 7.4.3, 7.4.5, 7.4.7, 7.4.10).
-        let identity = pubky_dispatch_core::keys::IdentityKey::from_secret([1; 32]);
-        let dispatch = ScriptedDispatch::new(
-            &identity,
-            [2; 32],
-            std::sync::Arc::new(crate::clock::TestClock::new(1_000)),
-        );
+        let (dispatch, cert) = dispatch_and_stranger();
         let mut inner = dispatch.lock();
-        let other = pubky_dispatch_core::keys::IdentityKey::from_secret([7; 32]);
-        let keys = pubky_dispatch_core::keys::AppKeys::from_secrets([8; 32], [9; 32]);
-        let cert = AppCert::issue(
-            &other,
-            pubky_dispatch_core::records::AppCertBody::new(
-                other.public(),
-                keys.signing_public(),
-                keys.bundle_public(),
-                vec!["notes".into()],
-                &[],
-                0,
-                86_400_000,
-            ),
-        )
-        .unwrap();
-        let sender = Sender {
-            identity: other.public(),
-            app: Some(cert.app_id()),
-            code: None,
-        };
+        let sender = stranger_sender(&cert);
         let calls = [
             ("PUT", "/peers", "peers"),
             ("POST", "/inbox?apps_version=0", "inbox?apps_version=0"),
@@ -914,22 +877,10 @@ mod tests {
         // certificate, Dispatch wire 7.2): a held copy that doesn't list the app, or lists it
         // with another certificate, is `409 identity_needed` naming the held version; a
         // closed renewal `403 not_current`; the scripted Dispatch answers alike.
-        use pubky_dispatch_core::records::{
-            IdentityBody, IdentityPolicy, Inbox, ListedApp, RenewedCert,
-        };
+        use pubky_dispatch_core::records::{ListedApp, RenewedCert};
         let (dispatch, cert) = dispatch_and_stranger();
         let mut inner = dispatch.lock();
-        let own = pubky_dispatch_core::keys::IdentityKey::from_secret([1; 32]);
-        let mut policy = IdentityPolicy::default();
-        policy.connect_requests.enabled = true;
-        let key = inner.service.verifying_key().to_bytes();
-        let body = IdentityBody::first(
-            own.public(),
-            [0; 16],
-            Inbox::new(crate::testing::DISPATCH_ORIGIN, key),
-            policy,
-        );
-        inner.doc = Some(IdentityDoc::sign(&own, body).unwrap());
+        enable_connect(&mut inner);
         let other = pubky_dispatch_core::keys::IdentityKey::from_secret([7; 32]);
         let copy = |edit: &dyn Fn(&mut IdentityBody)| {
             let mut body = IdentityBody::first(
@@ -945,11 +896,7 @@ mod tests {
             app_id: cert.app_id(),
             cert: [9; 32],
         };
-        let sender = Sender {
-            identity: other.public(),
-            app: Some(cert.app_id()),
-            code: None,
-        };
+        let sender = stranger_sender(&cert);
         let request = foreign("POST", "/connect", &cert);
         let cases = [
             (
@@ -1006,20 +953,9 @@ mod tests {
         // `PUT /peers` counts at the scripted Dispatch as at the service: a stranger's copy,
         // acknowledged at a serving account, moves the count and the mark; a restore that
         // loses it is behind, though the head is the mark's (Dispatch wire 7.3, "The state").
-        use pubky_dispatch_core::records::{IdentityBody, IdentityPolicy, Inbox};
         let (dispatch, cert) = dispatch_and_stranger();
         let mut inner = dispatch.lock();
-        let own = pubky_dispatch_core::keys::IdentityKey::from_secret([1; 32]);
-        let mut policy = IdentityPolicy::default();
-        policy.connect_requests.enabled = true;
-        let key = inner.service.verifying_key().to_bytes();
-        let body = IdentityBody::first(
-            own.public(),
-            [0; 16],
-            Inbox::new(crate::testing::DISPATCH_ORIGIN, key),
-            policy,
-        );
-        inner.doc = Some(IdentityDoc::sign(&own, body).unwrap());
+        enable_connect(&mut inner);
         assert_eq!(inner.judge(), super::super::marks::Verdict::Healthy);
         let (seq, count) = (inner.seq, inner.state_version);
         let other = pubky_dispatch_core::keys::IdentityKey::from_secret([7; 32]);
@@ -1033,11 +969,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let sender = Sender {
-            identity: other.public(),
-            app: Some(cert.app_id()),
-            code: None,
-        };
+        let sender = stranger_sender(&cert);
         let mut request = foreign("PUT", "/peers", &cert);
         request.body = serde_json::to_vec(copy.signed()).unwrap();
         let (status, _) = inner.route_foreign(&request, &sender, "peers").unwrap();
@@ -1130,7 +1062,6 @@ mod tests {
     fn test_scripted_connect_cap_is_the_wires_at_most() {
         // A policy's `max_pending` above `max_connect_pending` is capped at it, as at the
         // service; one below it applies.
-        use pubky_dispatch_core::records::{IdentityBody, IdentityPolicy, Inbox};
         let (dispatch, _) = dispatch_and_stranger();
         let mut inner = dispatch.lock();
         let own = pubky_dispatch_core::keys::IdentityKey::from_secret([1; 32]);
