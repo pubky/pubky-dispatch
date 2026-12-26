@@ -46,7 +46,7 @@ use pubky_dispatch_core::records::IdentityDoc;
 use super::directory::{Address, DirectoryRead, HandedOver};
 use super::identity;
 use super::peer::{IdentityRead, PeerAnswer, StepAsk, WorkKind};
-use super::send::{OutboxItem, Place, Trying, diagnostic, is_local};
+use super::send::{Place, Trying, diagnostic, is_local};
 use super::state::SourceReads;
 use super::turns::{Ended, Mark, OutSince, TURN_MS, Turn, Waiting};
 use super::{App, AppError, Refusal, ServiceTimeSample};
@@ -219,7 +219,7 @@ pub(super) struct Lane {
 #[derive(Default)]
 pub(super) struct Lanes {
     due: BTreeMap<[u8; 32], Due>,
-    /// What waits because the counterparty's Dispatch asked for it.
+    /// The counterparties whose messages wait, as their Dispatch asked for it.
     limited: BTreeMap<[u8; 32], Limited>,
     /// The number of the last work that came to wait for its turn.
     came: u64,
@@ -234,17 +234,13 @@ pub(super) struct Lanes {
     pub(super) own_silent: Option<String>,
 }
 
-/// The wait a counterparty's Dispatch asked for when it refused a message
-/// ([`AppError::asked_wait`]).
+/// The wait a counterparty's Dispatch asked for with a refusal ([`AppError::asked_wait`]). It ends
+/// at the start of a flush or a read alone ([`Lanes::end_waits`]), whatever the clock says
+/// meanwhile, so no message goes before those that waited.
 struct Limited {
     wait: Range<u64>,
-    /// The Dispatch that asked for it: another one may take them.
+    /// The Dispatch that asked for it: another one may take the messages.
     at: Address,
-    /// Those without `notify` wait too, as one of them was refused. Otherwise it may be the lower
-    /// limit of those with it (Dispatch wire 9.4).
-    all: bool,
-    /// The messages that wait.
-    messages: BTreeSet<Place>,
 }
 
 /// The number of a read ([`super::peer::ReadBegan::number`]) and the hash of the copy it brought,
@@ -375,22 +371,16 @@ impl Lanes {
         }
     }
 
-    /// The messages whose wait is over at `now` are to be sent.
-    pub(super) fn waited(&mut self, now: u64) {
-        for (to, limited) in std::mem::take(&mut self.limited) {
-            if limited.wait.contains(&now) {
-                self.limited.insert(to, limited);
-                continue;
-            }
-            self.asked_to_send();
-            for place in limited.messages {
-                self.message_due(to, place, false);
-            }
-        }
+    /// End the waits that are over at `now`. Returns whose.
+    pub(super) fn end_waits(&mut self, now: u64) -> BTreeSet<[u8; 32]> {
+        let mut over = BTreeSet::new();
+        self.limited
+            .retain(|to, limited| limited.wait.contains(&now) || !over.insert(*to));
+        over
     }
 
-    /// Whether messages that wait now are to be sent at `later`.
-    pub(super) fn waits_until(&self, later: u64) -> bool {
+    /// Whether a wait is over at `later`.
+    pub(super) fn wait_ends_by(&self, later: u64) -> bool {
         let mut limited = self.limited.values();
         limited.any(|limited| !limited.wait.contains(&later))
     }
@@ -614,6 +604,7 @@ impl App {
             }
         }
         loop {
+            self.put_off_limited(&lane.to).await?;
             let next = || self.lanes.next_message(&lane.to).map(Trying::of);
             let Some(mut trying) = lane.trying.take().or_else(next) else {
                 break;
@@ -640,43 +631,17 @@ impl App {
         self.hand_over_owed(lane).await
     }
 
-    /// The Dispatch at `at` refused `item`: if it asked the app to wait, `item` waits, and so does
-    /// what counts against the same limit ([`App::is_limited`]).
-    pub(super) fn note_limited(&mut self, item: &OutboxItem, at: &Address, error: &AppError) {
-        let now = self.now();
-        let Some(wait) = error.asked_wait(now) else {
-            return;
-        };
-        let (mut all, mut messages) = (!item.notify, BTreeSet::from([item.place()]));
-        if let Some(before) = self.lanes.limited.remove(&item.to) {
-            all |= before.all && before.wait.contains(&now);
-            messages.extend(before.messages);
+    /// While `to`'s Dispatch has the messages to it wait, only what a call sends at once is still
+    /// to be sent there. The rest waits in the outbox.
+    async fn put_off_limited(&mut self, to: &[u8; 32]) -> Result<(), AppError> {
+        if let Some(limited) = self.lanes.limited.get(to)
+            && self.is_at(to, &limited.at).await?
+            && let Some(due) = self.lanes.due.get_mut(to)
+        {
+            due.messages.clear();
+            due.now.retain(|(_, at_once)| *at_once);
         }
-        let limited = Limited {
-            wait,
-            at: at.clone(),
-            all,
-            messages,
-        };
-        self.lanes.limited.insert(item.to, limited);
-    }
-
-    /// Whether `item` isn't tried now, as its recipient's Dispatch asked the app to wait. It goes
-    /// by itself after that ([`Lanes::waited`]). What a call sends at once is tried once.
-    pub(super) async fn is_limited(&mut self, item: &OutboxItem) -> Result<bool, AppError> {
-        let now = self.now();
-        let at_once = |due: &Due| due.now.contains(&(item.msg_id.clone(), true));
-        let Some(limited) = self.lanes.limited.get(&item.to) else {
-            return Ok(false);
-        };
-        let waits = limited.wait.contains(&now)
-            && (limited.all || item.notify)
-            && !self.lanes.due.get(&item.to).is_some_and(at_once)
-            && self.is_at(&item.to, &limited.at).await?;
-        if waits && let Some(limited) = self.lanes.limited.get_mut(&item.to) {
-            limited.messages.insert(item.place());
-        }
-        Ok(waits)
+        Ok(())
     }
 
     /// Whether the app looked at its own entry, as it does before the first write after a load
@@ -730,7 +695,19 @@ impl App {
                 }
                 self.take_identity(answer).await
             }
-            LaneAnswer::Called(called) => self.take_called(lane, *called).await,
+            LaneAnswer::Called(called) => {
+                let at = called.at.clone();
+                let taken = self.take_called(lane, *called).await;
+                // Noted whatever became of the message meanwhile.
+                let wait = match (&taken, &lane.appended) {
+                    (Err(error), _) | (_, Some(Err(error))) => error.asked_wait(self.now()),
+                    _ => None,
+                };
+                if let Some(wait) = wait {
+                    self.lanes.limited.insert(lane.to, Limited { wait, at });
+                }
+                taken
+            }
         };
         match taken {
             Ok(()) => Ok(None),

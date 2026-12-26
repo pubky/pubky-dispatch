@@ -1,5 +1,5 @@
-//! What waits after a counterparty's Dispatch refused a message for a rate and named a time to
-//! wait (Dispatch wire 7.6, 9.4).
+//! The messages to a recipient whose Dispatch answered `429 rate_limited` with a time to wait
+//! (Dispatch spec 11, wire 7.6).
 
 use super::*;
 use crate::app::Woken;
@@ -7,9 +7,12 @@ use crate::testing::rate_limited;
 
 /// A joined app and a contact it has written to, whose Dispatch takes `limit` messages with
 /// `notify` a minute, from a new minute on.
-async fn limited_contact(limit: u64) -> (Setup, App, Arc<MemoryStore>, Contact) {
+async fn limited_contact(limit: u64) -> (Setup, App, Arc<FaultStore>, Contact) {
     let s = Setup::new(false);
-    let store = Arc::new(MemoryStore::new());
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
     let mut app = s.join_on("wallet", Arc::clone(&store) as _).await;
     let contact = Contact::new(&s, "carol");
     app.send(note_to(contact.pubky, "first")).await.unwrap();
@@ -94,49 +97,79 @@ async fn test_limited_messages_go_by_themselves() {
     assert!(refused(&contact) <= 3, "{}", refused(&contact));
 }
 
-/// A message without `notify` counts against a higher limit, so it goes meanwhile. Once one of
-/// those is refused too, all wait, until the next refusal is one with `notify` again.
+/// The wait ends with the first flush or read after it, and not while messages are being sent: so
+/// a new message doesn't go before those that waited. One without `notify` waits with the others.
 #[tokio::test]
-async fn test_limited_messages_without_notify_go_until_one_is_refused() {
+async fn test_limited_wait_that_passes_during_a_flush_keeps_the_order() {
     let (s, mut app, _, contact) = limited_contact(1).await;
-    let mut taken = contact.dispatch.received();
-    let ids = send_apart(&s, &mut app, contact.pubky, 3).await;
+    let mut ids = contact.dispatch.received();
+    ids.extend(send_apart(&s, &mut app, contact.pubky, 2).await);
     drive(&mut app).await;
-    let quiet = |text| {
-        s.w.clock.advance_ms(1);
-        let mut note = note_to(contact.pubky, text);
-        note.notify = false;
-        note
-    };
-    let goes = app.queue(quiet("goes")).await.unwrap();
+    assert_eq!(contact.dispatch.received(), ids[..2]);
+    s.w.clock.advance_ms(59_999);
     app.flush_outbox_apart().await.unwrap();
+    s.w.clock.advance_ms(1_000);
+    let mut quiet = note_to(contact.pubky, "quiet");
+    quiet.notify = false;
+    ids.push(app.queue(quiet).await.unwrap());
+    app.flush_message_apart(&ids[3]).await.unwrap();
     drive(&mut app).await;
-    taken.extend([ids[0].clone(), goes]);
-    assert_eq!(contact.dispatch.received(), taken);
-    assert_eq!(refused(&contact), 1);
+    assert_eq!(contact.dispatch.received(), ids[..2]);
+    app.receive(None).await.unwrap();
+    drive(&mut app).await;
+    assert_eq!(contact.dispatch.received(), ids);
+}
 
-    let refusal = ("inbox".to_owned(), rate_limited(30));
-    contact.dispatch.lock().faults.push_back(refusal);
-    let is_refused = app.queue(quiet("is refused")).await.unwrap();
-    let waits = app.queue(quiet("waits")).await.unwrap();
-    // One with `notify` that the user sends says nothing about the others.
-    let of_the_user = app.queue(note_to(contact.pubky, "now")).await.unwrap();
-    for sends in [false, true, false] {
-        if sends {
-            app.flush_message(&of_the_user).await.unwrap();
-        }
+/// The refusal of a message taken back while it was out holds for the others all the same.
+#[tokio::test]
+async fn test_limited_wait_outlasts_its_message() {
+    let (s, mut app, _, contact) = limited_contact(0).await;
+    let ids = send_apart(&s, &mut app, contact.pubky, 3).await;
+    let (work, ask) = lane_after(&mut app, &contact.pubky, 0).await;
+    app.withdraw_message("sample", &ids[0]).await.unwrap();
+    finish(&mut app, &work, ask).await;
+    assert_eq!(refused(&contact), 1);
+    assert!(app.work_due().is_empty());
+}
+
+/// The wait counts whichever request of a message the contact's Dispatch refused.
+#[tokio::test]
+async fn test_limited_wait_counts_for_each_request() {
+    for route in ["peers", "directory"] {
+        let s = Setup::new(false);
+        let mut app = s.join("wallet").await;
+        let contact = Contact::new(&s, "carol");
+        let refusal = (route.to_owned(), rate_limited(60));
+        contact.dispatch.lock().faults.push_back(refusal);
+        let ids = send_apart(&s, &mut app, contact.pubky, 2).await;
+        drive(&mut app).await;
         app.flush_outbox_apart().await.unwrap();
         drive(&mut app).await;
+        assert!(contact.dispatch.received().is_empty(), "{route}");
+        s.w.clock.advance_ms(60_000);
+        app.receive(None).await.unwrap();
+        drive(&mut app).await;
+        assert_eq!(contact.dispatch.received(), ids, "{route}");
     }
-    assert_eq!(contact.dispatch.received(), taken);
-    assert_eq!(refused(&contact), 3);
+}
 
-    s.w.clock.advance_ms(60_000);
-    app.flush_outbox_apart().await.unwrap();
-    drive(&mut app).await;
-    taken.extend([ids[1].clone(), is_refused, waits]);
-    assert_eq!(contact.dispatch.received(), taken);
-    assert_eq!(refused(&contact), 4);
+/// A flush while a contact waits looks at the contact once, however many messages wait.
+#[tokio::test]
+async fn test_limited_messages_are_not_read_one_by_one() {
+    let mut reads = Vec::new();
+    for waiting in [2, 100] {
+        let (s, mut app, store, contact) = limited_contact(0).await;
+        send_apart(&s, &mut app, contact.pubky, waiting).await;
+        drive(&mut app).await;
+        app.flush_outbox_apart().await.unwrap();
+        assert_eq!(app.messages_to_send().len(), waiting);
+        let before = store.gets();
+        drive(&mut app).await;
+        assert!(app.messages_to_send().is_empty());
+        reads.push(store.gets() - before);
+        assert_eq!(refused(&contact), 1);
+    }
+    assert_eq!(reads[0], reads[1]);
 }
 
 /// What the user sends is tried once meanwhile. The others go on waiting, and then go by
@@ -156,49 +189,48 @@ async fn test_limited_message_of_the_user_is_tried_once() {
 }
 
 /// The wait is for the Dispatch that asked for it: a contact that moved gets its messages at the
-/// new one at once.
+/// new one at once, until that one asks for a wait too.
 #[tokio::test]
 async fn test_limited_messages_go_to_another_dispatch() {
     let (s, mut app, _, contact) = limited_contact(1).await;
-    let ids = send_apart(&s, &mut app, contact.pubky, 3).await;
+    let ids = send_apart(&s, &mut app, contact.pubky, 5).await;
     drive(&mut app).await;
     let new = Contact::at(&s, "carol", "https://new.example");
+    new.dispatch.lock().notify_per_min = Some(2);
     s.w.clock.advance_ms(1_000);
     app.know(&new.pubky).await;
-    app.flush_outbox_apart().await.unwrap();
-    drive(&mut app).await;
-    assert_eq!(new.dispatch.received(), ids[1..]);
+    for _ in 0..3 {
+        app.flush_outbox_apart().await.unwrap();
+        drive(&mut app).await;
+    }
+    assert_eq!(new.dispatch.received(), ids[1..3]);
+    assert_eq!((refused(&contact), refused(&new)), (1, 1));
 }
 
-/// The app's own Dispatch limits what goes to the user's other apps the same way. That it gave no
-/// answer once meanwhile doesn't stop them after the wait.
+/// The read that ends a wait begins as a flush does: what the own Dispatch left unanswered
+/// meanwhile, here for somebody else, is asked again. Else a message that owes its reply grant
+/// would stay.
 #[tokio::test]
-async fn test_limited_messages_to_the_own_apps_wait() {
+async fn test_limited_messages_ask_the_own_dispatch_again() {
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
-    let _phone = s.join("phone").await;
-    s.w.dispatch.fail_next(Fault::Error {
-        path: "inbox".into(),
-        code: ErrorCode::RateLimited,
-        current: json!(null),
-    });
-    let ids = send_apart(&s, &mut app, s.w.alice.public(), 2).await;
+    let contact = Contact::new(&s, "carol");
+    let refusal = ("directory".to_owned(), rate_limited(60));
+    contact.dispatch.lock().faults.push_back(refusal);
+    let mut first = note_to(contact.pubky, "it adds no reply grant");
+    first.kind = "sample.resend".into();
+    let first = app.queue(first).await.unwrap();
+    app.flush_message_apart(&first).await.unwrap();
     drive(&mut app).await;
-    app.flush_outbox_apart().await.unwrap();
+    let ids = send_apart(&s, &mut app, contact.pubky, 1).await;
     drive(&mut app).await;
-    assert_eq!(tries(&app, &ids).await, [1, 0]);
-
-    // The reply grant of a first message.
+    assert_eq!(grants_to(&s, &contact.pubky), 0);
     let (path, after) = ("/ops".to_owned(), 0);
     s.w.dispatch.fail_next(Fault::Unreachable { path, after });
     let (_, sent) = app.send(note_to_bob(&s, "hello")).await.unwrap();
     assert!(matches!(sent, Delivery::Queued { .. }), "{sent:?}");
-    s.w.clock
-        .advance_ms(crate::testing::SCRIPTED_RETRY_AFTER_S * 1000);
+    s.w.clock.advance_ms(60_000);
     app.receive(None).await.unwrap();
     drive(&mut app).await;
-    for id in &ids {
-        let went = app.delivery(id).await.unwrap();
-        assert!(matches!(went, Some(Delivery::Accepted { .. })), "{went:?}");
-    }
+    assert_eq!(contact.dispatch.received(), ids);
 }

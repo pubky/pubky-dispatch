@@ -34,7 +34,8 @@
 //!    `identity.json` names no more counts as no answer. `409 stale_key` has the records
 //!    checked and the same signed plaintext sealed again; `409 identity_needed` has the own
 //!    `identity.json` delivered and the append retried; `410 moved` has the counterparty's
-//!    `identity.json` read again; `429` and `503` wait for the next flush.
+//!    `identity.json` read again; `503` waits for the next flush, and so does a `429`, or for the
+//!    time it names, with all the messages to the recipient.
 //!
 //! The acceptance is committed as soon as the append is answered, before anything else is done
 //! with the answer, so a crash never sends the same bytes again: in that commit the message
@@ -2949,8 +2950,9 @@ impl App {
     }
 
     /// Queue a message sent in the last 30 days to be sent again, without a try: the next
-    /// [`App::flush_outbox`] or [`App::flush_message`] makes it, by the rules of
-    /// [`App::resend`]. A message still waiting for its first acceptance stays as it is.
+    /// [`App::flush_outbox`] or [`App::flush_message`] makes it, or the read that ends a wait
+    /// the recipient's Dispatch asked for, by the rules of [`App::resend`]. A message still waiting
+    /// for its first acceptance stays as it is.
     ///
     /// # Errors
     ///
@@ -3202,7 +3204,9 @@ impl App {
     /// A message whose try failed stays queued for the host's next flush, on the triggers of
     /// Dispatch spec 11: on start, on returning to the foreground, when the network comes back,
     /// or on a timer of the host's own. A send or a read doesn't flush what is queued for
-    /// others.
+    /// others. After `429 rate_limited` the messages to that counterparty wait for the `retry_after`
+    /// of the answer: until the first flush or [`App::receive`] after that time none is tried but
+    /// those a call sends at once. That read notes all the outbox owes the counterparty.
     ///
     /// # Errors
     ///
@@ -3257,6 +3261,7 @@ impl App {
         }
         items.sort_by_cached_key(OutboxItem::place);
         self.note_owed_identities().await?;
+        self.lanes.end_waits(self.now());
         let cutoff = self.now().saturating_sub(SENT_RETENTION_MS);
         let mut msg_ids = Vec::new();
         for item in items {
@@ -3268,17 +3273,39 @@ impl App {
                     self.commit(tx).await?;
                     continue;
                 }
-                Some(_) => {}
-                None if self.rests(&item) => {}
-                None => self
-                    .lanes
-                    .message_due(item.to, item.place(), item.unreached),
+                _ => self.note_owed(&item),
             }
             msg_ids.push(item.msg_id);
         }
         self.prune_sent().await?;
         self.prune_kept_ends().await?;
         Ok(msg_ids)
+    }
+
+    /// At a read, for each recipient whose wait is over: note that everything the outbox owes them
+    /// is to be sent, as a flush does.
+    pub(super) async fn note_waited(&mut self) -> Result<(), AppError> {
+        let now = self.now();
+        if !self.lanes.wait_ends_by(now) {
+            return Ok(());
+        }
+        let items = self.reader().scan::<OutboxItem>(OUT_PREFIX).await?;
+        let over = self.lanes.end_waits(now);
+        self.lanes.asked_to_send();
+        for (_, item) in items {
+            if over.contains(&item.to) {
+                self.note_owed(&item);
+            }
+        }
+        Ok(())
+    }
+
+    /// Note that `item` is to be sent, unless it was refused for good or rests.
+    fn note_owed(&mut self, item: &OutboxItem) {
+        if item.delivery_pending() && !self.rests(item) {
+            self.lanes
+                .message_due(item.to, item.place(), item.unreached);
+        }
     }
 
     /// What became of `msg_ids`, which the outbox held when the app had told its first `told`
