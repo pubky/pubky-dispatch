@@ -90,11 +90,6 @@ impl ListInput {
         Ok(ids(&self.deny)?.to_vec())
     }
 
-    /// Whether the kept list holds `pubky`.
-    fn keeps(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
-        Ok(ids(&self.kept)?.binary_search(pubky).is_ok())
-    }
-
     pub(super) fn upload(
         &self,
         manage: bool,
@@ -603,17 +598,20 @@ impl App {
         // Only the entries of pages not yet accepted: one already accepted is at the new
         // service, and leaving it out frees nothing.
         let unsent: BTreeSet<[u8; 32]> = input
-            .upload(cursor.kept)?
+            .upload(false)?
             .deny
             .into_iter()
             .skip(cursor.deny_sent)
             .collect();
+        // The stored input is checked and sorted by key. Only the deny pages need wire order.
+        let (kept, _) = input.kept.as_chunks::<32>();
         let mut entries = Vec::new();
-        for pubky in input.denied()? {
+        for pubky in input.deny_ids() {
             if left.deny.contains(&pubky) || !unsent.contains(&pubky) {
                 continue;
             }
-            let also_kept = keeps && !left.kept.contains(&pubky) && input.keeps(&pubky)?;
+            let also_kept =
+                keeps && !left.kept.contains(&pubky) && kept.binary_search(&pubky).is_ok();
             entries.push(RecoveryDenyEntry { pubky, also_kept });
         }
         Ok(entries)
