@@ -1143,7 +1143,7 @@ The files of a history at the Homeserver and the value of its history record (sp
 | `page` | `page/<name>` | a list of history files |
 | `root` | `root/<name>` | the list of pages |
 
-- **Name:** `hash()` of the exact bytes stored (1.5), as `b64(32)`. A reader hashes what it read and refuses other bytes.
+- **Name:** `hash()` of the exact bytes stored (1.5), as `b64(32)`. A reader hashes what it read and refuses other bytes. A listing with a name of another form is no answer, and doesn't count as empty: that name may stand for a file of the history.
 - **Stored bytes:** the JSON of a Sealed value (6.2), without unknown members: a reader refuses a file with one. `scope` is the read scope of the history record's policy, sealed at the writer's current data epoch. In the AAD the place of the record key is taken by `derive("pubky-dispatch/v1/history-file", K, kind)`, `K` being the history record's key (32 raw bytes) and `kind` the ASCII bytes of the kind. So a file opens only as its own kind, in its own history, of its own identity. The padding and limits are those of a record's value. An empty plaintext is refused.
 - **Reading:** at most 350,571 bytes: 349,547 characters for the largest `ct` in base64url and 1,024 for the rest. A longer file is refused unread.
 - Files aren't sealed again when the data epoch changes. An approval gives an app the keys of every epoch so far (spec 3.5).
