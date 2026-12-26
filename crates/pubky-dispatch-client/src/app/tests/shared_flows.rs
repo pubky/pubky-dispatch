@@ -20058,6 +20058,46 @@ fn lose_to_another_service(s: &Setup) -> Arc<crate::testing::ScriptedDispatch> {
     next
 }
 
+/// A loss that has ended owes the listing of every collection: the next read makes it, once,
+/// whether a read or the host's call ran the steps (Dispatch spec 12.6 step 4, 8.3).
+#[tokio::test]
+async fn test_provider_loss_lists_the_collections_again_once() {
+    for by_call in [false, true] {
+        let s = Setup::new();
+        let other = Collection::new("sample.other", Policy::new("sample-a", &["sample-a"]));
+        let collections = vec![items(), other];
+        *s.protocol.collections.lock().unwrap() = Some(collections.clone());
+        let mut app = s.join("wallet").await;
+        app.put_record(&s.target("kept"), &value(&["a"]), vec![])
+            .await
+            .unwrap();
+        app.receive(None).await.unwrap();
+
+        let next = lose_to_another_service(&s);
+        app.refresh_identity().await.unwrap();
+        if by_call {
+            app.follow_provider().await.unwrap();
+        } else {
+            app.receive(None).await.unwrap();
+        }
+        assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
+        assert!(app.listing_owed().await.unwrap(), "by_call {by_call}");
+
+        let report = app.receive(None).await.unwrap();
+        assert!(!app.listing_owed().await.unwrap(), "by_call {by_call}");
+        for collection in &collections {
+            let current = app.current_collection(collection, &report).await.unwrap();
+            assert!(current.is_some(), "by_call {by_call}: {collection:?}");
+        }
+        let listed = next.lock().shared.listings;
+        assert!(listed > 0);
+        for _ in 0..2 {
+            app.receive(None).await.unwrap();
+        }
+        assert_eq!(next.lock().shared.listings, listed, "by_call {by_call}");
+    }
+}
+
 #[tokio::test]
 async fn test_record_put_back_provider_loss_ends_the_hold() {
     let s = Setup::new();

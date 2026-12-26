@@ -766,6 +766,7 @@ impl App {
         evidence: &mut Option<evidence::Pages>,
     ) -> Result<(), AppError> {
         let mut list_step = lists::ListStep::Nothing;
+        let mut recovered = false;
         match loss.step {
             RecoveryStep::Register => {
                 match Box::pin(self.read_before_registering(&mut loss.batch)).await? {
@@ -885,6 +886,7 @@ impl App {
             RecoveryStep::ReplyPeers => {
                 self.loss_reply_peers(loss).await?;
                 loss.step = RecoveryStep::Done;
+                recovered = true;
                 self.events.push(AppEvent::ProviderRecovered {
                     generation: loss.generation,
                 });
@@ -926,6 +928,16 @@ impl App {
             lists::ListStep::Nothing => {}
         }
         tx.put(keys::LOSS, &*loss)?;
+        if recovered {
+            // What was listed before the loss is of the lost generation: every protocol is
+            // owed the listing again, in the commit that ends the steps (Dispatch spec 12.6
+            // step 4, 8.3).
+            let mut due = super::records::list_due_in(&self.reader(), &tx).await?;
+            for name in self.protocols.names() {
+                due.owe(name, None);
+            }
+            super::records::put_list_due(&mut tx, &due)?;
+        }
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
         }
