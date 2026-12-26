@@ -21,8 +21,9 @@ pub(in crate::app) enum ReplyObservation {
 
 pub(in crate::app) const REPLIES: &str = "lc/r/";
 
-/// The value of a kept row a restore brought back that nothing has verified since; a
-/// verified kept row is empty. A reply row says the same with [`RESTORED_REPLY`] in its tag.
+/// The value of a kept row a restore brought back that nothing has verified since, or that
+/// an own write an import showed applied wrote at no position the app can order
+/// (`App::apply_list_change`); a verified kept row is empty. A reply row says the same with [`RESTORED_REPLY`] in its tag.
 /// Such a row is the backup's view, which the service may no longer hold. It shows in the
 /// app's copy, but doesn't admit, doesn't count as a held reply grant, and a cooperative
 /// move doesn't keep the peer again from it; a send writes its reply grant again, a repeat

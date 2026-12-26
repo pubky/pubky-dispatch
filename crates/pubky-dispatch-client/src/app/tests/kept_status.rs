@@ -895,14 +895,12 @@ async fn test_imported_kept_peer_waits_for_a_newer_read_before_the_sibling_is_se
     };
     assert_eq!(position.generation, 2);
     app.refresh_identity().await.unwrap();
-    assert!(matches!(
-        app.receive(None).await,
-        Err(AppError::Refused(crate::app::Refusal::NotNow(_)))
-    ));
-    assert!(app.cursor().seq < position.seq);
+    // The import's answer orders nothing against the generation-1 read: the client reads the
+    // lists of generation 2 itself, and that read, which shows the phone's removal, decides.
+    app.receive(None).await.unwrap();
     assert!(matches!(
         app.kept_batch(id).await.unwrap(),
-        Some(KeptBatchStatus::Kept { .. })
+        Some(KeptBatchStatus::Applied { .. })
     ));
     assert!(
         app.reader()
@@ -911,14 +909,7 @@ async fn test_imported_kept_peer_waits_for_a_newer_read_before_the_sibling_is_se
             .unwrap()
             .is_none()
     );
-    assert_eq!(app.list_cutoff().await.unwrap(), Some(Some(full)));
-    assert!(
-        !app.allow_list()
-            .await
-            .unwrap()
-            .kept_peers()
-            .any(|id| id == peer)
-    );
+    assert_ne!(app.list_cutoff().await.unwrap(), Some(Some(full)));
     assert_eq!(
         app.list_cutoff()
             .await
@@ -928,11 +919,6 @@ async fn test_imported_kept_peer_waits_for_a_newer_read_before_the_sibling_is_se
             .generation,
         2
     );
-    app.receive(None).await.unwrap();
-    assert!(matches!(
-        app.kept_batch(id).await.unwrap(),
-        Some(KeptBatchStatus::Applied { .. })
-    ));
     assert!(!app.admits(&peer).await.unwrap());
 }
 
