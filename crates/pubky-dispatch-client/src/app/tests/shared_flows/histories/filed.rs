@@ -403,6 +403,12 @@ async fn test_history_shows_no_record_of_a_collection_with_another_history() {
     assert_eq!(phone.filed_records(&closed.name).await.unwrap(), []);
     let shown = phone.filed_records(&items().name).await.unwrap();
     assert_eq!(shown.len(), 1);
+    // The index lists "b" for a record of the first one, of which the file says nothing.
+    let cant_tell = Found::CantTell {
+        later: false,
+        values: vec![],
+    };
+    assert_eq!(look_up(&s, &phone, &["b"]).await, [cant_tell]);
     // From now on its history is another one.
     collections.push(other.clone());
     *s.protocol.collections.lock().unwrap() = Some(collections);
