@@ -854,13 +854,13 @@ impl DispatchClient {
             .refused_at
     }
 
-    /// Have each request from now on give way to a call that waits in `calls`, until the
-    /// caller drops them.
-    pub(crate) fn give_way_to(&self, calls: &Arc<WaitingCalls>) {
+    /// Have each request give way to a call that waits in `calls`, up to a batch's answer
+    /// ([`Self::submit_before`]) or until the caller drops them.
+    pub(crate) fn give_way_to(&self, calls: Weak<WaitingCalls>) {
         *self
             .gives_way_to
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(calls);
+            .unwrap_or_else(PoisonError::into_inner) = calls;
     }
 
     /// Consume only the evidence from the own signed request just taken by the app.

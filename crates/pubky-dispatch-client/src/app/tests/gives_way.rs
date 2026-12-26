@@ -1,15 +1,17 @@
 //! A batch whose first try gives way to a call that waits for the app
 //! ([`OpBatch::gives_way_to`]): what an ended try leaves, and which requests are never ended.
 
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
+use futures_util::future::{Either, select};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 
 use super::feed_wait::{Setup, note_to};
 use super::protocol_reads::raise_epoch;
-use super::shared_flows::{items, value};
+use super::shared_flows::{ids, items, phone_with_an_earlier_cert_view, value};
 use super::*;
 use crate::app::health::ServiceHealth;
 use crate::app::{
@@ -17,7 +19,7 @@ use crate::app::{
 };
 use crate::client::Submitted;
 use crate::error::TransportError;
-use crate::testing::DISPATCH_ORIGIN as ORIGIN;
+use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Router};
 use crate::transport::{BoxFuture, FirstSend, Request, Response, Transport};
 
 /// How often a held request looks whether it may go on. Past that it ends as a transport ends
@@ -37,15 +39,18 @@ struct Holding {
 
 impl Holding {
     fn of(s: &Setup) -> Arc<Self> {
+        Self::over(&s.w, &s.router)
+    }
+
+    fn over(w: &World, router: &Router) -> Arc<Self> {
         let holding = Arc::new(Self {
-            inner: s.w.dispatch.transport(),
+            inner: w.dispatch.transport(),
             next: Mutex::default(),
             arrives: AtomicBool::default(),
             held: AtomicBool::default(),
             go_on: AtomicBool::default(),
         });
-        s.router
-            .add(ORIGIN, Arc::clone(&holding) as Arc<dyn Transport>);
+        router.add(ORIGIN, Arc::clone(&holding) as Arc<dyn Transport>);
         holding
     }
 
@@ -72,8 +77,18 @@ impl Holding {
         Err(TransportError::Timeout)
     }
 
-    /// Submit `batch`, and have a call wait in `calls` from when a request is held. With
-    /// `go_on` that request is answered a while after.
+    /// Ends once a request is held.
+    async fn holds_one(&self) {
+        for _ in 0..LOOKS {
+            if self.held.load(Ordering::SeqCst) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+        panic!("no such request was sent");
+    }
+
+    /// Submit `batch` as in [`Self::while_a_call_waits`].
     async fn submit(
         &self,
         app: &mut App,
@@ -81,14 +96,20 @@ impl Holding {
         calls: &WaitingCalls,
         go_on: bool,
     ) -> Result<Submitted, AppError> {
+        self.while_a_call_waits(app.submit_batch(batch), calls, go_on)
+            .await
+    }
+
+    /// Do `work`, and have a call wait in `calls` from when a request is held. With `go_on`
+    /// that request is answered a while after.
+    async fn while_a_call_waits<T>(
+        &self,
+        work: impl Future<Output = T>,
+        calls: &WaitingCalls,
+        go_on: bool,
+    ) -> T {
         let call = async {
-            for _ in 0..LOOKS {
-                if self.held.load(Ordering::SeqCst) {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-            assert!(self.held.load(Ordering::SeqCst), "no such request was sent");
+            self.holds_one().await;
             let waiting: WaitingCall = calls.add();
             for _ in 0..20 {
                 tokio::task::yield_now().await;
@@ -98,7 +119,7 @@ impl Holding {
             self.go_on.store(go_on, Ordering::SeqCst);
             waiting
         };
-        let (told, _waiting) = futures_util::future::join(app.submit_batch(batch), call).await;
+        let (told, _waiting) = futures_util::future::join(work, call).await;
         told
     }
 }
@@ -269,23 +290,54 @@ async fn test_reads_before_the_first_send_give_way_and_leave_it_unsent() {
     }
 }
 
-/// A try the app ended itself tells nothing of the service, and no request after it gives way,
-/// whoever still waits.
+/// A try the app ended itself tells nothing of the service, and no request after it gives way:
+/// the next one runs to its answer while a call waits, also when the first call was dropped in
+/// the middle of its try.
 #[tokio::test]
 async fn test_try_that_gave_way_counts_as_no_outage_and_ends_nothing_else() {
-    let s = Setup::new(false);
-    let mut app = s.join("wallet").await;
-    let holding = Holding::of(&s);
-    holding.hold("/ops");
+    for dropped in [false, true] {
+        let s = Setup::new(false);
+        let mut app = s.join("wallet").await;
+        let holding = Holding::of(&s);
+        holding.hold("/ops");
+        let calls = WaitingCalls::default();
+        let (_, batch) = user_write(&s, &mut app, "n1").await;
+        let batch = batch.gives_way_to(&calls);
+        if dropped {
+            let submitted = pin!(app.submit_batch(batch));
+            let held = pin!(holding.holds_one());
+            let ended = select(submitted, held).await;
+            assert!(matches!(ended, Either::Right(_)));
+        } else {
+            let told = holding.submit(&mut app, batch, &calls, false).await;
+            assert!(gave_way(&told), "{told:?}");
+            assert_eq!(app.state.health, ServiceHealth::default());
+        }
+        holding.hold("/ops");
+        let left = holding
+            .while_a_call_waits(app.send_kept_batches(), &calls, true)
+            .await;
+        assert_eq!(left.unwrap(), KeptBatchesLeft::Nothing, "{dropped}");
+    }
+}
+
+/// Once the Dispatch answered the batch, what taking the answer needs doesn't give way: the
+/// phone's write meets one it can only take after a read of the directory.
+#[tokio::test]
+async fn test_read_that_takes_the_answer_does_not_give_way() {
+    let (w, router, mut phone, target, key) = phone_with_an_earlier_cert_view().await;
+    let entry = phone
+        .record_op(&target, Some(&value(&["mine"])), vec![])
+        .await
+        .unwrap();
+    let holding = Holding::over(&w, &router);
+    holding.hold("/directory");
     let calls = WaitingCalls::default();
-    let (_, batch) = user_write(&s, &mut app, "n1").await;
-    let batch = batch.gives_way_to(&calls);
-    let told = holding.submit(&mut app, batch, &calls, false).await;
-    assert!(gave_way(&told), "{told:?}");
-    assert_eq!(app.state.health, ServiceHealth::default());
-    let _waiting = calls.add();
-    send_all(&mut app).await;
-    assert!(app.kept_batches().await.unwrap().is_empty());
+    let batch = OpBatch::new().entry(entry).may_wait().gives_way_to(&calls);
+    let told = holding.submit(&mut phone, batch, &calls, true).await;
+    assert_eq!(told.unwrap_err().code(), Some(ErrorCode::Conflict));
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(ids(held.content.value()), vec!["b"]);
 }
 
 /// What isn't a write that may wait runs to its answer whoever waits: one that doesn't say it

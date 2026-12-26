@@ -817,8 +817,7 @@ impl App {
                 Refusal::Usage("Dispatch wire 6.4: a batch has 1 to 8 entries".into()).into(),
             );
         }
-        // Held until this returns: only the requests for this batch give way, none that a
-        // later step of the call makes, such as the reads that seal it again.
+        // Dropped with this call: nothing that comes after it gives way.
         let gives_way = batch
             .gives_way_to
             .clone()
@@ -956,7 +955,7 @@ impl App {
         let result = match self.commit(tx).await {
             Ok(()) => {
                 if let Some(calls) = &gives_way {
-                    self.client.give_way_to(calls);
+                    self.client.give_way_to(std::sync::Arc::downgrade(calls));
                 }
                 self.run_pending(&id, &pending, &signed, false).await
             }
