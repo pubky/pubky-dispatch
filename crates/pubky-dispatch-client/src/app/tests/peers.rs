@@ -1229,6 +1229,28 @@ async fn test_peers_sender_put_off_is_still_to_be_asked() {
     }
 }
 
+/// The place of a sender the host put off goes to the next one, though their look-up goes on.
+#[tokio::test]
+async fn test_peers_sender_put_off_leaves_the_place() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    for n in 0..=PEERS_ASKED_AT_ONCE {
+        Sender::new(&s.w, &format!("sender-{n}")).note(&s.w, app.app_id());
+    }
+    app.receive(None).await.unwrap();
+    let asked = app.work_due();
+    assert_eq!(asked.len(), PEERS_ASKED_AT_ONCE);
+    let mut held = Vec::new();
+    for work in &asked {
+        held.push(app.peer_step(work, None).await.unwrap().unwrap());
+    }
+    assert!(app.work_due().is_empty(), "every place is taken");
+    app.put_off(&asked[0]);
+    let next = app.work_due();
+    assert_eq!(next.len(), 1);
+    assert!(!asked.contains(&next[0]));
+}
+
 /// An app restored from a backup, whose feed shows a message of carol's, read to its end.
 async fn restored(w: &World) -> (App, Sender, u64) {
     let mut app = w.join("wallet").await;

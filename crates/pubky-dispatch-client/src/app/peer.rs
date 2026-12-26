@@ -1128,15 +1128,13 @@ impl App {
     /// the next [`App::flush_outbox`] or [`App::flush_outbox_apart`] makes them due again, as
     /// does the first one after a load; a sender is due again once a read of the feed meets an
     /// entry of theirs, and after a load, and until then counts as still to be asked
-    /// ([`App::awaits_first_answers`]). An answer still under way for its lane counts for
-    /// nothing any more. For a host that can't go on with it now, since [`App::work_due`] would
-    /// list it again at once.
+    /// ([`App::awaits_first_answers`]). Its place is free for others at once. An answer still
+    /// under way for its lane counts for nothing any more. For a host that can't go on with it
+    /// now, since [`App::work_due`] would list it again at once.
     pub fn put_off(&mut self, work: &PeerWork) {
+        self.places.leave((work.kind, work.contact));
         match work.kind {
-            WorkKind::Lane => {
-                self.lanes.close(&work.contact);
-                self.places.leave((WorkKind::Lane, work.contact));
-            }
+            WorkKind::Lane => self.lanes.close(&work.contact),
             WorkKind::Sender => {
                 if let Some(sender) = self.peer_requests.awaited.get_mut(&work.contact)
                     && sender.due == Due::Now
