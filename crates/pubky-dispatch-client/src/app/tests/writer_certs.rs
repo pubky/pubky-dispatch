@@ -1130,6 +1130,8 @@ async fn test_writer_cert_not_named_by_the_own_document_isnt_kept() {
         app.shared_evidence().await.unwrap().claim_entries_left_out,
         1
     );
+    // Read by its claim's key it is left out too.
+    assert!(app.kept_claim_ops(&CLAIM).await.unwrap().is_empty());
 }
 
 #[tokio::test]

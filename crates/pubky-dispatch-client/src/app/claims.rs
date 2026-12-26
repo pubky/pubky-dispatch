@@ -1969,6 +1969,45 @@ impl App {
         Ok(Some(doubt))
     }
 
+    /// The entries the app keeps of the claim `claim_key`, each with a certificate of its
+    /// writer that verifies it and its proof: the operations of [`App::shared_evidence`] for
+    /// one claim, without reading the others. An entry with no such certificate is left out
+    /// here too.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn kept_claim_ops(&self, claim_key: &[u8; 32]) -> Result<Vec<KeptOp>, AppError> {
+        let mut cache = WriterCertCache::default();
+        let mut ops = Vec::new();
+        let prefix = entries_prefix(claim_key);
+        for (_, entry) in self.reader().scan::<KeptEntry>(&prefix).await? {
+            ops.extend(self.entry_op(&entry, &mut cache).await?);
+        }
+        Ok(ops)
+    }
+
+    /// The kept `entry` as evidence, with a certificate of its writer that verifies it; `None`
+    /// where the app holds none.
+    async fn entry_op(
+        &self,
+        entry: &KeptEntry,
+        cache: &mut WriterCertCache,
+    ) -> Result<Option<KeptOp>, AppError> {
+        let writer = SignedOp::peek(&entry.op)
+            .ok()
+            .and_then(|op| op.body().app_id);
+        let Some(writer) = writer else {
+            return Ok(None);
+        };
+        let cert = self.entry_writer_cert(&entry.op, &writer, cache).await?;
+        Ok(cert.map(|cert| KeptOp {
+            op: entry.op.clone(),
+            cert: cert.signed().clone(),
+            proof: Some(entry.proof.clone()),
+        }))
+    }
+
     /// The claim entries the app keeps, each with a certificate of its writer that verifies
     /// it, and the SETTLED and tombstone proofs: evidence for the uploads of a move or a
     /// recovery (Dispatch spec 6.3, 12.5, 12.6); and how many entries it keeps without one,
@@ -1990,22 +2029,8 @@ impl App {
             }
         };
         for (_, entry) in self.reader().scan::<KeptEntry>(ENTRY_PREFIX).await? {
-            let Some(writer) = SignedOp::peek(&entry.op)
-                .ok()
-                .and_then(|op| op.body().app_id)
-            else {
-                omit(entry);
-                continue;
-            };
-            let cert = self
-                .entry_writer_cert(&entry.op, &writer, &mut cache)
-                .await?;
-            match cert {
-                Some(cert) => ops.push(KeptOp {
-                    op: entry.op,
-                    cert: cert.signed().clone(),
-                    proof: Some(entry.proof),
-                }),
+            match self.entry_op(&entry, &mut cache).await? {
+                Some(op) => ops.push(op),
                 None => omit(entry),
             }
         }

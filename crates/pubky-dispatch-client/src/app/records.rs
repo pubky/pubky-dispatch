@@ -2135,6 +2135,18 @@ impl App {
             .collect())
     }
 
+    /// The write the app holds of the record at `key`, or the delete it keeps a copy over, with
+    /// the certificate and proof it was checked with: the operation of [`App::shared_evidence`]
+    /// for one record, without reading the others.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn kept_record_op(&self, key: &[u8; 32]) -> Result<Option<KeptOp>, AppError> {
+        let held = self.held_record(key).await?;
+        Ok(held.and_then(|held| held.into_evidence(&self.protocols)))
+    }
+
     /// The evidence the app keeps of the shared state: the record write it holds for each
     /// record, or the delete it keeps a copy over, with the certificate and proof it was checked
     /// with, the claim entries it keeps, and the SETTLED and tombstone proofs, for the uploads
