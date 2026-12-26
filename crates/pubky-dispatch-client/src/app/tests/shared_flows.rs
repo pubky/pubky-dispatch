@@ -33,6 +33,7 @@ use crate::testing::DISPATCH_ORIGIN as ORIGIN;
 use crate::testing::{Fault, PeerDispatch, Router};
 use crate::transport::Transport;
 
+mod checked_writes;
 pub(super) mod collection_index;
 mod full_limits;
 mod histories;

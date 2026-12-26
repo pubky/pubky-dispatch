@@ -36,6 +36,7 @@
 //! stack holds only a pointer to the call's state, debug builds included.
 
 mod chain;
+mod checked;
 mod deletion;
 mod display;
 mod error;
@@ -836,6 +837,8 @@ pub(crate) struct AppState {
     pub(crate) held: BTreeMap<u64, HeldEntry>,
     deletions: deletion::Observations,
     deletion_receipts: deletion::Receipts,
+    /// The certificates and stored writes whose signatures verified. In memory only.
+    checked: checked::CheckedWrites,
     /// The indexes of histories opened from the store. In memory only.
     open_indexes: history::OpenIndexes,
     /// The indexes the Homeserver answered for and didn't give. In memory only.
@@ -1416,6 +1419,7 @@ impl App {
                 held: BTreeMap::new(),
                 deletions: BTreeMap::new(),
                 deletion_receipts: BTreeMap::new(),
+                checked: checked::CheckedWrites::default(),
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
                 compared_copies: history::ComparedCopies::default(),
@@ -1856,6 +1860,7 @@ impl App {
             held: reader.scan_numbered("held/").await?,
             deletions: deletion::load(reader).await?,
             deletion_receipts: deletion::load_receipts(reader).await?,
+            checked: checked::CheckedWrites::default(),
             open_indexes: history::OpenIndexes::default(),
             withheld_indexes: history::WithheldIndexes::default(),
             compared_copies: history::ComparedCopies::default(),
@@ -3583,6 +3588,7 @@ impl App {
                 held: backup.waiting.held.iter().copied().collect(),
                 deletions,
                 deletion_receipts,
+                checked: checked::CheckedWrites::default(),
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
                 compared_copies: history::ComparedCopies::default(),
@@ -5672,6 +5678,7 @@ impl App {
         self.forget_unawaited();
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
+        self.state.checked = checked::CheckedWrites::default();
         self.state.open_indexes.clear();
         self.state.withheld_indexes = history::WithheldIndexes::default();
         self.state.compared_copies = history::ComparedCopies::default();
