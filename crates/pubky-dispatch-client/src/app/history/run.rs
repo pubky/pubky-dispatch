@@ -953,11 +953,8 @@ impl App {
             Outcome::Listed(kind, names) => match names.iter().map(|n| unb64_array(n)).collect() {
                 Ok(names) => _ = run.at.listed.insert(kind, names),
                 Err(_) => {
-                    // One for the files that are missing after a move holds up no later move.
-                    if !run.at.moving.is_over {
-                        let asked = run.at.asked.as_ref();
-                        self.note_withheld(&place, asked, unusable(None), Rests::All);
-                    }
+                    let asked = run.at.asked.as_ref();
+                    self.note_withheld(&place, asked, unusable(None), Rests::All);
                     run.leave();
                 }
             },

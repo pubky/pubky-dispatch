@@ -301,7 +301,7 @@ async fn test_history_puts_a_missing_file_back_after_a_damaged_row() {
 }
 
 /// An app that doesn't know a collection yet can't tell its records in a file, so it doesn't put
-/// that file back. It does once it knows the collection.
+/// that file back. It does once it knows the collection, without what another file has of a record.
 #[tokio::test]
 async fn test_history_puts_a_file_with_an_unknown_collection_back_once_it_knows_it() {
     let (s, mut phone) = Box::pin(with_finished_records()).await;
@@ -312,7 +312,8 @@ async fn test_history_puts_a_file_with_an_unknown_collection_back_once_it_knows_
         file.add(collection, key, &value(&["1"])).unwrap();
     }
     let name = put_stored(&s, &phone, StoredKind::File, &file.to_json().unwrap());
-    let root = put_index(&s, &phone, &[file.listed(name).unwrap()]);
+    let again = put_file(&s, &phone, &[("a", &["1", "2"])]);
+    let root = put_index(&s, &phone, &[file.listed(name).unwrap(), again]);
     name_root(&mut phone, root).await;
     fill(&s, &mut phone).await;
     let lost = lose(&s, &StoredKind::File.path(FOLDER, &name));

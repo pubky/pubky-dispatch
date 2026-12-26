@@ -387,6 +387,20 @@ async fn assert_lacks_the_second_file(s: &Setup, tablet: &mut App) {
     assert_eq!(in_full(s, tablet, &["a"], 0).await, [true]);
 }
 
+/// A device that finds the record gone ahead of the feed can't go by the index from before that.
+#[tokio::test]
+async fn test_history_says_nothing_in_full_of_a_record_found_gone_since_the_index() {
+    let (s, mut phone, mut tablet, first) = with_a_read().await;
+    move_again(&s, &mut phone, first).await;
+    let target = s.target("a");
+    let key = phone.record_key(&target).unwrap();
+    s.w.dispatch.drop_record(&key).unwrap();
+    tablet.read_record_fresh(&target).await.unwrap();
+    assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [false]);
+    tablet.receive(None).await.unwrap();
+    assert_lacks_the_second_file(&s, &mut tablet).await;
+}
+
 /// A device that was away for longer than the Dispatch keeps the feed goes on from a checkpoint and
 /// a listing, which has no deleted record.
 #[tokio::test]
@@ -432,18 +446,21 @@ async fn test_history_says_nothing_in_full_after_a_restore_in_place_until_it_rea
 /// file that isn't there may show more of it.
 #[tokio::test]
 async fn test_history_says_nothing_in_full_that_a_lost_part_may_have_listed() {
-    let s = with_history();
-    let mut phone = joined(&s, "phone").await;
-    let first = put_file(&s, &phone, &[("a", &["1"]), ("b", &["1"])]);
-    let again = put_file(&s, &phone, &[("b", &["1", "2"])]);
-    let root = put_index_after_a_loss(&s, &phone, &[first, again.clone()], Some(5_000));
-    spoil(&s, StoredKind::File, &again.name, None);
-    name_root(&mut phone, root).await;
-    fill(&s, &mut phone).await;
-    let both = ["a", "b"];
-    assert_eq!(in_full(&s, &phone, &both, 4_999).await, [false, false]);
-    assert_eq!(in_full(&s, &phone, &both, 5_000).await, [true, false]);
-    assert_eq!(filed(&s, &phone, "b").await.len(), 1);
+    for lost in [0, 1] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let first = put_file(&s, &phone, &[("a", &["1"]), ("b", &["1"])]);
+        let again = put_file(&s, &phone, &[("b", &["1", "2"])]);
+        let files = [first, again];
+        let root = put_index_after_a_loss(&s, &phone, &files, Some(5_000));
+        spoil(&s, StoredKind::File, &files[lost].name, None);
+        name_root(&mut phone, root).await;
+        fill(&s, &mut phone).await;
+        let both = ["a", "b"];
+        assert_eq!(in_full(&s, &phone, &both, 4_999).await, [false, false]);
+        assert_eq!(in_full(&s, &phone, &both, 5_000).await, [lost == 1, false]);
+        assert_eq!(filed(&s, &phone, "b").await.len(), 1);
+    }
 }
 
 /// What moved is read first: a write that the Dispatch refuses, of a record that would move, holds
