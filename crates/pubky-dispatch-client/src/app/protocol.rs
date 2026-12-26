@@ -1551,15 +1551,16 @@ pub trait Protocol: Send + Sync {
     /// record that moved since.
     ///
     /// All records that go together, such as those of a history file, are told in one commit, so
-    /// return only what lets go. Where the writes for all of them are more than a commit takes
-    /// ([`crate::store::MAX_BATCH_BYTES`]), it is called again for each, which then goes in a
-    /// commit of its own.
+    /// return only what lets go. Where the app lets its copies go and the writes for all of them
+    /// are more than a commit takes ([`crate::store::MAX_BATCH_BYTES`]), it is called again for
+    /// each, which then goes in a commit of its own. For the records of a file of which the client
+    /// holds nothing, all writes have to fit in the one commit that stores the file on the device.
     ///
     /// Nothing else calls it: where a file is missing or lacks something, the copy stays, and an
     /// erasure or a restore tells nothing of a file. It can be called for the same record again, as
     /// after a restore of an earlier backup or another move of a record that came back. After a
-    /// failure, or writes that exceed [`MAX_STEP_LOCAL_BYTES`], everything stays as it was, and a
-    /// later run of the background work tries again.
+    /// failure, or writes that exceed [`MAX_STEP_LOCAL_BYTES`], everything in that commit stays as
+    /// it was, and a later run of the background work tries again.
     fn record_let_go(
         &self,
         record: &RecordMarkContext<'_>,

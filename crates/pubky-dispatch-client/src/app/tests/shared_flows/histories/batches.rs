@@ -2,6 +2,7 @@
 //! (Dispatch spec 10.4): one batch of deletes in each, and the copies of one file. The app's other
 //! calls come in between.
 
+use super::copies::error_of;
 use super::filed::in_full;
 #[cfg(feature = "tokio")]
 use super::interrupted::joined_on;
@@ -336,6 +337,37 @@ async fn test_history_lets_copies_go_one_by_one_where_one_commit_cant_take_them(
         assert_eq!(kept.is_some(), at == 16, "{at}");
     }
     assert_settled(&tablet, "the end").await;
+}
+
+/// The protocol writes more for one record than it may, and nothing for the others of the file. Then
+/// none of them goes, though the others come first and would fit.
+#[tokio::test]
+async fn test_history_lets_no_copy_go_where_the_protocol_writes_too_much_for_one() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    Box::pin(put_small(&s, &mut phone)).await;
+    tablet.receive(None).await.unwrap();
+    // The app goes through its copies in the order of these rows.
+    let last = SMALL[..16].iter().max_by_key(|n| care_row(&s, &tablet, n));
+    let beside = kept_beside(&tablet.record_key(&s.target(last.unwrap())).unwrap());
+    let write = LocalWrite::Put {
+        key: beside.clone(),
+        value: b"kept".to_vec(),
+    };
+    tablet.protocol_commit("sample", &[write]).await.unwrap();
+    Box::pin(move_small(&s, &mut phone)).await;
+    tablet.receive(None).await.unwrap();
+
+    s.protocol.large_receipt.store(true, SeqCst);
+    let error = error_of(&s, &mut tablet, HistoryRun::reading()).await;
+    s.protocol.large_receipt.store(false, SeqCst);
+    assert!(matches!(error, AppError::Store(_)), "{error:?}");
+    assert_eq!(copies(&s, &tablet, &SMALL).await, 16);
+    let kept = tablet.protocol_get("sample", &beside).await.unwrap();
+    assert_eq!(kept, Some(b"kept".to_vec()));
+    background(&s, &mut tablet).await;
+    assert_eq!(copies(&s, &tablet, &SMALL).await, 0);
 }
 
 /// No call has the copies of more than one file to let go.
