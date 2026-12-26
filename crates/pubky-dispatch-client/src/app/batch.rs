@@ -1257,8 +1257,9 @@ impl App {
         limit: usize,
         budget: Option<&super::CallBudget>,
     ) -> Result<bool, AppError> {
-        if self.refuse_before_upload().await.is_err() {
-            return Ok(false);
+        match self.refuse_before_upload().await {
+            Err(AppError::Refused(_)) => return Ok(false),
+            checked => checked?,
         }
         let kept = self.kept_in_order().await?;
         let mut left = kept.len() > limit;

@@ -4935,6 +4935,10 @@ impl App {
             }
             return Ok(());
         }
+        // It stays deferred: the next read fetches the key bundle parts, then sends it.
+        if self.key_parts_owed() {
+            return Ok(());
+        }
         let batch = Batch::cursor_only(Position {
             generation: cursor.generation,
             seq: cursor.seq,
