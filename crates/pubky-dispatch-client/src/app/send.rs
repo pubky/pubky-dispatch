@@ -1527,8 +1527,9 @@ pub(super) struct Trying {
     at: Option<(Address, u64)>,
     /// Whether that version went there.
     own_identity: OwnIdentity,
-    /// The directory read for the next seal, until it is used.
-    directory: Option<Box<CachedDirectory>>,
+    /// The directory read for the next seal, until it is used, and its mark
+    /// ([`super::peer::PeerRequests::directory_read`]).
+    directory: Option<(Box<CachedDirectory>, Arc<()>)>,
     /// The directory was read, but it was out of date when it came, and no other is held.
     unkept: bool,
     /// The times the message was sealed again after `409 stale_key`.
@@ -1608,10 +1609,10 @@ impl Trying {
     }
 
     /// The recipient's directory was read. `directory` is the one to send by, `None` when it is to
-    /// be read again ([`App::take_directory_read`]).
-    pub(super) fn directory_came(&mut self, directory: Option<CachedDirectory>) {
+    /// be read again ([`App::take_directory_read`]), and `mark` its mark from then on.
+    pub(super) fn directory_came(&mut self, directory: Option<CachedDirectory>, mark: Arc<()>) {
         self.unkept = directory.is_none();
-        self.directory = directory.map(Box::new);
+        self.directory = directory.map(|directory| (Box::new(directory), mark));
     }
 
     /// The recipient's Dispatch answered to the own `identity.json`.
@@ -3841,12 +3842,20 @@ impl App {
             }
             Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
         }
+        // Whatever the app learnt of that directory while the lane waited for a place counts, and
+        // not the one the try keeps.
+        let requests = &self.peer_requests;
+        trying.directory = trying
+            .directory
+            .take()
+            .filter(|(read, mark)| requests.shows_newest(mark, read.directory_version));
         // The directory just read isn't of the copy held now, which it may have brought itself, or
         // it was out of date already when it came: it is read again, once a lane. A recipient that
         // names a newer document at each read would keep the app reading, so its messages wait for
         // the next flush.
         let read = trying.directory.as_ref();
-        if std::mem::take(&mut trying.unkept) || read.is_some_and(|read| !read.is_under(&doc)) {
+        if std::mem::take(&mut trying.unkept) || read.is_some_and(|(read, _)| !read.is_under(&doc))
+        {
             trying.directory = None;
             if std::mem::replace(&mut lane.reread, true) {
                 let why = "Dispatch spec 8.1: each read of the recipient's directory was out of \
@@ -3906,7 +3915,7 @@ impl App {
             } else {
                 // A cached directory that leaves no app is read again once before the
                 // recipient counts as unreachable (Dispatch spec 8.1).
-                let read = trying.directory.as_deref();
+                let read = trying.directory.as_ref().map(|(read, _)| read.as_ref());
                 let cached = match read {
                     Some(_) => None,
                     None => self.usable_directory(&to, &doc).await?,

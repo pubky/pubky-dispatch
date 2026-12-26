@@ -717,8 +717,9 @@ impl App {
             }
             Came::Directory(read) => {
                 let directory = self.take_directory_read(&lane.to, *read).await?;
+                let mark = self.peer_requests.directory_read(&lane.to);
                 if let Some(trying) = &mut lane.trying {
-                    trying.directory_came(directory);
+                    trying.directory_came(directory, mark);
                 }
             }
             Came::Appended(result) => {

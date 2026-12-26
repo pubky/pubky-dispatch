@@ -219,7 +219,7 @@ struct OpenAsk {
     is_short: bool,
 }
 
-/// A read of a directory that is out.
+/// A read of a directory that is out, or whose answer a try keeps.
 struct OpenDirectory {
     of: [u8; 32],
     mark: Weak<()>,
@@ -377,8 +377,8 @@ pub(super) struct PeerRequests {
     met: BTreeMap<u64, u64>,
     /// The last request of each kind made of each counterparty.
     open: HashMap<([u8; 32], Asked), OpenAsk>,
-    /// The reads of counterparties' directories that are out, as long as the app learnt nothing
-    /// else of that directory.
+    /// The reads of counterparties' directories that are out, or whose answer a try keeps, as long
+    /// as the app learnt nothing else of that directory.
     directory_reads: Vec<OpenDirectory>,
     /// Marks the requests this app value made.
     pub(super) load: Arc<()>,
@@ -521,7 +521,8 @@ impl WaitEnd {
 }
 
 impl PeerRequests {
-    /// `pubky`'s directory is asked for. Returns the mark of that read.
+    /// `pubky`'s directory is asked for, or was just read for a try that keeps it. Returns the
+    /// mark of that read.
     pub(super) fn directory_read(&mut self, pubky: &[u8; 32]) -> Arc<()> {
         let mark = Arc::new(());
         let reads = &mut self.directory_reads;

@@ -904,6 +904,83 @@ async fn test_turns_append_with_an_invite_code_goes_between_those_of_others() {
     }
 }
 
+/// The document of as many people nobody knows as whole reads have places is being read, and none
+/// of them answers.
+async fn whole_reads_out(
+    s: &Setup,
+    app: &mut App,
+    latent: &Latent,
+) -> Vec<BoxFuture<'static, StepAnswer>> {
+    let senders = silent_senders(s, latent, PEERS_ASKED_AT_ONCE / 2);
+    write_all(s, app, &senders).await;
+    let mut out = Vec::new();
+    for work in app.work_due() {
+        let ask = app.peer_step(&work, None).await.unwrap().expect("a read");
+        let mut read: BoxFuture<'static, StepAnswer> = Box::pin(ask.ask());
+        assert!(read.as_mut().now_or_never().is_none());
+        out.push(read);
+    }
+    assert_eq!(out.len(), PEERS_ASKED_AT_ONCE / 2);
+    out
+}
+
+/// The directory of a contact with two apps is read for a message, which then waits for a place to
+/// use up its invite code. One of the apps changes its receive key meanwhile, and the host learns
+/// of that, by a read asked for before that of the message or after it. The message goes to both
+/// apps all the same, whether the store can take the directory or not.
+#[tokio::test]
+async fn test_turns_directory_learnt_of_meanwhile_counts() {
+    for (too_large, asked_before) in [(false, false), (false, true), (true, false), (true, true)] {
+        let s = Setup::new(false);
+        s.router.set_clock(&s.w.clock);
+        let inner = Arc::new(MemoryStore::new());
+        let store = Arc::new(FaultStore::new(inner, StoreFault::None));
+        let (mut app, latent) = s
+            .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+            .await;
+        if too_large {
+            store.refuse_puts_as_too_large_over(Some(b"dir/"), 512);
+        }
+        let carol = Contact::new(&s, "carol");
+        let spec = AppSpec::new(&["sample-a"]);
+        let added = carol
+            .dispatch
+            .add_app("till", &spec, &["sample.note"], true);
+        added.unwrap();
+        app.know(&carol.pubky).await;
+        let out = whole_reads_out(&s, &mut app, &latent).await;
+        let mut note = note_to(carol.pubky, "hello");
+        note.invite_code = Some(INVITE_CODE.into());
+        let id = app.queue(note).await.unwrap();
+        app.flush_outbox_apart().await.unwrap();
+        let (work, ask) = lane_after(&mut app, &carol.pubky, 1).await;
+        let before = app.ask_peer_directory(&carol.pubky).await.unwrap();
+        let answer = ask.ask().await;
+        assert_eq!(carol.asked("GET directory"), 1);
+        assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
+        carol.dispatch.rotate(0).unwrap();
+        let learnt = if asked_before {
+            before.ask().await
+        } else {
+            directory_of(&mut app, &carol).await
+        };
+        app.take_peer_directory(learnt).await.unwrap();
+        assert!(!app.work_due().contains(&work));
+        drop(out);
+        let ask = app
+            .peer_step(&work, None)
+            .await
+            .unwrap()
+            .expect("a request");
+        finish(&mut app, &work, ask).await;
+        let case = format!("too large {too_large}, asked before {asked_before}");
+        assert_eq!(carol.dispatch.received(), [id], "{case}");
+        let envelopes = carol.dispatch.envelopes();
+        let sealed = pubky_dispatch_core::envelope::parse_header(&envelopes[0]).unwrap();
+        assert_eq!(sealed.kids().count(), 2, "{case}");
+    }
+}
+
 /// Many contacts at one Dispatch that never answers have half of the places, so the others don't
 /// even wait. A contact whose lane found that out only by its document, and gave its place back,
 /// comes before one who came later and whose document was held.
