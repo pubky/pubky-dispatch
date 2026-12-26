@@ -920,6 +920,40 @@ async fn test_moved_record_delete_by_a_removed_app_names_nobody() {
     }
 }
 
+/// A delete that an app made before the time it is distrusted from counts as any other, also once
+/// the app is removed: the device keeps its copy over it, and one without a copy has no doubt.
+#[tokio::test]
+async fn test_moved_record_delete_from_before_the_distrust_counts() {
+    let (s, creator, mut phone, target, delete) = Box::pin(moving_record()).await;
+    let key = phone.record_key(&target).unwrap();
+    let mut late = s.join("late").await;
+    late.refresh_own_apps().await.unwrap();
+    s.w.clock.advance_ms(HOUR);
+    send_delete(&s, delete);
+    let distrust_from = s.w.clock.now_ms() + HOUR;
+    s.w.clock.advance_ms(2 * HOUR);
+    let app_id = creator.app_id();
+    s.w.dispatch.revoke(app_id).unwrap();
+    s.w.next_doc(|body| {
+        body.apps.retain(|app| app.app_id != app_id);
+        body.removed.push(RemovedApp {
+            app_id,
+            distrust_from,
+        });
+    });
+    for (app, has_copy) in [(&mut phone, true), (&mut late, false)] {
+        app.refresh_identity().await.unwrap();
+        app.read_record_fresh(&target).await.unwrap();
+        let record = held(app, &key).await;
+        assert!(
+            !record.flagged && !record.not_taken && !record.doubtful,
+            "{record:?}"
+        );
+        assert_eq!(record.deleted, has_copy);
+        assert_eq!(record.content == RecordContent::Deleted, !has_copy);
+    }
+}
+
 /// Its newest certificate decides where the service shows none, as in the feed. Where it shows one
 /// that doesn't grant the delete, the app names the writer and takes nothing.
 #[tokio::test]
@@ -929,6 +963,12 @@ async fn test_moved_record_delete_by_a_removed_app_goes_by_its_newest_certificat
     s.w.clock.advance_ms(HOUR);
     let first = reader.cert().clone();
     let scopes = ["sample-a", "sample-c"];
+    // An app reads the certificates it knows in the order of their hashes: here the first one
+    // comes before the newest.
+    let by_hash = |cert: &AppCert| pubky_dispatch_core::enc::b64(&cert.hash());
+    while by_hash(&renewal_of(&s, "reader", &scopes)) < by_hash(&first) {
+        s.w.clock.advance_ms(HOUR);
+    }
     let renewed = renewed_cert(&s, "reader", &scopes);
     s.w.next_doc(|body| list_renewal(body, &first, &renewed, None));
     reader.receive(None).await.unwrap();
