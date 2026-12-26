@@ -101,7 +101,7 @@ pub use health::{ProviderHealth, RecoveryNotice};
 pub use held_cursor::HeldCursor;
 pub use history::{
     FileFill, FiledCopy, Finished, Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun,
-    HistoryTask, LookUp, LookUpRead, Movable, Moved, Wanted,
+    HistoryTask, LookUp, LookUpRead, Movable, Moved, ToJudge, Wanted,
 };
 pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS};
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};

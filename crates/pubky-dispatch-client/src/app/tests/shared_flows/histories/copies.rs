@@ -424,7 +424,8 @@ pub(super) async fn error_of(s: &Setup, app: &mut App, mut run: HistoryRun) -> A
 
 /// What the protocol keeps beside a record goes with what the app keeps of it, in one commit: in
 /// the app that moved the record, in one with a copy, and in one that only heard of the delete.
-/// Neither goes by the delete alone, nor where the protocol fails or writes too much.
+/// Neither goes by the delete alone, nor where the protocol fails or writes too much. The protocol
+/// is told what the device keeps of the record from its file.
 #[tokio::test]
 async fn test_history_has_the_protocol_let_go_together_with_the_app() {
     let (s, mut phone) = Box::pin(with_finished_records()).await;
@@ -456,10 +457,18 @@ async fn test_history_has_the_protocol_let_go_together_with_the_app() {
             assert!(!live_at_dispatch(&s, app, "r0"));
             assert!(held(&s, app, "r0").await.is_some());
         }
+        s.protocol.told_let_go.lock().unwrap().clear();
         move_all(&s, app).await;
         assert_eq!(beside(&s, app).await, RECORDS[8..]);
+        let told = std::mem::take(&mut *s.protocol.told_let_go.lock().unwrap());
         for natural in &RECORDS[..8] {
             assert_eq!(held(&s, app, natural).await, None, "{natural}");
+            let key = app.record_key(&s.target(natural)).unwrap();
+            let filed = app.filed_record(&items().name, &key).await.unwrap();
+            assert_eq!(filed.len(), 1, "{natural}");
+            let mut of_it = told.iter().filter(|(let_go, _)| *let_go == key);
+            assert_eq!(of_it.next(), Some(&(key, filed)), "{natural}");
+            assert_eq!(of_it.next(), None, "{natural}");
         }
     }
 }

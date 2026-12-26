@@ -473,7 +473,13 @@ impl App {
                 && covers(&view, known, collection, &key)?
                 && self.is_all_seen(&view, member, &key, record.value())?
             {
-                self.let_seen_go(key, member, &mut tx)?;
+                let filed = FiledCopy {
+                    key,
+                    policy: member.policy.clone(),
+                    file: *name,
+                    value: record.value().to_vec(),
+                };
+                self.let_seen_go(member, filed, &mut tx)?;
             }
         }
         let row = FileRow {

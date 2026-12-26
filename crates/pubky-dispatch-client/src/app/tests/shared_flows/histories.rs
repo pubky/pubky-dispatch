@@ -20,6 +20,7 @@ use crate::error::TransportError;
 use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
+mod batches;
 mod copies;
 mod filed;
 mod idle;
