@@ -5806,9 +5806,8 @@ impl App {
     async fn ready_local(&mut self) -> Result<(), AppError> {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
-        let reload = self.needs_reload();
-        let told = reload || !self.told_loaded;
-        if reload {
+        if self.needs_reload() {
+            self.told_loaded = false;
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
@@ -5829,7 +5828,7 @@ impl App {
         self.keep_read_decisions().await?;
         self.client
             .hold_own_writes(self.recovery_required().map(|n| n.generation));
-        if told {
+        if !self.told_loaded {
             self.load_told().await?;
         }
         Ok(())

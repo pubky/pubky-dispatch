@@ -12766,6 +12766,109 @@ async fn join_with_faults(s: &Setup) -> (App, Arc<FaultStore>) {
     (app, store)
 }
 
+/// Fail the save of a protocol's position in a read, then the read of it in the next call.
+async fn fail_a_save_and_its_reload(app: &mut App, store: &FaultStore) {
+    use crate::app::order::TOLD_PREFIX;
+    let unavailable = AppError::Store(StoreError::Unavailable);
+    store.fail_put_once(TOLD_PREFIX.as_bytes());
+    assert_eq!(app.receive(None).await.unwrap_err(), unavailable);
+    store.fail_scan(TOLD_PREFIX.as_bytes(), 0);
+    assert_eq!(app.receive(None).await.unwrap_err(), unavailable);
+}
+
+/// Dispatch spec 8.3: after a failed save, a protocol's position is the one the store holds,
+/// also when the first try to load it fails.
+#[tokio::test]
+async fn test_receive_position_after_a_failed_save_and_reload_is_the_stored_one() {
+    let s = Setup::new();
+    let (mut app, store) = join_with_faults(&s).await;
+    let stored = app.told("sample");
+    let seq =
+        s.w.dispatch
+            .push_unreadable(s.w.bob.public(), s.w.clock.now_ms());
+    assert!(seq > stored.1);
+    fail_a_save_and_its_reload(&mut app, &store).await;
+    // A call that reads no feed loads it.
+    app.pending_duty_events().await.unwrap();
+    assert_eq!(app.told("sample"), stored);
+    app.receive(None).await.unwrap();
+    assert_eq!(app.told("sample").1, seq);
+}
+
+/// Dispatch spec 8.2, 8.3: a failed save followed by a failed reload hands a message to the
+/// protocol once, and makes the listing a `missed` item owes before the message behind it.
+#[tokio::test]
+async fn test_receive_failed_save_and_reload_lose_no_message_and_no_listing() {
+    for missed in [None, Some(true), Some(false)] {
+        let s = Setup::new();
+        let (mut app, store) = join_with_faults(&s).await;
+        let shop = s.peer.apps()[0].cert.app_id();
+        let note = || {
+            let body = json!({ "text": "hello" });
+            s.peer
+                .send_to(&s.w.dispatch, shop, "sample.note", body, &[app.app_id()])
+                .unwrap()
+        };
+        let before = note().1;
+        match missed {
+            Some(true) => _ = s.w.dispatch.push_missed(3, START, START + 1),
+            Some(false) => _ = s.w.dispatch.push_missed_unparsable(3),
+            None => {}
+        }
+        let (seq, behind) = note();
+        let from = s.log().len();
+        fail_a_save_and_its_reload(&mut app, &store).await;
+        while app.receive_known(None).await.unwrap().more {}
+        assert!(app.cursor().seq >= seq);
+        for note in [&before, &behind] {
+            assert_eq!(handed(&s, &note.msg_id), 1, "{missed:?}");
+        }
+        let log = &s.log()[from..];
+        let listed = log.iter().any(|l| l.contains("records?collection"));
+        assert_eq!(listed, missed.is_some(), "{missed:?}");
+        assert!(!app.listing_owed().await.unwrap());
+    }
+}
+
+/// Dispatch spec 8.3: a delete held for its replacement keeps the cursor before it, and reads
+/// go on from the position the protocol was told through. After a failed save and a failed
+/// reload that is the stored one, so an entry behind the delete is taken by the next read, not
+/// only once the hold ends.
+#[tokio::test]
+async fn test_receive_behind_a_held_delete_goes_on_after_a_failed_save_and_reload() {
+    let (s, writer, reader, _) = Box::pin(scoped_deletion_backup(true)).await;
+    let id = reader.app_id();
+    drop(reader);
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    let mut app = App::load(
+        s.env_on(store.clone()),
+        s.protocol.clone(),
+        World::config(),
+        id,
+    )
+    .await
+    .unwrap();
+    app.receive_known(None).await.unwrap();
+    assert_eq!(app.state.put_backs.len(), 1);
+    // From another own app: nothing of the entry is saved before its page is.
+    let (seq, _) =
+        s.w.dispatch
+            .send(
+                &s.w.alice,
+                &app_keys("creator"),
+                writer.cert(),
+                "sample.notice",
+                json!({ "text": "hi" }),
+                &[id],
+            )
+            .unwrap();
+    fail_a_save_and_its_reload(&mut app, &store).await;
+    assert!(!app.state.seen.contains(&seq));
+    app.receive_known(None).await.unwrap();
+    assert_eq!(app.state.put_backs.len(), 1);
+    assert!(app.state.seen.contains(&seq));
+}
+
 /// A Dispatch that shows one `missed` item after another can't make a read list again and
 /// again: each read lists at most once, a later item that owes a listing ends the read
 /// there, and the next read lists first. Every entry is still handed over once.
