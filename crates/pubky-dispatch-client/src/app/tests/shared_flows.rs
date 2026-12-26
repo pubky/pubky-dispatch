@@ -99,8 +99,8 @@ pub(crate) struct ItemsProtocol {
     previous_must_be_empty: std::sync::atomic::AtomicBool,
     previous_read_count: std::sync::atomic::AtomicUsize,
     large_receipt: std::sync::atomic::AtomicBool,
-    /// The keys of the records it was told to let go of, in order.
-    told_let_go: Mutex<Vec<[u8; 32]>>,
+    /// The records it was told to let go of, in order, each with what the files had of it.
+    told_let_go: Mutex<Vec<([u8; 32], Vec<crate::app::FiledCopy>)>>,
 }
 
 pub(crate) fn items() -> Collection {
@@ -394,16 +394,12 @@ impl Protocol for ItemsProtocol {
         filed: &[crate::app::FiledCopy],
         cx: &crate::app::ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
-        self.told_let_go.lock().unwrap().push(record.key);
+        let told = (record.key, filed.to_vec());
+        self.told_let_go.lock().unwrap().push(told);
         let key = kept_beside(&record.key);
         let Some(mut value) = cx.local_get(&key).unwrap() else {
             return Ok(Vec::new());
         };
-        let is_read = |copy: &crate::app::FiledCopy| {
-            let collection = &record.collection;
-            copy.key == record.key && copy.policy == collection.policy && !copy.value.is_empty()
-        };
-        assert!(!filed.is_empty() && filed.iter().all(is_read));
         if self.observation_unavailable.load(SeqCst) {
             return Err(crate::app::StoreFailure::unavailable(
                 crate::error::StoreError::Unavailable,

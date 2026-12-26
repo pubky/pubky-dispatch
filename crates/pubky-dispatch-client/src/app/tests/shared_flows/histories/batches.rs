@@ -284,7 +284,8 @@ async fn test_history_lets_the_copies_of_a_file_go_in_one_commit() {
         } else {
             taken.await.unwrap();
         }
-        let mut told = s.protocol.told_let_go.lock().unwrap().clone();
+        let told = s.protocol.told_let_go.lock().unwrap().clone();
+        let mut told: Vec<_> = told.into_iter().map(|(key, _)| key).collect();
         told.sort_unstable();
         assert_eq!(told, filed, "dropped: {dropped}");
         assert_eq!(

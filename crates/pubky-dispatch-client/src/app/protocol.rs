@@ -1540,9 +1540,11 @@ pub trait Protocol: Send + Sync {
     /// `context` reads this protocol's state as of that commit. From then on the app finds the
     /// record in the file alone, and in what the device keeps of it ([`super::App::filed_records`]).
     ///
-    /// `filed` is what the device keeps of the record, from that file at least. Let go only of what
-    /// is in there: the client knows of nothing that only the protocol has seen, such as after a
-    /// restore from a backup without its seen mark.
+    /// `filed` is what the device keeps of the record from history files. For a record of which the
+    /// client holds nothing, it is what the file has that the app reads now. It is empty where the
+    /// device keeps no file of the record, such as after a history run that was dropped midway. Let
+    /// go only of what is in there: the client knows of nothing that only the protocol has seen,
+    /// such as after a restore from a backup without its seen mark.
     ///
     /// It is also called for a record of which the client holds nothing, once the device keeps
     /// what the file has: a restored backup can have brought back what the protocol keeps beside a
