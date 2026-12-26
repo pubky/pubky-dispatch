@@ -8661,6 +8661,11 @@ async fn waits_out_the_retry_after(unread: bool) {
         report.events
     );
     assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+    // Nor does the call that sends the kept batches alone.
+    let sent = s.router.log().len();
+    let left = app.send_kept_batches().await.unwrap();
+    assert_eq!(left, crate::app::KeptBatchesLeft::Unsent);
+    assert_eq!(s.router.log().len(), sent, "unread {unread}");
     // Once it passed, the next read sends it, and its original proof settles it.
     s.w.clock.advance_ms(1_000);
     let report = app.receive(None).await.unwrap();

@@ -1445,8 +1445,8 @@ impl App {
     }
 
     /// `POST /recovery/upload` at the service followed; its head goes to the chain view. A
-    /// refusal the service may lift, `503` (unavailable or staged) or `429 rate_limited`,
-    /// fails the step, which is sent again at a later call, after the wait the
+    /// refusal the service may lift, `503` (unavailable or staged) or `429 rate_limited`, one
+    /// given before the body was read included, fails the step, which is sent again at a later call, after the wait the
     /// answer's `retry_after` asks: the recovery doesn't move on past an upload that may still land,
     /// such as the one that ends staged admission (Dispatch wire 7.6, 7.4.14). So does a refusal
     /// whose code this client doesn't know, final for no bytes. Any other refusal is final: reported, and the recovery goes on.
@@ -1460,7 +1460,11 @@ impl App {
         }
         self.check_own_key().await?;
         let result = self.client.recovery_upload_body(body, false).await;
-        match self.take(result).await {
+        let answer = self.take(result).await;
+        if let Some(wait) = answer.as_ref().err().and_then(|e| e.asked_wait(now)) {
+            self.loss_upload_wait = Some(wait.end);
+        }
+        match answer {
             Ok(answer) => {
                 if let Some(head) = answer.head {
                     let proofs: Vec<TransitionProof> = answer.proof.iter().cloned().collect();
@@ -1479,9 +1483,9 @@ impl App {
                 error @ (ClientError::Dispatch { retry_after, .. }
                 | ClientError::UnknownCode { retry_after, .. }),
             )) if matches!(error.retry(), Some(Retry::Yes | Retry::AfterRetryAfter)) => {
-                if error.retry() == Some(Retry::AfterRetryAfter) {
-                    let wait_ms = retry_after.unwrap_or(60).saturating_mul(1000);
-                    self.loss_upload_wait = Some(now.saturating_add(wait_ms));
+                // One that names no time to wait for has a minute.
+                if error.retry() == Some(Retry::AfterRetryAfter) && retry_after.is_none() {
+                    self.loss_upload_wait = Some(now.saturating_add(60_000));
                 }
                 Err(AppError::Dispatch(error))
             }

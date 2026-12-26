@@ -2735,6 +2735,40 @@ async fn owed_after_a_landed_upload() -> (
 }
 
 #[tokio::test]
+async fn test_loss_upload_waits_out_the_retry_after_of_a_rate_limit() {
+    // Also of one given before the upload was read: no call sends the upload again before the
+    // wait is over, and the next one after it does (Dispatch wire 7.1, 7.6).
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    for unread in [false, true] {
+        let (w, router, next, mut app) =
+            owed_upload_of(&[Permission::ListsRead], &[], &[dave]).await;
+        let (path, code) = ("recovery/upload".into(), ErrorCode::RateLimited);
+        next.fail_next(if unread {
+            Fault::BeforeTheBody { path, code }
+        } else {
+            Fault::Error {
+                path,
+                code,
+                current: serde_json::Value::Null,
+            }
+        });
+        assert!(app.follow_provider().await.is_err(), "unread {unread}");
+        let sent = upload_requests(&router);
+        let retry_ms = crate::testing::SCRIPTED_RETRY_AFTER_S * 1000;
+        for passed_ms in [0, retry_ms - 1_000] {
+            w.clock.advance_ms(passed_ms);
+            let waits = app.follow_provider().await;
+            assert!(waits.is_err(), "unread {unread}: {waits:?}");
+            assert_eq!(upload_requests(&router), sent, "unread {unread}");
+        }
+        w.clock.advance_ms(1_000);
+        app.follow_provider().await.unwrap();
+        assert!(upload_requests(&router) > sent, "unread {unread}");
+        assert!(next.lock().shared.deny.contains(&dave), "unread {unread}");
+    }
+}
+
+#[tokio::test]
 async fn test_loss_list_step_waits_past_a_deny_change_not_checked_yet() {
     // The phone unblocks dave and then removes carol; this app no longer holds the phone's
     // certificate, and the directory it would fetch it from can't answer for now. The read
