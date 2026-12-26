@@ -321,7 +321,9 @@ impl Due {
             return;
         }
         (self.came, self.later) = (came, last == Ended::Unserved);
-        if self.later && limit_ms.is_none_or(|limit_ms| self.later_ms / 2 <= limit_ms) {
+        if !self.later {
+            self.later_ms = TURN_MS;
+        } else if limit_ms.is_none_or(|limit_ms| self.later_ms / 2 <= limit_ms) {
             self.later_ms = self.later_ms.saturating_mul(2);
         }
     }
@@ -927,5 +929,7 @@ mod tests {
         }
         due.waits_again(Ended::Served, 9, limit_ms);
         assert_eq!(next(&due), (9, false, TURN_MS));
+        due.waits_again(Ended::Unserved, 10, limit_ms);
+        assert_eq!(next(&due), (10, true, 2 * TURN_MS));
     }
 }
