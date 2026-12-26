@@ -32,14 +32,6 @@ use support::*;
 
 const T0: u64 = 1_767_225_600_000;
 
-/// alice's Pubky ID.
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
 fn options(replay: &Replay, identity: &str, generation: u64) -> RetireOptions {
     RetireOptions {
         database: replay.db.options().clone(),

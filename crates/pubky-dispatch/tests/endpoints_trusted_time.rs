@@ -28,13 +28,6 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 /// wire 7.3, "The mark").
 const RESERVED_MS: u64 = 60 * 1000;
 
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
 /// The time the requests are signed at: after the vectors' chain.
 fn at() -> u64 {
     ms(&item_time(chain_item(&vectors("chain.json"), 9)))

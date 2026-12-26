@@ -24,7 +24,7 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
-use support::*;
+use support::{doc as document, *};
 
 /// The time of the tests' writes and reads, after the registration.
 const AT: &str = "2026-01-01T00:01:00.000Z";
@@ -34,29 +34,8 @@ const TASK_ITEMS: &str = "task_items";
 /// alice's current data epoch, at which the service takes sealed values (wire 6.2).
 const DATA_EPOCH: u64 = 2;
 
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
 fn alice_key() -> IdentityKey {
     IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code_of(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
-}
-
-fn document(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
 }
 
 /// A batch of `app_name`'s (a `keys.json` app of alice's), with batch ID `[id; 16]`.

@@ -19,24 +19,8 @@ use serde_json::{Value, json};
 use sqlx::Connection;
 use support::*;
 
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
 fn directory_path() -> String {
     format!("/v1/{}/directory", alice_id())
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code_of(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
 }
 
 /// The directory `http.json` signs for bob's shop.
