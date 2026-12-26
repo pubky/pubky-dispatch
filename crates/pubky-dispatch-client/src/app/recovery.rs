@@ -928,6 +928,7 @@ impl App {
             lists::ListStep::Nothing => {}
         }
         tx.put(keys::LOSS, &*loss)?;
+        let mut listing = None;
         if recovered {
             // What was listed before the loss is of the lost generation: every protocol is
             // owed the listing again, in the commit that ends the steps (Dispatch spec 12.6
@@ -937,11 +938,16 @@ impl App {
                 due.owe(name, None);
             }
             super::records::put_list_due(&mut tx, &due)?;
+            listing = Some(due);
         }
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
         }
-        self.commit(tx).await
+        self.commit(tx).await?;
+        if let Some(due) = listing {
+            self.listing_due = due;
+        }
+        Ok(())
     }
 
     /// Step 1: the kept batch delivers the record and registers the new key; then the
@@ -1544,13 +1550,14 @@ impl App {
     /// deny list without room is told by its event and waits, without being sent again by
     /// later reads, until the upload's entries or the room change or the host calls
     /// [`App::follow_provider`]; a failure for now is tried again at the next read (Dispatch
-    /// spec 12.6 step 2, wire 7.4.14).
-    pub(crate) async fn list_step_after_read(&mut self) -> Result<(), AppError> {
+    /// spec 12.6 step 2, wire 7.4.14). Returns whether this ended the loss, so that the listing
+    /// it owes is the next read's.
+    pub(crate) async fn list_step_after_read(&mut self) -> Result<bool, AppError> {
         let Some(loss) = self.loss_record().await? else {
-            return Ok(());
+            return Ok(false);
         };
         if loss.done() || loss.step != RecoveryStep::Lists || self.refuse_when_halted().is_err() {
-            return Ok(());
+            return Ok(false);
         }
         // A waiting upload is tried again after a while too: an app that can't read the lists
         // sees no room another device makes.
@@ -1559,17 +1566,18 @@ impl App {
             && since <= now
             && now < since.saturating_add(lists::WAIT_RETRY_MS)
         {
-            return Ok(());
+            return Ok(false);
         }
-        let Err(error) = self.run_loss(loss).await else {
-            return Ok(());
+        let error = match self.run_loss(loss).await {
+            Ok(ended) => return Ok(ended),
+            Err(error) => error,
         };
         match error.unkept() {
             // The list step itself keeps the upload waiting (`App::list_upload_waits`).
             AppError::Refused(Refusal::DenyListFull { .. })
             | AppError::Dispatch(_)
             | AppError::Transport(_)
-            | AppError::Refused(Refusal::NotNow(_)) => Ok(()),
+            | AppError::Refused(Refusal::NotNow(_)) => Ok(false),
             _ => Err(error),
         }
     }

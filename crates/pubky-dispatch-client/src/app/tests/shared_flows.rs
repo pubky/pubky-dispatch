@@ -20059,7 +20059,8 @@ fn lose_to_another_service(s: &Setup) -> Arc<crate::testing::ScriptedDispatch> {
 }
 
 /// A loss that has ended owes the listing of every collection: the next read makes it, once,
-/// whether a read or the host's call ran the steps (Dispatch spec 12.6 step 4, 8.3).
+/// whether a read or the host's call ran the steps, and a read that ran them says that there
+/// is more to do (Dispatch spec 12.6 step 4, 8.3).
 #[tokio::test]
 async fn test_provider_loss_lists_the_collections_again_once() {
     for by_call in [false, true] {
@@ -20078,12 +20079,14 @@ async fn test_provider_loss_lists_the_collections_again_once() {
         if by_call {
             app.follow_provider().await.unwrap();
         } else {
-            app.receive(None).await.unwrap();
+            assert!(app.receive(None).await.unwrap().more);
         }
         assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
         assert!(app.listing_owed().await.unwrap(), "by_call {by_call}");
+        assert!(!app.may_tell("sample"), "by_call {by_call}");
 
         let report = app.receive(None).await.unwrap();
+        assert!(!report.more, "by_call {by_call}");
         assert!(!app.listing_owed().await.unwrap(), "by_call {by_call}");
         for collection in &collections {
             let current = app.current_collection(collection, &report).await.unwrap();

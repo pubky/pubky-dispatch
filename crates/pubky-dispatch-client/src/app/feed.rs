@@ -166,7 +166,8 @@ pub struct ReceiveReport {
     /// collections beyond [`LISTING_PAGES_PER_READ`] pages, a second `missed` item, whose
     /// listing the next read makes, feed pages beyond [`FEED_PAGES_PER_READ`], claims or
     /// records to read again beyond [`CLAIM_REREADS_PER_READ`](super::CLAIM_REREADS_PER_READ)
-    /// or [`RECORD_REREADS_PER_READ`](super::RECORD_REREADS_PER_READ), or any of these left
+    /// or [`RECORD_REREADS_PER_READ`](super::RECORD_REREADS_PER_READ), the listing a provider
+    /// loss owes once its steps are done (Dispatch spec 12.6 step 4), or any of these left
     /// once the time budget was spent ([`super::AppConfig::call_budget_ms`]). So does a read
     /// that asked for no new page ([`ReceiveReport::page_kept`]), and one that left anything
     /// because a call waited ([`App::receive_until_called`]). Entries stored locally that a
@@ -1114,7 +1115,7 @@ impl App {
         // at a deny gap or a key wait, still runs it, since only the protocol's answer ends
         // that (Dispatch spec 12.6 step 3).
         if !report.more && !report.page_kept && !unfinished && !self.read_short {
-            self.list_step_after_read().await?;
+            report.more = self.list_step_after_read().await? && !report.stopped;
         }
         // Also for what a spent time budget leaves unsaid, such as the entries stored locally:
         // the host reads on once the calls that waited are done.
