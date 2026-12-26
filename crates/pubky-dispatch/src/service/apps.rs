@@ -93,21 +93,9 @@ fn view_state(
     Ok(state)
 }
 
-/// The statuses of `GET /apps`, at service time `now`, by App ID, each as JSON in the order
-/// of the wire's table (Dispatch wire 7.4.12): every app with a row, every App ID kept for
-/// good, and every app `doc` lists.
-///
-/// # Errors
-///
-/// A [`StoreError`] for a stored document that doesn't verify.
-pub(crate) fn statuses(
-    identity: [u8; 32],
-    generation: u64,
-    view: &AppsView,
-    doc: Option<&IdentityDoc>,
-    now: u64,
-) -> Result<Vec<Vec<u8>>, StoreError> {
-    let state = view_state(identity, generation, view, doc, now)?;
+/// Every stored, kept or listed App ID in order, with its status (Dispatch wire 7.4.12).
+fn statuses(view: &AppsView, state: &OpsState) -> Result<Vec<Vec<u8>>, StoreError> {
+    let doc = state.doc.as_ref();
     let kept: BTreeMap<[u8; 16], &KeptAppId> =
         view.kept.iter().map(|kept| (kept.app_id, kept)).collect();
     let rows: BTreeMap<[u8; 16], &crate::store::StoredApp> =
@@ -259,9 +247,9 @@ impl Service {
         let mut view = txn.apps_view().await.map_err(|e| store_error(&e))?;
         // `sole_target_unread` counts current targets (Dispatch wire 7.4.12), expired ones
         // included, as retention does (9.1).
-        let current = view_state(head.identity_key, head.generation, &view, held, time_ms)
-            .map_err(|e| store_error(&e))?
-            .current_app_ids();
+        let state = view_state(head.identity_key, head.generation, &view, held, time_ms)
+            .map_err(|e| store_error(&e))?;
+        let current = state.current_app_ids();
         view.unread = txn
             .unread_counts(&current)
             .await
@@ -269,8 +257,7 @@ impl Service {
             .into_iter()
             .map(|(app, unread, sole)| (app, (unread, sole)))
             .collect();
-        let apps = statuses(head.identity_key, head.generation, &view, held, time_ms)
-            .map_err(|e| store_error(&e))?;
+        let apps = statuses(&view, &state).map_err(|e| store_error(&e))?;
         let recovery_from = held.and_then(|doc| doc.body().recovery_from);
         let recovery = txn.recovery().await.map_err(|e| store_error(&e))?;
         let proof_generations = needed_generations(
