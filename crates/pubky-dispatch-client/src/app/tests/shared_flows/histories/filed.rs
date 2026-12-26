@@ -12,7 +12,7 @@ use crate::app::FiledCopy;
 use crate::app::records::{SeenMark, seen_key};
 
 /// What `app` has of the record in history files, without asking anybody.
-async fn filed(s: &Setup, app: &App, natural: &str) -> Vec<FiledCopy> {
+pub(super) async fn filed(s: &Setup, app: &App, natural: &str) -> Vec<FiledCopy> {
     let key = app.record_key(&s.target(natural)).unwrap();
     app.filed_record(&items().name, &key).await.unwrap()
 }
@@ -557,6 +557,53 @@ async fn test_history_values_go_when_the_app_leaves() {
     let confirmed = LeaveMode::Immediate(UserConfirmed::new());
     phone.leave(confirmed).await.unwrap();
     assert_eq!(rows(&phone).await, 0);
+}
+
+/// A restore in place that stops leaves the damaged row where the device still counts as having all
+/// of a file, so that the next one finds it.
+#[tokio::test]
+async fn test_history_counts_no_file_as_whole_without_a_damaged_row() {
+    let mut has_stopped = [false; 2];
+    for commit in 1.. {
+        let mut are_done = 0;
+        for (at, fault) in [
+            StoreFault::StopBefore(commit),
+            StoreFault::StopAfter(commit),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let s = with_history();
+            let mut phone = joined(&s, "phone").await;
+            let backup = phone.backup().await.unwrap();
+            filed_alone(&s, &mut phone, &["a", "b"]).await;
+            fill(&s, &mut phone).await;
+            let (rest, _) = phone.reader().scan_raw("histr/").await.unwrap().remove(0);
+            let mut tx = phone.tx().unwrap();
+            let damaged = b"not a value".to_vec();
+            tx.put_raw(&format!("histr/{rest}"), damaged.clone())
+                .unwrap();
+            phone.commit(tx).await.unwrap();
+            let reader = phone.reader();
+            drop(phone);
+            let store = Arc::new(FaultStore::new(s.w.store.clone(), fault));
+            let env = s.env_on(store.clone());
+            let restored = App::restore(env, s.protocol.clone(), World::config(), &backup);
+            let is_restored = Box::pin(restored).await.is_ok();
+            assert!(is_restored || store.stopped());
+            are_done += usize::from(!store.stopped());
+            let is_damaged = |rows: Vec<(String, Vec<u8>)>| rows.iter().any(|(_, v)| *v == damaged);
+            let is_damaged = is_damaged(reader.scan_raw("histr/").await.unwrap());
+            let files: Vec<(String, Value)> = reader.scan("histf/").await.unwrap();
+            assert_eq!(files.len(), 2);
+            assert!(files.iter().all(|(_, row)| row["whole"] == is_damaged));
+            has_stopped[at] |= store.stopped() && is_damaged != (at == 1);
+        }
+        if are_done == 2 {
+            break;
+        }
+    }
+    assert_eq!(has_stopped, [true; 2]);
 }
 
 /// A row that the device can't read goes with a restore in place, and the app reads the files

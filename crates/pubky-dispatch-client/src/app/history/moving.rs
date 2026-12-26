@@ -88,27 +88,8 @@ pub(super) struct Moving {
     written: Option<Written>,
     /// The names of the files this run made.
     pub(super) made: BTreeSet<[u8; 32]>,
-    /// What the Homeserver has of the files the index names, once this run listed them.
-    folder: Option<Folder>,
-}
-
-/// The files an index names, as the Homeserver has them.
-pub(super) struct Folder {
-    pub(super) there: BTreeSet<[u8; 32]>,
-    /// Those that are missing and that the run hasn't gone through yet.
-    pub(super) missing: BTreeSet<[u8; 32]>,
-}
-
-impl Folder {
-    /// The files of `index`, with the `names` a listing gave. One that lacks a file of `made`,
-    /// which the Homeserver gave back in this run, isn't whole: nothing is missing by it.
-    fn new(index: &KeptIndex, names: &BTreeSet<[u8; 32]>, made: &BTreeSet<[u8; 32]>) -> Self {
-        let is_whole = made.is_subset(names);
-        let (there, missing) = index
-            .own_files()
-            .partition(|file| !is_whole || names.contains(*file));
-        Self { there, missing }
-    }
+    /// The missing file whose values the one just made has again.
+    again: Option<[u8; 32]>,
 }
 
 struct Due {
@@ -290,19 +271,28 @@ impl App {
                 return Ok(step);
             }
             let mut file = self.full_file(at).await?;
+            at.moving.again = None;
             // After the moves, which make room at the Dispatch, and only in a run that made a file.
             if let Some(index) = index
                 && file.is_none()
                 && !at.moving.made.is_empty()
             {
-                if at.moving.folder.is_none() {
-                    let Some(names) = at.listed.get(&StoredKind::File) else {
-                        return Ok(Step::Task(Work::List(StoredKind::File)));
-                    };
-                    at.moving.folder = Some(Folder::new(index, names, &at.moving.made));
-                }
-                if let Some(folder) = &mut at.moving.folder {
-                    file = self.next_missing(place, index, folder).await?;
+                let Some(there) = at.listed.get(&StoredKind::File) else {
+                    return Ok(Step::Task(Work::List(StoredKind::File)));
+                };
+                // One without a file of this run isn't whole: nothing is missing by it. One that the
+                // host cut short behind them only makes the device write a file again needlessly.
+                if at.moving.made.is_subset(there)
+                    && let Some((lost, again)) = self.next_lost(place, index, there).await?
+                {
+                    if again.is_none() {
+                        self.note_again(place, &lost).await?;
+                        // Listing the folder anew gives the host the app back before the next one.
+                        at.listed.remove(&StoredKind::File);
+                        return Ok(Step::Again);
+                    }
+                    at.moving.again = Some(lost);
+                    file = again;
                 }
             }
             let Some(file) = file else {
@@ -315,9 +305,6 @@ impl App {
             };
             let sealed = self.seal_history(place, StoredKind::File, &file.to_json()?)?;
             at.moving.made.insert(sealed.name);
-            if let Some(folder) = &mut at.moving.folder {
-                folder.there.insert(sealed.name);
-            }
             at.moving.written = Some(Written {
                 file: file.listed(sealed.name)?,
                 filed: self.filed_in(&file, &at.moving).await?,
@@ -749,15 +736,17 @@ impl App {
     }
 
     /// The Homeserver takes no file as large as the one this run made, so its records stay at the
-    /// Dispatch, and the next run makes one of others.
+    /// Dispatch, or only on the device, and the next run makes one of others.
     pub(super) fn leave_too_large(&mut self, moving: &Moving, answer: Unusable) {
         let Some(written) = &moving.written else {
             return;
         };
         let due = moving.due.iter().flatten();
         let due = due.filter(|due| written.filed.contains(&due.key));
+        let due = due.map(|due| (due.key, due.version));
+        let again = moving.again.map(|lost| (lost, RecordVersion::NONE));
         let too_large = &mut self.state.compared_copies.too_large;
-        too_large.extend(due.map(|due| ((due.key, due.version), answer)));
+        too_large.extend(due.chain(again).map(|of| (of, answer)));
     }
 
     /// A file of due records, the oldest first, once the next one doesn't fit; `None` when they

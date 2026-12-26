@@ -160,9 +160,9 @@ impl HistoryRun {
     /// fill one stay at the Dispatch. Records of a collection without a history, or that this app
     /// may not delete, stay too.
     ///
-    /// A run that moved records lists the history files at the Homeserver once. What the device
-    /// keeps of one that the index names and that is missing there, it writes again, in another
-    /// file and one in each task.
+    /// A run that moved records then lists the history files at the Homeserver. What the device has
+    /// of one that is missing there, and no other there has, it writes again in another file, one
+    /// missing file at a time. Once others have it all, later runs don't look at that one again.
     ///
     /// Where the Homeserver refuses the app access to the folder, it writes and removes nothing
     /// there until the app takes a renewed certificate or is loaded again. It then only deletes
