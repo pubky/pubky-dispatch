@@ -78,7 +78,7 @@ use pubky_dispatch_core::http::{ErrorCode, Retry};
 use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc};
+use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc, Inbox};
 use pubky_dispatch_core::scopes::Permission;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1550,8 +1550,11 @@ enum OwnIdentity {
 
 /// Why a try has the recipient's `identity.json` read again, whatever the age of the copy held.
 enum Reread {
-    /// What the service it names answered puts it in doubt.
-    Refused {
+    /// What this service answered at this generation puts it in doubt. If the newest copy names
+    /// another of either the message goes there, otherwise this is what the try came to.
+    Address(Inbox, u64, Box<Tried>),
+    /// The service it names says that it doesn't host the recipient.
+    NotHosted {
         /// The hash of that copy, and what the app acted by ([`App::authority`]). If the app holds
         /// a newer one now, or acts by another, the message goes by what stands now.
         by: ([u8; 32], [[u8; 32]; 2]),
@@ -3768,14 +3771,20 @@ impl App {
         };
         match trying.reread.take() {
             None => {}
-            Some(Reread::Refused { by, reads, tried }) => {
+            Some(Reread::Address(answered, generation, tried)) => {
+                self.peer_rereads.insert(to, self.now());
+                if *doc.inbox() == answered && doc.generation() == generation {
+                    return Ok(*tried);
+                }
+            }
+            Some(Reread::NotHosted { by, reads, tried }) => {
                 self.peer_rereads.insert(to, self.now());
                 if by == (doc.hash(), self.authority()) {
                     let read = self.lanes.just_read(&to, self.now()).flatten();
                     let same = read.filter(|(_, copy)| *copy == by.0);
                     // One that began before the answer is followed by another.
                     if same.is_some_and(|(number, _)| number <= reads) {
-                        trying.reread = Some(Reread::Refused { by, reads, tried });
+                        trying.reread = Some(Reread::NotHosted { by, reads, tried });
                         return Ok(Tried::Ask(self.ask_lane_doc(&to)));
                     }
                     trying.confirmed = same.is_some();
@@ -4044,8 +4053,9 @@ impl App {
     }
 
     /// Read the recipient's `identity.json` again, once a lane: the service at the address held
-    /// is no longer its own. The try goes on by a newer copy, or comes to `tried` if there is none.
-    /// A read under way is waited for, and followed by another if it shows none.
+    /// is no longer its own. The try goes on at another address or generation that the newest copy
+    /// names, or comes to `tried` if they are the same. If the service says that it doesn't host the
+    /// recipient, any newer copy counts, and a read under way that shows none is followed by another.
     async fn read_again(
         &mut self,
         lane: &mut Lane,
@@ -4058,10 +4068,19 @@ impl App {
             return Ok(tried);
         };
         lane.reread = true;
-        trying.reread = Some(Reread::Refused {
-            by: (held.hash(), self.authority()),
-            reads: self.peer_requests.reads,
-            tried: Box::new(tried),
+        let is_gone = matches!(
+            tried,
+            Tried::Undeliverable(_, UndeliverableReason::NotHosted)
+        );
+        let tried = Box::new(tried);
+        trying.reread = Some(if is_gone {
+            Reread::NotHosted {
+                by: (held.hash(), self.authority()),
+                reads: self.peer_requests.reads,
+                tried,
+            }
+        } else {
+            Reread::Address(held.inbox().clone(), held.generation(), tried)
         });
         Ok(Tried::Ask(self.ask_lane_doc(&item.to)))
     }
