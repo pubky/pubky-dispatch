@@ -793,6 +793,10 @@ pub enum ReplyGrantOnRelease {
     /// restore held (Dispatch spec 12.4): the backup can't say what was removed since. A
     /// copy of the message queued again while a kept batch still holds a withheld one
     /// stays withheld.
+    ///
+    /// It doesn't reach a grant whose own batch an earlier try of the delivery kept already,
+    /// sent or not. That batch names only the recipient, whom another message may owe the
+    /// grant too, and it goes as any kept batch.
     Withheld,
 }
 
@@ -2675,7 +2679,8 @@ impl App {
     ///
     /// `reply_grant` is the protocol's choice for the reply grant the message's signed content
     /// calls for ([`ReplyGrantOnRelease`]). [`ReplyGrantOnRelease::Withheld`] is in the commit
-    /// that queues the message, so no delivery of it ever writes the grant.
+    /// that queues the message, so no later step of its delivery writes the grant; a grant
+    /// kept in a batch of its own before the call still goes.
     ///
     /// The call queues the message once however often it is made, while the outbox holds
     /// it or the app keeps it as sent; it then returns the `msg_id` and changes nothing, but
