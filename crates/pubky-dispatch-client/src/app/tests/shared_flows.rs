@@ -22067,6 +22067,8 @@ async fn test_record_put_back_restore_keeps_positions_apart_by_generation() {
         later["observation"]["delete"]["version"][0] = json!(2);
         value["put_backs"].as_array_mut().unwrap().push(later);
         value["meta"]["generation"] = json!(2);
+        let next = s.w.signer.sign_next(|body| body.generation = 2).unwrap();
+        value["own_doc"] = serde_json::to_value(next.signed()).unwrap();
         let edited =
             crate::app::AppBackup::from_bytes(&serde_json::to_vec(&value).unwrap()).unwrap();
         let restored = App::restore(
@@ -24612,4 +24614,163 @@ async fn test_records_read_fresh_with_head_kept_read_gives_a_position_only_when_
         (reason, head),
         (KeptReason::NotFound, Some(tip_position(&s)))
     );
+}
+
+#[tokio::test]
+async fn test_restore_backup_unchanged_control() {
+    let s = Setup::new();
+    let app = s.join("wallet").await;
+    let backup = app.backup().await.unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let requests = s.log().len();
+    let restored = Box::pin(App::restore(
+        s.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        s.protocol.clone(),
+        World::config(),
+        &backup,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(restored.state.meta, backup.meta);
+    assert_eq!(restored.state.own_doc.signed(), &backup.own_doc);
+    assert!(!store.is_empty(&restored.ns));
+    assert_eq!(s.log().len(), requests);
+}
+
+async fn assert_restore_backup_mutation_rejected(
+    changed: &str,
+    mutate: impl FnOnce(&mut crate::app::AppBackup),
+) {
+    let s = Setup::new();
+    let app = s.join("wallet").await;
+    let mut backup = app.backup().await.unwrap();
+    mutate(&mut backup);
+    let ns = app.ns.clone();
+
+    for in_place in [false, true] {
+        let store = if in_place {
+            Arc::clone(&s.w.store)
+        } else {
+            Arc::new(MemoryStore::new())
+        };
+        let before = store.scan(&ns, b"", None, u32::MAX).unwrap();
+        let requests = s.log().len();
+        let result = Box::pin(App::restore(
+            s.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+            s.protocol.clone(),
+            World::config(),
+            &backup,
+        ))
+        .await;
+        match result {
+            Err(AppError::InvalidData(_)) => {}
+            Err(error) => panic!("{changed}, in_place={in_place}: {error:?}"),
+            Ok(_) => panic!("{changed}, in_place={in_place}: invalid backup restored"),
+        }
+        assert_eq!(
+            s.log().len(),
+            requests,
+            "{changed}, in_place={in_place}: reached transport"
+        );
+        assert_eq!(
+            store.scan(&ns, b"", None, u32::MAX).unwrap(),
+            before,
+            "{changed}, in_place={in_place}: changed the destination"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_restore_backup_same_generation_origin_mutation_is_invalid_before_transport() {
+    assert_restore_backup_mutation_rejected("origin", |backup| {
+        backup.meta.origin = "https://changed.example".into();
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_restore_backup_same_generation_service_key_mutation_is_invalid_before_transport() {
+    assert_restore_backup_mutation_rejected("service_key", |backup| {
+        backup.meta.service_key = [0x42; 32];
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_restore_backup_generation_increase_is_invalid_before_transport() {
+    assert_restore_backup_mutation_rejected("generation", |backup| {
+        backup.meta.generation += 1;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_restore_backup_generation_and_route_mutation_is_invalid_before_transport() {
+    assert_restore_backup_mutation_rejected("generation and route", |backup| {
+        backup.meta.generation += 1;
+        backup.meta.origin = "https://changed.example".into();
+        backup.meta.service_key = [0x42; 32];
+    })
+    .await;
+}
+
+async fn assert_restore_backup_newer_signed_route_is_followed(same_origin: bool) {
+    use super::moves::{NEXT, next_key, publish_at};
+
+    let s = Setup::new();
+    let app = s.join("wallet").await;
+    let mut backup = app.backup().await.unwrap();
+    let signing = next_key();
+    let next = if same_origin {
+        s.w.dispatch.change_key_into(signing.to_bytes())
+    } else {
+        s.w.dispatch.import_into_at(signing.to_bytes(), NEXT)
+    };
+    let origin = if same_origin { ORIGIN } else { NEXT };
+    s.router.add_dispatch(origin, &next);
+    let own_doc = publish_at(
+        &s.w,
+        &next,
+        pubky_dispatch_core::records::Inbox::new(origin, signing.verifying_key().to_bytes()),
+        2,
+        None,
+    );
+    assert_eq!(own_doc.generation(), backup.meta.generation + 1);
+    assert_ne!(own_doc.inbox().service_key, backup.meta.service_key);
+    assert_eq!(own_doc.inbox().url == backup.meta.origin, same_origin);
+    backup.own_doc = own_doc.signed().clone();
+
+    let mut restored = Box::pin(App::restore(
+        s.env_on(Arc::new(MemoryStore::new())),
+        s.protocol.clone(),
+        World::config(),
+        &backup,
+    ))
+    .await
+    .unwrap();
+    assert!(restored.provider_superseded());
+    assert_eq!(restored.state.meta, backup.meta);
+    assert_eq!(restored.state.own_doc.hash(), own_doc.hash());
+    assert_eq!(
+        restored.follow_provider().await.unwrap(),
+        crate::app::ProviderStatus::Followed { generation: 2 }
+    );
+    assert_eq!(restored.state.meta.generation, 2);
+    assert_eq!(restored.state.meta.origin, origin);
+    assert_eq!(
+        restored.state.meta.service_key,
+        signing.verifying_key().to_bytes()
+    );
+    assert_eq!(restored.state.own_doc.hash(), own_doc.hash());
+    assert_eq!(
+        restored.follow_provider().await.unwrap(),
+        crate::app::ProviderStatus::Current
+    );
+}
+
+#[tokio::test]
+async fn test_restore_backup_newer_signed_route_is_followed() {
+    for same_origin in [false, true] {
+        assert_restore_backup_newer_signed_route_is_followed(same_origin).await;
+    }
 }

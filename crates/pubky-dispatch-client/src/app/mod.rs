@@ -3038,6 +3038,17 @@ impl App {
             };
             let own_doc = IdentityDoc::verify(&backup.own_doc, &meta.identity)
                 .map_err(|_| invalid("its identity.json doesn't verify"))?;
+            if own_doc.generation() < meta.generation {
+                return Err(invalid("its identity.json is behind its metadata"));
+            }
+            if own_doc.generation() == meta.generation
+                && (own_doc.inbox().url != meta.origin
+                    || own_doc.inbox().service_key != meta.service_key)
+            {
+                return Err(invalid(
+                    "its identity.json and metadata disagree at the same generation",
+                ));
+            }
             let ns = client_namespace(&meta.app_id);
             // A restore in place keeps the store's event epoch and counter, and what the store
             // holds of what the app still owes its protocol: the duty events not
