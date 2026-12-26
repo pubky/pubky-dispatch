@@ -278,6 +278,31 @@ async fn test_history_counts_what_is_lacking_without_opening_the_index_again() {
     assert_eq!(costs[0], costs[1]);
 }
 
+/// After a failed save the app still shows what moved, before its next read loads its state again.
+#[tokio::test]
+async fn test_history_shows_what_moved_after_a_failed_save() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    filed_alone(&s, &mut phone, &["a"]).await;
+    fill(&s, &mut phone).await;
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    phone.env.store = StoreHandle::inline(store.clone());
+    store.fail_put_once(b"");
+    let put = phone
+        .put_record(&s.target("b"), &value(&["1"]), vec![])
+        .await;
+    assert!(put.is_err());
+    let asked = [wanted(&s, &phone, "a")];
+    let refused = phone.look_up(&asked).await;
+    assert!(matches!(
+        refused,
+        Err(AppError::Refused(Refusal::NotNow(_)))
+    ));
+    assert_eq!(filed_values(&s, &phone, "a").await, [value(&["1"])]);
+    assert_eq!(phone.filed_records(&items().name).await.unwrap().len(), 1);
+    assert_eq!(left(&phone).await, 0);
+}
+
 /// What moved is read first: a write that the Dispatch refuses, of a record that would move, holds
 /// none of it up.
 #[tokio::test]

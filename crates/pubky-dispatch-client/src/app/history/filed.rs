@@ -141,12 +141,12 @@ impl App {
     ///
     /// They are there to show what moved. Whether a record is at the Dispatch, or whether one was
     /// ever written, is for [`App::shared_record`] and [`App::moved`] to say.
-    /// [`App::filed_left`] says whether the device lacks any.
+    /// [`App::filed_left`] says whether the device lacks any. Both answer after a failed save too: a
+    /// list doesn't go away for it.
     ///
     /// # Errors
     ///
-    /// A store failure, or [`super::super::Refusal::NotNow`] after a failed save until the next
-    /// [`App::receive`].
+    /// A store failure.
     pub async fn filed_records(&self, collection: &str) -> Result<Vec<FiledCopy>, AppError> {
         self.filed_under(collection, "").await
     }
@@ -182,13 +182,12 @@ impl App {
     ///
     /// # Errors
     ///
-    /// As [`App::moved`].
+    /// A store failure, or [`super::super::Refusal::Usage`] for a history the protocol can't have.
     pub async fn filed_left(
         &self,
         collection: &str,
         here: &BTreeSet<[u8; 32]>,
     ) -> Result<usize, AppError> {
-        self.require_loaded()?;
         let here: BTreeSet<_> = here.iter().map(key_prefix).collect();
         let mut left = 0_usize;
         for place in self.histories_of(collection).await? {
@@ -219,7 +218,6 @@ impl App {
 
     /// [`App::filed_records`] whose keys begin with `head`, in base64url.
     async fn filed_under(&self, collection: &str, head: &str) -> Result<Vec<FiledCopy>, AppError> {
-        self.require_loaded()?;
         let prefix = values_prefix(&self.collection_id(collection)) + head;
         let rows: Vec<(_, ValueRow)> = self.reader().scan(&prefix).await?;
         let mut members = BTreeMap::new();
