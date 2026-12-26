@@ -438,9 +438,7 @@ async fn test_history_keeps_a_copy_whose_file_only_an_earlier_index_has() {
     let live = value(&["1"]);
     let put = phone.put_record(&s.target("a"), &live, vec![]).await;
     put.unwrap();
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, _) = name_index_with_a(&s, &mut phone).await;
     tablet.receive(None).await.unwrap();
     background(&s, &mut tablet).await;
     let other = put_file(&s, &phone, &[("b", &["1"])]);

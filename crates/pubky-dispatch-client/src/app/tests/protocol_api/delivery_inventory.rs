@@ -1683,11 +1683,8 @@ async fn test_delivery_origin_reload_and_both_restore_modes_preserve_snapshot() 
             assert_eq!(item.origin, origin);
             assert!(item.held && !item.resend);
             assert!(
-                in_place
-                    .outbox_record(signed.msg_id())
+                outbox_replay_deadline(&in_place, signed.msg_id())
                     .await
-                    .unwrap()
-                    .replay_until_ms()
                     .is_some()
             );
             let repeated = in_place.backup().await.unwrap();

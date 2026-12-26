@@ -206,6 +206,14 @@ async fn name_root(app: &mut App, root: [u8; 32]) {
     app.put_record(&history(), &value, vec![]).await.unwrap();
 }
 
+/// Name an index with one file containing just the record "a" with value "1".
+async fn name_index_with_a(s: &Setup, phone: &mut App) -> (ListedFile, [u8; 32]) {
+    let file = put_file(s, phone, &[("a", &["1"])]);
+    let root = put_index(s, phone, std::slice::from_ref(&file));
+    name_root(phone, root).await;
+    (file, root)
+}
+
 async fn moved(s: &Setup, app: &App, natural: &str) -> Moved {
     moved_of(s, app, natural, 0).await
 }
@@ -506,9 +514,7 @@ async fn test_history_index_is_read_once_and_kept() {
     // Without a history record there is nothing to read, and nobody is asked.
     assert_eq!(background(&s, &mut tablet).await, 0);
     s.w.homeserver.set_down(false);
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, &[file]);
-    name_root(&mut phone, root).await;
+    let (_, root) = name_index_with_a(&s, &mut phone).await;
     tablet.receive(None).await.unwrap();
     // The root, then its page.
     assert_eq!(background(&s, &mut tablet).await, 2);
@@ -578,9 +584,7 @@ async fn test_history_index_that_cant_be_read_is_asked_for_once() {
         for changed in [None, Some(b"{}".as_slice())] {
             let s = with_history();
             let mut phone = joined(&s, "phone").await;
-            let file = put_file(&s, &phone, &[("a", &["1"])]);
-            let root = put_index(&s, &phone, &[file]);
-            name_root(&mut phone, root).await;
+            let (_, root) = name_index_with_a(&s, &mut phone).await;
             let name = match kind {
                 StoredKind::Root => root,
                 _ => unb64_array(&pages_there(&s)[0]).unwrap(),
@@ -614,9 +618,7 @@ async fn test_history_index_replaced_meanwhile_is_read_from_the_record_now() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    let earlier = put_index(&s, &phone, std::slice::from_ref(&first));
-    name_root(&mut phone, earlier).await;
+    let (first, earlier) = name_index_with_a(&s, &mut phone).await;
     tablet.receive(None).await.unwrap();
     let second = put_file(&s, &phone, &[("b", &["2"])]);
     let root = put_index(&s, &phone, &[first, second]);
@@ -633,9 +635,7 @@ async fn test_history_index_replaced_meanwhile_is_read_from_the_record_now() {
 async fn test_history_index_is_read_at_the_current_homeserver_only() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, &[file]);
-    name_root(&mut phone, root).await;
+    let (_, root) = name_index_with_a(&s, &mut phone).await;
     s.w.homeserver.set_left(true);
     assert_eq!(background(&s, &mut phone).await, 1);
     s.w.homeserver.set_left(false);
@@ -938,9 +938,7 @@ async fn test_history_loss_drops_a_kept_history_record_alone() {
 async fn test_history_has_one_run_at_a_time() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, root) = name_index_with_a(&s, &mut phone).await;
     let mut first = HistoryRun::reading();
     let task: HistoryTask = phone.next_history_task(&mut first).await.unwrap().unwrap();
     // Neither the run itself, whose answer isn't in, nor another one goes on.
@@ -971,9 +969,7 @@ async fn test_history_answer_to_another_run_changes_nothing() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, &[file]);
-    name_root(&mut phone, root).await;
+    name_index_with_a(&s, &mut phone).await;
     tablet.receive(None).await.unwrap();
     let homeserver = s.w.homeserver.as_ref();
     let mut run = HistoryRun::reading();
@@ -995,9 +991,7 @@ async fn test_history_answer_to_another_run_for_the_same_history_changes_nothing
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, _) = name_index_with_a(&s, &mut phone).await;
     tablet.receive(None).await.unwrap();
     let asked = [wanted(&s, &phone, "a")];
     let [mut run, mut other, mut third] = [(); 3].map(|()| HistoryRun::index_of(&asked));
@@ -1109,9 +1103,7 @@ async fn test_history_index_on_the_device_says_that_records_moved() {
             background(&s, &mut phone).await;
         }
         assert_eq!(moved(&s, &phone, "a").await, Moved::NoHistory);
-        let file = put_file(&s, &phone, &[("a", &["1"])]);
-        let root = put_index(&s, &phone, std::slice::from_ref(&file));
-        name_root(&mut phone, root).await;
+        let (file, _) = name_index_with_a(&s, &mut phone).await;
         background(&s, &mut phone).await;
         let listed = Moved::Listed(vec![file.name]);
         assert_eq!(moved(&s, &phone, "a").await, listed);
@@ -1134,9 +1126,7 @@ async fn test_history_index_on_the_device_says_that_records_moved() {
 async fn test_history_rows_go_when_the_app_leaves() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, &[file]);
-    name_root(&mut phone, root).await;
+    name_index_with_a(&s, &mut phone).await;
     background(&s, &mut phone).await;
     assert!(kept(&phone).await.0.is_some());
     assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);

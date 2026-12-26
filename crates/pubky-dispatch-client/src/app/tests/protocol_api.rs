@@ -5212,6 +5212,13 @@ async fn wallet_with_a_queued_note(
     (wallet, shop, signed)
 }
 
+async fn outbox_replay_deadline(app: &App, msg_id: &str) -> Option<u64> {
+    app.outbox_record(msg_id)
+        .await
+        .unwrap_or_else(|| panic!("missing outbox record for {msg_id}"))
+        .replay_until_ms()
+}
+
 /// `backup` restored for alice's wallet onto a new store.
 async fn restored_wallet(p: &Pair, protocol: &Arc<ApiProtocol>, backup: &AppBackup) -> App {
     let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
@@ -5402,11 +5409,7 @@ async fn test_backup_outbox_restore_held_message_is_given_up_at_its_deadline() {
     let (p, protocol, mut wallet, mut shop) = wallet_and_shop().await;
     let msg_id = wallet.queue(Pair::note(&p.bob, "hello")).await.unwrap();
     assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&wallet, &msg_id).await,
         None,
         "never tried"
     );
@@ -5595,11 +5598,7 @@ async fn test_outbox_first_send_lost_answer_gives_up_as_unknown_past_replay_dead
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1);
     let expected_deadline = START - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS;
     assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&wallet, &msg_id).await,
         Some(expected_deadline)
     );
     shop.receive_and_look_up(None).await.unwrap();
@@ -5648,11 +5647,7 @@ async fn test_outbox_first_send_retry_reopen_and_restore_keep_replay_deadline() 
     assert!(matches!(delivery, Delivery::Queued { .. }), "{delivery:?}");
     let deadline = START - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS;
     assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&wallet, &msg_id).await,
         Some(deadline)
     );
     // Advancing the clock and retrying keeps the first send's deadline rather than moving it.
@@ -5664,11 +5659,7 @@ async fn test_outbox_first_send_retry_reopen_and_restore_keep_replay_deadline() 
     let report = wallet.flush_outbox().await.unwrap();
     assert_eq!(report.queued, vec![msg_id.clone()], "{report:?}");
     assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&wallet, &msg_id).await,
         Some(deadline)
     );
     // Reopening the store after another clock advance and retrying still keeps the deadline.
@@ -5684,11 +5675,7 @@ async fn test_outbox_first_send_retry_reopen_and_restore_keep_replay_deadline() 
     .await
     .unwrap();
     assert_eq!(
-        loaded
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&loaded, &msg_id).await,
         Some(deadline)
     );
     p.bob.dispatch().fail_next(Fault::Unreachable {
@@ -5698,11 +5685,7 @@ async fn test_outbox_first_send_retry_reopen_and_restore_keep_replay_deadline() 
     let report = loaded.flush_outbox().await.unwrap();
     assert_eq!(report.queued, vec![msg_id.clone()], "{report:?}");
     assert_eq!(
-        loaded
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&loaded, &msg_id).await,
         Some(deadline)
     );
     // A backup taken later and restored does not extend the deadline to the backup's window.
@@ -5712,11 +5695,7 @@ async fn test_outbox_first_send_retry_reopen_and_restore_keep_replay_deadline() 
     drop(loaded);
     let mut restored = restored_wallet(&p, &protocol, &backup).await;
     assert_eq!(
-        restored
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&restored, &msg_id).await,
         Some(deadline)
     );
     p.clock.set_ms(deadline + 1);
@@ -5840,11 +5819,7 @@ async fn test_outbox_first_send_lost_answer_accepted_on_retry_keeps_replay_deadl
     assert!(matches!(delivery, Delivery::Queued { .. }), "{delivery:?}");
     let deadline = START - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS;
     assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&wallet, &msg_id).await,
         Some(deadline)
     );
     // Bob processes the first delivery so his Dispatch drops the inbox entry. Clear the
@@ -5977,27 +5952,13 @@ async fn test_send_held_before_first_attempt_gets_full_replay_window_from_first_
     let signed = wallet.sign_message(Pair::note(&p.bob, "held")).unwrap();
     let msg_id = wallet.queue_signed(signed).await.unwrap();
     assert!(wallet.hold_message("sample", &msg_id).await.unwrap());
-    assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
-        None
-    );
+    assert_eq!(outbox_replay_deadline(&wallet, &msg_id).await, None);
     // Held for 20 days: flushing does not attach a deadline.
     let first_send_at = START + 20 * DAY_MS;
     p.clock.set_ms(first_send_at);
     let report = wallet.flush_outbox().await.unwrap();
     assert_eq!(report.queued, vec![msg_id.clone()], "{report:?}");
-    assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
-        None
-    );
+    assert_eq!(outbox_replay_deadline(&wallet, &msg_id).await, None);
     // Released on day 20 and first attempted with a lost answer: the deadline anchors at
     // day 20, not day 0 (`created_at`).
     wallet
@@ -6011,11 +5972,7 @@ async fn test_send_held_before_first_attempt_gets_full_replay_window_from_first_
     assert_eq!(report.queued, vec![msg_id.clone()], "{report:?}");
     let deadline = first_send_at - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS;
     assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&wallet, &msg_id).await,
         Some(deadline)
     );
     // On day 31 (past `created_at + 30d`, inside `first_send_at + 30d - tolerance`), retries
@@ -6029,11 +5986,7 @@ async fn test_send_held_before_first_attempt_gets_full_replay_window_from_first_
     assert_eq!(report.queued, vec![msg_id.clone()], "{report:?}");
     assert!(p.bob.dispatch().lock().faults.is_empty());
     assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&wallet, &msg_id).await,
         Some(deadline)
     );
     // Past day 50 less clock tolerance, the delivery is given up as unknown.
@@ -6060,11 +6013,7 @@ async fn test_outbox_first_send_preserves_existing_restored_replay_deadline() {
     let mut restored = restored_wallet(&p, &protocol, &backup).await;
     let restored_deadline = START - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS;
     assert_eq!(
-        restored
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&restored, &msg_id).await,
         Some(restored_deadline)
     );
     p.bob.dispatch().fail_next(Fault::LoseAnswer {
@@ -6118,14 +6067,7 @@ async fn test_outbox_validation_refuses_attempted_item_without_replay_deadline()
     )
     .await
     .unwrap();
-    assert!(
-        loaded
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms()
-            .is_some()
-    );
+    assert!(outbox_replay_deadline(&loaded, &msg_id).await.is_some());
     let _ = restored_wallet(&p, &protocol, &backup).await;
     // Strip `replay_until_ms` from the attempted outbox item in the store.
     let key = format!("out/{msg_id}");
@@ -6217,11 +6159,7 @@ async fn test_outbox_first_send_retry_waits_when_own_dispatch_is_unreachable() {
     assert_eq!(p.bob.dispatch().entries_from(&alice), 0);
     let deadline = START - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS;
     assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&wallet, &msg_id).await,
         Some(deadline)
     );
     // Past the cached service-time freshness window yet inside the replay deadline, alice's
@@ -6290,11 +6228,7 @@ async fn test_outbox_first_send_403_on_append_gives_up_at_replay_deadline() {
     assert!(p.bob.dispatch().lock().faults.is_empty());
     let deadline = START - CLOCK_TOLERANCE_MS + SENT_RETENTION_MS;
     assert_eq!(
-        wallet
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&wallet, &msg_id).await,
         Some(deadline)
     );
     // Spaced retries before the replay deadline stay queued and keep counting 403 answers.
@@ -6722,11 +6656,8 @@ async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_de
             .await
             .unwrap();
         release_held(&mut restored, "sample").await;
-        let deadline = restored
-            .outbox_record(signed.msg_id())
+        let deadline = outbox_replay_deadline(&restored, signed.msg_id())
             .await
-            .unwrap()
-            .replay_until_ms()
             .unwrap();
         p.clock.set_ms(deadline - 1);
         let bob = p.bob.identity().public();
@@ -6783,11 +6714,8 @@ async fn test_backup_replay_waits_after_a_clock_jump_and_reopens_with_a_fresh_sa
         .await
         .unwrap();
     release_held(&mut restored, "sample").await;
-    let deadline = restored
-        .outbox_record(signed.msg_id())
+    let deadline = outbox_replay_deadline(&restored, signed.msg_id())
         .await
-        .unwrap()
-        .replay_until_ms()
         .unwrap();
     p.clock.set_ms(deadline - 10);
     device.set_ms(deadline - 10 - 2 * MINUTE);
@@ -6835,11 +6763,8 @@ async fn test_backup_outbox_deadline_survives_a_later_backup() {
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     let mut first = restored_wallet(&p, &protocol, &backup).await;
-    let deadline = first
-        .outbox_record(signed.msg_id())
+    let deadline = outbox_replay_deadline(&first, signed.msg_id())
         .await
-        .unwrap()
-        .replay_until_ms()
         .unwrap();
     assert!(deadline <= START + SENT_RETENTION_MS - CLOCK_TOLERANCE_MS);
     p.clock.advance_ms(20 * DAY_MS);
@@ -6847,11 +6772,7 @@ async fn test_backup_outbox_deadline_survives_a_later_backup() {
     drop(first);
     let mut second = restored_wallet(&p, &protocol, &later).await;
     assert_eq!(
-        second
-            .outbox_record(signed.msg_id())
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&second, signed.msg_id()).await,
         Some(deadline)
     );
     shop.invite(&p.alice.identity().public()).await.unwrap();
@@ -7147,11 +7068,8 @@ async fn test_backup_outbox_deadline_starts_at_the_verified_service_time() {
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
     let restored = restored_wallet(&p, &protocol, &backup).await;
-    let deadline = restored
-        .outbox_record(signed.msg_id())
+    let deadline = outbox_replay_deadline(&restored, signed.msg_id())
         .await
-        .unwrap()
-        .replay_until_ms()
         .unwrap();
     assert_eq!(deadline, START + SENT_RETENTION_MS - CLOCK_TOLERANCE_MS);
 }
@@ -7186,11 +7104,7 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
         .unwrap();
     release_held(&mut running, "sample").await;
     assert_eq!(
-        running
-            .outbox_record(existing.msg_id())
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&running, existing.msg_id()).await,
         Some(earlier_deadline)
     );
     // Persist an older snapshot service time `stored_time` and queue a fresh message.
@@ -7246,20 +7160,12 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
     release_held(&mut restored, "sample").await;
     assert_eq!(restored.highest_service_time(), None);
     assert_eq!(
-        restored
-            .outbox_record(existing.msg_id())
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&restored, existing.msg_id()).await,
         Some(earlier_deadline),
         "existing earlier deadline survives a layered backup taken at a newer live service time"
     );
     assert_eq!(
-        restored
-            .outbox_record(fresh.msg_id())
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&restored, fresh.msg_id()).await,
         Some(live_time + SENT_RETENTION_MS - CLOCK_TOLERANCE_MS),
         "fresh item anchors to the live verified service time, not stale snapshot or skewed clock"
     );
@@ -7399,11 +7305,7 @@ async fn test_backup_clock_unreachable_time_still_drops_firm_undeliverable() {
     let mut restored = restored_wallet(&p, &protocol, &backup).await;
     release_held(&mut restored, "sample").await;
     assert_eq!(
-        restored
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&restored, &msg_id).await,
         Some(START + 50 * DAY_MS - CLOCK_TOLERANCE_MS)
     );
 
@@ -7505,23 +7407,7 @@ async fn test_hold_queued_holds_what_a_kept_batch_queues() {
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-    p.alice
-        .dispatch()
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    let batch = OpBatch::new()
-        .op(OpKind::AllowPut {
-            pubky: [9; 32],
-            reason: pubky_dispatch_core::admission::PeerReason::Reply,
-        })
-        .queue(signed.clone());
-    assert!(
-        wallet
-            .submit_batch(batch)
-            .await
-            .unwrap_err()
-            .kept_batch()
-            .is_some()
-    );
+    kept_after_lost_answer(&p, &mut wallet, &signed).await;
     wallet.hold_queued(&bob).await.unwrap();
     wallet.receive(None).await.unwrap();
     assert!(wallet.kept_batches().await.unwrap().is_empty(), "settled");
@@ -7547,23 +7433,7 @@ async fn test_withdraw_queued_gives_up_queued_and_kept_batch_messages() {
     let first = wallet.sign_message(Pair::note(&p.bob, "first")).unwrap();
     wallet.queue_signed(first.clone()).await.unwrap();
     let second = wallet.sign_message(Pair::note(&p.bob, "second")).unwrap();
-    p.alice
-        .dispatch()
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    let batch = OpBatch::new()
-        .op(OpKind::AllowPut {
-            pubky: [9; 32],
-            reason: pubky_dispatch_core::admission::PeerReason::Reply,
-        })
-        .queue(second.clone());
-    assert!(
-        wallet
-            .submit_batch(batch)
-            .await
-            .unwrap_err()
-            .kept_batch()
-            .is_some()
-    );
+    kept_after_lost_answer(&p, &mut wallet, &second).await;
     wallet.take_events();
     let withdrawn = wallet.withdraw_queued(&bob).await.unwrap();
     assert_eq!(
@@ -7738,23 +7608,7 @@ async fn test_hold_queued_holds_what_a_kept_batch_queues_when_a_write_settles_it
     let bob = p.bob.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-    p.alice
-        .dispatch()
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    let batch = OpBatch::new()
-        .op(OpKind::AllowPut {
-            pubky: [9; 32],
-            reason: pubky_dispatch_core::admission::PeerReason::Reply,
-        })
-        .queue(signed.clone());
-    assert!(
-        wallet
-            .submit_batch(batch)
-            .await
-            .unwrap_err()
-            .kept_batch()
-            .is_some()
-    );
+    kept_after_lost_answer(&p, &mut wallet, &signed).await;
     wallet.hold_queued(&bob).await.unwrap();
     wallet
         .submit_batch(OpBatch::new().op(OpKind::AllowPut {
@@ -8004,23 +7858,7 @@ async fn test_hold_message_holds_what_a_kept_batch_queues() {
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-    p.alice
-        .dispatch()
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    let batch = OpBatch::new()
-        .op(OpKind::AllowPut {
-            pubky: [9; 32],
-            reason: pubky_dispatch_core::admission::PeerReason::Reply,
-        })
-        .queue(signed.clone());
-    assert!(
-        wallet
-            .submit_batch(batch)
-            .await
-            .unwrap_err()
-            .kept_batch()
-            .is_some()
-    );
+    kept_after_lost_answer(&p, &mut wallet, &signed).await;
     assert!(
         wallet
             .hold_message("sample", signed.msg_id())
@@ -8470,6 +8308,17 @@ async fn kept_with(p: &Pair, wallet: &mut App, signed: &SignedMessage) {
         path: "ops".into(),
         after: 0,
     });
+    submit_kept_batch(wallet, signed).await;
+}
+
+async fn kept_after_lost_answer(p: &Pair, wallet: &mut App, signed: &SignedMessage) {
+    p.alice
+        .dispatch()
+        .fail_next(Fault::LoseAnswer { path: "ops".into() });
+    submit_kept_batch(wallet, signed).await;
+}
+
+async fn submit_kept_batch(wallet: &mut App, signed: &SignedMessage) {
     let batch = OpBatch::new()
         .op(OpKind::AllowPut {
             pubky: [9; 32],
@@ -8941,11 +8790,8 @@ async fn test_backup_outbox_restore_in_place_keeps_the_earliest_deadline_of_both
     let first = wallet.backup().await.unwrap();
     drop(wallet);
     let mut other = restored_wallet(&p, &protocol, &first).await;
-    let earliest = other
-        .outbox_record(&msg_id)
+    let earliest = outbox_replay_deadline(&other, &msg_id)
         .await
-        .unwrap()
-        .replay_until_ms()
         .expect("the restore's deadline");
     p.clock.advance_ms(60 * MINUTE);
     let second = other.backup().await.unwrap();
@@ -8953,11 +8799,7 @@ async fn test_backup_outbox_restore_in_place_keeps_the_earliest_deadline_of_both
     let second = AppBackup::from_bytes(&second.to_bytes().unwrap()).unwrap();
     let restored = p.restore_on(&store, &protocol, &second).await.unwrap();
     assert_eq!(
-        restored
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&restored, &msg_id).await,
         Some(earliest)
     );
 }
@@ -9390,12 +9232,7 @@ async fn test_backup_outbox_restore_of_a_newer_backup_keeps_the_stores_earlier_d
     let (older, newer, msg_id) = backups_before_and_after_a_resend(&p, &protocol).await;
     let store = Arc::new(MemoryStore::new());
     let first = p.restore_on(&store, &protocol, &older).await.unwrap();
-    let until = first
-        .outbox_record(&msg_id)
-        .await
-        .unwrap()
-        .replay_until_ms()
-        .unwrap();
+    let until = outbox_replay_deadline(&first, &msg_id).await.unwrap();
     drop(first);
     let restored = p.restore_on(&store, &protocol, &newer).await.unwrap();
     let listed = restored.queued_messages("sample").await.unwrap();
@@ -9411,21 +9248,12 @@ async fn test_backup_outbox_restore_of_a_newer_backup_keeps_the_stores_earlier_d
         "the backup's re-send, under the store's restore hold"
     );
     assert_eq!(
-        restored
-            .outbox_record(&msg_id)
-            .await
-            .unwrap()
-            .replay_until_ms(),
+        outbox_replay_deadline(&restored, &msg_id).await,
         Some(until)
     );
     // The backup's own deadline is the later one.
     let alone = restored_wallet(&p, &protocol, &newer).await;
-    let later = alone
-        .outbox_record(&msg_id)
-        .await
-        .unwrap()
-        .replay_until_ms()
-        .unwrap();
+    let later = outbox_replay_deadline(&alone, &msg_id).await.unwrap();
     assert!(later > until, "{later} {until}");
 }
 
@@ -9783,23 +9611,7 @@ async fn test_withdraw_message_gives_up_a_kept_batch_message() {
     let alice = p.alice.identity().public();
     shop.invite(&alice).await.unwrap();
     let signed = wallet.sign_message(Pair::note(&p.bob, "hello")).unwrap();
-    p.alice
-        .dispatch()
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    let batch = OpBatch::new()
-        .op(OpKind::AllowPut {
-            pubky: [9; 32],
-            reason: pubky_dispatch_core::admission::PeerReason::Reply,
-        })
-        .queue(signed.clone());
-    assert!(
-        wallet
-            .submit_batch(batch)
-            .await
-            .unwrap_err()
-            .kept_batch()
-            .is_some()
-    );
+    kept_after_lost_answer(&p, &mut wallet, &signed).await;
     wallet.take_events();
     assert!(
         wallet
@@ -9850,16 +9662,7 @@ async fn test_withdraw_unsent_message_gives_up_one_that_never_left() {
                 assert!(matches!(delivery, Some(Delivery::Queued { tries: 1, .. })));
             }
             _ => {
-                let lost = Fault::LoseAnswer { path: "ops".into() };
-                p.alice.dispatch().fail_next(lost);
-                let batch = OpBatch::new()
-                    .op(OpKind::AllowPut {
-                        pubky: [9; 32],
-                        reason: pubky_dispatch_core::admission::PeerReason::Reply,
-                    })
-                    .queue(signed.clone());
-                let error = wallet.submit_batch(batch).await.unwrap_err();
-                assert!(error.kept_batch().is_some());
+                kept_after_lost_answer(&p, &mut wallet, &signed).await;
             }
         }
         wallet.take_events();

@@ -60,9 +60,7 @@ async fn test_history_rests_after_an_index_the_homeserver_doesnt_give() {
     for refused in [true, false] {
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
-        let file = put_file(&s, &phone, &[("a", &["1"])]);
-        let root = put_index(&s, &phone, &[file]);
-        name_root(&mut phone, root).await;
+        let (_, root) = name_index_with_a(&s, &mut phone).await;
         let refuses = Refuses {
             homeserver: &s.w.homeserver,
             writes: false,
@@ -182,9 +180,7 @@ async fn test_history_rests_where_it_may_not_write_over_the_record() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, &[file]);
-    name_root(&mut phone, root).await;
+    let (_, root) = name_index_with_a(&s, &mut phone).await;
     tablet.receive(None).await.unwrap();
     *s.protocol.forbidden.lock().unwrap() = Some("x".into());
     let later = json!({ "v": 2, "index": b64(&root), "items": ["x"] });
@@ -426,9 +422,7 @@ async fn assert_moving_run_rests(
 #[tokio::test]
 async fn test_history_moving_app_rests_after_all_of_the_index_was_lost() {
     let (s, mut phone) = with_finished_records().await;
-    let lost = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&lost));
-    name_root(&mut phone, root).await;
+    let (_lost, _) = name_index_with_a(&s, &mut phone).await;
     for kind in [StoredKind::Root, StoredKind::Page, StoredKind::File] {
         for path in paths(&s, kind) {
             s.w.homeserver.remove(s.w.alice.public(), &path);
@@ -480,9 +474,7 @@ async fn test_history_moving_app_rests_after_a_listing_it_cant_read() {
 async fn test_history_moving_app_rests_while_it_cant_write() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, root) = name_index_with_a(&s, &mut phone).await;
     spoil(&s, StoredKind::Root, &root, None);
     s.w.dispatch.fail_next(Fault::Unreachable {
         path: "/ops".into(),

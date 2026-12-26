@@ -9,6 +9,7 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::labels;
 use pubky_dispatch_core::ops::{OpKind, SignedOp};
 use pubky_dispatch_core::records::{AppCert, AppRecord, ListedApp, RemovedApp, RenewedCert};
+use pubky_dispatch_core::recovery::UploadBody;
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::signing::Signs;
@@ -16,7 +17,7 @@ use serde_json::Value;
 
 use super::moves::{ATTEMPT, CLAIM, join_on};
 use super::*;
-use crate::app::{AppBackup, AppEvent, ClaimOp, Evidence, OpBatch};
+use crate::app::{AppBackup, AppEvent, ClaimOp, Evidence, KeptOp, LossInventoryDetails, OpBatch};
 use crate::testing::Fault;
 
 fn phone() -> [u8; 16] {
@@ -165,6 +166,22 @@ async fn keep_pending_renewal(app: &mut App, renewal: AppCert) {
     kept.keep(&mut tx).unwrap();
     app.commit(tx).await.unwrap();
     app.state.renewal = Some(kept);
+}
+
+async fn first_kept_op(app: &App) -> KeptOp {
+    app.shared_evidence()
+        .await
+        .unwrap()
+        .ops
+        .into_iter()
+        .next()
+        .unwrap()
+}
+
+async fn generation_two_upload(app: &App) -> (UploadBody, LossInventoryDetails) {
+    let seen = app.loss_uploads(2).await.unwrap();
+    assert_eq!(seen.len(), 1);
+    app.loss_upload_inputs(&seen[0]).await.unwrap()
 }
 
 async fn clear_claim_evidence(app: &mut App) {
@@ -326,9 +343,7 @@ async fn test_claim_evidence_requires_claims_write() {
 
     let app = follow_loss_at_next(app, &w, &router, &store).await;
     let info = app.recovery_info().await.unwrap().unwrap();
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert_eq!(info.claim_entries_left_out, 1);
     assert!(input.claims.is_empty());
     assert_eq!(details.omitted.len(), 1);
@@ -358,9 +373,7 @@ async fn test_claim_evidence_falls_back_to_a_qualifying_renewal() {
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 0);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].cert, *renewal.signed());
@@ -373,14 +386,7 @@ async fn test_claim_evidence_replaces_an_unqualified_retained_duplicate() {
     app.retain_loss_uploads().await.unwrap();
     app.receive(None).await.unwrap();
     let old = app.cert().clone();
-    let held = app
-        .shared_evidence()
-        .await
-        .unwrap()
-        .ops
-        .into_iter()
-        .next()
-        .unwrap();
+    let held = first_kept_op(&app).await;
     let proof = held.proof.clone().unwrap();
     w.clock.advance_ms(1_000);
     let current = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
@@ -399,9 +405,7 @@ async fn test_claim_evidence_replaces_an_unqualified_retained_duplicate() {
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 0);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].cert, *renewal.signed());
@@ -459,14 +463,7 @@ async fn test_claim_evidence_retained_proof_survives_permission_reduction() {
     let store = Arc::new(MemoryStore::new());
     let (w, _, mut app) = joined_with_entry(&store, None, "wallet").await;
     app.receive(None).await.unwrap();
-    let held = app
-        .shared_evidence()
-        .await
-        .unwrap()
-        .ops
-        .into_iter()
-        .next()
-        .unwrap();
+    let held = first_kept_op(&app).await;
     let proof = held.proof.unwrap();
     let current = reissued_without_claims_write(&w, app.cert(), app.cert().issued_at());
     app.state.cert = current.clone();
@@ -499,9 +496,7 @@ async fn test_claim_evidence_retains_the_pre_reduction_certificate() {
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 0);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].cert, *old.signed());
@@ -513,14 +508,7 @@ async fn test_claim_evidence_rejects_a_malformed_retained_signature() {
     let (w, router, mut app) = joined_with_entry(&store, None, "wallet").await;
     app.retain_loss_uploads().await.unwrap();
     app.receive(None).await.unwrap();
-    let held = app
-        .shared_evidence()
-        .await
-        .unwrap()
-        .ops
-        .into_iter()
-        .next()
-        .unwrap();
+    let held = first_kept_op(&app).await;
     let malformed = SignedDoc::from_parts(&held.op.body_bytes().unwrap(), &[7; 64]);
     clear_claim_evidence(&mut app).await;
     app.keep_evidence(vec![Evidence::Op {
@@ -535,9 +523,7 @@ async fn test_claim_evidence_rejects_a_malformed_retained_signature() {
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 1);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(input.claims.is_empty());
     assert_eq!(details.omitted.len(), 1);
 }
@@ -558,9 +544,7 @@ async fn test_claim_evidence_adoption_before_later_read_keeps_the_certificate() 
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 0);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].cert, *old.signed());
@@ -585,9 +569,7 @@ async fn test_claim_evidence_consecutive_reductions_keep_a_qualifying_certificat
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 0);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].cert, *old.signed());
@@ -600,14 +582,7 @@ async fn test_claim_evidence_host_only_retained_entry_uses_the_historical_certif
     app.retain_loss_uploads().await.unwrap();
     app.receive(None).await.unwrap();
     let old = app.cert().clone();
-    let held = app
-        .shared_evidence()
-        .await
-        .unwrap()
-        .ops
-        .into_iter()
-        .next()
-        .unwrap();
+    let held = first_kept_op(&app).await;
     clear_claim_evidence(&mut app).await;
     w.clock.advance_ms(1_000);
     let reduced = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
@@ -624,9 +599,7 @@ async fn test_claim_evidence_host_only_retained_entry_uses_the_historical_certif
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 0);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].cert, *old.signed());
@@ -638,14 +611,7 @@ async fn test_claim_evidence_rescued_omission_is_not_counted() {
     let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
     app.retain_loss_uploads().await.unwrap();
     app.receive(None).await.unwrap();
-    let held = app
-        .shared_evidence()
-        .await
-        .unwrap()
-        .ops
-        .into_iter()
-        .next()
-        .unwrap();
+    let held = first_kept_op(&app).await;
     let prefix = format!(
         "ocert/{}/",
         pubky_dispatch_core::enc::zbase32_encode(&phone())
@@ -665,9 +631,7 @@ async fn test_claim_evidence_rescued_omission_is_not_counted() {
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 0);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
 }
@@ -678,14 +642,7 @@ async fn test_claim_evidence_unqualified_duplicate_is_omitted_once() {
     let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
     app.retain_loss_uploads().await.unwrap();
     app.receive(None).await.unwrap();
-    let held = app
-        .shared_evidence()
-        .await
-        .unwrap()
-        .ops
-        .into_iter()
-        .next()
-        .unwrap();
+    let held = first_kept_op(&app).await;
     let cert = AppCert::verify(&held.cert, &w.alice.public()).unwrap();
     let read_only =
         reissued_with_permissions(&w, &cert, &[Permission::ClaimsRead], cert.issued_at());
@@ -708,9 +665,7 @@ async fn test_claim_evidence_unqualified_duplicate_is_omitted_once() {
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 1);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(input.claims.is_empty());
     assert_eq!(details.omitted.len(), 1);
 }
@@ -747,9 +702,7 @@ async fn test_claim_evidence_backup_restore_preserves_the_historical_certificate
         let info = app.recovery_info().await.unwrap().unwrap();
         assert_eq!(info.claim_entries_left_out, 0, "layered={layered}");
         assert_eq!(info.loss.unverified, 0, "layered={layered}");
-        let seen = app.loss_uploads(2).await.unwrap();
-        assert_eq!(seen.len(), 1);
-        let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+        let (input, details) = generation_two_upload(&app).await;
         assert!(details.omitted.is_empty());
         assert_eq!(input.claims.len(), 1);
         assert_eq!(input.claims[0].cert, *old.signed(), "layered={layered}");
@@ -791,9 +744,7 @@ async fn test_claim_evidence_restore_keeps_the_newer_live_certificate() {
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 0);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].cert, *qualifying.signed());
@@ -806,14 +757,7 @@ async fn test_claim_evidence_host_only_unqualified_without_proof_is_counted_with
     app.retain_loss_uploads().await.unwrap();
     app.receive(None).await.unwrap();
     let old = app.cert().clone();
-    let held = app
-        .shared_evidence()
-        .await
-        .unwrap()
-        .ops
-        .into_iter()
-        .next()
-        .unwrap();
+    let held = first_kept_op(&app).await;
     clear_claim_evidence(&mut app).await;
     w.clock.advance_ms(1_000);
     let reduced = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
@@ -834,9 +778,7 @@ async fn test_claim_evidence_host_only_unqualified_without_proof_is_counted_with
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 1);
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(input.claims.is_empty());
     assert!(details.omitted.is_empty());
 }
@@ -846,14 +788,7 @@ async fn test_claim_evidence_rescued_omission_without_an_inventory() {
     let store = Arc::new(MemoryStore::new());
     let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
     app.receive(None).await.unwrap();
-    let held = app
-        .shared_evidence()
-        .await
-        .unwrap()
-        .ops
-        .into_iter()
-        .next()
-        .unwrap();
+    let held = first_kept_op(&app).await;
     let prefix = format!(
         "ocert/{}/",
         pubky_dispatch_core::enc::zbase32_encode(&phone())
@@ -881,14 +816,7 @@ async fn test_claim_evidence_duplicate_keeps_the_shared_proof() {
     let (w, router, mut app) = joined_with_entry(&store, None, "wallet").await;
     app.retain_loss_uploads().await.unwrap();
     app.receive(None).await.unwrap();
-    let held = app
-        .shared_evidence()
-        .await
-        .unwrap()
-        .ops
-        .into_iter()
-        .next()
-        .unwrap();
+    let held = first_kept_op(&app).await;
     let proof = held.proof.clone().unwrap();
     app.keep_evidence(vec![Evidence::Op {
         op: held.op,
@@ -901,9 +829,7 @@ async fn test_claim_evidence_duplicate_keeps_the_shared_proof() {
     let app = follow_loss_at_next(app, &w, &router, &store).await;
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.loss.unverified, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].proof, Some(proof.clone()));
@@ -1227,9 +1153,7 @@ async fn test_writer_cert_left_out_entries_are_in_the_recovery_report() {
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.loss.generation, 2);
     assert_eq!(info.claim_entries_left_out, 1);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(input.claims.is_empty());
     assert_eq!(details.omitted.len(), 1);
     assert_eq!(
@@ -1259,14 +1183,7 @@ async fn test_claim_evidence_rescued_omission_keeps_the_shared_proof() {
     let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
     app.retain_loss_uploads().await.unwrap();
     app.receive(None).await.unwrap();
-    let held = app
-        .shared_evidence()
-        .await
-        .unwrap()
-        .ops
-        .into_iter()
-        .next()
-        .unwrap();
+    let held = first_kept_op(&app).await;
     let proof = held.proof.clone().unwrap();
     let prefix = format!(
         "ocert/{}/",
@@ -1286,9 +1203,7 @@ async fn test_claim_evidence_rescued_omission_keeps_the_shared_proof() {
     let app = follow_loss_at_next(app, &w, &router, &store).await;
     let info = app.recovery_info().await.unwrap().unwrap();
     assert_eq!(info.claim_entries_left_out, 0);
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, details) = generation_two_upload(&app).await;
     assert!(details.omitted.is_empty());
     assert_eq!(input.claims.len(), 1);
     assert_eq!(input.claims[0].proof, Some(proof));
@@ -1323,9 +1238,7 @@ async fn test_claim_evidence_unhashable_omitted_entry_doesnt_stop_recovery() {
         let info = app.recovery_info().await.unwrap().unwrap();
         assert_eq!(info.claim_entries_left_out, 1, "retain={retain}");
         if retain {
-            let seen = app.loss_uploads(2).await.unwrap();
-            assert_eq!(seen.len(), 1);
-            let (input, details) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+            let (input, details) = generation_two_upload(&app).await;
             assert!(input.claims.is_empty());
             assert_eq!(details.omitted.len(), 1);
         }
@@ -1364,9 +1277,7 @@ async fn test_record_evidence_proof_stays_out_of_its_operation() {
     .unwrap();
     app.refresh_identity().await.unwrap();
     app.receive(None).await.unwrap();
-    let seen = app.loss_uploads(2).await.unwrap();
-    assert_eq!(seen.len(), 1);
-    let (input, _) = app.loss_upload_inputs(&seen[0]).await.unwrap();
+    let (input, _) = generation_two_upload(&app).await;
     assert_eq!(input.records.len(), 1);
     assert_eq!(input.records[0].proof, None);
     assert!(input.proofs.contains(&proof));

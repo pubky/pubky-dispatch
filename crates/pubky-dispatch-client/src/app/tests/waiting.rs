@@ -196,6 +196,13 @@ async fn wallet(w: &World, p: &Arc<Admission>) -> App {
     app
 }
 
+async fn fresh_wallet() -> (World, Arc<Admission>, App) {
+    let w = World::new();
+    let p = Admission::new();
+    let app = wallet(&w, &p).await;
+    (w, p, app)
+}
+
 async fn pair(app: &App, w: &World, m: &Message) -> bool {
     app.reader()
         .exists(&key::processed(&w.bob.public(), &m.msg_id))
@@ -229,9 +236,7 @@ fn dropped(events: &[AppEvent]) -> Vec<(EventId, EventId, u64, String)> {
 
 #[tokio::test]
 async fn test_admission_discards_staged_effects_and_allows_independent_progress() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     p.set(Mode::Apply);
     let (_, old) = w.note(app.app_id(), "old");
     app.receive_known(None).await.unwrap();
@@ -281,9 +286,7 @@ async fn test_admission_discards_staged_effects_and_allows_independent_progress(
 
 #[tokio::test]
 async fn test_admission_custody_commits_only_designated_writes() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     let original = [b"evidence".as_slice(), b"old-a", b"old-b"].map(|key| LocalWrite::Put {
         key: key.to_vec(),
         value: b"old".to_vec(),
@@ -350,9 +353,7 @@ async fn test_admission_custody_commits_only_designated_writes() {
 
 #[tokio::test]
 async fn test_admission_custody_survives_expiry_after_layered_restore() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     p.set(Mode::Custody);
     let (seq, waiting) = w.note(app.app_id(), "evidence");
     app.receive_known(None).await.unwrap();
@@ -388,9 +389,7 @@ async fn test_admission_custody_survives_expiry_after_layered_restore() {
 
 #[tokio::test]
 async fn test_admission_discards_the_context_missing_key_marker() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, _p, mut app) = fresh_wallet().await;
     w.next_doc(|body| body.data_epoch = 2);
     app.refresh_identity().await.unwrap();
     let effects = w.effects();
@@ -413,9 +412,7 @@ async fn test_admission_discards_the_context_missing_key_marker() {
 
 #[tokio::test]
 async fn test_admission_incoming_oldest_is_dropped_with_its_cursor() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     p.hold.store(true, Ordering::SeqCst);
     let (first, message) = w.note(app.app_id(), "held");
     w.clock.advance_ms(1);
@@ -446,9 +443,7 @@ async fn test_admission_incoming_oldest_is_dropped_with_its_cursor() {
 #[tokio::test]
 async fn test_admission_held_backup_restore_keeps_the_first_observation() {
     for layered in [false, true] {
-        let w = World::new();
-        let p = Admission::new();
-        let mut app = wallet(&w, &p).await;
+        let (w, p, mut app) = fresh_wallet().await;
         p.hold.store(true, Ordering::SeqCst);
         let (seq, _) = w.note(app.app_id(), "held");
         let (ahead, _) = w.note(app.app_id(), "free");
@@ -489,9 +484,7 @@ async fn test_admission_held_backup_restore_keeps_the_first_observation() {
 
 #[tokio::test]
 async fn test_admission_entries_consumed_ahead_keep_their_observations_until_passed() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     let me = app.app_id();
     p.hold.store(true, Ordering::SeqCst);
     let (held, _) = w.note(me, "held");
@@ -569,9 +562,7 @@ async fn test_admission_held_entry_counts_for_its_sender_whatever_it_waits_for()
 
 #[tokio::test]
 async fn test_admission_drops_observations_passed_by_a_shared_cursor() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     let me = app.app_id();
     app.set_multi_device(true).await.unwrap();
     p.hold.store(true, Ordering::SeqCst);
@@ -597,9 +588,7 @@ async fn test_admission_drops_observations_passed_by_a_shared_cursor() {
 
 #[tokio::test]
 async fn test_admission_backup_checks_the_first_observation() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     let me = app.app_id();
     p.hold.store(true, Ordering::SeqCst);
     let (held, _) = w.note(me, "held");
@@ -648,9 +637,7 @@ async fn test_admission_backup_checks_the_first_observation() {
 
 #[tokio::test]
 async fn test_admission_retry_is_fair_and_keeps_receipts_across_reload() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     let initial: Vec<_> = (0..24).map(|_| w.note(app.app_id(), "wait")).collect();
     app.receive_known(None).await.unwrap();
     let before: Vec<_> = initial
@@ -687,9 +674,7 @@ async fn test_admission_retry_is_fair_and_keeps_receipts_across_reload() {
 async fn test_admission_acknowledgment_is_exact_atomic_and_never_absence_success() {
     for after in [false, true] {
         for reload in [false, true] {
-            let w = World::new();
-            let p = Admission::new();
-            let mut app = wallet(&w, &p).await;
+            let (w, p, mut app) = fresh_wallet().await;
             w.note(app.app_id(), "wait");
             w.note(app.app_id(), "wait");
             app.receive(None).await.unwrap();
@@ -762,9 +747,7 @@ async fn test_admission_acknowledgment_is_exact_atomic_and_never_absence_success
 #[tokio::test]
 async fn test_admission_backup_restores_custody_or_the_same_payload_free_notice() {
     for layered in [false, true] {
-        let w = World::new();
-        let p = Admission::new();
-        let mut app = wallet(&w, &p).await;
+        let (w, p, mut app) = fresh_wallet().await;
         let (seq, _) = w.note(app.app_id(), "secret body");
         app.receive_known(None).await.unwrap();
         let original = app.stored_at(seq).unwrap().clone();
@@ -827,9 +810,7 @@ async fn test_admission_backup_restores_custody_or_the_same_payload_free_notice(
 #[tokio::test]
 async fn test_admission_completion_retires_custody_with_the_existing_semantics() {
     for consume in [false, true] {
-        let w = World::new();
-        let p = Admission::new();
-        let mut app = wallet(&w, &p).await;
+        let (w, p, mut app) = fresh_wallet().await;
         let (seq, message) = w.note(app.app_id(), "wait");
         app.receive_known(None).await.unwrap();
         let id = app.stored_id_at(seq).unwrap();
@@ -1005,9 +986,7 @@ async fn test_admission_custody_failure_keeps_payload_notice_and_cursor_atomic()
 
 #[tokio::test]
 async fn test_admission_acknowledgment_refusals_do_not_write_locals() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, _p, mut app) = fresh_wallet().await;
     w.note(app.app_id(), "wait");
     app.receive(None).await.unwrap();
     let events = expire(&w, &mut app).await;
@@ -1035,9 +1014,7 @@ async fn test_admission_acknowledgment_refusals_do_not_write_locals() {
 
 #[tokio::test]
 async fn test_admission_restore_rejects_invalid_custody_before_installing() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     w.note(app.app_id(), "wait");
     app.receive_known(None).await.unwrap();
     let backup = app.backup_layered().await.unwrap();
@@ -1074,9 +1051,7 @@ async fn test_admission_restore_rejects_invalid_custody_before_installing() {
 
 #[tokio::test]
 async fn test_admission_restore_deduplicates_exact_notices_and_rejects_conflicts() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     w.note(app.app_id(), "wait");
     app.receive(None).await.unwrap();
     expire(&w, &mut app).await;
@@ -1145,9 +1120,7 @@ async fn test_admission_restore_deduplicates_exact_notices_and_rejects_conflicts
 
 #[tokio::test]
 async fn test_admission_sender_key_and_admission_share_the_total_selector() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, _p, mut app) = fresh_wallet().await;
     let unknown = super::unverified::peer(&w, "unavailable");
     let known = super::awaiting_key::published_peer(&w, "carol");
     let mut sender_seqs = Vec::new();
@@ -1220,9 +1193,7 @@ async fn test_admission_sender_key_and_admission_share_the_total_selector() {
 
 #[tokio::test]
 async fn test_admission_reason_changes_keep_id_age_and_observation() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     w.homeserver.set_down(true);
     let (seq, message) = w.note(app.app_id(), "wait");
     app.receive_and_look_up(None).await.unwrap();
@@ -1268,9 +1239,7 @@ async fn test_admission_reason_changes_keep_id_age_and_observation() {
 
 #[tokio::test]
 async fn test_admission_spent_budget_and_new_arrivals_do_not_starve_waiting_inputs() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     let initial: Vec<_> = (0..24)
         .map(|_| w.note(app.app_id(), "wait").1.msg_id)
         .collect();
@@ -1313,9 +1282,7 @@ async fn test_receive_until_called_says_more_for_the_stored_inputs_it_left() {
     // Three inputs wait for the protocol's admission, and nothing new is on the feed. A read a
     // call ends early tries one and says that more is left, so the host reads on at once; one
     // whose time is spent leaves them to the next read whenever it comes.
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     for _ in 0..3 {
         w.note(app.app_id(), "wait");
     }
@@ -1337,9 +1304,7 @@ async fn test_receive_until_called_says_more_for_the_stored_inputs_it_left() {
 #[tokio::test]
 async fn test_admission_restore_commit_failure_leaves_one_complete_snapshot() {
     for after in [false, true] {
-        let w = World::new();
-        let p = Admission::new();
-        let mut app = wallet(&w, &p).await;
+        let (w, p, mut app) = fresh_wallet().await;
         w.note(app.app_id(), "wait");
         app.receive_known(None).await.unwrap();
         let backup = app.backup_layered().await.unwrap();
@@ -1473,9 +1438,7 @@ async fn test_waiting_custody_outside_current_body_rules_loads_and_drops() {
 /// a store fault.
 #[tokio::test]
 async fn test_waiting_page_contradicting_an_entrys_acceptance_is_refused() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     let me = app.app_id();
     let cursor = app.cursor().seq;
     w.clock.advance_ms(10_000);
@@ -1497,9 +1460,7 @@ async fn test_waiting_page_contradicting_an_entrys_acceptance_is_refused() {
     assert_eq!(app.cursor().seq, cursor, "the cursor stays before it");
     // Since no writer keeps one, kept custody whose observation precedes its acceptance
     // is a corrupt store.
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     let me = app.app_id();
     let (seq, _) = w.note(me, "wait");
     app.receive_known(None).await.unwrap();
@@ -1551,9 +1512,7 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
         Shown::OtherSenderThanAStoredEntry,
         Shown::OtherThanAnEntryProcessedAhead,
     ] {
-        let w = World::new();
-        let p = Admission::new();
-        let mut app = wallet(&w, &p).await;
+        let (w, p, mut app) = fresh_wallet().await;
         let me = app.app_id();
         w.clock.advance_ms(10_000);
         // An entry held at the first page, before an entry the read stores past it and one
@@ -1710,9 +1669,7 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
 /// once its store is back (Dispatch wire 7.4.4).
 #[tokio::test]
 async fn test_waiting_page_with_two_items_at_one_seq_is_refused() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     let me = app.app_id();
     let cursor = app.cursor();
     let (seq, held) = w.note(me, "held");
@@ -1803,9 +1760,7 @@ async fn test_waiting_stored_entry_observation_is_compared_after_a_move() {
 /// a corrupt store, at a load and at a restore alike.
 #[tokio::test]
 async fn test_waiting_drop_notice_check_outside_recipient_checks_is_corrupt() {
-    let w = World::new();
-    let p = Admission::new();
-    let mut app = wallet(&w, &p).await;
+    let (w, p, mut app) = fresh_wallet().await;
     let me = app.app_id();
     w.note(me, "wait");
     app.receive(None).await.unwrap();
