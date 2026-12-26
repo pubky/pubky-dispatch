@@ -33,6 +33,43 @@ async fn copy(s: &Setup, app: &App) -> Option<Vec<String>> {
     Some(ids(held.content.value()))
 }
 
+/// A delete made of the very write the app holds shows that nothing was written in between. One made
+/// of a later write doesn't, nor does a record that is absent, whether or not its delete was read.
+#[tokio::test]
+async fn test_history_copy_says_whether_the_delete_was_made_of_it() {
+    for case in ["as held", "changed", "absent", "forgotten"] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let target = s.target("a");
+        let live = phone.put_record(&target, &value(&["1"]), vec![]).await;
+        live.unwrap();
+        tablet.receive(None).await.unwrap();
+        let key = tablet.record_key(&target).unwrap();
+        let held = tablet.shared_record(&key).await.unwrap().unwrap();
+        assert!(!held.deleted && !held.deleted_as_held, "{case}");
+        if case == "changed" {
+            let changed = value(&["1", "2"]);
+            phone.put_record(&target, &changed, vec![]).await.unwrap();
+        }
+        delete_as_moved(&s, &mut phone, "a").await;
+        if case != "absent" {
+            tablet.receive(None).await.unwrap();
+        }
+        if ["absent", "forgotten"].contains(&case) {
+            s.w.dispatch.drop_record(&key).unwrap();
+            tablet.read_record_fresh(&target).await.unwrap();
+        }
+        let held = tablet.shared_record(&key).await.unwrap();
+        let tablet = restarted(&s, tablet).await;
+        assert_eq!(tablet.shared_record(&key).await.unwrap(), held, "{case}");
+        let held = held.unwrap();
+        assert_eq!(ids(held.content.value()), ["1"], "{case}");
+        assert!(held.deleted, "{case}");
+        assert_eq!(held.deleted_as_held, case == "as held", "{case}");
+    }
+}
+
 /// An app that only heard of a record's delete lets nothing go by an index alone, also not what the
 /// protocol keeps beside the record: the file that the index names has to be there, and to have the
 /// record.
@@ -372,7 +409,7 @@ async fn beside(s: &Setup, app: &App) -> Vec<&'static str> {
 }
 
 /// The error that ends `run`.
-async fn error_of(s: &Setup, app: &mut App, mut run: HistoryRun) -> AppError {
+pub(super) async fn error_of(s: &Setup, app: &mut App, mut run: HistoryRun) -> AppError {
     loop {
         let task = match app.next_history_task(&mut run).await {
             Ok(task) => task.expect("the run ended without an error"),

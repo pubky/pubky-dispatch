@@ -100,8 +100,8 @@ pub use feed::{FEED_PAGES_PER_READ, ReceiveReport, SENDER_REREAD_MS};
 pub use health::{ProviderHealth, RecoveryNotice};
 pub use held_cursor::HeldCursor;
 pub use history::{
-    FileFill, Finished, Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask,
-    LookUp, LookUpRead, Movable, Moved, Wanted,
+    FileFill, FiledCopy, Finished, Found, History, HistoryAnswer, HistoryHomeserver, HistoryRun,
+    HistoryTask, LookUp, LookUpRead, Movable, Moved, Wanted,
 };
 pub use identity::{DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS};
 pub use kept::{KeptBatch, KeptBatchDrop, KeptBatchStatus};
@@ -3931,8 +3931,11 @@ impl App {
                 if !same_installation {
                     tx.delete_prefixes(&kept)?;
                 }
-                for key in &unread_history {
-                    tx.delete(key)?;
+                for (key, anew) in &unread_history {
+                    match anew {
+                        Some(row) => tx.put(key, row)?,
+                        None => tx.delete(key)?,
+                    }
                 }
                 // The certificate refused goes with its carried duty event, so a read that
                 // finds it again refuses it with no second event; the store's own, newer in

@@ -10,8 +10,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::enc::unb64_array;
-use pubky_dispatch_core::history::{IndexPage, IndexRoot, MAX_STORED_LEN, StoredKind};
+use pubky_dispatch_core::history::{IndexPage, IndexRoot, MAX_STORED_LEN, Stored, StoredKind};
 use pubky_dispatch_core::ident::Policy;
+use pubky_dispatch_core::ops::RecordVersion;
 use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::{Collection, Fetched, PolicyFamily, WriteRead};
@@ -152,11 +153,17 @@ impl HistoryRun {
         Self::default()
     }
 
-    /// A run that does all of [`HistoryRun::reading`], and moves those of `finished` to history
-    /// files that have nothing open about them, once 30 days and 10 minutes have passed since each
-    /// was over and since its last write, by the service's clock (Dispatch spec 10.4 "Moving
-    /// records"). It moves whole files only, so records that don't fill one stay at the Dispatch.
-    /// Records of a collection without a history, or that this app may not delete, stay too.
+    /// A run that does all of [`HistoryRun::reading`], and reads each listed history file the
+    /// device has nothing of, one in each task, the latest first ([`App::filed_records`]). Then it
+    /// moves those of `finished` to history files that have nothing open about them, once 30 days
+    /// and 10 minutes have passed since each was over and since its last write, by the service's
+    /// clock (Dispatch spec 10.4 "Moving records"). It moves whole files only, so records that don't
+    /// fill one stay at the Dispatch. Records of a collection without a history, or that this app
+    /// may not delete, stay too.
+    ///
+    /// A run that moved records then lists the history files at the Homeserver, and writes each one
+    /// again that is missing there and that the device has all of: the same bytes under the same
+    /// name, one file in each task.
     ///
     /// Where the Homeserver refuses the app access to the folder, it writes and removes nothing
     /// there until the app takes a renewed certificate or is loaded again. It then only deletes
@@ -261,6 +268,8 @@ pub(super) enum Work {
     Read(Reads, Vec<[u8; 32]>),
     /// Write these files, in this order, and read them back.
     Write(Box<NewIndex>),
+    /// The same with a history file that the Homeserver lost.
+    WriteAgain(Stored),
 }
 
 /// What a read is of and for: its answer goes to what asked for it.
@@ -312,6 +321,8 @@ pub(super) enum Outcome {
     Written(Box<NewIndex>),
     /// The Homeserver takes no history file as large as the one to write.
     TooLarge,
+    /// The history file of this name is there again, or, with `false`, it is too large for that.
+    WrittenAgain([u8; 32], bool),
     /// The files at these paths are gone.
     Removed(Vec<String>),
     /// It failed at the Homeserver, or that isn't the identity's any more.
@@ -340,7 +351,18 @@ impl HistoryTask {
                 // Asked last: what was read is at the Homeserver the user has now, or says nothing.
                 current(homeserver, identity).await.map(|()| read)
             }
-            Work::Write(new) => write(homeserver, identity, &place, new).await,
+            Work::Write(new) => {
+                let is_taken = write(homeserver, identity, &place, &new.files()).await;
+                is_taken.map(|taken| match taken {
+                    true => Outcome::Written(new),
+                    false => Outcome::TooLarge,
+                })
+            }
+            Work::WriteAgain(file) => {
+                let files = [(StoredKind::File, &file)];
+                let is_taken = write(homeserver, identity, &place, &files).await;
+                is_taken.map(|taken| Outcome::WrittenAgain(file.name, taken))
+            }
         };
         HistoryAnswer {
             asked,
@@ -571,6 +593,14 @@ impl App {
         }
     }
 
+    /// The scopes that the certificates of the own apps name.
+    pub(super) async fn own_scopes(&self) -> Result<BTreeSet<String>, AppError> {
+        let certs = self.own_certs().await?;
+        let certs = certs.iter().chain([&self.state.cert]);
+        let scopes = certs.flat_map(|cert| cert.scopes().iter().cloned());
+        Ok(scopes.collect())
+    }
+
     /// The histories this app reads: those of its collections, with each sub-scope of a family
     /// that a certificate of an own app, a history record it holds or one of the `finished` records
     /// names, or that somebody waits for. After a provider loss a history of a sub-scope may have
@@ -581,13 +611,7 @@ impl App {
         finished: &[Finished],
         failed: &mut Option<AppError>,
     ) -> Result<VecDeque<Place>, AppError> {
-        let mut scopes: BTreeSet<String> = self
-            .own_certs()
-            .await?
-            .iter()
-            .chain([&self.state.cert])
-            .flat_map(|cert| cert.scopes().iter().cloned())
-            .collect();
+        let mut scopes = self.own_scopes().await?;
         // Records of a sub-scope may move before its history has a record.
         for record in finished {
             let held = self.shared_record(&record.key).await?;
@@ -767,6 +791,12 @@ impl App {
             }
         }
         if finished.is_some() {
+            // First, so that what moved is there to show also where nothing more can move.
+            if let Some(index) = &index
+                && let Some(work) = self.next_file(place, index)?
+            {
+                return Ok(Step::Task(work));
+            }
             return self.move_records(place, index.as_deref(), at).await;
         }
         Ok(Step::Done)
@@ -957,12 +987,12 @@ impl App {
                     }
                 }
                 let unread = if let Reads::Files(wanted) = reads {
-                    let files = opened.into_iter().map(|(name, bytes)| {
-                        let file = self.open_history_file(&place, &name, bytes.as_deref());
-                        (name, file)
-                    });
-                    let files = files.collect();
                     let (certificate, moving) = (asked.certificate, &mut run.at.moving);
+                    let mut files = BTreeMap::new();
+                    for (name, bytes) in opened {
+                        let file = self.take_file(&place, certificate, &name, bytes.as_deref());
+                        files.insert(name, file.await?);
+                    }
                     match wanted {
                         FilesFor::Listed => {
                             self.take_history_files(&place, certificate, &files, moving)
@@ -1002,8 +1032,13 @@ impl App {
                 run.at.seen.extend(names);
                 run.at.list_anew();
                 // The device keeps an index that a move wrote once the history record names it: the
-                // app removes one that none comes to name.
-                if let Err(new) = run.at.moving.written(new) {
+                // app removes one that none comes to name. It keeps the file's records now, since
+                // the app's own deletes replace the values it holds.
+                let written = run.at.moving.written(new);
+                if let Some((name, file, sealing)) = run.at.moving.take_content() {
+                    self.keep_file(&place, &name, &file, sealing).await?;
+                }
+                if let Err(new) = written {
                     let NewIndex {
                         base, pages, root, ..
                     } = *new;
@@ -1021,6 +1056,12 @@ impl App {
             Outcome::TooLarge => {
                 self.leave_too_large(&run.at.moving, unusable(None));
                 run.leave();
+            }
+            Outcome::WrittenAgain(name, is_taken) => {
+                if !is_taken {
+                    let too_large = &mut self.state.compared_copies.too_large;
+                    too_large.insert((name, RecordVersion::NONE), unusable(None));
+                }
             }
             Outcome::Removed(paths) => self.note_removed(&place, &paths).await?,
             Outcome::Failed(error) => self.stop(run, &place, &error, unusable(None)),
@@ -1064,8 +1105,8 @@ impl App {
     }
 
     /// End the run where the Homeserver may not answer at all, or leave the history where it
-    /// answers and doesn't give the index, as to an app without access to the folder.
-    /// `refused` is what a refusal comes to.
+    /// answers and doesn't give the index, as to an app without access to the folder, or where all
+    /// that could moved: the other histories come first then. `refused` is what a refusal comes to.
     fn stop(
         &mut self,
         run: &mut HistoryRun,
@@ -1076,6 +1117,8 @@ impl App {
         if is_refusal(error) {
             self.note_withheld(place, run.at.asked.as_ref(), refused, Rests::All);
             self.note_refused_folder(place, refused);
+            run.leave();
+        } else if run.at.moving.is_over {
             run.leave();
         } else {
             run.ended = true;
