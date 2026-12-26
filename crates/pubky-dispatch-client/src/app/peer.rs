@@ -1010,16 +1010,18 @@ impl App {
                 cut: is_short && timed_out,
             }))
         };
-        // Whoever isn't in a turn doesn't share a read that ends with one.
-        if limit_ms.is_none() {
+        // A whole read shares none that ends with a turn.
+        if !is_short {
             let open = &mut self.peer_requests.open;
             open.retain(|(of, asked), ask| {
                 of != pubky || *asked != Asked::Identity || !ask.is_short
             });
         }
+        let shares = self.open_ask(pubky, &Asked::Identity).is_some();
         let ask = self.share_ask(pubky, Asked::Identity, Box::pin(request));
-        if let Some(open) = self.peer_requests.open.get_mut(&(*pubky, Asked::Identity)) {
-            open.is_short |= is_short;
+        let open = self.peer_requests.open.get_mut(&(*pubky, Asked::Identity));
+        if let Some(open) = open.filter(|_| !shares) {
+            open.is_short = is_short;
         }
         ask
     }

@@ -47,7 +47,7 @@ use super::identity;
 use super::peer::{IdentityRead, PeerAnswer, StepAsk, WorkKind};
 use super::send::{Place, Trying, diagnostic, is_local};
 use super::state::SourceReads;
-use super::turns::{Ended, Mark, OutSince, TURN_MS, Turn, Waiting, Work};
+use super::turns::{Ended, Mark, OutSince, TURN_MS, Turn, Waiting};
 use super::{App, AppError, Refusal, ServiceTimeSample};
 use crate::client::StartedCall;
 use crate::client::answers::AppendAnswer;
@@ -364,17 +364,12 @@ impl Lanes {
         self.due_to(to).identity = true;
     }
 
-    /// The lanes that wait for a place, those due that aren't open.
-    pub(super) fn waiting(
-        &self,
-        is_open: impl Fn(Work) -> bool,
-        own: &[u8; 32],
-    ) -> impl Iterator<Item = Waiting> {
-        let due = self.due.iter().map(move |(to, due)| Waiting {
+    /// The lanes due, those that have a place included.
+    pub(super) fn waiting(&self, own: &[u8; 32]) -> impl Iterator<Item = Waiting> {
+        self.due.iter().map(move |(to, due)| Waiting {
             turn: due.turn(to, own),
             came: due.came,
-        });
-        due.filter(move |waiting| !is_open(waiting.turn.work))
+        })
     }
 
     /// Whether what is due to `to` next goes at once.
@@ -491,7 +486,7 @@ impl App {
         };
         // One the host dropped leaves nothing behind.
         if !std::mem::take(&mut due.goes_on) {
-            due.read = None;
+            (due.read, due.reread) = (None, false);
         }
         let turn = due.turn(to, &self.state.meta.identity);
         due.is_long = false;

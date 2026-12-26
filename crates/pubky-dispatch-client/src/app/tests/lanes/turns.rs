@@ -1248,22 +1248,70 @@ async fn test_turns_contact_that_took_a_message_is_new_work_again() {
     assert!(took_ms <= bound_ms, "{took_ms} ms");
 }
 
-/// The user acts on somebody while a first turn reads their document: that look-up doesn't share
-/// a read that ends with the turn.
+/// Somebody's document is read for a first turn, and then the user acts on them, or a turn has time
+/// for a whole read: neither shares the read that ends with the first turn. A whole one is shared,
+/// also after a short turn took part in it.
 #[tokio::test]
-async fn test_turns_look_up_of_the_host_shares_no_short_read() {
+async fn test_turns_whole_read_shares_no_short_one() {
+    for in_turn in [false, true] {
+        let (s, mut app, latent, _) = known_contacts(0).await;
+        let bob = s.w.bob.public();
+        latent.slow_ms.lock().unwrap().insert(bob, 9_000);
+        let reads = s.reads_of(&bob);
+        let mut short = pin!(app.ask_identity(&bob, Some(TURN_MS)).ask());
+        assert!(short.as_mut().now_or_never().is_none());
+        let whole = if in_turn {
+            app.ask_identity(&bob, Some(READ_LIMIT_MS))
+        } else {
+            let lookup = app.begin_identity_lookup(&bob, false).await.unwrap();
+            lookup.ask.expect("a read")
+        };
+        let mut whole = pin!(whole.ask());
+        assert!(whole.as_mut().now_or_never().is_none());
+        let _in_short_turn = app.ask_identity(&bob, Some(TURN_MS));
+        let shared = app.ask_identity(&bob, None);
+        s.w.clock.advance_ms(TURN_MS);
+        assert!(short.await.identity().unwrap().cut);
+        s.w.clock.advance_ms(9_000 - TURN_MS);
+        assert!(whole.await.identity().unwrap().copy.is_some());
+        assert!(shared.ask().await.identity().unwrap().copy.is_some());
+        assert_eq!(s.reads_of(&bob) - reads, 2, "{in_turn}");
+    }
+}
+
+/// The user acts on a sender who is being looked up, and leaves again at once: that look-up is
+/// still out, so it isn't made a second time.
+#[tokio::test]
+async fn test_turns_sender_being_looked_up_is_not_asked_twice() {
     let (s, mut app, latent, _) = known_contacts(0).await;
     let bob = s.w.bob.public();
-    latent.slow_ms.lock().unwrap().insert(bob, 9_000);
-    let reads = s.reads_of(&bob);
-    let mut short = pin!(app.ask_identity(&bob, Some(TURN_MS)).ask());
-    assert!(short.as_mut().now_or_never().is_none());
-    let lookup = app.begin_identity_lookup(&bob, false).await.unwrap();
-    let mut whole = pin!(lookup.ask.expect("a read").ask());
-    assert!(whole.as_mut().now_or_never().is_none());
-    s.w.clock.advance_ms(TURN_MS);
-    assert!(short.await.identity().unwrap().cut);
-    s.w.clock.advance_ms(9_000 - TURN_MS);
-    assert!(whole.await.identity().unwrap().copy.is_some());
-    assert_eq!(s.reads_of(&bob) - reads, 2);
+    latent.silent.lock().unwrap().insert(bob);
+    s.note(app.app_id());
+    assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+    let work = app.work_due().remove(0);
+    let ask = app.peer_step(&work, None).await.unwrap().expect("a read");
+    let mut out = pin!(ask.ask());
+    assert!(out.as_mut().now_or_never().is_none());
+    drop(app.begin_identity_lookup(&bob, false).await.unwrap());
+    assert_eq!(app.work_due(), []);
+}
+
+/// A contact that moved has its document read again, and the host drops that read. The next turn
+/// makes it again, so the message goes to the new address without another flush.
+#[tokio::test]
+async fn test_turns_dropped_read_of_a_document_in_doubt_is_made_again() {
+    let (s, mut app, _, _) = known_contacts(0).await;
+    let carol = Contact::new(&s, "carol");
+    app.know(&carol.pubky).await;
+    not_hosted(&carol);
+    let next = Contact::at(&s, "carol", "https://next.example");
+    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+    let answer = ask.ask().await;
+    let reads = s.reads_of(&carol.pubky);
+    drop(next_ask(&mut app, &work, answer).await.expect("the read"));
+    drive(&mut app).await;
+    assert_eq!(s.reads_of(&carol.pubky) - reads, 1);
+    assert_eq!(next.dispatch.received(), ids);
 }

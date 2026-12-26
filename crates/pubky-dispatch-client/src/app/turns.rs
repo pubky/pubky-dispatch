@@ -542,11 +542,11 @@ impl App {
         let open = self.places.taken.iter().filter(|taken| taken.is_open(now));
         let mut places: Vec<Place> = open.map(|taken| taken.place.clone()).collect();
         let mut at_once = Vec::new();
-        let is_open = |work| self.places.is_open(work, now);
         let mut waiting = Vec::new();
-        let lanes = self.lanes.waiting(is_open, &self.state.meta.identity);
+        let lanes = self.lanes.waiting(&self.state.meta.identity);
         let only = self.places.only;
         let due = lanes.chain(self.peer_requests.waiting());
+        let due = due.filter(|next| !self.places.is_open(next.turn.work, now));
         for next in due.filter(|next| only.is_none_or(|only| next.turn.work.0 == only)) {
             if next.turn.at_once {
                 at_once.push(next.turn.work);
