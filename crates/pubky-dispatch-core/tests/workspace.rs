@@ -576,13 +576,13 @@ fn test_workspace_markdown_links_found_and_ignored() {
 
 #[test]
 fn test_workspace_files_are_ascii() {
-    // Files are ASCII (CLAUDE.md).
     let files = tracked(&[
         "*.rs",
         "*.toml",
         "*.yml",
         "*.yaml",
         "*.sh",
+        "AGENTS.md",
         "CLAUDE.md",
         "README.md",
     ]);

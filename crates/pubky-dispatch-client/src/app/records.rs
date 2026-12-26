@@ -271,9 +271,9 @@ pub(crate) struct ListProgress {
     #[serde(with = "serde_b64")]
     cert: [u8; 32],
     generation: u64,
-    /// The collections listed to their end, by collection ID in base64url.
+    /// The collections listed to their end, by [`listing_scope`] in base64url.
     done: Vec<String>,
-    /// The collection being listed, and the last key of its last page taken.
+    /// The collection being listed, by the same, and the last key of its last page taken.
     at: Option<(String, String)>,
     /// The lowest `seq` any page taken was read at, `None` before the first: the listing
     /// misses nothing written up to there. 0 for one that began while the app held a record:
@@ -295,28 +295,28 @@ impl ListProgress {
             })
     }
 
-    /// Where the listing of the collection `id` goes on: after the last key of its last
-    /// page taken, or from its beginning.
-    fn after(&self, id: &[u8; 32]) -> Result<Option<[u8; 32]>, AppError> {
+    /// Where the listing of `scope` ([`listing_scope`]) goes on: after the last key of its
+    /// last page taken, or from its beginning.
+    fn after(&self, scope: &[u8; 32]) -> Result<Option<[u8; 32]>, AppError> {
         match &self.at {
-            Some((at, key)) if *at == b64(id) => unb64_array::<32>(key)
+            Some((at, key)) if *at == b64(scope) => unb64_array::<32>(key)
                 .map(Some)
                 .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt)),
             _ => Ok(None),
         }
     }
 
-    /// A page of the collection `id`, read at `seq`, was taken; `next` is where the listing
-    /// goes on, `None` at the collection's end.
-    fn reached(&mut self, id: &[u8; 32], next: Option<&[u8; 32]>, seq: u64) {
+    /// A page of `scope` ([`listing_scope`]), read at `seq`, was taken; `next` is where the
+    /// listing goes on, `None` at the collection's end.
+    fn reached(&mut self, scope: &[u8; 32], next: Option<&[u8; 32]>, seq: u64) {
         self.since = Some(self.since.map_or(seq, |since| since.min(seq)));
-        let id = b64(id);
+        let scope = b64(scope);
         match next {
-            Some(next) => self.at = Some((id, b64(next))),
+            Some(next) => self.at = Some((scope, b64(next))),
             None => {
                 self.at = None;
-                if !self.done.contains(&id) {
-                    self.done.push(id);
+                if !self.done.contains(&scope) {
+                    self.done.push(scope);
                 }
             }
         }
@@ -339,19 +339,14 @@ pub(super) enum MissingFrom<'a> {
     LiveListing(&'a str),
 }
 
-/// Local cursor identity for the set of policies this pass can admit. An older
-/// cursor for the collection ID alone cannot establish coverage of additional generations.
+/// Local cursor identity for the set of policies this pass can admit: a cursor of a pass
+/// under other policies cannot establish coverage of these.
 fn listing_scope(
     id: &[u8; 32],
     collection: &Collection,
     members: Option<&[Collection]>,
 ) -> Result<[u8; 32], AppError> {
     let members = members.unwrap_or_else(|| std::slice::from_ref(collection));
-    if !members.iter().any(|member| {
-        member.name == collection.name && member.family == PolicyFamily::PermanentGenerations
-    }) {
-        return Ok(*id);
-    }
     let policies = members
         .iter()
         .filter(|member| member.name == collection.name)

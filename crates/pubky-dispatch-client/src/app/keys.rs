@@ -17,6 +17,9 @@
 //! backup carried into a restore, would never be made again. A restore drops the request
 //! the backup holds: its answer may have been read and dropped by the device the backup
 //! came from, leaving the feed only stubs, so the first read asks again if a key is missing.
+//! Taking a certificate drops it too: the app skipped the parts made for that certificate
+//! until its own `identity.json` listed it, so it fetches them before it asks again
+//! ([`App::key_parts_owed`]).
 //! So the app asks at most once per part stored after its last request: the signer's
 //! answers, not a clock, pace the requests, and while no part arrives a request again would
 //! keep the service's first time and tell the signer nothing new.
@@ -306,10 +309,22 @@ impl App {
     /// reads older data but writes no sealed data until it has it). A part stored later
     /// shows in the feed, which fetches it.
     pub(crate) async fn ensure_scope_keys(&mut self) -> Result<(), AppError> {
-        if self.update_keys_through() && self.state.bundle.full_requested_ms.is_none() {
+        self.update_keys_through();
+        if self.key_parts_owed() {
             self.fetch_key_bundle().await?;
         }
         Ok(())
+    }
+
+    /// Whether [`App::ensure_scope_keys`] has a fetch to make. Until it is made the service
+    /// isn't given a later cursor: a move past a part the app hasn't read, such as one made
+    /// for a certificate it took only after that part, lets the service drop it (Dispatch
+    /// spec 3.5, wire 3.5 "Reading", 6.2 `cursor.set`).
+    pub(crate) fn key_parts_owed(&self) -> bool {
+        let has_keys = |scope: &str| self.protocols.has_keys(scope);
+        let epoch = self.state.own_doc.data_epoch();
+        self.state.bundle.full_requested_ms.is_none()
+            && !missing_keys(&self.state.scope_keys, &self.state.cert, &has_keys, epoch).is_empty()
     }
 }
 

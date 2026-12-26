@@ -218,6 +218,23 @@ async fn join(w: &World, protocol: Arc<dyn Protocol>, name: &str) -> App {
     join_on(w, protocol, name, Arc::new(MemoryStore::new())).await
 }
 
+async fn wallet_and_shop() -> (Pair, App, App) {
+    let p = Pair::new();
+    let protocol = ReadsProtocol::new(Mode::Settle);
+    let wallet = p
+        .join_on(
+            &p.alice,
+            "wallet",
+            protocol.clone(),
+            Arc::new(MemoryStore::new()),
+        )
+        .await;
+    let shop = p
+        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
+        .await;
+    (p, wallet, shop)
+}
+
 fn inbox() -> RecordTarget {
     RecordTarget::new(items(), b"inbox")
 }
@@ -241,19 +258,7 @@ async fn test_blind_is_the_naming_key_derivation_shared_by_own_apps() {
 
 #[tokio::test]
 async fn test_blind_differs_by_input_and_by_identity() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (_pair, wallet, shop) = wallet_and_shop().await;
     assert_ne!(
         wallet.blind(OBLIGATION),
         wallet.blind(b"another obligation")
@@ -1046,19 +1051,7 @@ async fn test_submit_batch_stale_epoch_crash_at_each_commit_point_writes_once() 
 
 #[tokio::test]
 async fn test_identity_lookup_reports_each_source_and_its_time() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let start = p.clock.now_ms();
     let lookup = homeserver_half(&mut wallet, &bob, false).await;
@@ -1099,19 +1092,7 @@ async fn test_identity_lookup_reports_each_source_and_its_time() {
 
 #[tokio::test]
 async fn test_identity_lookup_with_no_source_keeps_the_last_read_time() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let start = p.clock.now_ms();
     wallet.identity_of(&bob, false).await.unwrap();
@@ -1134,19 +1115,7 @@ async fn test_identity_lookup_with_no_source_keeps_the_last_read_time() {
 
 #[tokio::test]
 async fn test_identity_lookup_dispatch_alone_confirms_without_the_homeserver() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let start = p.clock.now_ms();
     wallet.identity_of(&bob, false).await.unwrap();
@@ -1166,19 +1135,7 @@ async fn test_identity_lookup_dispatch_alone_confirms_without_the_homeserver() {
 /// the document: the try goes by that copy (Dispatch spec 11).
 #[tokio::test]
 async fn test_identity_lookup_dispatch_alone_marks_no_message_unreached() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     wallet.identity_of(&bob, false).await.unwrap();
     for read_meanwhile in [false, true] {
@@ -1213,19 +1170,7 @@ async fn test_identity_lookup_dispatch_alone_marks_no_message_unreached() {
 /// on it before another lookup.
 #[tokio::test]
 async fn test_identity_lookup_directory_version_needs_its_own_read() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let mut shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, mut shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     shop.invite(&p.alice.identity().public()).await.unwrap();
     let before = wallet.identity_of(&bob, true).await.unwrap();
@@ -1254,19 +1199,7 @@ async fn test_identity_lookup_directory_version_needs_its_own_read() {
 async fn test_peer_lookup_reports_successor_service_observation_after_a_move() {
     use pubky_dispatch_core::records::{Freeze, FreezeBody, Inbox};
     for homeserver_before_finish in [false, true] {
-        let p = Pair::new();
-        let protocol = ReadsProtocol::new(Mode::Settle);
-        let mut wallet = p
-            .join_on(
-                &p.alice,
-                "wallet",
-                protocol.clone(),
-                Arc::new(MemoryStore::new()),
-            )
-            .await;
-        let _shop = p
-            .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-            .await;
+        let (p, mut wallet, _shop) = wallet_and_shop().await;
         let bob = p.bob.identity().public();
         let old_body = p.bob.body();
         let next_origin = "https://next.example";
@@ -1333,19 +1266,7 @@ async fn test_peer_lookup_reports_successor_service_observation_after_a_move() {
 #[tokio::test]
 async fn test_identity_lookup_freeze_retains_the_first_source() {
     use pubky_dispatch_core::records::{Freeze, FreezeBody, Inbox};
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let mut body = p.bob.body();
     body.version += 1;
@@ -1447,19 +1368,7 @@ async fn test_identity_lookup_freeze_retains_the_first_source() {
 
 #[tokio::test]
 async fn test_identity_lookup_older_copy_leaves_the_read_time() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     // The Dispatch holds a version the Homeserver doesn't publish.
     let mut body = p.bob.body();
     body.version += 1;
@@ -1490,19 +1399,7 @@ async fn test_identity_lookup_older_copy_leaves_the_read_time() {
 /// no action is taken on it before another lookup.
 #[tokio::test]
 async fn test_identity_lookup_older_dispatch_copy_asks_to_look_up_again() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     // The Homeserver publishes a version the Dispatch doesn't hold.
     let mut body = p.bob.body();
     let older = IdentityDoc::sign(p.bob.identity().key(), body.clone()).unwrap();
@@ -1537,19 +1434,7 @@ async fn test_identity_lookup_older_dispatch_copy_asks_to_look_up_again() {
 /// answer, finished last, leaves the later read time, and the copy may be acted on.
 #[tokio::test]
 async fn test_identity_lookup_split_earlier_answer_of_the_same_copy_keeps_the_later_read() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let first = homeserver_half(&mut wallet, &bob, true).await;
     let earlier = dispatch_half(&first).await;
@@ -1571,19 +1456,7 @@ async fn test_identity_lookup_split_earlier_answer_of_the_same_copy_keeps_the_la
 /// its read times are those of the new lookup, none ahead of the clock.
 #[tokio::test]
 async fn test_identity_lookup_after_the_clock_is_set_back_keeps_no_time_ahead() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let start = p.clock.now_ms();
     let found = wallet.identity_of(&bob, false).await.unwrap();
@@ -1599,19 +1472,7 @@ async fn test_identity_lookup_after_the_clock_is_set_back_keeps_no_time_ahead() 
 
 #[tokio::test]
 async fn test_identity_lookup_split_waits_a_grace_then_takes_the_answer() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     // The Dispatch holds a version the Homeserver doesn't publish yet.
     let mut body = p.bob.body();
     body.version += 1;
@@ -1657,19 +1518,7 @@ async fn test_identity_lookup_split_waits_a_grace_then_takes_the_answer() {
 
 #[tokio::test]
 async fn test_identity_lookup_split_answer_held_past_ten_minutes_is_stale() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let lookup = homeserver_half(&mut wallet, &bob, true).await;
     let answer = dispatch_half(&lookup).await;
@@ -1700,19 +1549,7 @@ async fn test_identity_lookup_split_answer_held_past_ten_minutes_is_stale() {
 
 #[tokio::test]
 async fn test_identity_lookup_split_failed_dispatch_needs_the_user() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let lookup = homeserver_half(&mut wallet, &bob, true).await;
     p.router.remove(BOB_ORIGIN);
@@ -1737,19 +1574,7 @@ async fn test_identity_lookup_split_failed_dispatch_needs_the_user() {
 
 #[tokio::test]
 async fn test_identity_lookup_split_older_answer_keeps_a_later_failure() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     // A first lookup's answer, read but not yet finished.
     let first = homeserver_half(&mut wallet, &bob, true).await;
@@ -1790,19 +1615,7 @@ async fn test_identity_lookup_split_older_answer_keeps_a_later_failure() {
 /// is finished, with the clock moved to `second_at` between them; then the first answer,
 /// finished last. The older answer leaves the newer failure standing.
 async fn older_answer_after_newer_failure(second_at: impl Fn(u64) -> u64) {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let _shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let first = homeserver_half(&mut wallet, &bob, true).await;
     let older = dispatch_half(&first).await;
@@ -1945,19 +1758,7 @@ fn test_may_act_follows_the_rule_of_the_dispatch_copy() {
 
 #[tokio::test]
 async fn test_sends_to_reads_the_local_state() {
-    let p = Pair::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::new(MemoryStore::new()),
-        )
-        .await;
-    let mut shop = p
-        .join_on(&p.bob, "shop", protocol, Arc::new(MemoryStore::new()))
-        .await;
+    let (p, mut wallet, mut shop) = wallet_and_shop().await;
     shop.invite(&p.alice.identity().public()).await.unwrap();
     let alice = p.alice.identity().public();
     // The rule refuses every recipient while `mute` is held: nothing reaches bob.
