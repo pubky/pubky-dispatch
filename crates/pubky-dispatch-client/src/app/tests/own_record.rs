@@ -45,6 +45,35 @@ fn record_of(app: &App) -> AppRecord {
     AppRecord::verify(app.record(), &app.identity()).unwrap()
 }
 
+#[track_caller]
+fn delivers(w: &World, record: &AppRecord) {
+    w.dispatch
+        .app_op(
+            &app_keys("wallet"),
+            OpKind::AppPut {
+                record: record.signed().clone(),
+            },
+        )
+        .unwrap();
+}
+
+async fn edit_with_lost_answer(w: &World, app: &mut App) -> Result<Publication, AppError> {
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
+        .await
+}
+
+async fn edit_while_unreachable(w: &World, app: &mut App) -> Result<Publication, AppError> {
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
+        .await
+}
+
 impl World {
     async fn join_publishing(&self, name: &str) -> App {
         let request = self.approve(&app_keys(name), &["sample-a"]);
@@ -840,14 +869,7 @@ async fn test_own_record_conflict_with_another_device_is_written_again_later() {
     let mut other = AppRecordBody::new(app.cert(), Vec::new(), w.clock.now_ms());
     other.protocols.insert("calendar".into(), Map::new());
     let other = AppRecord::sign(&app_keys("wallet"), other).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: other.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &other);
     app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
         .await
         .unwrap();
@@ -892,12 +914,7 @@ async fn test_own_record_lost_answer_is_settled_by_the_same_bytes() {
     let id = app.app_id();
     let published = w.published(id);
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     // The Dispatch took it; the app doesn't know yet, so nothing is published.
     assert_eq!(w.held(id).as_ref(), Some(app.record()));
     assert_eq!(w.published(id), published);
@@ -917,13 +934,7 @@ async fn test_own_record_unreachable_dispatch_keeps_the_record() {
     let id = app.app_id();
     let held = w.held(id);
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
     assert_eq!(w.held(id), held);
     let publication = app.publish_record().await.unwrap();
     assert_eq!(publication, Publication::Published);
@@ -1311,19 +1322,7 @@ async fn test_own_record_renewed_certificate_is_republished() {
             cert: renewed.signed().clone(),
         })
         .unwrap();
-    w.next_doc(|body| {
-        body.apps.retain(|a| a.app_id != me);
-        body.apps.push(ListedApp {
-            app_id: me,
-            cert: renewed.hash(),
-        });
-        body.renewed
-            .push(pubky_dispatch_core::records::RenewedCert {
-                app_id: me,
-                cert: old.hash(),
-                until: None,
-            });
-    });
+    list_renewal(&w, me, &old, &renewed);
     // The Homeserver fails at the read's tries, at the delivery and after the feed: the
     // record carrying the new certificate is delivered, and published at the next read
     // (Dispatch spec 3.2 step 3).
@@ -1791,13 +1790,7 @@ async fn test_own_record_restore_never_publishes_a_record_never_delivered() {
     let id = app.app_id();
     let accepted = w.held(id);
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
     let undelivered = app.record().clone();
     let backup = app.backup().await.unwrap();
     drop(app);
@@ -1895,12 +1888,7 @@ async fn test_own_record_conflict_on_a_resend_the_dispatch_holds_is_delivered() 
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     assert_eq!(w.held(id).as_ref(), Some(app.record()));
     w.dispatch.fail_next(Fault::Error {
         path: "/ops".into(),
@@ -2022,13 +2010,7 @@ async fn test_own_record_kept_record_goes_before_the_feed() {
     let mut app = w.join("wallet").await;
     let id = app.app_id();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
     let kept = app.record().clone();
     assert_ne!(w.held(id).as_ref(), Some(&kept));
     w.dispatch.fail_next(Fault::Unreachable {
@@ -2048,13 +2030,7 @@ async fn test_own_record_read_publishes_the_record_it_delivers_before_the_feed()
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
     let kept = app.record().clone();
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/feed".into(),
@@ -2077,12 +2053,7 @@ async fn test_own_record_conflict_on_a_resend_a_later_record_superseded_is_dropp
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     let kept = app.record().clone();
     assert_eq!(w.held(id).as_ref(), Some(&kept));
     // Another device of the app puts a later record, and publishes it.
@@ -2090,14 +2061,7 @@ async fn test_own_record_conflict_on_a_resend_a_later_record_superseded_is_dropp
     let mut later = AppRecordBody::new(app.cert(), Vec::new(), w.clock.now_ms());
     later.protocols.insert("calendar".into(), Map::new());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     w.homeserver.put(
         w.alice.public(),
         &app_record_path(&id),
@@ -2216,13 +2180,7 @@ async fn test_own_record_kept_record_after_another_device_left_writes_nothing_ba
     b.receive(None).await.unwrap();
     a.receive(None).await.unwrap();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    a.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_while_unreachable(&w, &mut a).await.unwrap_err();
     assert!(a.state.pending_record.is_some());
     b.leave(LeaveMode::Immediate(UserConfirmed::new()))
         .await
@@ -2243,25 +2201,13 @@ async fn test_own_record_superseded_drop_then_unchanged_call_signs_nothing() {
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     w.clock.advance_ms(1_000);
     let accepts = record_of(&app).body().accepts.clone();
     let mut later = AppRecordBody::new(app.cert(), accepts, w.clock.now_ms());
     later.protocols.insert("calendar".into(), Map::new());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     w.clock
         .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS);
     app.receive(None).await.unwrap();
@@ -2285,23 +2231,11 @@ async fn test_own_record_superseded_drop_holds_across_a_load() {
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     w.clock.advance_ms(1_000);
     let later = AppRecordBody::new(app.cert(), Vec::new(), w.clock.now_ms());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     w.clock
         .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS);
     app.receive(None).await.unwrap();
@@ -2349,13 +2283,7 @@ async fn test_own_record_read_reports_a_failed_publication_once() {
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
     app.take_events();
     w.homeserver.set_down(true);
     let report = app.receive(None).await.unwrap();
@@ -2401,13 +2329,7 @@ async fn test_own_record_delivery_at_a_read_start_writes_a_missing_copy_back() {
     let id = app.app_id();
     app.set_multi_device(true).await.unwrap();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
     let kept = app.record().clone();
     w.homeserver.remove(w.alice.public(), &app_record_path(&id));
     w.dispatch.fail_next(Fault::Unreachable {
@@ -2430,12 +2352,7 @@ async fn test_own_record_superseded_by_a_record_under_a_renewal_takes_the_renewa
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     // Another device takes a renewal and puts a later record carrying it.
     w.clock.advance_ms(1_000);
     let renewed = super::flows::renew_listed(&w, &app);
@@ -2443,14 +2360,7 @@ async fn test_own_record_superseded_by_a_record_under_a_renewal_takes_the_renewa
     let mut later = AppRecordBody::new(&renewed, accepts, w.clock.now_ms());
     later.protocols.insert("calendar".into(), Map::new());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     w.clock
         .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS);
     let puts = w.app_puts();
@@ -2495,6 +2405,19 @@ fn store_renewal_unlisted(w: &World, app: &App) -> pubky_dispatch_core::records:
     renewed
 }
 
+/// Put the wallet certificate at the Dispatch without listing it or delivering bundles.
+fn renew_without_listing(w: &World, id: [u8; 16], scopes: &[&str]) -> AppCert {
+    w.clock.advance_ms(1_000);
+    let renewed = cert_for(&w.alice, &app_keys("wallet"), w.clock.now_ms(), scopes);
+    w.dispatch
+        .signer_batch(vec![OpKind::CertPut {
+            target_app_id: id,
+            cert: renewed.signed().clone(),
+        }])
+        .unwrap();
+    renewed
+}
+
 /// The signer lists `renewed`, the renewal of `old`.
 fn list_renewal(
     w: &World,
@@ -2533,26 +2456,14 @@ async fn test_own_record_superseded_under_a_renewal_the_app_holds_keeps_the_late
     assert!(app.state.renewal.is_some(), "the cert.put was not seen");
     assert_eq!(app.cert().hash(), old.hash());
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     list_renewal(&w, id, &old, &renewed);
     w.clock.advance_ms(1_000);
     let accepts = w.protocol.accepts(&renewed);
     let mut later = AppRecordBody::new(&renewed, accepts, w.clock.now_ms());
     later.protocols.insert("calendar".into(), Map::new());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     w.clock
         .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS);
     let puts = w.app_puts();
@@ -2578,12 +2489,7 @@ async fn test_own_record_superseded_by_an_unlisted_record_publishes_nothing_of_i
     let id = app.app_id();
     let published = w.published(id);
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     w.clock.advance_ms(1_000);
     let unlisted = cert_for(
         &w.alice,
@@ -2727,13 +2633,7 @@ async fn test_own_record_over_without_accepted_prefers_service_members_and_holds
     // Put a local change that fails before reaching the service, leaving `pending_record`
     // set while the service holds another verified record under the same certificate.
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
     assert!(app.state.pending_record.is_some());
     // Simulate a restored state with no record accepted from this installation.
     app.state.accepted = None;
@@ -2838,25 +2738,13 @@ async fn test_own_record_superseding_record_taken_holds_across_a_load() {
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     w.clock.advance_ms(1_000);
     let accepts = record_of(&app).body().accepts.clone();
     let mut later = AppRecordBody::new(app.cert(), accepts, w.clock.now_ms());
     later.protocols.insert("calendar".into(), Map::new());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     w.clock
         .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS);
     app.receive(None).await.unwrap();
@@ -2879,25 +2767,13 @@ async fn test_own_record_superseding_record_taken_is_checked_on_the_homeserver_a
     let id = app.app_id();
     let before = w.published(id);
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     // Another device puts a later record, and its Homeserver write is lost.
     w.clock.advance_ms(1_000);
     let accepts = record_of(&app).body().accepts.clone();
     let later = AppRecordBody::new(app.cert(), accepts, w.clock.now_ms());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     // The re-send is answered as one whose batch the Dispatch holds without its proofs.
     w.dispatch.fail_next(Fault::Error {
         path: "/ops".into(),
@@ -2919,26 +2795,14 @@ async fn test_own_record_superseded_under_a_renewal_whose_take_fails_recovers() 
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::LoseAnswer {
-        path: "/ops".into(),
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_with_lost_answer(&w, &mut app).await.unwrap_err();
     w.clock.advance_ms(1_000);
     let renewed = super::flows::renew_listed(&w, &app);
     let accepts = w.protocol.accepts(&renewed);
     let mut later = AppRecordBody::new(&renewed, accepts, w.clock.now_ms());
     later.protocols.insert("calendar".into(), Map::new());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     w.clock
         .advance_ms(pubky_dispatch_core::ops::BATCH_PROOFS_MS);
     // The first directory read goes through, the second fails.
@@ -2981,14 +2845,7 @@ async fn test_own_record_renewal_another_device_took_while_offline_is_taken() {
     let mut later = AppRecordBody::new(&renewed, accepts, w.clock.now_ms());
     later.protocols.insert("calendar".into(), Map::new());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     w.clock.advance_ms(1_000);
     let mut reads = Vec::new();
     for _ in 0..2 {
@@ -3037,14 +2894,7 @@ async fn test_own_record_listed_renewal_not_in_the_directory_is_looked_for_again
     let accepts = w.protocol.accepts(&renewed);
     let later = AppRecordBody::new(&renewed, accepts, w.clock.now_ms());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     w.clock.advance_ms(crate::app::DOC_CACHE_MS);
     let _ = app.receive(None).await;
     assert_eq!(app.cert().hash(), renewed.hash());
@@ -3062,13 +2912,7 @@ async fn test_take_listed_renewal_kept_record_under_the_old_cert() {
     let id = app.app_id();
     app.receive(None).await.unwrap();
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
     assert!(app.state.pending_record.is_some());
     w.clock.advance_ms(1_000);
     let renewed = super::flows::renew_listed(&w, &app);
@@ -3076,14 +2920,7 @@ async fn test_take_listed_renewal_kept_record_under_the_old_cert() {
     let mut later = AppRecordBody::new(&renewed, accepts, w.clock.now_ms());
     later.protocols.insert("calendar".into(), Map::new());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     let mut reads = Vec::new();
     for _ in 0..3 {
         w.clock.advance_ms(1_000);
@@ -3114,14 +2951,7 @@ async fn test_take_listed_renewal_publish_check_compares_the_taken_record() {
     let mut later = AppRecordBody::new(&renewed, accepts, w.clock.now_ms());
     later.protocols.insert("calendar".into(), Map::new());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     app.refresh_identity().await.unwrap();
     w.clock.advance_ms(1_000);
     app.receive(None).await.unwrap();
@@ -3151,27 +2981,8 @@ async fn test_take_listed_renewal_keeps_a_later_held_renewal() {
     let accepts = w.protocol.accepts(&renewed);
     let later = AppRecordBody::new(&renewed, accepts, w.clock.now_ms());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
-    w.clock.advance_ms(1_000);
-    let third = cert_for(
-        &w.alice,
-        &app_keys("wallet"),
-        w.clock.now_ms(),
-        &["sample-a"],
-    );
-    w.dispatch
-        .signer_batch(vec![OpKind::CertPut {
-            target_app_id: me,
-            cert: third.signed().clone(),
-        }])
-        .unwrap();
+    delivers(&w, &later);
+    let third = renew_without_listing(&w, me, &["sample-a"]);
     w.clock.advance_ms(1_000);
     app.receive(None).await.unwrap();
     assert_eq!(app.kept_renewal().map(|r| r.hash()), Some(third.hash()));
@@ -3210,14 +3021,7 @@ async fn test_own_record_listed_certificate_that_doesnt_renew_is_not_taken() {
     let accepts = w.protocol.accepts(&earlier);
     let record = AppRecordBody::new(&earlier, accepts, w.clock.now_ms());
     let record = AppRecord::sign(&app_keys("wallet"), record).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &record);
     app.refresh_identity().await.unwrap();
     let _ = app.receive(None).await;
     assert_eq!(
@@ -3527,14 +3331,7 @@ async fn test_own_record_lifetime_conflict_in_a_run_resolves_at_new_timestamp() 
     other.updated_at = w.clock.now_ms();
     other.expires_at = Some(other.updated_at + day);
     let other = AppRecord::sign(&app_keys("wallet"), other).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: other.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &other);
     let id = app.app_id();
     w.clock.advance_ms(1);
     app.publish_record().await.unwrap();
@@ -3670,19 +3467,7 @@ async fn test_own_record_lifetime_certificate_adoption_resolves_new_expiry() {
             cert: renewed.signed().clone(),
         })
         .unwrap();
-    w.next_doc(|body| {
-        body.apps.retain(|a| a.app_id != me);
-        body.apps.push(ListedApp {
-            app_id: me,
-            cert: renewed.hash(),
-        });
-        body.renewed
-            .push(pubky_dispatch_core::records::RenewedCert {
-                app_id: me,
-                cert: old.hash(),
-                until: None,
-            });
-    });
+    list_renewal(&w, me, &old, &renewed);
     app.receive(None).await.unwrap();
     let record = record_of(&app);
     assert_eq!(record.cert().hash(), renewed.hash());
@@ -3713,14 +3498,7 @@ async fn test_own_record_lifetime_listed_certificate_re_signs_kept_change() {
         AppRecordBody::new(&renewed, w.protocol.accepts(&renewed), w.clock.now_ms()),
     )
     .unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     for _ in 0..3 {
         w.clock.advance_ms(1000);
         if let Err(error) = app.receive(None).await {

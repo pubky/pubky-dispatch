@@ -283,10 +283,7 @@ async fn test_delivery_view_rechecks_after_kept_local_settlement() {
             protocol
                 .require_send_fact
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            let store = Arc::new(MemoryStore::new());
-            let mut wallet = p
-                .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-                .await;
+            let (store, mut wallet) = p.wallet_with_store(&protocol).await;
             let mut shop = p.join(&p.bob, "shop", &protocol).await;
             shop.invite(&p.alice.identity().public()).await.unwrap();
             let bob = p.bob.identity().public();
@@ -411,10 +408,7 @@ async fn test_delivery_view_settlement_failure_resolves_before_another_try() {
                 protocol
                     .require_send_fact
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-                let store = Arc::new(MemoryStore::new());
-                let mut wallet = p
-                    .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-                    .await;
+                let (store, mut wallet) = p.wallet_with_store(&protocol).await;
                 let mut shop = p.join(&p.bob, "shop", &protocol).await;
                 shop.invite(&p.alice.identity().public()).await.unwrap();
                 let signed = wallet
@@ -798,10 +792,7 @@ async fn test_delivery_view_unavailable_local_fact_holds_only_its_delivery() {
         protocol
             .require_send_fact
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let store = Arc::new(MemoryStore::new());
-        let mut wallet = p
-            .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-            .await;
+        let (store, mut wallet) = p.wallet_with_store(&protocol).await;
         let mut shop = p.join(&p.bob, "shop", &protocol).await;
         shop.invite(&p.alice.identity().public()).await.unwrap();
         let blocked = wallet.sign_message(Pair::note(&p.bob, "blocked")).unwrap();
@@ -883,10 +874,7 @@ async fn test_delivery_view_kept_local_state_and_restored_original_bytes() {
             protocol
                 .require_send_fact
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            let store = Arc::new(MemoryStore::new());
-            let mut wallet = p
-                .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-                .await;
+            let (store, mut wallet) = p.wallet_with_store(&protocol).await;
             let signed = wallet
                 .sign_message(Pair::note(&p.bob, "kept fact"))
                 .unwrap();
@@ -1065,10 +1053,7 @@ async fn test_delivery_origin_overlapping_copies_refuse_before_effects() {
         for sent in [false, true] {
             let p = Pair::new();
             let protocol = ApiProtocol::new(Mode::Plain);
-            let store = Arc::new(MemoryStore::new());
-            let mut wallet = p
-                .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-                .await;
+            let (store, mut wallet) = p.wallet_with_store(&protocol).await;
             let signed = wallet.sign_message(Pair::note(&p.bob, "overlap")).unwrap();
             kept_with(&p, &mut wallet, &signed).await;
             wallet.queue_stored(signed.plaintext()).await.unwrap();
@@ -1345,15 +1330,7 @@ async fn test_queued_messages_hold_kept_intents_through_read_reload_restore() {
         for settle_with_read in [false, true] {
             let p = Pair::new();
             let protocol = ApiProtocol::new(Mode::Plain);
-            let store = Arc::new(MemoryStore::new());
-            let mut wallet = p
-                .join_on(
-                    &p.alice,
-                    "wallet",
-                    protocol.clone(),
-                    Arc::clone(&store) as Arc<dyn StateStore>,
-                )
-                .await;
+            let (store, mut wallet) = p.wallet_with_store(&protocol).await;
             let mut shop = p.join(&p.bob, "shop", &protocol).await;
             let alice = p.alice.identity().public();
             let bob = p.bob.identity().public();
@@ -1678,10 +1655,7 @@ async fn test_delivery_origin_reload_and_both_restore_modes_preserve_snapshot() 
         for origin in [DeliveryOrigin::Original, DeliveryOrigin::Reconstructed] {
             let p = Pair::new();
             let protocol = ApiProtocol::new(Mode::Plain);
-            let store = Arc::new(MemoryStore::new());
-            let mut wallet = p
-                .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-                .await;
+            let (store, mut wallet) = p.wallet_with_store(&protocol).await;
             let signed = wallet.sign_message(Pair::note(&p.bob, "snapshot")).unwrap();
             queue_origin(&mut wallet, &signed, origin).await;
             let id = wallet.app_id();
@@ -1754,10 +1728,7 @@ async fn test_queue_signed_with_commits_the_original_and_owner_state_together() 
             protocol
                 .require_send_fact
                 .store(true, std::sync::atomic::Ordering::SeqCst);
-            let store = Arc::new(MemoryStore::new());
-            let wallet = p
-                .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-                .await;
+            let (store, wallet) = p.wallet_with_store(&protocol).await;
             let id = wallet.app_id();
             drop(wallet);
             let fault = if applied {
@@ -1979,10 +1950,7 @@ async fn test_delivery_origin_queue_commit_failure_keeps_origin_atomic() {
             for after in [false, true] {
                 let p = Pair::new();
                 let protocol = ApiProtocol::new(Mode::Plain);
-                let store = Arc::new(MemoryStore::new());
-                let wallet = p
-                    .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-                    .await;
+                let (store, wallet) = p.wallet_with_store(&protocol).await;
                 let signed = wallet.sign_message(Pair::note(&p.bob, "atomic")).unwrap();
                 let id = wallet.app_id();
                 drop(wallet);
@@ -2044,10 +2012,7 @@ async fn test_delivery_origin_kept_settlement_commits_local_and_origin_together(
             for after in [false, true] {
                 let p = Pair::new();
                 let protocol = ApiProtocol::new(Mode::Plain);
-                let store = Arc::new(MemoryStore::new());
-                let mut wallet = p
-                    .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-                    .await;
+                let (store, mut wallet) = p.wallet_with_store(&protocol).await;
                 let signed = wallet
                     .sign_message(Pair::note(&p.bob, "settlement"))
                     .unwrap();
@@ -2301,10 +2266,7 @@ async fn test_queued_messages_keeps_a_producer_after_the_latest_end_expires() {
     Box::pin(async {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let store = Arc::new(MemoryStore::new());
-        let mut wallet = p
-            .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-            .await;
+        let (store, mut wallet) = p.wallet_with_store(&protocol).await;
         let signed = wallet.sign_message(Pair::note(&p.bob, "delayed")).unwrap();
         p.alice.dispatch().fail_next(Fault::Unreachable {
             path: "feed".into(),
@@ -2455,10 +2417,7 @@ async fn test_delivery_view_known_batch_changes_before_append() {
     Box::pin(async {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let store = Arc::new(MemoryStore::new());
-        let mut wallet = p
-            .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-            .await;
+        let (store, mut wallet) = p.wallet_with_store(&protocol).await;
         let mut shop = p.join(&p.bob, "shop", &protocol).await;
         shop.invite(&p.alice.identity().public()).await.unwrap();
         let signed = wallet
@@ -2521,10 +2480,7 @@ async fn test_delivery_view_status_matches_current_metadata_and_retention() {
         for refused in [false, true] {
             let p = Pair::new();
             let protocol = ApiProtocol::new(Mode::Plain);
-            let store = Arc::new(MemoryStore::new());
-            let mut wallet = p
-                .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
-                .await;
+            let (store, mut wallet) = p.wallet_with_store(&protocol).await;
             let signed = wallet.sign_message(Pair::note(&p.bob, "status")).unwrap();
             wallet.queue_signed(signed.clone()).await.unwrap();
             let observed = Arc::new(Mutex::new(Vec::new()));

@@ -485,11 +485,7 @@ async fn test_provider_loss_names_the_revoked_apps_in_its_enrollment() {
     // The enrollment names every App ID the signer revoked, so the new service refuses them
     // from the start (Dispatch spec 12.6 step 1, wire 3.7).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
@@ -551,11 +547,7 @@ async fn test_provider_loss_closes_an_owed_reduction_itself() {
     // itself, at the time it is signed plus the clock tolerance, so a reader takes the
     // earlier certificate's writes up to then and none after (Dispatch spec 12.6 step 1).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes", "notes_sync"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
@@ -1103,11 +1095,7 @@ async fn test_provider_loss_carries_an_epoch_the_lost_service_took() {
     // its answer is lost. The recovery is built on that version, so its epoch never goes
     // back, which apps that saw it would refuse (Dispatch spec 12.6 step 1, 4.3).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes", "notes_sync"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
@@ -1213,11 +1201,7 @@ async fn test_provider_loss_keeps_its_base_after_a_refused_version() {
     // first service refuses the recovery's version, and the second declaration builds on
     // the same version, its certificate kept for it (Dispatch spec 12.6 step 1).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes", "notes_sync"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
@@ -1304,15 +1288,7 @@ async fn test_provider_loss_holds_no_claim_once_the_homeserver_names_another_ins
     // never releases again in these records, so it holds no claim (Dispatch spec 4.3, 12.6
     // step 1; Dispatch wire 3.10.1).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     let review = signer.review(&app.request, &app.auth).unwrap();
     let request = signer.approve(review).await.unwrap().request;
@@ -1368,15 +1344,7 @@ async fn test_provider_loss_drops_a_claim_once_another_installs_version_removes_
     // install's recovery built on keeps no claim, since this install delivers none (Dispatch
     // spec 4.3, 12.6 step 1; Dispatch wire 3.10.1).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     let review = signer.review(&app.request, &app.auth).unwrap();
     let request = signer.approve(review).await.unwrap().request;
@@ -1433,15 +1401,7 @@ async fn test_provider_loss_keeps_the_claim_of_an_approval_in_flight() {
     // second takes one built on the same base: the approval's claim, kept for the base, is
     // released with it (Dispatch spec 12.6 step 1; Dispatch wire 3.10.1).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     let review = signer.review(&app.request, &app.auth).unwrap();
     let request = review.request_hash();
@@ -1482,11 +1442,7 @@ async fn test_provider_loss_carries_a_removal_in_flight() {
     // through: the recovery is built on that version, so the app stays removed, its App ID
     // named in the enrollment, and nothing is left pending (Dispatch spec 12.6 step 1).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
@@ -1527,11 +1483,7 @@ async fn test_provider_loss_sends_a_revocation_the_lost_service_took_again() {
     // was signed: the new service hasn't taken it, so the alert for a revocation not
     // completed there says so (Dispatch spec 12.6 step 1, 12.2).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
@@ -4306,15 +4258,7 @@ async fn test_provider_loss_revocation_asked_meanwhile_keeps_its_alert_with_it()
     // sent the revocation once it takes the recovery's version (Dispatch spec 12.6 step 1).
     use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     world
         .approve(&mut signer, &App::new(&["notes"], None, [9; 32]))
         .await;
@@ -4355,15 +4299,7 @@ async fn test_provider_loss_revocation_asked_meanwhile_drops_the_apps_claim() {
     // A revocation kept during a recovery drops the app's undelivered claim in the same commit
     // (Dispatch wire 3.10.1).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     let review = signer.review(&app.request, &app.auth).unwrap();
     let request = signer.approve(review).await.unwrap().request;
@@ -4399,15 +4335,7 @@ async fn test_provider_loss_revocation_found_in_the_backup_drops_the_apps_claim(
     use pubky_dispatch_core::records::{Limits, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords};
 
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     let review = signer.review(&app.request, &app.auth).unwrap();
     let request = signer.approve(review).await.unwrap().request;
@@ -4457,11 +4385,7 @@ async fn test_provider_loss_refused_recovery_of_a_users_reduction_clears_once_de
     // reduction didn't happen. A second declaration delivers the same base, whose listed
     // certificate removes the scope: the alert goes by itself (Dispatch spec 3.2, 12.6 step 1).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes", "notes_sync"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
@@ -5545,11 +5469,7 @@ async fn test_provider_loss_nearly_full_document_with_longer_origin_succeeds_and
 /// up, its delivery's answer lost, the service holding it with `landed`, not otherwise.
 /// Returns the signer, its store, and the app's App ID.
 async fn renewal_in_flight(world: &World, landed: bool) -> (Signer, Arc<MemoryStore>, [u8; 16]) {
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
@@ -6956,15 +6876,7 @@ async fn test_provider_loss_declared_on_a_restored_installs_own_version_in_fligh
     // signed version: this install is the signer, and that version carries what the records
     // hold (Dispatch spec 12.6 step 1, wire 3.13).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let held = signer.identity_doc().unwrap().unwrap();
@@ -7737,15 +7649,7 @@ fn stored_records(world: &World, store: &MemoryStore) -> (Option<Vec<u8>>, Optio
 /// `POST /enroll`, with the backup's it doesn't. `refused` makes the service refuse the recovery's
 /// version for good; otherwise its enrollment goes unanswered, the flow left in place.
 async fn full_enrollment_declared(world: &World, refused: bool) -> (Signer, FullEnrollment) {
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     drop(signer);
@@ -7937,15 +7841,7 @@ async fn test_provider_loss_over_records_too_large_by_themselves_is_refused() {
     // declaration is refused for size before anything is committed (Dispatch spec 12.6
     // step 1; wire 3.7).
     let world = World::new();
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        world.env_with(store.clone(), notes()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    let (mut signer, store) = world.enrolled().await;
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     drop(signer);
