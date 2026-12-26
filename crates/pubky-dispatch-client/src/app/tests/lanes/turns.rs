@@ -815,13 +815,37 @@ async fn test_turns_call_that_holds_the_app_gives_up_none_of_its_requests() {
 
 /// Several messages with invite codes to each of as many people as have places for requests that
 /// nobody can give up. One more, who came before or after them, hears only then where to send its
-/// own. It goes once the first of the others is answered, and not after all of theirs.
+/// own. It goes once the first of the others is answered, and not after all of theirs, also if the
+/// store can't take the directory. A Dispatch that always wants the own `identity.json` once more
+/// is asked no more often than without the others.
 #[tokio::test]
 async fn test_turns_append_with_an_invite_code_goes_between_those_of_others() {
     const ANSWER_MS: u64 = 8_000;
-    for comes_first in [true, false] {
-        let (s, mut app, latent, _) = known_contacts(0).await;
+    for (case, comes_first) in [
+        ("", true),
+        ("", false),
+        ("a large directory", true),
+        ("a large directory", false),
+        ("always refused", true),
+    ] {
+        let s = Setup::new(false);
+        s.router.set_clock(&s.w.clock);
+        let inner = Arc::new(MemoryStore::new());
+        let store = Arc::new(FaultStore::new(inner, StoreFault::None));
+        let (mut app, latent) = s
+            .join_latent(Arc::clone(&store) as Arc<dyn StateStore>)
+            .await;
         let carol = Contact::new(&s, "carol");
+        if case == "a large directory" {
+            let id = pubky_dispatch_core::enc::pubky_id(&carol.pubky);
+            store.refuse_puts_as_too_large_over(Some(format!("dir/{id}").as_bytes()), 512);
+        }
+        if case == "always refused" {
+            for _ in 0..100 {
+                let needed = ErrorCode::IdentityNeeded;
+                carol.dispatch.fail_next("inbox", needed, json!(null));
+            }
+        }
         carol.silence(&latent, "directory");
         let invited: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE / 2)
             .map(|n| Contact::new(&s, &format!("invited-{n}")))
@@ -866,11 +890,17 @@ async fn test_turns_append_with_an_invite_code_goes_between_those_of_others() {
             .iter()
             .flat_map(|contact| contact.dispatch.received());
         assert_eq!(received.collect::<Vec<_>>(), ids);
+        if case == "always refused" {
+            assert_eq!(carol.asked("POST inbox"), 2);
+            continue;
+        }
         let waited_ms = sent_ms.get().unwrap() - all_out_ms.get().unwrap();
         assert!(
             waited_ms <= ANSWER_MS + TICK_MS,
-            "comes first: {comes_first}, {waited_ms} ms"
+            "{case}, comes first: {comes_first}, {waited_ms} ms"
         );
+        let held = app.cached_directory(&carol.pubky).await.unwrap().unwrap();
+        assert_eq!(held.apps.is_empty(), case == "a large directory");
     }
 }
 

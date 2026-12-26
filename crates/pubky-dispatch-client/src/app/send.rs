@@ -1509,8 +1509,8 @@ pub(super) struct Place {
 }
 
 /// What one try of a message keeps from one request of its lane to the next (`lane.rs`). A try
-/// cut short keeps nothing: the next begins again, with what the outbox holds. One that has the
-/// recipient's `identity.json` read again goes on after that.
+/// cut short keeps nothing: the next begins again, with what the outbox holds. One whose lane gave
+/// back its place, or that has the recipient's `identity.json` read again, goes on after that.
 pub(super) struct Trying {
     pub(super) msg_id: String,
     /// What the app acted by when the step under way began ([`App::authority`]).
@@ -3906,17 +3906,16 @@ impl App {
             } else {
                 // A cached directory that leaves no app is read again once before the
                 // recipient counts as unreachable (Dispatch spec 8.1).
-                let read = trying.directory.take();
-                let just_read = read.is_some();
-                let directory = match read {
-                    Some(directory) => Some(*directory),
+                let read = trying.directory.as_deref();
+                let cached = match read {
+                    Some(_) => None,
                     None => self.usable_directory(&to, &doc).await?,
                 };
-                if let Some(directory) = directory {
-                    let routes = self.choose(&to, &doc, &directory, &message).await?;
+                if let Some(directory) = read.or(cached.as_ref()) {
+                    let routes = self.choose(&to, &doc, directory, &message).await?;
                     if !routes.is_empty() {
                         routed = Some((routes, directory.apps_version));
-                    } else if just_read {
+                    } else if read.is_some() {
                         return queued_or(no_reachable_app());
                     }
                 }
@@ -3932,6 +3931,7 @@ impl App {
         if !own && item.invite_code.is_some() && !self.lane_may_stay(lane) {
             return Ok(Tried::GivesBack);
         }
+        trying.directory = None;
         let sealed = match routed {
             Some((routes, apps_version)) => match seal(item, &doc, &routes, apps_version) {
                 Ok(sealed) => Some(sealed),

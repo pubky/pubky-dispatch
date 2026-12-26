@@ -239,9 +239,10 @@ type Brought = Option<(u64, [u8; 32])>;
 struct Due {
     /// The message whose try gave way: the next turn begins with it.
     first: Option<String>,
-    /// That try, if an answer put the copy held of its `identity.json` in doubt: the next turn
-    /// begins with a whole read of it, by which the try goes on.
-    rereads: Option<Trying>,
+    /// That try, if the lane gave back its place for another: the next turn goes on with it. After
+    /// an answer that put the copy held of its `identity.json` in doubt it begins with a whole
+    /// read of that.
+    trying: Option<Trying>,
     /// [`Lane::reread`], for the turns that follow such a read.
     reread: bool,
     /// The messages a call sends by themselves, in the order of the calls, and whether each goes
@@ -274,7 +275,7 @@ impl Due {
     fn new(came: u64) -> Self {
         Self {
             first: None,
-            rereads: None,
+            trying: None,
             reread: false,
             now: Vec::new(),
             messages: BTreeSet::new(),
@@ -388,14 +389,16 @@ impl Lanes {
     }
 
     /// `lane` gives its place to others. It goes on with the message it was at, once its next
-    /// turn comes.
-    fn gave_way(&mut self, lane: Lane, last: Ended, limit_ms: Option<u64>) {
+    /// turn comes, and if it gave the place back by itself (`gives_back`) with the same try: what
+    /// that learnt would else be asked for again in each turn that ends like this one.
+    fn gave_way(&mut self, lane: Lane, gives_back: bool, last: Ended, limit_ms: Option<u64>) {
         let came = self.comes();
         if let Some(due) = self.due.get_mut(&lane.to) {
             due.first = lane.trying.as_ref().map(|trying| trying.msg_id.clone());
             due.goes_on = true;
-            due.rereads = lane.trying.filter(Trying::rereads);
-            if due.rereads.is_some() {
+            let keeps = |trying: &Trying| gives_back || trying.rereads();
+            due.trying = lane.trying.filter(keeps);
+            if due.trying.as_ref().is_some_and(Trying::rereads) {
                 (due.read, due.is_long, due.reread) = (None, true, true);
             }
             due.waits_again(last, came, limit_ms);
@@ -492,7 +495,7 @@ impl App {
         }
         let turn = due.turn(to, &self.state.meta.identity);
         due.is_long = false;
-        let (trying, reread) = (due.rereads.take(), due.reread);
+        let (trying, reread) = (due.trying.take(), due.reread);
         let mark = self.places.take(turn, self.now());
         let lane = Lane {
             to: *to,
@@ -542,7 +545,7 @@ impl App {
                 let gives_back = matches!(step, Step::GivesBack);
                 let last = self.places.ended(&lane.mark, self.now(), gives_back);
                 let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
-                self.lanes.gave_way(*lane, last, limit_ms);
+                self.lanes.gave_way(*lane, gives_back, last, limit_ms);
             }
             Ok(Step::Again | Step::Over) => self.lanes.close(&lane.to),
             Err(error) => {
