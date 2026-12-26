@@ -1619,9 +1619,10 @@ pub trait Protocol: Send + Sync {
     /// its local state as committed, and of `marks`, the seen mark of each record the backup
     /// would carry one for, by record key (Dispatch spec 12.4 "Seen marks"). Returns the records
     /// whose marks stay out, which doesn't make the marks incomplete.
-    /// [`super::App::backup_layered`] calls it before [`Protocol::backup_layer`], and so does
-    /// [`super::App::restore_from_store`]; the store keeps both as they are. By default nothing
-    /// is left out.
+    /// [`super::App::backup_layered`] calls it before [`Protocol::backup_layer`] and leaves the
+    /// store as it is. [`super::App::restore_from_store`] makes its backup the same way and puts
+    /// it in the store's place, so there what is left out is gone. By default nothing is left
+    /// out.
     ///
     /// `marks` are those of every protocol's records, as a mark is kept without its collection:
     /// a protocol goes by what it reads in one, and names no record whose mark it didn't write.
