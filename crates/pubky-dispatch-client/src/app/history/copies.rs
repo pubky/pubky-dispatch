@@ -8,9 +8,11 @@ use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::RecordVersion;
 
 use super::super::records::{Collection, record_mark};
-use super::super::{App, AppError, AppState, FeedPosition, RecordContent, SharedRecord, WriteBase};
+use super::super::{
+    App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, WriteBase,
+};
 use super::Place;
-use super::files::{Opened, READS_AT_ONCE, Unusable};
+use super::files::{Opened, Unusable};
 use super::index::{KeptIndex, Standing, covers, standing};
 use super::run::{FilesFor, Reads, Step, Work};
 
@@ -23,7 +25,7 @@ pub(in crate::app) struct ComparedCopies {
     /// The finished records whose value the file doesn't have.
     pub(super) finished: Compared,
     /// The finished records, by key and version, of the files that were too large for the
-    /// Homeserver.
+    /// Homeserver, and by its name, without a version, each such file that it had lost.
     pub(super) too_large: BTreeMap<([u8; 32], RecordVersion), Unusable>,
 }
 
@@ -34,15 +36,16 @@ pub(in crate::app) struct ComparedCopies {
 pub(super) struct Compared(BTreeMap<([u8; 32], [u8; 32], RecordVersion), Option<Unusable>>);
 
 impl Compared {
-    /// Whether reading `file` of `place` for `copy` would say what it did before.
+    /// Whether reading `file` of `place` for the copy of this key and version would say what it did
+    /// before.
     pub(super) fn has(
         &self,
         state: &AppState,
         place: &Place,
         file: &[u8; 32],
-        copy: &SharedRecord,
+        (key, version): ([u8; 32], RecordVersion),
     ) -> bool {
-        let compared = self.0.get(&(*file, copy.key, copy.version));
+        let compared = self.0.get(&(*file, key, version));
         compared.is_some_and(|unread| unread.is_none_or(|unread| unread.lasts(state, place)))
     }
 
@@ -53,32 +56,34 @@ impl Compared {
 }
 
 impl App {
-    /// Read the history files of the deleted records the app keeps something of, by `index`, which
-    /// the history record names as far as `known`.
+    /// Read the history files of a deleted record the app keeps something of, by `index`, which the
+    /// history record names as far as `known`. That is one file, unless the record moved more than
+    /// once, so that no call has the copies of many files to let go.
     pub(super) async fn compare_copies(
         &self,
         place: &Place,
         index: &KeptIndex,
         known: Option<FeedPosition>,
     ) -> Result<Step, AppError> {
-        let compared = &self.state.compared_copies.kept;
-        let mut files = BTreeSet::new();
-        for record in self.kept_deleted(place, index, known).await? {
-            let mut listed = index.listed_in(&record.key);
-            listed.retain(|file| !compared.has(&self.state, place, file, &record));
-            files.extend(listed);
-        }
-        let files: Vec<_> = files.into_iter().take(READS_AT_ONCE).collect();
-        Ok(if files.is_empty() {
-            Step::Done
-        } else {
-            Step::Task(Work::Read(Reads::Files(FilesFor::Listed), files))
+        let kept = self.kept_deleted(place, index, known).await?;
+        let mut files = kept.iter().map(|copy| self.uncompared(place, index, copy));
+        Ok(match files.find(|files| !files.is_empty()) {
+            Some(files) => Step::Task(Work::Read(Reads::Files(FilesFor::Listed), files)),
+            None => Step::Done,
         })
+    }
+
+    /// The files `index` lists the record of `copy` in that it is still to be compared with.
+    fn uncompared(&self, place: &Place, index: &KeptIndex, copy: &SharedRecord) -> Vec<[u8; 32]> {
+        let compared = &self.state.compared_copies.kept;
+        let mut files = index.listed_in(&copy.key);
+        files.retain(|file| !compared.has(&self.state, place, file, (copy.key, copy.version)));
+        files
     }
 
     /// The names of the registered collections that can have records of the history `place`, each
     /// once also where several policies share one.
-    fn collections_of(&self, place: &Place) -> BTreeSet<String> {
+    pub(super) fn collections_of(&self, place: &Place) -> BTreeSet<String> {
         let collections = self.protocols.collections().into_iter();
         let members = collections.filter_map(|c| c.at_scope(place.read_scope()));
         let own = members.filter(|member| self.belongs_to(place, &member.name, &member.policy));
@@ -87,9 +92,24 @@ impl App {
 
     /// Whether the records of `collection` under `policy` are of the history `place`. A collection
     /// whose history the protocol can't have holds up no other history.
-    fn belongs_to(&self, place: &Place, collection: &str, policy: &Policy) -> bool {
+    pub(super) fn belongs_to(&self, place: &Place, collection: &str, policy: &Policy) -> bool {
         let own = self.place_of(collection, policy);
         matches!(own, Ok(Some(own)) if own.key == place.key)
+    }
+
+    /// The keys of the records of the history `place` that the app knows only as deleted: what a
+    /// device gets of one that was written and moved while it was away.
+    pub(super) async fn only_deleted(&self, place: &Place) -> Result<Vec<[u8; 32]>, AppError> {
+        let mut keys = Vec::new();
+        for name in self.collections_of(place) {
+            let mut records = self.records_listed_for_care(&name).await?;
+            records.retain(|(record, _)| {
+                record.content == RecordContent::Deleted
+                    && self.belongs_to(place, &record.collection, &record.policy)
+            });
+            keys.extend(records.into_iter().map(|(record, _)| record.key));
+        }
+        Ok(keys)
     }
 
     /// The deleted records of the history `place` that `index` lists and the app keeps something
@@ -127,7 +147,8 @@ impl App {
 
     /// Let what the app keeps of each deleted record go that one of these files, read under
     /// `certificate`, accounts for: its value there goes back on nothing the app has seen of the
-    /// record.
+    /// record. One that is listed in another file too waits until that is read with them, since the
+    /// device is to have each. All that go do so together ([`App::let_all_go`]).
     pub(super) async fn let_copies_go(
         &mut self,
         place: &Place,
@@ -138,7 +159,12 @@ impl App {
         let (Standing::Whole(index), known) = standing(&self.history_view(), place)? else {
             return Ok(());
         };
+        let mut accounted = Vec::new();
         for record in self.kept_deleted(place, &index, known).await? {
+            let left = self.uncompared(place, &index, &record);
+            if left.iter().any(|name| !files.contains_key(name)) {
+                continue;
+            }
             for name in index.listed_in(&record.key) {
                 let unread = match files.get(&name) {
                     // It wasn't read this time.
@@ -150,7 +176,7 @@ impl App {
                             && filed.collection == record.collection
                             && self.accounts_for(&record, filed.value()).await?
                         {
-                            self.let_copy_go(&record).await?;
+                            accounted.push(record);
                             break;
                         }
                         None
@@ -160,7 +186,7 @@ impl App {
                 compared.note(name, &record, unread);
             }
         }
-        Ok(())
+        self.let_all_go(&accounted).await
     }
 
     /// Whether `value`, of a history file, goes back on nothing the app has seen of `copy`: by the
@@ -196,10 +222,39 @@ impl App {
             let is_unseen = copy.content == RecordContent::Deleted;
             return Ok(is_unseen || held == Some(value));
         };
-        if mark(Some(&seen), value).is_err() {
-            return Ok(false);
+        Ok(self.goes_on(&member, &copy.key, &seen, value, Some(copy.version)))
+    }
+
+    /// Whether `value`, of a history file, goes back on nothing the app has seen of the record at
+    /// `key` of `member`, of which it holds nothing.
+    pub(super) fn is_all_seen(
+        &self,
+        view: &ReceiveContext<'_>,
+        member: &Collection,
+        key: &[u8; 32],
+        value: &[u8],
+    ) -> Result<bool, AppError> {
+        let seen = view.record_seen(key)?;
+        Ok(seen.is_none_or(|seen| self.goes_on(member, key, &seen, value, None)))
+    }
+
+    /// Whether `value` goes back on nothing of `seen`, the mark of the record at `key` of `member`,
+    /// as a write that builds on nothing held, and as one over the `copy` held at that version.
+    fn goes_on(
+        &self,
+        member: &Collection,
+        key: &[u8; 32],
+        seen: &[u8],
+        value: &[u8],
+        copy: Option<RecordVersion>,
+    ) -> bool {
+        let from = (Some(seen), Some(seen));
+        if record_mark(&self.protocols, &self.state, *key, member, value, from).is_err() {
+            return false;
         }
-        let goes_back = |expected_version, held| {
+        let mut bases =
+            std::iter::once((RecordVersion::NONE, false)).chain(copy.map(|v| (v, true)));
+        bases.all(|(expected_version, held)| {
             let base = WriteBase {
                 repair: None,
                 expected_version,
@@ -207,10 +262,11 @@ impl App {
                 conditions: Vec::new(),
                 written_at_ms: None,
             };
-            self.protocols
-                .record_regression(&copy.collection, Some(&seen), Some(value), base)
-                .is_some()
-        };
-        Ok(!goes_back(RecordVersion::NONE, false) && !goes_back(copy.version, true))
+            let (name, value) = (&member.name, Some(value));
+            let back = self
+                .protocols
+                .record_regression(name, Some(seen), value, base);
+            back.is_none()
+        })
     }
 }

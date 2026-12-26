@@ -2256,8 +2256,8 @@ struct StoreKeeps {
     held_counterparties: Vec<String>,
     outbox: send::LiveOutbox,
     /// The stored keys of what is kept of the histories and doesn't read, which the restore
-    /// deletes.
-    unread_history: Vec<String>,
+    /// deletes, or writes anew with the value given ([`history::unreadable_rows`]).
+    unread_history: Vec<(String, Option<history::FileRow>)>,
     /// The messages a protocol holds.
     held_messages: BTreeSet<String>,
     /// The messages an earlier restore holds.
@@ -2431,8 +2431,13 @@ async fn write(
     write_marks(app, tx, backup)
 }
 
-/// Delete what the store holds of the app, but for what a restore in place leaves.
-fn clear(tx: &mut Tx, in_place: bool, unread_history: &[String]) -> Result<(), AppError> {
+/// Delete what the store holds of the app, but for what a restore in place leaves, and write anew
+/// the rows of the histories that need it.
+fn clear(
+    tx: &mut Tx,
+    in_place: bool,
+    unread_history: &[(String, Option<history::FileRow>)],
+) -> Result<(), AppError> {
     // In place, the delivery state and put-back release tombstones stay: what
     // the world saw and what the owner ended is no state a backup takes back
     // (Dispatch spec 12.4). Onto any other store both go with the rest. Both
@@ -2447,8 +2452,11 @@ fn clear(tx: &mut Tx, in_place: bool, unread_history: &[String]) -> Result<(), A
     if !in_place {
         tx.delete_prefixes(&kept)?;
     }
-    for key in unread_history {
-        tx.delete(key)?;
+    for (key, anew) in unread_history {
+        match anew {
+            Some(row) => tx.put(key, row)?,
+            None => tx.delete(key)?,
+        }
     }
     Ok(())
 }

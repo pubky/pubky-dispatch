@@ -569,7 +569,7 @@ async fn test_history_idle_run_goes_through_no_collection() {
         let target = RecordTarget::new(loose.clone(), format!("n{n}").as_bytes());
         phone.delete_record(&target, vec![]).await.unwrap();
     }
-    background(&s, &mut phone).await;
+    finish(&s, &mut phone, &mut HistoryRun::moving(Vec::new())).await;
     let answer = phone.moved(&shop.name, &shop.policy, &gone, 0).await;
     assert_eq!(answer.unwrap(), Moved::Listed(vec![file.name]));
     for mut run in [HistoryRun::reading(), HistoryRun::moving(Vec::new())] {
