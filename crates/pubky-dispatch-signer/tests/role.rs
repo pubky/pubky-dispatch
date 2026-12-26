@@ -4420,6 +4420,208 @@ async fn test_role_a_loss_ends_a_start_whose_account_came_back() {
 }
 
 #[tokio::test]
+async fn test_role_a_start_leaves_the_backup_of_who_signs_once_the_account_came_back() {
+    // An emptied Dispatch took the start of an install, and nothing of it reached the
+    // Homeserver, so the install owes its backup, or that of a version signed since. Then the
+    // operator had the account from before back, and another install signs there: one that took
+    // over, or the one that did all along, whose backup is the one the start gave up. Opening
+    // the first one again changes nothing, however often, until the user has it take over.
+    for (started, signs) in [
+        ("the one that signed", "a new one"),
+        ("a new one", "a new one"),
+        ("a new one", "the one that signed"),
+    ] {
+        for signed_since in [false, true] {
+            let label = format!("{started}, then {signs}, signed since: {signed_since}");
+            let case = Enrolled::new().await;
+            let world = &case.world;
+            let store_of = |which: &str| match which {
+                "the one that signed" => case.store.clone(),
+                _ => empty(),
+            };
+            let (first, other) = (store_of(started), store_of(signs));
+            let before = case.held();
+            let dispatch = started_empty(world, 0xe1);
+            let failing = |fails: bool| *world.homeserver.failing_puts.lock().unwrap() = fails;
+            failing(true);
+            let _ = declares_at(world, &first, &dispatch).await;
+            if signed_since {
+                let mut env = world.env(first.clone());
+                env.transport = dispatch.transport();
+                let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+                let signed = signer.set_record_max_age(Some(60)).await;
+                assert!(matches!(signed, Err(SignerError::Homeserver(_))), "{label}");
+            }
+            failing(false);
+            let taken = dispatch.identity_doc().expect(&label);
+            assert!(taken.generation() > before.0.generation(), "{label}");
+            assert!(case.held() == before, "{label}");
+            world.clock.advance_ms(1_000);
+
+            if signs == "a new one" {
+                let restored = Call::TakeOver.on(world, &other).await;
+                assert_eq!(restored.expect(&label).cut_off, [] as [[u8; 16]; 0]);
+            }
+            for _ in 0..2 {
+                let held = case.held();
+                for _ in 0..2 {
+                    let env = world.env(first.clone());
+                    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+                    let stopped = signer.resume().await.unwrap_err();
+                    assert!(names_another_account(&stopped), "{label}: {stopped:?}");
+                    let stopped = signer.run_due().await.unwrap_err();
+                    assert!(names_another_account(&stopped), "{label}: {stopped:?}");
+                    assert!(case.held() == held, "{label}");
+                }
+                let env = world.env(other.clone());
+                let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+                signer.run_due().await.expect(&label);
+                assert!(case.held() == held, "{label}");
+                signs_on(world, &mut signer).await;
+            }
+
+            // Its records saw a later generation than the service has, so the user's take-over
+            // there goes on as a provider loss.
+            let behind = Call::TakeOver.on(world, &first).await.unwrap_err();
+            assert!(
+                matches!(
+                    behind,
+                    SignerError::Refused(Refusal::KeyRecovery(
+                        KeyRecoveryStop::ServiceBehind { .. }
+                    ))
+                ),
+                "{label}: {behind:?}"
+            );
+            let declared = declares_at(world, &first, &world.dispatch).await;
+            let mut signer = declared.expect(&label);
+            let doc = signer.identity_doc().unwrap().unwrap();
+            assert!(doc.listed_cert(&case.kept).is_some(), "{label}");
+            signs_on(world, &mut signer).await;
+            let named = signer.install_id();
+            let env = world.env(other);
+            let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+            assert_eq!(signer.run_due().await.unwrap_err(), not_named(named));
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_role_an_owed_backup_replaces_a_losing_one_only_while_its_own_version_is_served() {
+    // The backup on the Homeserver is of a version that lost its delivery to this install's
+    // take-over. The backup owed goes over it once the Dispatch says that it has the
+    // take-over's version. One that went back and took the other version instead says who signs.
+    for went_back in [false, true] {
+        let case = Enrolled::new().await;
+        let (world, store) = (&case.world, empty());
+        let before = world.dispatch.identity_doc().unwrap();
+        let backup_fails = |fails: bool| {
+            let path = fails.then(|| SIGNER_BACKUP_PATH.to_owned());
+            *world.homeserver.failing_path.lock().unwrap() = path;
+        };
+        backup_fails(true);
+        let restored = Call::TakeOver.on(world, &store).await.unwrap();
+        assert!(restored.signer.alerts().contains(&Alert::BackupNotWritten));
+        let won = restored.signer.identity_doc().unwrap().unwrap();
+        drop(restored);
+        backup_fails(false);
+        let other = world.other_install_version(&before, OTHER);
+        let losing = backup_on(world, &other, &before);
+        world.homeserver.set(SIGNER_BACKUP_PATH, losing.clone());
+        let on_homeserver = || world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
+
+        let env = world.env(store.clone());
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        if went_back {
+            world.dispatch.set_back_to(&other);
+            let stopped = signer.resume().await.unwrap_err();
+            let alarm = Alert::Equivocation {
+                source: Source::Dispatch,
+                version: won.version(),
+            };
+            assert_eq!(stopped, SignerError::Alarm(alarm));
+            signer.resume().await.unwrap();
+            assert!(on_homeserver() == losing);
+            continue;
+        }
+        world.dispatch.fail_next(Fault::Unreachable {
+            path: "/apps".into(),
+            after: 0,
+        });
+        signer.resume().await.unwrap();
+        assert!(on_homeserver() == losing);
+        assert!(signer.alerts().contains(&Alert::BackupNotWritten));
+        signer.resume().await.unwrap();
+        assert_eq!(world.backup().identity_doc().hash(), won.hash());
+        assert!(!signer.alerts().contains(&Alert::BackupNotWritten));
+        signs_on(world, &mut signer).await;
+    }
+}
+
+/// The env of `store` whose Dispatch answers nothing any more once it took a version.
+fn env_gone_after_a_version(world: &World, store: Arc<dyn StateStore>) -> SignerEnv {
+    let dispatch = world.dispatch.clone();
+    let gone = Mutex::new(false);
+    let mut env = world.env(store);
+    env.transport = Arc::new(MockTransport::with_handler(move |request| {
+        let mut gone = gone.lock().unwrap();
+        if *gone {
+            return Err(TransportError::Connect("gone".into()));
+        }
+        *gone = request.method == "PUT" && request.path_and_query.ends_with("/identity");
+        dispatch.handle(request)
+    }));
+    env
+}
+
+#[tokio::test]
+async fn test_role_a_take_over_whose_service_went_before_its_backup_goes_on() {
+    // The Dispatch took the version of a take-over and then went away, so it can't be asked
+    // about the backup, which stays the earlier signer's. The host is told so, and goes on with
+    // every app once the Dispatch answers again, or with a provider loss once it is gone for
+    // good: on that device, or on a new one if it is gone too.
+    for service in ["back", "gone"] {
+        for device in ["the same", "a new one"] {
+            let label = format!("service: {service}, device: {device}");
+            let case = Enrolled::new().await;
+            let (world, store) = (&case.world, empty());
+            let before = case.held();
+            let env = env_gone_after_a_version(world, store.clone());
+            let cut = Call::TakeOver.with(world, env).await.unwrap_err();
+            assert!(
+                matches!(cut, SignerError::Dispatch(ClientError::Transport(_))),
+                "{label}: {cut:?}"
+            );
+            let won = world.dispatch.identity_doc().unwrap();
+            assert_eq!(won.version(), before.0.version() + 1, "{label}");
+            assert!(world.homeserver.file(SIGNER_BACKUP_PATH) == before.2);
+            world.clock.advance_ms(1_000);
+
+            let store = if device == "the same" { store } else { empty() };
+            let (dispatch, mut signer) = if service == "back" {
+                let restored = Call::TakeOver.on(world, &store).await.expect(&label);
+                assert_eq!(restored.cut_off, [] as [[u8; 16]; 0], "{label}");
+                (Arc::clone(&world.dispatch), restored.signer)
+            } else {
+                let dispatch = started_empty(world, 0xe1);
+                let declared = declares_at(world, &store, &dispatch).await;
+                (dispatch, declared.expect(&label))
+            };
+            assert_eq!(signer.status(), SignerStatus::Signing, "{label}");
+            assert!(!signer.alerts().contains(&Alert::BackupNotWritten));
+            let doc = signer.identity_doc().unwrap().unwrap();
+            for app in [case.kept, case.lost_id()] {
+                assert!(doc.listed_cert(&app).is_some(), "{label}");
+            }
+            assert_eq!(world.backup().identity_doc().hash(), doc.hash(), "{label}");
+            assert_eq!(world.published().unwrap().hash(), doc.hash(), "{label}");
+            let next = signer.set_record_max_age(Some(90)).await.expect(&label);
+            assert_eq!(dispatch.identity_doc().unwrap().hash(), next.hash());
+            assert_eq!(world.backup().identity_doc().hash(), next.hash());
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_role_a_loss_cut_off_over_a_later_accounts_backup_ends() {
     // A new device declares the loss, with `identity.json` there or missing, and is cut off at
     // one of its own sends. The call that finds that made again ends it, there or elsewhere.

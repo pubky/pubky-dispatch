@@ -12,9 +12,10 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use pubky_dispatch_client::StoreError;
 use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, StoreHandle, WriteBatch};
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
+use pubky_dispatch_client::transport::MockTransport;
+use pubky_dispatch_client::{ClientError, StoreError, TransportError};
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::{AppKeys, HandoverKey, IdentityKey};
@@ -2229,6 +2230,66 @@ async fn test_hand_over_take_over_detects_competing_abort_backup_on_same_prev() 
             ..
         }))
     ));
+}
+
+#[tokio::test]
+async fn test_take_over_that_won_backs_up_without_its_service() {
+    // The hand-over's service took the new signer's version, and is gone before its key is
+    // installed. The new signer writes its backup over that of the version handed over all the
+    // same. Over any other install's it asks the service first, which may serve that one.
+    for handed_over in [true, false] {
+        let world = World::new();
+        let mut s = setup(&world).await;
+        s.hand_over().await.unwrap();
+        let store = Arc::new(MemoryStore::new());
+        let vault = Arc::new(Flaky {
+            inner: Vault(Mutex::new(None)),
+            failing: Mutex::new(true),
+            failing_delete: Mutex::new(false),
+        });
+        let received = receive(world.env(store.clone()), &s.target, vault.clone()).await;
+        assert!(matches!(received, Err(SignerError::Key(_))));
+        *vault.failing.lock().unwrap() = false;
+        let won = world.dispatch.identity_doc().unwrap();
+        assert_eq!(won.version(), s.handed.version() + 1);
+        if !handed_over {
+            // Of an account from before this one.
+            let mut body = s.handed.body().clone();
+            body.apps.clear();
+            body.signer = [7; 16];
+            let other = IdentityDoc::sign(&world.key, body).unwrap();
+            let created = world.dispatch.created() - 1_000;
+            let bytes = common::backup_of(&world, &other, created, &[]);
+            world.homeserver.set(SIGNER_BACKUP_PATH, bytes);
+        }
+        let held = world.homeserver.file(SIGNER_BACKUP_PATH);
+
+        let mut env = world.env(store.clone());
+        env.transport = Arc::new(MockTransport::with_handler(|_| {
+            Err(TransportError::Connect("gone".into()))
+        }));
+        let resumed = resume_receiving(env, world.key.public(), vault.clone()).await;
+        if handed_over {
+            let error = resumed.unwrap_err();
+            assert!(
+                matches!(error, SignerError::Dispatch(ClientError::Transport(_))),
+                "{error:?}"
+            );
+            assert_eq!(world.backup().identity_doc().hash(), won.hash());
+        } else {
+            let signer = resumed.unwrap();
+            assert!(signer.alerts().contains(&Alert::BackupNotWritten));
+            assert!(world.homeserver.file(SIGNER_BACKUP_PATH) == held);
+        }
+
+        let keyring = IdentityKeyring::open(vault).unwrap();
+        let mut new = Signer::open(world.env(store), keyring).await.unwrap();
+        new.resume().await.unwrap();
+        assert!(!new.alerts().contains(&Alert::BackupNotWritten));
+        assert_eq!(world.backup().identity_doc().hash(), won.hash());
+        assert_eq!(world.published().unwrap().hash(), won.hash());
+        signs_on(&world, &mut new).await;
+    }
 }
 
 #[tokio::test]
