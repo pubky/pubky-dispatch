@@ -418,7 +418,9 @@ impl App {
     /// Homeserver refused this app. There are none while the app can't write at the Dispatch, has a
     /// batch there without an answer, or lacks the current key. Nothing is asked of anybody.
     /// Records that were judged once and didn't fill a file needn't be judged again before the
-    /// list has another one, unless one of them [is filed](ToJudge::is_filed).
+    /// list has another one, unless one of them [is filed](ToJudge::is_filed). One that the
+    /// protocol is done with only later, without a write, then moves later: with the next record
+    /// that comes due, or after a restart. That is a delay and nothing else.
     ///
     /// # Errors
     ///

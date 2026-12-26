@@ -1598,6 +1598,10 @@ pub trait Protocol: Send + Sync {
     /// app the app would take is checked, the first included. `value` is `None` for a
     /// delete or an unreadable value. Never by default.
     ///
+    /// A value goes back on nothing, whatever its base, if the mark made of it alone, with
+    /// nothing seen before, is `seen` itself. The client may skip the call for such a value
+    /// when it chooses the records to move ([`super::App::movable_record`]).
+    ///
     /// `base` tells what the newer write builds on ([`WriteBase`]): its `expected_version`,
     /// whether the app holds that version, the conditions its operation signed, and the
     /// service time its stub or proof dates it at, if anything dates it. A
