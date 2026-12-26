@@ -245,7 +245,7 @@ impl App {
     pub(super) fn own_look_due(&self) -> bool {
         self.state.health.unanswered()
             && self.refuse_when_stopped().is_ok()
-            && !self.provider_superseded()
+            && self.not_current_here().is_none()
             && self
                 .own_doc_tried
                 .as_ref()

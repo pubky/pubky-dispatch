@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures_util::future::join;
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::records::IDENTITY_PATH;
+use pubky_dispatch_core::records::{IDENTITY_PATH, RenewedCert};
 
 use super::leave::{now, removed};
 use super::moves::{self, NEXT, Router};
@@ -157,6 +157,55 @@ async fn test_silent_service_is_asked_for_no_keys_of_the_next_one() {
     assert!(keys(ORIGIN) == 0 && keys(NEXT) > 0, "{log:?}");
 }
 
+/// A look takes a newer document of the generation followed too, so that no older one is taken
+/// after it. The keys of its data epoch and the renewal it lists are asked of the service only
+/// once that answers.
+#[tokio::test]
+async fn test_silent_service_newer_document_asks_it_for_nothing() {
+    let mut s = Setup::new().await;
+    let me = s.app.app_id();
+    let old = s.app.cert().clone();
+    let at_ms = s.w.clock.now_ms() + 1000;
+    let renewed = cert_for(&s.w.alice, &app_keys("wallet"), at_ms, &["sample-a"]);
+    s.w.dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: me,
+            cert: renewed.signed().clone(),
+        })
+        .unwrap();
+    s.app.receive(None).await.unwrap();
+    s.silence(Silence::Unreachable);
+    assert_eq!(s.unanswered().await, 0);
+    s.w.clock.advance_ms(1);
+    s.w.next_doc(|body| {
+        body.data_epoch += 1;
+        body.apps.retain(|app| app.app_id != me);
+        body.apps.push(ListedApp {
+            app_id: me,
+            cert: renewed.hash(),
+        });
+        body.renewed.push(RenewedCert {
+            app_id: me,
+            cert: old.hash(),
+            until: None,
+        });
+    });
+    let newer = s.w.dispatch.identity_doc().unwrap();
+    let sent = s.router.log().len();
+    assert_eq!(s.unanswered().await, 1);
+    let log = s.router.log().split_off(sent);
+    assert_eq!(log.len(), 1, "{log:?}");
+    assert_eq!(s.app.own_identity(), &newer);
+    assert_eq!(s.app.cert(), &old);
+
+    s.router.add(ORIGIN, &s.w.dispatch);
+    let sent = s.router.log().len();
+    s.app.receive(None).await.unwrap();
+    assert_eq!(s.app.cert().hash(), renewed.hash());
+    let log = s.router.log().split_off(sent);
+    assert!(log.iter().any(|line| line.ends_with("/keys")), "{log:?}");
+}
+
 /// A read that finds nothing newer, or no Homeserver, returns its own error, and the next look
 /// is 10 minutes later all the same.
 #[tokio::test]
@@ -251,9 +300,6 @@ async fn test_silent_service_adds_no_look_for_an_app_done_with_it() {
                 s.app.refresh_identity().await.unwrap();
             }
         }
-        if why == "removed" {
-            assert!(s.app.receive(None).await.unwrap().stopped);
-        }
         s.w.clock.advance_ms(DOC_CACHE_MS);
         assert!(s.app.state.health.unanswered(), "{why}");
         assert!(!s.app.own_look_due(), "{why}");
@@ -289,6 +335,8 @@ struct Net {
     log: Mutex<Vec<&'static str>>,
     /// The Homeserver never answers.
     hangs: Mutex<bool>,
+    /// The service's address answers, but not with the service's signature.
+    unsigned: Mutex<bool>,
 }
 
 impl Net {
@@ -315,6 +363,13 @@ impl Transport for Service {
                 tokio::task::yield_now().await;
             }
             self.0.note("service failed");
+            if *self.0.unsigned.lock().unwrap() {
+                return Ok(Response {
+                    status: 502,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                });
+            }
             Err(TransportError::Timeout)
         })
     }
@@ -381,14 +436,16 @@ async fn ends<T>(read: impl Future<Output = T>) -> T {
 }
 
 /// A call isn't held up by the Homeserver, whether it waits as the read begins or comes once
-/// the service has failed. The look it ended was the one of these 10 minutes. A look ends as
-/// well once the service answers.
+/// the service has failed. The look it ended was the one of these 10 minutes, and the read
+/// asks nothing more, whatever came instead of the service's answer. A look ends as well once
+/// the service answers.
 #[tokio::test]
 async fn test_silent_service_look_holds_nobody_up() {
     let (mut s, net) = without_network().await;
     *net.hangs.lock().unwrap() = true;
     let calls = WaitingCalls::default();
-    for waits in [true, false] {
+    for (waits, unsigned) in [(true, false), (false, false), (true, true), (false, true)] {
+        *net.unsigned.lock().unwrap() = unsigned;
         let first = waits.then(|| calls.add());
         let comes = async {
             while !net.seen("service failed") {
@@ -399,8 +456,15 @@ async fn test_silent_service_look_holds_nobody_up() {
         let read = s.app.receive_until_called(&calls);
         let (read, later) = ends(join(read, comes)).await;
         read.unwrap_err();
-        assert!(net.seen("homeserver asked"), "{waits}");
+        let asked = |net: &Net| {
+            let log = net.log.lock().unwrap();
+            log.iter()
+                .filter(|what| **what == "homeserver asked")
+                .count()
+        };
+        assert_eq!(asked(&net), 1, "{waits} {unsigned}");
         drop((first, later));
+        *net.unsigned.lock().unwrap() = false;
         net.log.lock().unwrap().clear();
         ends(s.app.receive(None)).await.unwrap_err();
         assert!(!net.seen("homeserver asked"), "{waits}");

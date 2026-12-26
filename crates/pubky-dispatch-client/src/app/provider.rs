@@ -201,7 +201,13 @@ pub enum ProviderStatus {
 }
 
 /// What a look for the own `identity.json` came to ([`App::read_feed`]).
-pub(crate) type Looked = Result<Option<IdentityDoc>, AppError>;
+pub(crate) enum Looked {
+    Found(Box<IdentityDoc>),
+    /// The Homeserver has none.
+    Nothing,
+    /// It failed, or a call that waited ended it.
+    NoAnswer,
+}
 
 /// What `receive` does after a read (`feed.rs`).
 pub(crate) enum TakeOver {
@@ -653,20 +659,17 @@ impl App {
         // Before the error is read, which may ask the Homeserver again and get another answer.
         // The document held already says nothing new, but that it is published starts an erasure
         // wait over (Dispatch spec 12.7).
-        let no_answer = matches!(looked, Some(Err(_)));
-        let found = looked.and_then(Result::ok).flatten();
+        let no_answer = matches!(looked, Some(Looked::NoAnswer));
         let counts = |doc: &IdentityDoc| *doc != self.state.own_doc || self.state.erasing.is_some();
-        if let Some(doc) = found.filter(counts) {
+        if let Some(Looked::Found(doc)) = looked
+            && counts(&doc)
+        {
             self.reload_now().await?;
-            // A service left has no keys of the later generation to give. An alarm the copy
-            // raises is kept, and the read's own error decides what is returned. Where the store
-            // failed, nothing says that the document counted, so this try ends.
-            let generation = Some(doc.generation());
-            let taken = self
-                .take_own_copy_with(doc, None, generation, |_| Ok(()))
-                .await;
-            match taken {
-                Ok(_) if self.provider_superseded() => return Ok(TakeOver::ReadAgain),
+            // An alarm the copy raises is kept, and the read's own error decides what is
+            // returned. Where the store failed, nothing says that the document counted, so this
+            // try ends.
+            match self.take_own_copy_in_silence(*doc).await {
+                Ok(()) if self.provider_superseded() => return Ok(TakeOver::ReadAgain),
                 Err(error @ AppError::Store(_)) => return Err(error),
                 _ => {}
             }
