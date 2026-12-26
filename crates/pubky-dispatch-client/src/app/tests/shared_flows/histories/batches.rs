@@ -12,6 +12,7 @@ use super::moving::{
     with_finished_records,
 };
 use super::*;
+use crate::app::state::PROTOCOL_PREFIX;
 #[cfg(feature = "tokio")]
 use crate::app::tests::undecided::Asked;
 
@@ -336,6 +337,54 @@ async fn test_history_lets_copies_go_one_by_one_where_one_commit_cant_take_them(
         // The last record didn't move.
         assert_eq!(kept.is_some(), at == 16, "{at}");
     }
+    assert_settled(&tablet, "the end").await;
+}
+
+/// The commit that takes the copies of a file can also be refused as it is made. They go one by one
+/// then too, and right after that call, with no other before, the app says what became of them.
+#[tokio::test]
+async fn test_history_lets_copies_go_one_by_one_after_a_refused_commit() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let (mut tablet, store) = join_with_faults(&s).await;
+    Box::pin(put_small(&s, &mut phone)).await;
+    tablet.receive(None).await.unwrap();
+    let writes = SMALL.map(|natural| LocalWrite::Put {
+        key: kept_beside(&tablet.record_key(&s.target(natural)).unwrap()),
+        value: b"kept".to_vec(),
+    });
+    tablet.protocol_commit("sample", &writes).await.unwrap();
+    Box::pin(move_small(&s, &mut phone)).await;
+    tablet.receive(None).await.unwrap();
+    assert_eq!(copies(&s, &tablet, &SMALL).await, 16);
+
+    let mut run = HistoryRun::reading();
+    // The root and its page.
+    for _ in 0..2 {
+        let task = tablet.next_history_task(&mut run).await.unwrap().unwrap();
+        let answer = task.run(s.w.homeserver.as_ref()).await;
+        tablet.finish_history_task(&mut run, answer).await.unwrap();
+    }
+    let task = tablet.next_history_task(&mut run).await.unwrap().unwrap();
+    let answer = task.run(s.w.homeserver.as_ref()).await;
+    // The protocol writes something for each record it lets go, so the refusal meets the commit
+    // that lets all of them go.
+    s.protocol.told_let_go.lock().unwrap().clear();
+    s.protocol.list_bytes.store(1, SeqCst);
+    let cap = crate::store::MAX_BATCH_BYTES;
+    let refused = StoreError::TooLarge { size: cap + 1, cap };
+    store.fail_put_once_with(PROTOCOL_PREFIX, refused);
+    tablet.finish_history_task(&mut run, answer).await.unwrap();
+    // Each of the 16 twice: first for the commit that was refused.
+    assert_eq!(s.protocol.told_let_go.lock().unwrap().len(), 32);
+    assert_eq!(copies(&s, &tablet, &SMALL).await, 0);
+    for natural in &SMALL[..16] {
+        let answer = moved(&s, &tablet, natural).await;
+        assert!(matches!(answer, Moved::Listed(_)), "{natural}: {answer:?}");
+    }
+    let whole = in_full(&s, &tablet, &SMALL[..16], 0).await;
+    assert_eq!(whole, [true; 16]);
+    assert!(tablet.next_history_task(&mut run).await.unwrap().is_none());
     assert_settled(&tablet, "the end").await;
 }
 
