@@ -34,8 +34,7 @@
 //!    `identity.json` names no more counts as no answer. `409 stale_key` has the records
 //!    checked and the same signed plaintext sealed again; `409 identity_needed` has the own
 //!    `identity.json` delivered and the append retried; `410 moved` has the counterparty's
-//!    `identity.json` read again; `503` waits for the next flush, and so does a `429`, or for the
-//!    time it names ([`App::is_limited`]).
+//!    `identity.json` read again; `429` and `503` wait for the next flush.
 //!
 //! The acceptance is committed as soon as the append is answered, before anything else is done
 //! with the answer, so a crash never sends the same bytes again: in that commit the message
@@ -1093,12 +1092,12 @@ struct Sealed {
 pub(crate) struct OutboxItem {
     origin: DeliveryOrigin,
     #[serde(with = "serde_b64")]
-    pub(super) to: [u8; 32],
+    to: [u8; 32],
     kind: String,
-    pub(super) msg_id: String,
+    msg_id: String,
     #[serde(with = "serde_b64_vec")]
     plaintext: Vec<u8>,
-    pub(super) notify: bool,
+    notify: bool,
     invite_code: Option<String>,
     /// The reply grant is still to be settled: until the envelope goes, each try writes one if it
     /// is owed ([`App::write_owed_grant`]).
@@ -1186,7 +1185,7 @@ impl OutboxItem {
             .filter(|message| message.kind == self.kind && message.msg_id == self.msg_id)
     }
 
-    pub(super) fn place(&self) -> Place {
+    fn place(&self) -> Place {
         Place {
             resend: self.resend_queued,
             queued_ms: self.queued_ms,
@@ -3203,9 +3202,7 @@ impl App {
     /// A message whose try failed stays queued for the host's next flush, on the triggers of
     /// Dispatch spec 11: on start, on returning to the foreground, when the network comes back,
     /// or on a timer of the host's own. A send or a read doesn't flush what is queued for
-    /// others. One refused for a rate waits for as long as the recipient's Dispatch asks, and so
-    /// do those after it that count against the same limit: the flushes meanwhile don't try them,
-    /// and the first read after it has them sent.
+    /// others.
     ///
     /// # Errors
     ///
@@ -3449,7 +3446,7 @@ impl App {
             self.give_up_outbox(item).await?;
             return Ok(Step::Over);
         }
-        if !trying.begun && (held || self.is_limited(&item).await?) {
+        if held && !trying.begun {
             return Ok(Step::Over);
         }
         // Without an answer to its look at its own entry the app asks nobody: the message
@@ -4087,9 +4084,6 @@ impl App {
             self.note_own_silent(&error);
         }
         trying.unreached |= no_answer(&error);
-        if let Some((at, _)) = &trying.at {
-            self.note_limited(item, at, &error);
-        }
         let unverified = is_unverified(&error);
         let (why, gone) = match queued_or(error)? {
             Tried::Undeliverable(why, UndeliverableReason::NotHosted) if !own => (why, true),
