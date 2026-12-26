@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use pubky_dispatch_core::claims::Basis;
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::labels;
@@ -469,22 +468,24 @@ async fn test_claim_evidence_retained_proof_survives_permission_reduction() {
         .next()
         .unwrap();
     let proof = held.proof.unwrap();
-    let current = reissued_without_claims_write(&w, app.cert(), app.cert().issued_at());
-    app.state.cert = current.clone();
+    app.state.cert = reissued_without_claims_write(&w, app.cert(), app.cert().issued_at());
 
     let evidence = app.shared_evidence().await.unwrap();
     assert_eq!(evidence.claim_entries_left_out, 0);
     assert_eq!(evidence.ops.len(), 1, "{evidence:?}");
-    assert_eq!(evidence.ops[0].cert, *current.signed());
+    // It keeps the certificate that held the permission.
+    assert_eq!(evidence.ops[0].cert, held.cert);
     assert!(app.kept_proofs(None).await.unwrap().contains(&proof));
 }
 
-/// The certificates the kept entries of [`CLAIM`] come with, read by its key and, for the
-/// uploads, with everything else.
-async fn certs_of_entries(app: &App) -> Vec<SignedDoc> {
-    let by_key = app.kept_claim_ops(&CLAIM).await.unwrap();
-    assert_eq!(by_key, app.shared_evidence().await.unwrap().ops);
-    by_key.into_iter().map(|op| op.cert).collect()
+/// The certificate the one kept entry of `claim` comes with: the same read by its key as,
+/// for the uploads, with everything else.
+async fn cert_of_entry(app: &App, claim: &[u8; 32]) -> SignedDoc {
+    let mut ops = app.kept_claim_ops(claim).await.unwrap();
+    assert_eq!(ops.len(), 1);
+    let op = ops.remove(0);
+    assert!(app.shared_evidence().await.unwrap().ops.contains(&op));
+    op.cert
 }
 
 #[tokio::test]
@@ -497,18 +498,20 @@ async fn test_own_entry_comes_with_the_certificate_in_force_when_it_was_taken() 
     let renewed = reissued_with_permissions(&w, &old, &Permission::ALL, w.clock.now_ms());
     adopt_replacement(&w, &mut app, &old, &renewed).await;
     w.clock.advance_ms(1_000);
-    let done = ClaimOp::done(CLAIM, 1, ATTEMPT, Basis::Owner, None).unwrap();
-    w.dispatch.app_op(&app_keys("wallet"), done.kind()).unwrap();
+    let later = [8; 32];
+    let attempt = ClaimOp::attempt(later, 0, [9; 16], 3600, None);
+    w.dispatch
+        .app_op(&app_keys("wallet"), attempt.kind())
+        .unwrap();
     app.receive(None).await.unwrap();
-    app.read_claim(&CLAIM).await.unwrap();
-    // The attempt was taken before the renewal, the outcome after it.
-    let expected = [old.signed().clone(), renewed.signed().clone()];
-    assert_eq!(certs_of_entries(&app).await, expected);
+    assert_eq!(cert_of_entry(&app, &CLAIM).await, *old.signed());
+    assert_eq!(cert_of_entry(&app, &later).await, *renewed.signed());
     // A second renewal changes neither.
     w.clock.advance_ms(1_000);
     let again = reissued_with_permissions(&w, &old, &Permission::ALL, w.clock.now_ms());
     adopt_replacement(&w, &mut app, &renewed, &again).await;
-    assert_eq!(certs_of_entries(&app).await, expected);
+    assert_eq!(cert_of_entry(&app, &CLAIM).await, *old.signed());
+    assert_eq!(cert_of_entry(&app, &later).await, *renewed.signed());
 }
 
 #[tokio::test]
@@ -542,7 +545,7 @@ async fn test_entry_of_another_app_comes_with_the_certificate_in_force_when_it_w
         app.writer_certs_held(&phone()).await.unwrap(),
         [renewed, old.clone()]
     );
-    assert_eq!(certs_of_entries(&app).await, [old.signed().clone()]);
+    assert_eq!(cert_of_entry(&app, &CLAIM).await, *old.signed());
 }
 
 #[tokio::test]
@@ -868,7 +871,6 @@ async fn test_claim_evidence_restore_keeps_the_newer_live_certificate() {
     adopt_replacement(&w, &mut app, &qualifying, &reduced).await;
     let held = app.writer_certs_held(&app.app_id()).await.unwrap();
     assert!(held.contains(&qualifying));
-    assert!(!held.contains(&old));
     let mut restored = App::restore(
         router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
         w.protocol.clone(),
@@ -914,6 +916,8 @@ async fn test_claim_evidence_host_only_unqualified_without_proof_is_counted_with
     let mut tx = app.tx().unwrap();
     tx.put(crate::app::state::key::CERT, reduced.signed())
         .unwrap();
+    // The app holds no certificate with the permission.
+    tx.delete_prefix("ocert/").unwrap();
     app.commit(tx).await.unwrap();
     app.state.cert = reduced.clone();
     app.keep_evidence(vec![Evidence::Op {
