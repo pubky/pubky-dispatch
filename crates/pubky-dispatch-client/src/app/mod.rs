@@ -568,8 +568,9 @@ pub struct AppBackup {
     /// covers it.
     owed: Vec<(String, serde_json::Value)>,
     /// The seen mark of every record the app holds one for (`hw/`), as the store holds it,
-    /// but those that didn't fit the restore's one commit: every restore installs them in
-    /// place of the store's own (Dispatch spec 8.2, 12.4 "Seen marks").
+    /// but those that didn't fit the restore's one commit and those a protocol left out
+    /// ([`Protocol::leave_out_of_backup`]): every restore installs them in place of the store's
+    /// own (Dispatch spec 8.2, 12.4 "Seen marks").
     seen_marks: Vec<seen_marks::CarriedMark>,
     /// Whether the backup's marks are incomplete: some didn't fit and were left out, or one
     /// couldn't be read when the backup was taken and was skipped. The restore tells each
@@ -2524,7 +2525,14 @@ impl App {
             }
             // One layer per protocol, each over its own local state, read in this call.
             for registered in self.protocols.iter() {
-                let local = self.protocol_scan(&registered.name, b"").await?;
+                let mut local = self.protocol_scan(&registered.name, b"").await?;
+                let marks = backup.seen_marks.iter();
+                let marks: Vec<_> = marks.map(|held| (held.key(), held.mark())).collect();
+                let blind = |input: &[u8]| self.blind(input);
+                let out = registered
+                    .protocol
+                    .leave_out_of_backup(&mut local, &marks, &blind);
+                backup.seen_marks.retain(|held| !out.contains(&held.key()));
                 let data = registered.protocol.backup_layer(local).map_err(|why| {
                     AppError::InvalidData(format!(
                         "the backup layer of `{}`: {why}",

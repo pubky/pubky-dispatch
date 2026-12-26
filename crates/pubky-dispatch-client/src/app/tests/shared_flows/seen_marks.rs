@@ -1,6 +1,8 @@
 //! The seen marks a backup carries and every restore installs (Dispatch spec 8.2, 12.4 "Seen
 //! marks").
 
+use std::collections::BTreeSet;
+
 use super::*;
 use crate::app::AppBackup;
 use crate::app::records::{SeenMark, seen_key};
@@ -534,12 +536,28 @@ async fn test_seen_marks_restore_out_of_space_with_marks_goes_ahead_without_them
     assert_eq!(restored.record_seen(&key).await.unwrap(), None);
 }
 
-/// A protocol with a collection of its own and nothing else.
+/// A protocol with a collection of its own and nothing else. It leaves its rows and marks that
+/// hold [`Other::UNNEEDED`] out of a backup.
 struct Other;
+
+impl Other {
+    const UNNEEDED: &[u8] = b"unneeded";
+}
 
 impl Protocol for Other {
     fn name(&self) -> String {
         "other".into()
+    }
+
+    fn leave_out_of_backup(
+        &self,
+        state: &mut Vec<crate::store::KeyValue>,
+        marks: &[([u8; 32], &[u8])],
+        _: &dyn Fn(&[u8]) -> [u8; 32],
+    ) -> BTreeSet<[u8; 32]> {
+        state.retain(|(_, value)| value != Self::UNNEEDED);
+        let unneeded = marks.iter().filter(|(_, mark)| *mark == Self::UNNEEDED);
+        unneeded.map(|(key, _)| *key).collect()
     }
 
     fn collections(&self) -> Vec<Collection> {
@@ -593,12 +611,7 @@ async fn test_seen_marks_incomplete_is_for_the_protocol_it_names() {
     })
     .unwrap();
     drop(reader);
-    let protocols = crate::app::ProtocolSet::new(vec![
-        s.protocol.clone() as Arc<dyn Protocol>,
-        Arc::new(Other) as Arc<dyn Protocol>,
-    ])
-    .unwrap();
-    let mut restored = Box::pin(App::restore(s.env(), protocols, World::config(), &backup))
+    let mut restored = Box::pin(App::restore(s.env(), both(&s), World::config(), &backup))
         .await
         .unwrap();
     let events = restored.take_events();
@@ -615,4 +628,87 @@ async fn test_seen_marks_incomplete_is_for_the_protocol_it_names() {
             assert_eq!(restored.event_is_for(event, name), name == protocol);
         }
     }
+}
+
+fn both(s: &Setup) -> crate::app::ProtocolSet {
+    crate::app::ProtocolSet::new(vec![
+        s.protocol.clone() as Arc<dyn Protocol>,
+        Arc::new(Other) as Arc<dyn Protocol>,
+    ])
+    .unwrap()
+}
+
+/// Restores `reader` in place with [`Other`] beside its protocol, which then holds one row it
+/// needs and one it doesn't, and one mark of each kind at `needed` and `unneeded`.
+async fn with_unneeded(s: &Setup, mut reader: App, needed: [u8; 32], unneeded: [u8; 32]) -> App {
+    let backup = reader.backup_layered().await.unwrap();
+    drop(reader);
+    let mut app = Box::pin(App::restore(s.env(), both(s), World::config(), &backup))
+        .await
+        .unwrap();
+    let rows = [
+        (&b"a"[..], &b"needed"[..], needed),
+        (b"b", Other::UNNEEDED, unneeded),
+    ];
+    for (key, value, record) in rows {
+        let row = LocalWrite::Put {
+            key: key.to_vec(),
+            value: value.to_vec(),
+        };
+        app.protocol_commit("other", &[row]).await.unwrap();
+        let mut tx = app.tx().unwrap();
+        let mark = value.to_vec();
+        tx.put(&seen_key(&record), &SeenMark { mark }).unwrap();
+        app.commit(tx).await.unwrap();
+    }
+    app
+}
+
+#[tokio::test]
+async fn test_seen_marks_a_protocol_leaves_out_are_neither_carried_nor_told() {
+    let s = Setup::new();
+    let (_, reader, _, key) = seen(&s, &["a"]).await;
+    let (needed, unneeded) = ([5; 32], [6; 32]);
+    let mut app = with_unneeded(&s, reader, needed, unneeded).await;
+    let backup = app.backup_layered().await.unwrap();
+    assert!(!backup.seen_marks_incomplete);
+    let carried: BTreeSet<[u8; 32]> = backup.seen_marks.iter().map(|mark| mark.key()).collect();
+    assert_eq!(carried, BTreeSet::from([key, needed]));
+    // The store keeps what the backup leaves out.
+    assert!(app.record_seen(&unneeded).await.unwrap().is_some());
+    assert_eq!(app.protocol_scan("other", b"").await.unwrap().len(), 2);
+    // Nor does a plain backup, without the protocols' layers, leave anything out.
+    assert_eq!(app.backup().await.unwrap().seen_marks.len(), 3);
+    drop(app);
+    let env = s.env_on(Arc::new(MemoryStore::new()));
+    let mut restored = Box::pin(App::restore(env, both(&s), World::config(), &backup))
+        .await
+        .unwrap();
+    assert!(incomplete(&restored.take_events()).is_empty());
+    assert_eq!(restored.record_seen(&unneeded).await.unwrap(), None);
+    for record in [key, needed] {
+        assert!(restored.record_seen(&record).await.unwrap().is_some());
+    }
+    let rows = restored.protocol_scan("other", b"").await.unwrap();
+    assert_eq!(rows, [(b"a".to_vec(), b"needed".to_vec())]);
+}
+
+#[tokio::test]
+async fn test_seen_marks_left_out_by_a_protocol_dont_hide_one_that_cant_be_read() {
+    let s = Setup::new();
+    let (_, reader, _, _) = seen(&s, &["a"]).await;
+    let mut app = with_unneeded(&s, reader, [5; 32], [6; 32]).await;
+    let mut tx = app.tx().unwrap();
+    tx.put_raw(&seen_key(&[9; 32]), b"not a mark".to_vec())
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    let backup = app.backup_layered().await.unwrap();
+    assert!(backup.seen_marks_incomplete);
+    assert_eq!(backup.seen_marks.len(), 2);
+    drop(app);
+    let env = s.env_on(Arc::new(MemoryStore::new()));
+    let mut restored = Box::pin(App::restore(env, both(&s), World::config(), &backup))
+        .await
+        .unwrap();
+    assert_eq!(incomplete(&restored.take_events()), ["sample", "other"]);
 }

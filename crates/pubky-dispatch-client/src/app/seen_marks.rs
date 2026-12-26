@@ -32,6 +32,11 @@ impl CarriedMark {
     pub(crate) fn key(&self) -> [u8; 32] {
         self.key
     }
+
+    /// The mark, as the protocol gave it.
+    pub(crate) fn mark(&self) -> &[u8] {
+        &self.mark.mark
+    }
 }
 
 /// What a restore's commit did with the backup's marks: those it left out for room, and
