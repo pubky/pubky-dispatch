@@ -2480,7 +2480,7 @@ async fn test_delivery_view_status_matches_current_metadata_and_retention() {
         for refused in [false, true] {
             let p = Pair::new();
             let protocol = ApiProtocol::new(Mode::Plain);
-            let (store, mut wallet) = p.wallet_with_store(&protocol).await;
+            let mut wallet = p.join(&p.alice, "wallet", &protocol).await;
             let signed = wallet.sign_message(Pair::note(&p.bob, "status")).unwrap();
             wallet.queue_signed(signed.clone()).await.unwrap();
             let observed = Arc::new(Mutex::new(Vec::new()));
