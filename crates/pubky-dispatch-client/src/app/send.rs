@@ -3473,7 +3473,8 @@ impl App {
             self.give_up_outbox(item).await?;
             return Ok(Step::Over);
         }
-        if held && !trying.begun {
+        // Nor does a try begin while the recipient's Dispatch has the messages wait.
+        if !trying.begun && (held || self.is_limited(&item.to, &item.msg_id).await?) {
             return Ok(Step::Over);
         }
         // Without an answer to its look at its own entry the app asks nobody: the message

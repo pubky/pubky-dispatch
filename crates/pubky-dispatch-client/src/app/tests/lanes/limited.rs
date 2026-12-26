@@ -1,18 +1,17 @@
 //! The messages to a recipient whose Dispatch answered `429 rate_limited` with a time to wait
 //! (Dispatch spec 11, wire 7.6).
 
+use pubky_dispatch_core::records::DAY_MS;
+
 use super::*;
 use crate::app::Woken;
 use crate::testing::rate_limited;
 
 /// A joined app and a contact it has written to, whose Dispatch takes `limit` messages with
 /// `notify` a minute, from a new minute on.
-async fn limited_contact(limit: u64) -> (Setup, App, Arc<FaultStore>, Contact) {
+async fn limited_contact(limit: u64) -> (Setup, App, Arc<MemoryStore>, Contact) {
     let s = Setup::new(false);
-    let store = Arc::new(FaultStore::new(
-        Arc::new(MemoryStore::new()),
-        StoreFault::None,
-    ));
+    let store = Arc::new(MemoryStore::new());
     let mut app = s.join_on("wallet", Arc::clone(&store) as _).await;
     let contact = Contact::new(&s, "carol");
     app.send(note_to(contact.pubky, "first")).await.unwrap();
@@ -153,38 +152,48 @@ async fn test_limited_wait_counts_for_each_request() {
     }
 }
 
-/// A flush while a contact waits looks at the contact once, however many messages wait.
+/// The time of a message runs on while its contact waits: a held one that is past it is given up
+/// at the next flush, and its protocol is told.
 #[tokio::test]
-async fn test_limited_messages_are_not_read_one_by_one() {
-    let mut reads = Vec::new();
-    for waiting in [2, 100] {
-        let (s, mut app, store, contact) = limited_contact(0).await;
-        send_apart(&s, &mut app, contact.pubky, waiting).await;
-        drive(&mut app).await;
-        app.flush_outbox_apart().await.unwrap();
-        assert_eq!(app.messages_to_send().len(), waiting);
-        let before = store.gets();
-        drive(&mut app).await;
-        assert!(app.messages_to_send().is_empty());
-        reads.push(store.gets() - before);
-        assert_eq!(refused(&contact), 1);
-    }
-    assert_eq!(reads[0], reads[1]);
+async fn test_limited_message_past_its_deadline_is_given_up() {
+    let (s, mut app, _, contact) = limited_contact(20).await;
+    let old = app.sign_message(note_to(contact.pubky, "old")).unwrap();
+    s.w.clock.advance_ms(30 * DAY_MS - 1_800_000);
+    let old = app.queue_stored(old.plaintext()).await.unwrap();
+    app.hold_message("sample", &old).await.unwrap();
+    let refusal = ("inbox".to_owned(), rate_limited(3_600));
+    contact.dispatch.lock().faults.push_back(refusal);
+    send_apart(&s, &mut app, contact.pubky, 1).await;
+    drive(&mut app).await;
+    assert_eq!(refused(&contact), 1);
+    s.w.clock.advance_ms(3_000_000);
+    app.take_events();
+    app.flush_outbox_apart().await.unwrap();
+    drive(&mut app).await;
+    let mut events = app.take_events().into_iter();
+    let given_up = events.any(|event| match event {
+        AppEvent::DeliveryUnknown { msg_id, .. } => msg_id == old,
+        _ => false,
+    });
+    assert!(given_up);
+    assert!(app.outbox_delivery(&old).await.unwrap().is_none());
+    assert_eq!(refused(&contact), 1);
 }
 
-/// What the user sends is tried once meanwhile. The others go on waiting, and then go by
-/// themselves, without a flush.
+/// What the user sends is tried once meanwhile, and nothing else with it. The others go on
+/// waiting, and then go by themselves, without a flush.
 #[tokio::test]
 async fn test_limited_message_of_the_user_is_tried_once() {
     let (s, mut app, _, contact) = limited_contact(1).await;
-    let ids = send_apart(&s, &mut app, contact.pubky, 3).await;
+    let ids = send_apart(&s, &mut app, contact.pubky, 4).await;
     drive(&mut app).await;
     assert_eq!(refused(&contact), 1);
+    app.flush_message_apart(&ids[3]).await.unwrap();
     app.flush_message_at_once(&ids[2]).await.unwrap();
     drive(&mut app).await;
     assert_eq!(refused(&contact), 2);
-    assert_eq!(tries(&app, &ids[1..]).await, [1, 1]);
-    wait_and_read(&s, &mut app, 180_000).await;
+    assert_eq!(tries(&app, &ids[1..]).await, [1, 1, 0]);
+    wait_and_read(&s, &mut app, 240_000).await;
     assert_eq!(contact.dispatch.received()[1..], ids);
 }
 

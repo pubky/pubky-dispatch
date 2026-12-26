@@ -234,9 +234,9 @@ pub(super) struct Lanes {
     pub(super) own_silent: Option<String>,
 }
 
-/// The wait a counterparty's Dispatch asked for with a refusal ([`AppError::asked_wait`]). It ends
-/// at the start of a flush or a read alone ([`Lanes::end_waits`]), whatever the clock says
-/// meanwhile, so no message goes before those that waited.
+/// The wait a counterparty's Dispatch asked for with a refusal ([`AppError::asked_wait`]). Whatever
+/// the clock says, it ends with a flush or a read alone ([`Lanes::end_waits`]), which notes what
+/// waited.
 struct Limited {
     wait: Range<u64>,
     /// The Dispatch that asked for it: another one may take the messages.
@@ -604,7 +604,6 @@ impl App {
             }
         }
         loop {
-            self.put_off_limited(&lane.to).await?;
             let next = || self.lanes.next_message(&lane.to).map(Trying::of);
             let Some(mut trying) = lane.trying.take().or_else(next) else {
                 break;
@@ -631,17 +630,16 @@ impl App {
         self.hand_over_owed(lane).await
     }
 
-    /// While `to`'s Dispatch has the messages to it wait, only what a call sends at once is still
-    /// to be sent there. The rest waits in the outbox.
-    async fn put_off_limited(&mut self, to: &[u8; 32]) -> Result<(), AppError> {
-        if let Some(limited) = self.lanes.limited.get(to)
-            && self.is_at(to, &limited.at).await?
-            && let Some(due) = self.lanes.due.get_mut(to)
-        {
-            due.messages.clear();
-            due.now.retain(|(_, at_once)| *at_once);
+    /// Whether the message `msg_id` to `to` waits, as `to`'s Dispatch asked for it. One a call
+    /// sends at once doesn't.
+    pub(super) async fn is_limited(&self, to: &[u8; 32], msg_id: &str) -> Result<bool, AppError> {
+        let at_once = |due: &Due| due.now.iter().any(|(id, now)| *now && id == msg_id);
+        match self.lanes.limited.get(to) {
+            Some(limited) if !self.lanes.due.get(to).is_some_and(at_once) => {
+                self.is_at(to, &limited.at).await
+            }
+            _ => Ok(false),
         }
-        Ok(())
     }
 
     /// Whether the app looked at its own entry, as it does before the first write after a load
