@@ -414,25 +414,37 @@ async fn test_turns_call_that_holds_the_app_gives_places_to_its_own_work() {
     assert!(app.knows(&bob).await.unwrap());
 }
 
-/// What the user sends while others have all places, and half of them for whole reads, goes at
-/// once, and has the time it needs for each request, though others wait.
+/// What the user sends while others have all places goes at once, and has the time it needs for
+/// each request, though others wait: strangers who have half of the places for whole reads, or
+/// contacts who have all of them and whose turns are over when they have been asked as long.
 #[tokio::test]
-async fn test_turns_message_at_once_has_a_whole_read() {
-    let (s, mut app, latent, _) = known_contacts(0).await;
-    let strangers = silent_senders(&s, &latent, 2 * PEERS_ASKED_AT_ONCE);
-    write_all(&s, &mut app, &strangers).await;
-    let began_ms = s.w.clock.now_ms();
-    let had_turn = || s.w.clock.now_ms() > began_ms + TURN_MS;
-    drive_until(&s, &mut app, had_turn).await;
-    let carol = Contact::new(&s, "carol");
-    latent.slow_ms.lock().unwrap().insert(carol.pubky, 3_000);
-    carol.silent.slow_ms.store(3_000, Ordering::SeqCst);
-    let id = queue_to(&s, &mut app, &[carol.pubky]).await;
-    app.flush_message_at_once(&id[0]).await.unwrap();
-    let took_ms = drive_until(&s, &mut app, || carol.dispatch.received() == id).await;
-    assert!(took_ms <= 4 * (3_000 + TICK_MS), "{took_ms} ms");
-    assert_eq!(s.reads_of(&carol.pubky), 1);
-    assert_eq!(carol.silent.paths.lock().unwrap().len(), 3);
+async fn test_turns_message_at_once_has_the_time_it_needs() {
+    for strangers in [true, false] {
+        let others = 2 * PEERS_ASKED_AT_ONCE;
+        let known = if strangers { 0 } else { others };
+        let (s, mut app, latent, silent) = known_contacts(known).await;
+        if strangers {
+            let senders = silent_senders(&s, &latent, others);
+            write_all(&s, &mut app, &senders).await;
+        }
+        for contact in &silent {
+            contact.silence(&latent, "inbox");
+        }
+        queue_to(&s, &mut app, &to(&silent)).await;
+        app.flush_outbox_apart().await.unwrap();
+        let began_ms = s.w.clock.now_ms();
+        let had_turn = || s.w.clock.now_ms() > began_ms + TURN_MS;
+        drive_until(&s, &mut app, had_turn).await;
+        let carol = Contact::new(&s, "carol");
+        latent.slow_ms.lock().unwrap().insert(carol.pubky, 3_000);
+        carol.silent.slow_ms.store(3_000, Ordering::SeqCst);
+        let id = queue_to(&s, &mut app, &[carol.pubky]).await;
+        app.flush_message_at_once(&id[0]).await.unwrap();
+        let took_ms = drive_until(&s, &mut app, || carol.dispatch.received() == id).await;
+        assert!(took_ms <= 4 * (3_000 + TICK_MS), "{took_ms} ms");
+        assert_eq!(s.reads_of(&carol.pubky), 1);
+        assert_eq!(carol.silent.paths.lock().unwrap().len(), 3);
+    }
 }
 
 /// Whether bob has `msg_id`, which he is to have before a request to a silent server ends.
