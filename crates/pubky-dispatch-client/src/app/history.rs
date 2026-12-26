@@ -13,6 +13,7 @@
 
 mod absences;
 mod copies;
+mod filed;
 mod files;
 mod index;
 mod join;
@@ -25,6 +26,7 @@ mod stubs;
 
 pub(super) use absences::Absences;
 pub(super) use copies::ComparedCopies;
+pub use filed::FiledCopy;
 pub(super) use index::{KEPT_IN_PLACE, OpenIndexes, WithheldIndexes, clear_on_leave, judge};
 pub(super) use join::JoinedRoots;
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};

@@ -13,8 +13,9 @@
 //! only the bucket (Dispatch spec 15). A delete is the empty plaintext, unpadded, so its `ct` is
 //! the 16-byte tag alone.
 //!
-//! The nonce comes from the operating system's secure random generator; only test builds can
-//! fix it, to rebuild the shared vectors.
+//! The nonce comes from the operating system's secure random generator. Test builds can fix it, to
+//! rebuild the shared vectors, and a lost history file is sealed with its own again, only to the
+//! same bytes ([`crate::history::Binding::seal_again`]).
 
 use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead as _, KeyInit as _, Payload};
@@ -264,7 +265,8 @@ impl SealedValue {
         )
     }
 
-    fn seal_nonce(
+    /// [`SealedValue::seal`] with `nonce`, which must never seal two values under one key.
+    pub(crate) fn seal_nonce(
         scope_key: &[u8; 32],
         identity: &[u8; 32],
         data_epoch: u64,

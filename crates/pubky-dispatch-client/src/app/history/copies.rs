@@ -8,7 +8,9 @@ use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::RecordVersion;
 
 use super::super::records::{Collection, record_mark};
-use super::super::{App, AppError, AppState, FeedPosition, RecordContent, SharedRecord, WriteBase};
+use super::super::{
+    App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, WriteBase,
+};
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE, Unusable};
 use super::index::{KeptIndex, Standing, covers, standing};
@@ -23,7 +25,7 @@ pub(in crate::app) struct ComparedCopies {
     /// The finished records whose value the file doesn't have.
     pub(super) finished: Compared,
     /// The finished records, by key and version, of the files that were too large for the
-    /// Homeserver.
+    /// Homeserver, and by its name, without a version, each such file that it had lost.
     pub(super) too_large: BTreeMap<([u8; 32], RecordVersion), Unusable>,
 }
 
@@ -78,7 +80,7 @@ impl App {
 
     /// The names of the registered collections that can have records of the history `place`, each
     /// once also where several policies share one.
-    fn collections_of(&self, place: &Place) -> BTreeSet<String> {
+    pub(super) fn collections_of(&self, place: &Place) -> BTreeSet<String> {
         let collections = self.protocols.collections().into_iter();
         let members = collections.filter_map(|c| c.at_scope(place.read_scope()));
         let own = members.filter(|member| self.belongs_to(place, &member.name, &member.policy));
@@ -90,6 +92,21 @@ impl App {
     fn belongs_to(&self, place: &Place, collection: &str, policy: &Policy) -> bool {
         let own = self.place_of(collection, policy);
         matches!(own, Ok(Some(own)) if own.key == place.key)
+    }
+
+    /// The keys of the records of the history `place` that the app knows only as deleted: what a
+    /// device gets of one that was written and moved while it was away.
+    pub(super) async fn only_deleted(&self, place: &Place) -> Result<Vec<[u8; 32]>, AppError> {
+        let mut keys = Vec::new();
+        for name in self.collections_of(place) {
+            let mut records = self.records_listed_for_care(&name).await?;
+            records.retain(|(record, _)| {
+                record.content == RecordContent::Deleted
+                    && self.belongs_to(place, &record.collection, &record.policy)
+            });
+            keys.extend(records.into_iter().map(|(record, _)| record.key));
+        }
+        Ok(keys)
     }
 
     /// The deleted records of the history `place` that `index` lists and the app keeps something
@@ -196,10 +213,39 @@ impl App {
             let is_unseen = copy.content == RecordContent::Deleted;
             return Ok(is_unseen || held == Some(value));
         };
-        if mark(Some(&seen), value).is_err() {
-            return Ok(false);
+        Ok(self.goes_on(&member, &copy.key, &seen, value, Some(copy.version)))
+    }
+
+    /// Whether `value`, of a history file, goes back on nothing the app has seen of the record at
+    /// `key` of `member`, of which it holds nothing.
+    pub(super) fn is_all_seen(
+        &self,
+        view: &ReceiveContext<'_>,
+        member: &Collection,
+        key: &[u8; 32],
+        value: &[u8],
+    ) -> Result<bool, AppError> {
+        let seen = view.record_seen(key)?;
+        Ok(seen.is_none_or(|seen| self.goes_on(member, key, &seen, value, None)))
+    }
+
+    /// Whether `value` goes back on nothing of `seen`, the mark of the record at `key` of `member`,
+    /// as a write that builds on nothing held, and as one over the `copy` held at that version.
+    fn goes_on(
+        &self,
+        member: &Collection,
+        key: &[u8; 32],
+        seen: &[u8],
+        value: &[u8],
+        copy: Option<RecordVersion>,
+    ) -> bool {
+        let from = (Some(seen), Some(seen));
+        if record_mark(&self.protocols, &self.state, *key, member, value, from).is_err() {
+            return false;
         }
-        let goes_back = |expected_version, held| {
+        let mut bases =
+            std::iter::once((RecordVersion::NONE, false)).chain(copy.map(|v| (v, true)));
+        bases.all(|(expected_version, held)| {
             let base = WriteBase {
                 repair: None,
                 expected_version,
@@ -207,10 +253,11 @@ impl App {
                 conditions: Vec::new(),
                 written_at_ms: None,
             };
-            self.protocols
-                .record_regression(&copy.collection, Some(&seen), Some(value), base)
-                .is_some()
-        };
-        Ok(!goes_back(RecordVersion::NONE, false) && !goes_back(copy.version, true))
+            let (name, value) = (&member.name, Some(value));
+            let back = self
+                .protocols
+                .record_regression(name, Some(seen), value, base);
+            back.is_none()
+        })
     }
 }

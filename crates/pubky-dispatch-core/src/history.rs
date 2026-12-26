@@ -21,12 +21,13 @@ pub use index::{
     Index, IndexPage, IndexRoot, IndexUpdate, KEY_PREFIX_LEN, ListedFile, key_prefix, unite,
 };
 
-use crate::enc::{Obj, b64, derive, hash};
+use crate::enc::{Obj, b64, derive, hash, serde_b64};
 use crate::error::{Error, Result, invalid};
 use crate::json::parse_json;
 use crate::keys::ScopeKeys;
 use crate::labels;
-use crate::sealed::{MAX_CT_LEN, MAX_JSON_LEN, RecordValue, SealedValue};
+use crate::sealed::{MAX_CT_LEN, MAX_JSON_LEN, NONCE_LEN, RecordValue, SealedValue};
+use serde::{Deserialize, Serialize};
 use text::{Members, Others, bytes32, with_others};
 
 /// The most bytes a stored file takes: a sealed value's JSON with the longest `ct` in base64url
@@ -152,9 +153,44 @@ pub struct Stored {
     pub bytes: Vec<u8>,
 }
 
+impl Stored {
+    fn of(sealed: &SealedValue) -> Result<Self> {
+        let bytes = serde_json::to_vec(sealed)?;
+        Ok(Self {
+            name: stored_name(&bytes),
+            bytes,
+        })
+    }
+}
+
 impl std::fmt::Debug for Stored {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Stored({}, {} bytes)", b64(&self.name), self.bytes.len())
+    }
+}
+
+/// What makes the bytes of a stored file of its JSON, beside the history's keys. An app keeps it
+/// with what it has of the file, to write the same file again should the Homeserver lose it
+/// ([`Binding::seal_again`]). It is no secret: the file shows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Sealing {
+    data_epoch: u64,
+    #[serde(with = "serde_b64")]
+    nonce: [u8; NONCE_LEN],
+}
+
+impl Sealing {
+    /// That of the stored file with these `bytes`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for bytes that aren't a stored file's.
+    pub fn of(bytes: &[u8]) -> Result<Self> {
+        let sealed = read_sealed(bytes)?;
+        Ok(Self {
+            data_epoch: sealed.data_epoch,
+            nonce: sealed.nonce,
+        })
     }
 }
 
@@ -219,11 +255,42 @@ impl Binding<'_> {
             &self.slot(kind),
             json,
         )?;
-        let bytes = serde_json::to_vec(&sealed)?;
-        Ok(Stored {
-            name: stored_name(&bytes),
-            bytes,
-        })
+        Stored::of(&sealed)
+    }
+
+    /// The file `name` of `kind` again, byte for byte, from its `json` and its `sealing`: `None`
+    /// where these give another file, or `keys` don't hold its key (Dispatch wire 3.14).
+    ///
+    /// Nothing else is ever given back. Two contents sealed under one key and nonce give away what
+    /// they differ in, and let others forge a file. So bytes that aren't those the Homeserver had
+    /// must never leave the device.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] for JSON over the 262,140 bytes a sealed value has.
+    pub fn seal_again(
+        &self,
+        kind: StoredKind,
+        keys: &ScopeKeys,
+        name: &[u8; 32],
+        sealing: &Sealing,
+        json: &[u8],
+    ) -> Result<Option<Stored>> {
+        let key = keys.get(sealing.data_epoch, self.read_scope);
+        let Some(key) = key.map(zeroize::Zeroizing::new) else {
+            return Ok(None);
+        };
+        let sealed = SealedValue::seal_nonce(
+            &key,
+            self.identity,
+            sealing.data_epoch,
+            self.read_scope,
+            &self.slot(kind),
+            json,
+            &sealing.nonce,
+        )?;
+        let stored = Stored::of(&sealed)?;
+        Ok((stored.name == *name).then_some(stored))
     }
 
     /// Open what the Homeserver gave for the file `name` of `kind` (Dispatch wire 3.14). Only a

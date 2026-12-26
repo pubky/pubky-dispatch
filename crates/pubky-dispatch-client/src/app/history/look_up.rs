@@ -1,5 +1,5 @@
-//! Looking records up in the history files: which files on the device, reading them without the
-//! app, and what they say.
+//! Looking records up in the history files: which files, from the device alone, reading those the
+//! device has nothing of without the app, and what they say.
 
 use std::collections::BTreeMap;
 
@@ -7,6 +7,7 @@ use pubky_dispatch_core::history::{HistoryFile, StoredKind, stored_name};
 use pubky_dispatch_core::ident::Policy;
 
 use super::super::{App, AppError};
+use super::filed::kept_value;
 use super::files::{FileRead, Opened, current, read_all};
 use super::index::{Judge, Judged};
 use super::run::is_refusal;
@@ -70,7 +71,7 @@ impl std::fmt::Debug for Found {
 pub struct LookUp {
     identity: [u8; 32],
     asked: Vec<Asked>,
-    /// The files, each once, with the history each belongs to.
+    /// The files to read, each once, with the history each belongs to.
     files: Vec<(Place, [u8; 32])>,
 }
 
@@ -80,8 +81,17 @@ struct Asked {
     wanted: Wanted,
     place: Option<Place>,
     judged: Judged,
-    /// The files that may have it, by their places in [`LookUp::files`].
-    files: Vec<usize>,
+    /// The files that may have it, in the index's order.
+    files: Vec<Listed>,
+}
+
+/// A file that may have a record.
+#[derive(Clone)]
+enum Listed {
+    /// The device has this value of it.
+    Kept(Vec<u8>),
+    /// The file at this place in [`LookUp::files`] is to be read.
+    Read(usize),
 }
 
 /// What came of a [`LookUp`], for [`App::finish_look_up`].
@@ -122,8 +132,8 @@ impl LookUp {
 
 impl App {
     /// Begin to look `wanted` up in the history files (Dispatch spec 10.4): which files may have
-    /// each record, from the device alone. Then read them ([`LookUp::read`]), and give what came
-    /// of it to [`App::finish_look_up`].
+    /// each record, and what the device keeps of them ([`App::filed_records`]). Then read the others
+    /// ([`LookUp::read`]), and give what came of it to [`App::finish_look_up`].
     ///
     /// This call reads nothing. **After a read ahead of the feed** showed that the record isn't at
     /// the Dispatch, the history record the app holds may be from before the move, so the record
@@ -148,11 +158,18 @@ impl App {
             let judged = index.judge(place.as_ref(), collection, key, wanted.dated_ms)?;
             let mut own = Vec::new();
             if let (Moved::Listed(names), Some(place)) = (&judged.moved, &place) {
+                let id = self.collection_id(collection);
                 for name in names {
-                    own.push(*places.entry((place.key, *name)).or_insert_with(|| {
-                        files.push((place.clone(), *name));
-                        files.len().saturating_sub(1)
-                    }));
+                    let kept = kept_value(&view, place, &id, key, name)?;
+                    own.push(kept.map_or_else(
+                        || {
+                            Listed::Read(*places.entry((place.key, *name)).or_insert_with(|| {
+                                files.push((place.clone(), *name));
+                                files.len().saturating_sub(1)
+                            }))
+                        },
+                        Listed::Kept,
+                    ));
                 }
             }
             asked.push(Asked {
@@ -221,18 +238,33 @@ impl App {
                     values: Vec::new(),
                 },
                 Moved::Listed(_) => {
-                    let mut came = Vec::with_capacity(files.len());
+                    let mut values = Vec::with_capacity(files.len());
                     // Without one of its files the record can't be told, whatever the others say.
-                    let mut lost = false;
-                    for at in &files {
-                        match opened.get(*at) {
-                            Some(Some(Opened::File(file))) => came.push(file),
-                            Some(Some(Opened::Gone)) if current => lost = true,
-                            _ => {}
+                    let (mut is_missing, mut lost, mut is_sound) = (false, false, true);
+                    for file in files {
+                        let file = match file {
+                            Listed::Kept(value) => {
+                                values.push(value);
+                                continue;
+                            }
+                            Listed::Read(at) => opened.get(at),
+                        };
+                        let Some(Some(Opened::File(file))) = file else {
+                            is_missing = true;
+                            lost |= current && matches!(file, Some(Some(Opened::Gone)));
+                            continue;
+                        };
+                        // An index entry has only the first bytes of each key, so a file can turn
+                        // out not to have the record. A key belongs to one collection, so an app
+                        // of the protocol writes no file with another's there.
+                        if let Some(record) = file.record(key) {
+                            if record.collection == *collection {
+                                values.push(record.value().to_vec());
+                            } else {
+                                is_sound = false;
+                            }
                         }
                     }
-                    let is_missing = came.len() < files.len();
-                    let (values, is_sound) = values(&came, &wanted);
                     if is_missing || !is_sound || values.is_empty() && judged.lost {
                         let later = is_missing && !lost;
                         Found::CantTell { later, values }
@@ -256,20 +288,4 @@ impl App {
     ) -> Opened<HistoryFile> {
         self.open_stored(place, StoredKind::File, name, bytes, HistoryFile::read)
     }
-}
-
-/// The values that `files` have of `wanted`, and whether none has a record of another collection at
-/// its key. A key belongs to one collection, so an app of the protocol writes no such file. An index
-/// entry has only the first bytes of each key, so a file can turn out not to have the record.
-fn values(files: &[&HistoryFile], wanted: &Wanted) -> (Vec<Vec<u8>>, bool) {
-    let mut values = Vec::new();
-    let mut is_sound = true;
-    for record in files.iter().filter_map(|file| file.record(&wanted.key)) {
-        if record.collection == wanted.collection {
-            values.push(record.value().to_vec());
-        } else {
-            is_sound = false;
-        }
-    }
-    (values, is_sound)
 }

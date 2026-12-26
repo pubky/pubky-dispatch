@@ -41,6 +41,7 @@ use evidence::{DeleteState, FollowedWrite, Historical, Placement, SignedDelete, 
 pub(super) use page_reader::PageReader;
 pub(super) mod previous;
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 pub(crate) use collection::CollectionPolicies;
@@ -587,7 +588,8 @@ pub struct SharedRecord {
     /// The content.
     pub content: RecordContent,
     /// A write by a removed app that nothing dates: no automatic attempt relies on it
-    /// (Dispatch spec 12.2 step 3).
+    /// (Dispatch spec 12.2 step 3). So is a delete of a record that belongs to a history, taken
+    /// without a copy though its writer's standing doesn't show it in force (Dispatch spec 8.2).
     pub doubtful: bool,
     /// The Dispatch's current write is one the app refused: the content is what the app
     /// trusts, and its next write builds on the refused write's version (Dispatch spec 8.2).
@@ -597,7 +599,8 @@ pub struct SharedRecord {
     /// flagged, the content is what the app trusts, and its next write builds on that
     /// write's version (Dispatch spec 8.2). So is a delete of a record that belongs to a
     /// history, until the app holds what shows it to be one: the key that opens it, and a
-    /// certificate of its writer that grants it. A protocol that pauses
+    /// certificate of its writer that counts for it and grants it. One by an app removed since,
+    /// distrusted from before it, stays so. A protocol that pauses
     /// a record over a write it can't trust sees the pause here; it lasts until a write the app
     /// takes replaces it.
     pub not_taken: bool,
@@ -613,6 +616,10 @@ pub struct SharedRecord {
     /// write may lie between the copy and the delete that this app never saw. The next
     /// write builds on the delete, or creates the record where the service forgot that.
     pub deleted: bool,
+    /// [`Self::deleted`] by a delete made of [`Self::version`]: no write lies between the copy and
+    /// that delete. After a provider loss two uploads can share a version, as for
+    /// [`Self::different_write_at_held_version`].
+    pub deleted_as_held: bool,
     /// The next write builds on a different signed operation at [`Self::version`] than the
     /// one that supplied [`Self::content`]. Two uploads after a provider loss can share a
     /// record version (Dispatch spec 8.2, 12.6).
@@ -1184,6 +1191,8 @@ impl HeldRecord {
         let (base_version, base_application, _) = self.base_write();
         let deleted = self.kept_over_delete(protocols);
         let not_taken = !deleted && self.follow.as_ref().is_some_and(|f| !f.named);
+        let follow = self.follow.as_ref().filter(|f| f.delete.is_some());
+        let of_this = follow.is_some_and(|f| f.version.expected_version == self.version);
         SharedRecord {
             key: *key,
             collection: self.collection.clone(),
@@ -1208,6 +1217,7 @@ impl HeldRecord {
             not_taken,
             may_be_deleted: not_taken && self.followed_delete().is_some(),
             deleted,
+            deleted_as_held: deleted && !self.gone && of_this,
             different_write_at_held_version: !self.gone
                 && base_version == self.version
                 && base_application.item_hash != self.item_hash,
@@ -2218,6 +2228,28 @@ impl App {
         tx.delete(&seen_key(&key))
     }
 
+    /// As [`App::let_copy_go`], for a record of which the app has nothing but its mark, if that.
+    pub(super) fn let_seen_go(
+        &self,
+        key: [u8; 32],
+        collection: &Collection,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        tx.delete(&seen_key(&key))?;
+        self.tell_let_go(key, collection, tx)
+    }
+
+    fn tell_let_go(
+        &self,
+        key: [u8; 32],
+        collection: &Collection,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        self.tell_record_owner(key, collection, tx, |protocol, record, context| {
+            protocol.record_let_go(record, context)
+        })
+    }
+
     /// `tell` the protocol of `collection` something of the record at `key`, and add its writes to
     /// the commit.
     fn tell_record_owner(
@@ -2265,8 +2297,9 @@ impl App {
     }
 
     /// Let what the app keeps of a deleted record go, once a history file accounts for it: from now
-    /// on the app is as one that joined after the record moved (Dispatch spec 10.4). Nothing else
-    /// may, since the protocol is told so ([`super::Protocol::record_let_go`]).
+    /// on the app is as one that joined after the record moved, and has what the file holds
+    /// (Dispatch spec 10.4). Nothing else may, since the protocol is told so
+    /// ([`super::Protocol::record_let_go`]).
     pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
         let key = copy.key;
         let collection = Collection::new(&copy.collection, copy.policy.clone());
@@ -2282,9 +2315,7 @@ impl App {
             Some(version) => self.end_record_lifetime(key, &collection, version, &mut tx)?,
             None => tx.delete(&seen_key(&key))?,
         }
-        self.tell_record_owner(key, &collection, &mut tx, |protocol, record, context| {
-            protocol.record_let_go(record, context)
-        })?;
+        self.tell_let_go(key, &collection, &mut tx)?;
         self.set_care(&key, &copy.collection, false, &mut tx)
             .await?;
         // Without its row, only this says that a listing before showed a record that is gone.
@@ -4566,6 +4597,8 @@ impl App {
         // Keep a removed writer's legitimate pre-removal delete (which may fail standing only
         // due to a backdated `distrust_from`) and a newer certificate not yet in the held
         // `identity.json` out of this alarm.
+        let listed = self.state.own_doc.listed_cert(&writer);
+        let listed = listed.and_then(|listed| certs.known.iter().find(|k| k.hash() == listed));
         let excused_by_standing = |c: &AppCert| {
             if !holds_write_role(c, put, time) || time.is_some_and(|t| c.expired_at(t)) {
                 return false;
@@ -4575,12 +4608,7 @@ impl App {
                     distrust_from,
                     until,
                 } => time.is_some_and(|t| t > distrust_from && until.is_none_or(|end| t < end)),
-                Standing::None => self
-                    .state
-                    .own_doc
-                    .listed_cert(&writer)
-                    .and_then(|listed| certs.known.iter().find(|k| k.hash() == listed))
-                    .is_none_or(|listed| c.issued_at() > listed.issued_at()),
+                Standing::None => listed.is_none_or(|listed| c.issued_at() > listed.issued_at()),
                 Standing::Listed | Standing::RenewedOpen | Standing::RenewedClosed { .. } => false,
             }
         };
@@ -4599,6 +4627,16 @@ impl App {
                 "Dispatch spec 10.3: proved delete without the required scopes".into(),
             )));
         }
+        // Only its writer's standing speaks against this delete of a record that belongs to a
+        // history (Dispatch spec 8.2). An app with a copy keeps it and names nobody. One without
+        // takes the delete if it opened it and `identity.json` still names the certificate or its
+        // removed app. It stays doubtful, so nothing final follows: the next write builds on it.
+        let granted = has_history
+            && holds_write_role(&cert, put, time)
+            && !time.is_some_and(|t| cert.expired_at(t));
+        let has_copy = held.as_ref().is_some_and(HeldRecord::holds_copy);
+        let keeps = granted && has_copy && read.is_some();
+        let takes = granted && !has_copy && read == Some(DeleteState::Taken);
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
             if unheld {
                 return unnamed(&cert);
@@ -4622,9 +4660,21 @@ impl App {
                 // Nothing dates it: the service keeps the proof of every current write (Dispatch
                 // wire 7.4.9), so a missing one is the service's word. The write isn't taken
                 // and names no app; its version is followed.
+                None if takes => doubtful = true,
                 None => return unnamed(&cert),
             },
-            Standing::Removed { distrust_from, .. } => match time {
+            Standing::Removed {
+                distrust_from,
+                until,
+            } => match time {
+                Some(t)
+                    if (keeps || takes) && t > distrust_from && until.is_none_or(|end| t < end) =>
+                {
+                    if keeps {
+                        return unnamed(&cert);
+                    }
+                    doubtful = true;
+                }
                 Some(t) if !standing.counts_for_write_at(t) => {
                     return invalid(if t > distrust_from {
                         "Dispatch wire 6.2 step 4: a removed app's write after distrust_from"
@@ -4635,6 +4685,12 @@ impl App {
                 Some(_) => {}
                 None => doubtful = true,
             },
+            // By a certificate newer than the one the held `identity.json` lists.
+            Standing::None
+                if keeps && listed.is_some_and(|listed| cert.issued_at() > listed.issued_at()) =>
+            {
+                return unnamed(&cert);
+            }
             Standing::None => {
                 return invalid("Dispatch wire 6.2 step 4: the writer has no standing");
             }
@@ -4818,8 +4874,8 @@ impl App {
     /// counts, so a renewal later doesn't change what an earlier write is judged with;
     /// else a known certificate, of those the one in the best standing now, which still
     /// authorizes the write when nothing dates it, as after an upload. When none counts,
-    /// the view's `cert`, or a known certificate in force, or the one in the best standing
-    /// now, whose failure the checks give.
+    /// the view's `cert`, or a known certificate in force, or the one in the best standing now,
+    /// whose failure the checks give: the newest of those that hold the scopes, if any does.
     fn write_cert(
         &self,
         certs: &WriterCerts,
@@ -4862,10 +4918,10 @@ impl App {
         if let Some(cert) = &certs.view {
             return Some(cert.clone());
         }
-        counting
-            .first()
-            .map(|cert| (*cert).clone())
-            .or_else(|| certs.known.iter().min_by_key(rank).cloned())
+        counting.first().map(|cert| (*cert).clone()).or_else(|| {
+            let order = |c: &&AppCert| (rank(c), !grants(c), Reverse(c.issued_at()));
+            certs.known.iter().min_by_key(order).cloned()
+        })
     }
 
     /// Whether the newest own `identity.json` names a certificate of `writer` in force at

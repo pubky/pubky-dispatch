@@ -10,7 +10,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
-use pubky_dispatch_core::history::{HistoryFile, HistoryPointer, ListedFile, Stored, StoredKind};
+use pubky_dispatch_core::history::{
+    HistoryFile, HistoryPointer, ListedFile, Sealing, Stored, StoredKind,
+};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, RecordVersion, check_record_version};
 use serde::{Deserialize, Serialize};
@@ -23,7 +25,7 @@ use super::super::{
 };
 use super::Place;
 use super::files::{Opened, READS_AT_ONCE, Unusable};
-use super::index::{KeptIndex, Rests, Standing, is_trusted, pointer, standing};
+use super::index::{FileKeys, KeptIndex, Rests, Standing, is_trusted, pointer, standing};
 use super::join::{NewIndex, Plan};
 use super::run::{At, FilesFor, Reads, Step, Work};
 use crate::error::ClientError;
@@ -86,6 +88,12 @@ pub(super) struct Moving {
     filed: BTreeSet<([u8; 32], [u8; 32])>,
     /// The file this app wrote that no history record names yet.
     written: Option<Written>,
+    /// The names of the files this run made.
+    made: BTreeSet<[u8; 32]>,
+    /// Whether the run moved all it could and looks for files that the Homeserver lost.
+    pub(super) is_over: bool,
+    /// Those it is still to write again, once looked for.
+    missing: Option<FileKeys>,
 }
 
 struct Due {
@@ -99,6 +107,8 @@ struct Written {
     file: ListedFile,
     /// The file itself until it is at the Homeserver.
     stored: Option<Stored>,
+    /// Its records until the device keeps them, and what its bytes were made with.
+    content: Option<(HistoryFile, Sealing)>,
     /// The due records it has with exactly the value held.
     filed: BTreeSet<[u8; 32]>,
     /// The index that names it, read back from the Homeserver. `None` where another app wrote the
@@ -121,6 +131,13 @@ impl Moving {
             }
             _ => Err(new),
         }
+    }
+
+    /// The records of the file no history record names yet, with its name, once.
+    pub(super) fn take_content(&mut self) -> Option<([u8; 32], HistoryFile, Sealing)> {
+        let written = self.written.as_mut()?;
+        let (file, sealing) = written.content.take()?;
+        Some((written.file.name, file, sealing))
     }
 
     /// The file of this run that no history record names yet.
@@ -259,17 +276,22 @@ impl App {
                 return Ok(step);
             }
             let Some(file) = self.full_file(at).await? else {
+                if let Some(index) = index {
+                    return self.write_missing(place, index, at).await;
+                }
                 // No file begins another index yet in place of one of which nothing is left.
-                if index.is_none() && at.lost.everything.is_some() {
+                if at.lost.everything.is_some() {
                     let answer = self.unusable(None);
                     self.note_withheld(place, at.asked.as_ref(), answer, Rests::UntilAFile);
                 }
                 return Ok(Step::Done);
             };
             let sealed = self.seal_history(place, StoredKind::File, &file.to_json()?)?;
+            at.moving.made.insert(sealed.name);
             at.moving.written = Some(Written {
                 file: file.listed(sealed.name)?,
                 filed: self.filed_in(&file, &at.moving).await?,
+                content: Some((file, Sealing::of(&sealed.bytes)?)),
                 stored: Some(sealed),
                 index: None,
             });
@@ -281,6 +303,39 @@ impl App {
             return self.join_indexes(place, at, true).await;
         }
         self.write_index(place, index, at).await
+    }
+
+    /// Write each history file again that the Homeserver lost and that the device has all of, once
+    /// this run moved something. It is the same file, so the index lists it already, and another
+    /// device that writes it too does no harm.
+    async fn write_missing(
+        &self,
+        place: &Place,
+        index: &KeptIndex,
+        at: &mut At,
+    ) -> Result<Step, AppError> {
+        if at.moving.made.is_empty() {
+            return Ok(Step::Done);
+        }
+        at.moving.is_over = true;
+        if at.moving.missing.is_none() {
+            let Some(there) = at.listed.get(&StoredKind::File) else {
+                return Ok(Step::Task(Work::List(StoredKind::File)));
+            };
+            // A listing without a file of this run isn't whole: nothing is missing by it. One that
+            // lacks others only has the device write what is there.
+            at.moving.missing = Some(if at.moving.made.is_subset(there) {
+                self.missing_files(place, index, there)?
+            } else {
+                FileKeys::new()
+            });
+        }
+        while let Some((name, keys)) = at.moving.missing.as_mut().and_then(FileKeys::pop_first) {
+            if let Some(file) = self.file_again(place, &name, &keys).await? {
+                return Ok(Step::Task(Work::WriteAgain(file)));
+            }
+        }
+        Ok(Step::Done)
     }
 
     /// Look once in a run for the records of `finished` that may move.
@@ -542,6 +597,7 @@ impl App {
                     moving.written = Some(Written {
                         file: file.listed(name)?,
                         stored: None,
+                        content: None,
                         filed: self.filed_in(&file, moving).await?,
                         index: None,
                     });
@@ -616,8 +672,9 @@ impl App {
         Ok(Some(step))
     }
 
-    /// This app deleted these records, each with its value in a file the index lists. Nothing of
-    /// them stays on the device: from now on it looks them up as an app does that joined later.
+    /// This app deleted these records, each with its value in a file the index lists. The device
+    /// keeps what that file has of them, and nothing else: from now on it looks them up as an app
+    /// does that joined later.
     async fn moved_away(
         &mut self,
         keys: &BTreeSet<[u8; 32]>,
@@ -702,8 +759,8 @@ impl App {
         };
         let due = moving.due.iter().flatten();
         let due = due.filter(|due| written.filed.contains(&due.key));
-        let too_large = &mut self.state.compared_copies.too_large;
-        too_large.extend(due.map(|due| ((due.key, due.version), answer)));
+        let due = due.map(|due| ((due.key, due.version), answer));
+        self.state.compared_copies.too_large.extend(due);
     }
 
     /// A file of due records, the oldest first, once the next one doesn't fit; `None` when they
