@@ -1935,8 +1935,9 @@ impl App {
         }
         self.check_own_key().await?;
         let mut backup = self.backup_of(&self.state, self.highest_service_time())?;
-        self.carry_outbox(&self.reader(), &self.state, &mut backup)
-            .await?;
+        let reader = self.reader();
+        send::validate_outbox(&reader, &self.state.meta, &self.state.cert).await?;
+        self.carry_outbox(&reader, &self.state, &mut backup).await?;
         // The restore is built, not committed, as for a layered backup: one that can never
         // be installed is refused now.
         // A protocol may refuse to restore without its layer, its host restoring from a
@@ -2296,13 +2297,14 @@ impl App {
     /// Put the outbox in `backup`, as `reader` holds it (Dispatch spec 11), so a restore
     /// delivers what was queued before the backup with the same `msg_id` and bytes.
     /// The expiries the protocols asked of the record go with it.
+    /// The caller must validate the outbox on this reader first, as `read_state`
+    /// already does for a layered backup, with no writes in between.
     async fn carry_outbox(
         &self,
         reader: &Reader,
         state: &AppState,
         backup: &mut AppBackup,
     ) -> Result<(), AppError> {
-        send::validate_outbox(reader, &state.meta, &state.cert).await?;
         backup.waiting.notices = unverified::waiting_notices(reader).await?;
         backup.record_settlements = put_back::settlements(reader).await?;
         backup.peers = admission::observations::SavedPeers::collect(
