@@ -1121,7 +1121,7 @@ impl App {
             }
             return Ok(None);
         }
-        self.sender_read(pubky, is_fresh.then(|| newest.version()));
+        self.sender_read(pubky, is_fresh.then(|| newest.version()), equivocated);
         Ok(Some(newest))
     }
 

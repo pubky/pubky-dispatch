@@ -2,11 +2,15 @@
 //! later version of its `identity.json`. Messages then go both ways again, and those that waited
 //! are judged by that document. Until then the app looks for it as often as it looks up anybody.
 
-use pubky_dispatch_core::records::IdentityBody;
+use futures_util::FutureExt;
+use pubky_dispatch_core::records::{IdentityBody, IdentityDoc};
 
 use super::feed_wait::{Setup, queue_to, received};
 use super::*;
-use crate::app::{AppError, AppEvent, DEFAULT_PARK_AFTER_MS, DOC_CACHE_MS, Refusal};
+use crate::app::directory::CopySource;
+use crate::app::{
+    AppError, AppEvent, DEFAULT_PARK_AFTER_MS, DOC_CACHE_MS, MAX_WAIT_SECONDS, Refusal, Woken,
+};
 
 /// Bob publishes `change` of his document, at the same version unless it changes that.
 fn publish(s: &Setup, change: impl FnOnce(&mut IdentityBody)) {
@@ -91,6 +95,28 @@ async fn test_equivocation_ends_with_a_later_version() {
         app.flush_outbox().await.unwrap();
         assert_eq!(s.peer.received().len(), 2, "{case}");
     }
+}
+
+/// Bob's message waits on the feed, and his document isn't due to be read. A look-up the user
+/// makes finds the later version: the wait for the feed ends at once, one taken after it too, and
+/// the next read has his message.
+#[tokio::test]
+async fn test_equivocation_ended_by_a_look_up_ends_the_wait() {
+    let s = Setup::new(true);
+    let bob = s.w.bob.public();
+    let (mut app, waiting) = contradicted(&s).await;
+    let report = app.receive(None).await.unwrap();
+    assert!(received(&report.events).is_empty());
+    assert_eq!(report.senders_awaited, 0);
+    let mut wait = Box::pin(app.feed_wait(MAX_WAIT_SECONDS).wait());
+    assert_eq!(wait.as_mut().now_or_never(), None);
+    publish(&s, |body| body.version += 1);
+    app.peer_identity(&bob, true).await.unwrap();
+    assert_eq!(wait.now_or_never(), Some(Woken::Ready));
+    let later = app.feed_wait(MAX_WAIT_SECONDS).wait();
+    assert_eq!(later.now_or_never(), Some(Woken::Ready));
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [waiting], "{:?}", report.events);
 }
 
 /// While it stands, whatever bob's Homeserver shows of that version, no call reads his document
@@ -204,4 +230,36 @@ async fn test_equivocation_ends_at_no_lower_generation_than_either_body() {
         let held = app.peer_identity(&bob, false).await.unwrap();
         assert_eq!((held.version(), held.generation()), (3, 2));
     }
+}
+
+/// Right after a read of bob's document, a directory shows the body of a later generation at its
+/// version. That is no reason to ask his Homeserver again: it is asked once the read is 10
+/// minutes old, as for anybody, also if it lags behind and shows an earlier version by then.
+#[tokio::test]
+async fn test_equivocation_shown_by_a_directory_asks_no_sooner() {
+    let s = Setup::new(false);
+    let bob = s.w.bob.public();
+    let mut app = s.join("wallet").await;
+    let signed = |version, generation| {
+        let mut body = s.peer.lock().body.clone();
+        (body.version, body.generation) = (version, generation);
+        IdentityDoc::sign(&s.w.bob, body).unwrap()
+    };
+    s.w.homeserver.publish(&signed(4, 2)).unwrap();
+    app.know(&bob).await;
+    let shown = app.observe_peer_copy(&bob, signed(4, 3), CopySource::Directory);
+    assert!(shown.await.unwrap().is_none());
+    s.w.homeserver.publish(&signed(3, 2)).unwrap();
+    let reads = s.reads_of(&bob);
+    for _ in 0..3 {
+        s.w.clock.advance_ms(1_000);
+        s.note(app.app_id());
+        let report = app.receive_and_look_up(None).await.unwrap();
+        assert!(received(&report.events).is_empty());
+        app.peer_identity(&bob, false).await.unwrap_err();
+        assert_eq!(s.reads_of(&bob), reads);
+    }
+    s.w.clock.advance_ms(DOC_CACHE_MS);
+    app.peer_identity(&bob, false).await.unwrap_err();
+    assert_eq!(s.reads_of(&bob), reads + 1);
 }
