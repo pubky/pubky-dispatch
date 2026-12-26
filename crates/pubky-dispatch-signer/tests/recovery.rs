@@ -850,6 +850,7 @@ async fn test_provider_loss_refused_for_a_newer_own_version_on_the_homeserver() 
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
     let mut signer = reopened(&world, store, &router, notes()).await;
+    world.homeserver.gets.lock().unwrap().clear();
     let error = signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -863,6 +864,56 @@ async fn test_provider_loss_refused_for_a_newer_own_version_on_the_homeserver() 
     );
     assert!(router.log().is_empty(), "nothing sent");
     assert!(service.identity_doc().is_none());
+    let gets = world.homeserver.gets.lock().unwrap();
+    let reads = gets.iter().filter(|path| *path == IDENTITY_PATH).count();
+    assert_eq!(reads, 1, "judged by the one read");
+}
+
+#[tokio::test]
+async fn test_provider_loss_judges_the_homeserver_copy_it_read_when_it_goes_after() {
+    // The Homeserver's copy goes right after the declaration read it: that copy still decides,
+    // one of this install's own and one of another install's, whether or not a backup is there
+    // that shows neither (Dispatch spec 12.6 step 1, 4.3).
+    for (is_own, has_backup) in [(true, true), (true, false), (false, true), (false, false)] {
+        let world = World::new();
+        let (signer, store) = world.enrolled().await;
+        let mut body = signer.identity_doc().unwrap().unwrap().body().clone();
+        body.version += 1;
+        if !is_own {
+            body.signer = [0x77; 16];
+        }
+        let (version, install) = (body.version, body.signer);
+        let newer = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(newer.signed()).unwrap());
+        if !has_backup {
+            let mut files = world.homeserver.files.lock().unwrap();
+            files.remove(pubky_dispatch_core::records::SIGNER_BACKUP_PATH);
+        }
+        drop(signer);
+        let (service, router) = new_service(&world);
+        router.remove(DISPATCH_ORIGIN);
+        let mut signer = reopened(&world, store, &router, notes()).await;
+        let homeserver = Arc::clone(&world.homeserver);
+        let goes = move || {
+            homeserver.files.lock().unwrap().remove(IDENTITY_PATH);
+        };
+        *world.homeserver.after_get.lock().unwrap() =
+            Some((IDENTITY_PATH.to_owned(), 1, Box::new(goes)));
+        let error = signer
+            .declare_provider_loss(NEW_ORIGIN, confirmed())
+            .await
+            .unwrap_err();
+        let refused = if is_own {
+            Refusal::RecordsBehind { version }.into()
+        } else {
+            SignerError::NotNamed { install }
+        };
+        assert_eq!(error, refused, "backup {has_backup}");
+        assert!(router.log().is_empty(), "nothing sent");
+        assert!(service.identity_doc().is_none());
+    }
 }
 
 #[tokio::test]

@@ -25,7 +25,7 @@ use crate::app::{
     OutgoingMessage, RecordContent, RecordRead, RecordTarget, Refusal, UNDELIVERABLE_QUICK_MS,
     UNDELIVERABLE_RETRY_MS, UndeliverableReason, Unopened, WriteBase, claim_conflict,
 };
-use crate::error::TransportError;
+use crate::error::{StoreError, TransportError};
 use crate::store::StoreHandle;
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::DISPATCH_ORIGIN as ORIGIN;
@@ -10914,6 +10914,51 @@ async fn test_records_retained_child_key_reads_the_same_collection_after_a_paren
 }
 
 #[tokio::test]
+async fn test_records_listing_switching_fixed_policies_covers_the_new_member() {
+    let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
+    let family =
+        Collection::with_sub_scopes("sample.items", Policy::new("sample-a", &["sample-a"]));
+    let alpha = family.sub_scope("alpha").unwrap();
+    let beta = family.sub_scope("beta").unwrap();
+    for switch in [false, true] {
+        let s = Setup::new();
+        *s.protocol.collections.lock().unwrap() = Some(vec![alpha.clone(), beta.clone()]);
+        let mut reader = s.join("wallet").await;
+        let mut writer = s.join("phone").await;
+        for n in 0..budget + 2 {
+            let target = RecordTarget::new(beta.clone(), format!("item-{n}").as_bytes());
+            writer
+                .put_record(&target, &value(&["issued"]), vec![])
+                .await
+                .unwrap();
+        }
+        s.w.dispatch.lock().max_page_bytes = 1;
+        let first = reader
+            .list_collection(if switch { &alpha } else { &beta })
+            .await
+            .unwrap();
+        assert!(first.more);
+        assert_eq!(first.records, budget);
+        let held = reader.records_of(&family.name).await.unwrap();
+        assert_eq!(held.len() as u64, if switch { 0 } else { budget });
+
+        // Only a pass that already admitted beta may resume after the first pages.
+        let mut page = reader.list_collection(&beta).await.unwrap();
+        if page.more {
+            page = reader.list_collection(&beta).await.unwrap();
+        }
+        assert!(!page.more);
+        let found = reader.records_of(&family.name).await.unwrap();
+        assert_eq!(found.len() as u64, budget + 2, "policy changed: {switch}");
+        assert!(
+            found
+                .iter()
+                .all(|r| r.policy == beta.policy && r.content.value().is_some())
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_records_listing_named_permanent_generations_restarts_a_narrow_scan() {
     let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
     let s = Setup::new();
@@ -12753,6 +12798,173 @@ async fn test_records_missed_item_listing_failure_consumes_nothing_after_it() {
     let listed = last_request(&s, |l| l.contains("records?collection")).unwrap();
     let read_on = last_request(&s, |l| l.contains("/feed?")).unwrap();
     assert!(listed < read_on, "{:?}", s.log());
+}
+
+/// Dispatch spec 6.4: a write that can't tell from the store whether an earlier one may go
+/// goes nowhere itself. Whichever read of a provider loss's record fails, the last of a block
+/// and an unblock stands once the call is made again.
+#[tokio::test]
+async fn test_write_whose_kept_batch_meets_a_store_failure_never_overtakes_it() {
+    let peer = [22; 32];
+    for blocks_last in [false, true] {
+        for after in 0.. {
+            let s = Setup::new();
+            let (mut app, store) = join_with_faults(&s).await;
+            if blocks_last {
+                app.deny(&peer).await.unwrap();
+            }
+            let change = async |app: &mut App, blocks: bool| {
+                if blocks {
+                    app.deny(&peer).await
+                } else {
+                    app.undeny(&peer).await
+                }
+            };
+            // The first change isn't answered, and was never applied: it is kept.
+            s.w.dispatch.fail_next(Fault::Unanswered {
+                path: "ops".into(),
+                after: 0,
+            });
+            let first = change(&mut app, !blocks_last).await.unwrap_err();
+            assert!(first.kept_batch().is_some(), "{first:?}");
+
+            store.fail_get(crate::app::recovery::keys::LOSS.as_bytes(), after);
+            let answer = change(&mut app, blocks_last).await;
+            let was_never_met = store.withdraw_failing_get();
+            if let Err(error) = answer {
+                let unavailable = AppError::Store(StoreError::Unavailable);
+                assert_eq!(error.unkept(), &unavailable, "read {after}");
+                change(&mut app, blocks_last).await.unwrap();
+            }
+            read_on(&mut app).await;
+            assert!(app.kept_batches().await.unwrap().is_empty());
+            let is_denied = app.allow_list().await.unwrap().deny.contains(&peer);
+            assert_eq!(is_denied, blocks_last, "read {after}");
+            if was_never_met {
+                assert!(after > 1, "the checks before both batches were failed");
+                break;
+            }
+        }
+    }
+}
+
+/// An app on a store that can fail, joined and read to the end of its feed.
+async fn join_with_faults(s: &Setup) -> (App, Arc<FaultStore>) {
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    let request = s.approve(&app_keys("wallet"), &ALL_PERMISSIONS);
+    let mut app = App::join(
+        s.env_on(store.clone()),
+        s.protocol.clone(),
+        World::config(),
+        request,
+    )
+    .await
+    .unwrap();
+    app.receive_known(None).await.unwrap();
+    (app, store)
+}
+
+/// Fail the save of a protocol's position in a read, then the read of it in the next call.
+async fn fail_a_save_and_its_reload(app: &mut App, store: &FaultStore) {
+    use crate::app::order::TOLD_PREFIX;
+    let unavailable = AppError::Store(StoreError::Unavailable);
+    store.fail_put_once(TOLD_PREFIX.as_bytes());
+    assert_eq!(app.receive(None).await.unwrap_err(), unavailable);
+    store.fail_scan(TOLD_PREFIX.as_bytes(), 0);
+    assert_eq!(app.receive(None).await.unwrap_err(), unavailable);
+}
+
+/// Dispatch spec 8.3: after a failed save, a protocol's position is the one the store holds,
+/// also when the first try to load it fails.
+#[tokio::test]
+async fn test_receive_position_after_a_failed_save_and_reload_is_the_stored_one() {
+    let s = Setup::new();
+    let (mut app, store) = join_with_faults(&s).await;
+    let stored = app.told("sample");
+    let seq =
+        s.w.dispatch
+            .push_unreadable(s.w.bob.public(), s.w.clock.now_ms());
+    assert!(seq > stored.1);
+    fail_a_save_and_its_reload(&mut app, &store).await;
+    // A call that reads no feed loads it.
+    app.pending_duty_events().await.unwrap();
+    assert_eq!(app.told("sample"), stored);
+    app.receive(None).await.unwrap();
+    assert_eq!(app.told("sample").1, seq);
+}
+
+/// Dispatch spec 8.2, 8.3: a failed save followed by a failed reload hands a message to the
+/// protocol once, and makes the listing a `missed` item owes before the message behind it.
+#[tokio::test]
+async fn test_receive_failed_save_and_reload_lose_no_message_and_no_listing() {
+    for missed in [None, Some(true), Some(false)] {
+        let s = Setup::new();
+        let (mut app, store) = join_with_faults(&s).await;
+        let shop = s.peer.apps()[0].cert.app_id();
+        let note = || {
+            let body = json!({ "text": "hello" });
+            s.peer
+                .send_to(&s.w.dispatch, shop, "sample.note", body, &[app.app_id()])
+                .unwrap()
+        };
+        let before = note().1;
+        match missed {
+            Some(true) => _ = s.w.dispatch.push_missed(3, START, START + 1),
+            Some(false) => _ = s.w.dispatch.push_missed_unparsable(3),
+            None => {}
+        }
+        let (seq, behind) = note();
+        let from = s.log().len();
+        fail_a_save_and_its_reload(&mut app, &store).await;
+        while app.receive_known(None).await.unwrap().more {}
+        assert!(app.cursor().seq >= seq);
+        for note in [&before, &behind] {
+            assert_eq!(handed(&s, &note.msg_id), 1, "{missed:?}");
+        }
+        let log = &s.log()[from..];
+        let listed = log.iter().any(|l| l.contains("records?collection"));
+        assert_eq!(listed, missed.is_some(), "{missed:?}");
+        assert!(!app.listing_owed().await.unwrap());
+    }
+}
+
+/// Dispatch spec 8.3: a delete held for its replacement keeps the cursor before it, and reads
+/// go on from the position the protocol was told through. After a failed save and a failed
+/// reload that is the stored one, so an entry behind the delete is taken by the next read, not
+/// only once the hold ends.
+#[tokio::test]
+async fn test_receive_behind_a_held_delete_goes_on_after_a_failed_save_and_reload() {
+    let (s, writer, reader, _) = Box::pin(scoped_deletion_backup(true)).await;
+    let id = reader.app_id();
+    drop(reader);
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    let mut app = App::load(
+        s.env_on(store.clone()),
+        s.protocol.clone(),
+        World::config(),
+        id,
+    )
+    .await
+    .unwrap();
+    app.receive_known(None).await.unwrap();
+    assert_eq!(app.state.put_backs.len(), 1);
+    // From another own app: nothing of the entry is saved before its page is.
+    let (seq, _) =
+        s.w.dispatch
+            .send(
+                &s.w.alice,
+                &app_keys("creator"),
+                writer.cert(),
+                "sample.notice",
+                json!({ "text": "hi" }),
+                &[id],
+            )
+            .unwrap();
+    fail_a_save_and_its_reload(&mut app, &store).await;
+    assert!(!app.state.seen.contains(&seq));
+    app.receive_known(None).await.unwrap();
+    assert_eq!(app.state.put_backs.len(), 1);
+    assert!(app.state.seen.contains(&seq));
 }
 
 /// A Dispatch that shows one `missed` item after another can't make a read list again and
