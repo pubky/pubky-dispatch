@@ -25,14 +25,7 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .into()
-}
+use support::{assert_ok as ok, *};
 
 fn alice_key() -> IdentityKey {
     IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]))
@@ -40,15 +33,6 @@ fn alice_key() -> IdentityKey {
 
 fn json_of(response: &DispatchResponse) -> Value {
     serde_json::from_slice(&response.body).expect("json body")
-}
-
-fn ok(response: &DispatchResponse) {
-    assert_eq!(
-        response.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&response.body)
-    );
 }
 
 /// The newest `identity.json` the account holds.
@@ -60,9 +44,7 @@ async fn query<T>(replay: &Replay, sql: &str) -> T
 where
     T: for<'r> sqlx::Decode<'r, sqlx::Postgres> + sqlx::Type<sqlx::Postgres> + Send + Unpin,
 {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let value: T = sqlx::query_scalar(sql)
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -88,9 +70,7 @@ async fn mark_of(replay: &Replay) -> AccountMark {
 
 /// The account's chain items, as (generation, seq, item type).
 async fn chain(replay: &Replay) -> Vec<(i64, i64, String)> {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let rows = sqlx::query_as(
         "SELECT generation, seq, item_type FROM chain_items WHERE account_id = $1 \
          ORDER BY seq",
@@ -192,9 +172,7 @@ async fn refuse_identity_items(replay: &Replay, refuse: bool) {
     } else {
         "ALTER TABLE chain_items DROP CONSTRAINT refuse_identity_items"
     };
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(statement)
         .execute(&mut conn)
         .await
@@ -371,9 +349,7 @@ async fn test_key_change_continues_the_sequence_under_the_new_key() {
     chain_after.push((2, last_seq + 1, "identity".into()));
     assert_eq!(chain(&replay).await, chain_after);
     let row: (i64, i64, Option<i64>) = {
-        let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-            .await
-            .expect("conn");
+        let mut conn = replay.fresh_connection().await;
         let row = sqlx::query_as(
             "SELECT generation, sequence_from, recovery_from FROM accounts WHERE id = $1",
         )
@@ -580,9 +556,7 @@ async fn test_key_change_keeps_the_retained_batch_proofs_of_the_earlier_generati
     let Some((replay, _, _, at)) = followed(Limits::default(), Limits::default()).await else {
         return;
     };
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     for table in ["shared_records", "claim_entries"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE account_id = $1"))
             .bind(alice_id())
@@ -604,9 +578,7 @@ async fn test_key_change_keeps_the_retained_batch_proofs_of_the_earlier_generati
         json!([1])
     );
     // Once the batch proofs are dropped, nothing names generation 1.
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query("UPDATE batches SET proofs = NULL WHERE account_id = $1")
         .bind(alice_id())
         .execute(&mut conn)
@@ -961,9 +933,7 @@ async fn test_key_change_replaced_write_of_the_earlier_generation_loses_its_docu
 
 /// The count `sql` reads with alice's ID and `app` bound.
 async fn count_for(replay: &Replay, sql: &str, app: &[u8; 16]) -> i64 {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let count: i64 = sqlx::query_scalar(sql)
         .bind(alice_id())
         .bind(app.as_slice())
@@ -976,9 +946,7 @@ async fn count_for(replay: &Replay, sql: &str, app: &[u8; 16]) -> i64 {
 
 /// An invite code the app `writer` wrote, live.
 async fn invite_by(replay: &Replay, writer: &[u8; 16]) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "INSERT INTO invite_codes (account_id, code_hash, max_uses, writer, expires_at_ms) \
          VALUES ($1, $2, 3, $3, 9007199254740991)",
@@ -1317,9 +1285,7 @@ async fn test_key_change_erasure_at_a_lost_identity_whose_marks_key_was_removed_
 
 /// Move every app's cursor here to `seq` of generation 1, as `cursor.set`s would.
 async fn cursors_at(replay: &Replay, seq: i64) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query("UPDATE apps SET cursor_generation = 1, cursor_seq = $2 WHERE account_id = $1")
         .bind(alice_id())
         .bind(seq)
@@ -1437,9 +1403,7 @@ async fn test_key_change_an_app_behind_the_checkpoint_continues_across_the_chang
 /// Refuse every enrollment answer the service keeps, at its insertion when `immediate`,
 /// else at the commit; `None` allows them again.
 async fn refuse_enrollment_answers(replay: &Replay, refuse: Option<bool>) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let sql = match refuse {
         Some(immediate) => format!(
             "CREATE FUNCTION refuse_answer() RETURNS trigger LANGUAGE plpgsql AS \
@@ -1692,9 +1656,7 @@ async fn test_key_change_cursor_names_any_generation_of_the_sequence_after_two_c
     )
     .await);
     let held_cursor: (i64, i64) = {
-        let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-            .await
-            .expect("conn");
+        let mut conn = replay.fresh_connection().await;
         let row = sqlx::query_as(
             "SELECT cursor_generation, cursor_seq FROM apps WHERE account_id = $1 AND app_id = $2",
         )
@@ -1767,9 +1729,7 @@ async fn test_key_change_claim_batch_of_either_generation_meets_the_change() {
             .expect("the delivery's item")
             .1;
         let entry: Option<(i64, i64)> = {
-            let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-                .await
-                .expect("conn");
+            let mut conn = replay.fresh_connection().await;
             let row = sqlx::query_as(
                 "SELECT generation, seq FROM claim_entries WHERE account_id = $1 AND step = 1",
             )

@@ -1494,17 +1494,6 @@ enum Tried {
     Failed(String),
 }
 
-impl Tried {
-    /// The same without the read of the recipient's `identity.json` that a refusal needs to
-    /// count: the message stays queued as it was.
-    fn not_confirmed(self) -> Self {
-        match self {
-            Self::Undeliverable(why, _) => Self::Queued(why),
-            tried => tried,
-        }
-    }
-}
-
 /// Where a flush has a message to one recipient go: the first deliveries before the re-sends,
 /// which the recipient may have already, and of each the oldest first. Between messages the
 /// Dispatch promises no order (Dispatch spec 5).
@@ -1541,6 +1530,8 @@ pub(super) struct Trying {
     resealed: usize,
     /// What waits for the recipient's `identity.json` to be read again.
     reread: Option<Reread>,
+    /// That read, begun after what the try came to, brought the same document again.
+    confirmed: bool,
     /// [`OutboxDelivery::unreached`].
     pub(super) unreached: bool,
 }
@@ -1562,6 +1553,17 @@ enum Reread {
     /// What this service answered at this generation puts it in doubt. If the newest copy names
     /// another of either the message goes there, otherwise this is what the try came to.
     Address(Inbox, u64, Box<Tried>),
+    /// The service it names says that it doesn't host the recipient.
+    NotHosted {
+        /// The hash of that copy, and what the app acted by ([`App::authority`]). If the app holds
+        /// a newer one now, or acts by another, the message goes by what stands now.
+        by: ([u8; 32], [[u8; 32]; 2]),
+        /// The number of the last read asked for when the answer came
+        /// ([`super::peer::ReadBegan::number`]): only one with a higher number began after it.
+        reads: u64,
+        /// What the try came to otherwise.
+        tried: Box<Tried>,
+    },
     /// `409 stale_key` names an app the copy held doesn't list: its `current`.
     NewApp(Value),
 }
@@ -1580,6 +1582,7 @@ impl Trying {
             unkept: false,
             resealed: 0,
             reread: None,
+            confirmed: false,
             unreached: false,
         }
     }
@@ -3445,6 +3448,13 @@ impl App {
             Tried::Withdraw => ends = true,
             Tried::Accepted(answer) => return self.accepted(trying, item, &answer).await,
             Tried::Queued(why) | Tried::Untimed(why) => item.last_error = Some(why),
+            // Only a read of the recipient's `identity.json` begun after it that brings the same
+            // again shows that the recipient isn't at another Dispatch: until then the message
+            // stays queued as it was. The app follows its own by itself, so one to the own
+            // identity never counts.
+            Tried::Undeliverable(why, UndeliverableReason::NotHosted) if !trying.confirmed => {
+                item.last_error = Some(why);
+            }
             Tried::Undeliverable(why, reason) => {
                 item.last_error = Some(why);
                 item.count_undeliverable(self.now(), reason);
@@ -3753,7 +3763,7 @@ impl App {
         // A fresh copy that another read brought meanwhile stands for the one the lane couldn't
         // read.
         trying.unreached =
-            self.lanes.just_read(&to, self.now()) == Some(true) && self.read_is_due(&to).await?;
+            self.lanes.just_read(&to, self.now()) == Some(None) && self.read_is_due(&to).await?;
         let doc = match self.lane_doc(&to).await {
             Ok(Some(doc)) => doc,
             Ok(None) => return Ok(Tried::Ask(self.ask_lane_doc(&to))),
@@ -3764,12 +3774,21 @@ impl App {
             Some(Reread::Address(answered, generation, tried)) => {
                 self.peer_rereads.insert(to, self.now());
                 if *doc.inbox() == answered && doc.generation() == generation {
-                    let was_read = self.lanes.just_read(&to, self.now()) == Some(false);
-                    return Ok(if was_read {
-                        *tried
-                    } else {
-                        tried.not_confirmed()
-                    });
+                    return Ok(*tried);
+                }
+            }
+            Some(Reread::NotHosted { by, reads, tried }) => {
+                self.peer_rereads.insert(to, self.now());
+                if by == (doc.hash(), self.authority()) {
+                    let read = self.lanes.just_read(&to, self.now()).flatten();
+                    let same = read.filter(|(_, copy)| *copy == by.0);
+                    // One that began before the answer is followed by another.
+                    if same.is_some_and(|(number, _)| number <= reads) {
+                        trying.reread = Some(Reread::NotHosted { by, reads, tried });
+                        return Ok(Tried::Ask(self.ask_lane_doc(&to)));
+                    }
+                    trying.confirmed = same.is_some();
+                    return Ok(*tried);
                 }
             }
             Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
@@ -3933,9 +3952,9 @@ impl App {
             return Ok(None);
         }
         // Nothing is sent to an identity seen equivocating, so nothing is granted for it
-        // either (Dispatch spec 4.3).
-        if let Err(error) = self.refuse_equivocated(&item.to).await {
-            return queued_or(error).map(Some);
+        // either (Dispatch spec 4.3). The try only looks for a newer document of theirs.
+        if self.has_equivocated(&item.to).await? {
+            return Ok(None);
         }
         if let Some(stopped) = self.judge_deadline(item, by_deadline).await? {
             return Ok(Some(stopped));
@@ -4019,7 +4038,7 @@ impl App {
         }
         trying.maybe_accepted |= unverified && item.envelope_sent;
         if !self.may_reread(&item.to) {
-            return Ok(tried.not_confirmed());
+            return Ok(tried);
         }
         self.read_again(lane, trying, item, tried).await
     }
@@ -4034,8 +4053,9 @@ impl App {
     }
 
     /// Read the recipient's `identity.json` again, once a lane: the service at the address held
-    /// is no longer its own. The try goes on at the address and generation the newest copy
-    /// names, or comes to `tried` if they are the same.
+    /// is no longer its own. The try goes on at another address or generation that the newest copy
+    /// names, or comes to `tried` if they are the same. If the service says that it doesn't host the
+    /// recipient, any newer copy counts, and a read under way that shows none is followed by another.
     async fn read_again(
         &mut self,
         lane: &mut Lane,
@@ -4045,11 +4065,23 @@ impl App {
     ) -> Result<Tried, AppError> {
         let held = identity::held_copy(&self.reader(), &item.to).await?;
         let Some((held, _)) = held.filter(|_| !lane.reread) else {
-            return Ok(tried.not_confirmed());
+            return Ok(tried);
         };
         lane.reread = true;
-        let (inbox, generation) = (held.inbox().clone(), held.generation());
-        trying.reread = Some(Reread::Address(inbox, generation, Box::new(tried)));
+        let is_gone = matches!(
+            tried,
+            Tried::Undeliverable(_, UndeliverableReason::NotHosted)
+        );
+        let tried = Box::new(tried);
+        trying.reread = Some(if is_gone {
+            Reread::NotHosted {
+                by: (held.hash(), self.authority()),
+                reads: self.peer_requests.reads,
+                tried,
+            }
+        } else {
+            Reread::Address(held.inbox().clone(), held.generation(), tried)
+        });
         Ok(Tried::Ask(self.ask_lane_doc(&item.to)))
     }
 

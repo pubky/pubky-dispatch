@@ -10,9 +10,9 @@ use serde_json::json;
 
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
-use super::messaging::{joined, joined_as};
+use super::messaging::{joined, joined_with_records};
 use super::{ORIGIN, STEP_MS};
-use crate::parties::{Asking, NOTE_KIND, notes_protocol_with_records};
+use crate::parties::NOTE_KIND;
 use crate::{FlowResult, World};
 
 /// The inbox quota the lagging flows give the service: small enough that a handful of
@@ -179,25 +179,10 @@ pub async fn missed_item(world: &World) -> FlowResult {
         .await?;
     let mut alice_signer = enroll(world, &alice, ORIGIN).await?;
     let mut bob_signer = enroll(world, &bob, ORIGIN).await?;
-    let with_records = |name: &str| -> Result<Asking, crate::HarnessError> {
-        Asking::new(world.app_keys(&alice, name)?)
-    };
-    let (mut wallet, wallet_notes) = joined_as(
-        world,
-        &alice,
-        &mut alice_signer,
-        with_records("wallet")?,
-        notes_protocol_with_records(),
-    )
-    .await?;
-    let (mut phone, phone_notes) = joined_as(
-        world,
-        &alice,
-        &mut alice_signer,
-        with_records("phone")?,
-        notes_protocol_with_records(),
-    )
-    .await?;
+    let (mut wallet, wallet_notes) =
+        joined_with_records(world, &alice, &mut alice_signer, "wallet").await?;
+    let (mut phone, phone_notes) =
+        joined_with_records(world, &alice, &mut alice_signer, "phone").await?;
     let (mut shop, _) = joined(world, &bob, &mut bob_signer, "shop").await?;
     wallet.keep_peer(&bob.public()).await?;
     look(

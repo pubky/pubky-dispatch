@@ -666,60 +666,24 @@ mod tests {
 
     #[test]
     fn test_trusted_time_config_validation() {
-        assert_eq!(TrustedTimeConfig::default().validate(), Ok(()));
-        let cases = [
-            (
-                TrustedTimeConfig {
-                    sample_interval_ms: HOUR_MS + 1,
-                    ..TrustedTimeConfig::default()
-                },
-                "sample_interval_ms",
-            ),
-            (
-                TrustedTimeConfig {
-                    retry_interval_ms: 0,
-                    ..TrustedTimeConfig::default()
-                },
-                "retry_interval_ms",
-            ),
-            (
-                TrustedTimeConfig {
-                    max_sample_age_ms: 1_000,
-                    ..TrustedTimeConfig::default()
-                },
-                "max_sample_age_ms",
-            ),
-            (
-                TrustedTimeConfig {
-                    max_uncertainty_ms: 0,
-                    ..TrustedTimeConfig::default()
-                },
-                "max_uncertainty_ms",
-            ),
-            (
-                TrustedTimeConfig {
-                    max_uncertainty_ms: CLOCK_TOLERANCE_MS + 1,
-                    ..TrustedTimeConfig::default()
-                },
-                "max_uncertainty_ms",
-            ),
-            (
-                TrustedTimeConfig {
-                    max_disagreement_ms: 0,
-                    ..TrustedTimeConfig::default()
-                },
-                "max_disagreement_ms",
-            ),
-            (
-                TrustedTimeConfig {
-                    max_disagreement_ms: CLOCK_TOLERANCE_MS + 1,
-                    ..TrustedTimeConfig::default()
-                },
-                "max_disagreement_ms",
-            ),
-        ];
-        for (config, name) in cases {
+        #[track_caller]
+        fn assert_rejected(name: &str, change: fn(&mut TrustedTimeConfig)) {
+            let mut config = TrustedTimeConfig::default();
+            change(&mut config);
             assert_eq!(config.validate().expect_err(name).name, name);
         }
+
+        assert_eq!(TrustedTimeConfig::default().validate(), Ok(()));
+        assert_rejected("sample_interval_ms", |c| c.sample_interval_ms = HOUR_MS + 1);
+        assert_rejected("retry_interval_ms", |c| c.retry_interval_ms = 0);
+        assert_rejected("max_sample_age_ms", |c| c.max_sample_age_ms = 1_000);
+        assert_rejected("max_uncertainty_ms", |c| c.max_uncertainty_ms = 0);
+        assert_rejected("max_uncertainty_ms", |c| {
+            c.max_uncertainty_ms = CLOCK_TOLERANCE_MS + 1;
+        });
+        assert_rejected("max_disagreement_ms", |c| c.max_disagreement_ms = 0);
+        assert_rejected("max_disagreement_ms", |c| {
+            c.max_disagreement_ms = CLOCK_TOLERANCE_MS + 1;
+        });
     }
 }

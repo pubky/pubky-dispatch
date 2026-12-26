@@ -4387,7 +4387,7 @@ async fn test_identity_of_refuses_an_equivocating_counterparty() {
             .iter()
             .any(|e| matches!(e, AppEvent::PeerEquivocation { .. }))
     );
-    // From then on no copy of it is used.
+    // From then on neither copy of it is used.
     assert!(wallet.identity_of(&bob, true).await.is_err());
     // Nor is the own identity looked up so.
     let alice = p.alice.identity().public();

@@ -107,7 +107,7 @@ async fn repair_first_origin(world: &World, retained_alarm: bool) -> FlowResult 
     let diagnosis = Box::pin(Signer::open(env.clone(), key()?))
         .await
         .unwrap_err();
-    let start = world.trace().lines.len();
+    let start = world.trace_len();
     for (backup, refusal) in [
         (None, Refusal::NoBackup),
         (Some(earlier), Refusal::StaleBackup),
@@ -266,7 +266,8 @@ async fn resolve_first_alarm(
             origin: REPLACEMENT.into()
         }
     );
-    assert!(recovered.alerts().contains(alarm));
+    // The user confirmed the loss over every copy, so the alarm ended when it was declared.
+    assert!(!recovered.alerts().contains(alarm));
     let first_hold_after_reopen = recovered.alerts().contains(&first_hold);
     Box::pin(recovered.resume()).await?;
     let doc = recovered

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use pubky_dispatch_client::app::{App, AppConfig, AppError, RecordTarget, Woken};
+use pubky_dispatch_client::app::{App, AppError, RecordTarget, Woken};
 use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use pubky_dispatch_signer::UserConfirmed;
@@ -18,10 +18,10 @@ use serde_json::json;
 
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
-use super::messaging::joined_with;
+use super::messaging::joined_with_records;
 use super::recovery::{ended, expect_upload, follow_recovery};
 use super::{ORIGIN, STEP_MS};
-use crate::parties::{Asking, notes_collection, notes_protocol_with_records};
+use crate::parties::notes_collection;
 use crate::{FlowResult, World};
 
 /// How long the watch asks the Dispatch to hold its read, in seconds: the most a read may
@@ -52,27 +52,8 @@ pub async fn waiting_read(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let asking = |name: &str| -> Result<Asking, crate::HarnessError> {
-        Asking::new(world.app_keys(&alice, name)?)
-    };
-    let (mut wallet, _) = joined_with(
-        world,
-        &alice,
-        &mut signer,
-        asking("wallet")?,
-        notes_protocol_with_records(),
-        AppConfig::default(),
-    )
-    .await?;
-    let (mut watch, _) = joined_with(
-        world,
-        &alice,
-        &mut signer,
-        asking("watch")?,
-        notes_protocol_with_records(),
-        AppConfig::default(),
-    )
-    .await?;
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
+    let (mut watch, _) = joined_with_records(world, &alice, &mut signer, "watch").await?;
     look(world, &mut wallet, "the wallet before the wait").await?;
     look(world, &mut watch, "the watch before the wait").await?;
 
@@ -133,15 +114,7 @@ pub async fn waiting_through_a_handle(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let (mut wallet, _) = joined_with(
-        world,
-        &alice,
-        &mut signer,
-        Asking::new(world.app_keys(&alice, "wallet")?)?,
-        notes_protocol_with_records(),
-        AppConfig::default(),
-    )
-    .await?;
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
     look(world, &mut wallet, "the wallet before the wait").await?;
 
     let target = RecordTarget::new(notes_collection(), b"shopping list");
@@ -285,15 +258,7 @@ pub async fn waiting_read_erased(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let (mut watch, _) = joined_with(
-        world,
-        &alice,
-        &mut signer,
-        Asking::new(world.app_keys(&alice, "watch")?)?,
-        notes_protocol_with_records(),
-        AppConfig::default(),
-    )
-    .await?;
+    let (mut watch, _) = joined_with_records(world, &alice, &mut signer, "watch").await?;
     look(world, &mut watch, "the watch before the wait").await?;
 
     let answered = Cell::new(false);
@@ -350,15 +315,7 @@ pub async fn waiting_read_revoked(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let (mut watch, _) = joined_with(
-        world,
-        &alice,
-        &mut signer,
-        Asking::new(world.app_keys(&alice, "watch")?)?,
-        notes_protocol_with_records(),
-        AppConfig::default(),
-    )
-    .await?;
+    let (mut watch, _) = joined_with_records(world, &alice, &mut signer, "watch").await?;
     look(world, &mut watch, "the watch before the wait").await?;
 
     let app_id = watch.app_id();
@@ -442,22 +399,14 @@ pub async fn waiting_read_recovered(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let (mut watch, _) = joined_with(
-        world,
-        &alice,
-        &mut signer,
-        Asking::new(world.app_keys(&alice, "watch")?)?,
-        notes_protocol_with_records(),
-        AppConfig::default(),
-    )
-    .await?;
+    let (mut watch, _) = joined_with_records(world, &alice, &mut signer, "watch").await?;
     look(world, &mut watch, "the watch before the wait").await?;
 
     // The new document reaches the Homeserver only with the signer's next run, so the watch,
     // woken before it, finds nothing to follow yet: at either Dispatch, however its answer
     // and the signer's are ordered.
     world.fail_homeserver_write(&alice, IDENTITY_PATH);
-    let sent = world.trace().lines.len();
+    let sent = world.trace_len();
     let answered = Cell::new(false);
     let held_then = Cell::new(false);
     let read = async {
@@ -590,15 +539,7 @@ mod tests {
         let alice = world.identity("alice")?;
         world.add_dispatch(ORIGIN, &[&alice]).await?;
         let mut signer = enroll(world, &alice, ORIGIN).await?;
-        let (mut watch, _) = joined_with(
-            world,
-            &alice,
-            &mut signer,
-            Asking::new(world.app_keys(&alice, "watch")?)?,
-            notes_protocol_with_records(),
-            AppConfig::default(),
-        )
-        .await?;
+        let (mut watch, _) = joined_with_records(world, &alice, &mut signer, "watch").await?;
         look(world, &mut watch, "the watch before the wait").await?;
         let read = watch.receive(Some(WAIT_S));
         let stop = async {

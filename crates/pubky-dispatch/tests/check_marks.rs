@@ -30,14 +30,6 @@ use support::*;
 
 const T0: u64 = 1_767_225_600_000;
 
-/// alice's Pubky ID.
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
 /// Account `id`, created at `T0`; serving when its enrollment's `identity.json` names this
 /// service's origin and `service_key`.
 fn new_account(id: &str, service_key: [u8; 32], store_id: [u8; 16], serving: bool) -> NewAccount {

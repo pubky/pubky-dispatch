@@ -830,31 +830,17 @@ impl World {
     /// facts `status`, `body.code` and `answer signed with`, each empty when the line has
     /// none. For a flow that holds a step to what it must be at either Dispatch.
     pub fn last_answer(&self, label: &str) -> Option<[String; 3]> {
-        let trace = self.recorder.trace();
-        let line = trace.lines.iter().rev().find(|line| line.label == label)?;
-        let fact = |name: &str| line.facts.get(name).cloned().unwrap_or_default();
-        Some([
-            fact("status"),
-            fact("body.code"),
-            fact("answer signed with"),
-        ])
+        self.recorder.last_answer(label)
     }
 
     /// One fact of the run's last request labelled `label`, as the trace keeps it.
     pub fn last_fact(&self, label: &str, fact: &str) -> Option<String> {
-        let trace = self.recorder.trace();
-        let line = trace.lines.iter().rev().find(|line| line.label == label)?;
-        line.facts.get(fact).cloned()
+        self.recorder.last_fact(label, fact)
     }
 
     /// How many requests the run has sent so far.
     pub fn requests_sent(&self) -> usize {
-        let trace = self.recorder.trace();
-        trace
-            .lines
-            .iter()
-            .filter(|line| !line.label.starts_with("outcome "))
-            .count()
+        self.recorder.requests_sent()
     }
 
     /// How many different enrollments the run has sent so far: one sent again counts once.
@@ -903,6 +889,11 @@ impl World {
                 timeout: pubky_dispatch_client::transport::TimeoutClass::Bulk,
             })
             .await
+    }
+
+    /// Number of lines in the trace, including outcomes and requests still in flight.
+    pub fn trace_len(&self) -> usize {
+        self.recorder.trace_len()
     }
 
     /// What this run showed so far.

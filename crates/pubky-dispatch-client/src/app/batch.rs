@@ -26,6 +26,7 @@
 //! 5).
 
 use std::collections::BTreeSet;
+use std::collections::btree_map::{BTreeMap, Entry};
 
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::claims::{ClaimEntry, ClaimType, ClaimView, EntryKind};
@@ -180,6 +181,8 @@ pub struct OpBatch {
     kept_id_key: Option<KeptIdKey>,
     /// See [`OpBatch::may_wait`].
     may_wait: bool,
+    /// See [`OpBatch::gives_way_to`].
+    gives_way_to: Option<super::WaitingCalls>,
     /// See [`OpBatch::moving_records`].
     moves_records: bool,
 }
@@ -377,6 +380,21 @@ impl OpBatch {
     /// ([`super::AppEvent::BatchRefused`]).
     pub fn may_wait(mut self) -> Self {
         self.may_wait = true;
+        self
+    }
+
+    /// The batch's first try gives way to a call that waits in `calls`: the app ends the request
+    /// it waits for then, as one that got no answer, and the call returns [`AppError::Kept`]
+    /// around [`crate::error::TransportError::GaveWay`]. So a call behind this one gets the app
+    /// at once also while the Dispatch doesn't answer. The batch goes again in its turn, the
+    /// same bytes, and the Dispatch applies it once, whether or not the first try arrived.
+    ///
+    /// Count in `calls` only those that save their own batch at once ([`OpBatch::may_wait`]):
+    /// for another, this one's answer would be given up for nothing. It has an effect only on a
+    /// batch that may wait too, and none on one with an own `attempt` or a deadline for its
+    /// first send ([`OpBatch::first_send_before`]).
+    pub fn gives_way_to(mut self, calls: &super::WaitingCalls) -> Self {
+        self.gives_way_to = Some(calls.clone());
         self
     }
 
@@ -800,6 +818,12 @@ impl App {
                 Refusal::Usage("Dispatch wire 6.4: a batch has 1 to 8 entries".into()).into(),
             );
         }
+        // Dropped with this call: nothing that comes after it gives way.
+        let gives_way = batch
+            .gives_way_to
+            .clone()
+            .filter(|_| batch.waits() && batch.first_send_before_ms.is_none())
+            .map(std::sync::Arc::new);
         // Local writes over the bound are refused at hand-over, before anything is signed
         // or kept (`Protocol`, "Limits a receive step plans for").
         let marker = match &batch.kept_id_key {
@@ -930,7 +954,18 @@ impl App {
         // the caller can tell its own batch kept from an earlier one that couldn't be sent:
         // a commit answered `StoreError::Unknown` may have kept it too.
         let result = match self.commit(tx).await {
-            Ok(()) => self.run_pending(&id, &pending, &signed, false).await,
+            // The batch is saved, which is all that a call that waits already needs of it.
+            Ok(()) if gives_way.as_ref().is_some_and(|calls| calls.any()) => {
+                Err(crate::error::TransportError::GaveWay.into())
+            }
+            Ok(()) => {
+                if let Some(calls) = &gives_way {
+                    self.client.give_way_to(std::sync::Arc::downgrade(calls));
+                }
+                let told = self.run_pending(&id, &pending, &signed, false).await;
+                self.client.give_way_to(std::sync::Weak::new());
+                told
+            }
             Err(error) => Err(error),
         };
         match result {
@@ -1229,8 +1264,9 @@ impl App {
         limit: usize,
         budget: Option<&super::CallBudget>,
     ) -> Result<bool, AppError> {
-        if self.refuse_before_upload().await.is_err() {
-            return Ok(false);
+        match self.refuse_before_upload().await {
+            Err(AppError::Refused(_)) => return Ok(false),
+            checked => checked?,
         }
         let kept = self.kept_in_order().await?;
         let mut left = kept.len() > limit;
@@ -1642,6 +1678,12 @@ impl App {
         let first_send = pending.kept_ms.is_none();
         let pending = if first_send {
             self.stamp_service_time().await?;
+            // One that gives way here was never sent, so it isn't stamped. The service time
+            // just read is kept, as the stamp's commit keeps it.
+            if self.client.call_waits() {
+                self.keep_observations().await?;
+                return Err(crate::error::TransportError::GaveWay.into());
+            }
             stamped = PendingBatch {
                 kept_ms: Some(self.kept_stamp()),
                 ..pending.clone()
@@ -2119,6 +2161,8 @@ impl App {
                 // commit, as a kept batch's refusal does; no caller waits for this one.
                 let submitted = match self.run_pending(id, &renewed, &signed, true).await {
                     Ok(submitted) => submitted,
+                    // Too late for its first send: dropped, as its event says.
+                    Err(AppError::ExpiredUnsent) => return Ok(()),
                     Err(error) if refused_at(&error) == Some(RefusalPlace::Caller) => {
                         return Err(error);
                     }
@@ -2196,16 +2240,30 @@ impl App {
         let Some(service) = self.service_key_of(generation).await? else {
             return Ok(false);
         };
-        let evidence = self.shared_evidence().await?;
+        // Each claim's entries once, however many of them the batch writes.
+        let mut claims = BTreeMap::new();
         let mut signed = Vec::with_capacity(batch.ops().len());
         for op in batch.ops() {
             // A record write the app keeps only as a copy over a delete is no upload.
-            let proof = if let OpKind::RecordPut(put) = &op.body().kind {
-                let held = self.held_record(&put.key).await?;
-                held.and_then(|held| held.proof_of(op.signed()))
-            } else {
-                let held = evidence.ops.iter().find(|held| held.op == *op.signed());
-                held.and_then(|held| held.proof.clone())
+            let proof = match &op.body().kind {
+                OpKind::RecordPut(put) => {
+                    let held = self.held_record(&put.key).await?;
+                    held.and_then(|held| held.proof_of(op.signed()))
+                }
+                OpKind::Claim(fields) => {
+                    let Ok(entry) = fields.check() else {
+                        return Ok(false);
+                    };
+                    let kept = match claims.entry(entry.claim_key) {
+                        Entry::Occupied(kept) => kept.into_mut(),
+                        Entry::Vacant(none) => {
+                            none.insert(self.kept_claim_ops(&entry.claim_key).await?)
+                        }
+                    };
+                    let held = kept.iter().find(|held| held.op == *op.signed());
+                    held.and_then(|held| held.proof.clone())
+                }
+                _ => None,
             };
             let Some(proof) = proof else {
                 return Ok(false);

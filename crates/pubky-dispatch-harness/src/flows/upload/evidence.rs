@@ -31,30 +31,12 @@ async fn wallet_uploads(backend: Backend) {
     }
 }
 
-async fn join_wallet(
-    world: &World,
-    alice: &TestIdentity,
-    signer: &mut Signer,
-    name: &str,
-) -> Result<App, Box<dyn std::error::Error>> {
-    let asking = Asking::new(world.app_keys(alice, name)?)?;
-    let (app, _) = Box::pin(joined_as(
-        world,
-        alice,
-        signer,
-        asking,
-        notes_protocol_with_records(),
-    ))
-    .await?;
-    Ok(app)
-}
-
 async fn recovered_writes(world: &World, proved_first: bool) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = Box::pin(enroll(world, &alice, ORIGIN)).await?;
-    let mut wallet = join_wallet(world, &alice, &mut signer, "wallet").await?;
-    let mut phone = join_wallet(world, &alice, &mut signer, "phone").await?;
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
+    let (mut phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
     let original = signer.identity_doc()?.ok_or("missing original identity")?;
     let target = RecordTarget::new(notes_collection(), b"shopping list");
     // The phone keeps the signed create whose submission timed out. It has never read
@@ -193,8 +175,8 @@ async fn arrival_orders(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = Box::pin(enroll(world, &alice, ORIGIN)).await?;
-    let mut writer = join_wallet(world, &alice, &mut signer, "wallet").await?;
-    let mut phone = join_wallet(world, &alice, &mut signer, "phone").await?;
+    let (mut writer, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
+    let (mut phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
     let original = signer.identity_doc()?.ok_or("missing original identity")?;
     let origin = client_of(
         world,
@@ -589,8 +571,8 @@ async fn both_apps_upload_all(world: &World) -> FlowResult {
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = Box::pin(enroll(world, &alice, ORIGIN)).await?;
     // The phone first, so that it sees the wallet join and keeps its certificate.
-    let mut phone = join_wallet(world, &alice, &mut signer, "phone").await?;
-    let mut wallet = join_wallet(world, &alice, &mut signer, "wallet").await?;
+    let (mut phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
     Box::pin(look(world, &mut phone, "the phone saw the wallet join")).await?;
     let value = json!({ "items": [], "pad": "x".repeat(200_000) }).to_string();
     let targets: Vec<RecordTarget> = (0..5)

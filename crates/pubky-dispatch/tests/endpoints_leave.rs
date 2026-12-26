@@ -14,39 +14,18 @@ use pubky_dispatch::http::{DispatchResponse, Handler};
 use pubky_dispatch_core::{
     chain::{ServiceTransition, SignedHead, TransitionProof},
     enc::app_id_decode,
-    http::{IdentityDelivery, header},
-    keys::IdentityKey,
-    records::{IdentityBody, IdentityDoc, RemovedApp},
+    http::header,
+    records::RemovedApp,
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
+use support::{code_of as code, *};
 
 fn app_id(name: &str) -> String {
     app(&vectors("keys.json"), name)["app_id"]
         .as_str()
         .expect("id")
         .to_string()
-}
-
-fn revoke_time() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
 }
 
 /// `POST .../apps/<path_app>/leave` from `caller` (a `keys.json` app, or `"signer"`) at `at`.
@@ -120,12 +99,7 @@ async fn test_leave_records_the_departure_and_answers_its_proof() {
     assert_eq!(wallet_status(&replay, at).await["departed_at"], Value::Null);
     refuse_service_items(&replay, false).await;
     let answer = leave(&replay, "wallet", "wallet", Vec::new(), at).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let identity = hex32(&alice(&vectors("keys.json"))["public_hex"]);
     let answered = body(&answer);
     let proofs = answered["proofs"].as_array().expect("proofs");
@@ -176,12 +150,7 @@ async fn test_leave_again_is_refused_as_not_current() {
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let first = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        first.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&first.body)
-    );
+    assert_ok(&first);
     let again = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
     assert_eq!(code(&again), (403, json!("not_current")));
     // The signer's next answer carries the head: still the leave's, at `seq` 10.
@@ -253,49 +222,18 @@ async fn test_leave_rotation_is_done_once_removed_above_its_epoch() {
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let answer = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let wallet = app_id_decode(&app_id("wallet")).expect("app id");
-    let keys = vectors("keys.json");
-    let key = IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
-    let v3: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 3");
-    let mut next: IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("identity body");
-    next.version = 4;
-    next.apps.retain(|listed| listed.app_id != wallet);
-    next.removed.push(RemovedApp {
-        app_id: wallet,
-        distrust_from: ms(&at),
-    });
-    next.data_epoch = 3;
-    let v4 = IdentityDoc::sign(&key, next).expect("sign");
-    let held = IdentityDoc::verify(&v3, &key.public()).expect("version 3");
-    let delivery = IdentityDelivery {
-        identity: v4.signed().clone(),
-        prev: Some(held.hash()),
-    };
-    let path = format!("/v1/{}/identity", alice_id());
-    let answer = replay
-        .service
-        .handle(signer_request("PUT", &path, delivery.to_json(), ms(&at)))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    let held = verified_alice_version_3();
+    deliver_next(&replay, held.signed(), ms(&at), |next| {
+        next.apps.retain(|listed| listed.app_id != wallet);
+        next.removed.push(RemovedApp {
+            app_id: wallet,
+            distrust_from: ms(&at),
+        });
+        next.data_epoch = 3;
+    })
+    .await;
     assert_eq!(
         wallet_status(&replay, &at).await["awaiting_rotation"],
         false

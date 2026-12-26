@@ -2,7 +2,10 @@
 //! hand, the next one goes on there, and nothing is handled twice or left out.
 
 use std::collections::BTreeSet;
+use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Wake, Waker};
 
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::DAY_MS;
@@ -411,4 +414,25 @@ async fn test_receive_takes_a_reduction_and_rotates_though_more_is_left() {
     };
     assert!(report.more, "{:?}", report.events);
     assert_eq!(rotated(&report.events), [1]);
+}
+
+/// A call that comes wakes whoever has the app and waits for one.
+#[test]
+fn test_call_that_comes_wakes_the_one_that_waits_for_it() {
+    struct Woke(AtomicBool);
+    impl Wake for Woke {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let calls = WaitingCalls::default();
+    let woke = Arc::new(Woke(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&woke));
+    let mut cx = Context::from_waker(&waker);
+    let mut called = pin!(calls.called());
+    assert!(called.as_mut().poll(&mut cx).is_pending());
+    assert!(!woke.0.load(Ordering::SeqCst));
+    let _waiting = calls.add();
+    assert!(woke.0.load(Ordering::SeqCst));
+    assert!(called.as_mut().poll(&mut cx).is_ready());
 }

@@ -16,7 +16,7 @@ use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault, Router, ScriptedDis
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::records::{AppRecord, AppRecordBody, IDENTITY_PATH};
+use pubky_dispatch_core::records::{AppRecord, AppRecordBody, IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
     Alert, CertChange, Protocols, Refusal, Signer, SignerError, SignerStatus, UserAction,
@@ -272,6 +272,63 @@ async fn test_provider_loss_admission_end_stops_with_the_role() {
         signer.alerts(),
         [Alert::ManagedByOtherInstall { install: [7; 16] }]
     );
+}
+
+#[tokio::test]
+async fn test_provider_loss_admission_end_stops_with_records_behind() {
+    // The wait's end is still owed when this install finds a backup of its own above every
+    // version it signed, as another copy of it wrote: the newer copy is the one to end the
+    // wait (Dispatch spec 4.3, 12.6 step 2).
+    let world = World::new();
+    let (mut signer, service, router) = waiting_for_a_list_manager(&world).await;
+    fail_the_admissions_end(&service);
+    approve(&mut signer, &another_app(7, "notes"))
+        .await
+        .unwrap();
+    let newest = signer.identity_doc().unwrap().unwrap();
+    let ahead = world.other_install_version(&newest, signer.install_id());
+    let backup = backup_on(&world, &ahead, &newest);
+    world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+    let behind = Refusal::RecordsBehind {
+        version: ahead.version(),
+    };
+    let sent = router.log().len();
+    let refused = signer.set_record_max_age(Some(60)).await.unwrap_err();
+    assert_eq!(refused, behind.into());
+    for _ in 0..2 {
+        signer.resume().await.unwrap();
+    }
+    assert!(service.admission_staged());
+    let ends = |line: &String| line.ends_with("/recovery/admission");
+    assert!(!router.log()[sent..].iter().any(ends));
+    let alerts = signer.alerts();
+    assert!(
+        matches!(alerts[..], [Alert::RecordsBehind { .. }]),
+        "{alerts:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_provider_loss_admission_end_stops_with_a_restore_in_place() {
+    // The wait's end is still owed when another install takes over, unseen, and this one is
+    // restored in place. An app that manages the lists is listed, so nothing is owed to the
+    // wait any more, and no alert says that it is (Dispatch spec 12.6 step 2).
+    let world = World::new();
+    let (mut signer, service, router) = waiting_for_a_list_manager(&world).await;
+    fail_the_admissions_end(&service);
+    approve(&mut signer, &another_app(7, "notes"))
+        .await
+        .unwrap();
+    assert_eq!(signer.alerts(), [Alert::AdmissionNotEnded]);
+    let mut env = world.env_with(Arc::new(MemoryStore::new()), notes());
+    env.transport = router.clone();
+    let other = Signer::restore_new(env, world.keyring(), confirmed()).await;
+    drop(other.unwrap());
+    signer.restore(confirmed()).await.unwrap();
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    signer.resume().await.unwrap();
+    assert!(service.admission_staged());
+    assert_eq!(signer.alerts(), []);
 }
 
 #[tokio::test]
@@ -842,6 +899,7 @@ async fn test_provider_loss_refused_for_a_newer_own_version_on_the_homeserver() 
     let (service, router) = new_service(&world);
     router.remove(DISPATCH_ORIGIN);
     let mut signer = reopened(&world, store, &router, notes()).await;
+    world.homeserver.gets.lock().unwrap().clear();
     let error = signer
         .declare_provider_loss(NEW_ORIGIN, confirmed())
         .await
@@ -855,6 +913,56 @@ async fn test_provider_loss_refused_for_a_newer_own_version_on_the_homeserver() 
     );
     assert!(router.log().is_empty(), "nothing sent");
     assert!(service.identity_doc().is_none());
+    let gets = world.homeserver.gets.lock().unwrap();
+    let reads = gets.iter().filter(|path| *path == IDENTITY_PATH).count();
+    assert_eq!(reads, 1, "judged by the one read");
+}
+
+#[tokio::test]
+async fn test_provider_loss_judges_the_homeserver_copy_it_read_when_it_goes_after() {
+    // The Homeserver's copy goes right after the declaration read it: that copy still decides,
+    // one of this install's own and one of another install's, whether or not a backup is there
+    // that shows neither (Dispatch spec 12.6 step 1, 4.3).
+    for (is_own, has_backup) in [(true, true), (true, false), (false, true), (false, false)] {
+        let world = World::new();
+        let (signer, store) = world.enrolled().await;
+        let mut body = signer.identity_doc().unwrap().unwrap().body().clone();
+        body.version += 1;
+        if !is_own {
+            body.signer = [0x77; 16];
+        }
+        let (version, install) = (body.version, body.signer);
+        let newer = pubky_dispatch_core::records::IdentityDoc::sign(&world.key, body).unwrap();
+        world
+            .homeserver
+            .set(IDENTITY_PATH, serde_json::to_vec(newer.signed()).unwrap());
+        if !has_backup {
+            let mut files = world.homeserver.files.lock().unwrap();
+            files.remove(pubky_dispatch_core::records::SIGNER_BACKUP_PATH);
+        }
+        drop(signer);
+        let (service, router) = new_service(&world);
+        router.remove(DISPATCH_ORIGIN);
+        let mut signer = reopened(&world, store, &router, notes()).await;
+        let homeserver = Arc::clone(&world.homeserver);
+        let goes = move || {
+            homeserver.files.lock().unwrap().remove(IDENTITY_PATH);
+        };
+        *world.homeserver.after_get.lock().unwrap() =
+            Some((IDENTITY_PATH.to_owned(), 1, Box::new(goes)));
+        let error = signer
+            .declare_provider_loss(NEW_ORIGIN, confirmed())
+            .await
+            .unwrap_err();
+        let refused = if is_own {
+            Refusal::RecordsBehind { version }.into()
+        } else {
+            SignerError::NotNamed { install }
+        };
+        assert_eq!(error, refused, "backup {has_backup}");
+        assert!(router.log().is_empty(), "nothing sent");
+        assert!(service.identity_doc().is_none());
+    }
 }
 
 #[tokio::test]

@@ -18,7 +18,7 @@ use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::ops::{Condition, OpKind};
-use pubky_dispatch_core::records::{AppCert, AppRecord};
+use pubky_dispatch_core::records::{AppCert, AppRecord, AppRecordBody};
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::json;
 
@@ -549,6 +549,10 @@ impl Pair {
             .env_on(Arc::clone(&self.store) as Arc<dyn StateStore>)
     }
 
+    fn fresh_env(&self) -> AppEnv {
+        self.w.env_on(Arc::new(MemoryStore::new()))
+    }
+
     fn approve(&self, name: &str, permissions: &[Permission]) -> JoinRequest {
         // In the fixed order (Dispatch wire 3.1).
         let all: Vec<Permission> = Permission::ALL
@@ -580,8 +584,33 @@ impl Pair {
         App::load(self.env(), self.set(), World::config(), app).await
     }
 
+    async fn restore_fresh(&self, backup: &AppBackup) -> App {
+        App::restore(self.fresh_env(), self.set(), World::config(), backup)
+            .await
+            .unwrap()
+    }
+
+    fn put_wallet_record(&self, body: AppRecordBody) -> AppRecord {
+        let keys = app_keys("wallet");
+        let record = AppRecord::sign(&keys, body).unwrap();
+        self.w
+            .dispatch
+            .app_op(
+                &keys,
+                OpKind::AppPut {
+                    record: record.signed().clone(),
+                },
+            )
+            .unwrap();
+        record
+    }
+
     /// A message of `kind` from bob's app to `to`.
     fn send(&self, to: [u8; 16], kind: &str) -> u64 {
+        self.send_body(to, kind, json!({ "text": kind })).0
+    }
+
+    fn send_body(&self, to: [u8; 16], kind: &str, body: Value) -> (u64, Message) {
         self.w
             .dispatch
             .send(
@@ -589,11 +618,10 @@ impl Pair {
                 &self.w.bob_keys,
                 &self.w.bob_cert,
                 kind,
-                json!({ "text": kind }),
+                body,
                 &[to],
             )
             .unwrap()
-            .0
     }
 
     fn snapshot(&self, app: &[u8; 16]) -> Vec<(Vec<u8>, Vec<u8>)> {
@@ -639,41 +667,15 @@ fn test_protocol_set_refuses_names_and_collections_given_twice() {
         "isn't a protocol name",
     );
     usage(ProtocolSet::new(Vec::new()), "needs a protocol");
-    struct Listing(&'static str);
-    impl Protocol for Listing {
-        fn name(&self) -> String {
-            self.0.into()
-        }
-        fn has_keys(&self, _: &str) -> bool {
-            false
-        }
-        fn sent_between_own_apps(&self, _: &str) -> bool {
-            false
-        }
-        fn check_scopes(&self, _: &Message, _: &AppCert, _: &AppCert) -> Result<(), String> {
-            Ok(())
-        }
-        fn accepts(&self, _: &AppCert) -> Vec<String> {
-            Vec::new()
-        }
-        fn check_body(&self, _: &ReceivedMessage) -> Result<(), String> {
-            Ok(())
-        }
-        fn resend_needed(&self, _: &ResendNeeded) -> Result<Vec<LocalWrite>, StoreFailure> {
-            Ok(Vec::new())
-        }
-        fn missed(&self, _: &MissedEntries) -> Result<Vec<LocalWrite>, StoreFailure> {
-            Ok(Vec::new())
-        }
-        fn collections(&self) -> Vec<crate::app::Collection> {
-            vec![crate::app::Collection::new(
-                "shared.items",
-                pubky_dispatch_core::ident::Policy::new(self.0, &[self.0]),
-            )]
-        }
-    }
+
+    let listing = |name: &str| {
+        Arc::new(Named {
+            collections: vec![scoped("shared.items", name)],
+            ..named(name)
+        }) as Arc<dyn Protocol>
+    };
     usage(
-        ProtocolSet::new(vec![Arc::new(Listing("tasks")), Arc::new(Listing("chat"))]),
+        ProtocolSet::new(vec![listing("tasks"), listing("chat")]),
         "given by two protocols",
     );
 }
@@ -937,7 +939,7 @@ async fn manager(p: &Pair) -> App {
             )
             .unwrap();
     App::join(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        p.fresh_env(),
         p.w.protocol.clone(),
         World::config(),
         request,
@@ -1129,14 +1131,8 @@ async fn test_protocol_set_backup_round_trip_keeps_each_layer_apart() {
             .collect::<Vec<_>>(),
         ["tasks", "chat"]
     );
-    let restored = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap(),
-    )
-    .await
-    .unwrap();
+    let decoded = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
+    let restored = p.restore_fresh(&decoded).await;
     for name in ["tasks", "chat"] {
         assert_eq!(
             restored.protocol_scan(name, b"").await.unwrap(),
@@ -1193,7 +1189,7 @@ async fn test_protocol_set_restore_hands_none_to_a_protocol_without_a_layer() {
     p.chat.restored.lock().unwrap().clear();
     p.tasks.restored.lock().unwrap().clear();
     let restored = Box::pin(App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        p.fresh_env(),
         protocols,
         World::config(),
         &backup,
@@ -1318,8 +1314,7 @@ async fn test_protocol_set_load_raises_a_listing_that_waits_for_a_feed_item() {
         Arc::clone(&updated) as Arc<dyn Protocol>,
     ])
     .unwrap();
-    let phone_env =
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>);
+    let phone_env = p.fresh_env();
     let request = p.approve("phone", &[]);
     let mut phone = App::join(phone_env, set, World::config(), request)
         .await
@@ -2330,14 +2325,9 @@ async fn restored_before_dropped_stubs(p: &Pair) -> (Arc<MemoryStore>, AppConfig
     let deny = |n: u8| OpBatch::new().op(OpKind::DenyPut { pubky: [n; 32] });
     let mut writer = p.join_with(&[Permission::ListsManage]).await;
     let request = p.approve("phone", &[Permission::ListsManage]);
-    let mut app = App::join(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        request,
-    )
-    .await
-    .unwrap();
+    let mut app = App::join(p.fresh_env(), p.set(), World::config(), request)
+        .await
+        .unwrap();
     for reader in [&mut writer, &mut app] {
         p.send(reader.app_id(), "tasks.item");
         reader.receive_known(None).await.unwrap();
@@ -2446,28 +2436,8 @@ async fn test_protocol_set_kept_effect_lost_answer_lands_both_protocols_writes_o
     );
     let mut app = p.join().await;
     let me = app.app_id();
-    let (_, chat) =
-        p.w.dispatch
-            .send(
-                &p.w.bob,
-                &p.w.bob_keys,
-                &p.w.bob_cert,
-                "chat.item",
-                json!({}),
-                &[me],
-            )
-            .unwrap();
-    let (_, tasks) =
-        p.w.dispatch
-            .send(
-                &p.w.bob,
-                &p.w.bob_keys,
-                &p.w.bob_cert,
-                "tasks.item",
-                json!({}),
-                &[me],
-            )
-            .unwrap();
+    let (_, chat) = p.send_body(me, "chat.item", json!({}));
+    let (_, tasks) = p.send_body(me, "tasks.item", json!({}));
     // The effect's batch is applied and its answer lost: the app crashes with the effect
     // kept (`pending/effect`), `chat`'s write committed with it.
     p.w.dispatch.fail_next(Fault::LoseAnswer {
@@ -3148,14 +3118,7 @@ async fn test_protocol_set_record_expiries_go_with_a_backup_and_one_of_no_protoc
         .await
         .unwrap();
     let backup = app.backup().await.unwrap();
-    let mut restored = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = p.restore_fresh(&backup).await;
     // The first read reads the record published since; then the restore kept both:
     // `chat` asking for none leaves `tasks`'s.
     restored.receive(None).await.unwrap();
@@ -3263,19 +3226,7 @@ async fn test_protocol_set_check_8_refuses_a_kind_no_protocol_owns_and_asks_only
     let set = p.set();
     let own = cert_for(&p.w.alice, &app_keys("wallet"), START, &["tasks", "chat"]);
     let rules = crate::app::protocols::Rules::new(&set, &own, &[]);
-    let message = |kind: &str| {
-        p.w.dispatch
-            .send(
-                &p.w.bob,
-                &p.w.bob_keys,
-                &p.w.bob_cert,
-                kind,
-                json!({}),
-                &[me],
-            )
-            .unwrap()
-            .1
-    };
+    let message = |kind: &str| p.send_body(me, kind, json!({})).1;
     // A kind no registered protocol owns fails check 8 itself, no protocol asked.
     let refused = rules.check_scopes(&message("news.item"), &p.w.bob_cert);
     assert!(
@@ -3589,11 +3540,7 @@ async fn test_protocol_set_duty_event_of_no_registered_protocol_fails_the_load()
     p.load(me).await.unwrap();
 }
 
-#[tokio::test]
-async fn test_protocol_set_restore_in_place_owes_a_call_only_the_store_holds_to_every_protocol() {
-    // `tasks` takes a missed call after the backup and `chat` fails it; the restore in place
-    // puts `tasks`'s layer back without the call's writes, so the call the store carries is
-    // owed to both, and each takes it.
+async fn missed_after_backup() -> (Pair, AppBackup, u64) {
     let p = Pair::with(
         named("tasks"),
         Named {
@@ -3612,6 +3559,15 @@ async fn test_protocol_set_restore_in_place_owes_a_call_only_the_store_holds_to_
     drop(app);
     p.tasks.missed.lock().unwrap().clear();
     *p.chat.failing_missed.lock().unwrap() = 0;
+    (p, backup, seq)
+}
+
+#[tokio::test]
+async fn test_protocol_set_restore_in_place_owes_a_call_only_the_store_holds_to_every_protocol() {
+    // `tasks` takes a missed call after the backup and `chat` fails it; the restore in place
+    // puts `tasks`'s layer back without the call's writes, so the call the store carries is
+    // owed to both, and each takes it.
+    let (p, backup, seq) = missed_after_backup().await;
     let mut restored = App::restore(p.env(), p.set(), World::config(), &backup)
         .await
         .unwrap();
@@ -3625,27 +3581,8 @@ async fn test_protocol_set_restore_in_place_owes_a_call_only_the_store_holds_to_
 async fn test_protocol_set_fresh_restore_hands_a_call_after_the_backup_to_every_protocol() {
     // The same call, restored on another store: the feed reads its item again and hands it
     // to both.
-    let p = Pair::with(
-        named("tasks"),
-        Named {
-            failing_missed: Mutex::new(u32::MAX),
-            ..named("chat")
-        },
-    );
-    let mut app = p.join().await;
-    read(&mut app, 1).await;
-    let backup = app.backup_layered().await.unwrap();
-    let now = p.w.clock.now_ms();
-    let seq = p.w.dispatch.push_missed(1, now, now);
-    read(&mut app, 1).await;
-    drop(app);
-    p.tasks.missed.lock().unwrap().clear();
-    *p.chat.failing_missed.lock().unwrap() = 0;
-    let env =
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>);
-    let mut restored = App::restore(env, p.set(), World::config(), &backup)
-        .await
-        .unwrap();
+    let (p, backup, seq) = missed_after_backup().await;
+    let mut restored = p.restore_fresh(&backup).await;
     read(&mut restored, 4).await;
     assert_eq!(*p.tasks.missed.lock().unwrap(), [seq]);
     assert_eq!(*p.chat.missed.lock().unwrap(), [seq]);
@@ -3855,8 +3792,7 @@ async fn test_protocol_set_restored_gap_waits_behind_a_call_a_protocol_owes() {
     drop(app);
     p.tasks.gaps.lock().unwrap().clear();
     p.chat.gaps.lock().unwrap().clear();
-    let env =
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>);
+    let env = p.fresh_env();
     let mut restored = App::restore(env, p.set(), World::config(), &backup)
         .await
         .unwrap();
@@ -4230,14 +4166,9 @@ impl Owing {
             p.w.signer
                 .approve(&app_keys("phone"), &owing_spec(&[]))
                 .unwrap();
-        let mut phone = App::join(
-            p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-            p.set(),
-            World::config(),
-            request,
-        )
-        .await
-        .unwrap();
+        let mut phone = App::join(p.fresh_env(), p.set(), World::config(), request)
+            .await
+            .unwrap();
         read_quiet(&mut app).await;
         read_quiet(&mut phone).await;
         let tasks_list = tasks_list();
@@ -4569,31 +4500,10 @@ async fn while_tasks_owes(order: &[Shown], tail: bool) {
 
 /// A manager app of the identity, with `lists.manage`, beside the app the test reads.
 async fn manager_of(p: &Pair) -> App {
-    let permissions: Vec<Permission> = Permission::ALL
-        .iter()
-        .copied()
-        .filter(|p| {
-            matches!(
-                p,
-                Permission::ReplyAdd | Permission::ListsRead | Permission::ListsManage
-            )
-        })
-        .collect();
-    let request =
-        p.w.signer
-            .approve(
-                &app_keys("manager"),
-                &AppSpec::new(&["tasks", "chat"]).with_permissions(&permissions),
-            )
-            .unwrap();
-    App::join(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        request,
-    )
-    .await
-    .unwrap()
+    let request = p.approve("manager", &[Permission::ListsRead, Permission::ListsManage]);
+    App::join(p.fresh_env(), p.set(), World::config(), request)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -4642,21 +4552,8 @@ async fn test_protocol_set_reopened_owing_owner_waits_for_a_wider_directory_read
     let (mut w, renewed) = owing_owner_before_a_wider_reader().await;
     let id = w.app.app_id();
     w.p.w.clock.advance_ms(2_000);
-    let body = pubky_dispatch_core::records::AppRecordBody::new(
-        &renewed,
-        w.p.set().accepts(&renewed),
-        w.p.w.clock.now_ms(),
-    );
-    let record = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    w.p.w
-        .dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
+    let body = AppRecordBody::new(&renewed, w.p.set().accepts(&renewed), w.p.w.clock.now_ms());
+    w.p.put_wallet_record(body);
 
     drop(w.app);
     w.app = App::load(w.p.env(), w.p.set(), World::config(), id)
@@ -5002,14 +4899,7 @@ async fn test_protocol_set_record_lifetime_survives_backup_and_caps_new_signatur
         .await
         .unwrap();
     let backup = app.backup().await.unwrap();
-    let mut restored = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = p.restore_fresh(&backup).await;
     restored.receive(None).await.unwrap();
     p.w.clock.advance_ms(5 * day);
     restored
@@ -5107,15 +4997,7 @@ async fn test_protocol_set_record_lifetime_conflict_keeps_a_lapsed_fixed_deadlin
     p.w.clock.advance_ms(2 * day);
     later.updated_at = p.w.clock.now_ms();
     later.expires_at = None;
-    let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    p.w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    let later = p.put_wallet_record(later);
     let id = app.app_id();
     p.w.clock.advance_ms(1);
     usage(app.publish_record().await, "`chat`");

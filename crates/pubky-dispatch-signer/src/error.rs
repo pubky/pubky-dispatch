@@ -534,11 +534,12 @@ pub enum KeyRecoveryStop {
     /// A copy newer than the service's was seen, at `seen_version`: on the Homeserver, in the
     /// signer backup or in this install's records, or this install's own epochs show one.
     /// The service holds an older version, `dispatch_version`, and building on it would undo
-    /// what came after.
+    /// what came after. So does a backup of an account created there later than the one the
+    /// service serves, whatever its version.
     ServiceBehind {
         /// The version of the service's copy.
         dispatch_version: u64,
-        /// The version seen above it.
+        /// The version of the copy seen.
         seen_version: u64,
     },
     /// What the survey shows changed since the user confirmed it: survey again and confirm.

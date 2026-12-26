@@ -164,18 +164,13 @@ impl Inputs {
             .await
             .unwrap()
     }
-    fn send(&self, app: &App, kind: &str, body: Value) -> (u64, Message) {
-        let w = &self.pair.w;
-        w.dispatch
-            .send(
-                &w.bob,
-                &w.bob_keys,
-                &w.bob_cert,
-                kind,
-                body,
-                &[app.app_id()],
-            )
+    async fn restore_fresh(&self, backup: &AppBackup) -> App {
+        App::restore(self.pair.fresh_env(), self.set(), World::config(), backup)
+            .await
             .unwrap()
+    }
+    fn send(&self, app: &App, kind: &str, body: Value) -> (u64, Message) {
+        self.pair.send_body(app.app_id(), kind, body)
     }
     async fn held_pair(&self, app: &App, message: &Message) -> bool {
         app.reader()
@@ -705,14 +700,7 @@ async fn test_protocol_inputs_held_restore_keeps_its_observation_before_admissio
         } else {
             app.backup().await.unwrap()
         };
-        let mut restored = App::restore(
-            inputs.pair.w.env_on(Arc::new(MemoryStore::new())),
-            inputs.set(),
-            World::config(),
-            &backup,
-        )
-        .await
-        .unwrap();
+        let mut restored = inputs.restore_fresh(&backup).await;
         assert_eq!(restored.state.held[&seq].receipt, receipt);
         inputs.pair.w.clock.advance_ms(10_000);
         inputs.tasks.set(Decision::Wait);
@@ -741,14 +729,7 @@ async fn test_protocol_inputs_completion_retires_released_copy_for_its_owner() {
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
     let backup = app.backup_layered().await.unwrap();
-    let mut app = App::restore(
-        inputs.pair.w.env_on(Arc::new(MemoryStore::new())),
-        inputs.set(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut app = inputs.restore_fresh(&backup).await;
     read(&mut app, 1).await;
     let copy = app
         .parked_entries()
@@ -939,14 +920,7 @@ async fn test_protocol_inputs_opaque_custody_restores_with_only_its_owner_rules(
         } else {
             app.backup().await.unwrap()
         };
-        let mut restored = App::restore(
-            inputs.pair.w.env_on(Arc::new(MemoryStore::new())),
-            inputs.set(),
-            World::config(),
-            &backup,
-        )
-        .await
-        .unwrap();
+        let mut restored = inputs.restore_fresh(&backup).await;
         let stored = restored.parked_entries().await.unwrap();
         assert_eq!(stored.len(), 1);
         let entry = restored

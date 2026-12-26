@@ -19,18 +19,7 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-fn revoke_time() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
+use support::{doc as held_doc, *};
 
 async fn get_apps(replay: &Replay, caller: &str, at: &str) -> DispatchResponse {
     let path = format!("/v1/{}/apps", alice_id());
@@ -43,11 +32,6 @@ async fn get_apps(replay: &Replay, caller: &str, at: &str) -> DispatchResponse {
     replay.service.handle(request).await
 }
 
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
 fn status<'a>(answer: &'a Value, name: &str) -> &'a Value {
     let keys = vectors("keys.json");
     let id = app(&keys, name)["app_id"].as_str().expect("id").to_string();
@@ -57,11 +41,6 @@ fn status<'a>(answer: &'a Value, name: &str) -> &'a Value {
         .iter()
         .find(|status| status["app_id"] == id.as_str())
         .unwrap_or_else(|| panic!("no status for {name}"))
-}
-
-fn held_doc(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
 }
 
 /// alice's version 3 with `change` applied, as version 4, signed by her identity key.

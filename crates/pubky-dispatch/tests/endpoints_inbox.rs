@@ -22,39 +22,14 @@ use pubky_dispatch_core::{
     http::{self as wire_http, RequestHeaders, RequestTarget, header},
     ident::invite_code_hash,
     keys::{AppKeys, IdentityKey},
-    ops::{InviteCodePut, OpKind, OpsRequest, Position, sign_batch},
+    ops::{InviteCodePut, OpKind, OpsRequest, Position},
     records::{AppCert, AppCertBody, IdentityBody, IdentityDoc, ListedApp},
     sig::SignedDoc,
     time::rfc3339_seconds,
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-fn at() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code_of(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
-}
-
-fn doc(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
-}
+use support::{revoke_time as at, *};
 
 /// An envelope for alice's wallet's receive key, of `byte` repeated.
 fn to_wallet(byte: u8, notify: bool) -> Vec<u8> {
@@ -104,47 +79,6 @@ async fn from_shop(
     replay.service.handle(request).await
 }
 
-/// A batch of `op` from alice's wallet.
-async fn wallet_op(replay: &Replay, op: OpKind, batch: u8, cursor: Option<Position>) {
-    let keys = vectors("keys.json");
-    let wallet = app(&keys, "wallet");
-    let ops = match op {
-        OpKind::ReceiveKeyPut { .. } => unreachable!(),
-        op => sign_batch(
-            &AppKeys::from_secrets(
-                hex32(&wallet["signing_secret_hex"]),
-                hex32(&wallet["bundle_secret_hex"]),
-            ),
-            &hex32(&alice(&keys)["public_hex"]),
-            Some(
-                pubky_dispatch_core::enc::app_id_decode(wallet["app_id"].as_str().expect("id"))
-                    .expect("app id"),
-            ),
-            1,
-            [batch; 16],
-            vec![(Vec::new(), op)],
-        )
-        .expect("batch"),
-    };
-    let path = format!("/v1/{}/ops", alice_id());
-    let answer = replay
-        .service
-        .handle(app_request(
-            wallet,
-            "POST",
-            &path,
-            OpsRequest::new(&ops, cursor).to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-}
-
 async fn move_wallet_cursor(replay: &Replay, seq: u64) {
     let keys = vectors("keys.json");
     let path = format!("/v1/{}/ops", alice_id());
@@ -182,7 +116,6 @@ async fn keep_bob(replay: &Replay) {
             reason: PeerReason::Kept,
         },
         61,
-        None,
     )
     .await;
     deliver_bob(replay).await;
@@ -300,7 +233,6 @@ async fn test_inbox_checks_in_order() {
             reason: PeerReason::Kept,
         },
         62,
-        None,
     )
     .await;
     let answer = from_shop(&replay, to_wallet(2, false), Some(version), None).await;
@@ -790,7 +722,6 @@ async fn deliver_bob_with_code(replay: &Replay) {
             max_uses: 1,
         }),
         71,
-        None,
     )
     .await;
     let path = format!("/v1/{}/peers", alice_id());
@@ -851,7 +782,6 @@ async fn test_inbox_invitation_follows_each_distinct_delivery() {
             max_uses: 1,
         }),
         72,
-        None,
     )
     .await;
 
@@ -1080,7 +1010,6 @@ async fn test_inbox_single_use_invite_code_concurrent_race() {
                 max_uses: 1,
             }),
             100 + round,
-            None,
         )
         .await;
 
@@ -1261,15 +1190,6 @@ async fn deliver_bob_version(
     );
 }
 
-fn shop_app_id() -> [u8; 16] {
-    pubky_dispatch_core::enc::app_id_decode(
-        app(&vectors("keys.json"), "shop")["app_id"]
-            .as_str()
-            .expect("id"),
-    )
-    .expect("app id")
-}
-
 #[tokio::test]
 async fn test_inbox_removed_app_and_closed_renewal() {
     let Some(replay) = replay().await else { return };
@@ -1277,7 +1197,7 @@ async fn test_inbox_removed_app_and_closed_renewal() {
     let version = apps_version(&replay).await;
     // bob renews the shop to another certificate and closes the old one's renewal: the
     // shop, still on the old one, is no longer current.
-    let shop = shop_app_id();
+    let shop = app_id_of("shop");
     let old = doc("shop certificate").doc_hash().expect("hash");
     deliver_bob_version(&replay, |body| {
         let listed = body
@@ -1326,7 +1246,6 @@ async fn test_inbox_removed_app_and_closed_renewal() {
             max_uses: 1,
         }),
         72,
-        None,
     )
     .await;
     let answer = from_shop(&replay, to_wallet(32, false), Some(version), Some(code)).await;
@@ -1413,7 +1332,7 @@ async fn test_inbox_retry_gets_the_original_answer() {
     assert_eq!(body(&first)["known_version"], 1);
     // bob's version 2 lists the shop as removed. The shop's retry still gets the original
     // answer, byte for byte, and so learns nothing of the version held now.
-    let shop = shop_app_id();
+    let shop = app_id_of("shop");
     deliver_bob_version(&replay, |body| {
         body.apps.retain(|listed| listed.app_id != shop);
         body.removed.push(pubky_dispatch_core::records::RemovedApp {
@@ -1475,7 +1394,6 @@ async fn test_inbox_deny_list_and_connect_policy_admit_no_append() {
             pubky: hex32(&bob()["public_hex"]),
         },
         63,
-        None,
     )
     .await;
     let answer = from_shop(&replay, to_wallet(32, false), Some(version), None).await;
@@ -1488,34 +1406,10 @@ async fn test_inbox_deny_list_and_connect_policy_admit_no_append() {
         return;
     };
     replay_chain_through_revoke(&replay).await;
-    let v3 = doc("alice identity.json");
-    let mut body: pubky_dispatch_core::records::IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("body");
-    body.version = 4;
-    body.policy.connect_requests.enabled = true;
-    let key = pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(
-        &alice(&vectors("keys.json"))["secret_hex"],
-    ));
-    let v4 = pubky_dispatch_core::records::IdentityDoc::sign(&key, body)
-        .expect("sign")
-        .signed()
-        .clone();
-    let delivery = pubky_dispatch_core::http::IdentityDelivery {
-        identity: v4,
-        prev: Some(v3.doc_hash().expect("hash")),
-    }
-    .to_json();
-    let path = format!("/v1/{}/identity", alice_id());
-    let answer = replay
-        .service
-        .handle(signer_request("PUT", &path, delivery, ms(&at())))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    deliver_next(&replay, &alice_version_3(), ms(&at()), |body| {
+        body.policy.connect_requests.enabled = true;
+    })
+    .await;
     deliver_bob(&replay).await;
     let version = apps_version(&replay).await;
     let answer = from_shop(&replay, to_wallet(33, false), Some(version), None).await;
@@ -1591,10 +1485,9 @@ async fn test_inbox_reply_limit_refuses_a_code_admitted_append() {
             reason: PeerReason::Kept,
         },
         73,
-        None,
     )
     .await;
-    wallet_op(&replay, OpKind::DenyPut { pubky: peer }, 74, None).await;
+    wallet_op(&replay, OpKind::DenyPut { pubky: peer }, 74).await;
     let blocked = from_shop(&replay, candidate.clone(), Some(version), Some(code)).await;
     assert_eq!(code_of(&blocked), (403, json!("not_admitted")));
     assert_eq!(
@@ -1605,7 +1498,7 @@ async fn test_inbox_reply_limit_refuses_a_code_admitted_append() {
         .await,
         0
     );
-    wallet_op(&replay, OpKind::DenyDelete { pubky: peer }, 75, None).await;
+    wallet_op(&replay, OpKind::DenyDelete { pubky: peer }, 75).await;
     let accepted = from_shop(&replay, candidate, Some(version), Some(code)).await;
     assert_eq!(accepted.status, 200);
     assert_eq!(
@@ -1692,45 +1585,9 @@ async fn test_inbox_entry_hidden_from_other_apps_and_counted_for_its_target() {
     with_bob(&replay).await;
     let version = apps_version(&replay).await;
     // The executor registers, so a second own app reads the feed.
-    let record: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "executor app record",
-        )["signed"]
-            .clone(),
-    )
-    .expect("record");
+    register_executor_record(&replay, 92, ms(&at())).await;
     let keys = vectors("keys.json");
     let executor = app(&keys, "executor");
-    let ops = sign_batch(
-        &ed25519_dalek::SigningKey::from_bytes(&hex32(&executor["signing_secret_hex"])),
-        &hex32(&alice(&keys)["public_hex"]),
-        Some(
-            pubky_dispatch_core::enc::app_id_decode(executor["app_id"].as_str().expect("id"))
-                .expect("app id"),
-        ),
-        1,
-        [92; 16],
-        vec![(Vec::new(), OpKind::AppPut { record })],
-    )
-    .expect("batch");
-    let ops_path = format!("/v1/{}/ops", alice_id());
-    let answer = replay
-        .service
-        .handle(app_request(
-            executor,
-            "POST",
-            &ops_path,
-            OpsRequest::new(&ops, None).to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
     let appended = from_shop(&replay, to_wallet(37, false), Some(version), None).await;
     assert_eq!(appended.status, 200);
     let head: u64 =
@@ -1929,34 +1786,13 @@ async fn test_inbox_a_dropped_retired_key_is_answered_as_retired() {
 /// Start the next generation in place, as after a provider loss at this service, which clears
 /// the account's registrations (Dispatch wire 7.4.2, spec 12.6).
 async fn recover_in_place(replay: &Replay) {
-    let key = pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(
-        &alice(&vectors("keys.json"))["secret_hex"],
-    ));
-    let v3 = doc("alice identity.json");
-    let held =
-        pubky_dispatch_core::records::IdentityDoc::verify(&v3, &key.public()).expect("version 3");
-    let mut next = held.body().clone();
-    next.version += 1;
-    next.generation += 1;
-    next.inbox.service_key = service_public(replay);
-    next.recovery_from = Some(held.generation());
-    let next = pubky_dispatch_core::records::IdentityDoc::sign(&key, next).expect("sign");
-    let delivery = pubky_dispatch_core::http::IdentityDelivery {
-        identity: next.signed().clone(),
-        prev: Some(held.hash()),
-    }
-    .to_json();
-    let path = format!("/v1/{}/identity", alice_id());
-    let answer = replay
-        .service
-        .handle(signer_request("PUT", &path, delivery, ms(&at())))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    let held = verified_alice_version_3();
+    deliver_next(replay, held.signed(), ms(&at()), |next| {
+        next.generation += 1;
+        next.inbox.service_key = service_public(replay);
+        next.recovery_from = Some(held.generation());
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1984,45 +1820,24 @@ async fn test_inbox_a_kid_a_recovery_in_place_cleared_is_unknown() {
         pubky_dispatch_core::records::ReceiveKeyBody::new(&cert, &key),
     )
     .expect("record");
-    let ops = sign_batch(
-        &app_keys,
-        &identity,
-        Some(cert.app_id()),
+    assert_eq!(cert.app_id(), app_id_of("wallet"));
+    let answer = app_batch_in(
+        &replay,
+        "wallet",
+        62,
         2,
-        [62; 16],
         vec![
-            (
-                Vec::new(),
-                OpKind::AppPut {
-                    record: doc("wallet app record"),
-                },
-            ),
-            (
-                Vec::new(),
-                OpKind::ReceiveKeyPut {
-                    record: record.signed().clone(),
-                },
-            ),
+            OpKind::AppPut {
+                record: doc("wallet app record"),
+            },
+            OpKind::ReceiveKeyPut {
+                record: record.signed().clone(),
+            },
         ],
+        ms(&at()),
     )
-    .expect("batch");
-    let path = format!("/v1/{}/ops", alice_id());
-    let answer = replay
-        .service
-        .handle(app_request(
-            wallet,
-            "POST",
-            &path,
-            OpsRequest::new(&ops, None).to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    .await;
+    assert_ok(&answer);
     // An envelope wrapped to the wallet's key from before the recovery.
     let version = apps_version(&replay).await;
     let path = format!("/v1/{}/inbox?apps_version={version}", alice_id());

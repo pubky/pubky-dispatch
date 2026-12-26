@@ -8,13 +8,12 @@ use serde_json::json;
 
 use super::enrollment::{enroll, status};
 use super::join::app_status;
-use super::messaging::joined_as;
+use super::messaging::{joined_as, joined_with_records};
 use super::records::shown;
 use super::removal::follow;
 use super::{ORIGIN, STEP_MS};
 use crate::parties::{
     Asking, NOTES, NOTES_JOURNAL, notes_collection, notes_protocol_with_both_collections,
-    notes_protocol_with_records,
 };
 use crate::{FlowResult, World};
 
@@ -78,19 +77,9 @@ pub async fn third_epoch(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let join = async |signer: &mut Signer, name: &str| {
-        joined_as(
-            world,
-            &alice,
-            signer,
-            Asking::new(world.app_keys(&alice, name)?)?,
-            notes_protocol_with_records(),
-        )
-        .await
-    };
-    let (mut wallet, _) = join(&mut signer, "wallet").await?;
-    let (phone, _) = join(&mut signer, "phone").await?;
-    let (tablet, _) = join(&mut signer, "tablet").await?;
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
+    let (phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
+    let (tablet, _) = joined_with_records(world, &alice, &mut signer, "tablet").await?;
     follow(world, &mut wallet, "the wallet at the first epoch").await?;
 
     write(world, &mut wallet, "first").await?;
@@ -100,7 +89,7 @@ pub async fn third_epoch(world: &World) -> FlowResult {
     write(world, &mut wallet, "third").await?;
 
     // An app that joins at the third epoch.
-    let (mut desk, _) = join(&mut signer, "desk").await?;
+    let (mut desk, _) = joined_with_records(world, &alice, &mut signer, "desk").await?;
     let listed = desk.records_of(&notes_collection().name).await?;
     world.outcome(
         "the desk joined at the third epoch and listed the collection",
@@ -162,21 +151,11 @@ pub async fn epochs_three_readers(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let join = async |signer: &mut Signer, name: &str| {
-        joined_as(
-            world,
-            &alice,
-            signer,
-            Asking::new(world.app_keys(&alice, name)?)?,
-            notes_protocol_with_records(),
-        )
-        .await
-    };
-    let (mut wallet, _) = join(&mut signer, "wallet").await?;
-    let (mut phone, _) = join(&mut signer, "phone").await?;
-    let (mut tablet, _) = join(&mut signer, "tablet").await?;
-    let (desk, _) = join(&mut signer, "desk").await?;
-    let (pad, _) = join(&mut signer, "pad").await?;
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
+    let (mut phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
+    let (mut tablet, _) = joined_with_records(world, &alice, &mut signer, "tablet").await?;
+    let (desk, _) = joined_with_records(world, &alice, &mut signer, "desk").await?;
+    let (pad, _) = joined_with_records(world, &alice, &mut signer, "pad").await?;
     follow(world, &mut wallet, "the wallet at the first epoch").await?;
 
     write(world, &mut wallet, "first").await?;

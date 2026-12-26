@@ -210,6 +210,16 @@ fn set_of(tasks: &Arc<TestProtocol>, chat: &Arc<TestProtocol>) -> Result<Protoco
     .map_err(|error| error.to_string())
 }
 
+async fn joined_tasks_and_chat(
+    world: &World,
+    identity: &TestIdentity,
+    signer: &mut Signer,
+    name: &str,
+) -> Result<App, Box<dyn std::error::Error>> {
+    let (tasks, chat) = both();
+    joined_with_both(world, identity, signer, name, set_of(&tasks, &chat)?).await
+}
+
 /// `identity`'s app `name`, approved by `signer` for the scopes of `tasks` and `chat` and
 /// joined with both.
 async fn joined_with_both(
@@ -278,15 +288,7 @@ pub async fn two_protocols(world: &World) -> FlowResult {
         set_of(&tasks, &chat)?,
     )
     .await?;
-    let (shop_tasks, shop_chat) = both();
-    let mut shop = joined_with_both(
-        world,
-        &bob,
-        &mut bob_signer,
-        "shop",
-        set_of(&shop_tasks, &shop_chat)?,
-    )
-    .await?;
+    let mut shop = joined_tasks_and_chat(world, &bob, &mut bob_signer, "shop").await?;
     let record = pubky_dispatch_core::records::AppRecord::verify(wallet.record(), &alice.public())?;
     world.outcome("the wallet's record accepts", &json!(record.body().accepts));
 
@@ -459,24 +461,14 @@ async fn ordered_deny(world: &World, wait: WaitFor) -> FlowResult {
         protocols,
     ))
     .await?;
-    let (manager_tasks, manager_chat) = both();
-    let mut manager = Box::pin(joined_with_both(
+    let mut manager = Box::pin(joined_tasks_and_chat(
         world,
         &alice,
         &mut alice_signer,
         "manager",
-        set_of(&manager_tasks, &manager_chat)?,
     ))
     .await?;
-    let (shop_tasks, shop_chat) = both();
-    let mut shop = Box::pin(joined_with_both(
-        world,
-        &bob,
-        &mut bob_signer,
-        "shop",
-        set_of(&shop_tasks, &shop_chat)?,
-    ))
-    .await?;
+    let mut shop = Box::pin(joined_tasks_and_chat(world, &bob, &mut bob_signer, "shop")).await?;
     wallet.keep_peer(&bob.public()).await?;
     // With a fresh copy of bob's document his messages are judged in the feed's order, those
     // before the block without it.
@@ -677,15 +669,8 @@ mod tests {
         )?;
         let mut wallet =
             Box::pin(joined_with_both(world, &alice, &mut signer, "wallet", set)).await?;
-        let (tasks, chat) = both();
-        let mut manager = Box::pin(joined_with_both(
-            world,
-            &alice,
-            &mut signer,
-            "manager",
-            set_of(&tasks, &chat)?,
-        ))
-        .await?;
+        let mut manager =
+            Box::pin(joined_tasks_and_chat(world, &alice, &mut signer, "manager")).await?;
         manager.deny(&[83; 32]).await?;
         wallet.receive(None).await?;
         for protocol in protocols {
@@ -757,24 +742,15 @@ mod tests {
             asking.join_request(alice.public(), &approved)?,
         ))
         .await?;
-        let (manager_tasks, manager_chat) = both();
-        let mut manager = Box::pin(joined_with_both(
+        let mut manager = Box::pin(joined_tasks_and_chat(
             world,
             &alice,
             &mut alice_signer,
             "manager",
-            set_of(&manager_tasks, &manager_chat)?,
         ))
         .await?;
-        let (shop_tasks, shop_chat) = both();
-        let mut shop = Box::pin(joined_with_both(
-            world,
-            &bob,
-            &mut bob_signer,
-            "shop",
-            set_of(&shop_tasks, &shop_chat)?,
-        ))
-        .await?;
+        let mut shop =
+            Box::pin(joined_tasks_and_chat(world, &bob, &mut bob_signer, "shop")).await?;
         wallet.keep_peer(&bob.public()).await?;
         wallet.receive_and_look_up(None).await?;
         wallet.allow_list().await?;
@@ -952,15 +928,8 @@ mod tests {
             protocols.clone(),
         ))
         .await?;
-        let (shop_tasks, shop_chat) = both();
-        let mut shop = Box::pin(joined_with_both(
-            world,
-            &bob,
-            &mut bob_signer,
-            "shop",
-            set_of(&shop_tasks, &shop_chat)?,
-        ))
-        .await?;
+        let mut shop =
+            Box::pin(joined_tasks_and_chat(world, &bob, &mut bob_signer, "shop")).await?;
         wallet.keep_peer(&bob.public()).await?;
         let mut ids = Vec::new();
         for owner in [TASKS, CHAT] {

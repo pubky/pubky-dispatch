@@ -27,13 +27,6 @@ use support::*;
 const AT: &str = "2026-01-01T00:01:00.000Z";
 const DAY_MS: u64 = 24 * 60 * 60 * 1000;
 
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
 fn alice_key() -> [u8; 32] {
     pubky_key(&alice_id()).expect("key")
 }

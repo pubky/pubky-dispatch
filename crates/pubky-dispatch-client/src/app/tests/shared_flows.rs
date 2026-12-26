@@ -26,7 +26,7 @@ use crate::app::{
     OutgoingMessage, RecordContent, RecordRead, RecordTarget, Refusal, UNDELIVERABLE_QUICK_MS,
     UNDELIVERABLE_RETRY_MS, UndeliverableReason, Unopened, WriteBase, claim_conflict,
 };
-use crate::error::TransportError;
+use crate::error::{StoreError, TransportError};
 use crate::store::StoreHandle;
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::DISPATCH_ORIGIN as ORIGIN;
@@ -1154,6 +1154,41 @@ async fn test_send_to_an_identity_not_hosted_is_queued_then_told_after_30_days()
             )),
             "{events:?}"
         );
+    }
+}
+
+/// The own Dispatch saying it doesn't host the identity ends no message to the own apps: nobody
+/// reads the own `identity.json` for that message to confirm it, and the app follows its own
+/// service by itself.
+#[tokio::test]
+async fn test_send_to_the_own_apps_not_hosted_stays_queued() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let _shop = s.join("shop").await;
+    app.refresh_own_apps().await.unwrap();
+    let notice = OutgoingMessage::new(s.w.alice.public(), "sample.notice", Map::new());
+    let msg_id = app.queue(notice).await.unwrap();
+    for _ in 0..=crate::app::UNDELIVERABLE_TRIES {
+        s.w.dispatch.fail_next(Fault::Error {
+            path: "directory".into(),
+            code: ErrorCode::NotFound,
+            current: pubky_dispatch_core::http::not_hosted_current(),
+        });
+        let _ = app.flush_message(&msg_id).await.unwrap();
+        let delivery = app.delivery(&msg_id).await.unwrap();
+        assert!(
+            matches!(
+                delivery,
+                Some(Delivery::Queued {
+                    undeliverable_since_ms: None,
+                    undeliverable_reason: None,
+                    ..
+                })
+            ),
+            "{delivery:?}"
+        );
+        s.w.clock
+            .advance_ms(crate::app::UNDELIVERABLE_TRY_SPACING_MS);
     }
 }
 
@@ -5836,6 +5871,18 @@ fn renewed_cert(s: &Setup, name: &str, scopes: &[&str]) -> AppCert {
     renewed
 }
 
+/// [`renewed_cert`], whose key bundle the Dispatch doesn't have.
+fn renewed_cert_alone(s: &Setup, name: &str, scopes: &[&str]) -> AppCert {
+    let renewed = renewal_of(s, name, scopes);
+    s.w.dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: renewed.app_id(),
+            cert: renewed.signed().clone(),
+        })
+        .unwrap();
+    renewed
+}
+
 /// The `identity.json` change that lists `renewed` in place of `earlier`, with `earlier` in
 /// `renewed` and `until` as given (Dispatch wire 3.3, 3.8 step 2 and "Reductions").
 pub(super) fn list_renewal(
@@ -6619,13 +6666,100 @@ async fn test_records_renewal_adding_a_sub_scope_lists_its_records() {
     let earlier = wallet.cert().clone();
     let renewed = renewed_cert(&s, "wallet", &["sample-a:kiosk", "sample-a:till"]);
     s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
+    // The key bundle came before the document listing the renewal and was skipped. The
+    // cursor move that is due waits, so it is still there for the next read.
+    let me = wallet.app_id();
     wallet.receive(None).await.unwrap();
     assert_eq!(wallet.cert().hash(), renewed.hash());
-    store_parts_for(&s, &renewed);
+    assert_eq!(s.w.dispatch.bundles_of(&me), vec![(1, 1)]);
     wallet.receive(None).await.unwrap();
-    wallet.receive(None).await.unwrap();
+    assert!(s.w.dispatch.app(&me).full_requested.is_none());
+    assert_eq!(s.w.dispatch.bundles_of(&me), vec![], "read and passed");
     let held = wallet.shared_record(&key).await.unwrap().unwrap();
     assert_eq!(ids(held.content.value()), vec!["a"]);
+}
+
+/// After a renewal taken whose key bundle isn't read yet, no write and no cursor move alone
+/// passes that bundle, also when the fetch of it fails: the service would drop it (Dispatch
+/// wire 6.2 `cursor.set`).
+#[tokio::test]
+async fn test_app_cursor_waits_for_the_key_bundle_of_a_renewal_taken() {
+    let s = Setup::new();
+    let family =
+        Collection::with_sub_scopes("sample.items", Policy::new("sample-a", &["sample-a"]));
+    *s.protocol.collections.lock().unwrap() = Some(vec![family.clone()]);
+    let mut wallet = join_scoped(&s, "wallet", &["sample-a:kiosk"]).await;
+    let me = wallet.app_id();
+    wallet.receive(None).await.unwrap();
+    s.w.clock.advance_ms(HOUR);
+    let earlier = wallet.cert().clone();
+    let renewed = renewed_cert(&s, "wallet", &["sample-a:kiosk", "sample-a:till"]);
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.cert().hash(), renewed.hash());
+    s.w.dispatch.fail_next(Fault::Unreachable {
+        path: "/keys".into(),
+        after: 0,
+    });
+    assert!(wallet.receive(None).await.is_err());
+
+    let held = wallet.state.cursor;
+    assert!(held.deferred_since_ms.is_some() && held.seq > held.at_service);
+    let target = RecordTarget::new(family.sub_scope("kiosk").unwrap(), b"k1");
+    wallet
+        .put_record(&target, &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    assert_eq!(s.w.dispatch.bundles_of(&me), vec![(1, 1)], "a write");
+    wallet.flush_cursor().await.unwrap();
+    assert_eq!(s.w.dispatch.bundles_of(&me), vec![(1, 1)], "the move alone");
+
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.scope_key(1, "sample-a:till").is_some());
+    assert!(s.w.dispatch.app(&me).full_requested.is_none());
+    assert_eq!(s.w.dispatch.bundles_of(&me), vec![], "read and passed");
+}
+
+/// The signer takes a scope away, which leaves a certificate the app refuses, and gives it
+/// back: the app takes the key bundle stored with the second renewal, though it asked for a
+/// full one before it could, and needs nothing further from the signer (Dispatch spec 3.2,
+/// wire 3.5 "Reading").
+#[tokio::test]
+async fn test_app_scopes_given_back_after_a_refused_renewal_bring_their_keys() {
+    let s = Setup::new();
+    let mut wallet = join_scoped(&s, "wallet", &["sample-a"]).await;
+    let earlier = wallet.cert().clone();
+    wallet.receive(None).await.unwrap();
+    s.w.clock.advance_ms(1_000);
+    // No registered protocol owns `news`.
+    let refused = renewed_cert(&s, "wallet", &["news"]);
+    s.w.next_doc(|body| {
+        body.data_epoch = 2;
+        list_renewal(body, &earlier, &refused, None);
+    });
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+    }
+    assert_eq!(wallet.cert().hash(), earlier.hash());
+    assert!(wallet.state.bundle.full_requested_ms.is_some());
+
+    s.w.clock.advance_ms(1_000);
+    let back = renewed_cert(&s, "wallet", &["sample-a"]);
+    s.w.next_doc(|body| list_renewal(body, &earlier, &back, None));
+    let report = wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.cert().hash(), back.hash());
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::FullBundleRequested)),
+        "{:?}",
+        report.events
+    );
+    assert_eq!(wallet.keys_through(), 1);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.keys_through(), 2);
+    assert!(wallet.scope_key(2, "sample-a").is_some());
 }
 
 /// A renewal that adds no read scope of a collection owes no listing.
@@ -7555,6 +7689,53 @@ async fn test_claims_and_records_hand_over_their_evidence() {
     let evidence = app.shared_evidence().await.unwrap();
     assert_eq!(evidence.ops.len(), 1);
     assert!(evidence.proofs.is_empty());
+}
+
+/// The evidence of one record or claim is what the whole collection holds of it, and none of
+/// another's.
+#[tokio::test]
+async fn test_shared_evidence_of_one_record_or_claim_is_read_by_its_key() {
+    let s = Setup::new();
+    let (mut app, deadline) = settled(&s).await;
+    let other = [8; 32];
+    app.write_claim(
+        ClaimOp::attempt(other, 0, [9; 16], 3600, Some(deadline)),
+        vec![],
+        ObligationDeadline::At(deadline),
+    )
+    .await
+    .unwrap();
+    for name in ["n1", "n2"] {
+        app.put_record(&s.target(name), &value(&[name]), vec![])
+            .await
+            .unwrap();
+    }
+    let all = app.shared_evidence().await.unwrap().ops;
+    let mut by_key = Vec::new();
+    for name in ["n1", "n2"] {
+        let key = app.record_key(&s.target(name)).unwrap();
+        let op = app.kept_record_op(&key).await.unwrap().unwrap();
+        let body = SignedOp::peek(&op.op).unwrap();
+        assert!(matches!(&body.body().kind, OpKind::RecordPut(put) if put.key == key));
+        by_key.push(op);
+    }
+    let settled = app.kept_claim_ops(&CLAIM).await.unwrap();
+    let open = app.kept_claim_ops(&other).await.unwrap();
+    assert_eq!((settled.len(), open.len()), (2, 1));
+    for (claim, ops) in [(CLAIM, &settled), (other, &open)] {
+        assert!(ops.iter().all(|op| {
+            let body = SignedOp::peek(&op.op).unwrap();
+            matches!(&body.body().kind, OpKind::Claim(c) if c.claim_key == claim)
+        }));
+    }
+    by_key.extend(settled);
+    by_key.extend(open);
+    assert_eq!(by_key.len(), all.len());
+    assert!(by_key.iter().all(|op| all.contains(op)));
+    // Nothing for a record or claim the app holds nothing of.
+    let none = app.record_key(&s.target("n3")).unwrap();
+    assert!(app.kept_record_op(&none).await.unwrap().is_none());
+    assert!(app.kept_claim_ops(&[7; 32]).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -10246,7 +10427,7 @@ async fn test_records_listing_named_generations_waits_for_the_new_child_or_paren
         assert!(reader.shared_record(&key).await.unwrap().is_none());
         s.w.clock.advance_ms(HOUR);
         let earlier = reader.cert().clone();
-        let renewed = renewed_cert(&s, "wallet", &[grant]);
+        let renewed = renewed_cert_alone(&s, "wallet", &[grant]);
         s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
         reader.receive(None).await.unwrap();
         assert_eq!(reader.cert().hash(), renewed.hash());
@@ -10309,6 +10490,51 @@ async fn test_records_retained_child_key_reads_the_same_collection_after_a_paren
     );
     assert!(s.w.dispatch.lock().shared.listings > before);
     assert!(!reader.listing_owed().await.unwrap());
+}
+
+#[tokio::test]
+async fn test_records_listing_switching_fixed_policies_covers_the_new_member() {
+    let budget = u64::from(crate::app::LISTING_PAGES_PER_READ);
+    let family =
+        Collection::with_sub_scopes("sample.items", Policy::new("sample-a", &["sample-a"]));
+    let alpha = family.sub_scope("alpha").unwrap();
+    let beta = family.sub_scope("beta").unwrap();
+    for switch in [false, true] {
+        let s = Setup::new();
+        *s.protocol.collections.lock().unwrap() = Some(vec![alpha.clone(), beta.clone()]);
+        let mut reader = s.join("wallet").await;
+        let mut writer = s.join("phone").await;
+        for n in 0..budget + 2 {
+            let target = RecordTarget::new(beta.clone(), format!("item-{n}").as_bytes());
+            writer
+                .put_record(&target, &value(&["issued"]), vec![])
+                .await
+                .unwrap();
+        }
+        s.w.dispatch.lock().max_page_bytes = 1;
+        let first = reader
+            .list_collection(if switch { &alpha } else { &beta })
+            .await
+            .unwrap();
+        assert!(first.more);
+        assert_eq!(first.records, budget);
+        let held = reader.records_of(&family.name).await.unwrap();
+        assert_eq!(held.len() as u64, if switch { 0 } else { budget });
+
+        // Only a pass that already admitted beta may resume after the first pages.
+        let mut page = reader.list_collection(&beta).await.unwrap();
+        if page.more {
+            page = reader.list_collection(&beta).await.unwrap();
+        }
+        assert!(!page.more);
+        let found = reader.records_of(&family.name).await.unwrap();
+        assert_eq!(found.len() as u64, budget + 2, "policy changed: {switch}");
+        assert!(
+            found
+                .iter()
+                .all(|r| r.policy == beta.policy && r.content.value().is_some())
+        );
+    }
 }
 
 #[tokio::test]
@@ -10743,12 +10969,11 @@ async fn test_records_listing_after_a_widening_waits_for_the_keys() {
     wallet.receive(None).await.unwrap();
     s.w.clock.advance_ms(HOUR);
     let earlier = wallet.cert().clone();
-    let renewed = renewed_cert(&s, "wallet", &["sample-a", "sample-c"]);
+    let renewed = renewed_cert_alone(&s, "wallet", &["sample-a", "sample-c"]);
     s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
     wallet.receive(None).await.unwrap();
     assert_eq!(wallet.cert().hash(), renewed.hash());
-    // The renewal's part came before the document listing it and was skipped: the key of
-    // sample-a is missing, so the listing waits.
+    // The key of sample-a is missing, so the listing waits.
     let listings = s.w.dispatch.lock().shared.listings;
     wallet.receive(None).await.unwrap();
     assert_eq!(
@@ -12078,6 +12303,173 @@ async fn test_records_missed_item_listing_failure_consumes_nothing_after_it() {
     let listed = last_request(&s, |l| l.contains("records?collection")).unwrap();
     let read_on = last_request(&s, |l| l.contains("/feed?")).unwrap();
     assert!(listed < read_on, "{:?}", s.log());
+}
+
+/// Dispatch spec 6.4: a write that can't tell from the store whether an earlier one may go
+/// goes nowhere itself. Whichever read of a provider loss's record fails, the last of a block
+/// and an unblock stands once the call is made again.
+#[tokio::test]
+async fn test_write_whose_kept_batch_meets_a_store_failure_never_overtakes_it() {
+    let peer = [22; 32];
+    for blocks_last in [false, true] {
+        for after in 0.. {
+            let s = Setup::new();
+            let (mut app, store) = join_with_faults(&s).await;
+            if blocks_last {
+                app.deny(&peer).await.unwrap();
+            }
+            let change = async |app: &mut App, blocks: bool| {
+                if blocks {
+                    app.deny(&peer).await
+                } else {
+                    app.undeny(&peer).await
+                }
+            };
+            // The first change isn't answered, and was never applied: it is kept.
+            s.w.dispatch.fail_next(Fault::Unanswered {
+                path: "ops".into(),
+                after: 0,
+            });
+            let first = change(&mut app, !blocks_last).await.unwrap_err();
+            assert!(first.kept_batch().is_some(), "{first:?}");
+
+            store.fail_get(crate::app::recovery::keys::LOSS.as_bytes(), after);
+            let answer = change(&mut app, blocks_last).await;
+            let was_never_met = store.withdraw_failing_get();
+            if let Err(error) = answer {
+                let unavailable = AppError::Store(StoreError::Unavailable);
+                assert_eq!(error.unkept(), &unavailable, "read {after}");
+                change(&mut app, blocks_last).await.unwrap();
+            }
+            read_on(&mut app).await;
+            assert!(app.kept_batches().await.unwrap().is_empty());
+            let is_denied = app.allow_list().await.unwrap().deny.contains(&peer);
+            assert_eq!(is_denied, blocks_last, "read {after}");
+            if was_never_met {
+                assert!(after > 1, "the checks before both batches were failed");
+                break;
+            }
+        }
+    }
+}
+
+/// An app on a store that can fail, joined and read to the end of its feed.
+async fn join_with_faults(s: &Setup) -> (App, Arc<FaultStore>) {
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    let request = s.approve(&app_keys("wallet"), &ALL_PERMISSIONS);
+    let mut app = App::join(
+        s.env_on(store.clone()),
+        s.protocol.clone(),
+        World::config(),
+        request,
+    )
+    .await
+    .unwrap();
+    app.receive_known(None).await.unwrap();
+    (app, store)
+}
+
+/// Fail the save of a protocol's position in a read, then the read of it in the next call.
+async fn fail_a_save_and_its_reload(app: &mut App, store: &FaultStore) {
+    use crate::app::order::TOLD_PREFIX;
+    let unavailable = AppError::Store(StoreError::Unavailable);
+    store.fail_put_once(TOLD_PREFIX.as_bytes());
+    assert_eq!(app.receive(None).await.unwrap_err(), unavailable);
+    store.fail_scan(TOLD_PREFIX.as_bytes(), 0);
+    assert_eq!(app.receive(None).await.unwrap_err(), unavailable);
+}
+
+/// Dispatch spec 8.3: after a failed save, a protocol's position is the one the store holds,
+/// also when the first try to load it fails.
+#[tokio::test]
+async fn test_receive_position_after_a_failed_save_and_reload_is_the_stored_one() {
+    let s = Setup::new();
+    let (mut app, store) = join_with_faults(&s).await;
+    let stored = app.told("sample");
+    let seq =
+        s.w.dispatch
+            .push_unreadable(s.w.bob.public(), s.w.clock.now_ms());
+    assert!(seq > stored.1);
+    fail_a_save_and_its_reload(&mut app, &store).await;
+    // A call that reads no feed loads it.
+    app.pending_duty_events().await.unwrap();
+    assert_eq!(app.told("sample"), stored);
+    app.receive(None).await.unwrap();
+    assert_eq!(app.told("sample").1, seq);
+}
+
+/// Dispatch spec 8.2, 8.3: a failed save followed by a failed reload hands a message to the
+/// protocol once, and makes the listing a `missed` item owes before the message behind it.
+#[tokio::test]
+async fn test_receive_failed_save_and_reload_lose_no_message_and_no_listing() {
+    for missed in [None, Some(true), Some(false)] {
+        let s = Setup::new();
+        let (mut app, store) = join_with_faults(&s).await;
+        let shop = s.peer.apps()[0].cert.app_id();
+        let note = || {
+            let body = json!({ "text": "hello" });
+            s.peer
+                .send_to(&s.w.dispatch, shop, "sample.note", body, &[app.app_id()])
+                .unwrap()
+        };
+        let before = note().1;
+        match missed {
+            Some(true) => _ = s.w.dispatch.push_missed(3, START, START + 1),
+            Some(false) => _ = s.w.dispatch.push_missed_unparsable(3),
+            None => {}
+        }
+        let (seq, behind) = note();
+        let from = s.log().len();
+        fail_a_save_and_its_reload(&mut app, &store).await;
+        while app.receive_known(None).await.unwrap().more {}
+        assert!(app.cursor().seq >= seq);
+        for note in [&before, &behind] {
+            assert_eq!(handed(&s, &note.msg_id), 1, "{missed:?}");
+        }
+        let log = &s.log()[from..];
+        let listed = log.iter().any(|l| l.contains("records?collection"));
+        assert_eq!(listed, missed.is_some(), "{missed:?}");
+        assert!(!app.listing_owed().await.unwrap());
+    }
+}
+
+/// Dispatch spec 8.3: a delete held for its replacement keeps the cursor before it, and reads
+/// go on from the position the protocol was told through. After a failed save and a failed
+/// reload that is the stored one, so an entry behind the delete is taken by the next read, not
+/// only once the hold ends.
+#[tokio::test]
+async fn test_receive_behind_a_held_delete_goes_on_after_a_failed_save_and_reload() {
+    let (s, writer, reader, _) = Box::pin(scoped_deletion_backup(true)).await;
+    let id = reader.app_id();
+    drop(reader);
+    let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    let mut app = App::load(
+        s.env_on(store.clone()),
+        s.protocol.clone(),
+        World::config(),
+        id,
+    )
+    .await
+    .unwrap();
+    app.receive_known(None).await.unwrap();
+    assert_eq!(app.state.put_backs.len(), 1);
+    // From another own app: nothing of the entry is saved before its page is.
+    let (seq, _) =
+        s.w.dispatch
+            .send(
+                &s.w.alice,
+                &app_keys("creator"),
+                writer.cert(),
+                "sample.notice",
+                json!({ "text": "hi" }),
+                &[id],
+            )
+            .unwrap();
+    fail_a_save_and_its_reload(&mut app, &store).await;
+    assert!(!app.state.seen.contains(&seq));
+    app.receive_known(None).await.unwrap();
+    assert_eq!(app.state.put_backs.len(), 1);
+    assert!(app.state.seen.contains(&seq));
 }
 
 /// A Dispatch that shows one `missed` item after another can't make a read list again and
@@ -17204,6 +17596,29 @@ async fn test_records_write_served_with_an_earlier_cert_names_no_app() {
 /// the directory for the renewed certificate, which counts, and takes the write. With
 /// `fail_first`, that directory read fails to connect first.
 async fn earlier_cert_view_read_with_the_directory(fail_first: bool) -> (Setup, App, [u8; 32]) {
+    let (s, mut phone, target, key) = earlier_cert_view().await;
+    if fail_first {
+        s.w.dispatch.fail_next(Fault::Unreachable {
+            path: "/directory".into(),
+            after: 0,
+        });
+        phone.read_record(&target).await.unwrap();
+        assert!(phone.shared_record(&key).await.unwrap().is_none());
+        s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
+    }
+    phone.read_record(&target).await.unwrap();
+    (s, phone, key)
+}
+
+/// [`earlier_cert_view`] for the tests beside this module.
+pub(super) async fn phone_with_an_earlier_cert_view()
+-> (World, Arc<Router>, App, RecordTarget, [u8; 32]) {
+    let (s, phone, target, key) = earlier_cert_view().await;
+    (s.w, s.router, phone, target, key)
+}
+
+/// What [`earlier_cert_view_read_with_the_directory`] reads, not read yet.
+async fn earlier_cert_view() -> (Setup, App, RecordTarget, [u8; 32]) {
     let s = Setup::new();
     let mut phone = s.join("phone").await;
     let (mut wallet, _, _, earlier) = own_write_under_a_closed_renewal(&s).await;
@@ -17218,17 +17633,7 @@ async fn earlier_cert_view_read_with_the_directory(fail_first: bool) -> (Setup, 
         .unwrap()
         .cert = Some(earlier.signed().clone());
     phone.refresh_identity().await.unwrap();
-    if fail_first {
-        s.w.dispatch.fail_next(Fault::Unreachable {
-            path: "/directory".into(),
-            after: 0,
-        });
-        phone.read_record(&target).await.unwrap();
-        assert!(phone.shared_record(&key).await.unwrap().is_none());
-        s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
-    }
-    phone.read_record(&target).await.unwrap();
-    (s, phone, key)
+    (s, phone, target, key)
 }
 
 /// A healthy directory: the phone takes the wallet's write at its first read.

@@ -6,11 +6,9 @@ use serde_json::{Value, json};
 
 use super::enrollment::enroll;
 use super::join::{app_status, events};
-use super::messaging::joined_as;
+use super::messaging::{joined_as, joined_with_records};
 use super::{ORIGIN, STEP_MS};
-use crate::parties::{
-    Asking, NOTES_LISTS, notes_collection, notes_protocol, notes_protocol_with_records,
-};
+use crate::parties::{Asking, NOTES_LISTS, notes_collection, notes_protocol};
 use crate::{FlowResult, World};
 
 /// The wallet and the phone hold the collection's read scope; the pad doesn't. The wallet
@@ -32,25 +30,8 @@ pub async fn records(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let with_records = |name: &str| -> Result<Asking, crate::HarnessError> {
-        Asking::new(world.app_keys(&alice, name)?)
-    };
-    let (mut wallet, _) = joined_as(
-        world,
-        &alice,
-        &mut signer,
-        with_records("wallet")?,
-        notes_protocol_with_records(),
-    )
-    .await?;
-    let (mut phone, _) = joined_as(
-        world,
-        &alice,
-        &mut signer,
-        with_records("phone")?,
-        notes_protocol_with_records(),
-    )
-    .await?;
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
+    let (mut phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
     let asking = Asking::for_scope(world.app_keys(&alice, "pad")?, NOTES_LISTS)?;
     let (mut pad, _) = joined_as(world, &alice, &mut signer, asking, notes_protocol()).await?;
     for (app, name) in [(&mut wallet, "the wallet"), (&mut phone, "the phone")] {
@@ -120,14 +101,7 @@ pub async fn records(world: &World) -> FlowResult {
 
     // An app that joins now lists the collection: the record that stays, and what the
     // Dispatch shows of the deleted one.
-    let (mut tablet, _) = joined_as(
-        world,
-        &alice,
-        &mut signer,
-        with_records("tablet")?,
-        notes_protocol_with_records(),
-    )
-    .await?;
+    let (mut tablet, _) = joined_with_records(world, &alice, &mut signer, "tablet").await?;
     let deleted = tablet.shared_record(&key).await?;
     let kept = tablet
         .shared_record(&tablet.record_key(&kept_target)?)
@@ -183,6 +157,7 @@ pub(crate) async fn look(world: &World, app: &mut App, name: &str) -> FlowResult
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parties::notes_protocol_with_records;
     use crate::{Backend, run_here};
     use pubky_dispatch_core::ops::SignedOp;
 
@@ -265,14 +240,7 @@ mod tests {
         world.add_dispatch(ORIGIN, &[&alice]).await?;
         let mut signer = Box::pin(enroll(world, &alice, ORIGIN)).await?;
         let asking = |name| Asking::new(world.app_keys(&alice, name)?);
-        let (mut writer, _) = Box::pin(joined_as(
-            world,
-            &alice,
-            &mut signer,
-            asking("wallet")?,
-            notes_protocol_with_records(),
-        ))
-        .await?;
+        let (mut writer, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
         let spec = notes_protocol_with_records().spec().clone();
         let protocol = pubky_dispatch_client::testing::TestProtocol::new(spec);
         let protocol = std::sync::Arc::new(if publish {
@@ -455,14 +423,7 @@ mod tests {
         let spec = notes_protocol_with_records().spec().clone();
         let reader_protocol =
             Arc::new(pubky_dispatch_client::testing::TestProtocol::new(spec).waiting_for_records());
-        let (writer, _) = Box::pin(joined_as(
-            world,
-            &alice,
-            &mut signer,
-            asking("wallet")?,
-            notes_protocol_with_records(),
-        ))
-        .await?;
+        let (writer, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
         let (witnessed, _) = Box::pin(joined_as(
             world,
             &alice,

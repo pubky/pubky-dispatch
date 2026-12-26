@@ -369,7 +369,7 @@ impl PeerWork {
 pub(super) struct PeerRequests {
     /// How many reads were asked for. An entry is met at this count, so a read asked for since
     /// has a higher number, whatever the clock shows at either.
-    reads: u64,
+    pub(super) reads: u64,
     /// The count at which this app value first met each entry held on the feed, by `seq`.
     met: BTreeMap<u64, u64>,
     /// The last request of each kind made of each counterparty.
@@ -1323,7 +1323,7 @@ impl App {
         let Some(sender) = sender.filter(|sender| sender.due == Due::Now) else {
             return Ok(None);
         };
-        if !self.has_equivocated(pubky).await? {
+        if !self.stays_unchecked(pubky).await? {
             let fresh = self.fresh_sender_doc(pubky).await?;
             let fresh = fresh.map(|doc| doc.version());
             let helped = fresh.is_some_and(|version| requests.helps(pubky, sender, version));
@@ -1331,7 +1331,7 @@ impl App {
                 let kind = StepKind::Sender(self.ask_identity(pubky));
                 return Ok(Some(StepAsk { kind }));
             }
-            self.sender_read(pubky, fresh);
+            self.sender_read(pubky, fresh, false);
         }
         if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
             sender.due = Due::No;
@@ -1366,6 +1366,12 @@ impl App {
         Ok(())
     }
 
+    /// Whether no look-up is due for the entries of `pubky`: it was seen equivocating, and was
+    /// looked up as lately as any copy is used without another read (Dispatch spec 11).
+    async fn stays_unchecked(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
+        Ok(self.has_equivocated(pubky).await? && !self.read_is_due(pubky).await?)
+    }
+
     /// Note that an entry waits for `pubky`'s document (Dispatch spec 8.2): one with no fresh
     /// copy is asked for at once, and one whose fresh copy doesn't list the entry's certificate
     /// (`unlisted`, that copy's version) at most once per [`SENDER_REREAD_MS`].
@@ -1374,7 +1380,7 @@ impl App {
         pubky: &[u8; 32],
         unlisted: Option<u64>,
     ) -> Result<(), AppError> {
-        if self.has_equivocated(pubky).await? {
+        if self.stays_unchecked(pubky).await? {
             self.peer_requests.awaited.remove(pubky);
             return Ok(());
         }
@@ -1428,7 +1434,7 @@ impl App {
         }
         senders.remove(&self.state.meta.identity);
         for pubky in senders {
-            if !self.has_equivocated(&pubky).await? {
+            if !self.stays_unchecked(&pubky).await? {
                 let sender = AwaitedSender {
                     unlisted: None,
                     due: Due::Now,
@@ -1441,14 +1447,16 @@ impl App {
 
     /// `pubky`'s document was read, or is fresh all the same, of the version `fresh`: if its
     /// waiting entries can be tried by it, the next read does, and the waits for the feed end.
-    pub(super) fn sender_read(&mut self, pubky: &[u8; 32], fresh: Option<u64>) {
+    /// `equivocated` until this document: such a sender's entries wait though the sender isn't
+    /// awaited ([`App::stays_unchecked`]).
+    pub(super) fn sender_read(&mut self, pubky: &[u8; 32], fresh: Option<u64>, equivocated: bool) {
         let requests = &mut self.peer_requests;
         let Some(version) = fresh else { return };
         let waiting = requests.awaited.get(pubky);
         if waiting.is_some_and(|sender| !requests.helps(pubky, sender, version)) {
             return;
         }
-        let mut judges = requests.awaited.remove(pubky).is_some()
+        let mut judges = (requests.awaited.remove(pubky).is_some() || equivocated)
             && self
                 .state
                 .held
