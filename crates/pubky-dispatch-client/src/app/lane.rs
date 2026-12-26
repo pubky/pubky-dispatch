@@ -232,6 +232,9 @@ pub(super) struct Lanes {
     /// Why the own Dispatch couldn't be asked what a message needs, since a call last asked to
     /// send: no other message asks it, as the app would be held for each.
     pub(super) own_silent: Option<String>,
+    /// The last message a call sent by itself whose try ended, and whether it went at once, for
+    /// [`App::flush_message_first`].
+    ended: Option<(String, bool)>,
 }
 
 /// The wait a counterparty's Dispatch asked for with a refusal ([`AppError::asked_wait`]). Whatever
@@ -383,6 +386,20 @@ impl Lanes {
         }
     }
 
+    /// Whether `msg_id` went at once in the try that ended last.
+    pub(super) fn went_at_once(&self, msg_id: &str) -> bool {
+        let ended = self.ended.as_ref();
+        ended.is_some_and(|(id, at_once)| *at_once && id == msg_id)
+    }
+
+    /// `msg_id` goes before the others that calls send to `to` by themselves, which keep their
+    /// order.
+    pub(super) fn put_first(&mut self, to: &[u8; 32], msg_id: &str) {
+        if let Some(due) = self.due.get_mut(to) {
+            due.now.sort_by_key(|(id, _)| id != msg_id);
+        }
+    }
+
     /// End the waits that are over at `now`.
     pub(super) fn end_waits(&mut self, now: u64) {
         self.limited
@@ -473,11 +490,13 @@ impl Lanes {
             return false;
         };
         due.first = None;
-        let by_itself = due.now.iter().any(|(id, _)| *id == trying.msg_id);
-        due.now.retain(|(id, _)| *id != trying.msg_id);
         due.messages.retain(|place| place.msg_id != trying.msg_id);
         due.unreached = trying.unreached;
-        by_itself && (due.identity || !due.now.is_empty() || !due.messages.is_empty())
+        let Some(at) = due.now.iter().position(|(id, _)| *id == trying.msg_id) else {
+            return false;
+        };
+        self.ended = Some(due.now.remove(at));
+        due.identity || !due.now.is_empty() || !due.messages.is_empty()
     }
 
     /// Whether `to`'s Dispatch is owed the own `identity.json`.

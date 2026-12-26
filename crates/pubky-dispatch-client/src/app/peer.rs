@@ -1058,6 +1058,10 @@ impl App {
     /// so a crowd of servers that never answer holds nobody up for long. This call decides who,
     /// so a host that has work due calls it, also when it starts nothing now.
     ///
+    /// Whoever is listed keeps their place in the list until the host takes them up, and may keep
+    /// others off it. So a host that leaves somebody out, as by a rule of its own, calls
+    /// [`App::put_off`] for them, and then this again.
+    ///
     /// [`PEERS_ASKED_AT_ONCE`]: super::PEERS_ASKED_AT_ONCE
     #[must_use]
     pub fn work_due(&self) -> Vec<PeerWork> {
@@ -1130,7 +1134,7 @@ impl App {
     /// entry of theirs, and after a load, and until then counts as still to be asked
     /// ([`App::awaits_first_answers`]). Its place is free for others at once. An answer still
     /// under way for its lane counts for nothing any more. For a host that can't go on with it
-    /// now, since [`App::work_due`] would list it again at once.
+    /// now, or doesn't take it up, since [`App::work_due`] would list it again at once.
     pub fn put_off(&mut self, work: &PeerWork) {
         self.places.leave((work.kind, work.contact));
         match work.kind {

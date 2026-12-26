@@ -256,6 +256,26 @@ async fn test_history_missing_file_too_large_for_the_homeserver_holds_no_other_u
     assert!(is_back(&s, &first) && is_back(&s, &second));
 }
 
+/// An index can list a record twice in a file. That file is put back all the same, and so is
+/// another one that is missing.
+#[tokio::test]
+async fn test_history_puts_a_missing_file_back_that_an_index_lists_a_record_twice_in() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    let files = ["a", "b"].map(|natural| put_file(&s, &phone, &[(natural, &["1"])]));
+    let key = phone.record_key(&s.target("a")).unwrap();
+    let twice = ListedFile::new(files[0].name, [&key, &key]).unwrap();
+    assert_eq!(twice.keys().len(), 2);
+    let root = put_index(&s, &phone, &[twice, files[1].clone()]);
+    name_root(&mut phone, root).await;
+    fill(&s, &mut phone).await;
+    let lost = files.map(|file| lose(&s, &StoredKind::File.path(FOLDER, &file.name)));
+    let homeserver = Lists::new(&s, |_, names| names);
+    // Three with what moves, and the two.
+    let more = move_more(&s, &mut phone, &homeserver, &MORE[0]).await;
+    assert_eq!(more, (5, 1));
+    assert!(lost.iter().all(|lost| is_back(&s, lost)));
+}
+
 /// With a damaged row the device may lack a value of any file. It still puts a missing one back
 /// that it has all of, and nothing in place of the one it lacks something of. Should that one come
 /// back, the app reads it, and has all of it again.

@@ -2334,6 +2334,8 @@ impl App {
                 if cap == crate::store::MAX_BATCH_BYTES => {}
             done => return done,
         }
+        // Where the commit itself was refused, the app owes a reload, which no later commit makes.
+        self.reload_if_needed().await?;
         for copy in copies {
             self.let_go_together(std::slice::from_ref(copy)).await?;
         }
