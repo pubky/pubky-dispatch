@@ -6092,6 +6092,18 @@ fn renewed_cert(s: &Setup, name: &str, scopes: &[&str]) -> AppCert {
     renewed
 }
 
+/// [`renewed_cert`], whose key bundle the Dispatch doesn't have.
+fn renewed_cert_alone(s: &Setup, name: &str, scopes: &[&str]) -> AppCert {
+    let renewed = renewal_of(s, name, scopes);
+    s.w.dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: renewed.app_id(),
+            cert: renewed.signed().clone(),
+        })
+        .unwrap();
+    renewed
+}
+
 /// The `identity.json` change that lists `renewed` in place of `earlier`, with `earlier` in
 /// `renewed` and `until` as given (Dispatch wire 3.3, 3.8 step 2 and "Reductions").
 pub(super) fn list_renewal(
@@ -6930,13 +6942,100 @@ async fn test_records_renewal_adding_a_sub_scope_lists_its_records() {
     let earlier = wallet.cert().clone();
     let renewed = renewed_cert(&s, "wallet", &["sample-a:kiosk", "sample-a:till"]);
     s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
+    // The key bundle came before the document listing the renewal and was skipped. The
+    // cursor move that is due waits, so it is still there for the next read.
+    let me = wallet.app_id();
     wallet.receive(None).await.unwrap();
     assert_eq!(wallet.cert().hash(), renewed.hash());
-    store_parts_for(&s, &renewed);
+    assert_eq!(s.w.dispatch.bundles_of(&me), vec![(1, 1)]);
     wallet.receive(None).await.unwrap();
-    wallet.receive(None).await.unwrap();
+    assert!(s.w.dispatch.app(&me).full_requested.is_none());
+    assert_eq!(s.w.dispatch.bundles_of(&me), vec![], "read and passed");
     let held = wallet.shared_record(&key).await.unwrap().unwrap();
     assert_eq!(ids(held.content.value()), vec!["a"]);
+}
+
+/// After a renewal taken whose key bundle isn't read yet, no write and no cursor move alone
+/// passes that bundle, also when the fetch of it fails: the service would drop it (Dispatch
+/// wire 6.2 `cursor.set`).
+#[tokio::test]
+async fn test_app_cursor_waits_for_the_key_bundle_of_a_renewal_taken() {
+    let s = Setup::new();
+    let family =
+        Collection::with_sub_scopes("sample.items", Policy::new("sample-a", &["sample-a"]));
+    *s.protocol.collections.lock().unwrap() = Some(vec![family.clone()]);
+    let mut wallet = join_scoped(&s, "wallet", &["sample-a:kiosk"]).await;
+    let me = wallet.app_id();
+    wallet.receive(None).await.unwrap();
+    s.w.clock.advance_ms(HOUR);
+    let earlier = wallet.cert().clone();
+    let renewed = renewed_cert(&s, "wallet", &["sample-a:kiosk", "sample-a:till"]);
+    s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.cert().hash(), renewed.hash());
+    s.w.dispatch.fail_next(Fault::Unreachable {
+        path: "/keys".into(),
+        after: 0,
+    });
+    assert!(wallet.receive(None).await.is_err());
+
+    let held = wallet.state.cursor;
+    assert!(held.deferred_since_ms.is_some() && held.seq > held.at_service);
+    let target = RecordTarget::new(family.sub_scope("kiosk").unwrap(), b"k1");
+    wallet
+        .put_record(&target, &value(&["a"]), vec![])
+        .await
+        .unwrap();
+    assert_eq!(s.w.dispatch.bundles_of(&me), vec![(1, 1)], "a write");
+    wallet.flush_cursor().await.unwrap();
+    assert_eq!(s.w.dispatch.bundles_of(&me), vec![(1, 1)], "the move alone");
+
+    wallet.receive(None).await.unwrap();
+    assert!(wallet.scope_key(1, "sample-a:till").is_some());
+    assert!(s.w.dispatch.app(&me).full_requested.is_none());
+    assert_eq!(s.w.dispatch.bundles_of(&me), vec![], "read and passed");
+}
+
+/// The signer takes a scope away, which leaves a certificate the app refuses, and gives it
+/// back: the app takes the key bundle stored with the second renewal, though it asked for a
+/// full one before it could, and needs nothing further from the signer (Dispatch spec 3.2,
+/// wire 3.5 "Reading").
+#[tokio::test]
+async fn test_app_scopes_given_back_after_a_refused_renewal_bring_their_keys() {
+    let s = Setup::new();
+    let mut wallet = join_scoped(&s, "wallet", &["sample-a"]).await;
+    let earlier = wallet.cert().clone();
+    wallet.receive(None).await.unwrap();
+    s.w.clock.advance_ms(1_000);
+    // No registered protocol owns `news`.
+    let refused = renewed_cert(&s, "wallet", &["news"]);
+    s.w.next_doc(|body| {
+        body.data_epoch = 2;
+        list_renewal(body, &earlier, &refused, None);
+    });
+    for _ in 0..2 {
+        wallet.receive(None).await.unwrap();
+    }
+    assert_eq!(wallet.cert().hash(), earlier.hash());
+    assert!(wallet.state.bundle.full_requested_ms.is_some());
+
+    s.w.clock.advance_ms(1_000);
+    let back = renewed_cert(&s, "wallet", &["sample-a"]);
+    s.w.next_doc(|body| list_renewal(body, &earlier, &back, None));
+    let report = wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.cert().hash(), back.hash());
+    assert!(
+        report
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::FullBundleRequested)),
+        "{:?}",
+        report.events
+    );
+    assert_eq!(wallet.keys_through(), 1);
+    wallet.receive(None).await.unwrap();
+    assert_eq!(wallet.keys_through(), 2);
+    assert!(wallet.scope_key(2, "sample-a").is_some());
 }
 
 /// A renewal that adds no read scope of a collection owes no listing.
@@ -10743,7 +10842,7 @@ async fn test_records_listing_named_generations_waits_for_the_new_child_or_paren
         assert!(reader.shared_record(&key).await.unwrap().is_none());
         s.w.clock.advance_ms(HOUR);
         let earlier = reader.cert().clone();
-        let renewed = renewed_cert(&s, "wallet", &[grant]);
+        let renewed = renewed_cert_alone(&s, "wallet", &[grant]);
         s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
         reader.receive(None).await.unwrap();
         assert_eq!(reader.cert().hash(), renewed.hash());
@@ -11297,12 +11396,11 @@ async fn test_records_listing_after_a_widening_waits_for_the_keys() {
     wallet.receive(None).await.unwrap();
     s.w.clock.advance_ms(HOUR);
     let earlier = wallet.cert().clone();
-    let renewed = renewed_cert(&s, "wallet", &["sample-a", "sample-c"]);
+    let renewed = renewed_cert_alone(&s, "wallet", &["sample-a", "sample-c"]);
     s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, None));
     wallet.receive(None).await.unwrap();
     assert_eq!(wallet.cert().hash(), renewed.hash());
-    // The renewal's part came before the document listing it and was skipped: the key of
-    // sample-a is missing, so the listing waits.
+    // The key of sample-a is missing, so the listing waits.
     let listings = s.w.dispatch.lock().shared.listings;
     wallet.receive(None).await.unwrap();
     assert_eq!(

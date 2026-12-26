@@ -6126,14 +6126,15 @@ impl App {
     }
 
     /// The batch's operations, signed for the generation the app follows, with the
-    /// deferred cursor move when there is room for it (Dispatch spec 8.2).
+    /// deferred cursor move when there is room for it (Dispatch spec 8.2) and no key bundle
+    /// part to read before it ([`App::key_parts_owed`]).
     pub(crate) fn sign_ops(
         &self,
         ops: Vec<(Vec<Condition>, OpKind)>,
         cursor_to: Option<u64>,
     ) -> Result<Batch, AppError> {
         let cursor = cursor_to
-            .filter(|seq| *seq > self.state.cursor.at_service)
+            .filter(|seq| *seq > self.state.cursor.at_service && !self.key_parts_owed())
             .map(|seq| seq.min(self.put_back_limit(None)))
             .map(|seq| Position {
                 generation: self.state.cursor.generation,
