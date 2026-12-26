@@ -588,6 +588,33 @@ async fn test_moved_record_undated_delete_counts_once_it_is_dated() {
     }
 }
 
+/// An app without a copy has nothing to keep: it takes the delete, and writes the record again
+/// over it.
+#[tokio::test]
+async fn test_moved_record_undated_delete_is_taken_without_a_copy() {
+    let (s, _phone, target, _) = Box::pin(undated_delete()).await;
+    let mut late = s.join("late").await;
+    let key = late.record_key(&target).unwrap();
+    // Nor does a refused write show the proof.
+    s.w.dispatch
+        .lock()
+        .shared
+        .records
+        .get_mut(&key)
+        .unwrap()
+        .proof = None;
+    let read = late.read_record_fresh(&target).await.unwrap();
+    let RecordRead::Fresh(record) = read else {
+        panic!("{read:?}");
+    };
+    assert_eq!(record.content, RecordContent::Deleted);
+    assert!(!record.flagged && !record.not_taken);
+    assert!(flagged_rules(&late.take_events()).is_empty());
+    let next = value(&["next"]);
+    let written = late.put_record(&target, &next, vec![]).await.unwrap();
+    assert_eq!(ids(written.content.value()), ["next"]);
+}
+
 /// Where the collection has no history, a delete the app doesn't take is like any such write.
 #[tokio::test]
 async fn test_moved_record_may_be_deleted_only_with_a_history() {
@@ -598,6 +625,18 @@ async fn test_moved_record_may_be_deleted_only_with_a_history() {
     let record = held(&phone, &key).await;
     assert!(record.not_taken && !record.may_be_deleted);
     assert_eq!(ids(record.content.value()), ["original"]);
+    assert_nothing_taken(&mut s.join("late").await, &target).await;
+}
+
+/// `app`, which holds nothing of the record, doesn't take the write that the service shows, and
+/// names nobody.
+async fn assert_nothing_taken(app: &mut App, target: &RecordTarget) {
+    app.take_events();
+    let read = app.read_record_fresh(target).await.unwrap();
+    let RecordRead::Kept { record: None, .. } = read else {
+        panic!("{read:?}");
+    };
+    assert!(flagged_rules(&app.take_events()).is_empty());
 }
 
 /// An ordinary write that nothing dates isn't taken either, but says nothing of a delete, also
@@ -632,6 +671,9 @@ async fn test_moved_record_ordinary_write_deletes_nothing() {
             assert_eq!(record.not_taken, !dated, "{opens}");
             assert!(!record.may_be_deleted, "{opens} {dated}");
             assert!(!record.deleted && !record.flagged, "{opens} {dated}");
+            if !dated {
+                assert_nothing_taken(&mut s.join("late").await, &target).await;
+            }
         }
     }
 }
@@ -733,7 +775,8 @@ fn show_readers_delete(s: &Setup, delete: OpKind, cert: &AppCert) {
 }
 
 /// Every reader can seal an empty value. One whose certificate doesn't grant the write deletes
-/// nothing by it, also where nothing dates it, and the app uploads its copy.
+/// nothing by it, also where nothing dates it, and the app uploads its copy. An app without one
+/// doesn't take it either, and names nobody.
 #[tokio::test]
 async fn test_moved_record_delete_without_the_write_scope_deletes_nothing() {
     let (s, mut reader, mut phone, target, delete) = Box::pin(guarded_record()).await;
@@ -749,6 +792,8 @@ async fn test_moved_record_delete_without_the_write_scope_deletes_nothing() {
     let events = phone.take_events();
     assert_not_taken(&phone, &key, &events, false).await;
     assert_eq!(uploaded(&phone, &key).await, Some(false));
+    let mut late = join_scoped(&s, "late", &["sample-a", "sample-c"]).await;
+    assert_nothing_taken(&mut late, &target).await;
     lose_service(&s, 1);
     follow_loss(&mut phone).await;
     assert_eq!(deleted_at_service(&s, &key), Some(false));

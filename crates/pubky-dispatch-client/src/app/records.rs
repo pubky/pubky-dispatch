@@ -4664,7 +4664,13 @@ impl App {
                 Some(_) => {}
                 // Nothing dates it: the service keeps the proof of every current write (Dispatch
                 // wire 7.4.9), so a missing one is the service's word. The write isn't taken
-                // and names no app; its version is followed.
+                // and names no app; its version is followed. An app without a copy has nothing to
+                // follow it from, so it takes the delete of a record that belongs to a history
+                // (Dispatch spec 8.2).
+                None if has_history
+                    && read.is_some()
+                    && holds_write_role(&cert, put, time)
+                    && !held.as_ref().is_some_and(HeldRecord::holds_copy) => {}
                 None => return unnamed(&cert),
             },
             Standing::Removed { distrust_from, .. } => match time {
