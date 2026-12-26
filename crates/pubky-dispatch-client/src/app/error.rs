@@ -426,15 +426,26 @@ impl AppError {
     }
 
     /// The wait a Dispatch asks for that answered `429 rate_limited`, or an unknown code that asks
-    /// to try again later (Dispatch wire 7.6): from `now`, by the device clock.
+    /// to try again later (Dispatch wire 7.6): from `now`, by the device clock. An answer given
+    /// before the body was read asks for one too, though it is final for nothing.
     pub(super) fn asked_wait(&self, now: u64) -> Option<Range<u64>> {
-        let (AppError::Dispatch(answer @ ClientError::Dispatch { retry_after, .. })
-        | AppError::Dispatch(answer @ ClientError::UnknownCode { retry_after, .. })) = self
-        else {
+        let AppError::Dispatch(answer) = self else {
             return None;
         };
-        let asks = answer.retry() == Some(Retry::AfterRetryAfter);
-        let wait_ms = retry_after.filter(|_| asks)?.saturating_mul(1000);
+        let seconds = match answer {
+            ClientError::BodyUnread {
+                code: ErrorCode::RateLimited,
+                retry_after,
+                ..
+            } => *retry_after,
+            ClientError::Dispatch { retry_after, .. }
+            | ClientError::UnknownCode { retry_after, .. } => {
+                let asks = answer.retry() == Some(Retry::AfterRetryAfter);
+                retry_after.filter(|_| asks)
+            }
+            _ => None,
+        };
+        let wait_ms = seconds?.saturating_mul(1000);
         Some(now..now.saturating_add(wait_ms))
     }
 
@@ -902,6 +913,41 @@ mod tests {
             });
             assert_eq!(refused_for_good(&error), None, "{code}");
             assert_eq!(refused_at(&error), None, "{code}");
+        }
+    }
+
+    /// Also one that didn't read the body asks for a wait, and none is too long to count with.
+    #[test]
+    fn test_asked_wait_is_the_retry_after_of_a_rate_limit() {
+        let unread = |status, code| {
+            AppError::Dispatch(ClientError::BodyUnread {
+                status,
+                code,
+                retry_after: Some(5),
+            })
+        };
+        let read = |code, retry_after| {
+            AppError::Dispatch(ClientError::Dispatch {
+                status: 429,
+                code,
+                message: String::new(),
+                current: serde_json::Value::Null,
+                known_version: None,
+                retry_after,
+                head_present: false,
+            })
+        };
+        let limited = ErrorCode::RateLimited;
+        for (error, wait) in [
+            (read(limited, Some(5)), Some(7..5_007)),
+            (read(limited, Some(u64::MAX)), Some(7..u64::MAX)),
+            (read(limited, None), None),
+            (read(ErrorCode::QuotaExceeded, Some(5)), None),
+            (unread(429, limited), Some(7..5_007)),
+            (unread(413, ErrorCode::TooLarge), None),
+            (AppError::Transport(TransportError::Timeout), None),
+        ] {
+            assert_eq!(error.asked_wait(7), wait, "{error:?}");
         }
     }
 
