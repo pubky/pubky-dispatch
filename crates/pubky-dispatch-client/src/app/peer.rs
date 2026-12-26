@@ -1331,7 +1331,7 @@ impl App {
                 let kind = StepKind::Sender(self.ask_identity(pubky));
                 return Ok(Some(StepAsk { kind }));
             }
-            self.sender_read(pubky, fresh);
+            self.sender_read(pubky, fresh, false);
         }
         if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
             sender.due = Due::No;
@@ -1447,14 +1447,16 @@ impl App {
 
     /// `pubky`'s document was read, or is fresh all the same, of the version `fresh`: if its
     /// waiting entries can be tried by it, the next read does, and the waits for the feed end.
-    pub(super) fn sender_read(&mut self, pubky: &[u8; 32], fresh: Option<u64>) {
+    /// `equivocated` until this document: such a sender's entries wait though the sender isn't
+    /// awaited ([`App::stays_unchecked`]).
+    pub(super) fn sender_read(&mut self, pubky: &[u8; 32], fresh: Option<u64>, equivocated: bool) {
         let requests = &mut self.peer_requests;
         let Some(version) = fresh else { return };
         let waiting = requests.awaited.get(pubky);
         if waiting.is_some_and(|sender| !requests.helps(pubky, sender, version)) {
             return;
         }
-        let mut judges = requests.awaited.remove(pubky).is_some()
+        let mut judges = (requests.awaited.remove(pubky).is_some() || equivocated)
             && self
                 .state
                 .held
