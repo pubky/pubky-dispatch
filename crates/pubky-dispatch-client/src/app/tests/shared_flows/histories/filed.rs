@@ -279,6 +279,7 @@ async fn test_history_counts_what_is_lacking_without_opening_the_index_again() {
 }
 
 /// After a failed save the app still shows what moved, before its next read loads its state again.
+/// It says of no record that it has everything meanwhile.
 #[tokio::test]
 async fn test_history_shows_what_moved_after_a_failed_save() {
     let s = with_history();
@@ -301,6 +302,78 @@ async fn test_history_shows_what_moved_after_a_failed_save() {
     assert_eq!(filed_values(&s, &phone, "a").await, [value(&["1"])]);
     assert_eq!(phone.filed_records(&items().name).await.unwrap().len(), 1);
     assert_eq!(left(&phone).await, 0);
+    assert_eq!(in_full(&s, &phone, &["a"], 0).await, [false]);
+    phone.receive(None).await.unwrap();
+    assert_eq!(in_full(&s, &phone, &["a"], 0).await, [true]);
+}
+
+/// Whether `app` says that it has everything the files hold of each of these records, dated
+/// `dated_ms`.
+async fn in_full(s: &Setup, app: &App, natural: &[&str], dated_ms: u64) -> Vec<bool> {
+    let mut asked: Vec<_> = natural.iter().map(|n| wanted(s, app, n)).collect();
+    for one in &mut asked {
+        one.dated_ms = dated_ms;
+    }
+    let whole = app.filed_in_full(&asked).await.unwrap();
+    asked.iter().map(|one| whole.contains(&one.key)).collect()
+}
+
+/// The device has everything of a record once it has each file that lists it, and still while it
+/// follows the moves of others. Not so once the record came back and moved again, until it has that
+/// file too, nor after a provider loss until the indexes are joined.
+#[tokio::test]
+async fn test_history_says_what_the_device_has_in_full() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let mut files = Vec::new();
+    for (natural, reads, in_between) in [
+        ("a", true, [false, false]),
+        ("b", true, [true, false]),
+        // It came back and moved again: the tablet has its copy over the delete, or the delete alone.
+        ("a", true, [false, true]),
+        ("b", false, [true, false]),
+    ] {
+        let value = value(&["1"]);
+        phone.receive(None).await.unwrap();
+        let put = phone.put_record(&s.target(natural), &value, vec![]).await;
+        put.unwrap();
+        if reads {
+            tablet.receive(None).await.unwrap();
+        }
+        let earlier = files.clone();
+        files.push(move_record_after(&s, &mut phone, natural, &["1"], earlier).await);
+        tablet.receive(None).await.unwrap();
+        let known = in_full(&s, &tablet, &["a", "b"], 0).await;
+        assert_eq!(known, in_between, "{natural} {reads}");
+        // This reads the files of that record, and lets go what the tablet kept of it.
+        background(&s, &mut tablet).await;
+        let known = in_full(&s, &tablet, &["a", "b", "c"], 0).await;
+        assert_eq!(known, [true, files.len() > 1, false], "{natural} {reads}");
+    }
+    lose_service(&s, 1);
+    follow_the_loss(&mut tablet).await;
+    assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [false]);
+    fill(&s, &mut tablet).await;
+    assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [true]);
+}
+
+/// A lost part of the index may have listed a record of before the loss in another file too, and a
+/// file that isn't there may show more of it.
+#[tokio::test]
+async fn test_history_says_nothing_in_full_that_a_lost_part_may_have_listed() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let first = put_file(&s, &phone, &[("a", &["1"]), ("b", &["1"])]);
+    let again = put_file(&s, &phone, &[("b", &["1", "2"])]);
+    let root = put_index_after_a_loss(&s, &phone, &[first, again.clone()], Some(5_000));
+    spoil(&s, StoredKind::File, &again.name, None);
+    name_root(&mut phone, root).await;
+    fill(&s, &mut phone).await;
+    let both = ["a", "b"];
+    assert_eq!(in_full(&s, &phone, &both, 4_999).await, [false, false]);
+    assert_eq!(in_full(&s, &phone, &both, 5_000).await, [true, false]);
+    assert_eq!(filed(&s, &phone, "b").await.len(), 1);
 }
 
 /// What moved is read first: a write that the Dispatch refuses, of a record that would move, holds

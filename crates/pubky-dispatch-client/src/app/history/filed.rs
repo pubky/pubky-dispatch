@@ -20,6 +20,7 @@ use super::super::{App, AppError, ReceiveContext};
 use super::Place;
 use super::files::{Opened, Unusable};
 use super::index::{KeptIndex, Standing, covers, last_index, row_name, row_names, standing};
+use super::look_up::Wanted;
 use super::run::{FilesFor, Reads, Work};
 
 /// `histr/<collection ID>/<key>/<file>`: what this history file has of the record at this key.
@@ -214,6 +215,59 @@ impl App {
             left = left.saturating_add(missing);
         }
         Ok(left)
+    }
+
+    /// The keys of those of `wanted` that the device has everything of that history files hold: what
+    /// [`App::filed_records`] doesn't show of such a record hadn't happened to it when it moved
+    /// last. A record that no file lists is never one of them.
+    ///
+    /// Until the device has read the current index, the last one it had counts for a record of which
+    /// it holds nothing: of one that came back and moved again it has a copy or the delete. None is
+    /// among them after a provider loss until the indexes are joined, nor where the app can't go by
+    /// the history record, nor where a lost part of the index may have listed the record too, by
+    /// [`Wanted::dated_ms`], nor after a failed save until the next [`App::receive`].
+    ///
+    /// # Errors
+    ///
+    /// A store failure, or [`super::super::Refusal::Usage`] for a history the protocol can't have.
+    pub async fn filed_in_full(&self, wanted: &[Wanted]) -> Result<BTreeSet<[u8; 32]>, AppError> {
+        let view = self.history_view();
+        let mut histories = BTreeMap::new();
+        let mut whole = BTreeSet::new();
+        if self.save_needs_reload {
+            return Ok(whole);
+        }
+        for one in wanted {
+            let Some(place) = self.place_of(&one.collection, &one.policy)? else {
+                continue;
+            };
+            let history = match histories.entry(place.key) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(new) => {
+                    let (standing, known) = standing(&view, &place)?;
+                    let (index, is_current) = match standing {
+                        Standing::Whole(index) => (Some(index), true),
+                        Standing::Behind(_) => (last_index(&view, &place)?, false),
+                        _ => (None, false),
+                    };
+                    let kept = kept_files(&view, &place)?;
+                    new.insert(index.map(|index| (index, is_current, known, kept)))
+                }
+            };
+            let Some((index, is_current, known, kept)) = history else {
+                continue;
+            };
+            let files = index.files_of(&one.key);
+            let has_all = !files.is_empty() && files.iter().all(|file| kept.contains(file));
+            if has_all
+                && !index.root.may_have_listed(one.dated_ms)
+                && (*is_current || view.held(&one.key, None)?.is_none())
+                && covers(&view, *known, &one.collection, &one.key)?
+            {
+                whole.insert(one.key);
+            }
+        }
+        Ok(whole)
     }
 
     /// [`App::filed_records`] whose keys begin with `head`, in base64url.
