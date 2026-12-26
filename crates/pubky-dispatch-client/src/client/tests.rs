@@ -25,7 +25,7 @@ use super::answers::{FeedItem, FeedPage};
 use super::read::Obj;
 use super::*;
 use crate::clock::TestClock;
-use crate::transport::MockTransport;
+use crate::transport::{BoxFuture, MockTransport};
 
 const ORIGIN: &str = "https://dispatch.example";
 const NOW: u64 = 1_767_225_900_000;
@@ -1994,6 +1994,60 @@ async fn test_last_server_time_ignores_the_public_read() {
     client.public_identity().await.unwrap();
     assert_eq!(client.last_server_time(), Some(NOW));
     assert_eq!(client.latest_server_time(), None);
+}
+
+/// The paths of the requests, and whether each went to the account of another.
+#[derive(Default)]
+struct Apart(Mutex<Vec<(String, bool)>>);
+
+impl Apart {
+    fn note(
+        &self,
+        request: &Request,
+        to_another: bool,
+    ) -> BoxFuture<'static, Result<Response, TransportError>> {
+        let path = request.path_and_query.clone();
+        self.0.lock().unwrap().push((path, to_another));
+        Box::pin(async { Err(TransportError::Timeout) })
+    }
+}
+
+impl Transport for Apart {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        self.note(&request, false)
+    }
+
+    fn send_to_another(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        self.note(&request, true)
+    }
+
+    fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// The public read names nobody who asks, and still goes with the other requests to that person,
+/// or, of the own account, with the own ones.
+#[tokio::test]
+async fn test_client_sends_to_another_by_its_account() {
+    for (account, to_another) in [(identity().public(), false), ([8; 32], true)] {
+        let transport = Arc::new(Apart::default());
+        let client = DispatchClient::new(
+            ORIGIN,
+            account,
+            app(),
+            Some(service_public()),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            Arc::new(TestClock::new(NOW)),
+        )
+        .unwrap();
+        client.public_identity().await.unwrap_err();
+        client.public_identity_unpinned().await.unwrap_err();
+        client.directory(None).await.unwrap_err();
+        let path = |rest: &str| (client.path(rest), to_another);
+        let sent = transport.0.lock().unwrap().clone();
+        assert_eq!(sent, ["identity", "identity", "directory"].map(path));
+    }
 }
 
 /// A batch of one shared record write.

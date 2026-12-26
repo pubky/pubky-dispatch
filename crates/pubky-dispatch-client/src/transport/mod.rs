@@ -103,16 +103,6 @@ impl Request {
         header_value(&self.headers, name)
     }
 
-    /// Whether it goes to the account of another person than the one who asks: the path names the
-    /// one, the identity header the other (Dispatch wire 7.1).
-    pub fn is_to_another(&self) -> bool {
-        let path = self.path_and_query.strip_prefix("/v1/");
-        let account = path.and_then(|path| path.split(['/', '?']).next());
-        let account = account.filter(|id| pubky_dispatch_core::enc::pubky_key(id).is_ok());
-        let identity = self.header(pubky_dispatch_core::http::header::IDENTITY);
-        account.is_some() && identity.is_some() && account != identity
-    }
-
     /// The URL the request goes to: the origin, then the path and query.
     pub fn url(&self) -> String {
         format!("{}{}", self.origin, self.path_and_query)
@@ -229,6 +219,14 @@ pub trait Transport: Send + Sync {
     /// end on.
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>>;
 
+    /// [`Transport::send`] for a request to the account of another person than the one who asks,
+    /// which the public read of an `identity.json` alone doesn't show (Dispatch wire 7.4.15). A
+    /// transport can keep the many servers of others apart from the own Dispatch with it. The same
+    /// as `send` by default.
+    fn send_to_another(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        self.send(request)
+    }
+
     /// Carry a batch whose first local handoff has a deadline. A transport that
     /// delegates or queues the request passes the check to the component releasing
     /// it. A transport without that facility leaves the request unsent.
@@ -266,33 +264,6 @@ mod tests {
         let headers = vec![Header::new("Dispatch-Server-Time", "t")];
         assert_eq!(header_value(&headers, "dispatch-server-time"), Some("t"));
         assert_eq!(header_value(&headers, "dispatch-head"), None);
-    }
-
-    #[test]
-    fn test_request_is_to_another_by_its_path_and_identity() {
-        let id = |byte| pubky_dispatch_core::enc::pubky_id(&[byte; 32]);
-        let request = |path: String, identity: Option<u8>| {
-            let name = pubky_dispatch_core::http::header::IDENTITY;
-            let headers = identity.map(|byte| Header::new(name, &id(byte)));
-            let request = Request {
-                method: "GET".into(),
-                origin: "https://dispatch.example".into(),
-                path_and_query: path,
-                headers: headers.into_iter().collect(),
-                body: Vec::new(),
-                timeout: TimeoutClass::Ordinary,
-            };
-            request.is_to_another()
-        };
-        for rest in ["", "/directory", "?a=b", "/feed?after=1"] {
-            assert!(request(format!("/v1/{}{rest}", id(2)), Some(1)), "{rest}");
-            assert!(!request(format!("/v1/{}{rest}", id(1)), Some(1)), "{rest}");
-        }
-        // No account, or nobody who asks.
-        for path in ["/v1/enroll", "/v1/", "/", "/healthz"] {
-            assert!(!request(path.into(), Some(1)), "{path}");
-        }
-        assert!(!request(format!("/v1/{}/service", id(2)), None));
     }
 
     #[test]
