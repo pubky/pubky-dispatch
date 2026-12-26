@@ -354,8 +354,9 @@ pub(crate) async fn take_copy(
 
 /// Take a verified copy of another identity's document against the newest one held, and return
 /// the newest then, with when it was read. Source times stay with the version that supplied them
-/// (Dispatch spec 4.3). Directory answers carry empty observations. An older version only caps
-/// the held times if the device clock moved back, whatever its body.
+/// (Dispatch spec 4.3), whichever of its bodies is held. Directory answers carry empty
+/// observations. An older version only caps the held times if the device clock moved back,
+/// whatever its body.
 ///
 /// Also returned is whether the identity is seen equivocating (Dispatch spec 11): by another body
 /// at the version held, and from then on (`equivocated`) until a newer copy, which ends it. The
@@ -381,6 +382,7 @@ pub(crate) fn take_peer_read(
     };
     let (newest, previous) = match held {
         Some((held, previous)) if !replaces => (held, previous),
+        Some((_, previous)) if order == VersionOrder::Equivocation => (doc, previous),
         _ => (doc, SourceReads::default()),
     };
     let latest = |prior: Option<u64>, read: Option<u64>| {
