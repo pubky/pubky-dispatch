@@ -58,10 +58,7 @@ impl FiledRecord {
         if !self.value.starts_with('{') {
             return invalid("Dispatch wire 3.14: a record whose value isn't an object");
         }
-        Ok(quote(&self.collection)
-            .len()
-            .saturating_add(self.value.len())
-            .saturating_add(RECORD_FRAME_LEN))
+        Ok(HistoryFile::record_len(&self.collection, self.value.len()))
     }
 }
 
@@ -87,6 +84,21 @@ pub struct HistoryFile {
 }
 
 impl HistoryFile {
+    /// The bytes a record of `collection` with a value of `value_len` bytes takes in a file's JSON,
+    /// its comma included.
+    pub fn record_len(collection: &str, value_len: usize) -> usize {
+        quote(collection)
+            .len()
+            .saturating_add(value_len)
+            .saturating_add(RECORD_FRAME_LEN)
+    }
+
+    /// Whether one file has room for records that take `records_len` bytes together
+    /// ([`HistoryFile::record_len`]).
+    pub fn has_room_for(records_len: usize) -> bool {
+        records_len.saturating_add(FRAME_LEN) <= MAX_JSON_LEN
+    }
+
     /// Add the record at `key` of `collection` with the value the Dispatch holds. `false`, with
     /// nothing added, when the file has no room for it: its JSON would pass the 262,140 bytes of a
     /// sealed value (Dispatch wire 6.2), or the value is nested so deep that the file couldn't be
@@ -116,7 +128,7 @@ impl HistoryFile {
             value: value.to_owned(),
         };
         let records_len = self.records_len.saturating_add(record.json_len()?);
-        if too_deep || records_len.saturating_add(FRAME_LEN) > MAX_JSON_LEN {
+        if too_deep || !Self::has_room_for(records_len) {
             return Ok(false);
         }
         self.records_len = records_len;

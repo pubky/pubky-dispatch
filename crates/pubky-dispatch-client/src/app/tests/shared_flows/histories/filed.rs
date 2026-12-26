@@ -5,7 +5,8 @@ use std::collections::BTreeSet;
 use super::super::collection_index::{Counting, wallet_on};
 use super::copies::error_of;
 use super::moving::{
-    RECORDS, big, finished_since, held, live_at_dispatch, move_all, with_finished_records,
+    MOVE_AFTER, RECORDS, big, finished_since, held, live_at_dispatch, move_all, paths,
+    with_finished_records,
 };
 use super::*;
 use crate::app::FiledCopy;
@@ -310,7 +311,7 @@ async fn test_history_shows_what_moved_after_a_failed_save() {
 
 /// Whether `app` says that it has everything the files hold of each of these records, dated
 /// `dated_ms`.
-async fn in_full(s: &Setup, app: &App, natural: &[&str], dated_ms: u64) -> Vec<bool> {
+pub(super) async fn in_full(s: &Setup, app: &App, natural: &[&str], dated_ms: u64) -> Vec<bool> {
     let mut asked: Vec<_> = natural.iter().map(|n| wanted(s, app, n)).collect();
     for one in &mut asked {
         one.dated_ms = dated_ms;
@@ -731,6 +732,45 @@ async fn test_history_uploads_no_value_after_a_provider_loss() {
         assert_eq!(live_at_dispatch(&s, &phone, natural), at >= 8, "{natural}");
     }
     assert_eq!(assert_all_shown(&s, &phone).await, 8);
+}
+
+/// A loss whose steps are done still owes the listing, which the next read makes. Until then a run
+/// asks for nothing and moves nothing, and what moved before shows as it did. After it the same
+/// records move.
+#[tokio::test]
+async fn test_history_move_waits_for_the_listing_a_loss_owes() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    lose_service(&s, 1);
+    phone.refresh_identity().await.unwrap();
+    assert!(phone.receive(None).await.unwrap().more);
+    let loss = phone.recovery_info().await.unwrap().unwrap();
+    assert!(loss.steps_done);
+    assert!(phone.listing_owed().await.unwrap());
+    // What the loss brought back has no date but this one.
+    s.w.clock.set_ms(loss.loss.uncertain_until_ms + MOVE_AFTER);
+    let asked = s.log().len();
+    assert_eq!(move_all(&s, &mut phone).await, 0);
+    assert_eq!(s.log().len(), asked);
+    assert_eq!(paths(&s, StoredKind::File), Vec::<String>::new());
+    assert_eq!(assert_all_shown(&s, &phone).await, 0);
+
+    assert!(!phone.receive(None).await.unwrap().more);
+    move_all(&s, &mut phone).await;
+    assert_eq!(assert_all_shown(&s, &phone).await, 8);
+    assert_eq!(left(&phone).await, 0);
+
+    // The same with records that moved before the loss.
+    lose_service(&s, 2);
+    phone.refresh_identity().await.unwrap();
+    phone.receive(None).await.unwrap();
+    assert!(phone.listing_owed().await.unwrap());
+    assert_eq!(move_all(&s, &mut phone).await, 0);
+    assert_eq!(assert_all_shown(&s, &phone).await, 8);
+    let files = paths(&s, StoredKind::File);
+    phone.receive(None).await.unwrap();
+    move_all(&s, &mut phone).await;
+    assert_eq!(assert_all_shown(&s, &phone).await, 8);
+    assert_eq!(paths(&s, StoredKind::File), files);
 }
 
 #[tokio::test]

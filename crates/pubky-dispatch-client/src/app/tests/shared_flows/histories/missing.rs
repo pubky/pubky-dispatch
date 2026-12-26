@@ -2,6 +2,7 @@
 
 use super::super::collection_index::{Counting, Reads, wallet_on};
 use super::filed::{filed_values, fill, left};
+use super::movable::all_movable;
 use super::moving::{
     Failing, MOVE_AFTER, RECORDS, big, finished_now, finished_of, move_all, paths, put_value,
     with_finished_records,
@@ -243,8 +244,9 @@ async fn test_history_missing_file_too_large_for_the_homeserver_holds_no_other_u
     }
     drop(run);
     assert_eq!(files(&s).len(), 1);
-    // The root and the page that the move replaced go, then the listing and the two files.
-    assert_eq!(tasks, 4);
+    // The pause after the deletes. The root and the page that the move replaced go, then the
+    // listing and the two files.
+    assert_eq!(tasks, 5);
     let homeserver = Lists::new(&s, |_, names| names);
     let more = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
     assert_eq!(more, (1, 1));
@@ -349,8 +351,8 @@ async fn test_history_failed_look_for_missing_files_holds_no_other_history_up() 
     }
     s.w.clock.advance_ms(MOVE_AFTER);
     phone.receive(None).await.unwrap();
-    let movable = phone.movable(&[&items.name], &Default::default()).await;
-    let finished = movable.unwrap().iter().map(finished_now).collect();
+    let movable = all_movable(&phone, &[&items.name], &Default::default()).await;
+    let finished = movable.iter().map(finished_now).collect();
     let mut homeserver = Lists::new(&s, |_, names| names);
     homeserver.unlisted = Some(StoredKind::File);
     let mut run = HistoryRun::moving(finished);

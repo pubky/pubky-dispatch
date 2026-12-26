@@ -1542,22 +1542,34 @@ pub trait Protocol: Send + Sync {
     /// `context` reads this protocol's state as of that commit. From then on the app finds the
     /// record in the file alone, and in what the device keeps of it ([`super::App::filed_records`]).
     ///
+    /// `filed` is what the device keeps of the record from history files. For a record of which the
+    /// client holds nothing, it is what the file has that the app reads now. It is empty where the
+    /// device keeps no file of the record, such as after a history run that was dropped midway. Let
+    /// go only of what is in there: the client knows of nothing that only the protocol has seen,
+    /// such as after a restore from a backup without its seen mark.
+    ///
     /// It is also called for a record of which the client holds nothing, once the device keeps
     /// what the file has: a restored backup can have brought back what the protocol keeps beside a
-    /// record that moved since. All such records of a file are told in one commit, so return only
-    /// what lets go.
+    /// record that moved since.
+    ///
+    /// All records that go together, such as those of a history file, are told in one commit, so
+    /// return only what lets go. Where the app lets its copies go and the writes for all of them
+    /// are more than a commit takes ([`crate::store::MAX_BATCH_BYTES`]), it is called again for
+    /// each, which then goes in a commit of its own. For the records of a file of which the client
+    /// holds nothing, all writes have to fit in the one commit that stores the file on the device.
     ///
     /// Nothing else calls it: where a file is missing or lacks something, the copy stays, and an
     /// erasure or a restore tells nothing of a file. It can be called for the same record again, as
     /// after a restore of an earlier backup or another move of a record that came back. After a
-    /// failure, or writes that exceed [`MAX_STEP_LOCAL_BYTES`], everything stays as it was, and a
-    /// later run of the background work tries again.
+    /// failure, or writes that exceed [`MAX_STEP_LOCAL_BYTES`], everything in that commit stays as
+    /// it was, and a later run of the background work tries again.
     fn record_let_go(
         &self,
         record: &RecordMarkContext<'_>,
+        filed: &[super::FiledCopy],
         context: &ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, StoreFailure> {
-        let _ = (record, context);
+        let _ = (record, filed, context);
         Ok(Vec::new())
     }
 
@@ -1597,6 +1609,10 @@ pub trait Protocol: Send + Sync {
     /// has seen nothing yet, such as at the first read of a record: every write of another
     /// app the app would take is checked, the first included. `value` is `None` for a
     /// delete or an unreadable value. Never by default.
+    ///
+    /// A value goes back on nothing, whatever its base, if the mark made of it alone, with
+    /// nothing seen before, is `seen` itself. The client may skip the call for such a value
+    /// when it chooses the records to move ([`super::App::movable_record`]).
     ///
     /// `base` tells what the newer write builds on ([`WriteBase`]): its `expected_version`,
     /// whether the app holds that version, the conditions its operation signed, and the

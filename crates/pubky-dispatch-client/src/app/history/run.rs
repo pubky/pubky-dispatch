@@ -270,6 +270,8 @@ pub(super) enum Work {
     Write(Box<NewIndex>),
     /// The same with a history file that the Homeserver lost.
     WriteAgain(Stored),
+    /// Nothing: after a batch at the Dispatch the app's other calls get their turn.
+    Pause,
 }
 
 /// What a read is of and for: its answer goes to what asked for it.
@@ -325,6 +327,8 @@ pub(super) enum Outcome {
     WrittenAgain([u8; 32], bool),
     /// The files at these paths are gone.
     Removed(Vec<String>),
+    /// There was nothing to do.
+    Paused,
     /// It failed at the Homeserver, or that isn't the identity's any more.
     Failed(TransportError),
 }
@@ -363,6 +367,7 @@ impl HistoryTask {
                 let is_taken = write(homeserver, identity, &place, &files).await;
                 is_taken.map(|taken| Outcome::WrittenAgain(file.name, taken))
             }
+            Work::Pause => Ok(Outcome::Paused),
         };
         HistoryAnswer {
             asked,
@@ -402,9 +407,21 @@ pub(super) enum Step {
     Done,
 }
 
+impl Step {
+    /// This step after a batch at the Dispatch, with [`Work::Pause`] before the run goes on.
+    pub(super) fn after_a_batch(self) -> Self {
+        match self {
+            Self::Again => Self::Task(Work::Pause),
+            step => step,
+        }
+    }
+}
+
 impl App {
     /// The next thing to do at the Homeserver in this run, `None` when nothing is left. The host
-    /// runs it when idle, in a loop, and other calls of the app may go in between:
+    /// runs it when idle, in a loop, and other calls of the app may go in between. After each batch
+    /// that deletes moved records at the Dispatch comes a task with nothing to do, so that those
+    /// calls don't wait for all batches of a file:
     ///
     /// ```ignore
     /// let mut run = HistoryRun::reading();
@@ -1032,13 +1049,13 @@ impl App {
                 run.at.seen.extend(names);
                 run.at.list_anew();
                 // The device keeps an index that a move wrote once the history record names it: the
-                // app removes one that none comes to name. It keeps the file's records now, since
-                // the app's own deletes replace the values it holds.
-                let written = run.at.moving.written(new);
-                if let Some((name, file, sealing)) = run.at.moving.take_content() {
-                    self.keep_file(&place, &name, &file, sealing).await?;
+                // app removes one that none comes to name. It keeps the file's records before that:
+                // the app's own deletes replace the values it holds. Where the call is dropped
+                // first, the history record doesn't name this index: the run writes another.
+                if let Some((name, file, sealing)) = run.at.moving.content() {
+                    self.keep_file(&place, &name, file, sealing).await?;
                 }
-                if let Err(new) = written {
+                if let Err(new) = run.at.moving.written(new) {
                     let NewIndex {
                         base, pages, root, ..
                     } = *new;
@@ -1064,6 +1081,7 @@ impl App {
                 }
             }
             Outcome::Removed(paths) => self.note_removed(&place, &paths).await?,
+            Outcome::Paused => {}
             Outcome::Failed(error) => self.stop(run, &place, &error, unusable(None)),
         }
         Ok(())
