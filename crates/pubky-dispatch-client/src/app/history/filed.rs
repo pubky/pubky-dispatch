@@ -367,7 +367,9 @@ impl App {
 
     /// The history files that the device has rows of and that aren't `there`, among the names a
     /// listing gave, with the first bytes of the keys that `index` lists in each. One that was too
-    /// large for the Homeserver is left out while that lasts.
+    /// large for the Homeserver is left out while that lasts. One that isn't marked as whole counts
+    /// too: a damaged row takes the mark from every file, and [`App::file_again`] tells which one
+    /// the device lacks something of.
     pub(super) fn missing_files(
         &self,
         place: &Place,
