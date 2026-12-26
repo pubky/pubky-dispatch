@@ -391,6 +391,7 @@ impl Protocol for ItemsProtocol {
     fn record_let_go(
         &self,
         record: &crate::app::RecordMarkContext<'_>,
+        filed: &[crate::app::FiledCopy],
         cx: &crate::app::ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
         self.told_let_go.lock().unwrap().push(record.key);
@@ -398,6 +399,11 @@ impl Protocol for ItemsProtocol {
         let Some(mut value) = cx.local_get(&key).unwrap() else {
             return Ok(Vec::new());
         };
+        let is_read = |copy: &crate::app::FiledCopy| {
+            let collection = &record.collection;
+            copy.key == record.key && copy.policy == collection.policy && !copy.value.is_empty()
+        };
+        assert!(!filed.is_empty() && filed.iter().all(is_read));
         if self.observation_unavailable.load(SeqCst) {
             return Err(crate::app::StoreFailure::unavailable(
                 crate::error::StoreError::Unavailable,

@@ -69,7 +69,7 @@ use super::events::{AppEvent, Duty};
 use super::order::{Handover, Kept};
 use super::protocol::{MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, WriteBase};
 use super::state::{ChainRecord, Tx, key};
-use super::{App, AppError, FeedPosition, IdentityRefresh, ProtocolSet};
+use super::{App, AppError, FeedPosition, FiledCopy, IdentityRefresh, ProtocolSet};
 use crate::client::Batch;
 use crate::client::answers::{ChainItem, SharedRecordView};
 use crate::client::read::Obj;
@@ -2252,25 +2252,27 @@ impl App {
         tx.delete(&seen_key(&key))
     }
 
-    /// As [`App::let_all_go`], for a record of which the app has nothing but its mark, if that.
+    /// As [`App::let_all_go`], for a record of which the app has nothing but its mark, if that, and
+    /// which this commit keeps as `filed`.
     pub(super) fn let_seen_go(
         &self,
-        key: [u8; 32],
         collection: &Collection,
+        filed: FiledCopy,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        tx.delete(&seen_key(&key))?;
-        self.tell_let_go(key, collection, tx)
+        tx.delete(&seen_key(&filed.key))?;
+        self.tell_let_go(filed.key, collection, &[filed], tx)
     }
 
     fn tell_let_go(
         &self,
         key: [u8; 32],
         collection: &Collection,
+        filed: &[FiledCopy],
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         self.tell_record_owner(key, collection, tx, |protocol, record, context| {
-            protocol.record_let_go(record, context)
+            protocol.record_let_go(record, filed, context)
         })
     }
 
@@ -2340,6 +2342,7 @@ impl App {
         let key = copy.key;
         let collection = Collection::new(&copy.collection, copy.policy.clone());
         let held = self.held_record(&key).await?;
+        let filed = self.filed_record(&copy.collection, &key).await?;
         // The protocol hears of the end of a lifetime as at any other delete: of a collection that
         // has them, by the delete that ended it, if the service proved one.
         let deleted = held.as_ref().and_then(HeldRecord::proved_delete);
@@ -2350,7 +2353,7 @@ impl App {
             Some(version) => self.end_record_lifetime(key, &collection, version, tx)?,
             None => tx.delete(&seen_key(&key))?,
         }
-        self.tell_let_go(key, &collection, tx)?;
+        self.tell_let_go(key, &collection, &filed, tx)?;
         self.set_care(&key, &copy.collection, false, tx).await?;
         // Without its row, only this says that a listing before showed a record that is gone.
         if let Some(gone) = held.and_then(|held| held.gone_at()) {
