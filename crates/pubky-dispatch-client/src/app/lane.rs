@@ -243,9 +243,18 @@ struct Limited {
     at: Address,
 }
 
-/// The number of a read ([`super::peer::ReadBegan::number`]) and the hash of the copy it brought,
-/// `None` if it failed. The app may hold a newer copy.
-type Brought = Option<(u64, [u8; 32])>;
+/// What a read of a counterparty's `identity.json` for its lane brought.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Brought {
+    /// The copy of this hash, in the read of this number ([`super::peer::ReadBegan::number`]). The
+    /// app may hold a newer one.
+    Copy(u64, [u8; 32]),
+    /// None, as it failed.
+    Nothing,
+    /// None in the time of a turn. The lane goes by the copy held, and whoever else needs the
+    /// document reads it for themselves.
+    Cut,
+}
 
 /// What is due to one counterparty.
 struct Due {
@@ -444,8 +453,8 @@ impl Lanes {
     /// fresh at `now`, and then what that brought.
     pub(super) fn just_read(&self, to: &[u8; 32], now: u64) -> Option<Brought> {
         let read = self.due.get(to)?.read;
-        let (_, copy) = read.filter(|(read, _)| read.is_fresh(now))?;
-        Some(copy)
+        let (_, brought) = read.filter(|(read, _)| read.is_fresh(now))?;
+        Some(brought)
     }
 
     fn next_message(&self, to: &[u8; 32]) -> Option<&str> {
@@ -674,15 +683,18 @@ impl App {
         Ok(failed.map_or(Ok(()), Err))
     }
 
-    /// The read of the `identity.json` for `lane` had to end with its turn. With a copy held the
-    /// next turn goes on by that, as after a read that failed. Without one it makes a whole read.
+    /// The read of the `identity.json` for `lane` had to end with its turn. With a copy held that
+    /// counts the next turn goes on by that, as after a read that failed. Without one, also for a
+    /// counterparty seen equivocating, it makes a whole read.
     async fn lane_read_cut(&mut self, read: &IdentityRead) -> Result<(), AppError> {
         let to = &read.pubky;
         let held = identity::held_copy(&self.reader(), to).await?;
+        let goes_on = held.is_some() && !self.has_equivocated(to).await?;
         if let Some(due) = self.lanes.due.get_mut(to) {
-            due.is_long = held.is_none();
-            if held.is_some() {
-                due.read = Some((SourceReads::of_homeserver(read.began.at_ms), None));
+            due.is_long = !goes_on;
+            if goes_on {
+                let reads = SourceReads::of_homeserver(read.began.at_ms);
+                due.read = Some((reads, Brought::Cut));
             }
         }
         Ok(())
@@ -700,8 +712,10 @@ impl App {
                 let answer = answer.identity()?;
                 let read = SourceReads::of_homeserver(answer.began.at_ms);
                 if let Some(due) = self.lanes.due.get_mut(&lane.to) {
-                    let copy = answer.copy.as_ref();
-                    due.read = Some((read, copy.map(|copy| (answer.began.number, copy.hash()))));
+                    let brought = answer.copy.as_ref().map_or(Brought::Nothing, |copy| {
+                        Brought::Copy(answer.began.number, copy.hash())
+                    });
+                    due.read = Some((read, brought));
                 }
                 self.take_identity(answer).await
             }
