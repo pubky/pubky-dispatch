@@ -407,6 +407,32 @@ impl Recorder {
         });
     }
 
+    pub(crate) fn trace_len(&self) -> usize {
+        lock(&self.lines).len()
+    }
+
+    pub(crate) fn requests_sent(&self) -> usize {
+        lock(&self.lines)
+            .iter()
+            .filter(|line| !line.label.starts_with("outcome "))
+            .count()
+    }
+
+    pub(crate) fn last_answer(&self, label: &str) -> Option<[String; 3]> {
+        let lines = lock(&self.lines);
+        let line = lines.iter().rfind(|line| line.label == label)?;
+        Some(
+            ["status", "body.code", SIGNED_WITH]
+                .map(|name| line.facts.get(name).cloned().unwrap_or_default()),
+        )
+    }
+
+    pub(crate) fn last_fact(&self, label: &str, fact: &str) -> Option<String> {
+        let lines = lock(&self.lines);
+        let line = lines.iter().rfind(|line| line.label == label)?;
+        line.facts.get(fact).cloned()
+    }
+
     /// The trace so far.
     pub fn trace(&self) -> Trace {
         Trace {
@@ -968,6 +994,67 @@ mod tests {
             body: Vec::new(),
             timeout: pubky_dispatch_client::transport::TimeoutClass::Ordinary,
         }
+    }
+
+    #[test]
+    fn test_trace_queries_follow_the_last_matching_line_even_in_flight() {
+        let (recorder, _) = recorder();
+        let label = "public POST /unrouted";
+        let check = || {
+            let trace = recorder.trace();
+            assert_eq!(recorder.trace_len(), trace.lines.len());
+            assert_eq!(
+                recorder.requests_sent(),
+                trace
+                    .lines
+                    .iter()
+                    .filter(|line| !line.label.starts_with("outcome "))
+                    .count()
+            );
+            let last = trace.lines.iter().rfind(|line| line.label == label);
+            let answer = last.map(|line| {
+                let fact = |key: &str| line.facts.get(key).cloned().unwrap_or_default();
+                [
+                    fact("status"),
+                    fact("body.code"),
+                    fact("answer signed with"),
+                ]
+            });
+            assert_eq!(recorder.last_answer(label), answer);
+            for key in ["status", "body.code", UNANSWERED] {
+                assert_eq!(
+                    recorder.last_fact(label, key),
+                    last.and_then(|line| line.facts.get(key).cloned())
+                );
+            }
+        };
+        check();
+        let first = recorder.place(label, &BTreeMap::new(), None);
+        recorder.fill(
+            first,
+            Line {
+                label: label.into(),
+                facts: BTreeMap::from([
+                    ("status".into(), "403".into()),
+                    ("body.code".into(), "text forbidden".into()),
+                    (SIGNED_WITH.into(), "service".into()),
+                ]),
+                call: None,
+            },
+        );
+        check();
+        let next = recorder.place(label, &BTreeMap::new(), None);
+        recorder.outcome("waiting", &json!(true));
+        check();
+        recorder.fill(
+            next,
+            Line {
+                label: label.into(),
+                facts: BTreeMap::from([("status".into(), "200".into())]),
+                call: None,
+            },
+        );
+        check();
     }
 
     #[tokio::test]

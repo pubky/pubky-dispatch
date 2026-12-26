@@ -228,7 +228,7 @@ pub async fn awaiting_key(world: &World) -> FlowResult {
         .await?;
     world.advance_ms(STEP_MS);
 
-    let mark = world.trace().lines.len();
+    let mark = world.trace_len();
     read(
         world,
         &mut wallet,
@@ -413,7 +413,7 @@ pub async fn awaiting_current_key(world: &World) -> FlowResult {
 
     // The read that reaches the note: the bundle fetched and a full one asked for, once
     // each, and the note stored.
-    let mark = world.trace().lines.len();
+    let mark = world.trace_len();
     let stores = "the restored wallet stores the note";
     read(world, &mut restored, &protocol, &msg_id, stores).await?;
     let asked = key_calls(world, mark);
@@ -426,7 +426,7 @@ pub async fn awaiting_current_key(world: &World) -> FlowResult {
         )
         .into());
     }
-    let mark = world.trace().lines.len();
+    let mark = world.trace_len();
     let again = "the restored wallet reads again";
     read(world, &mut restored, &protocol, &msg_id, again).await?;
     let asked = key_calls(world, mark);

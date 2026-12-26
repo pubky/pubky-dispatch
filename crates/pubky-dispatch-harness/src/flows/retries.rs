@@ -73,7 +73,7 @@ pub async fn signer_retries(world: &World) -> FlowResult {
 
     // The saved install still holds its opening enrollment. The delivery has since given
     // the account a positive count and head (Dispatch account binding 3).
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     let env = world.signer_env(&alice, Arc::new(pending_enrollment))?;
     let mut restored = Signer::open(env, world.keyring(&alice)?).await?;
     world.unreachable("PUT", "/identity");
