@@ -896,7 +896,7 @@ impl App {
         self.commit(tx).await?;
         let began_ms = self.now();
         let request = self.dispatch_lookup(pubky, &named, lookup);
-        let ask = self.share_ask(pubky, asked, request);
+        let ask = self.share_ask(pubky, asked, request, false);
         self.dispatch_half(pubky, homeserver, ask, began_ms).await
     }
 
@@ -1332,7 +1332,7 @@ impl App {
                 };
                 PeerRead::Directory(Box::new(asked))
             };
-            Ok(self.share_ask(pubky, asked, Box::pin(request)))
+            Ok(self.share_ask(pubky, asked, Box::pin(request), false))
         })
         .await
     }

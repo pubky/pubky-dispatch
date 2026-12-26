@@ -1356,16 +1356,18 @@ async fn test_turns_whole_read_shares_no_short_one() {
     }
 }
 
-/// The user acts on a sender who is being looked up, and leaves again at once: that look-up is
-/// still out, so it isn't made a second time.
+/// The user acts on a sender who is being looked up for a first turn, and leaves again at once:
+/// that look-up is still out, so it isn't made a second time.
 #[tokio::test]
 async fn test_turns_sender_being_looked_up_is_not_asked_twice() {
     let (s, mut app, latent, _) = known_contacts(0).await;
     let bob = s.w.bob.public();
+    let _out = whole_reads_out(&s, &mut app, &latent).await;
     latent.silent.lock().unwrap().insert(bob);
     s.note(app.app_id());
-    assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+    app.receive(None).await.unwrap();
     let work = app.work_due().remove(0);
+    assert_eq!(work.contact(), bob);
     let ask = app.peer_step(&work, None).await.unwrap().expect("a read");
     let mut out = pin!(ask.ask());
     assert!(out.as_mut().now_or_never().is_none());

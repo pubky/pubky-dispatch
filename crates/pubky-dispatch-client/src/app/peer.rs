@@ -954,13 +954,15 @@ impl App {
         open.retain(|(of, asked), _| of != pubky || other(asked));
     }
 
-    /// The request for `asked` of `pubky`: the one under way, or else `request`, a new one.
-    /// The app asks a counterparty's Homeserver or Dispatch for a document nowhere else.
+    /// The request for `asked` of `pubky`: the one under way, or else `request`, a new one, which
+    /// ends with a first turn if it `is_short`. The app asks a counterparty's Homeserver or
+    /// Dispatch for a document nowhere else.
     pub(super) fn share_ask(
         &mut self,
         pubky: &[u8; 32],
         asked: Asked,
         request: BoxFuture<'static, PeerRead>,
+        is_short: bool,
     ) -> PeerAsk {
         if let Some((ask, _)) = self.open_ask(pubky, &asked) {
             return ask;
@@ -980,7 +982,7 @@ impl App {
                 read: weak,
                 began_ms,
                 polled_ms,
-                is_short: false,
+                is_short,
             };
             open.insert((*pubky, asked), ask);
         }
@@ -1018,13 +1020,7 @@ impl App {
                 of != pubky || *asked != Asked::Identity || !ask.is_short
             });
         }
-        let shares = self.open_ask(pubky, &Asked::Identity).is_some();
-        let ask = self.share_ask(pubky, Asked::Identity, Box::pin(request));
-        let open = self.peer_requests.open.get_mut(&(*pubky, Asked::Identity));
-        if let Some(open) = open.filter(|_| !shares) {
-            open.is_short = is_short;
-        }
-        ask
+        self.share_ask(pubky, Asked::Identity, Box::pin(request), is_short)
     }
 
     /// The read of the file at `path` on `pubky`'s Homeserver, such as an app record (Dispatch
@@ -1043,7 +1039,7 @@ impl App {
                 bytes,
             })
         };
-        self.share_ask(pubky, asked, Box::pin(request))
+        self.share_ask(pubky, asked, Box::pin(request), false)
     }
 
     /// The counterparties whose servers are to be asked for something now, from memory alone:
