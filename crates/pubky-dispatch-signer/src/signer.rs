@@ -33,7 +33,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{OwnedStoreHandle, StoreHandle};
 use pubky_dispatch_client::transport::{Transport, TransportError};
 use pubky_dispatch_client::{ClientError, StoreError};
-use pubky_dispatch_core::enc::{pubky_id, random_bytes};
+use pubky_dispatch_core::enc::{hash, pubky_id, random_bytes};
 use pubky_dispatch_core::http::{ErrorCode, IdentityDelivery};
 
 use pubky_dispatch_core::records::{
@@ -1207,6 +1207,12 @@ impl Signer {
             Box::pin(self.remove_unheld()).await?;
             return Ok(None);
         }
+        // Cut off between that version and the rotations it calls for.
+        let newest = self.state.newest_doc()?;
+        if newest.is_some_and(|newest| newest.data_epoch() < self.state.rotates_to) {
+            Box::pin(self.rotate_up_to(self.state.rotates_to)).await?;
+            return Ok(None);
+        }
         if self.owes_closing()? {
             self.resume().await?;
             // The delivery changed what the Dispatch holds.
@@ -1245,6 +1251,11 @@ impl Signer {
     /// 3.13).
     async fn judge_backup(&mut self, found: &BackupView) -> Result<()> {
         let doc = &found.identity_doc;
+        // The very backup the user gave up with the provider loss they confirmed.
+        let given_up = self.state.key_loss.as_ref().and_then(|loss| loss.backup);
+        if given_up.is_some() && given_up == found.file {
+            return Ok(());
+        }
         let mark = self.state.newest_doc()?;
         // The backup this install's records came from, before a version of its own, as after
         // a restore whose delivery of that version was refused mid-recovery: it shows no
@@ -1934,25 +1945,29 @@ impl Signer {
 
     /// Hold a first setup in progress where the Homeserver shows the identity set up by another
     /// install, whatever the service this one chose answers: that one can be gone, or never have
-    /// been a Dispatch (Dispatch account binding 3). Returns whether one is held. A read that
-    /// fails, or a file that doesn't read, shows nothing.
+    /// been a Dispatch (Dispatch account binding 3). Returns whether one is held.
     pub(super) async fn hold_where_set_up_elsewhere(&mut self) -> Result<bool> {
-        if !matches!(self.flow, Some(Flow::Enroll { .. })) {
-            return Ok(false);
-        }
-        if !self.first_enrollment_held() {
-            if !matches!(self.shown_at_homeserver().await, Ok(true)) {
-                return Ok(false);
-            }
+        let overtaken = self.first_setup_overtaken().await;
+        if overtaken && !self.first_enrollment_held() {
             self.keep_first_enrollment_held().await?;
         }
-        Ok(true)
+        Ok(overtaken)
+    }
+
+    /// Whether a first setup is in progress and held, or would be
+    /// ([`Signer::hold_where_set_up_elsewhere`]), with nothing written. A read that fails, or
+    /// a file that doesn't read, shows nothing.
+    async fn first_setup_overtaken(&self) -> bool {
+        matches!(self.flow, Some(Flow::Enroll { .. }))
+            && (self.first_enrollment_held()
+                || matches!(self.shown_at_homeserver().await, Ok(true)))
     }
 
     /// The outcome of a first setup whose service gave `failed` for an answer: it is tried
     /// again, unless the identity was set up elsewhere ([`Signer::hold_where_set_up_elsewhere`]).
+    /// A failure of this install's own key or store is no answer, and is told.
     async fn first_setup_failed(&mut self, failed: SignerError) -> Result<()> {
-        if self.hold_where_set_up_elsewhere().await? {
+        if matches!(failed, SignerError::Dispatch(_)) && self.hold_where_set_up_elsewhere().await? {
             return Err(Refusal::FirstEnrollmentHeld.into());
         }
         Err(failed)
@@ -2387,6 +2402,7 @@ impl Signer {
             .map_err(SignerError::Homeserver)?;
         // A newer backup replaces one a restore owed.
         state.backup_owed = false;
+        state.key_loss = None;
         state.backed_up = holds;
         state.alerts.retain(|a| *a != Alert::BackupNotWritten);
         let flow = Flow::Deliver {
@@ -2850,7 +2866,11 @@ impl Signer {
         let Ok(backup) = serde_json::from_slice::<SignerBackup>(bytes) else {
             return Ok(None);
         };
-        self.keyring.open_backup(&backup)
+        let opened = self.keyring.open_backup(&backup)?;
+        Ok(opened.map(|view| BackupView {
+            file: Some(hash(bytes)),
+            ..view
+        }))
     }
 
     /// Whether `backup`, sealed but not yet written, holds every removal the records hold
@@ -3549,8 +3569,10 @@ impl Signer {
         }
         let mut state = self.state.clone();
         state.generation_seen = state.generation_seen.max(generation);
-        // A backup owed would hold the older records: the one there is newer.
+        // A backup owed would hold the older records: the one there is newer. The end of a
+        // staged admission is the newer copy's to send.
         state.backup_owed = false;
+        state.admission_settled();
         state.records_behind = Some(version);
         state.signed_through = state.signed_through.max(version);
         state.alert(Alert::RecordsBehind {

@@ -60,8 +60,9 @@ use pubky_dispatch_core::enc::{hash, lp, random_bytes, u64be};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{
     AccountAssociation, AccountObservation, AppCert, AppClient, AppRecord, CLOCK_TOLERANCE_MS,
-    Enrollment, EnrollmentAnswer, EnrollmentBody, IDENTITY_PATH, IdentityDoc, IdentityPolicy,
-    Limits, ListedApp, RemovedApp, SIGNER_BACKUP_PATH, app_record_path,
+    Enrollment, EnrollmentAnswer, EnrollmentBody, IDENTITY_PATH, IdentityBody, IdentityDoc,
+    IdentityPolicy, Limits, ListedApp, RemovedApp, RenewedCert, SIGNER_BACKUP_PATH,
+    app_record_path,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -77,7 +78,8 @@ use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
 use crate::key::{BackupView, IdentityKeyring};
 use crate::state::{
-    self, DeliverStep, Flow, KeyEnrollmentStep, Newest, RecoveryEnrollment, Service, SignerState,
+    self, DeliverStep, Flow, KeyEnrollmentStep, KeyLoss, Newest, RecoveryEnrollment, Service,
+    SignerState,
 };
 
 /// What a recovery with the identity key alone would do, read before the user confirms it
@@ -203,8 +205,8 @@ pub enum AppFate {
         /// The earliest time picked to distrust it from, in Unix milliseconds.
         distrust_from: Option<u64>,
     },
-    /// No copy of its certificate was found: it is revoked, and approved again under a new
-    /// key.
+    /// No copy of its newest certificate was found, or the copies disagree about it: it is
+    /// revoked, and approved again under a new key.
     CertificateNotFound,
 }
 
@@ -340,6 +342,7 @@ pub(super) struct KeyPlan {
     /// The Homeserver's `identity.json` the survey read, where the identity key signed it:
     /// a restore in the recovery's place takes it as read, not read again.
     published: Option<IdentityDoc>,
+    others: OtherCopies,
 }
 
 /// What becomes of each listed app, and what a recovery takes (the module's doc).
@@ -355,6 +358,7 @@ struct Fates {
     /// The client IDs known of the listed apps.
     clients: Vec<AppClient>,
     not_found: Vec<[u8; 16]>,
+    others: OtherCopies,
 }
 
 impl Fates {
@@ -406,6 +410,7 @@ impl Fates {
             clients: self.clients.clone(),
             prev: None,
             pending_distrust: self.picked.clone(),
+            file: None,
         }
     }
 }
@@ -494,8 +499,10 @@ impl Signer {
     /// [`SignerError::Alarm`] while an alarm is held; the Dispatch's or the Homeserver's error.
     pub async fn survey_key_recovery(&mut self) -> Result<KeyRecoverySurvey> {
         self.refresh().await?;
-        let recovering = matches!(self.flow, Some(Flow::KeyRecover { .. }));
-        check_local_restore(&self.state, !recovering && self.flow_blocks_restore())?;
+        // Over a first setup overtaken elsewhere, as [`Signer::restore`] goes.
+        let goes_over = matches!(self.flow, Some(Flow::KeyRecover { .. }))
+            || self.first_setup_overtaken().await;
+        check_local_restore(&self.state, !goes_over && self.flow_blocks_restore())?;
         self.survey_held_records().await
     }
 
@@ -1118,10 +1125,11 @@ impl Signer {
         // No content is added, and the document still leaves a removal its room (Dispatch spec 19
         // question 26; Dispatch wire 3.3).
         state.earlier_distrust.clone_from(&plan.survey.earlier);
+        state.epoch_through = state.epoch_through.max(plan.others.epochs);
         let body = Self::body_on(
             &state,
             &plan.copy,
-            |_| {},
+            |body| take_earliest_ends(body, &plan.others.ends),
             super::SizeCheck::LeaveRemovalRoom,
         )?;
         let doc = {
@@ -1300,6 +1308,13 @@ impl Signer {
         {
             return Err(behind(view.identity_doc.version()));
         }
+        // One of an account created here later, which this service can't have had before the one
+        // it serves: it went back, and nothing built on its copy could replace that backup.
+        if let Some(view) = backed_up.filter(|view| {
+            view.identity_doc.inbox().url == origin && view.account_created > created
+        }) {
+            return Err(behind(view.identity_doc.version()));
+        }
         if let Some(seen) = kept.records_behind.filter(|seen| *seen > copy.version()) {
             return Err(behind(seen));
         }
@@ -1340,6 +1355,7 @@ impl Signer {
             view,
             matched,
             published: published.clone(),
+            others: fates.others,
         })
     }
 
@@ -1385,7 +1401,16 @@ impl Signer {
         answer: &AppsAnswer,
         kind: KeyRecoveryKind,
     ) -> Result<Fates> {
-        let certs = self.found_certs(copy, backed_up, kept, answer).await?;
+        let mut certs = self
+            .found_certs(copy, docs, backed_up, kept, answer)
+            .await?;
+        let others = OtherCopies::of(copy, docs, &certs);
+        // An app whose newest certificate may be another than the copy's keeps none, and goes
+        // as one whose certificate wasn't found: building on the copy's could give it back
+        // rights it lost, and taking the other's could undo what came after that one. The
+        // earlier ones the copy names as renewed stay, and with them the times they ended at.
+        let renewed = |cert: [u8; 32]| copy.body().renewed.iter().any(|entry| entry.cert == cert);
+        certs.retain(|cert| !others.disputed.contains(&cert.app_id()) || renewed(cert.hash()));
         let held = |cert: &[u8; 32]| certs.iter().any(|found| &found.hash() == cert);
         let (revoked, picked) = revoked_for_good(copy, docs, backed_up, kept, answer, kind)?;
         let mut apps = Vec::new();
@@ -1446,16 +1471,19 @@ impl Signer {
             certs,
             clients: known_clients(copy, backed_up, kept),
             not_found,
+            others,
         })
     }
 
     /// The certificates the key verifies, from the backup `backed_up` of any age, the records
-    /// `kept`, the own record on the Homeserver of each app `copy` lists whose certificate
-    /// isn't among them, and last, where that record doesn't carry it, the one the Dispatch's
-    /// `answer` shows ([`served_cert`]).
+    /// `kept`, the own record on the Homeserver of each app `copy` lists where a certificate
+    /// that one of `docs`, `copy` among them, names for it isn't among them, and last, where
+    /// that record doesn't carry it, the one the Dispatch's `answer` shows for `copy`
+    /// ([`served_cert`]).
     async fn found_certs(
         &self,
         copy: &IdentityDoc,
+        docs: &[&IdentityDoc],
         backed_up: Option<&BackupView>,
         kept: &SignerState,
         answer: &AppsAnswer,
@@ -1468,7 +1496,9 @@ impl Signer {
                 .filter_map(|cert| AppCert::verify(cert, &identity).ok()),
         );
         for listed in &copy.body().apps {
-            if certs.iter().any(|cert| cert.hash() == listed.cert) {
+            let found = |cert: [u8; 32]| certs.iter().any(|found| found.hash() == cert);
+            let mut named = docs.iter().filter_map(|d| d.listed_cert(&listed.app_id));
+            if named.all(found) {
                 continue;
             }
             let record = self
@@ -1479,14 +1509,8 @@ impl Signer {
                 .map_err(SignerError::Homeserver)?
                 .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
                 .and_then(|signed| AppRecord::verify(&signed, &identity).ok());
-            // A record carrying another certificate counts for nothing: the copy names this one.
-            let carried = record.is_some_and(|record| {
-                let cert = record.cert().clone();
-                let is_listed = cert.hash() == listed.cert;
-                certs.push(cert);
-                is_listed
-            });
-            if !carried {
+            certs.extend(record.map(|record| record.cert().clone()));
+            if !certs.iter().any(|cert| cert.hash() == listed.cert) {
                 certs.extend(served_cert(answer, listed, &identity));
             }
         }
@@ -1498,6 +1522,63 @@ impl Signer {
             }
         }
         Ok(held)
+    }
+}
+
+/// What the copies seen show beside the one a recovery builds on, which it takes only to trust
+/// an app less (Dispatch spec 12.8).
+#[derive(Clone, Debug, Default)]
+struct OtherCopies {
+    /// The listed apps for which a copy shows another certificate that isn't surely older.
+    disputed: Vec<[u8; 16]>,
+    /// The earlier certificates the copy built on names, with each end a copy shows for one.
+    ends: Vec<RenewedCert>,
+    /// The highest data epoch a copy shows. An app removed may hold its keys.
+    epochs: u64,
+}
+
+impl OtherCopies {
+    /// What `docs`, every copy seen, show beside `base`, the one built on, with `certs` the
+    /// certificates found.
+    fn of(base: &IdentityDoc, docs: &[&IdentityDoc], certs: &[AppCert]) -> Self {
+        let issued = |cert: [u8; 32]| {
+            let found = certs.iter().find(|found| found.hash() == cert);
+            found.map(AppCert::issued_at)
+        };
+        // Issued by devices whose clocks may differ: only one older by more than the tolerance
+        // was surely replaced by the listed one. One nobody holds has no time: it counts where
+        // its copy isn't surely older.
+        let may_be_newer = |doc: &IdentityDoc, other: [u8; 32], listed: [u8; 32]| match (
+            issued(other),
+            issued(listed),
+        ) {
+            (Some(other), Some(listed)) => other.saturating_add(CLOCK_TOLERANCE_MS) >= listed,
+            _ => doc.version() >= base.version() || doc.data_epoch() > base.data_epoch(),
+        };
+        let disputed = base.body().apps.iter().filter(|listed| {
+            docs.iter().any(|doc| {
+                doc.listed_cert(&listed.app_id)
+                    .is_some_and(|cert| cert != listed.cert && may_be_newer(doc, cert, listed.cert))
+            })
+        });
+        let ends = docs.iter().flat_map(|doc| &doc.body().renewed);
+        Self {
+            disputed: disputed.map(|listed| listed.app_id).collect(),
+            ends: ends.filter(|end| end.until.is_some()).copied().collect(),
+            epochs: docs.iter().map(|doc| doc.data_epoch()).max().unwrap_or(0),
+        }
+    }
+}
+
+/// End each earlier certificate `body` names at the earliest of its own end and those `ends`
+/// show for it (Dispatch spec 12.8), as a removed app is distrusted from the earliest time.
+pub(super) fn take_earliest_ends(body: &mut IdentityBody, ends: &[RenewedCert]) {
+    for entry in &mut body.renewed {
+        let shown = ends
+            .iter()
+            .filter(|end| end.app_id == entry.app_id && end.cert == entry.cert)
+            .filter_map(|end| end.until);
+        entry.until = entry.until.into_iter().chain(shown).min();
     }
 }
 
@@ -1571,19 +1652,10 @@ fn loss_found(records: state::ReadRecords, fresh: &SignerState) -> LossFound {
         }) => serde_json::to_vec(backup).ok(),
         _ => None,
     };
-    let enrolled_revoked: Vec<[u8; 16]> = match &flow {
-        Some(Flow::Recover {
-            origin,
-            enrollment: RecoveryEnrollment::Ready { enrollment, .. },
-        }) => Enrollment::verify(enrollment, &identity, origin)
-            .map(|signed| signed.revoked_apps().to_vec())
-            .unwrap_or_default(),
-        Some(Flow::Recover {
-            enrollment: RecoveryEnrollment::Preparing { revoked_apps, .. },
-            ..
-        }) => revoked_apps.clone(),
-        _ => Vec::new(),
-    };
+    let enrolled_revoked = flow
+        .as_ref()
+        .map(|flow| flow.enrolled_revoked(&identity))
+        .unwrap_or_default();
     if let Some(doc) = signed.and_then(|signed| state::stored_identity(signed, &identity).ok()) {
         local.signed_through = Some(local.signed_through.unwrap_or(0).max(doc.version()));
         local.epoch_through = Some(local.epoch_through.unwrap_or(0).max(doc.data_epoch()));
@@ -1703,6 +1775,9 @@ struct LossPlan {
     versions: u64,
     answer: AppsAnswer,
     view: Option<BackupView>,
+    /// The hash of the bytes of the backup on the Homeserver, for one that opened.
+    backup: Option<[u8; 32]>,
+    others: OtherCopies,
 }
 
 impl LossPlan {
@@ -1763,6 +1838,11 @@ impl LossPlan {
                 }
             }
         }
+        // Nor did the user see that an app shown to stay will go.
+        let stays = |app: &[u8; 16]| then.apps.contains(&(*app, AppFate::Stays));
+        if self.others.disputed.iter().any(stays) {
+            return Err(changed());
+        }
         for earlier in &now.earlier {
             let known = then
                 .earlier
@@ -1785,6 +1865,8 @@ impl LossPlan {
             }
         }
         settled.answer.apps.extend(self.answer.apps);
+        settled.others.epochs = settled.others.epochs.max(self.others.epochs);
+        settled.others.ends.extend(self.others.ends);
         Ok(settled)
     }
 }
@@ -1832,7 +1914,7 @@ impl Signer {
         origin: &str,
     ) -> Result<KeyRecoverySurvey> {
         let (signer, found) = Self::loss_target(env, keyring).await?;
-        Ok(signer.loss_plan(&found, origin).await?.survey)
+        Ok(signer.loss_plan(&found, origin, None).await?.survey)
     }
 
     /// Declare a provider loss with the identity key alone, once the user confirmed its
@@ -1853,8 +1935,8 @@ impl Signer {
     /// this install at the next generation, under a new signer ID unless the records show
     /// that it signed that copy itself, built on the copy the survey showed, above every
     /// version any source or the survey showed or the records spent, and its delivery. Its
-    /// backup is written once that delivery has won where the copy names another install,
-    /// names a certificate this install doesn't hold, or there is none; before it otherwise.
+    /// backup is written once that delivery has won, over the very backup the survey read,
+    /// whatever that one names.
     ///
     /// Close an open signer for this identity first ([`Signer::close`]): while one owns its
     /// records, this call is refused with `StoreError::InUse`. Once this returns, the host
@@ -1881,7 +1963,7 @@ impl Signer {
             return Err(stop(KeyRecoveryStop::SurveyChanged));
         };
         let (mut signer, found) = Self::loss_target(env, keyring).await?;
-        let plan = Box::pin(signer.loss_plan(&found, &to))
+        let plan = Box::pin(signer.loss_plan(&found, &to, Some(&shown)))
             .await?
             .settle(&shown)?;
         let identity = signer.state.identity;
@@ -2080,8 +2162,16 @@ impl Signer {
     }
 
     /// Read a provider loss's survey at `to` (the doc of
-    /// [`Signer::survey_provider_loss_with_key`]) over what the store holds, `found`.
-    async fn loss_plan(&self, found: &LossFound, to: &str) -> Result<LossPlan> {
+    /// [`Signer::survey_provider_loss_with_key`]) over what the store holds, `found`. At the
+    /// declaration, the copy of `confirmed`, the plan the user confirmed, counts as read
+    /// again, with the certificates found then: what the others show is judged beside it, also
+    /// where its source no longer answers.
+    async fn loss_plan(
+        &self,
+        found: &LossFound,
+        to: &str,
+        confirmed: Option<&LossPlan>,
+    ) -> Result<LossPlan> {
         let identity = self.state.identity;
         if !pubky_dispatch_core::records::is_origin(to) {
             return Err(SignerError::InvalidData(
@@ -2091,7 +2181,9 @@ impl Signer {
             ));
         }
         let PublishedCopies {
-            opened, published, ..
+            opened,
+            backup_hash,
+            published,
         } = self.read_published().await?;
         let sealed = match &found.sealed {
             Some(bytes) => self.open_backup(bytes)?,
@@ -2110,6 +2202,7 @@ impl Signer {
             )
             .chain(sealed.iter().map(|view| view.identity_doc.clone()))
             .chain(found.marks.iter().cloned())
+            .chain(confirmed.and_then(|plan| plan.base.clone()))
             .collect();
         let copy_of = |answer: &AppsAnswer| {
             answer
@@ -2168,6 +2261,18 @@ impl Signer {
             .iter()
             .map(IdentityDoc::version)
             .fold(found.kept.signed_through, u64::max);
+        // The certificates every service shows, not only the one whose answer counts below.
+        let mut kept = found.kept.clone();
+        let shown = reads.iter().flat_map(|(_, answer)| &answer.apps);
+        kept.certs
+            .extend(shown.filter_map(|status| status.listed_cert.clone()));
+        let confirmed = confirmed.and_then(|plan| plan.view.as_ref());
+        kept.certs.extend(
+            confirmed
+                .iter()
+                .flat_map(|view| &view.certs)
+                .map(|cert| cert.signed().clone()),
+        );
         // The answer of the service holding the base, else of the first that answered, with
         // the revocations and departures every service shows: none of them is dropped.
         let holding = reads
@@ -2242,6 +2347,8 @@ impl Signer {
                 versions: versions.max(floor),
                 answer,
                 view: None,
+                backup: backup_hash,
+                others: OtherCopies::default(),
             }
             .carried());
         };
@@ -2251,7 +2358,7 @@ impl Signer {
         let kind = KeyRecoveryKind::ProviderLoss { lost: Some(lost) };
         let docs: Vec<&IdentityDoc> = seen.iter().collect();
         let mut fates = self
-            .fates(&base, &docs, backed_up, &found.kept, &answer, kind)
+            .fates(&base, &docs, backed_up, &kept, &answer, kind)
             .await?;
         fates.removed_elsewhere(&answer);
         fates.revoked = enrollable(Some(&base), fates.revoked)?;
@@ -2276,6 +2383,8 @@ impl Signer {
             versions,
             answer,
             view: Some(view),
+            backup: backup_hash,
+            others: fates.others,
         }
         .carried())
     }
@@ -2343,10 +2452,20 @@ impl Signer {
                 state
             }
         };
+        // The user confirmed the loss on every copy the survey read, so an alarm held about one
+        // ends here. One raised later is new to them, and stays.
+        let alarmed = state.clone();
+        state.alerts.retain(|alert| !alert.is_signing_alarm());
+        state.number_alerts(&alarmed);
         state.signed_through = state.signed_through.max(plan.versions);
         state.epoch_through = state
             .epoch_through
-            .max(found.local.epoch_through.unwrap_or(0));
+            .max(found.local.epoch_through.unwrap_or(0))
+            .max(plan.others.epochs);
+        state.key_loss = Some(KeyLoss {
+            backup: plan.backup,
+            ends: plan.others.ends.clone(),
+        });
         state.earlier_distrust.clone_from(&plan.survey.earlier);
         // Only the App IDs the survey kept: the enrollment names them all (Dispatch wire 3.7).
         let listed = |app: &[u8; 16]| {
@@ -2574,6 +2693,11 @@ fn fresh_records(mut state: SignerState, local: &RestoreLocal) -> SignerState {
     }
     if local.unusable {
         state.alert(Alert::RecordsReplaced);
+    }
+    for app in &local.flow_revoked {
+        if !state.tombstones.contains(app) {
+            state.tombstones.push(*app);
+        }
     }
     // The removals of a version a damaged flow or a take-over signed, kept as the records' own:
     // as removed App IDs and their times, never as a copy a service must have reached.

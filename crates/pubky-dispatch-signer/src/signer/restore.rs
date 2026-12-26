@@ -220,6 +220,8 @@ pub(super) struct RestoreLocal {
     /// The version a damaged flow or a take-over signed, when it verifies: a source of removals
     /// only. It may never have reached a service, so it is no floor for a backup or a copy.
     pub(super) flow_signed: Option<Box<IdentityDoc>>,
+    /// The App IDs the enrollment of a provider loss in progress names revoked for good.
+    pub(super) flow_revoked: Vec<[u8; 16]>,
     /// Whether these are what is left of records that don't read or verify, whose replacement
     /// raises [`Alert::RecordsReplaced`].
     pub(super) unusable: bool,
@@ -231,9 +233,9 @@ pub(super) enum SavedTakeOver {
     /// It does, as any operation with calls of its own.
     Binds,
     /// It doesn't, unless it has won and its records read: [`Signer::resume_take_over`] always
-    /// goes on with that one, while any other may have lost the one-time key it needs. For the
-    /// calls the user makes with the identity key in hand ([`Signer::restore_own`],
-    /// [`Signer::take_over_signing`]).
+    /// goes on with that one, while any other may have lost the one-time key it needs. Nor does
+    /// a recovery in records that don't read ([`recovers`]). For the calls the user makes with
+    /// the identity key in hand ([`Signer::restore_own`], [`Signer::take_over_signing`]).
     GivenUp,
 }
 
@@ -255,6 +257,7 @@ impl RestoreLocal {
             repair_on_install: None,
             first_account_origin: None,
             flow_signed: None,
+            flow_revoked: Vec::new(),
             unusable: false,
         };
         for copy in &local.copies {
@@ -377,7 +380,8 @@ impl RestoreLocal {
         }
         let verified_flow = flow.as_ref().filter(|_| intact_flow);
         let pending = verified_flow.is_some_and(|flow| {
-            flow.blocks_restore() && !(given_up && matches!(flow, Flow::TakingOver { .. }))
+            let replaced = matches!(flow, Flow::TakingOver { .. }) || recovers(flow, identity);
+            flow.blocks_restore() && !(given_up && replaced)
         });
         let mut local = Self::from_state(state, identity);
         if given_up && let Some(state) = &mut local.state {
@@ -397,6 +401,9 @@ impl RestoreLocal {
             local.signed_through = Some(local.signed_through.unwrap_or(0).max(doc.version()));
             local.epoch_through = Some(local.epoch_through.unwrap_or(0).max(doc.data_epoch()));
             local.flow_signed = Some(Box::new(doc));
+        }
+        if let Some(flow) = &flow {
+            local.flow_revoked = flow.enrolled_revoked(identity);
         }
         if pending
             && local.state.as_ref().is_none_or(|state| {
@@ -427,6 +434,19 @@ impl RestoreLocal {
             return Err(Refusal::FlowInProgress.into());
         }
         Ok(local)
+    }
+}
+
+/// Whether `flow` is a recovery's, of a provider loss or with the key alone: its enrollment, or
+/// the delivery of the start it signed. These calls replace one in usable records too, and with
+/// records that don't read nothing else goes on with it (Dispatch spec 12.8).
+fn recovers(flow: &Flow, identity: &[u8; 32]) -> bool {
+    match flow {
+        Flow::Recover { .. } | Flow::KeyRecover { .. } => true,
+        Flow::Deliver {
+            doc, prev: None, ..
+        } => state::stored_identity(doc, identity).is_ok_and(|start| is_recovery_doc(&start)),
+        _ => false,
     }
 }
 
@@ -469,6 +489,7 @@ pub(super) fn restored_alerts(state: &SignerState) -> Vec<Alert> {
                     | Alert::RenewalsStopped { .. }
                     | Alert::LapsingWithOpenAttempts { .. }
                     | Alert::RenewalRefused { .. }
+                    | Alert::AdmissionNotEnded
                     | Alert::TakeOverRefused
                     | Alert::KeyNotInstalled
             )
@@ -1965,7 +1986,8 @@ impl Signer {
         let (revoked, picked) = verified_removals(&doc, &copies, Some(&view), kept);
         // Every one is kept for good; only those the version lists are revoked again, with
         // their alerts ([`Signer::taken_records`]).
-        for app in revoked {
+        let enrolled = local.into_iter().flat_map(|local| &local.flow_revoked);
+        for app in revoked.into_iter().chain(enrolled.copied()) {
             if !view.revoked_apps.contains(&app) {
                 view.revoked_apps.push(app);
             }
@@ -2095,6 +2117,7 @@ impl Signer {
             // Written, and confirmed where a hand-over's outcome asks it.
             state.backed_up = holds;
             state.backup_owed = false;
+            state.key_loss = None;
             state.alerts.retain(|a| *a != Alert::BackupNotWritten);
         } else {
             state.alert(Alert::BackupNotWritten);
@@ -2338,10 +2361,16 @@ impl Signer {
         // or once its enrollment is answered, which refused the set it was sent with (Dispatch
         // spec 12.6 step 1, 12.8). Its deletion check is withheld too, which would delete the
         // record of an app the enrollment doesn't yet refuse; the declaration keeps both.
-        if self.state.recovering
-            && let Some(base) = state.recovery_base.as_ref()
-        {
-            let base = state::stored_identity(base, &state.identity)?;
+        // A loss declared with the key alone reads the backup it gave up once more after its
+        // delivery: a removal there that its enrollment had no room for is held apart too.
+        let base = match &state.recovery_base {
+            Some(base) if self.state.recovering => {
+                Some(state::stored_identity(base, &state.identity)?)
+            }
+            _ if self.state.key_loss.is_some() => state.newest_doc()?,
+            _ => None,
+        };
+        if let Some(base) = base {
             let withheld: Vec<[u8; 16]> = state
                 .tombstones
                 .iter()

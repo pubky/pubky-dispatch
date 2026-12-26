@@ -956,6 +956,24 @@ pub fn backup_of(world: &World, doc: &IdentityDoc, created: u64, revoked: &[[u8;
     serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap()
 }
 
+/// The signer backup of `doc`, built on `prev`, with the certificates and the account of the one
+/// on the Homeserver.
+pub fn backup_on(world: &World, doc: &IdentityDoc, prev: &IdentityDoc) -> Vec<u8> {
+    let held = world.backup();
+    let records = SignerRecords::new(
+        IdentityKey::from_secret(SECRET),
+        doc.clone(),
+        held.account_created(),
+        &[],
+        held.certs(),
+        Limits::default(),
+        &[],
+        Some(prev.hash()),
+    )
+    .unwrap();
+    serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap()
+}
+
 /// `json` sealed and signed as the signer backup, whatever it holds.
 pub fn sealed_backup(world: &World, json: &[u8], suite: Option<u8>) -> Vec<u8> {
     let identity = world.key.public();
