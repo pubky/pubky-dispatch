@@ -89,7 +89,7 @@ use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
 use super::identity;
 use super::lane::{Came, Corrected, Lane, LaneRequest, Step, no_answer};
-use super::peer::{Asked, Part};
+use super::peer::Part;
 use super::state::key;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use crate::client::answers::AppendAnswer;
@@ -1555,8 +1555,9 @@ enum Reread {
         /// The hash of that copy, and what the app acted by ([`App::authority`]). If the app holds
         /// a newer one now, or acts by another, the message goes by what stands now.
         by: ([u8; 32], [[u8; 32]; 2]),
-        /// No read was under way, so the one asked for began after the answer.
-        after: bool,
+        /// The number of the last read asked for when the answer came
+        /// ([`super::peer::ReadBegan::number`]): only one with a higher number began after it.
+        reads: u64,
         /// What the try came to otherwise.
         tried: Box<Tried>,
     },
@@ -3767,17 +3768,17 @@ impl App {
         };
         match trying.reread.take() {
             None => {}
-            Some(Reread::Refused { by, after, tried }) => {
+            Some(Reread::Refused { by, reads, tried }) => {
                 self.peer_rereads.insert(to, self.now());
                 if by == (doc.hash(), self.authority()) {
-                    let is_same = self.lanes.just_read(&to, self.now()) == Some(Some(by.0));
-                    // One that may have begun before the answer is followed by another.
-                    if is_same && !after {
-                        let after = true;
-                        trying.reread = Some(Reread::Refused { by, after, tried });
+                    let read = self.lanes.just_read(&to, self.now()).flatten();
+                    let same = read.filter(|(_, copy)| *copy == by.0);
+                    // One that began before the answer is followed by another.
+                    if same.is_some_and(|(number, _)| number <= reads) {
+                        trying.reread = Some(Reread::Refused { by, reads, tried });
                         return Ok(Tried::Ask(self.ask_lane_doc(&to)));
                     }
-                    trying.confirmed = is_same;
+                    trying.confirmed = same.is_some();
                     return Ok(*tried);
                 }
             }
@@ -4059,7 +4060,7 @@ impl App {
         lane.reread = true;
         trying.reread = Some(Reread::Refused {
             by: (held.hash(), self.authority()),
-            after: self.open_ask(&item.to, &Asked::Identity).is_none(),
+            reads: self.peer_requests.reads,
             tried: Box::new(tried),
         });
         Ok(Tried::Ask(self.ask_lane_doc(&item.to)))

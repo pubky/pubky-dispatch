@@ -212,13 +212,17 @@ struct OutSince {
     limit_ms: u64,
 }
 
+/// The number of a read ([`super::peer::ReadBegan::number`]) and the hash of the copy it brought,
+/// `None` if it failed. The app may hold a newer copy.
+type Brought = Option<(u64, [u8; 32])>;
+
 struct OpenLane {
     mark: Weak<()>,
     /// Its request, if the longest it takes is known.
     out: Option<OutSince>,
-    /// The last read of its `identity.json` made for the lane, and the hash of the copy it
-    /// brought, `None` if it failed. The lane makes no other while a copy read then would be fresh.
-    read: Option<(SourceReads, Option<[u8; 32]>)>,
+    /// The last read of its `identity.json` made for the lane, and what it brought. The lane
+    /// makes no other while a copy read then would be fresh.
+    read: Option<(SourceReads, Brought)>,
 }
 
 impl OpenLane {
@@ -351,9 +355,8 @@ impl Lanes {
     }
 
     /// Whether the lane open to `to` read its `identity.json` so lately that a copy read then
-    /// would be fresh at `now`, and then the hash of the copy that brought, `None` if it failed.
-    /// The app may hold a newer one.
-    pub(super) fn just_read(&self, to: &[u8; 32], now: u64) -> Option<Option<[u8; 32]>> {
+    /// would be fresh at `now`, and then what that brought.
+    pub(super) fn just_read(&self, to: &[u8; 32], now: u64) -> Option<Brought> {
         let open = self.open.get(to).filter(|open| open.is_held())?;
         let (_, copy) = open.read.filter(|(read, _)| read.is_fresh(now))?;
         Some(copy)
@@ -514,7 +517,8 @@ impl App {
                     dispatch_ms: None,
                 };
                 if let Some(open) = self.lanes.entry(lane) {
-                    open.read = Some((read, answer.copy.as_ref().map(IdentityDoc::hash)));
+                    let copy = answer.copy.as_ref();
+                    open.read = Some((read, copy.map(|copy| (answer.began.number, copy.hash()))));
                 }
                 self.take_identity(answer).await
             }

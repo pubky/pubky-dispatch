@@ -654,9 +654,9 @@ async fn test_lanes_not_hosted_for_good_ends_a_message_whatever_is_looked_up() {
 /// contact's `identity.json` after it that brings the one it was for, to the app it was for. At
 /// what would be the last refusal of a message, the contact is there again under the next
 /// generation, also where a look-up already under way still shows the earlier one or is the only
-/// one that shows the next, the app takes a renewed certificate meanwhile, the read failed or
-/// brought an earlier document, or another message had it made just before: none of them ends the
-/// message.
+/// one that shows the next, the app takes a renewed certificate meanwhile, the read or the look-up
+/// under way failed, the read brought an earlier document, or another message had it made just
+/// before: none of them ends the message.
 #[tokio::test]
 async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again() {
     for case in [
@@ -665,6 +665,7 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
         "next generation by a look-up under way",
         "certificate renewed",
         "read failed",
+        "read failed that was under way",
         "read brought an earlier one",
         "read just before",
     ] {
@@ -701,6 +702,8 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
             "next generation" => next_generation(),
             "next generation after a look-up under way" => {
                 look_up = Some(look_up_under_way(&mut app, &carol, &latent).await);
+                // Which read began first isn't told by the clock.
+                s.w.clock.set_ms(s.w.clock.now_ms() - 1);
                 next_generation();
             }
             "next generation by a look-up under way" => {
@@ -715,6 +718,12 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
                 renew(&s, &mut app).await;
             }
             "read failed" => s.w.homeserver.remove(carol.pubky, IDENTITY_PATH),
+            "read failed that was under way" => {
+                s.w.homeserver.remove(carol.pubky, IDENTITY_PATH);
+                look_up = Some(look_up_under_way(&mut app, &carol, &latent).await);
+                let same = published.clone();
+                s.w.homeserver.put(carol.pubky, IDENTITY_PATH, same);
+            }
             "read brought an earlier one" => {
                 s.w.homeserver.put(carol.pubky, IDENTITY_PATH, earlier);
             }
@@ -731,6 +740,12 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
             matches!(delivery, Some(Delivery::Queued { .. })),
             "{case}: {delivery:?}"
         );
+        if case == "read brought an earlier one" {
+            // That a read confirmed the tries before says nothing about this one, nor the next.
+            s.w.clock.advance_ms(SENDER_REREAD_MS);
+            gone();
+            assert_eq!(app.flush_outbox().await.unwrap().queued, ids, "{case}");
+        }
         // The next refusal counts, as the read after it shows no change.
         s.w.homeserver.put(carol.pubky, IDENTITY_PATH, published);
         s.w.clock.advance_ms(SENDER_REREAD_MS);
