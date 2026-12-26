@@ -671,6 +671,7 @@ For a batch with `OpBatch::first_send_before`, the HTTPS transport checks the ex
 | `TransportError::FirstSendExpired` | The cutoff passed before this request left. An earlier submission of these bytes may still be unresolved. |
 | `TransportError::FirstSendUnavailable` | The transport or clock cannot establish a timely first handoff. Keep the batch for a later decision. |
 | `TransportError::Timeout` | The deadline passed. The service may have applied the request. Resume with the same saved bytes. |
+| `TransportError::GaveWay` | The client stopped waiting because another call waited for the app (`OpBatch::gives_way_to`). The service may have applied the request. The batch is kept and goes again unchanged. A transport never returns this itself. |
 | `TransportError::TooLarge` | The answer exceeded the transport's limit. No usable answer is available. Check the limit and resume the original operation. |
 | `TransportError::InvalidRequest` | The transport could not construct a request, for example because of an invalid header. Fix the input. This error does not give a kept batch the never-sent exception. |
 | `TransportError::UnreadableSignedHeader` | A signed header occurred more than once or could not be represented faithfully. Report its status and discard the answer. The service client maps this to a bad service signature. |
