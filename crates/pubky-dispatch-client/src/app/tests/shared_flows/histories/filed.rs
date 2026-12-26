@@ -358,6 +358,37 @@ async fn test_history_says_what_the_device_has_in_full() {
     assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [true]);
 }
 
+/// A history record read ahead of the feed shows that something moved, and not what. A record that
+/// came back and moved again would otherwise count with what the last index lists alone.
+#[tokio::test]
+async fn test_history_says_nothing_in_full_ahead_of_the_feed() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let target = s.target("a");
+    phone
+        .put_record(&target, &value(&["1"]), vec![])
+        .await
+        .unwrap();
+    let first = move_record_after(&s, &mut phone, "a", &["1"], vec![]).await;
+    tablet.receive(None).await.unwrap();
+    fill(&s, &mut tablet).await;
+    assert!(held(&s, &tablet, "a").await.is_none());
+    assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [true]);
+    let changed = value(&["1", "2"]);
+    phone.put_record(&target, &changed, vec![]).await.unwrap();
+    move_record_after(&s, &mut phone, "a", &["1", "2"], vec![first]).await;
+    tablet.read_record_fresh(&history()).await.unwrap();
+    assert!(held(&s, &tablet, "a").await.is_none());
+    assert_eq!(filed_values(&s, &tablet, "a").await, [value(&["1"])]);
+    assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [false]);
+    tablet.receive(None).await.unwrap();
+    assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [false]);
+    fill(&s, &mut tablet).await;
+    assert_eq!(filed(&s, &tablet, "a").await.len(), 2);
+    assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [true]);
+}
+
 /// A lost part of the index may have listed a record of before the loss in another file too, and a
 /// file that isn't there may show more of it.
 #[tokio::test]
@@ -537,6 +568,7 @@ async fn test_history_shows_no_record_of_a_collection_with_another_history() {
     assert_eq!(phone.filed_records(&closed.name).await.unwrap(), []);
     let shown = phone.filed_records(&items().name).await.unwrap();
     assert_eq!(shown.len(), 1);
+    assert_eq!(in_full(&s, &phone, &["a", "b"], 0).await, [true, false]);
     // The index lists "b" for a record of the first one, of which the file says nothing.
     let cant_tell = Found::CantTell {
         later: false,

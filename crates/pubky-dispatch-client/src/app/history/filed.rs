@@ -19,7 +19,9 @@ use super::super::state::decode;
 use super::super::{App, AppError, ReceiveContext};
 use super::Place;
 use super::files::{Opened, Unusable};
-use super::index::{KeptIndex, Standing, covers, last_index, row_name, row_names, standing};
+use super::index::{
+    KeptIndex, Standing, covers, is_fed, last_index, row_name, row_names, standing,
+};
 use super::look_up::Wanted;
 use super::run::{FilesFor, Reads, Work};
 
@@ -222,10 +224,11 @@ impl App {
     /// last. A record that no file lists is never one of them.
     ///
     /// Until the device has read the current index, the last one it had counts for a record of which
-    /// it holds nothing: of one that came back and moved again it has a copy or the delete. None is
-    /// among them after a provider loss until the indexes are joined, nor where the app can't go by
-    /// the history record, nor where a lost part of the index may have listed the record too, by
-    /// [`Wanted::dated_ms`], nor after a failed save until the next [`App::receive`].
+    /// it holds nothing, where the feed brought the history record: of one that came back and moved
+    /// again it then has a copy or the delete. None is among them after a provider loss until the
+    /// indexes are joined, nor where the app can't go by the history record, nor where a lost part
+    /// of the index may have listed the record too, by [`Wanted::dated_ms`], nor after a failed
+    /// save until the next [`App::receive`].
     ///
     /// # Errors
     ///
@@ -250,18 +253,23 @@ impl App {
                         Standing::Behind(_) => (last_index(&view, &place)?, false),
                         _ => (None, false),
                     };
-                    let kept = kept_files(&view, &place)?;
-                    new.insert(index.map(|index| (index, is_current, known, kept)))
+                    new.insert(index.map(|index| (index, is_current, known)))
                 }
             };
-            let Some((index, is_current, known, kept)) = history else {
+            let Some((index, is_current, known)) = history else {
                 continue;
             };
             let files = index.files_of(&one.key);
-            let has_all = !files.is_empty() && files.iter().all(|file| kept.contains(file));
+            let id = self.collection_id(&one.collection);
+            let mut has_all = !files.is_empty();
+            for file in &files {
+                has_all = has_all && kept_value(&view, &place, &id, &one.key, file)?.is_some();
+            }
             if has_all
                 && !index.root.may_have_listed(one.dated_ms)
-                && (*is_current || view.held(&one.key, None)?.is_none())
+                && (*is_current
+                    || view.held(&one.key, None)?.is_none()
+                        && is_fed(&view, &place, &one.collection)?)
                 && covers(&view, *known, &one.collection, &one.key)?
             {
                 whole.insert(one.key);
