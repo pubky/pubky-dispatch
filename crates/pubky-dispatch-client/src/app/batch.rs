@@ -26,6 +26,7 @@
 //! 5).
 
 use std::collections::BTreeSet;
+use std::collections::btree_map::{BTreeMap, Entry};
 
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::claims::{ClaimEntry, ClaimType, ClaimView, EntryKind};
@@ -2239,16 +2240,30 @@ impl App {
         let Some(service) = self.service_key_of(generation).await? else {
             return Ok(false);
         };
-        let evidence = self.shared_evidence().await?;
+        // Each claim's entries once, however many of them the batch writes.
+        let mut claims = BTreeMap::new();
         let mut signed = Vec::with_capacity(batch.ops().len());
         for op in batch.ops() {
             // A record write the app keeps only as a copy over a delete is no upload.
-            let proof = if let OpKind::RecordPut(put) = &op.body().kind {
-                let held = self.held_record(&put.key).await?;
-                held.and_then(|held| held.proof_of(op.signed()))
-            } else {
-                let held = evidence.ops.iter().find(|held| held.op == *op.signed());
-                held.and_then(|held| held.proof.clone())
+            let proof = match &op.body().kind {
+                OpKind::RecordPut(put) => {
+                    let held = self.held_record(&put.key).await?;
+                    held.and_then(|held| held.proof_of(op.signed()))
+                }
+                OpKind::Claim(fields) => {
+                    let Ok(entry) = fields.check() else {
+                        return Ok(false);
+                    };
+                    let kept = match claims.entry(entry.claim_key) {
+                        Entry::Occupied(kept) => kept.into_mut(),
+                        Entry::Vacant(none) => {
+                            none.insert(self.kept_claim_ops(&entry.claim_key).await?)
+                        }
+                    };
+                    let held = kept.iter().find(|held| held.op == *op.signed());
+                    held.and_then(|held| held.proof.clone())
+                }
+                _ => None,
             };
             let Some(proof) = proof else {
                 return Ok(false);
