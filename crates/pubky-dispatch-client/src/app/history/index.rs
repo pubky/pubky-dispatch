@@ -134,6 +134,9 @@ impl Standing {
     }
 }
 
+/// The first bytes of the keys that files list, by the names of the files.
+pub(super) type FileKeys = BTreeMap<[u8; 32], Vec<[u8; KEY_PREFIX_LEN]>>;
+
 /// A current index as the device has it.
 pub(super) struct KeptIndex {
     /// The name of its root.
@@ -202,11 +205,21 @@ impl KeptIndex {
         self.files.iter().take(self.own).any(|own| own == file)
     }
 
-    /// The first bytes of the keys that `file` lists.
-    pub(super) fn keys_in(&self, file: &[u8; 32]) -> impl Iterator<Item = &[u8; KEY_PREFIX_LEN]> {
-        let at = self.files.iter().position(|named| named == file);
-        let listed = self.keys.iter().filter(move |key| Some(key.file) == at);
-        listed.map(|listed| &listed.prefix)
+    /// The first bytes of the keys that each of `files` lists, but for a file it doesn't know. It
+    /// goes through all keys, unless there is none of these files.
+    pub(super) fn keys_in<T>(&self, files: &BTreeMap<[u8; 32], T>) -> FileKeys {
+        let mut keys = FileKeys::new();
+        if files.is_empty() {
+            return keys;
+        }
+        for listed in &self.keys {
+            if let Some(file) = self.files.get(listed.file)
+                && files.contains_key(file)
+            {
+                keys.entry(*file).or_default().push(listed.prefix);
+            }
+        }
+        keys
     }
 
     /// Whether the index the history record names lists the record at `key` in `file`.

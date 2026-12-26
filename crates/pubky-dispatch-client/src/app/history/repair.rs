@@ -3,8 +3,8 @@
 use super::super::AppError;
 use super::super::records::store_corrupt;
 use super::super::state::Reader;
-use super::filed::{FILE_PREFIX, FileRow, VALUE_PREFIX, is_file_row, is_value_row};
-use super::index::{INDEX_PREFIX, PAGE_PREFIX, is_index_row, is_page_row, row_names};
+use super::filed::{FILE_PREFIX, FileRow, VALUE_PREFIX, file_row, is_file_row, is_value_row};
+use super::index::{INDEX_PREFIX, PAGE_PREFIX, is_index_row, is_page_row};
 use super::moving::{NOTE_PREFIX, is_note_row};
 
 /// Whether a row reads, by its key after the prefix and its value.
@@ -40,8 +40,7 @@ pub(in crate::app) async fn unreadable_rows(
         let mut are_text = true;
         let each = |rest: Vec<u8>, value: Vec<u8>| match String::from_utf8(rest) {
             Ok(rest) if all || !reads(&rest, &value) => {
-                let is_of_a_file = prefix == FILE_PREFIX && row_names(&rest).is_some();
-                let anew = is_of_a_file.then(FileRow::default);
+                let anew = all.then(|| file_row(&rest, &value)).flatten();
                 unreadable.push((format!("{prefix}{rest}"), anew));
             }
             Ok(_) => {}

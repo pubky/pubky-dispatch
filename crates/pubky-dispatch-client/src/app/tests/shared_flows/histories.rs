@@ -331,8 +331,8 @@ struct Lists<'a> {
     /// What a read gives of a file that isn't there.
     absent: Answer,
     listings: AtomicU64,
-    /// Whether it doesn't answer a listing.
-    unlisted: bool,
+    /// The kind of files whose listing it doesn't answer.
+    unlisted: Option<StoredKind>,
     unanswered: Option<String>,
 }
 
@@ -343,7 +343,7 @@ impl<'a> Lists<'a> {
             names,
             absent: || Ok(None),
             listings: AtomicU64::new(0),
-            unlisted: false,
+            unlisted: None,
             unanswered: None,
         }
     }
@@ -394,8 +394,10 @@ impl HistoryHomeserver for Lists<'_> {
         folder: String,
     ) -> BoxFuture<'_, Result<Vec<String>, TransportError>> {
         let before = self.listings.fetch_add(1, SeqCst);
+        let is_kind = |kind: StoredKind| folder.ends_with(&kind.folder("/"));
+        let unlisted = self.unlisted.is_some_and(is_kind);
         Box::pin(async move {
-            if self.unlisted {
+            if unlisted {
                 return Err(TransportError::Timeout);
             }
             let names = self.homeserver.list(identity, folder).await?;

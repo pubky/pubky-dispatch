@@ -9,7 +9,9 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 
 use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
-use pubky_dispatch_core::history::{HistoryFile, key_prefix};
+use pubky_dispatch_core::history::{
+    HistoryFile, KEY_PREFIX_LEN, Sealing, Stored, StoredKind, key_prefix,
+};
 use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::RecordVersion;
 use serde::{Deserialize, Serialize};
@@ -20,7 +22,7 @@ use super::super::{App, AppError, ReceiveContext};
 use super::Place;
 use super::files::{Opened, Unusable};
 use super::index::{
-    KeptIndex, Standing, covers, is_fed, last_index, row_name, row_names, standing,
+    FileKeys, KeptIndex, Standing, covers, is_fed, last_index, row_name, row_names, standing,
 };
 use super::look_up::Wanted;
 use super::run::{FilesFor, Reads, Work};
@@ -43,14 +45,13 @@ struct ValueRow {
 }
 
 /// `histf/<K>/<file>`, of a file that the device has rows of.
-#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 pub(in crate::app) struct FileRow {
     /// Whether it has those of each record. It may lack some after a restore in place that had to
     /// delete a damaged one.
     whole: bool,
-    /// Whether the file was missing at the Homeserver, and others there have each value that the
-    /// device has of it. Each of those has a row of its own, should it go missing too.
-    again: bool,
+    /// With the rows, what makes the file's bytes again, should the Homeserver lose it.
+    sealing: Sealing,
 }
 
 /// What a history file has of a record, as the device keeps it ([`App::filed_records`]).
@@ -103,7 +104,17 @@ pub(super) fn is_value_row(rest: &str, value: &[u8]) -> bool {
 /// Whether `value` reads as the row `histf/<K>/<file>` it is under, `rest` being its key after the
 /// prefix.
 pub(super) fn is_file_row(rest: &str, value: &[u8]) -> bool {
-    row_names(rest).is_some() && decode::<FileRow>(value).is_ok()
+    file_row(rest, value).is_some()
+}
+
+/// That row of a file of which the device may lack some rows, `None` where it doesn't read.
+pub(super) fn file_row(rest: &str, value: &[u8]) -> Option<FileRow> {
+    row_names(rest)?;
+    let row = decode::<FileRow>(value).ok()?;
+    Some(FileRow {
+        whole: false,
+        ..row
+    })
 }
 
 /// What the device has of the record at `key` of the collection `id` in the history file `file` of
@@ -363,84 +374,74 @@ impl App {
         Ok(next.map(|file| Work::Read(Reads::Files(FilesFor::Listed), vec![*file])))
     }
 
-    /// The next history file that the device has rows of and that is missing among `there`, the
-    /// names a listing gave: its name, with a file of each value of it that none there has, as the
-    /// device's rows of those say, or `None` once they have them all. Another device may write
-    /// the same again at once, which does no harm.
-    pub(super) async fn next_lost(
+    /// The history files that the device has rows of and that aren't `there`, among the names a
+    /// listing gave, with the first bytes of the keys that `index` lists in each. One that was too
+    /// large for the Homeserver is left out while that lasts.
+    pub(super) fn missing_files(
         &self,
         place: &Place,
         index: &KeptIndex,
         there: &BTreeSet<[u8; 32]>,
-    ) -> Result<Option<([u8; 32], Option<HistoryFile>)>, AppError> {
+    ) -> Result<FileKeys, AppError> {
         let too_large = &self.state.compared_copies.too_large;
-        for (name, row) in file_rows(&self.history_view(), place)? {
-            let refused = too_large.get(&(name, RecordVersion::NONE));
-            let is_refused = refused.is_some_and(|answer| answer.lasts(&self.state, place));
-            let keys: Vec<_> = index.keys_in(&name).collect();
-            // Without its entry in an index, nothing tells which values it has.
-            if row.again || there.contains(&name) || is_refused || keys.is_empty() {
-                continue;
-            }
-            let (mut file, mut are_there) = (HistoryFile::default(), true);
-            for collection in self.collections_of(place) {
-                for prefix in keys.iter().copied() {
-                    let copies = self.filed_under(&collection, &b64(prefix)).await?;
-                    for copy in copies.iter().filter(|copy| copy.file == name) {
-                        let is_there = copies.iter().any(|other| {
-                            let is_same = other.key == copy.key && other.value == copy.value;
-                            let is_listed = index.lists(&other.file, &other.key);
-                            is_same && is_listed && there.contains(&other.file)
-                        });
-                        if !is_there {
-                            are_there = false;
-                            file.add(&collection, copy.key, &copy.value)?;
-                        }
-                    }
+        let mut missing = file_rows(&self.history_view(), place)?;
+        missing.retain(|name, _| {
+            let refused = too_large.get(&(*name, RecordVersion::NONE));
+            !there.contains(name) && !refused.is_some_and(|r| r.lasts(&self.state, place))
+        });
+        Ok(index.keys_in(&missing))
+    }
+
+    /// The missing file `name`, whose keys begin with `keys`, as it was at the Homeserver, byte for
+    /// byte, from the device's rows of it. `None` where they don't give the same bytes: the device
+    /// lacks a row or its key, or an app of a later version wrote it, or it has a record of a
+    /// collection that this app doesn't know.
+    pub(super) async fn file_again(
+        &self,
+        place: &Place,
+        name: &[u8; 32],
+        keys: &[[u8; KEY_PREFIX_LEN]],
+    ) -> Result<Option<Stored>, AppError> {
+        let row: Option<FileRow> = self.reader().get(&file_key(place, name)).await?;
+        let mut file = HistoryFile::default();
+        for collection in self.collections_of(place) {
+            for prefix in keys {
+                let copies = self.filed_under(&collection, &b64(prefix)).await?;
+                for copy in copies.iter().filter(|copy| copy.file == *name) {
+                    file.add(&collection, copy.key, &copy.value)?;
                 }
             }
-            // One with a value that no file has room for stays as it is.
-            if are_there || !file.records().is_empty() {
-                return Ok(Some((name, (!are_there).then_some(file))));
-            }
         }
-        Ok(None)
+        let Some(FileRow { sealing, .. }) = row.filter(|_| !file.records().is_empty()) else {
+            return Ok(None);
+        };
+        let (binding, json) = (place.binding(&self.state.meta.identity), file.to_json()?);
+        let keys = &self.state.scope_keys;
+        Ok(binding.seal_again(StoredKind::File, keys, name, &sealing, &json)?)
     }
 
-    /// Other files at the Homeserver have what the device has of `file`, which is missing there.
-    pub(super) async fn note_again(
-        &mut self,
-        place: &Place,
-        file: &[u8; 32],
-    ) -> Result<(), AppError> {
-        let key = file_key(place, file);
-        let row: FileRow = self.reader().get(&key).await?.unwrap_or_default();
-        let mut tx = self.tx()?;
-        tx.put(&key, &FileRow { again: true, ..row })?;
-        self.commit(tx).await
-    }
-
-    /// Keep what these files, read under `certificate`, have of each record, before the app gives
-    /// up anything for them.
-    pub(super) async fn keep_files(
+    /// Open the history file `name`, read under `certificate`, and keep what it has of each record,
+    /// before the app gives up anything for it.
+    pub(super) async fn take_file(
         &mut self,
         place: &Place,
         certificate: [u8; 32],
-        files: &BTreeMap<[u8; 32], Opened<HistoryFile>>,
-    ) -> Result<(), AppError> {
-        for (name, file) in files {
-            let closed = match file {
-                Opened::File(file) => {
-                    self.keep_file(place, name, file).await?;
-                    continue;
-                }
-                Opened::Closed(why) => Some(*why),
-                Opened::Gone => None,
-            };
-            let withheld = &mut self.state.withheld_indexes.files;
-            withheld.insert(*name, Unusable::new(certificate, closed));
-        }
-        Ok(())
+        name: &[u8; 32],
+        bytes: Option<&[u8]>,
+    ) -> Result<Opened<HistoryFile>, AppError> {
+        let opened = self.open_history_file(place, name, bytes);
+        let closed = match &opened {
+            Opened::File(file) => {
+                let sealing = Sealing::of(bytes.unwrap_or_default())?;
+                self.keep_file(place, name, file, sealing).await?;
+                return Ok(opened);
+            }
+            Opened::Closed(why) => Some(*why),
+            Opened::Gone => None,
+        };
+        let withheld = &mut self.state.withheld_indexes.files;
+        withheld.insert(*name, Unusable::new(certificate, closed));
+        Ok(opened)
     }
 
     /// Keep what the history file `name` of `place` has of each record, once. The same commit lets
@@ -451,10 +452,11 @@ impl App {
         place: &Place,
         name: &[u8; 32],
         file: &HistoryFile,
+        sealing: Sealing,
     ) -> Result<(), AppError> {
         let done = file_key(place, name);
-        let row: FileRow = self.reader().get(&done).await?.unwrap_or_default();
-        if row.whole {
+        let row: Option<FileRow> = self.reader().get(&done).await?;
+        if row.is_some_and(|row| row.whole) {
             return Ok(());
         }
         let mut tx = self.tx()?;
@@ -485,7 +487,7 @@ impl App {
         }
         let row = FileRow {
             whole: true,
-            again: false,
+            sealing,
         };
         tx.put(&done, &row)?;
         self.commit(tx).await

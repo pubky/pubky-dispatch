@@ -456,7 +456,7 @@ async fn test_history_of_a_sub_scope_begins_with_its_records() {
     }
 }
 
-fn finished_now(movable: &Movable) -> Finished {
+pub(super) fn finished_now(movable: &Movable) -> Finished {
     Finished {
         key: movable.record.key,
         version: movable.record.version,

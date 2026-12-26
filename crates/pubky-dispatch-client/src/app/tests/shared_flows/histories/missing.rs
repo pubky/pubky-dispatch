@@ -1,11 +1,9 @@
-//! History files the Homeserver lost, which an app that still has their values writes again.
-
-use std::collections::BTreeSet;
+//! History files the Homeserver lost, which an app that still has all of them puts back.
 
 use super::super::collection_index::{Counting, Reads, wallet_on};
 use super::filed::{filed_values, fill, left};
 use super::moving::{
-    Failing, MOVE_AFTER, RECORDS, big, finished_of, live_at_dispatch, move_all, paths, put_value,
+    Failing, MOVE_AFTER, RECORDS, big, finished_now, finished_of, move_all, paths, put_value,
     with_finished_records,
 };
 use super::*;
@@ -17,18 +15,36 @@ const MORE: [[&str; 4]; 3] = [
     ["u0", "u1", "u2", "u3"],
 ];
 
+/// The path of a file and its bytes.
+type Lost = (String, Vec<u8>);
+
 /// The paths of the history files the Homeserver has.
 fn files(s: &Setup) -> Vec<String> {
     paths(s, StoredKind::File)
 }
 
+/// The Homeserver loses the file at `path`.
+fn lose(s: &Setup, path: &str) -> Lost {
+    let identity = s.w.alice.public();
+    let bytes = s.w.homeserver.file(identity, path).unwrap();
+    s.w.homeserver.remove(identity, path);
+    (path.to_owned(), bytes)
+}
+
+/// Whether the file is there as it was.
+fn is_back(s: &Setup, (path, bytes): &Lost) -> bool {
+    let there = s.w.homeserver.file(s.w.alice.public(), path);
+    assert!(there.as_ref().is_none_or(|there| there == bytes));
+    there.is_some()
+}
+
 /// A device that moved two files of [`RECORDS`], the first of which the Homeserver has lost.
-async fn with_a_missing_file() -> (Setup, App) {
+async fn with_a_missing_file() -> (Setup, App, Lost) {
     let (s, mut phone) = Box::pin(with_finished_records()).await;
     move_all(&s, &mut phone).await;
     assert_eq!(files(&s).len(), 2);
-    s.w.homeserver.remove(s.w.alice.public(), &files(&s)[0]);
-    (s, phone)
+    let lost = lose(&s, &files(&s)[0]);
+    (s, phone, lost)
 }
 
 /// `app` writes `records` and moves what is finished at `homeserver`, which fills one file: how
@@ -58,64 +74,52 @@ async fn run_with(s: &Setup, app: &mut App, records: &[&str; 4]) -> HistoryRun {
     HistoryRun::moving(finished_of(s, app, &all, 0).await)
 }
 
-/// A new device gets the values of `records` from the files, and lacks none.
-async fn assert_a_new_device_has(s: &Setup, name: &str, records: &[&str]) -> App {
+/// A new device finds the values of `records` in the files, and lacks none.
+async fn assert_a_new_device_finds(s: &Setup, name: &str, records: &[&str]) {
     let mut late = joined(s, name).await;
-    fill(s, &mut late).await;
+    background(s, &mut late).await;
     for natural in records {
-        let values = filed_values(s, &late, natural).await;
-        assert_eq!(values, [big(natural)], "{name}: {natural}");
+        let found = look_up(s, &late, &[natural]).await;
+        assert_eq!(found, [Found::Values(vec![big(natural)])], "{natural}");
     }
+    fill(s, &mut late).await;
     assert_eq!(left(&late).await, 0, "{name}");
-    late
 }
 
-/// The app writes again what it has of a missing file, once: the index goes on listing that one,
-/// and later runs only list the folder. The files written again are written once more when they
-/// are lost too.
+/// The app puts a missing file back as it was, whenever it is lost, and all of them in one run that
+/// lists the folder once. The index lists each file once, as before.
 #[tokio::test]
-async fn test_history_writes_a_missing_file_again_once() {
-    let (s, mut phone) = Box::pin(with_a_missing_file()).await;
+async fn test_history_puts_a_missing_file_back() {
+    let (s, mut phone, lost) = Box::pin(with_a_missing_file()).await;
     let homeserver = Lists::new(&s, |_, names| names);
-    let before = files(&s);
-    // What moves now, and the missing file. It is listed before that is written, then to see that
-    // all is there, and then no other is missing.
+    // What moves now, and the missing file.
     let more = move_more(&s, &mut phone, &homeserver, &MORE[0]).await;
-    assert_eq!(more, (2, 3));
-    let late = assert_a_new_device_has(&s, "late", &RECORDS).await;
-    // A look-up goes by all files the index lists.
-    let mut told = BTreeSet::new();
-    for natural in &RECORDS[..8] {
-        let found = look_up(&s, &late, &[natural]).await.remove(0);
-        let values = vec![big(natural)];
-        if found == Found::Values(values.clone()) {
-            told.insert(*natural);
-        } else {
-            let later = false;
-            assert_eq!(found, Found::CantTell { later, values }, "{natural}");
-        }
-    }
-    assert_eq!(told.len(), 4);
+    assert_eq!(more, (2, 1));
+    assert!(is_back(&s, &lost));
+    assert_a_new_device_finds(&s, "late", &RECORDS[..8]).await;
     let mut phone = restarted(&s, phone).await;
-    let again = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
-    assert_eq!(again, (1, 1));
+    let more = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
+    assert_eq!(more, (1, 1));
+    let all: Vec<_> = files(&s).iter().map(|path| lose(&s, path)).collect();
+    assert_eq!(all.len(), 4);
     // Nothing is listed where nothing moves.
     assert_eq!(move_all(&s, &mut phone).await, 0);
-    let second = files(&s);
-    for path in second.iter().filter(|path| !before.contains(path)) {
-        s.w.homeserver.remove(s.w.alice.public(), path);
+    let more = move_more(&s, &mut phone, &homeserver, &MORE[2]).await;
+    assert_eq!(more, (5, 1));
+    assert!(all.iter().all(|lost| is_back(&s, lost)));
+    let mut listed = 0;
+    for page in pages_there(&s) {
+        let page = unb64_array(&page).unwrap();
+        let page = stored_json(&s, &phone, StoredKind::Page, &page);
+        listed += page["files"].as_array().unwrap().len();
     }
-    // Three were lost: two that moved, and the one written again, for both that had its values.
-    let again = move_more(&s, &mut phone, &homeserver, &MORE[2]).await;
-    assert_eq!(again, (4, 7));
-    let all: Vec<_> = RECORDS.iter().chain(&MORE[0]).copied().collect();
-    assert_a_new_device_has(&s, "later", &all).await;
+    assert_eq!(listed, 5);
 }
 
-/// An app that never read the missing file has nothing to write, and says what it lacks.
+/// An app that never read the missing file has nothing to put back, and says what it lacks.
 #[tokio::test]
-async fn test_history_writes_no_missing_file_it_never_read() {
-    let (s, mut phone) = Box::pin(with_a_missing_file()).await;
+async fn test_history_puts_no_missing_file_back_that_it_never_read() {
+    let (s, mut phone, lost) = Box::pin(with_a_missing_file()).await;
     let mut tablet = joined(&s, "tablet").await;
     tablet.list_collection(&items()).await.unwrap();
     let homeserver = Lists::new(&s, |_, names| names);
@@ -125,21 +129,22 @@ async fn test_history_writes_no_missing_file_it_never_read() {
     // The other one still does.
     phone.receive(None).await.unwrap();
     let more = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
-    assert_eq!(more, (2, 3));
-    tablet.receive(None).await.unwrap();
+    assert_eq!(more, (2, 1));
+    assert!(is_back(&s, &lost));
+    let mut tablet = restarted(&s, tablet).await;
     fill(&s, &mut tablet).await;
     assert_eq!(left(&tablet).await, 0);
 }
 
-/// Without a whole listing no file is missing: nothing is written again, nothing is lacking, and
-/// the next run that moves goes on.
+/// Without a whole listing no file is missing: nothing is put back, nothing is lacking, and the
+/// next run that moves goes on.
 #[tokio::test]
 async fn test_history_takes_no_file_for_missing_without_a_whole_listing() {
     for case in ["no answer", "a name cut off", "names left out"] {
-        let (s, mut phone) = Box::pin(with_a_missing_file()).await;
+        let (s, mut phone, lost) = Box::pin(with_a_missing_file()).await;
         let mut homeserver = Lists::new(&s, |_, names| names);
         match case {
-            "no answer" => homeserver.unlisted = true,
+            "no answer" => homeserver.unlisted = Some(StoredKind::File),
             "a name cut off" => {
                 homeserver.names = |_, mut names| {
                     names.push("cut".into());
@@ -153,28 +158,22 @@ async fn test_history_takes_no_file_for_missing_without_a_whole_listing() {
         assert_eq!(left(&phone).await, 0, "{case}");
         let homeserver = Lists::new(&s, |_, names| names);
         let more = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
-        assert_eq!(more, (2, 3), "{case}");
-        assert_a_new_device_has(&s, "late", &RECORDS).await;
+        assert_eq!(more, (2, 1), "{case}");
+        assert!(is_back(&s, &lost));
     }
 }
 
-/// The app stops while it writes a missing file again, before that file is at the Homeserver or
-/// before an index lists it. It goes on after a restart and writes nothing twice.
+/// The app stops as it puts a file back, before that is at the Homeserver or before it took the
+/// answer. The next run after a restart puts it back if it isn't there.
 #[tokio::test]
-async fn test_history_writes_a_missing_file_again_after_a_stop() {
+async fn test_history_puts_a_missing_file_back_after_a_stop() {
     for is_there in [true, false] {
-        let (s, mut phone) = Box::pin(with_a_missing_file()).await;
+        let (s, mut phone, lost) = Box::pin(with_a_missing_file()).await;
         let mut run = run_with(&s, &mut phone, &MORE[0]).await;
         let mut stops = false;
         while let Some(task) = phone.next_history_task(&mut run).await.unwrap() {
-            let before = files(&s);
             let answer = task.run(s.w.homeserver.as_ref()).await;
-            // The second new file, after the one with what moves now.
-            if files(&s).len() == 3 && before.len() == 2 {
-                if !is_there {
-                    let new = files(&s).into_iter().find(|path| !before.contains(path));
-                    s.w.homeserver.remove(s.w.alice.public(), &new.unwrap());
-                }
+            if is_back(&s, &lost) {
                 stops = true;
                 break;
             }
@@ -182,131 +181,93 @@ async fn test_history_writes_a_missing_file_again_after_a_stop() {
         }
         assert!(stops);
         drop(run);
-        assert_eq!(files(&s).len(), 2 + usize::from(is_there));
+        if !is_there {
+            lose(&s, &lost.0);
+        }
         let mut phone = restarted(&s, phone).await;
         let homeserver = Lists::new(&s, |_, names| names);
-        move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
-        assert_eq!(files(&s).len(), 4, "{is_there}");
-        assert_a_new_device_has(&s, "late", &RECORDS).await;
-        let more = move_more(&s, &mut phone, &homeserver, &MORE[2]).await;
-        assert_eq!(more, (1, 1), "{is_there}");
+        let more = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
+        assert_eq!(more, (2 - usize::from(is_there), 1));
+        assert!(is_back(&s, &lost));
     }
 }
 
-/// A value that another file there has isn't written again. One that differs is, whichever file
-/// the index lists last: it may be the one with what was added.
+/// Two devices find the same file missing and write the same.
 #[tokio::test]
-async fn test_history_writes_again_what_no_other_file_has() {
-    for lost_first in [true, false] {
-        let (s, mut phone) = Box::pin(with_finished_records()).await;
-        let lost = put_file(&s, &phone, &[("a", &["1"]), ("b", &["1", "2"])]);
-        let other = put_file(&s, &phone, &[("a", &["1"]), ("b", &["1"])]);
-        let mut listed = vec![lost.clone(), other];
-        if !lost_first {
-            listed.reverse();
+async fn test_history_two_devices_put_a_missing_file_back() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    move_all(&s, &mut phone).await;
+    let mut tablet = joined(&s, "tablet").await;
+    fill(&s, &mut tablet).await;
+    let lost = lose(&s, &files(&s)[0]);
+    let homeserver = Lists::new(&s, |_, names| names);
+    let mut run = run_with(&s, &mut phone, &MORE[0]).await;
+    let mut has_moved = false;
+    while let Some(task) = phone.next_history_task(&mut run).await.unwrap() {
+        // The phone has listed the folder: this task is the write.
+        if homeserver.listings.load(SeqCst) == 1 {
+            tablet.receive(None).await.unwrap();
+            let more = move_more(&s, &mut tablet, &homeserver, &MORE[1]).await;
+            assert_eq!(more, (2, 1));
+            assert!(is_back(&s, &lost));
+            has_moved = true;
         }
-        let root = put_index(&s, &phone, &listed);
-        name_root(&mut phone, root).await;
-        fill(&s, &mut phone).await;
-        spoil(&s, StoredKind::File, &lost.name, None);
-        move_all(&s, &mut phone).await;
-        // The other one, two with what moved and the new one.
-        assert_eq!(files(&s).len(), 4);
-        let mut late = joined(&s, "late").await;
-        fill(&s, &mut late).await;
-        assert_eq!(filed_values(&s, &late, "a").await, [value(&["1"])]);
-        let mut both = filed_values(&s, &late, "b").await;
-        both.sort_by_key(Vec::len);
-        assert_eq!(both, [value(&["1"]), value(&["1", "2"])]);
+        let answer = task.run(&homeserver).await;
+        phone.finish_history_task(&mut run, answer).await.unwrap();
     }
+    assert!(has_moved && is_back(&s, &lost));
+    assert_eq!(files(&s).len(), 4);
+    assert_a_new_device_finds(&s, "late", &RECORDS[..8]).await;
 }
 
-/// A record of the missing file came back with the same value. It goes with the file that has it
-/// again only where this run may move it.
-#[tokio::test]
-async fn test_history_deletes_only_due_records_with_a_file_written_again() {
-    for is_due in [true, false] {
-        let (s, mut phone) = Box::pin(with_a_missing_file()).await;
-        let mut lost = Vec::new();
-        for natural in &RECORDS[..8] {
-            let copies = super::filed::filed(&s, &phone, natural).await;
-            if paths(&s, StoredKind::File) != [StoredKind::File.path(FOLDER, &copies[0].file)] {
-                lost.push(*natural);
-            }
-        }
-        assert_eq!(lost.len(), 4);
-        let back = lost[0];
-        for natural in &MORE[0] {
-            put_value(&s, &mut phone, natural, &big(natural)).await;
-        }
-        if !is_due {
-            s.w.clock.advance_ms(MOVE_AFTER);
-        }
-        phone.read_record(&s.target(back)).await.unwrap();
-        put_value(&s, &mut phone, back, &big(back)).await;
-        if is_due {
-            s.w.clock.advance_ms(MOVE_AFTER);
-        }
-        phone.receive(None).await.unwrap();
-        let all: Vec<_> = RECORDS.iter().chain(&MORE[0]).copied().collect();
-        let mut run = HistoryRun::moving(finished_of(&s, &phone, &all, 0).await);
-        finish(&s, &mut phone, &mut run).await;
-        // It is the last one, so it is in no file with what moved.
-        assert_eq!(files(&s).len(), 3);
-        assert_eq!(live_at_dispatch(&s, &phone, back), !is_due);
-        let mut late = joined(&s, "late").await;
-        fill(&s, &mut late).await;
-        assert_eq!(filed_values(&s, &late, back).await, [big(back)]);
-    }
-}
-
-/// A missing file whose values are too large for the Homeserver waits for a restart, and the next
-/// run writes another one.
+/// Missing files that the Homeserver takes no more, for their size, wait for a restart. Each is
+/// tried once, so one doesn't hold up the others.
 #[tokio::test]
 async fn test_history_missing_file_too_large_for_the_homeserver_holds_no_other_up() {
-    let (s, mut phone) = Box::pin(with_a_missing_file()).await;
-    s.w.homeserver.remove(s.w.alice.public(), &files(&s)[0]);
+    let (s, mut phone, first) = Box::pin(with_a_missing_file()).await;
+    let second = lose(&s, &files(&s)[0]);
     let mut refuses = Failing::after(&s.w.homeserver, usize::MAX);
     refuses.refuses = Some((StoredKind::File, TransportError::TooLarge(1)));
     let mut run = run_with(&s, &mut phone, &MORE[0]).await;
+    let mut tasks = 0;
     while let Some(task) = phone.next_history_task(&mut run).await.unwrap() {
-        let homeserver: &dyn HistoryHomeserver = match files(&s).len() {
-            0 => s.w.homeserver.as_ref(),
-            _ => &refuses,
+        let is_moved = !files(&s).is_empty();
+        let homeserver: &dyn HistoryHomeserver = if is_moved {
+            &refuses
+        } else {
+            s.w.homeserver.as_ref()
         };
+        tasks += usize::from(is_moved);
         let answer = task.run(homeserver).await;
         phone.finish_history_task(&mut run, answer).await.unwrap();
     }
     drop(run);
     assert_eq!(files(&s).len(), 1);
+    // The root and the page that the move replaced go, then the listing and the two files.
+    assert_eq!(tasks, 4);
     let homeserver = Lists::new(&s, |_, names| names);
     let more = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
-    assert_eq!(more, (2, 3));
+    assert_eq!(more, (1, 1));
     let mut phone = restarted(&s, phone).await;
     let more = move_more(&s, &mut phone, &homeserver, &MORE[2]).await;
-    assert_eq!(more, (2, 3));
-    assert_a_new_device_has(&s, "late", &RECORDS).await;
+    assert_eq!(more, (3, 1));
+    assert!(is_back(&s, &first) && is_back(&s, &second));
 }
 
-/// The device may have lost a row of any file with a damaged one. It still writes a missing file
-/// again, with all it has of it. Should that file come back, the app reads the rest of it, and
-/// writes that again too once the file is missing once more.
+/// With a damaged row the device may lack a value of any file. It still puts a missing one back
+/// that it has all of, and nothing in place of the one it lacks something of. Should that one come
+/// back, the app reads it, and has all of it again.
 #[tokio::test]
-async fn test_history_writes_a_missing_file_again_after_a_damaged_row() {
+async fn test_history_puts_a_missing_file_back_after_a_damaged_row() {
     for is_of_missing in [false, true] {
-        let (s, mut phone) = Box::pin(with_finished_records()).await;
-        move_all(&s, &mut phone).await;
-        let (identity, missing) = (s.w.alice.public(), files(&s).remove(0));
-        let bytes = s.w.homeserver.file(identity, &missing).unwrap();
-        s.w.homeserver.remove(identity, &missing);
+        let (s, mut phone, lost) = Box::pin(with_a_missing_file()).await;
         let backup = phone.backup().await.unwrap();
         let there = files(&s)[0].rsplit('/').next().unwrap().to_owned();
         let rows = phone.reader().scan_raw("histr/").await.unwrap();
         let mut rows = rows.into_iter().map(|(rest, _)| rest);
         let damaged = rows.find(|rest| rest.ends_with(&there) != is_of_missing);
-        let damaged = damaged.unwrap();
         let mut tx = phone.tx().unwrap();
-        let key = format!("histr/{damaged}");
+        let key = format!("histr/{}", damaged.unwrap());
         tx.put_raw(&key, b"not a value".to_vec()).unwrap();
         phone.commit(tx).await.unwrap();
         drop(phone);
@@ -314,55 +275,91 @@ async fn test_history_writes_a_missing_file_again_after_a_damaged_row() {
         let mut phone = Box::pin(restored).await.unwrap();
         phone.receive(None).await.unwrap();
         let homeserver = Lists::new(&s, |_, names| names);
+        let lacks = usize::from(is_of_missing);
         let more = move_more(&s, &mut phone, &homeserver, &MORE[0]).await;
-        assert_eq!(more, (2, 3), "{is_of_missing}");
-        let mut late = joined(&s, "late").await;
-        fill(&s, &mut late).await;
-        for app in [&phone, &late] {
-            assert_eq!(left(app).await, usize::from(is_of_missing));
-            let mut lacks = Vec::new();
-            for natural in &RECORDS[..8] {
-                if filed_values(&s, app, natural).await.is_empty() {
-                    lacks.push(*natural);
-                }
-            }
-            assert_eq!(lacks.len(), usize::from(is_of_missing));
-            for natural in lacks {
-                assert_eq!(look_up(&s, app, &[natural]).await, [FOUND_LOST]);
+        assert_eq!(more, (2 - lacks, 1));
+        assert_eq!(is_back(&s, &lost), !is_of_missing);
+        assert_eq!(left(&phone).await, lacks);
+        let mut without = 0;
+        for natural in &RECORDS[..8] {
+            if filed_values(&s, &phone, natural).await.is_empty() {
+                assert_eq!(look_up(&s, &phone, &[natural]).await, [FOUND_LOST]);
+                without += 1;
             }
         }
-        // With what is left of it there, it is looked at no more.
-        let more = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
-        assert_eq!(more, (1, 1), "{is_of_missing}");
-        s.w.homeserver.put(identity, &missing, bytes);
+        assert_eq!(without, lacks);
+        let (path, bytes) = &lost;
+        s.w.homeserver.put(s.w.alice.public(), path, bytes.clone());
         let mut phone = restarted(&s, phone).await;
         fill(&s, &mut phone).await;
         assert_eq!(left(&phone).await, 0);
-        s.w.homeserver.remove(identity, &missing);
-        let (more, _) = move_more(&s, &mut phone, &homeserver, &MORE[2]).await;
-        assert_eq!(more, 1 + usize::from(is_of_missing));
-        assert_a_new_device_has(&s, "later", &RECORDS[..8]).await;
+        lose(&s, path);
+        let more = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
+        assert_eq!(more, (2, 1));
+        assert!(is_back(&s, &lost));
     }
 }
 
-/// A file that no index on the device lists stays as it is: nothing says which values it has.
+/// An app that doesn't know a collection yet can't tell its records in a file, so it doesn't put
+/// that file back. It does once it knows the collection.
 #[tokio::test]
-async fn test_history_settles_no_missing_file_that_no_index_lists() {
-    let (s, mut phone) = Box::pin(with_a_missing_file()).await;
-    let place = b64(&phone.record_key(&history()).unwrap());
-    let unlisted = format!("histf/{place}/{}", b64(&[7; 32]));
-    let row = json!({ "whole": true, "again": false });
-    let mut tx = phone.tx().unwrap();
-    tx.put(&unlisted, &row).unwrap();
-    phone.commit(tx).await.unwrap();
+async fn test_history_puts_a_file_with_an_unknown_collection_back_once_it_knows_it() {
+    let (s, mut phone) = Box::pin(with_finished_records()).await;
+    let others = Collection::new("sample.others", items().policy);
+    let mut file = HistoryFile::default();
+    for (natural, collection) in [("a", &items().name), ("b", &others.name)] {
+        let key = phone.record_key(&s.target(natural)).unwrap();
+        file.add(collection, key, &value(&["1"])).unwrap();
+    }
+    let name = put_stored(&s, &phone, StoredKind::File, &file.to_json().unwrap());
+    let root = put_index(&s, &phone, &[file.listed(name).unwrap()]);
+    name_root(&mut phone, root).await;
+    fill(&s, &mut phone).await;
+    let lost = lose(&s, &StoredKind::File.path(FOLDER, &name));
     let homeserver = Lists::new(&s, |_, names| names);
+    // Three with what moves, and nothing for the lost one.
     let more = move_more(&s, &mut phone, &homeserver, &MORE[0]).await;
-    assert_eq!(more, (2, 3));
-    let rows: Vec<(String, Value)> = phone.reader().scan("histf/").await.unwrap();
-    let settled = rows.iter().filter(|(_, row)| row["again"] == true);
-    assert_eq!(settled.count(), 1);
-    let kept: Value = phone.reader().get(&unlisted).await.unwrap().unwrap();
-    assert_eq!(kept, row);
+    assert_eq!(more, (3, 1));
+    assert!(!is_back(&s, &lost));
+    let collections = vec![items(), others, history().collection];
+    *s.protocol.collections.lock().unwrap() = Some(collections);
+    let mut phone = restarted(&s, phone).await;
+    let more = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
+    assert_eq!(more, (2, 1));
+    assert!(is_back(&s, &lost));
+}
+
+/// A listing that isn't answered after the moves of one history holds up no other history.
+#[tokio::test]
+async fn test_history_failed_look_for_missing_files_holds_no_other_history_up() {
+    let fixed = Policy::new("sample-a", &["sample-a"]);
+    let items = Collection::with_sub_scopes("sample.items", fixed.clone());
+    let histories = Collection::with_sub_scopes("sample.history", fixed.permanent(None));
+    let s = with_history();
+    *s.protocol.collections.lock().unwrap() = Some(vec![items.clone(), histories]);
+    let mut phone = joined(&s, "phone").await;
+    let members = [items.clone(), items.sub_scope("shop").unwrap()];
+    for member in &members {
+        for natural in RECORDS {
+            let target = RecordTarget::new(member.clone(), natural.as_bytes());
+            let value = big(natural);
+            phone.put_record(&target, &value, vec![]).await.unwrap();
+        }
+    }
+    s.w.clock.advance_ms(MOVE_AFTER);
+    phone.receive(None).await.unwrap();
+    let movable = phone.movable(&[&items.name], &Default::default()).await;
+    let finished = movable.unwrap().iter().map(finished_now).collect();
+    let mut homeserver = Lists::new(&s, |_, names| names);
+    homeserver.unlisted = Some(StoredKind::File);
+    let mut run = HistoryRun::moving(finished);
+    finish_at(&homeserver, &mut phone, &mut run).await;
+    for member in &members {
+        let folder = s.protocol.history_of("", &member.policy).unwrap().folder;
+        let files = StoredKind::File.folder(&folder);
+        let files = s.w.homeserver.paths(&s.w.alice.public(), &files);
+        assert_eq!(files.len(), 2, "{folder}");
+    }
 }
 
 /// Once the missing files are there again, a run that moves records reads as much of the store as
@@ -401,9 +398,8 @@ async fn test_history_run_after_a_repair_reads_no_missing_file_again() {
             spoil(&s, StoredKind::File, &file.name, None);
         }
         let homeserver = Lists::new(&s, |_, names| names);
-        let (more, listings) = move_more(&s, &mut phone, &homeserver, &MORE[0]).await;
-        let again = if is_read { lost } else { 0 };
-        assert_eq!((more, listings), (1 + again, 1 + 2 * again as u64));
+        let more = move_more(&s, &mut phone, &homeserver, &MORE[0]).await;
+        assert_eq!(more, (1 + if is_read { lost } else { 0 }, 1));
         let mut run = run_with(&s, &mut phone, &MORE[1]).await;
         store.take();
         finish(&s, &mut phone, &mut run).await;
@@ -413,12 +409,13 @@ async fn test_history_run_after_a_repair_reads_no_missing_file_again() {
     assert!(costs.iter().all(|cost| *cost == costs[0]), "{costs:?}");
 }
 
-/// A Homeserver that has nothing of the folder, as a new one without a copy, gets everything the
-/// device has, one file in each task.
+/// A Homeserver that has nothing of the folder, as a new one without a copy, gets every file the
+/// device has all of.
 #[tokio::test]
 async fn test_history_gives_an_empty_homeserver_all_it_has() {
-    let (s, mut phone) = Box::pin(with_a_missing_file()).await;
-    for kind in [StoredKind::File, StoredKind::Page, StoredKind::Root] {
+    let (s, mut phone, lost) = Box::pin(with_a_missing_file()).await;
+    let second = lose(&s, &files(&s)[0]);
+    for kind in [StoredKind::Page, StoredKind::Root] {
         for path in paths(&s, kind) {
             s.w.homeserver.remove(s.w.alice.public(), &path);
         }
@@ -426,5 +423,6 @@ async fn test_history_gives_an_empty_homeserver_all_it_has() {
     let homeserver = Lists::new(&s, |_, names| names);
     let (more, _) = move_more(&s, &mut phone, &homeserver, &MORE[0]).await;
     assert_eq!(more, 3);
-    assert_a_new_device_has(&s, "late", &RECORDS).await;
+    assert!(is_back(&s, &lost) && is_back(&s, &second));
+    assert_a_new_device_finds(&s, "late", &RECORDS[..8]).await;
 }

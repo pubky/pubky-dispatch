@@ -25,7 +25,7 @@ pub(in crate::app) struct ComparedCopies {
     /// The finished records whose value the file doesn't have.
     pub(super) finished: Compared,
     /// The finished records, by key and version, of the files that were too large for the
-    /// Homeserver, and without a version the names of the missing files whose values were.
+    /// Homeserver, and by its name, without a version, each such file that it had lost.
     pub(super) too_large: BTreeMap<([u8; 32], RecordVersion), Unusable>,
 }
 
