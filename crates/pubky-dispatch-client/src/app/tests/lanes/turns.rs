@@ -716,7 +716,7 @@ async fn test_turns_refusal_counts_though_the_first_read_was_cut_short() {
 
 /// A contact's Dispatch says that it doesn't host the contact, whose Homeserver takes longer than a
 /// turn, and others wait for the place all the time. What the read shows counts all the same: the
-/// refusal, or a newer document. The Dispatch that names is asked in the next turn, and once.
+/// refusal, or a newer document, by which the message goes.
 #[tokio::test]
 async fn test_turns_document_in_doubt_is_read_once_though_others_wait() {
     for moved in [false, true] {
@@ -741,10 +741,7 @@ async fn test_turns_document_in_doubt_is_read_once_though_others_wait() {
         assert_eq!(s.reads_of(&carol.pubky), 2, "{moved}");
         assert_eq!(carol.silent.paths.lock().unwrap().len(), 1, "{moved}");
         match next {
-            Some(next) => {
-                assert_eq!(next.dispatch.received(), ids);
-                assert_eq!(next.asked("PUT peers"), 1);
-            }
+            Some(next) => assert_eq!(next.dispatch.received(), ids),
             None => assert!(refusal_counted(&app, &ids[0]).await),
         }
     }

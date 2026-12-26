@@ -3838,12 +3838,8 @@ impl App {
                         Tried::Queued(why)
                     });
                 }
-                return Ok(Tried::Again);
             }
-            Some(Reread::NewApp(current)) => {
-                self.take_stale_key(&to, &doc, &current).await?;
-                return Ok(Tried::Again);
-            }
+            Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
         }
         // The directory just read isn't of the copy held now, which it may have brought itself, or
         // it was out of date already when it came: it is read again, once a lane. A recipient that
