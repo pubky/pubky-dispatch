@@ -27,7 +27,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use pubky_dispatch::{
-    http::{DispatchResponse, Handler},
+    http::Handler,
     keys::{FileKeyStore, KeyFuture, KeyId, KeyStore, ServiceKey, ServiceSigner},
     limits::Limits,
     service::{PushRound, RelayRoute, Resolver, Service},
@@ -45,7 +45,7 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
+use support::{revoke_time as at, *};
 
 const RELAY: &str = "https://push.example/v1/hook";
 const H1: &str = "handle-one-Kt8fSp";
@@ -58,22 +58,6 @@ fn public_ip() -> IpAddr {
 /// Where `fast.example`, another account's relay, resolves.
 fn fast_ip() -> IpAddr {
     "93.184.216.35".parse().expect("address")
-}
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-fn at() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
 }
 
 /// What the relay answers.

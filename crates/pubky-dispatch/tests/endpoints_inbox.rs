@@ -29,32 +29,7 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-fn at() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code_of(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
-}
-
-fn doc(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
-}
+use support::{revoke_time as at, *};
 
 /// An envelope for alice's wallet's receive key, of `byte` repeated.
 fn to_wallet(byte: u8, notify: bool) -> Vec<u8> {

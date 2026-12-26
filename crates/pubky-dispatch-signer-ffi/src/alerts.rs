@@ -914,69 +914,20 @@ mod tests {
     #[cfg(feature = "test-fixtures")]
     mod scripted {
         use super::*;
-        use crate::{
-            AlertKind, FixtureService, HomeserverFailure, HostHomeserver, HostVault, SignerStatus,
-            VaultAddOutcome, VaultFailure, protocol, test_host::MemoryHost,
-        };
+        use crate::test_host::MemoryHost;
+        use crate::test_host::scripted::{Home, ReadOnlyVault, bounded};
+        use crate::{AlertKind, FixtureService, HostHomeserver, SignerStatus, protocol};
         use pubky_dispatch_core::records::SIGNER_BACKUP_PATH;
-        use std::{collections::BTreeMap, sync::Mutex};
 
-        const SEED: [u8; 32] = [
-            0xf6, 0x98, 0x6c, 0xa5, 0x7b, 0xe7, 0x38, 0xd6, 0x81, 0x45, 0xe3, 0xc0, 0x6e, 0xf2,
-            0xd1, 0xdc, 0x30, 0x25, 0x95, 0x2f, 0xc2, 0xbe, 0x9d, 0x62, 0x46, 0xc6, 0x49, 0x74,
-            0x10, 0x51, 0x91, 0x42,
-        ];
         const ORIGIN: &str = "https://dispatch.example";
-
-        struct Vault;
-
-        impl HostVault for Vault {
-            fn load(&self) -> Result<Option<Vec<u8>>, VaultFailure> {
-                Ok(Some(SEED.to_vec()))
-            }
-            fn add(&self, _: Vec<u8>) -> Result<VaultAddOutcome, VaultFailure> {
-                Err(VaultFailure::Locked)
-            }
-            fn delete(&self, _: Vec<u8>) -> Result<(), VaultFailure> {
-                Err(VaultFailure::Locked)
-            }
-        }
-
-        #[derive(Clone, Default)]
-        struct Home {
-            files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
-        }
-
-        #[async_trait::async_trait]
-        impl HostHomeserver for Home {
-            async fn get(
-                &self,
-                path: String,
-                limit: u64,
-            ) -> Result<Option<Vec<u8>>, HomeserverFailure> {
-                let files = self.files.lock().unwrap();
-                let bytes = files.get(&path);
-                if bytes.is_some_and(|bytes| bytes.len() as u64 > limit) {
-                    return Err(HomeserverFailure::TooLarge { limit });
-                }
-                Ok(bytes.cloned())
-            }
-            async fn put(&self, path: String, bytes: Vec<u8>) -> Result<(), HomeserverFailure> {
-                self.files.lock().unwrap().insert(path, bytes);
-                Ok(())
-            }
-            async fn delete(&self, path: String) -> Result<(), HomeserverFailure> {
-                self.files.lock().unwrap().remove(&path);
-                Ok(())
-            }
-        }
 
         async fn enrolled(home: Home) -> (Arc<FixtureService>, Arc<Signer>) {
             protocol::sample().unwrap();
-            let service = FixtureService::new(SEED.to_vec(), Box::new(home)).unwrap();
+            let service =
+                FixtureService::new(ReadOnlyVault::SEED.to_vec(), Box::new(home)).unwrap();
             let signer = service
                 .create_signer(
-                    Box::new(Vault),
+                    Box::new(ReadOnlyVault),
                     MemoryHost::default().boxed(),
                     ORIGIN.into(),
                 )
@@ -997,16 +948,6 @@ mod tests {
                     }
                 ));
             }
-        }
-
-        /// The longest a scripted test may take: each runs against in-memory hosts and a
-        /// scripted service, so one that takes longer is stuck.
-        const TEST_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
-
-        async fn bounded(test: impl std::future::Future<Output = ()>) {
-            tokio::time::timeout(TEST_BOUND, test)
-                .await
-                .expect("the test ended within its bound");
         }
 
         /// A handle to `alert` as no occurrence the signer holds: a number none has.
@@ -1058,10 +999,12 @@ mod tests {
         async fn test_alerts_handle_does_not_keep_its_signer_open() {
             bounded(async {
                 protocol::sample().unwrap();
-                let service = FixtureService::new(SEED.to_vec(), Box::<Home>::default()).unwrap();
+                let service =
+                    FixtureService::new(ReadOnlyVault::SEED.to_vec(), Box::<Home>::default())
+                        .unwrap();
                 let host = MemoryHost::default();
                 let signer = service
-                    .create_signer(Box::new(Vault), host.boxed(), ORIGIN.into())
+                    .create_signer(Box::new(ReadOnlyVault), host.boxed(), ORIGIN.into())
                     .await
                     .unwrap();
                 signer.resume().await.unwrap();
@@ -1074,7 +1017,7 @@ mod tests {
                     Err(SignerFfiError::InvalidInput { reason }) if reason == "the signer is closed"));
                 // The store's records are free: the signer opens again, and holds them.
                 let reopened = service
-                    .open_signer(Box::new(Vault), host.boxed())
+                    .open_signer(Box::new(ReadOnlyVault), host.boxed())
                     .await
                     .unwrap();
                 assert!(host.held());

@@ -3679,18 +3679,7 @@ async fn test_renewal_resumed_after_local_revocation_gives_up_without_sending_ba
 
     // Revoke the app locally while the service cannot be reached, so the cut-off is
     // recorded only in local signer state and not yet at the service.
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps/".into(),
-        after: 0,
-    });
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(&world, &mut signer, id).await;
 
     // Resuming once the service is reachable again must not send the pending renewal's
     // batches (`cert.put` / `key_bundle.put`) or deliver its renewing document.
@@ -3762,18 +3751,7 @@ async fn test_renewal_deliver_resumed_after_local_revocation_gives_up_without_de
 
         // Revoke the app locally while the Dispatch is unreachable so the cut-off lives only
         // in local signer state (`tombstones` / `revoking`).
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/apps/".into(),
-            after: 0,
-        });
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/apps".into(),
-            after: 0,
-        });
-        signer
-            .revoke(id, None, UserConfirmed::shown_and_confirmed())
-            .await
-            .unwrap_err();
+        revoke_offline(&world, &mut signer, id).await;
 
         // Resuming once the Dispatch is reachable must give up the pending delivery without
         // publishing a renewed certificate for the revoked app.
@@ -3835,18 +3813,7 @@ async fn test_renewal_resumed_after_local_revocation_of_another_app_still_comple
     signer.renew(id_a, reduce(&["notes"])).await.unwrap_err();
 
     // Locally revoke `b` while the Dispatch is unreachable.
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps/".into(),
-        after: 0,
-    });
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    signer
-        .revoke(id_b, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(&world, &mut signer, id_b).await;
 
     // Resuming completes `a`'s renewal since `a` was not revoked locally.
     signer.resume().await.unwrap();
@@ -3887,18 +3854,7 @@ async fn test_renewal_lost_reply_then_offline_revoke_closes_then_removes_with_on
     assert_eq!(renewed_version, before_renewal_version + 1);
 
     // Revoke while the Dispatch is unreachable so the first revoke fails and stays pending.
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps/".into(),
-        after: 0,
-    });
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(&world, &mut signer, id).await;
     assert!(!world.dispatch.app(&id).departed);
 
     // Resuming accepts v+1 from the Dispatch without entering RecordsBehind. The pending
@@ -3953,18 +3909,7 @@ async fn test_renewal_lost_reply_then_offline_revoke_with_apps_read_failing_keep
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
 
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps/".into(),
-        after: 0,
-    });
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(&world, &mut signer, id).await;
     assert!(!world.dispatch.app(&id).departed);
 
     // First run_due fails GET /apps during resume's cut-off check; the flow stays in place
@@ -4011,18 +3956,7 @@ async fn test_renewal_lost_reply_then_offline_revoke_stops_not_named_on_other_in
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
 
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps/".into(),
-        after: 0,
-    });
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(&world, &mut signer, id).await;
 
     // Another install delivers a newer version to the Dispatch.
     let other_install = [0x99; 16];
@@ -4171,18 +4105,7 @@ async fn test_renewal_a_revocation_after_a_lost_reducing_answer_keeps_the_cutoff
     assert_eq!(renewals(&renewing, &id), [None]);
 
     world.clock.advance_ms(3_600_000);
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps/".into(),
-        after: 0,
-    });
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(&world, &mut signer, id).await;
     assert!(!world.dispatch.app(&id).departed);
 
     signer.run_due().await.unwrap();
@@ -4266,18 +4189,7 @@ async fn test_renewal_lost_extension_answer_is_published_while_the_revocation_is
     assert_eq!(renewals(&renewing, &id), [None]);
     assert_ne!(world.published().unwrap().signed(), renewing.signed());
 
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps/".into(),
-        after: 0,
-    });
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(&world, &mut signer, id).await;
 
     world.dispatch.fail_next(refusal("/revoke"));
     let _ = signer.run_due().await;
@@ -4327,18 +4239,7 @@ async fn test_renewal_a_failing_publication_doesnt_hold_back_a_revoked_apps_clos
         .unwrap();
 
     world.clock.advance_ms(3_600_000);
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps/".into(),
-        after: 0,
-    });
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(&world, &mut signer, id).await;
 
     *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.into());
     let error = signer.run_due().await.unwrap_err();
@@ -4363,6 +4264,15 @@ fn revocation_pending(signer: &Signer, id: &[u8; 16]) -> Option<bool> {
     })
 }
 
+async fn revoke_offline(world: &World, signer: &mut Signer, id: [u8; 16]) {
+    world.dispatch.fail_next(unreachable("/apps/"));
+    world.dispatch.fail_next(unreachable("/apps"));
+    signer
+        .revoke(id, None, UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap_err();
+}
+
 fn unreachable(path: &str) -> DispatchFault {
     DispatchFault::Unreachable {
         path: path.into(),
@@ -4385,12 +4295,7 @@ async fn test_renewal_a_refused_revocation_stays_pending_through_a_run() {
         path: "/identity".into(),
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
-    world.dispatch.fail_next(unreachable("/apps/"));
-    world.dispatch.fail_next(unreachable("/apps"));
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(&world, &mut signer, id).await;
     // Every send of it in the run.
     for _ in 0..16 {
         world.dispatch.fail_next(DispatchFault::Error {
@@ -4481,12 +4386,7 @@ async fn test_renewal_a_queued_closing_waits_for_the_revocation() {
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
     let renewing = world.dispatch.identity_doc().unwrap();
-    world.dispatch.fail_next(unreachable("/apps/"));
-    world.dispatch.fail_next(unreachable("/apps"));
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(&world, &mut signer, id).await;
     assert!(!world.dispatch.app(&id).departed);
     let requests = world.transport.requests().len();
     let _ = signer.resume().await;
@@ -4527,12 +4427,7 @@ async fn closing_queued_beside_a_revocation(
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
     let renewing = world.dispatch.identity_doc().unwrap();
-    world.dispatch.fail_next(unreachable("/apps/"));
-    world.dispatch.fail_next(unreachable("/apps"));
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    revoke_offline(world, &mut signer, id).await;
     (signer, id, before, renewing)
 }
 

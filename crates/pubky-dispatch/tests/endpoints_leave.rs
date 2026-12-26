@@ -20,33 +20,13 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
+use support::{code_of as code, *};
 
 fn app_id(name: &str) -> String {
     app(&vectors("keys.json"), name)["app_id"]
         .as_str()
         .expect("id")
         .to_string()
-}
-
-fn revoke_time() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
 }
 
 /// `POST .../apps/<path_app>/leave` from `caller` (a `keys.json` app, or `"signer"`) at `at`.

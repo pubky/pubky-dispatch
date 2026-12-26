@@ -457,7 +457,7 @@ pub async fn waiting_read_recovered(world: &World) -> FlowResult {
     // woken before it, finds nothing to follow yet: at either Dispatch, however its answer
     // and the signer's are ordered.
     world.fail_homeserver_write(&alice, IDENTITY_PATH);
-    let sent = world.trace().lines.len();
+    let sent = world.trace_len();
     let answered = Cell::new(false);
     let held_then = Cell::new(false);
     let read = async {

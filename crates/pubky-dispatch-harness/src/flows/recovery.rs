@@ -168,7 +168,7 @@ pub(super) async fn follow_recovery(
     lost: u64,
 ) -> FlowResult {
     // As when the Homeserver's event stream names the document (Dispatch spec 4.3).
-    let start = world.trace().lines.len();
+    let start = world.trace_len();
     let refreshed = app.refresh_identity().await;
     let followed = app.follow_provider().await;
     world.outcome(
@@ -1268,7 +1268,7 @@ pub async fn provider_loss_same_origin_refused(world: &World) -> FlowResult {
         ..Limits::default()
     };
     world.add_dispatch_with(ORIGIN, &[&alice], one_app).await?;
-    let before = world.trace().lines.len();
+    let before = world.trace_len();
     let refused = signer
         .declare_provider_loss(ORIGIN, UserConfirmed::shown_and_confirmed())
         .await;

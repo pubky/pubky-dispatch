@@ -27,13 +27,6 @@ use serde_json::{Value, json};
 use sqlx::Connection;
 use support::*;
 
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .into()
-}
-
 fn alice_key() -> IdentityKey {
     IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]))
 }

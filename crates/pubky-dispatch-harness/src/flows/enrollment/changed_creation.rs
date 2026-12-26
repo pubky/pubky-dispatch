@@ -107,7 +107,7 @@ async fn repair_first_origin(world: &World, retained_alarm: bool) -> FlowResult 
     let diagnosis = Box::pin(Signer::open(env.clone(), key()?))
         .await
         .unwrap_err();
-    let start = world.trace().lines.len();
+    let start = world.trace_len();
     for (backup, refusal) in [
         (None, Refusal::NoBackup),
         (Some(earlier), Refusal::StaleBackup),

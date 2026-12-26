@@ -46,6 +46,12 @@ pub fn named<'a>(list: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("no case {name}"))
 }
 
+/// A signed document from `documents.json`.
+pub fn doc(name: &str) -> SignedDoc {
+    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
+        .expect("document")
+}
+
 pub fn hex32(text: &Value) -> [u8; 32] {
     hex::decode(text.as_str().expect("hex"))
         .expect("hex")
@@ -403,6 +409,17 @@ pub fn vector_request(case: &Value) -> DispatchRequest {
     )
 }
 
+/// Read a JSON response, showing the raw body if parsing fails.
+pub fn body(answer: &DispatchResponse) -> Value {
+    serde_json::from_slice(&answer.body)
+        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
+}
+
+/// The HTTP status and error code of a JSON response.
+pub fn code_of(answer: &DispatchResponse) -> (u16, Value) {
+    (answer.status, body(answer)["code"].clone())
+}
+
 pub fn header_text<'a>(response: &'a DispatchResponse, name: &str) -> Option<&'a str> {
     response
         .headers
@@ -616,6 +633,14 @@ pub fn alice(keys: &Value) -> &Value {
         .iter()
         .find(|identity| identity["name"] == "alice")
         .expect("alice")
+}
+
+/// Alice's Pubky ID in the test vectors.
+pub fn alice_id() -> String {
+    alice(&vectors("keys.json"))["pubky_id"]
+        .as_str()
+        .expect("id")
+        .to_string()
 }
 
 /// The time `text` names, in Unix milliseconds.
@@ -1151,6 +1176,11 @@ pub async fn replay_batch(replay: &Replay, chain: &Value, seqs: &[u64]) {
     );
 }
 
+/// The service time of the revocation at sequence 9 in `chain.json`.
+pub fn revoke_time() -> String {
+    item_time(chain_item(&vectors("chain.json"), 9))
+}
+
 /// `chain.json` through the revoke at seq 9 (Dispatch wire 7.4.12): alice served, the
 /// wallet's registration batch (seqs 3 and 4), the inbox entry's seq 5, the record's create
 /// (seq 6), the batch of the attempt and the record's update (seqs 7 and 8), and the
@@ -1456,6 +1486,27 @@ pub fn on_wallet_attempt(
             .map(|_| vec![5; 32]),
         basis,
     })
+}
+
+/// Submit one wallet operation at the revocation time and require success.
+pub async fn wallet_op(replay: &Replay, op: pubky_dispatch_core::ops::OpKind, batch: u8) {
+    wallet_op_at(replay, op, batch, &revoke_time()).await;
+}
+
+/// Submit one wallet operation at the supplied time and require success.
+pub async fn wallet_op_at(
+    replay: &Replay,
+    op: pubky_dispatch_core::ops::OpKind,
+    batch: u8,
+    at: &str,
+) {
+    let answer = app_batch(replay, "wallet", batch, vec![op], ms(at)).await;
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
 }
 
 /// The vectors' app `name` sends a batch of `ops` with ID `[batch; 16]` at `at_ms`.

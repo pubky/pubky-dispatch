@@ -200,7 +200,7 @@ pub async fn notice_kept_batch(world: &World) -> FlowResult {
     world.advance_ms(STEP_MS);
 
     world.set_account_missing(ORIGIN, &alice, true).await?;
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     for step in ["the account withheld", "the notice held"] {
         read_held(world, &mut wallet, "wallet", kept, step).await?;
     }
@@ -211,7 +211,7 @@ pub async fn notice_kept_batch(world: &World) -> FlowResult {
     expect_notices(world, from, BEHIND, 2)?;
 
     world.set_account_missing(ORIGIN, &alice, false).await?;
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     let followed = wallet.follow_provider().await?;
     let cleared = wallet.take_events();
     world.outcome(
@@ -345,7 +345,7 @@ pub async fn notice_kept_batches_recovered(world: &World) -> FlowResult {
         (&mut phone, "phone", kept_peer),
     ] {
         let ops = format!("{{alice/{name}}} POST /v1/{{alice}}/ops");
-        let from = world.trace().lines.len();
+        let from = world.trace_len();
         for step in ["behind its mark", "the notice held"] {
             read_held(world, app, name, kept, step).await?;
         }
@@ -362,7 +362,7 @@ pub async fn notice_kept_batches_recovered(world: &World) -> FlowResult {
         .find(|(_, line)| line.facts.contains_key("fault"))
         .ok_or("the phone's lost try isn't in the trace")?
         .1;
-    let recovered = world.trace().lines.len();
+    let recovered = world.trace_len();
     lose_and_recover(world, &alice, &mut signer).await?;
     follow_recovery(world, &mut wallet, "wallet", 1).await?;
     follow_recovery(world, &mut phone, "phone", 1).await?;

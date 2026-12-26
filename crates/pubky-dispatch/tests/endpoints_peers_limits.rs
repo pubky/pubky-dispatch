@@ -17,18 +17,13 @@ use pubky_dispatch_core::{
     admission::PeerReason,
     ident::invite_code_hash,
     keys::IdentityKey,
-    ops::{InviteCodePut, OpKind, OpsRequest, sign_batch},
+    ops::{InviteCodePut, OpKind},
     records::{IdentityBody, IdentityDoc, IdentityPolicy, Inbox, RemovedApp},
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
 use support::*;
-
-fn doc(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
-}
 
 fn identity(name: &str) -> Value {
     vectors("keys.json")["identities"]
@@ -38,11 +33,6 @@ fn identity(name: &str) -> Value {
         .find(|identity| identity["name"] == name)
         .cloned()
         .expect("identity")
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
 }
 
 fn delivery(doc: &SignedDoc) -> Vec<u8> {
@@ -60,44 +50,6 @@ fn changed(name: &str, base: &SignedDoc, change: impl FnOnce(&mut IdentityBody))
         .clone()
 }
 
-async fn wallet_op(replay: &Replay, op: OpKind, batch: u8, at: &str) {
-    let alice = identity("alice");
-    let keys = vectors("keys.json");
-    let wallet = app(&keys, "wallet");
-    let wallet_keys = pubky_dispatch_core::keys::AppKeys::from_secrets(
-        hex32(&wallet["signing_secret_hex"]),
-        hex32(&wallet["bundle_secret_hex"]),
-    );
-    let app_id = pubky_dispatch_core::enc::app_id_decode(wallet["app_id"].as_str().expect("id"))
-        .expect("app id");
-    let ops = sign_batch(
-        &wallet_keys,
-        &hex32(&alice["public_hex"]),
-        Some(app_id),
-        1,
-        [batch; 16],
-        vec![(Vec::new(), op)],
-    )
-    .expect("batch");
-    let path = format!("/v1/{}/ops", alice["pubky_id"].as_str().expect("id"));
-    let answer = replay
-        .service
-        .handle(app_request(
-            wallet,
-            "POST",
-            &path,
-            OpsRequest::new(&ops, None).to_json(),
-            ms(at),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-}
-
 async fn keep_peer(replay: &Replay, pubky: [u8; 32], add: bool, batch: u8, at: &str) {
     let op = if add {
         OpKind::AllowPut {
@@ -110,7 +62,7 @@ async fn keep_peer(replay: &Replay, pubky: [u8; 32], add: bool, batch: u8, at: &
             reason: PeerReason::Kept,
         }
     };
-    wallet_op(replay, op, batch, at).await;
+    wallet_op_at(replay, op, batch, at).await;
 }
 
 fn alice_path() -> String {
@@ -273,7 +225,7 @@ async fn test_peers_removed_app_gets_no_older_document_held() {
     // bob leaves the kept peers (pruned, say). The shop holds a live invite code (an order).
     keep_peer(&replay, bob, false, 73, &at).await;
     let code = "IRrC78oNIjZ4hcet2fYnJQ";
-    wallet_op(
+    wallet_op_at(
         &replay,
         OpKind::InviteCodePut(InviteCodePut {
             code_hash: invite_code_hash(code).expect("hash"),
@@ -386,7 +338,7 @@ async fn test_peers_denied_kept_peers_copy_drops_first() {
             .status,
         200
     );
-    wallet_op(&replay, OpKind::DenyPut { pubky: bob }, 92, &at).await;
+    wallet_op_at(&replay, OpKind::DenyPut { pubky: bob }, 92, &at).await;
     let (carol, carol_v1) = stranger_doc(79);
     assert_eq!(from_wallet(&replay, &carol_v1, &at).await.status, 200);
     let (dave, dave_v1) = stranger_doc(80);
@@ -429,7 +381,7 @@ async fn test_peers_removed_apps_copy_never_pushes_out_an_admitted_one() {
     assert_eq!(from_wallet(&replay, &carol_v1, &at).await.status, 200);
     keep_peer(&replay, bob, true, 42, &at).await;
     let code = "IRrC78oNIjZ4hcet2fYnJQ";
-    wallet_op(
+    wallet_op_at(
         &replay,
         OpKind::InviteCodePut(InviteCodePut {
             code_hash: invite_code_hash(code).expect("hash"),
@@ -474,7 +426,7 @@ async fn test_peers_removed_app_is_charged_the_invite_codes_rate() {
         b.version = 2;
     });
     let code = "IRrC78oNIjZ4hcet2fYnJQ";
-    wallet_op(
+    wallet_op_at(
         &replay,
         OpKind::InviteCodePut(InviteCodePut {
             code_hash: invite_code_hash(code).expect("hash"),
@@ -505,7 +457,7 @@ async fn test_peers_denied_kept_peer_is_refused() {
     let at = item_time(chain_item(&vectors("chain.json"), 9));
     let bob = hex32(&identity("bob")["public_hex"]);
     keep_peer(&replay, bob, true, 45, &at).await;
-    wallet_op(&replay, OpKind::DenyPut { pubky: bob }, 46, &at).await;
+    wallet_op_at(&replay, OpKind::DenyPut { pubky: bob }, 46, &at).await;
     let answer = from_shop(&replay, &doc("bob identity.json"), None, &at).await;
     assert_eq!(
         (answer.status, body(&answer)["code"].clone()),

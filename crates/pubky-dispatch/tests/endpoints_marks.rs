@@ -33,13 +33,6 @@ use serde_json::{Value, json};
 use sqlx::Connection;
 use support::*;
 
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
 fn bob_id() -> String {
     vectors("keys.json")["identities"]
         .as_array()
@@ -50,11 +43,6 @@ fn bob_id() -> String {
         .as_str()
         .expect("id")
         .to_string()
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
 }
 
 fn code(answer: &DispatchResponse) -> String {

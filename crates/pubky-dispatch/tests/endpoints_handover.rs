@@ -28,26 +28,10 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
+use support::{doc as document, *};
 
 fn handover_path() -> String {
     format!("/v1/{}/handover", alice_id())
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code_of(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
 }
 
 fn http_case(list: &str, name: &str) -> Value {
@@ -108,11 +92,6 @@ fn vector_time() -> String {
         .as_str()
         .expect("time")
         .to_string()
-}
-
-fn document(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
 }
 
 fn identity_key() -> IdentityKey {
