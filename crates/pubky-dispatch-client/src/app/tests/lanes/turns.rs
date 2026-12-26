@@ -416,9 +416,9 @@ async fn test_turns_call_that_holds_the_app_gives_places_to_its_own_work() {
 }
 
 /// What the user sends while others have all places goes at once, and has the time it needs for
-/// each request, though others wait: strangers who are due for whole reads, or contacts, twice as
-/// many as there are places. Those are new work as well, so one of them would have this place
-/// after a turn. None of their earlier requests is out any more when the message comes.
+/// each request, though others wait: strangers who had a turn already, or contacts who had none,
+/// twice as many as there are places. Those contacts are new work as well, so one of them would
+/// have this place after a turn.
 #[tokio::test]
 async fn test_turns_message_at_once_has_the_time_it_needs() {
     for strangers in [true, false] {
@@ -434,9 +434,11 @@ async fn test_turns_message_at_once_has_the_time_it_needs() {
         }
         queue_to(&s, &mut app, &to(&silent)).await;
         app.flush_outbox_apart().await.unwrap();
-        let began_ms = s.w.clock.now_ms();
-        let had_turn = || s.w.clock.now_ms() > began_ms + TURN_MS;
-        drive_until(&s, &mut app, had_turn).await;
+        if strangers {
+            let began_ms = s.w.clock.now_ms();
+            let had_turn = || s.w.clock.now_ms() > began_ms + TURN_MS;
+            drive_until(&s, &mut app, had_turn).await;
+        }
         let carol = Contact::new(&s, "carol");
         latent.slow_ms.lock().unwrap().insert(carol.pubky, 3_000);
         carol.silent.slow_ms.store(3_000, Ordering::SeqCst);
@@ -652,27 +654,38 @@ async fn test_turns_read_that_confirms_a_refusal_waits_for_a_whole_one() {
     }
 }
 
-/// The Dispatch of a contact says that it doesn't host the contact, and so does the one a newer
-/// document names. A call that sends with the app held has two turns for that, one for each of the
-/// answers. The second doesn't count, and another turn for it comes with the next call.
+/// The Dispatch of a contact says that it doesn't host the contact, or that the contact moved, and
+/// so does the next one, which a newer document names. A call that sends with the app held has two turns for
+/// that, one for each of the answers. Another turn for the second comes with the next call.
 #[tokio::test]
 async fn test_turns_call_takes_two_for_a_document_in_doubt() {
-    for one_message in [true, false] {
+    for (moved, one_message) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("moved {moved}, one message {one_message}");
         let (s, mut app, _, _) = known_contacts(0).await;
         let carol = Contact::new(&s, "carol");
         app.know(&carol.pubky).await;
-        carol.next_doc(|body| body.generation += 1);
-        not_hosted(&carol);
+        let next = Contact::at(&s, "carol", "https://next.example");
+        for at in [&carol, &next] {
+            if moved {
+                for _ in 0..100 {
+                    let refused = ErrorCode::Moved;
+                    at.dispatch.fail_next("inbox", refused, json!(null));
+                }
+            } else {
+                not_hosted(at);
+            }
+        }
         let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-        for counted in [false, true] {
+        for again in [false, true] {
             let turns = app.places.turns;
             if one_message {
                 app.flush_message(&ids[0]).await.unwrap();
             } else {
                 app.flush_outbox().await.unwrap();
             }
-            assert_eq!(app.places.turns - turns, 2, "{one_message} {counted}");
-            assert_eq!(refusal_counted(&app, &ids[0]).await, counted);
+            assert_eq!(app.places.turns - turns, 2, "{case}, again {again}");
+            let counted = refusal_counted(&app, &ids[0]).await;
+            assert_eq!(counted, again && !moved, "{case}, again {again}");
             s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
         }
     }
@@ -699,6 +712,42 @@ async fn test_turns_refusal_counts_though_the_first_read_was_cut_short() {
     assert_eq!(flush_in_time(&s, &mut app).await.queued.len(), ids.len());
     assert_eq!(s.reads_of(&carol.pubky), reads + 2);
     assert!(refusal_counted(&app, ids.last().unwrap()).await);
+}
+
+/// A contact's Dispatch says that it doesn't host the contact, whose Homeserver takes longer than a
+/// turn, and others wait for the place all the time. What the read shows counts all the same: the
+/// refusal, or a newer document. The Dispatch that names is asked in the next turn, and once.
+#[tokio::test]
+async fn test_turns_document_in_doubt_is_read_once_though_others_wait() {
+    for moved in [false, true] {
+        let (s, mut app, latent, silent) = known_contacts(4 * PEERS_ASKED_AT_ONCE).await;
+        for contact in &silent {
+            contact.silence(&latent, "inbox");
+        }
+        let carol = Contact::new(&s, "carol");
+        app.know(&carol.pubky).await;
+        latent.slow_ms.lock().unwrap().insert(carol.pubky, 3_000);
+        not_hosted(&carol);
+        let next = moved.then(|| Contact::at(&s, "carol", "https://next.example"));
+        if let Some(next) = &next {
+            next.silent.slow_ms.store(500, Ordering::SeqCst);
+        }
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        queue_to(&s, &mut app, &to(&silent)).await;
+        app.flush_outbox_apart().await.unwrap();
+        let began_ms = s.w.clock.now_ms();
+        let is_over = || s.w.clock.now_ms() > began_ms + 10 * TURN_MS;
+        drive_until(&s, &mut app, is_over).await;
+        assert_eq!(s.reads_of(&carol.pubky), 2, "{moved}");
+        assert_eq!(carol.silent.paths.lock().unwrap().len(), 1, "{moved}");
+        match next {
+            Some(next) => {
+                assert_eq!(next.dispatch.received(), ids);
+                assert_eq!(next.asked("PUT peers"), 1);
+            }
+            None => assert!(refusal_counted(&app, &ids[0]).await),
+        }
+    }
 }
 
 /// Another driver has all places but one, for people whose Homeservers never answer, and one more
