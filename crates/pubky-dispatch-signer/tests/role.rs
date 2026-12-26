@@ -4074,3 +4074,39 @@ async fn test_role_each_call_answers_with_the_alarm_while_a_restored_version_wai
         signs_on(world, &mut signer).await;
     }
 }
+
+#[tokio::test]
+async fn test_role_past_a_provider_loss_whose_account_came_back() {
+    // The Dispatch's operator started it empty, and this install's start there was cut off at
+    // its enrollment. Then the operator had the old database back: the account is served as it
+    // was, which that enrollment can't be answered for any more.
+    for own in [true, false] {
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        world.clock.advance_ms(1_000);
+        let started_empty = ScriptedDispatch::unenrolled_at_in_store(
+            &world.key,
+            SERVICE_SECRET,
+            Arc::clone(&world.clock),
+            DISPATCH_ORIGIN,
+            [0xe1; 16],
+        );
+        started_empty.fail_next(Fault::Unanswered {
+            path: "/enroll".into(),
+            after: 0,
+        });
+        let mut env = world.env(case.store.clone());
+        env.transport = started_empty.transport();
+        let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+        let confirmed = UserConfirmed::shown_and_confirmed();
+        let started = signer.declare_provider_loss(DISPATCH_ORIGIN, confirmed);
+        started.await.unwrap_err();
+        drop(signer);
+        world.clock.advance_ms(1_000);
+
+        let mut restored = case.call(own).on(world, &case.store).await.unwrap();
+        assert_eq!(restored.signer.status(), SignerStatus::Signing, "{own}");
+        assert_eq!(restored.cut_off, [] as [[u8; 16]; 0], "{own}");
+        case.signs_with_kept(&mut restored).await;
+    }
+}

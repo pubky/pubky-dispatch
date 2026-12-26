@@ -21,7 +21,7 @@ use super::key_recovery::{AppFate, Found, KeyRecoveryConfirmed};
 use super::restore::{
     RestoreLocal, SavedTakeOver, backup_refused, check_local_restore, local_damage,
 };
-use super::{Signer, SignerEnv, gate};
+use super::{Signer, SignerEnv, answers_binding, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
 use crate::key::IdentityKeyring;
@@ -278,7 +278,7 @@ impl Signer {
     /// Go on with records that read, or restore where another copy has to settle what was found:
     /// another install is named, the records are behind, a first setup found the identity set
     /// up elsewhere, what a pending recovery was confirmed on changed, or the service holds
-    /// another account than the records name.
+    /// another account than the records name or a provider loss was declared on.
     async fn go_on_or_restore(&mut self, kept_id: Option<[u8; 16]>) -> Result<Vec<[u8; 16]>> {
         self.restores_next = true;
         let gone_on = Box::pin(self.go_on()).await;
@@ -297,7 +297,7 @@ impl Signer {
             // once the service shows a version the identity key signed, no older than any the
             // records or the Homeserver show, under the creation that the identity key's backup
             // or a signed discovery gives, and it keeps their removals and spent versions.
-            Err(error) if error.is_creation_conflict() => {
+            Err(error) if error.is_creation_conflict() || ended_enrollment(&error) => {
                 Box::pin(self.restore_or_recover(kept_id)).await
             }
             gone_on => gone_on,
@@ -324,7 +324,9 @@ impl Signer {
             let waits = match &resumed {
                 Ok(()) => true,
                 Err(error) => {
-                    matches!(error, SignerError::Dispatch(_)) && !error.is_creation_conflict()
+                    matches!(error, SignerError::Dispatch(_))
+                        && !error.is_creation_conflict()
+                        && !ended_enrollment(error)
                 }
             };
             if waits && !matches!(self.flow, Some(Flow::KeyRecover { .. })) {
@@ -438,6 +440,13 @@ impl Signer {
         apps.dedup();
         Ok(apps)
     }
+}
+
+/// Whether `error` is the service's answer that the account a provider loss's enrollment was
+/// signed for changed (Dispatch account binding 3): as where the lost account is served again,
+/// or another install started it again. The same enrollment never succeeds after that.
+fn ended_enrollment(error: &SignerError) -> bool {
+    matches!(error, SignerError::Dispatch(error) if answers_binding(error, "changed"))
 }
 
 /// Whether a restore may build on a version that names `named`: any for a take-over, which has
