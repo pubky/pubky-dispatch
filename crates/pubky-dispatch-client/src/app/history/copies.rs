@@ -36,15 +36,16 @@ pub(in crate::app) struct ComparedCopies {
 pub(super) struct Compared(BTreeMap<([u8; 32], [u8; 32], RecordVersion), Option<Unusable>>);
 
 impl Compared {
-    /// Whether reading `file` of `place` for `copy` would say what it did before.
+    /// Whether reading `file` of `place` for the copy of this key and version would say what it did
+    /// before.
     pub(super) fn has(
         &self,
         state: &AppState,
         place: &Place,
         file: &[u8; 32],
-        copy: &SharedRecord,
+        (key, version): ([u8; 32], RecordVersion),
     ) -> bool {
-        let compared = self.0.get(&(*file, copy.key, copy.version));
+        let compared = self.0.get(&(*file, key, version));
         compared.is_some_and(|unread| unread.is_none_or(|unread| unread.lasts(state, place)))
     }
 
@@ -67,7 +68,8 @@ impl App {
         let mut files = BTreeSet::new();
         for record in self.kept_deleted(place, index, known).await? {
             let mut listed = index.listed_in(&record.key);
-            listed.retain(|file| !compared.has(&self.state, place, file, &record));
+            let copy = (record.key, record.version);
+            listed.retain(|file| !compared.has(&self.state, place, file, copy));
             files.extend(listed);
         }
         let files: Vec<_> = files.into_iter().take(READS_AT_ONCE).collect();
@@ -89,7 +91,7 @@ impl App {
 
     /// Whether the records of `collection` under `policy` are of the history `place`. A collection
     /// whose history the protocol can't have holds up no other history.
-    fn belongs_to(&self, place: &Place, collection: &str, policy: &Policy) -> bool {
+    pub(super) fn belongs_to(&self, place: &Place, collection: &str, policy: &Policy) -> bool {
         let own = self.place_of(collection, policy);
         matches!(own, Ok(Some(own)) if own.key == place.key)
     }

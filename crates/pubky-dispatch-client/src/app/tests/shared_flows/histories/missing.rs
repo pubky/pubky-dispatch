@@ -2,6 +2,7 @@
 
 use super::super::collection_index::{Counting, Reads, wallet_on};
 use super::filed::{filed_values, fill, left};
+use super::movable::all_movable;
 use super::moving::{
     Failing, MOVE_AFTER, RECORDS, big, finished_now, finished_of, move_all, paths, put_value,
     with_finished_records,
@@ -349,8 +350,8 @@ async fn test_history_failed_look_for_missing_files_holds_no_other_history_up() 
     }
     s.w.clock.advance_ms(MOVE_AFTER);
     phone.receive(None).await.unwrap();
-    let movable = phone.movable(&[&items.name], &Default::default()).await;
-    let finished = movable.unwrap().iter().map(finished_now).collect();
+    let movable = all_movable(&phone, &[&items.name], &Default::default()).await;
+    let finished = movable.iter().map(finished_now).collect();
     let mut homeserver = Lists::new(&s, |_, names| names);
     homeserver.unlisted = Some(StoredKind::File);
     let mut run = HistoryRun::moving(finished);

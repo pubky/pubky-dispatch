@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use pubky_dispatch_core::http::{NoticeReason, RecoveryNotice};
 
-use super::movable::movable;
+use super::movable::{all_movable, movable};
 use super::*;
 use crate::app::records::{SeenMark, seen_key};
 use crate::app::state::encode;
@@ -440,8 +440,8 @@ async fn test_history_of_a_sub_scope_begins_with_its_records() {
     }
     s.w.clock.advance_ms(MOVE_AFTER);
     phone.receive(None).await.unwrap();
-    let movable = phone.movable(&[&items.name], &Default::default()).await;
-    let finished: Vec<_> = movable.unwrap().iter().map(finished_now).collect();
+    let movable = all_movable(&phone, &[&items.name], &Default::default()).await;
+    let finished: Vec<_> = movable.iter().map(finished_now).collect();
     assert_eq!(finished.len(), RECORDS.len());
     let mut run = HistoryRun::moving(finished.clone());
     finish(&s, &mut phone, &mut run).await;
@@ -485,7 +485,7 @@ async fn test_history_moves_beside_a_collection_that_can_have_no_history() {
     s.w.clock.advance_ms(MOVE_AFTER);
     phone.receive(None).await.unwrap();
     let names = [other.name.as_str(), "sample.items"];
-    let movable = phone.movable(&names, &Default::default()).await.unwrap();
+    let movable = all_movable(&phone, &names, &Default::default()).await;
     assert_eq!(movable.len(), RECORDS.len());
     let key = phone.record_key(&target).unwrap();
     let record = phone.shared_record(&key).await.unwrap().unwrap();
@@ -542,12 +542,12 @@ async fn test_history_moves_only_what_the_app_may_delete_and_list() {
             });
         }
         assert_eq!(finished.len(), RECORDS.len());
-        let movable = phone.movable(&[&items.name], &Default::default()).await;
+        let movable = all_movable(&phone, &[&items.name], &Default::default()).await;
         let mut run = HistoryRun::moving(finished);
         let tasks = finish(&s, &mut phone, &mut run).await;
         let scoped = [writes, deletes, creates] == ["sample-a"; 3];
         let may = scoped && !permanent;
-        assert_eq!(movable.unwrap().len(), if may { RECORDS.len() } else { 0 });
+        assert_eq!(movable.len(), if may { RECORDS.len() } else { 0 });
         assert_eq!(tasks > 0, may, "{writes} {deletes} {creates} {permanent}");
         assert_eq!(!paths(&s, StoredKind::File).is_empty(), may);
     }

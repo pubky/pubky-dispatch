@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 
+use super::movable::movable;
 use super::moving::{
     Failing, MOVE_AFTER, RECORDS, assert_no_left_overs, big, finished_of, finished_since, found_by,
     found_in_files, held, live_at_dispatch, move_all, paths, put_value, with_finished_records,
@@ -509,9 +510,10 @@ async fn test_history_moves_an_undated_record_by_the_end_of_the_loss() {
     let written = tablet.last_write_ms(&record).await.unwrap();
     assert_eq!(written, Some(loss.uncertain_until_ms));
     let start = loss.uncertain_until_ms + MOVE_AFTER;
-    for (now, files) in [(start - 1, 0), (start, 2)] {
+    for (now, there, files) in [(start - 1, 0, 0), (start, RECORDS.len(), 2)] {
         s.w.clock.set_ms(now);
         tablet.receive(None).await.unwrap();
+        assert_eq!(movable(&s, &tablet).await.len(), there, "{now}");
         move_all(&s, &mut tablet).await;
         assert_eq!(paths(&s, StoredKind::File).len(), files, "{now}");
     }

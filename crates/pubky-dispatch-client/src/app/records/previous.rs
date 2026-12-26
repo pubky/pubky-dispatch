@@ -7,7 +7,7 @@ use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::sealed::RecordValue;
 
 use super::{
-    Collection, HeldRecord, RecordContent, SharedRecord, collection_prefix, record_key_of,
+    Collection, HeldRecord, HeldRow, RecordContent, SharedRecord, collection_prefix, record_key_of,
     store_corrupt,
 };
 use crate::app::state::{SCAN_PAGE, decode, key};
@@ -70,7 +70,7 @@ pub(in crate::app) fn records<'a>(
                     store,
                     ns,
                     &key,
-                    decode(&value)?,
+                    &decode(&value)?,
                     (installed, selected),
                     (naming, protocols),
                     &members,
@@ -125,7 +125,7 @@ fn read(
     store: &dyn StateStore,
     ns: &str,
     key: &[u8; 32],
-    live: bool,
+    row: &HeldRow,
     (installed, selected): (&AppCert, &AppCert),
     (naming, protocols): (&pubky_dispatch_core::ident::NamingKey, &ProtocolSet),
     members: &[Collection],
@@ -135,7 +135,7 @@ fn read(
         .ok_or_else(store_corrupt)?;
     let held: HeldRecord = decode(&bytes)?;
     for member in members {
-        held.check_index(&member.name, live)?;
+        held.check_index(&member.name, row)?;
     }
     let scope = &held.policy.read_scope;
     if !installed.holds_scope(scope) || !selected.holds_scope(scope) {
