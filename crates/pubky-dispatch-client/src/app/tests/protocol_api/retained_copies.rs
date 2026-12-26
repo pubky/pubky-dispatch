@@ -247,6 +247,64 @@ async fn test_single_send_reads_do_not_grow_with_the_outbox() {
     .await;
 }
 
+/// A flush goes over what is past its 30 days, of the sent messages and of the kept batches that
+/// ended, and reads no more for what is younger, however much there is.
+#[tokio::test]
+async fn test_flush_reads_do_not_grow_with_what_is_retained() {
+    use crate::app::send::SENT_RETENTION_MS;
+    use crate::app::state::{SCAN_PAGE, key::num};
+
+    const INDEXES: [&str; 2] = ["sentt/", "kbt/"];
+
+    async fn rows(wallet: &App, prefix: &str) -> usize {
+        wallet.reader().scan_raw(prefix).await.unwrap().len()
+    }
+
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let store = Arc::new(RowCount::default());
+    let mut wallet = p.join_on(&p.alice, "wallet", protocol, store.clone()).await;
+    let page = SCAN_PAGE as usize;
+    let cutoff = p.clock.now_ms() - SENT_RETENTION_MS;
+    let id = |n: usize| pubky_dispatch_core::enc::b64(&(n as u128).to_be_bytes());
+
+    let mut read = Vec::new();
+    let mut young = 0;
+    for size in [1, 3 * page] {
+        let mut tx = wallet.tx().unwrap();
+        while young < size {
+            young += 1;
+            for index in INDEXES {
+                let at = num(cutoff + young as u64);
+                tx.put(&format!("{index}{at}/{}", id(young)), &()).unwrap();
+            }
+        }
+        wallet.commit(tx).await.unwrap();
+        store.rows.store(0, SeqCst);
+        wallet.flush_outbox().await.unwrap();
+        read.push(store.rows.swap(0, SeqCst));
+    }
+    assert_eq!(read[0], read[1], "rows read by a flush");
+
+    let mut tx = wallet.tx().unwrap();
+    for old in 0..=2 * page {
+        let id = id(3 * page + 1 + old);
+        tx.put(&format!("sent/{id}"), &()).unwrap();
+        for index in INDEXES {
+            let at = num(cutoff - old as u64);
+            tx.put(&format!("{index}{at}/{id}"), &()).unwrap();
+        }
+    }
+    wallet.commit(tx).await.unwrap();
+    wallet.flush_outbox().await.unwrap();
+    for index in INDEXES {
+        assert_eq!(rows(&wallet, index).await, young, "{index}");
+        let first = wallet.reader().scan_raw(index).await.unwrap().remove(0).0;
+        assert!(first.starts_with(&num(cutoff + 1)), "{index}");
+    }
+    assert_eq!(rows(&wallet, "sent/").await, 0);
+}
+
 /// Damage to one message's sent copy leaves calls about other messages alone, and a load, a
 /// backup and a restore find it.
 #[tokio::test]

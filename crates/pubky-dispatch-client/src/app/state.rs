@@ -1166,6 +1166,33 @@ impl Reader {
             .collect()
     }
 
+    /// The entries of the time index `prefix` up to `cutoff`, oldest first: the time and the name
+    /// of each key, `<prefix><time>/<name>`, whose time is a [`key::num`] and so sorts as one.
+    /// While the oldest entry is a later one, it is the only one read.
+    pub(crate) async fn scan_until(
+        &self,
+        prefix: &str,
+        cutoff: u64,
+    ) -> Result<Vec<(u64, String)>, AppError> {
+        let later = key::num(cutoff.saturating_add(1));
+        let end = format!("{prefix}{later}").into_bytes();
+        let oldest = self
+            .store
+            .scan(&self.ns, prefix.as_bytes(), None, 1)
+            .await?;
+        if oldest.first().is_none_or(|(key, _)| *key > end) {
+            return Ok(Vec::new());
+        }
+        let entries = self.scan_after::<()>(prefix, None, Some(&later)).await?;
+        Ok(entries
+            .into_iter()
+            .filter_map(|(rest, ())| {
+                let (at, name) = rest.split_once('/')?;
+                Some((parse_num(at).ok()?, name.to_owned()))
+            })
+            .collect())
+    }
+
     /// Every record under `prefix` keyed by a zero-padded number.
     pub(crate) async fn scan_numbered<T: DeserializeOwned>(
         &self,
