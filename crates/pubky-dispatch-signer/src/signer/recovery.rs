@@ -951,11 +951,6 @@ impl Signer {
             state.owes_own_version = true;
         }
         state.dispatch_unconfirmed = false;
-        // The user confirmed a loss declared with the key alone on every copy it read, so what
-        // the Homeserver's and the backup held against this install ends too.
-        if state.key_loss.is_some() {
-            state.alerts.retain(|alert| !alert.is_signing_alarm());
-        }
         // What was owed at the lost service says nothing of the wait this one starts.
         state.admission_settled();
         state.alerts.retain(|alert| match alert {

@@ -1914,7 +1914,7 @@ impl Signer {
         origin: &str,
     ) -> Result<KeyRecoverySurvey> {
         let (signer, found) = Self::loss_target(env, keyring).await?;
-        Ok(signer.loss_plan(&found, origin).await?.survey)
+        Ok(signer.loss_plan(&found, origin, None).await?.survey)
     }
 
     /// Declare a provider loss with the identity key alone, once the user confirmed its
@@ -1963,7 +1963,7 @@ impl Signer {
             return Err(stop(KeyRecoveryStop::SurveyChanged));
         };
         let (mut signer, found) = Self::loss_target(env, keyring).await?;
-        let plan = Box::pin(signer.loss_plan(&found, &to))
+        let plan = Box::pin(signer.loss_plan(&found, &to, Some(&shown)))
             .await?
             .settle(&shown)?;
         let identity = signer.state.identity;
@@ -2162,8 +2162,16 @@ impl Signer {
     }
 
     /// Read a provider loss's survey at `to` (the doc of
-    /// [`Signer::survey_provider_loss_with_key`]) over what the store holds, `found`.
-    async fn loss_plan(&self, found: &LossFound, to: &str) -> Result<LossPlan> {
+    /// [`Signer::survey_provider_loss_with_key`]) over what the store holds, `found`. At the
+    /// declaration, the copy of `confirmed`, the plan the user confirmed, counts as read
+    /// again, with the certificates found then: what the others show is judged beside it, also
+    /// where its source no longer answers.
+    async fn loss_plan(
+        &self,
+        found: &LossFound,
+        to: &str,
+        confirmed: Option<&LossPlan>,
+    ) -> Result<LossPlan> {
         let identity = self.state.identity;
         if !pubky_dispatch_core::records::is_origin(to) {
             return Err(SignerError::InvalidData(
@@ -2194,6 +2202,7 @@ impl Signer {
             )
             .chain(sealed.iter().map(|view| view.identity_doc.clone()))
             .chain(found.marks.iter().cloned())
+            .chain(confirmed.and_then(|plan| plan.base.clone()))
             .collect();
         let copy_of = |answer: &AppsAnswer| {
             answer
@@ -2257,6 +2266,13 @@ impl Signer {
         let shown = reads.iter().flat_map(|(_, answer)| &answer.apps);
         kept.certs
             .extend(shown.filter_map(|status| status.listed_cert.clone()));
+        let confirmed = confirmed.and_then(|plan| plan.view.as_ref());
+        kept.certs.extend(
+            confirmed
+                .iter()
+                .flat_map(|view| &view.certs)
+                .map(|cert| cert.signed().clone()),
+        );
         // The answer of the service holding the base, else of the first that answered, with
         // the revocations and departures every service shows: none of them is dropped.
         let holding = reads
@@ -2436,6 +2452,11 @@ impl Signer {
                 state
             }
         };
+        // The user confirmed the loss on every copy the survey read, so an alarm held about one
+        // ends here. One raised later is new to them, and stays.
+        let alarmed = state.clone();
+        state.alerts.retain(|alert| !alert.is_signing_alarm());
+        state.number_alerts(&alarmed);
         state.signed_through = state.signed_through.max(plan.versions);
         state.epoch_through = state
             .epoch_through

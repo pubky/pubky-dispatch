@@ -31,7 +31,7 @@ use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     Alert, AppFate, CertChange, FirstEnrollmentRestore, KeyError, KeyRecoveryConfirmed,
     KeyRecoveryStop, ReceivingApp, RecordsDiscarded, Refusal, RestoredSigner, Signer, SignerEnv,
-    SignerError, SignerStatus, UserAction, UserConfirmed,
+    SignerError, SignerStatus, Source, UserAction, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -4728,6 +4728,136 @@ async fn test_role_a_loss_refuses_a_disagreement_the_user_did_not_see() {
     let mut signer = declared_with_key(world, &store).await;
     let doc = signer.identity_doc().unwrap().unwrap();
     assert!(doc.listed_cert(&case.kept).is_none());
+    signs_on(world, &mut signer).await;
+}
+
+#[tokio::test]
+async fn test_role_a_loss_ends_no_alarm_raised_after_it() {
+    // A loss declared with the key alone waits for its own backup, or for its enrollment's
+    // answer. The Homeserver then shows another body of the newest version, and the user
+    // declares the loss again on the open signer. That copy is new to them: the alarm stays,
+    // and nothing is written over the copy before they clear it.
+    for waits_for in ["its backup", "its answer"] {
+        let case = Enrolled::new().await;
+        let (world, store) = (&case.world, empty());
+        let backup_fails = |fails: bool| {
+            let path = fails.then(|| SIGNER_BACKUP_PATH.to_owned());
+            *world.homeserver.failing_path.lock().unwrap() = path;
+        };
+        let mut signer = if waits_for == "its backup" {
+            backup_fails(true);
+            let signer = declared_with_key(world, &store).await;
+            assert!(signer.alerts().contains(&Alert::BackupNotWritten));
+            signer
+        } else {
+            cut_off(world, "/enroll");
+            let declared = declares_at(world, &store, &world.dispatch).await;
+            assert!(declared.is_err());
+            let env = world.env(store.clone());
+            Signer::open(env, world.keyring()).await.unwrap()
+        };
+        let newest = signer.identity_doc().unwrap().unwrap();
+        let mut body = newest.body().clone();
+        body.record_max_age = Some(77);
+        let other = IdentityDoc::sign(&world.key, body).unwrap();
+        publish(world, &other);
+
+        let confirmed = UserConfirmed::shown_and_confirmed;
+        let declared = signer.declare_provider_loss(DISPATCH_ORIGIN, confirmed());
+        let declared = declared.await.expect(waits_for);
+        let alarm = Alert::Equivocation {
+            source: Source::Homeserver,
+            version: newest.version(),
+        };
+        assert!(signer.alerts().contains(&alarm), "{waits_for}");
+        assert_eq!(signer.status(), SignerStatus::Alarm, "{waits_for}");
+        assert_eq!(world.published().unwrap().hash(), other.hash());
+
+        backup_fails(false);
+        let seen = occurrence(&signer, &alarm);
+        signer.clear_alert(&seen).await.unwrap();
+        signer.resume().await.unwrap();
+        assert_eq!(world.published().unwrap().hash(), declared.hash());
+        signs_on(world, &mut signer).await;
+    }
+}
+
+#[tokio::test]
+async fn test_role_a_loss_refuses_a_disagreement_with_the_copy_confirmed_once_it_is_gone() {
+    // The survey builds on a copy that no longer answers at the declaration. The one below it
+    // read then has another certificate for an app shown to stay: a later one, which the app's
+    // own record shows, or one nobody holds, at a higher data epoch. The next survey builds on
+    // that copy, and the certificate it replaced isn't kept.
+    for (taken, epochs) in [(Taken::Time, 0), (Taken::Scope, 1)] {
+        let label = format!("{taken:?}");
+        let case = Enrolled::new().await;
+        let world = &case.world;
+        let (copy, won, cert) = taken_in_the_homeservers_copy(&case, taken, 1, epochs).await;
+        publish(world, &won);
+        let store = empty();
+        let env = || world.env(store.clone());
+        let survey = Signer::survey_provider_loss_with_key(env(), world.keyring(), DISPATCH_ORIGIN);
+        let survey = survey.await.unwrap();
+        assert!(survey.apps.contains(&(case.kept, AppFate::Stays)));
+
+        went_back_to(world, &copy);
+        world.dispatch.show_listed_cert(case.kept, Value::Null);
+        if taken == Taken::Time {
+            let body = AppRecordBody::new(&cert.unwrap(), Vec::new(), START_MS);
+            let record = AppRecord::sign(&case.kept_keys, body).unwrap();
+            let record = serde_json::to_vec(record.signed()).unwrap();
+            let path = app_record_path(&case.kept);
+            world.homeserver.set(&path, record);
+        }
+        let shown = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);
+        let declared = Signer::declare_provider_loss_with_key(env(), world.keyring(), shown).await;
+        let changed = Refusal::KeyRecovery(KeyRecoveryStop::SurveyChanged);
+        assert_eq!(
+            declared.err(),
+            Some(SignerError::Refused(changed)),
+            "{label}"
+        );
+        assert!(snapshot(world, &store).is_empty(), "{label}");
+
+        let mut signer = declared_with_key(world, &store).await;
+        let doc = signer.identity_doc().unwrap().unwrap();
+        let replaced = won.listed_cert(&case.kept);
+        assert_ne!(doc.listed_cert(&case.kept), replaced, "{label}");
+        signs_on(world, &mut signer).await;
+    }
+}
+
+#[tokio::test]
+async fn test_role_a_loss_builds_on_the_copy_confirmed_once_only_an_older_one_answers() {
+    // Between the survey and the declaration, every source went back to the version from before
+    // an app's removal, which agrees on the app shown to stay. The user isn't asked again, and
+    // the removal they confirmed stands.
+    let case = Enrolled::new().await;
+    let world = &case.world;
+    let older = world.dispatch.identity_doc().unwrap();
+    let mut signer = Signer::open(world.env(case.store.clone()), world.keyring())
+        .await
+        .unwrap();
+    let confirmed = UserConfirmed::shown_and_confirmed();
+    signer
+        .revoke(case.lost_id(), None, confirmed)
+        .await
+        .unwrap();
+    signer.complete_removals().await.unwrap();
+    drop(signer);
+    case.lose_backup("missing");
+    let store = empty();
+    let env = || world.env(store.clone());
+    let survey = Signer::survey_provider_loss_with_key(env(), world.keyring(), DISPATCH_ORIGIN);
+    let survey = survey.await.unwrap();
+    went_back_to(world, &older);
+
+    let shown = KeyRecoveryConfirmed::shown_and_confirmed(&survey, &[]);
+    let declared = Signer::declare_provider_loss_with_key(env(), world.keyring(), shown).await;
+    let mut signer = declared.unwrap();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert!(doc.lists_removed(&case.lost_id()));
+    assert_eq!(doc.listed_cert(&case.kept), older.listed_cert(&case.kept));
     signs_on(world, &mut signer).await;
 }
 
