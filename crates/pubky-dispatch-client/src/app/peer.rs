@@ -1323,7 +1323,7 @@ impl App {
         let Some(sender) = sender.filter(|sender| sender.due == Due::Now) else {
             return Ok(None);
         };
-        if !self.has_equivocated(pubky).await? {
+        if !self.stays_unchecked(pubky).await? {
             let fresh = self.fresh_sender_doc(pubky).await?;
             let fresh = fresh.map(|doc| doc.version());
             let helped = fresh.is_some_and(|version| requests.helps(pubky, sender, version));
@@ -1366,6 +1366,12 @@ impl App {
         Ok(())
     }
 
+    /// Whether no look-up is due for the entries of `pubky`: it was seen equivocating, and was
+    /// looked up as lately as any copy is used without another read (Dispatch spec 11).
+    async fn stays_unchecked(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
+        Ok(self.has_equivocated(pubky).await? && !self.read_is_due(pubky).await?)
+    }
+
     /// Note that an entry waits for `pubky`'s document (Dispatch spec 8.2): one with no fresh
     /// copy is asked for at once, and one whose fresh copy doesn't list the entry's certificate
     /// (`unlisted`, that copy's version) at most once per [`SENDER_REREAD_MS`].
@@ -1374,7 +1380,7 @@ impl App {
         pubky: &[u8; 32],
         unlisted: Option<u64>,
     ) -> Result<(), AppError> {
-        if self.has_equivocated(pubky).await? {
+        if self.stays_unchecked(pubky).await? {
             self.peer_requests.awaited.remove(pubky);
             return Ok(());
         }
@@ -1428,7 +1434,7 @@ impl App {
         }
         senders.remove(&self.state.meta.identity);
         for pubky in senders {
-            if !self.has_equivocated(&pubky).await? {
+            if !self.stays_unchecked(&pubky).await? {
                 let sender = AwaitedSender {
                     unlisted: None,
                     due: Due::Now,

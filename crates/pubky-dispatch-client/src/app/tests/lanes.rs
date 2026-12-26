@@ -1761,7 +1761,7 @@ async fn test_lanes_flush_reads_the_outbox_once() {
     // Values read by key, scans and commits, first of the flush, then of the lanes. A lane takes
     // two steps here, before and after the read that fails, and each looks up the one row of the
     // reply grant the app holds. That asks nothing of any server.
-    let (flush, lane) = ((1, 5, 0), 19);
+    let (flush, lane) = ((1, 5, 0), 16);
     assert_eq!(costs, [(flush, (lane, 0, 0)), (flush, (47 * lane, 0, 0))]);
 }
 

@@ -619,7 +619,8 @@ impl SourceReads {
     }
 }
 
-/// `ident/<identity>/floor`: the highest version and generation seen (Dispatch spec 4.3).
+/// `ident/<identity>/floor`: the highest version and generation seen of the own document
+/// (Dispatch spec 4.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Floor {
     pub(crate) version: u64,
