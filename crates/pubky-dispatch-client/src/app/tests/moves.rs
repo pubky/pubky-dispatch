@@ -14,9 +14,9 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use super::*;
 use crate::app::{
-    AppBackup, AppError, AppEvent, ClaimOp, Collection, Evidence, LocalWrite, LossActions,
-    MAX_STEP_LOCAL_BYTES, ObligationDeadline, ParkReason, ProviderLoss, ProviderStatus, PushRelay,
-    Refusal, RefusedCall, Woken,
+    AppBackup, AppError, AppEvent, ClaimOp, Collection, Evidence, KeptBatchDrop, KeptBatchStatus,
+    KeptBatchesLeft, LocalWrite, LossActions, MAX_STEP_LOCAL_BYTES, ObligationDeadline, ParkReason,
+    ProviderLoss, ProviderStatus, PushRelay, Refusal, RefusedCall, Woken,
 };
 use crate::error::{ClientError, StoreError};
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -7242,6 +7242,98 @@ async fn test_key_change_signs_a_kept_batch_again_only_on_stale_generation() {
         && matches!(op.body().kind, OpKind::AllowPut { pubky, .. } if pubky == carol)));
     assert_eq!(allow_ops_for(&applied, carol), 1);
     assert!(app.kept_batches().await.unwrap().is_empty());
+}
+
+/// A kept batch signed again after a key change can be too late for a first send by then: it is
+/// dropped, and the call goes on with the one behind it. Whoever saved that one was told which is
+/// ahead, and learns of its end by the event and by its ID. One that only can't be sent now stays,
+/// and so does the one behind it.
+#[tokio::test]
+async fn test_key_change_batch_signed_again_too_late_holds_up_none_behind_it() {
+    for too_late in [true, false] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = lists_app(&w, &router).await;
+        let [carol, dave] = ["carol/identity", "dave/identity"]
+            .map(|name| IdentityKey::from_secret(seed(name)).public());
+        let before = w.clock.now_ms() + 600_000;
+        let unavailable = || Fault::Error {
+            path: "ops".into(),
+            code: ErrorCode::Unavailable,
+            current: Value::Null,
+        };
+        w.dispatch.fail_next(unavailable());
+        let first = kept_peer_batch(carol).first_send_before(before);
+        let error = app.submit_batch(first).await.unwrap_err();
+        let first = error.kept_batch().unwrap();
+        let behind = kept_peer_batch(dave).may_wait();
+        let error = app.submit_batch(behind).await.unwrap_err();
+        let behind = error.kept_batch().unwrap();
+        assert!(
+            matches!(
+                error.unkept(),
+                AppError::Refused(Refusal::KeptBatchesAhead(ahead)) if ahead.batch_id == first
+            ),
+            "{error:?}"
+        );
+        // The first resend after the change can't connect.
+        let changed = change_key(&w, &router);
+        changed.fail_next(Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        });
+        assert!(app.receive(None).await.is_err());
+        assert_eq!(app.kept_batches().await.unwrap().len(), 2);
+        app.take_events();
+        if too_late {
+            w.clock.set_ms(before);
+        } else {
+            // The old bytes are refused for their generation, and the new ones get no answer.
+            changed.fail_next(Fault::Error {
+                path: "ops".into(),
+                code: ErrorCode::StaleGeneration,
+                current: Value::Null,
+            });
+            changed.fail_next(unavailable());
+        }
+        let left = app.send_kept_batches().await.unwrap();
+        let dropped = has(
+            &app.take_events(),
+            |e| matches!(e, AppEvent::KeptBatchDropped { batch_id, .. } if *batch_id == first),
+        );
+        assert_eq!(dropped, too_late);
+        assert_eq!(allow_ops_for(&changed.applied(), carol), 0);
+        assert_eq!(
+            allow_ops_for(&changed.applied(), dave),
+            usize::from(too_late)
+        );
+        let [first, behind] = [
+            app.kept_batch(first).await.unwrap().unwrap(),
+            app.kept_batch(behind).await.unwrap().unwrap(),
+        ];
+        if too_late {
+            assert_eq!(left, KeptBatchesLeft::Nothing);
+            assert!(
+                matches!(
+                    first,
+                    KeptBatchStatus::Dropped {
+                        reason: KeptBatchDrop::Unsent,
+                        ..
+                    }
+                ),
+                "{first:?}"
+            );
+            assert!(
+                matches!(behind, KeptBatchStatus::Applied { .. }),
+                "{behind:?}"
+            );
+        } else {
+            assert_eq!(left, KeptBatchesLeft::Unsent);
+            for one in [first, behind] {
+                assert!(matches!(one, KeptBatchStatus::Kept { .. }), "{one:?}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
