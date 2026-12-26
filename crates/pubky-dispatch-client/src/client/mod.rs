@@ -854,7 +854,6 @@ impl DispatchClient {
             .refused_at
     }
 
-    /// Consume only the evidence from the own signed request just taken by the app.
     /// Have each request from now on give way to a call that waits in `calls`, until the
     /// caller drops them.
     pub(crate) fn give_way_to(&self, calls: &Arc<WaitingCalls>) {
@@ -864,6 +863,7 @@ impl DispatchClient {
             .unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(calls);
     }
 
+    /// Consume only the evidence from the own signed request just taken by the app.
     pub(crate) fn take_own_answer(&self) -> Option<OwnAnswer> {
         self.call_times
             .lock()
