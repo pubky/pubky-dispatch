@@ -33,7 +33,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{OwnedStoreHandle, StoreHandle};
 use pubky_dispatch_client::transport::{Transport, TransportError};
 use pubky_dispatch_client::{ClientError, StoreError};
-use pubky_dispatch_core::enc::{pubky_id, random_bytes};
+use pubky_dispatch_core::enc::{hash, pubky_id, random_bytes};
 use pubky_dispatch_core::http::{ErrorCode, IdentityDelivery};
 
 use pubky_dispatch_core::records::{
@@ -1207,6 +1207,12 @@ impl Signer {
             Box::pin(self.remove_unheld()).await?;
             return Ok(None);
         }
+        // Cut off between that version and the rotations it calls for.
+        let newest = self.state.newest_doc()?;
+        if newest.is_some_and(|newest| newest.data_epoch() < self.state.rotates_to) {
+            Box::pin(self.rotate_up_to(self.state.rotates_to)).await?;
+            return Ok(None);
+        }
         if self.owes_closing()? {
             self.resume().await?;
             // The delivery changed what the Dispatch holds.
@@ -1245,6 +1251,11 @@ impl Signer {
     /// 3.13).
     async fn judge_backup(&mut self, found: &BackupView) -> Result<()> {
         let doc = &found.identity_doc;
+        // The very backup the user gave up with the provider loss they confirmed.
+        let given_up = self.state.key_loss.as_ref().and_then(|loss| loss.backup);
+        if given_up.is_some() && given_up == found.file {
+            return Ok(());
+        }
         let mark = self.state.newest_doc()?;
         // The backup this install's records came from, before a version of its own, as after
         // a restore whose delivery of that version was refused mid-recovery: it shows no
@@ -2391,6 +2402,7 @@ impl Signer {
             .map_err(SignerError::Homeserver)?;
         // A newer backup replaces one a restore owed.
         state.backup_owed = false;
+        state.key_loss = None;
         state.backed_up = holds;
         state.alerts.retain(|a| *a != Alert::BackupNotWritten);
         let flow = Flow::Deliver {
@@ -2854,7 +2866,11 @@ impl Signer {
         let Ok(backup) = serde_json::from_slice::<SignerBackup>(bytes) else {
             return Ok(None);
         };
-        self.keyring.open_backup(&backup)
+        let opened = self.keyring.open_backup(&backup)?;
+        Ok(opened.map(|view| BackupView {
+            file: Some(hash(bytes)),
+            ..view
+        }))
     }
 
     /// Whether `backup`, sealed but not yet written, holds every removal the records hold

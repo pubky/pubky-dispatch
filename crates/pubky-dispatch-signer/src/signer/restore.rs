@@ -2117,6 +2117,7 @@ impl Signer {
             // Written, and confirmed where a hand-over's outcome asks it.
             state.backed_up = holds;
             state.backup_owed = false;
+            state.key_loss = None;
             state.alerts.retain(|a| *a != Alert::BackupNotWritten);
         } else {
             state.alert(Alert::BackupNotWritten);
@@ -2360,10 +2361,16 @@ impl Signer {
         // or once its enrollment is answered, which refused the set it was sent with (Dispatch
         // spec 12.6 step 1, 12.8). Its deletion check is withheld too, which would delete the
         // record of an app the enrollment doesn't yet refuse; the declaration keeps both.
-        if self.state.recovering
-            && let Some(base) = state.recovery_base.as_ref()
-        {
-            let base = state::stored_identity(base, &state.identity)?;
+        // A loss declared with the key alone reads the backup it gave up once more after its
+        // delivery: a removal there that its enrollment had no room for is held apart too.
+        let base = match &state.recovery_base {
+            Some(base) if self.state.recovering => {
+                Some(state::stored_identity(base, &state.identity)?)
+            }
+            _ if self.state.key_loss.is_some() => state.newest_doc()?,
+            _ => None,
+        };
+        if let Some(base) = base {
             let withheld: Vec<[u8; 16]> = state
                 .tombstones
                 .iter()

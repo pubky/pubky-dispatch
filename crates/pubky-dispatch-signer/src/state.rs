@@ -19,7 +19,7 @@ use pubky_dispatch_core::ops::SignedOp;
 use pubky_dispatch_core::records::{
     AccountAssociation, AccountObservation, AppCert, AppClient, CarriedAccountObservation,
     DEFAULT_CERT_LIFETIME_MS, Enrollment, EnrollmentAnswer, EnrollmentIntent, IdentityDoc,
-    IdentityPolicy, Limits, RemovedApp, SignerBackup, SignerHandover, StoredPart,
+    IdentityPolicy, Limits, RemovedApp, RenewedCert, SignerBackup, SignerHandover, StoredPart,
 };
 use pubky_dispatch_core::scopes;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -315,6 +315,17 @@ impl BackedUp {
     }
 }
 
+/// What a provider loss declared with the key alone keeps of the survey the user confirmed, until
+/// this install's own backup is written (Dispatch spec 12.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct KeyLoss {
+    /// The hash of the bytes of the signer backup it read, for one that opened: the one other
+    /// backup this install's own is written over, whatever account or install it names.
+    pub(crate) backup: Option<[u8; 32]>,
+    /// The ends the copies it read show for earlier certificates.
+    pub(crate) ends: Vec<RenewedCert>,
+}
+
 /// The signer's records.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SignerState {
@@ -453,6 +464,9 @@ pub(crate) struct SignerState {
     /// it receives and of `keys_through` and `bundle_ranges` in `GET /apps` (Dispatch wire 3.5,
     /// 3.12, 7.4.12), never below the newest `data_epoch`.
     pub(crate) epoch_through: u64,
+    /// The data epoch the versions after a removal go on to, one rotation each: the app removed
+    /// may hold the keys of every epoch below it (Dispatch spec 12.8).
+    pub(crate) rotates_to: u64,
     /// The version that was delivered again for its service time, because a closing delivery
     /// is owed and the delivery's answer was lost: its retry's answer must carry that time
     /// (Dispatch wire 7.4.2). It concerns only that version.
@@ -479,6 +493,9 @@ pub(crate) struct SignerState {
     /// declared, and the records explained it, or the user confirmed them anyway (Dispatch spec
     /// 12.6 step 1): a backup missing or unreadable is then written over without that copy.
     pub(crate) homeserver_copy_waived: bool,
+    /// A provider loss declared with the key alone, from its declaration until this install's
+    /// backup is written.
+    pub(crate) key_loss: Option<KeyLoss>,
     /// For apps the newest version removes, earlier times to distrust them from than its
     /// `removed` entries, picked and found by a recovery with the key alone, a provider loss
     /// declared with the key, or a restore: every version built from then on takes them
@@ -939,12 +956,14 @@ impl SignerState {
             approvals: Vec::new(),
             dispatch_unconfirmed: false,
             epoch_through: 0,
+            rotates_to: 0,
             time_asked: None,
             erased: false,
             recovering: false,
             recovery_base: None,
             lost_generation: None,
             homeserver_copy_waived: false,
+            key_loss: None,
             earlier_distrust: Vec::new(),
             generation_seen: 0,
             user_renewals: Vec::new(),
