@@ -99,6 +99,8 @@ struct Written {
     file: ListedFile,
     /// The file itself until it is at the Homeserver.
     stored: Option<Stored>,
+    /// Its records until the device keeps them.
+    content: Option<HistoryFile>,
     /// The due records it has with exactly the value held.
     filed: BTreeSet<[u8; 32]>,
     /// The index that names it, read back from the Homeserver. `None` where another app wrote the
@@ -121,6 +123,12 @@ impl Moving {
             }
             _ => Err(new),
         }
+    }
+
+    /// The records of the file no history record names yet, with its name, once.
+    pub(super) fn take_content(&mut self) -> Option<([u8; 32], HistoryFile)> {
+        let written = self.written.as_mut()?;
+        Some((written.file.name, written.content.take()?))
     }
 
     /// The file of this run that no history record names yet.
@@ -271,6 +279,7 @@ impl App {
                 file: file.listed(sealed.name)?,
                 filed: self.filed_in(&file, &at.moving).await?,
                 stored: Some(sealed),
+                content: Some(file),
                 index: None,
             });
         }
@@ -542,6 +551,7 @@ impl App {
                     moving.written = Some(Written {
                         file: file.listed(name)?,
                         stored: None,
+                        content: None,
                         filed: self.filed_in(&file, moving).await?,
                         index: None,
                     });
@@ -616,8 +626,9 @@ impl App {
         Ok(Some(step))
     }
 
-    /// This app deleted these records, each with its value in a file the index lists. Nothing of
-    /// them stays on the device: from now on it looks them up as an app does that joined later.
+    /// This app deleted these records, each with its value in a file the index lists. The device
+    /// keeps what that file has of them, and nothing else: from now on it looks them up as an app
+    /// does that joined later.
     async fn moved_away(
         &mut self,
         keys: &BTreeSet<[u8; 32]>,

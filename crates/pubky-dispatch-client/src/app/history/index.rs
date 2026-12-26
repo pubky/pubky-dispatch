@@ -25,6 +25,7 @@ use super::super::uploaded::record_reread_key;
 use super::super::{
     App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, Unopened,
 };
+use super::filed::{FILE_PREFIX, VALUE_PREFIX};
 use super::files::Unusable;
 use super::moving::NOTE_PREFIX;
 use super::{Moved, Place};
@@ -34,9 +35,15 @@ pub(super) const INDEX_PREFIX: &str = "hist/";
 /// `histp/<K>/<page>`: an index page the app opened, by its name.
 pub(super) const PAGE_PREFIX: &str = "histp/";
 
-/// What a restore in place leaves of every history: what the device has opened of the index, and
-/// what it wrote for a move. No backup knows of either.
-pub(in crate::app) const KEPT_IN_PLACE: [&str; 3] = [INDEX_PREFIX, PAGE_PREFIX, NOTE_PREFIX];
+/// What a restore in place leaves of every history: what the device has opened of the index and of
+/// the history files, and what it wrote for a move. No backup knows of any of it.
+pub(in crate::app) const KEPT_IN_PLACE: [&str; 5] = [
+    INDEX_PREFIX,
+    PAGE_PREFIX,
+    NOTE_PREFIX,
+    VALUE_PREFIX,
+    FILE_PREFIX,
+];
 
 /// Remove what the app keeps of every history (Dispatch spec 12.3).
 pub(in crate::app) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
@@ -216,6 +223,22 @@ impl KeptIndex {
         files.copied().collect()
     }
 
+    /// The names of the index's files, the one it took last first, then of the others.
+    pub(super) fn latest_first(&self) -> impl Iterator<Item = &[u8; 32]> {
+        let own = self.files.iter().take(self.own).rev();
+        own.chain(self.files.iter().skip(self.own))
+    }
+
+    /// The first bytes of the keys that a file other than `files` lists.
+    pub(super) fn listed_beside(
+        &self,
+        files: &BTreeSet<[u8; 32]>,
+    ) -> BTreeSet<[u8; KEY_PREFIX_LEN]> {
+        let named = |at: usize| self.files.get(at).is_some_and(|file| files.contains(file));
+        let others = self.keys.iter().filter(|listed| !named(listed.file));
+        others.map(|listed| listed.prefix).collect()
+    }
+
     fn listed(&self, key: &[u8; 32]) -> impl Iterator<Item = &ListedKey> {
         let prefix = key_prefix(key);
         let first = self.keys.partition_point(|listed| listed.prefix < prefix);
@@ -267,6 +290,8 @@ pub(in crate::app) struct WithheldIndexes {
     /// The files the app noted and can't read yet, by their names instead. It writes no other for
     /// their history while that lasts.
     closed_notes: BTreeMap<[u8; 32], Unusable>,
+    /// The history files it didn't give, by their names.
+    pub(super) files: BTreeMap<[u8; 32], Unusable>,
 }
 
 /// An answer without the index. Background work doesn't ask the same again: nothing else would
@@ -355,7 +380,7 @@ fn pages(
 ) -> Result<BTreeMap<[u8; 32], IndexPage>, AppError> {
     let mut pages = BTreeMap::new();
     for (rest, value) in cx.committed_under(&page_prefix(place))? {
-        pages.insert(page_name(&rest)?, read_page(&value)?);
+        pages.insert(row_name(&rest)?, read_page(&value)?);
     }
     Ok(pages)
 }
@@ -375,18 +400,18 @@ pub(super) fn is_index_row(_: &str, value: &[u8]) -> bool {
 /// prefix.
 pub(super) fn is_page_row(rest: &str, value: &[u8]) -> bool {
     let name = rest.rsplit('/').next().unwrap_or_default();
-    page_name(name.as_bytes()).is_ok() && read_page(value).is_ok()
+    row_name(name.as_bytes()).is_ok() && read_page(value).is_ok()
 }
 
 /// The names alone of the pages the device keeps of the history `K`: reading what is in them
 /// takes longer the more has moved.
 fn page_names(cx: &ReceiveContext<'_>, place: &Place) -> Result<BTreeSet<[u8; 32]>, AppError> {
     let names = cx.committed_keys_under(&page_prefix(place))?;
-    names.iter().map(|rest| page_name(rest)).collect()
+    names.iter().map(|rest| row_name(rest)).collect()
 }
 
-/// The page a row is of, by the rest of its key after [`page_prefix`].
-fn page_name(rest: &[u8]) -> Result<[u8; 32], AppError> {
+/// The name a row is under, by the rest of its key after the prefix.
+pub(super) fn row_name(rest: &[u8]) -> Result<[u8; 32], AppError> {
     let name = std::str::from_utf8(rest).ok();
     let name = name.and_then(|name| unb64_array(name).ok());
     name.ok_or_else(store_corrupt)

@@ -272,11 +272,12 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   what the backup carries of it. In place the wipe leaves `out/`, `sent/`, `sentt/` and
   `outgone/` as they are (`send::KEPT_IN_PLACE`): they say what the world already saw of a
   message, so a record that stands costs the commit nothing and no acceptance, refusal or
-  give-up is undone, by this restore or the next. It leaves `hist/`, `histp/` and `histn/`
-  too (`history::KEPT_IN_PLACE`): the device opened or wrote those files, and no backup names
-  them. One of these rows that doesn't read as the app reads it is deleted in the same commit
-  (`history::unreadable_rows`), and the app reads the index again from the Homeserver: left
-  there, it would fail every look at its history. A restore of the backup restored last looks for
+  give-up is undone, by this restore or the next. It leaves `hist/`, `histp/`, `histn/`,
+  `histr/` and `histf/` too (`history::KEPT_IN_PLACE`): the device opened or wrote those files,
+  and no backup has any of it. One of these rows that doesn't read as the app reads it is deleted
+  in the same commit (`history::unreadable_rows`), with a `histr/` one every `histf/` row, and the
+  app reads the index and the files again from the Homeserver: left there, it would fail every
+  look at its history. A restore of the backup restored last looks for
   such rows too, so it repairs the store instead of finding nothing to do. A fresh restore, onto
   an empty store or another installation's, wipes all of this too and holds nothing of any
   message: the first row.
@@ -331,9 +332,9 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   the same way, so no later restore undoes or repeats either; an `out/`, `sent/` or `sentt/` record that doesn't read, sits under
   another message's key or disagrees with its message's outbox record is deleted; an
   `outgone/` mark whose time doesn't read is written again. A store deletes by prefix, so
-  the wipe that leaves the eight prefixes, these four, `holdend/`, `hist/`, `histp/` and
-  `histn/`, is every other prefix spelled out, about 235 KiB of deletes (`Tx::delete_all_but`).
-  Every restore pays them, a fresh one deleting the eight as well, so a backup that passes its
+  the wipe that leaves the ten prefixes, these four, `holdend/`, `hist/`, `histp/`, `histn/`,
+  `histr/` and `histf/`, is every other prefix spelled out, about 235 KiB of deletes (`Tx::delete_all_but`).
+  Every restore pays them, a fresh one deleting the ten as well, so a backup that passes its
   own check fits in place when the store adds nothing; what the store adds (its holds, a restore hold per newly held message, the
   `MessagesHeldAtRestore` duty events naming them, its duty events and owed
   calls) must fit the commit beside the backup (`Refusal::CarriedTooLarge`).
@@ -870,14 +871,16 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 | `hist/<K>` | of the history whose record's key is `K` (Dispatch spec 10.4): the newest index root every page of which the app keeps, by its name, with its JSON; the latest `lost_before` of the roots the app read (Dispatch wire 3.14); and the generation lost with a provider after which the app found no root at the Homeserver, which with no history record at the Dispatch says that nothing had moved before the loss; written only while the app keeps neither a root, a `lost_before` nor a page, and gone with the first root kept. A restore in place leaves the row: with a root, a `lost_before` or a page, records have moved, also where there is no history record | |
 | `histp/<K>/<page>` | an index page the app opened, by its name, written before the `hist/<K>` whose root names it. A commit that keeps a later root removes each page whose files that root names all, with every key the page has for them; a page with a file or a key no later root names stays, so a file once known is known for good. A restore in place leaves these rows | |
 | `histn/<K>` | while this app moves records of the history whose record's key is `K`: the name of the history file it writes, the paths of the root and pages whose place an index with that file takes, and those of the roots and pages this app wrote to list it. Written before the file is. The next step that finds the row removes those that the current index doesn't name, and takes them out of the row. Then the row goes if an index lists the file or the file isn't there. A file that no index lists is read and listed. While the app can't read it yet, for a missing key or a later version, the row stays and the app writes no other file. A path that isn't one of a root or page of this history makes the row a damaged one, and nothing is removed. A restore in place leaves the row | |
+| `histr/<collection ID>/<key>/<file>` | what a history file that the app opened, or wrote itself, has of the record at `key`: the value's JSON, with the key and the read scope of the history record. It is there to show what moved without the Homeserver, and is no copy of a record at the Dispatch: no upload and no backup has it. A look-up takes it in place of reading that file. The rows of a file are written in one commit, before the app lets go of a copy for that file and before it sends its own delete of a record in it. They never change. A restore in place leaves them | |
+| `histf/<K>/<file>` | the device has the `histr/` rows of this file of the history whose record's key is `K`, written with them. The same commit removes the seen mark of each record in the file that the app holds nothing of, where the current index lists the file and its value goes back on nothing the mark has, and tells the protocol so. A restore in place leaves the row, so what only the backup brought back of such a record stays | |
 | `clpage/<collection ID>/<after>` | readable membership from one bounded listing page, with its certificate, generation, sequence, next key and each shown write's application. The first page replaces the earlier pages. Omission applies only over this page's key range. | |
 | `clwrite/<collection ID>/<key>` | a later feed write, own application or current record observation for this key. A completed feed read combines these observations with the listing that covers each key. An indeterminate member stays visible to the caller. Where it is a history record, the app can't say where that history's records are until it reads the record again (Dispatch spec 10.4). | |
 
-Deleting the keys on a leave also removes `clpage/`, `clwrite/`, `hist/`, `histp/`, `histn/`, `rec/`, `recc/`, `rcare/`, `hw/`, `recname/`, `out/`, `sent/`,
+Deleting the keys on a leave also removes `clpage/`, `clwrite/`, `hist/`, `histp/`, `histn/`, `histr/`, `histf/`, `rec/`, `recc/`, `rcare/`, `hw/`, `recname/`, `out/`, `sent/`,
 `sentt/`, `invite/`, `opq/` and `opqm/`, and the ends of kept batches and their indexes (`kb/`,
 `kbt/`, `kbm/`, `kba/`): a left app flushes no outbox, so nothing would prune them after. A restore replaces the namespace, these keys included, but
 for the `out/` records and `hw/` marks its backup carries, and sets `list_due`. In place it leaves `out/`,
-`sent/`, `sentt/`, `hist/`, `histp/` and `histn/` as they are, but for the rows of them that don't read. `rec/`, `clent/` and `claim/` hold the evidence of the shared state that
+`sent/`, `sentt/`, `hist/`, `histp/`, `histn/`, `histr/` and `histf/` as they are, but for the rows of them that don't read. `rec/`, `clent/` and `claim/` hold the evidence of the shared state that
 uploads carry (`App::shared_evidence`).
 
 ## What the app owes its protocol: restores and provider changes

@@ -1538,7 +1538,12 @@ pub trait Protocol: Send + Sync {
     /// deleted it, once a file that the index lists accounts for all this app has seen of it. The
     /// writes returned commit together with the end of the client's own copy and seen mark, and
     /// `context` reads this protocol's state as of that commit. From then on the app finds the
-    /// record in the file alone.
+    /// record in the file alone, and in what the device keeps of it ([`super::App::filed_records`]).
+    ///
+    /// It is also called for a record of which the client holds nothing, once the device keeps
+    /// what the file has: a restored backup can have brought back what the protocol keeps beside a
+    /// record that moved since. All such records of a file are told in one commit, so return only
+    /// what lets go.
     ///
     /// Nothing else calls it: where a file is missing or lacks something, the copy stays, and an
     /// erasure or a restore tells nothing of a file. It can be called for the same record again, as

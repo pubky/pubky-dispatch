@@ -2218,6 +2218,28 @@ impl App {
         tx.delete(&seen_key(&key))
     }
 
+    /// As [`App::let_copy_go`], for a record of which the app has nothing but its mark, if that.
+    pub(super) fn let_seen_go(
+        &self,
+        key: [u8; 32],
+        collection: &Collection,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        tx.delete(&seen_key(&key))?;
+        self.tell_let_go(key, collection, tx)
+    }
+
+    fn tell_let_go(
+        &self,
+        key: [u8; 32],
+        collection: &Collection,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        self.tell_record_owner(key, collection, tx, |protocol, record, context| {
+            protocol.record_let_go(record, context)
+        })
+    }
+
     /// `tell` the protocol of `collection` something of the record at `key`, and add its writes to
     /// the commit.
     fn tell_record_owner(
@@ -2265,8 +2287,9 @@ impl App {
     }
 
     /// Let what the app keeps of a deleted record go, once a history file accounts for it: from now
-    /// on the app is as one that joined after the record moved (Dispatch spec 10.4). Nothing else
-    /// may, since the protocol is told so ([`super::Protocol::record_let_go`]).
+    /// on the app is as one that joined after the record moved, and has what the file holds
+    /// (Dispatch spec 10.4). Nothing else may, since the protocol is told so
+    /// ([`super::Protocol::record_let_go`]).
     pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
         let key = copy.key;
         let collection = Collection::new(&copy.collection, copy.policy.clone());
@@ -2282,9 +2305,7 @@ impl App {
             Some(version) => self.end_record_lifetime(key, &collection, version, &mut tx)?,
             None => tx.delete(&seen_key(&key))?,
         }
-        self.tell_record_owner(key, &collection, &mut tx, |protocol, record, context| {
-            protocol.record_let_go(record, context)
-        })?;
+        self.tell_let_go(key, &collection, &mut tx)?;
         self.set_care(&key, &copy.collection, false, &mut tx)
             .await?;
         // Without its row, only this says that a listing before showed a record that is gone.

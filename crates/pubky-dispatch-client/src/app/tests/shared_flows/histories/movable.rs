@@ -149,7 +149,8 @@ async fn test_history_movable_has_the_rest_of_a_listed_file() {
     };
     let finished = finished_of(&s, &phone, &RECORDS[2..], 0).await;
     let mut run = HistoryRun::moving(finished);
-    assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 1);
+    // It reads the listed file, then it writes one.
+    assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 2);
     assert_eq!(movable(&s, &phone).await, RECORDS[..2]);
     let mut run = HistoryRun::moving(finished_of(&s, &phone, &RECORDS, 0).await);
     assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 1);

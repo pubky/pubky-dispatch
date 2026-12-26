@@ -21,6 +21,7 @@ use crate::testing::TestHomeserver;
 use crate::transport::BoxFuture;
 
 mod copies;
+mod filed;
 mod idle;
 mod interrupted;
 mod join;

@@ -152,11 +152,13 @@ impl HistoryRun {
         Self::default()
     }
 
-    /// A run that does all of [`HistoryRun::reading`], and moves those of `finished` to history
-    /// files that have nothing open about them, once 30 days and 10 minutes have passed since each
-    /// was over and since its last write, by the service's clock (Dispatch spec 10.4 "Moving
-    /// records"). It moves whole files only, so records that don't fill one stay at the Dispatch.
-    /// Records of a collection without a history, or that this app may not delete, stay too.
+    /// A run that does all of [`HistoryRun::reading`], and reads each listed history file the
+    /// device has nothing of, one in each task, the latest first ([`App::filed_records`]). Then it
+    /// moves those of `finished` to history files that have nothing open about them, once 30 days
+    /// and 10 minutes have passed since each was over and since its last write, by the service's
+    /// clock (Dispatch spec 10.4 "Moving records"). It moves whole files only, so records that don't
+    /// fill one stay at the Dispatch. Records of a collection without a history, or that this app
+    /// may not delete, stay too.
     ///
     /// Where the Homeserver refuses the app access to the folder, it writes and removes nothing
     /// there until the app takes a renewed certificate or is loaded again. It then only deletes
@@ -571,6 +573,14 @@ impl App {
         }
     }
 
+    /// The scopes that the certificates of the own apps name.
+    pub(super) async fn own_scopes(&self) -> Result<BTreeSet<String>, AppError> {
+        let certs = self.own_certs().await?;
+        let certs = certs.iter().chain([&self.state.cert]);
+        let scopes = certs.flat_map(|cert| cert.scopes().iter().cloned());
+        Ok(scopes.collect())
+    }
+
     /// The histories this app reads: those of its collections, with each sub-scope of a family
     /// that a certificate of an own app, a history record it holds or one of the `finished` records
     /// names, or that somebody waits for. After a provider loss a history of a sub-scope may have
@@ -581,13 +591,7 @@ impl App {
         finished: &[Finished],
         failed: &mut Option<AppError>,
     ) -> Result<VecDeque<Place>, AppError> {
-        let mut scopes: BTreeSet<String> = self
-            .own_certs()
-            .await?
-            .iter()
-            .chain([&self.state.cert])
-            .flat_map(|cert| cert.scopes().iter().cloned())
-            .collect();
+        let mut scopes = self.own_scopes().await?;
         // Records of a sub-scope may move before its history has a record.
         for record in finished {
             let held = self.shared_record(&record.key).await?;
@@ -767,6 +771,12 @@ impl App {
             }
         }
         if finished.is_some() {
+            // First, so that what moved is there to show also where nothing more can move.
+            if let Some(index) = &index
+                && let Some(work) = self.next_file(place, index)?
+            {
+                return Ok(Step::Task(work));
+            }
             return self.move_records(place, index.as_deref(), at).await;
         }
         Ok(Step::Done)
@@ -962,6 +972,7 @@ impl App {
                         (name, file)
                     });
                     let files = files.collect();
+                    self.keep_files(&place, asked.certificate, &files).await?;
                     let (certificate, moving) = (asked.certificate, &mut run.at.moving);
                     match wanted {
                         FilesFor::Listed => {
@@ -1002,8 +1013,13 @@ impl App {
                 run.at.seen.extend(names);
                 run.at.list_anew();
                 // The device keeps an index that a move wrote once the history record names it: the
-                // app removes one that none comes to name.
-                if let Err(new) = run.at.moving.written(new) {
+                // app removes one that none comes to name. It keeps the file's records now, since
+                // the app's own deletes replace the values it holds.
+                let written = run.at.moving.written(new);
+                if let Some((name, file)) = run.at.moving.take_content() {
+                    self.keep_file(&place, &name, &file).await?;
+                }
+                if let Err(new) = written {
                     let NewIndex {
                         base, pages, root, ..
                     } = *new;

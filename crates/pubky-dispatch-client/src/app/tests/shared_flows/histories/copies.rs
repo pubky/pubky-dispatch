@@ -372,7 +372,7 @@ async fn beside(s: &Setup, app: &App) -> Vec<&'static str> {
 }
 
 /// The error that ends `run`.
-async fn error_of(s: &Setup, app: &mut App, mut run: HistoryRun) -> AppError {
+pub(super) async fn error_of(s: &Setup, app: &mut App, mut run: HistoryRun) -> AppError {
     loop {
         let task = match app.next_history_task(&mut run).await {
             Ok(task) => task.expect("the run ended without an error"),
