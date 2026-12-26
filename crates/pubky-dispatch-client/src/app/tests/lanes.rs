@@ -2599,6 +2599,45 @@ async fn test_lanes_acceptance_at_an_address_left_since_is_lost() {
     assert!(deadline.is_some(), "the first one may have arrived too");
 }
 
+/// So is one accepted while the contact showed another body of the version held, of a later
+/// generation and at another Dispatch: that one names the address left. Nothing goes there while
+/// the equivocation stands. A later document ends it, and the same message goes to its address.
+#[tokio::test]
+async fn test_lanes_acceptance_at_the_lower_generation_of_two_bodies_is_lost() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let old = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[old.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &old.pubky, APPEND).await;
+    let answer = ask.ask().await;
+    assert_eq!(old.dispatch.received(), ids);
+    let held = app.peer_identity(&old.pubky, false).await.unwrap();
+    let new = Contact::at(&s, "carol", "https://new.example");
+    {
+        let mut dispatch = new.dispatch.lock();
+        dispatch.body.version = held.version();
+        dispatch.body.generation = held.generation() + 1;
+        dispatch.publish().unwrap();
+    }
+    app.know(&new.pubky).await;
+    assert!(app.has_equivocated(&new.pubky).await.unwrap());
+    let next = app.peer_step(&work, Some(answer)).await.unwrap();
+    assert!(next.is_none());
+    let queued = app.delivery(&ids[0]).await.unwrap();
+    assert!(
+        matches!(queued, Some(Delivery::Queued { .. })),
+        "{queued:?}"
+    );
+    app.flush_outbox().await.unwrap();
+    assert!(new.dispatch.received().is_empty());
+    new.next_doc(|_| ());
+    app.know(&new.pubky).await;
+    app.flush_outbox().await.unwrap();
+    assert_eq!(new.dispatch.received(), ids);
+    assert_eq!(old.dispatch.received(), ids);
+}
+
 /// Without a verified service time to judge its deadline by, a message that may have arrived
 /// waits. That is no try, and says nothing of its contact.
 #[tokio::test]
