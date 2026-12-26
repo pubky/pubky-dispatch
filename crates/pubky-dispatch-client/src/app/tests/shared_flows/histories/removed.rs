@@ -7,18 +7,21 @@ use std::collections::BTreeSet;
 use super::*;
 
 const MOVED: [&str; 3] = ["a", "b", "c"];
+/// One the removed app deleted without moving it.
+const UNFILED: &str = "unfiled";
 
-/// The phone wrote the records [`MOVED`] and one more, "live". Another app moved those and wrote
-/// that one, and then the user removed it, distrusted since before it did. The phone knows of the
-/// removal before it reads anything of all that. The Dispatch keeps the deletes for an app that is
-/// away. The removed app is the third.
+/// The phone wrote the records [`MOVED`], [`UNFILED`] and one more, "live". Another app moved the
+/// first ones, deleted the next and wrote the last, and then the user removed it, distrusted since
+/// before it did. The phone knows of the removal before it reads anything of all that. The
+/// Dispatch keeps the deletes for an app that is away. The removed app is the third.
 async fn moved_by_a_removed_app() -> (Setup, App, [u8; 16]) {
     let s = with_history();
     s.join("away").await;
     let mut phone = joined(&s, "phone").await;
     let mut mover = joined(&s, "mover").await;
     let live = s.target("live");
-    for target in MOVED.map(|n| s.target(n)).iter().chain([&live]) {
+    let others = [s.target(UNFILED), live.clone()];
+    for target in MOVED.map(|n| s.target(n)).iter().chain(&others) {
         let first = value(&["first"]);
         phone.put_record(target, &first, vec![]).await.unwrap();
     }
@@ -28,6 +31,7 @@ async fn moved_by_a_removed_app() -> (Setup, App, [u8; 16]) {
     for natural in MOVED {
         files.push(move_record_after(&s, &mut mover, natural, &["first"], files.clone()).await);
     }
+    delete_as_moved(&s, &mut mover, UNFILED).await;
     let next = value(&["first", "next"]);
     mover.put_record(&live, &next, vec![]).await.unwrap();
     let removed = mover.app_id();
@@ -57,7 +61,7 @@ async fn test_history_records_moved_by_a_removed_app_name_nobody() {
     assert_eq!(named, BTreeSet::from(others));
     let flagged = phone.flagged_writes().await.unwrap();
     assert!(flagged.iter().all(|write| others.contains(&write.key)));
-    for natural in MOVED {
+    for natural in MOVED.into_iter().chain([UNFILED]) {
         let key = phone.record_key(&s.target(natural)).unwrap();
         let record = phone.shared_record(&key).await.unwrap().unwrap();
         assert!(record.may_be_deleted && !record.flagged, "{record:?}");
@@ -96,4 +100,47 @@ async fn test_history_records_moved_by_a_removed_app_are_looked_up_and_written_a
     let key = late.record_key(&target).unwrap();
     let flagged = late.flagged_writes().await.unwrap();
     assert!(flagged.iter().all(|write| write.key != key));
+}
+
+/// To an app without a copy, a record that was deleted and never moved reads as deleted, also once
+/// the Dispatch forgot it, and never as one that nobody wrote. So does a moved one whose file is
+/// gone, but the index lists only that one, and its values can't be told.
+#[tokio::test]
+async fn test_history_record_deleted_by_a_removed_app_never_reads_as_unwritten() {
+    let (s, mut phone, _) = Box::pin(moved_by_a_removed_app()).await;
+    phone.receive(None).await.unwrap();
+    background(&s, &mut phone).await;
+    let [lost, ..] = MOVED;
+    let Moved::Listed(files) = moved(&s, &phone, lost).await else {
+        panic!("the index lists it");
+    };
+    spoil(&s, StoredKind::File, &files[0], None);
+    let mut late = joined(&s, "late").await;
+    background(&s, &mut late).await;
+    for forgotten in [false, true] {
+        for natural in [lost, UNFILED] {
+            let target = s.target(natural);
+            let key = late.record_key(&target).unwrap();
+            if forgotten {
+                s.w.dispatch.drop_record(&key).unwrap();
+            }
+            let read = late.read_record_fresh(&target).await.unwrap();
+            let record = match read {
+                RecordRead::Fresh(record) if !forgotten => record,
+                RecordRead::Kept {
+                    record: Some(record),
+                    reason: KeptReason::NotFound,
+                } if forgotten => record,
+                read => panic!("{natural}: {read:?}"),
+            };
+            assert_eq!(record.content, RecordContent::Deleted, "{natural}");
+        }
+        background(&s, &mut late).await;
+        let never = late.record_key(&s.target("never")).unwrap();
+        assert_eq!(late.shared_record(&never).await.unwrap(), None);
+        assert_eq!(moved(&s, &late, lost).await, Moved::Listed(files.clone()));
+        assert_eq!(moved(&s, &late, UNFILED).await, Moved::NotListed);
+        let found = look_up(&s, &late, &[lost, UNFILED]).await;
+        assert_eq!(found, [FOUND_LOST, Found::NotListed]);
+    }
 }
