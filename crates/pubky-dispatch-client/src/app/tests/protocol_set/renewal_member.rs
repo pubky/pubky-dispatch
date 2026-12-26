@@ -2,7 +2,7 @@
 //! the record carrying it is signed (Dispatch spec 3.2 step 3, 4.2).
 
 use pubky_dispatch_core::ops::MAX_OP_BYTES;
-use pubky_dispatch_core::records::{AppRecordBody, ListedApp, RenewedCert, app_record_path};
+use pubky_dispatch_core::records::{ListedApp, RenewedCert, app_record_path};
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::{Map, Value};
 
@@ -269,15 +269,7 @@ async fn test_renewal_member_judged_for_the_new_certificate_before_signing() {
                     AppRecordBody::new(&renewed, p.set().accepts(&renewed), p.w.clock.now_ms() + 1);
                 body.protocols
                     .insert("tasks".into(), object(json!({ "list": "home" })));
-                let other = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-                p.w.dispatch
-                    .app_op(
-                        &app_keys("wallet"),
-                        OpKind::AppPut {
-                            record: other.signed().clone(),
-                        },
-                    )
-                    .unwrap();
+                p.put_wallet_record(body);
                 renewed
             }
         };
@@ -428,15 +420,7 @@ async fn test_renewal_member_unowned_kept_when_nothing_is_removed() {
     let mut body = AppRecordBody::new(&first, p.set().accepts(&first), p.w.clock.now_ms() + 1);
     body.protocols
         .insert("notes".into(), object(json!({ "pinned": 3 })));
-    let other = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    p.w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: other.signed().clone(),
-            },
-        )
-        .unwrap();
+    p.put_wallet_record(body);
     for _ in 0..2 {
         p.w.clock.advance_ms(1000);
         app.receive(None).await.unwrap();
@@ -448,6 +432,32 @@ async fn test_renewal_member_unowned_kept_when_nothing_is_removed() {
     assert_eq!(app.cert().hash(), second.hash());
     assert!(dropped(&report.events).is_empty());
     assert_eq!(members(&app)["notes"], json!({ "pinned": 3 }));
+}
+
+/// Device B runs both protocols. Device A restores its backup with only `tasks`.
+async fn devices_with_different_protocols(p: &Pair, tasks: Arc<Named>) -> (App, App) {
+    let both = p.set();
+    let request =
+        p.w.signer
+            .approve(
+                &app_keys("wallet"),
+                &AppSpec::new(&["tasks", "tasks_assign"]).with_permissions(&[Permission::ReplyAdd]),
+            )
+            .unwrap();
+    let mut b = App::join(p.fresh_env(), both, World::config(), request)
+        .await
+        .unwrap();
+    b.set_multi_device(true).await.unwrap();
+    p.w.clock.advance_ms(1);
+    b.set_protocol_member("tasks", Some(object(json!({ "list": "home" }))), None)
+        .await
+        .unwrap();
+    let backup = b.backup().await.unwrap();
+    let only_tasks = ProtocolSet::new(vec![tasks as Arc<dyn Protocol>]).unwrap();
+    let a = App::restore(p.fresh_env(), only_tasks, World::config(), &backup)
+        .await
+        .unwrap();
+    (a, b)
 }
 
 /// The same app on two devices: `a` runs `tasks`, `b` runs `tasks` and `chat`. A renewal
@@ -464,37 +474,7 @@ async fn test_renewal_member_unowned_dropped_then_written_again_by_its_owner() {
 /// `b` keeps a change it signs over `a`'s record, and `chat`'s ask goes with its member.
 async fn unowned_dropped_then_written_again(kept: bool) {
     let p = Pair::new();
-    let both = p.set();
-    let request =
-        p.w.signer
-            .approve(
-                &app_keys("wallet"),
-                &AppSpec::new(&["tasks", "tasks_assign"]).with_permissions(&[Permission::ReplyAdd]),
-            )
-            .unwrap();
-    let mut b = App::join(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        both,
-        World::config(),
-        request,
-    )
-    .await
-    .unwrap();
-    b.set_multi_device(true).await.unwrap();
-    p.w.clock.advance_ms(1);
-    b.set_protocol_member("tasks", Some(object(json!({ "list": "home" }))), None)
-        .await
-        .unwrap();
-    let backup = b.backup().await.unwrap();
-    let only_tasks = ProtocolSet::new(vec![Arc::clone(&p.tasks) as Arc<dyn Protocol>]).unwrap();
-    let mut a = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        only_tasks,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let (mut a, mut b) = devices_with_different_protocols(&p, Arc::clone(&p.tasks)).await;
     a.receive_known(None).await.unwrap();
     a.end_reconcile_all().await.unwrap();
     b.take_device_keys(a.device_keys()).await.unwrap();
@@ -581,38 +561,7 @@ fn changed(events: Vec<AppEvent>) -> Vec<String> {
 async fn test_renewal_member_second_device_builds_on_the_first() {
     for kept in [false, true] {
         let p = Pair::new();
-        let request = p
-            .w
-            .signer
-            .approve(
-                &app_keys("wallet"),
-                &AppSpec::new(&["tasks", "tasks_assign"]).with_permissions(&[Permission::ReplyAdd]),
-            )
-            .unwrap();
-        let mut b = App::join(
-            p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-            p.set(),
-            World::config(),
-            request,
-        )
-        .await
-        .unwrap();
-        b.set_multi_device(true).await.unwrap();
-        p.w.clock.advance_ms(1);
-        b.set_protocol_member("tasks", Some(object(json!({ "list": "home" }))), None)
-            .await
-            .unwrap();
-        let backup = b.backup().await.unwrap();
-        let only_tasks =
-            ProtocolSet::new(vec![Arc::new(named("tasks")) as Arc<dyn Protocol>]).unwrap();
-        let mut a = App::restore(
-            p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-            only_tasks,
-            World::config(),
-            &backup,
-        )
-        .await
-        .unwrap();
+        let (mut a, mut b) = devices_with_different_protocols(&p, Arc::new(named("tasks"))).await;
         a.receive(None).await.unwrap();
         a.end_reconcile_all().await.unwrap();
         b.take_device_keys(a.device_keys()).await.unwrap();
@@ -660,22 +609,20 @@ async fn test_renewal_member_second_device_builds_on_the_first() {
     }
 }
 
+async fn devices_with_both_protocols(p: &Pair) -> (App, App) {
+    let (mut a, _) = join(p).await;
+    a.set_multi_device(true).await.unwrap();
+    let backup = a.backup().await.unwrap();
+    let b = p.restore_fresh(&backup).await;
+    (a, b)
+}
+
 /// A change another device makes under the same certificate reaches this one through
 /// the feed: each protocol whose member is new or gone is told.
 #[tokio::test]
 async fn test_renewal_member_other_device_change_is_told() {
     let p = Pair::new();
-    let (mut a, _) = join(&p).await;
-    a.set_multi_device(true).await.unwrap();
-    let backup = a.backup().await.unwrap();
-    let mut b = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let (mut a, mut b) = devices_with_both_protocols(&p).await;
     p.w.clock.advance_ms(1000);
     a.set_protocol_member("chat", None, None).await.unwrap();
     p.w.clock.advance_ms(1000);
@@ -694,17 +641,7 @@ async fn test_renewal_member_other_device_change_is_told() {
 #[tokio::test]
 async fn test_renewal_member_other_device_change_waits_for_earlier_message() {
     let p = Pair::new();
-    let (mut a, _) = join(&p).await;
-    a.set_multi_device(true).await.unwrap();
-    let backup = a.backup().await.unwrap();
-    let mut b = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let (mut a, mut b) = devices_with_both_protocols(&p).await;
     read(&mut b, 1).await;
     b.end_reconcile_all().await.unwrap();
 
@@ -777,15 +714,7 @@ async fn test_renewal_member_conflict_builds_on_the_later_record() {
         .insert("tasks".into(), object(json!({ "list": "other" })));
     body.protocols
         .insert("notes".into(), object(json!({ "pinned": 3 })));
-    let other = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    p.w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: other.signed().clone(),
-            },
-        )
-        .unwrap();
+    p.put_wallet_record(body);
     p.w.clock.advance_ms(1000);
     app.set_protocol_member("chat", Some(object(json!({ "room": 9 }))), None)
         .await
@@ -866,15 +795,7 @@ async fn test_renewal_member_conflict_drops_the_gone_members_ask() {
     body.updated_at = p.w.clock.now_ms() + 60_000;
     body.expires_at = None;
     body.protocols.remove("chat");
-    let other = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    p.w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: other.signed().clone(),
-            },
-        )
-        .unwrap();
+    p.put_wallet_record(body);
     p.w.clock.advance_ms(1000);
     app.set_protocol_member("tasks", Some(object(json!({ "list": "x" }))), None)
         .await
@@ -892,17 +813,7 @@ async fn test_renewal_member_conflict_drops_the_gone_members_ask() {
 #[tokio::test]
 async fn test_renewal_member_remote_deadline_is_not_carried() {
     let p = Pair::new();
-    let (mut a, _) = join(&p).await;
-    a.set_multi_device(true).await.unwrap();
-    let backup = a.backup().await.unwrap();
-    let mut b = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let (mut a, mut b) = devices_with_both_protocols(&p).await;
     p.w.clock.advance_ms(1000);
     let deadline = p.w.clock.now_ms() + HOUR;
     a.set_protocol_member("chat", Some(object(json!({ "room": 5 }))), Some(deadline))

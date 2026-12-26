@@ -321,6 +321,10 @@ fn up(entry: ClaimEntry, writer: [u8; 16]) -> UploadedEntry {
     }
 }
 
+fn merge_unproved(held: Option<&Claim>, entry: ClaimEntry, writer: [u8; 16]) -> ClaimMerge {
+    merge_claim(held, &[up(entry, writer)], NOW, 64)
+}
+
 fn attempt_of(id: u8, owner: [u8; 16], outcome: Outcome) -> Attempt {
     Attempt {
         attempt_id: [id; 16],
@@ -360,12 +364,7 @@ fn proof_of(claim: &Claim, at: u64) -> EntryProof {
 
 #[test]
 fn test_recovery_claim_attempt_on_no_claim_makes_a_rebuilt_one() {
-    let merge = merge_claim(
-        None,
-        &[up(entry(9, 0, attempt_kind(Some(NOW + 5))), WALLET)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(None, entry(9, 0, attempt_kind(Some(NOW + 5))), WALLET);
     assert!(merge.changed && !merge.divergent);
     let claim = merge.claim.unwrap();
     assert_eq!(claim.current, Some(0));
@@ -431,12 +430,7 @@ fn test_recovery_claim_attempt_keeps_its_opening_time_through_later_uploads() {
 fn test_recovery_claim_attempt_on_a_free_claim_becomes_current() {
     let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Failed)]);
     assert_eq!(held.status(), ClaimStatus::Free);
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(9, 0, attempt_kind(Some(NOW + 1))), PHONE)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(9, 0, attempt_kind(Some(NOW + 1))), PHONE);
     assert!(!merge.divergent);
     let claim = merge.claim.unwrap();
     assert_eq!(claim.current, Some(1));
@@ -447,12 +441,7 @@ fn test_recovery_claim_attempt_on_a_free_claim_becomes_current() {
 #[test]
 fn test_recovery_claim_attempt_beside_an_open_one_is_divergent() {
     let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Open)]);
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(9, 0, attempt_kind(Some(NOW + 1))), PHONE)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(9, 0, attempt_kind(Some(NOW + 1))), PHONE);
     assert!(merge.divergent);
     let claim = merge.claim.unwrap();
     assert!(claim.divergent);
@@ -468,12 +457,7 @@ fn test_recovery_claim_attempt_on_a_settled_claim_isnt_divergent() {
         attempt_of(2, WALLET, Outcome::Unknown),
     ]);
     held.attempts[1].resolved_by = Some(PHONE);
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(9, 0, attempt_kind(Some(NOW + 1))), PHONE)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(9, 0, attempt_kind(Some(NOW + 1))), PHONE);
     assert!(merge.changed && !merge.divergent);
     let claim = merge.claim.unwrap();
     assert!(!claim.divergent && claim.settled && claim.current.is_none());
@@ -484,12 +468,7 @@ fn test_recovery_claim_attempt_on_a_settled_claim_isnt_divergent() {
 fn test_recovery_claim_evidence_reopens_a_tombstone() {
     let mut held = claim_with(vec![attempt_of(1, WALLET, Outcome::Done)]);
     held.tombstone = true;
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(9, 0, attempt_kind(Some(NOW + 1))), PHONE)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(9, 0, attempt_kind(Some(NOW + 1))), PHONE);
     let claim = merge.claim.unwrap();
     // Live again, SETTLED, with the tombstone's attempts and step.
     assert!(!claim.tombstone && claim.settled && claim.rebuilt);
@@ -500,11 +479,10 @@ fn test_recovery_claim_evidence_reopens_a_tombstone() {
 #[test]
 fn test_recovery_claim_attempt_already_held_changes_nothing() {
     let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Open)]);
-    let merge = merge_claim(
+    let merge = merge_unproved(
         Some(&held),
-        &[up(entry(1, 0, attempt_kind(Some(NOW + 1))), WALLET)],
-        NOW,
-        64,
+        entry(1, 0, attempt_kind(Some(NOW + 1))),
+        WALLET,
     );
     assert!(!merge.changed);
     assert_eq!(merge.claim.as_ref(), Some(&held));
@@ -561,12 +539,7 @@ fn test_recovery_claim_entries_apply_in_expected_step_order() {
 
 #[test]
 fn test_recovery_claim_outcome_for_an_unseen_attempt_needs_its_proof() {
-    let without = merge_claim(
-        None,
-        &[up(entry(9, 1, done(Basis::Owner)), WALLET)],
-        NOW,
-        64,
-    );
+    let without = merge_unproved(None, entry(9, 1, done(Basis::Owner)), WALLET);
     assert_eq!(without.refused, 1);
     assert!(without.claim.is_none() && !without.changed);
     // With a proof whose view shows the attempt, it is added from the view and settled.
@@ -586,7 +559,7 @@ fn test_recovery_claim_outcome_for_an_unseen_attempt_needs_its_proof() {
 fn test_recovery_claim_proofless_owner_outcomes_need_the_owner() {
     let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Open)]);
     for kind in [done(Basis::Owner), EntryKind::Failed] {
-        let merge = merge_claim(Some(&held), &[up(entry(1, 1, kind), PHONE)], NOW, 64);
+        let merge = merge_unproved(Some(&held), entry(1, 1, kind), PHONE);
         assert_eq!(merge.refused, 1, "{kind:?}");
         assert!(!merge.changed);
     }
@@ -596,12 +569,7 @@ fn test_recovery_claim_proofless_owner_outcomes_need_the_owner() {
     let merge = merge_claim(Some(&held), &[proved], NOW, 64);
     assert_eq!(merge.claim.unwrap().attempts[0].outcome, Outcome::Failed);
     // Other outcomes need no owner.
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(1, 1, done(Basis::Evidence)), PHONE)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(1, 1, done(Basis::Evidence)), PHONE);
     assert_eq!(merge.refused, 0);
     assert!(merge.claim.unwrap().settled);
 }
@@ -612,12 +580,7 @@ fn test_recovery_claim_done_settles_and_flags_a_duplicate() {
         attempt_of(1, WALLET, Outcome::Done),
         attempt_of(2, PHONE, Outcome::Open),
     ]);
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(2, 2, done(Basis::Owner)), PHONE)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(2, 2, done(Basis::Owner)), PHONE);
     let claim = merge.claim.unwrap();
     let a = &claim.attempts[1];
     assert!(a.outcome == Outcome::Done && a.duplicate && a.resolved_by == Some(PHONE));
@@ -628,12 +591,7 @@ fn test_recovery_claim_done_settles_and_flags_a_duplicate() {
 #[test]
 fn test_recovery_claim_done_settles_a_failed_attempt() {
     let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Failed)]);
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(1, 1, done(Basis::Owner)), WALLET)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(1, 1, done(Basis::Owner)), WALLET);
     let claim = merge.claim.unwrap();
     assert!(claim.settled && claim.attempts[0].outcome == Outcome::Done);
     assert!(!claim.attempts[0].duplicate);
@@ -642,21 +600,11 @@ fn test_recovery_claim_done_settles_a_failed_attempt() {
 #[test]
 fn test_recovery_claim_failed_or_unknown_applies_to_an_open_attempt() {
     let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Open)]);
-    let failed = merge_claim(
-        Some(&held),
-        &[up(entry(1, 1, EntryKind::Failed), WALLET)],
-        NOW,
-        64,
-    );
+    let failed = merge_unproved(Some(&held), entry(1, 1, EntryKind::Failed), WALLET);
     let claim = failed.claim.unwrap();
     assert_eq!(claim.attempts[0].outcome, Outcome::Failed);
     assert!(claim.current.is_none());
-    let unknown = merge_claim(
-        Some(&held),
-        &[up(entry(1, 1, EntryKind::Unknown), PHONE)],
-        NOW,
-        64,
-    );
+    let unknown = merge_unproved(Some(&held), entry(1, 1, EntryKind::Unknown), PHONE);
     let claim = unknown.claim.unwrap();
     assert_eq!(claim.attempts[0].outcome, Outcome::Unknown);
     assert_eq!(claim.attempts[0].resolved_by, Some(PHONE));
@@ -666,12 +614,7 @@ fn test_recovery_claim_failed_or_unknown_applies_to_an_open_attempt() {
 fn test_recovery_claim_another_outcome_makes_it_divergent_instead() {
     let mut held = claim_with(vec![attempt_of(1, WALLET, Outcome::Unknown)]);
     held.attempts[0].resolved_by = Some(PHONE);
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(1, 1, EntryKind::Failed), WALLET)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(1, 1, EntryKind::Failed), WALLET);
     assert!(merge.divergent);
     let claim = merge.claim.unwrap();
     // Not applied: the attempt stays unknown, and the claim is divergent.
@@ -683,20 +626,10 @@ fn test_recovery_claim_another_outcome_makes_it_divergent_instead() {
 fn test_recovery_claim_conflict_on_resolved_attempts_changes_nothing() {
     // Every attempt final: the divergence would clear at once, so nothing changes.
     let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Failed)]);
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(1, 1, EntryKind::Unknown), PHONE)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(1, 1, EntryKind::Unknown), PHONE);
     assert!(!merge.changed && !merge.divergent);
     // The same outcome again changes nothing either.
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(1, 1, EntryKind::Failed), WALLET)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(1, 1, EntryKind::Failed), WALLET);
     assert!(!merge.changed);
 }
 
@@ -783,12 +716,7 @@ fn test_recovery_claim_attempt_on_a_settled_claim_with_an_open_attempt_isnt_dive
         attempt_of(1, WALLET, Outcome::Done),
         attempt_of(2, PHONE, Outcome::Open),
     ]);
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(9, 2, attempt_kind(Some(NOW + 1))), PHONE)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(9, 2, attempt_kind(Some(NOW + 1))), PHONE);
     assert!(!merge.divergent);
     assert!(!merge.claim.unwrap().divergent);
 }
@@ -834,11 +762,10 @@ fn test_recovery_claim_uploaded_attempt_keeps_the_claims_pin() {
     // The deadline the claim's first attempt pinned stays: an upload doesn't re-check
     // conditions, nor re-pin (Dispatch spec 12.6 step 3).
     let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Failed)]);
-    let merge = merge_claim(
+    let merge = merge_unproved(
         Some(&held),
-        &[up(entry(9, 1, attempt_kind(Some(NOW + 99))), PHONE)],
-        NOW,
-        64,
+        entry(9, 1, attempt_kind(Some(NOW + 99))),
+        PHONE,
     );
     assert_eq!(merge.claim.unwrap().pin, Pin::At(NOW + 1));
 }
@@ -849,20 +776,18 @@ fn test_recovery_claim_uploaded_attempt_is_possibly_duplicate_after_a_doubtful_o
     // (Dispatch wire 6.8 row 1), an uploaded one too.
     let mut doubtful = claim_with(vec![attempt_of(1, WALLET, Outcome::Unknown)]);
     doubtful.attempts[0].resolved_by = Some(PHONE);
-    let merge = merge_claim(
+    let merge = merge_unproved(
         Some(&doubtful),
-        &[up(entry(9, 1, attempt_kind(Some(NOW + 1))), PHONE)],
-        NOW,
-        64,
+        entry(9, 1, attempt_kind(Some(NOW + 1))),
+        PHONE,
     );
     assert!(merge.claim.unwrap().attempts[1].possibly_duplicate);
     // After one its owner failed, it isn't.
     let failed = claim_with(vec![attempt_of(1, WALLET, Outcome::Failed)]);
-    let merge = merge_claim(
+    let merge = merge_unproved(
         Some(&failed),
-        &[up(entry(9, 1, attempt_kind(Some(NOW + 1))), PHONE)],
-        NOW,
-        64,
+        entry(9, 1, attempt_kind(Some(NOW + 1))),
+        PHONE,
     );
     assert!(!merge.claim.unwrap().attempts[1].possibly_duplicate);
 }
@@ -877,12 +802,7 @@ fn test_recovery_claim_done_leaves_no_current_attempt() {
     ]);
     held.current = Some(0);
     held.divergent = true;
-    let merge = merge_claim(
-        Some(&held),
-        &[up(entry(1, 2, done(Basis::Owner)), WALLET)],
-        NOW,
-        64,
-    );
+    let merge = merge_unproved(Some(&held), entry(1, 2, done(Basis::Owner)), WALLET);
     let claim = merge.claim.unwrap();
     assert!(claim.settled && !claim.tombstone);
     assert_eq!(claim.current, None);

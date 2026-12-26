@@ -830,7 +830,12 @@ fn test_upload_removed_undated_repeat_beside_its_held_copy_counts_once() {
     assert!(counted.discard.contains(&held.uploaded.op_hash));
 }
 
-fn assert_missing_parent_counts(request: &UploadBody, key: [u8; 32], held: &[&CheckedRecord]) {
+fn assert_missing_parent_counts(
+    request: &UploadBody,
+    key: [u8; 32],
+    held: &[&CheckedRecord],
+    remembered: &BTreeMap<[u8; 32], RecordDate>,
+) {
     let cert = cert();
     let removed = [removed_at(&cert, NOW + 1)];
     let renewed = [closed_at(&cert, NOW)];
@@ -844,7 +849,7 @@ fn assert_missing_parent_counts(request: &UploadBody, key: [u8; 32], held: &[&Ch
         let counted = check_upload(request, &cx)
             .review_available_records(
                 held.iter().copied(),
-                &BTreeMap::new(),
+                remembered,
                 apps,
                 &renewed,
                 &BTreeSet::from([key]),
@@ -854,6 +859,9 @@ fn assert_missing_parent_counts(request: &UploadBody, key: [u8; 32], held: &[&Ch
         assert_eq!((counted.distrusted, counted.unverified), expected);
         assert!(counted.records.is_empty());
         assert_eq!(counted.discard.len(), held.len());
+        for record in held {
+            assert!(counted.discard.contains(&record.uploaded.op_hash));
+        }
     }
 }
 
@@ -864,7 +872,7 @@ fn test_upload_missing_parent_counts_incoming_write_by_standing() {
     let proof = record_proof(&op, RecordVersion::new(LOST, 50), NOW);
     for receipt in [Some(proof), None] {
         let request = body_with(vec![uploaded(&op, receipt)], vec![]);
-        assert_missing_parent_counts(&request, record.put.key, &[]);
+        assert_missing_parent_counts(&request, record.put.key, &[], &BTreeMap::new());
     }
 }
 
@@ -876,15 +884,12 @@ fn test_upload_missing_parent_counts_held_write_receipt_by_standing() {
     request
         .proofs
         .push(record_proof(&op, RecordVersion::new(LOST, 50), NOW));
-    assert_missing_parent_counts(&request, held.put.key, &[&held]);
+    assert_missing_parent_counts(&request, held.put.key, &[&held], &BTreeMap::new());
 }
 
 #[test]
 fn test_upload_missing_parent_counts_held_write_refused_by_remembered_date() {
     let held = scoped_upload(10, None);
-    let cert = cert();
-    let removed = [removed_at(&cert, NOW + 1)];
-    let renewed = [closed_at(&cert, NOW)];
     let remembered = BTreeMap::from([(
         held.uploaded.op_hash,
         RecordDate {
@@ -893,27 +898,7 @@ fn test_upload_missing_parent_counts_held_write_refused_by_remembered_date() {
         },
     )]);
     let request = body_with(vec![], vec![]);
-    for (apps, expected) in [(removed.as_slice(), (1, 0)), (&[], (0, 1))] {
-        let cx = UploadContext {
-            identity: &identity().public(),
-            recovery_from: LOST,
-            removed: apps,
-            renewed: &renewed,
-        };
-        let counted = check_upload(&request, &cx)
-            .review_available_records(
-                [&held],
-                &remembered,
-                apps,
-                &renewed,
-                &BTreeSet::from([held.put.key]),
-                &request.records,
-            )
-            .unwrap();
-        assert_eq!((counted.distrusted, counted.unverified), expected);
-        assert!(counted.records.is_empty());
-        assert!(counted.discard.contains(&held.uploaded.op_hash));
-    }
+    assert_missing_parent_counts(&request, held.put.key, &[&held], &remembered);
 }
 
 #[test]
@@ -1243,8 +1228,7 @@ fn test_recovery_older_replay_uses_only_evidence_still_available() {
 
 #[test]
 fn test_later_record_receipt_keeps_unrelated_and_competing_writes() {
-    use crate::recovery::{HeldRecord, RecordSource, merge_checked_record};
-    use crate::shared::RecordState;
+    use crate::recovery::RecordSource;
     let first = record_op(LOST);
     let at = RecordVersion::new(LOST, 50);
     let receipt = record_proof(&first, at, NOW);
@@ -1260,27 +1244,16 @@ fn test_later_record_receipt_keeps_unrelated_and_competing_writes() {
     let [proved, child, sibling, other] = checked.records.as_slice() else {
         panic!("four valid writes")
     };
-    let state = RecordState::after(&current.put, LOST, 11);
+    assert_eq!(
+        current.uploaded.version.version,
+        RecordVersion::new(LOST, 11)
+    );
     for (kept, selected, removed) in [
         (vec![other, child], RecordSource::Retained(1), Some(1)),
         (vec![child, sibling], RecordSource::Incoming, None),
         (vec![other], RecordSource::Incoming, None),
     ] {
-        let hashes: Vec<_> = kept.iter().map(|r| r.uploaded.op_hash).collect();
-        let held = HeldRecord::FromUpload {
-            op_hash: current.uploaded.op_hash,
-            built_on: current.uploaded.built_on,
-            version: current.uploaded.version,
-            divergent: &hashes,
-        };
-        let result = merge_checked_record(
-            &held,
-            Some(&state),
-            None,
-            kept.into_iter().enumerate(),
-            proved,
-            hashes.len(),
-        );
+        let result = compare(&current, &kept, proved, kept.len());
         assert_eq!(result.install, Some(selected));
         assert_eq!(result.remove, removed.into_iter().collect::<Vec<_>>());
         assert_eq!(result.keep, None);

@@ -58,16 +58,7 @@ fn next_key() -> SigningKey {
 }
 
 fn cert_of(keys: &AppKeys) -> AppCert {
-    let body = AppCertBody::new(
-        identity().public(),
-        keys.signing_public(),
-        keys.bundle_public(),
-        vec![SCOPE.to_owned()],
-        &[Permission::ClaimsWrite],
-        START - DAY,
-        START + 365 * DAY,
-    );
-    AppCert::issue(&identity(), body).unwrap()
+    cert_with(keys, &[Permission::ClaimsWrite])
 }
 
 fn batch(id: u8, count: u64) -> BatchRef {
@@ -138,16 +129,16 @@ fn record_at_policy(policy: Policy) -> RecordPut {
 }
 
 fn attempt_fields() -> ClaimFields {
-    ClaimFields {
-        claim_key: CLAIM_KEY.to_vec(),
-        kind: ClaimType::Attempt,
-        expected_step: 0,
-        attempt_id: ATTEMPT.to_vec(),
-        orphan_after: Some(86_400),
-        deadline: Some(START + 2 * DAY),
-        basis: None,
-        evidence_ref: None,
-    }
+    claim_fields(ClaimType::Attempt, 0, ATTEMPT)
+}
+
+fn old_claim_proof(id: &[u8; 32], stub: &Stub, state: Value) -> TransitionProof {
+    TransitionProof::sign(
+        &old_key(),
+        id,
+        ProofBody::new(stub.clone(), b64(&CLAIM_KEY), &ProofState::Claim(state)),
+    )
+    .unwrap()
 }
 
 /// The account, its export and what the next service compares it with.
@@ -314,16 +305,7 @@ fn fixture_of(write_signer: &AppKeys, attempt_signer: &AppKeys, put: RecordPut) 
     let entry = attempt_fields().check().unwrap();
     let claim = apply_entry(None, &entry, &cx).unwrap();
     let view = claim.view(&CLAIM_KEY, START + 3_000, &nobody);
-    let claim_proof = TransitionProof::sign(
-        &old_key(),
-        &id,
-        ProofBody::new(
-            stubs[4].clone(),
-            b64(&CLAIM_KEY),
-            &ProofState::Claim(view.to_value()),
-        ),
-    )
-    .unwrap();
+    let claim_proof = old_claim_proof(&id, &stubs[4], view.to_value());
     let mut all = vec![Part::Meta(MetaPart {
         identity: doc.signed().clone(),
         generation: 1,
@@ -463,14 +445,21 @@ impl Fixture {
         activate(
             &Activation {
                 manifest,
-                freeze: &self.freeze,
-                enrolled: &self.doc,
-                now: Some(self.now),
-                uploads: &self.uploads,
-                revoked_apps: &[],
+                ..self.activation()
             },
             parts,
         )
+    }
+
+    fn activation(&self) -> Activation<'_> {
+        Activation {
+            manifest: &self.manifest,
+            freeze: &self.freeze,
+            enrolled: &self.doc,
+            now: Some(self.now),
+            uploads: &self.uploads,
+            revoked_apps: &[],
+        }
     }
 
     fn resign(&self, change: impl FnOnce(&mut ManifestBody)) -> Manifest {
@@ -1478,12 +1467,8 @@ fn test_activation_imports_the_account() {
     // Without trusted time, it waits.
     let waits = activate(
         &Activation {
-            manifest: &f.manifest,
-            freeze: &f.freeze,
-            enrolled: &f.doc,
             now: None,
-            uploads: &f.uploads,
-            revoked_apps: &[],
+            ..f.activation()
         },
         &f.parts,
     );
@@ -1492,12 +1477,8 @@ fn test_activation_imports_the_account() {
     let revoked = [app_id, other_app().app_id_bytes()];
     let held = activate(
         &Activation {
-            manifest: &f.manifest,
-            freeze: &f.freeze,
-            enrolled: &f.doc,
-            now: Some(f.now),
-            uploads: &f.uploads,
             revoked_apps: &revoked,
+            ..f.activation()
         },
         &f.parts,
     )
@@ -1554,12 +1535,8 @@ fn test_activation_identity_and_heads() {
     let enrolled = IdentityDoc::sign(&identity(), later.clone()).unwrap();
     let behind = activate(
         &Activation {
-            manifest: &f.manifest,
-            freeze: &f.freeze,
             enrolled: &enrolled,
-            now: Some(f.now),
-            uploads: &f.uploads,
-            revoked_apps: &[],
+            ..f.activation()
         },
         &f.parts,
     );
@@ -1571,16 +1548,16 @@ fn test_activation_identity_and_heads() {
     let other = IdentityDoc::sign(&identity(), same).unwrap();
     let differs = activate(
         &Activation {
-            manifest: &f.manifest,
-            freeze: &f.freeze,
             enrolled: &other,
-            now: Some(f.now),
-            uploads: &f.uploads,
-            revoked_apps: &[],
+            ..f.activation()
         },
         &f.parts,
     );
-    assert!(differs.is_err());
+    refused(
+        differs,
+        ErrorCode::Conflict,
+        "goes back on the enrolled one",
+    );
     // The head and the checkpoint are the old service's, the checkpoint before the head.
     let mut head = f.manifest.body().head;
     head.sig = [0; 64];
@@ -2048,12 +2025,8 @@ fn test_activation_records_require_the_original_operation_scopes() {
 
 #[test]
 fn test_activation_scoped_record_checks_the_grant_at_its_application() {
-    let put = record_at_policy(Policy::new(SCOPE, &[SCOPE]).with_create_scope(SCOPE));
-    let f = fixture_of(&app(), &app(), put);
-    let mut grant = f.cert.body().clone();
-    grant.expires_at = START + 2_000;
-    let expired = AppCert::issue(&identity(), grant).unwrap();
-    let parts = f.with(|p| record_mut(p).cert = Some(expired.signed().clone()));
+    let f = scoped_source();
+    let parts = f.with(|p| expire_record_grant(p));
     refused(
         f.run_with(&parts),
         ErrorCode::Conflict,
@@ -2063,8 +2036,7 @@ fn test_activation_scoped_record_checks_the_grant_at_its_application() {
 
 #[test]
 fn test_activation_scoped_record_receipt_matches_the_imported_chain() {
-    let put = record_at_policy(Policy::new(SCOPE, &[SCOPE]).with_create_scope(SCOPE));
-    let f = fixture_of(&app(), &app(), put);
+    let f = scoped_source();
     let original = TransitionProof::peek(&f.record_proof).unwrap();
     let env = original.envelope();
     let tip = ChainTip {
@@ -2372,22 +2344,8 @@ fn test_activation_records_permanent_rule() {
     // The fixture's record is created in generation 1: at a policy naming generation 1 it
     // imports; at one naming generation 2 its create breaks the rule (Dispatch wire 6.2, 10.5).
     let at = |generation: u64| {
-        let mut put = record_put();
-        put.policy = put.policy.permanent(Some(generation));
-        put.key = record_key_from_blinded(
-            &put.collection,
-            &put.id_inputs.blinded_key,
-            &put.policy.hash().unwrap(),
-        );
-        put.value_sealed = SealedValue::seal(
-            &identity().scope_key(1, SCOPE),
-            &identity().public(),
-            1,
-            SCOPE,
-            &put.key,
-            b"{}",
-        )
-        .unwrap();
+        let policy = Policy::new(SCOPE, &[SCOPE]).permanent(Some(generation));
+        let put = record_at_policy(policy);
         fixture_of(&app(), &app(), put)
     };
     at(1).run().unwrap();
@@ -2606,16 +2564,7 @@ fn test_activation_claim_entry_proof_state() {
     let mut state = f.claim_proof.body().state.clone();
     state["attempts"][0]["outcome"] = json!("failed");
     state["state"] = json!("FREE");
-    let resigned = TransitionProof::sign(
-        &old_key(),
-        &f.id,
-        ProofBody::new(
-            f.stubs[4].clone(),
-            b64(&CLAIM_KEY),
-            &ProofState::Claim(state),
-        ),
-    )
-    .unwrap();
+    let resigned = old_claim_proof(&f.id, &f.stubs[4], state);
     let parts = f.with(|p| {
         entry_mut(p).proof = resigned.signed().clone();
         let c = claim_mut(p);
@@ -2631,16 +2580,7 @@ fn test_activation_claim_entry_proof_state() {
     let mut state = f.claim_proof.body().state.clone();
     state["attempts"][0]["orphaned"] = json!(true);
     state["next_possibly_duplicate"] = json!(true);
-    let timed = TransitionProof::sign(
-        &old_key(),
-        &f.id,
-        ProofBody::new(
-            f.stubs[4].clone(),
-            b64(&CLAIM_KEY),
-            &ProofState::Claim(state),
-        ),
-    )
-    .unwrap();
+    let timed = old_claim_proof(&f.id, &f.stubs[4], state);
     let parts = f.with(|p| entry_mut(p).proof = timed.signed().clone());
     f.run_with(&parts).unwrap();
 }
@@ -3163,16 +3103,7 @@ fn recovered(
         if !carried.contains(seq) {
             continue;
         }
-        let proof = TransitionProof::sign(
-            &old_key(),
-            &f.id,
-            ProofBody::new(
-                stubs[*seq as usize - 1].clone(),
-                b64(&CLAIM_KEY),
-                &ProofState::Claim(shown.to_value()),
-            ),
-        )
-        .unwrap();
+        let proof = old_claim_proof(&f.id, &stubs[*seq as usize - 1], shown.to_value());
         parts.push(Part::ClaimEntry(ClaimEntryPart {
             claim_key: CLAIM_KEY,
             step: *step,
@@ -3541,16 +3472,7 @@ fn test_activation_rebuilt_claim_evidence_compares_attempt_state() {
         ],
         Some(1),
     );
-    let proof = TransitionProof::sign(
-        &old_key(),
-        &f.id,
-        ProofBody::new(
-            stubs[4].clone(),
-            b64(&CLAIM_KEY),
-            &ProofState::Claim(shown.to_value()),
-        ),
-    )
-    .unwrap();
+    let proof = old_claim_proof(&f.id, &stubs[4], shown.to_value());
     f.uploads.proofs = vec![UploadedProof {
         app_id: app().app_id_bytes(),
         proof: proof.clone(),
@@ -3580,16 +3502,7 @@ fn test_activation_rebuilt_claim_evidence_compares_attempt_state() {
     let mut uploaded_open = rebuilt_claim();
     uploaded_open.attempts[0] = attempt_state(UPLOADED, Outcome::Open, START - DAY, true);
     let shown = rebuilt_view(3, &uploaded_open.attempts, Some(1));
-    let open_proof = TransitionProof::sign(
-        &old_key(),
-        &f.id,
-        ProofBody::new(
-            stubs[4].clone(),
-            b64(&CLAIM_KEY),
-            &ProofState::Claim(shown.to_value()),
-        ),
-    )
-    .unwrap();
+    let open_proof = old_claim_proof(&f.id, &stubs[4], shown.to_value());
     let mut settled = rebuilt_claim();
     settled.attempts[0].outcome = Outcome::Done;
     settled.attempts[0].resolved_by = Some(other_app().app_id_bytes());
@@ -3791,16 +3704,7 @@ fn test_activation_reopened_tombstone_evidence_of_a_kept_attempt() {
         )],
         Some(0),
     );
-    let proof = TransitionProof::sign(
-        &old_key(),
-        &f.id,
-        ProofBody::new(
-            stubs[3].clone(),
-            b64(&CLAIM_KEY),
-            &ProofState::Claim(shown.to_value()),
-        ),
-    )
-    .unwrap();
+    let proof = old_claim_proof(&f.id, &stubs[3], shown.to_value());
     f.uploads.proofs = vec![UploadedProof {
         app_id: app().app_id_bytes(),
         proof,
@@ -3808,16 +3712,7 @@ fn test_activation_reopened_tombstone_evidence_of_a_kept_attempt() {
     f.run().unwrap();
     // The uploading app's own uploaded attempt is still compared: shown open, held failed.
     let shown = rebuilt_view(5, &reopened_claim().attempts, None);
-    let proof = TransitionProof::sign(
-        &old_key(),
-        &f.id,
-        ProofBody::new(
-            stubs[6].clone(),
-            b64(&CLAIM_KEY),
-            &ProofState::Claim(shown.to_value()),
-        ),
-    )
-    .unwrap();
+    let proof = old_claim_proof(&f.id, &stubs[6], shown.to_value());
     let mut claim = reopened_claim();
     claim.attempts[2].outcome = Outcome::Failed;
     claim.attempts[2].resolved_by = Some(app().app_id_bytes());
@@ -3955,67 +3850,50 @@ fn run_tombstone(f: &Fixture, attempts: Vec<AttemptState>) -> Result<Import, Ref
     f.run_with(&sorted(parts))
 }
 
+fn assert_tombstone_refused(outcomes: &[Outcome], reason: &str) {
+    let attempts = (31..)
+        .zip(outcomes)
+        .map(|(id, &outcome)| attempt_state([id; 16], outcome, START, false))
+        .collect();
+    refused(
+        run_tombstone(&fixture(), attempts),
+        ErrorCode::Conflict,
+        reason,
+    );
+}
+
 #[test]
 fn test_activation_tombstone_rejects_empty_attempts() {
-    refused(
-        run_tombstone(&fixture(), Vec::new()),
-        ErrorCode::Conflict,
-        "a tombstone must hold a done attempt",
-    );
+    assert_tombstone_refused(&[], "a tombstone must hold a done attempt");
 }
 
 #[test]
 fn test_activation_tombstone_rejects_failed_only_attempts() {
-    let attempts = vec![attempt_state([31; 16], Outcome::Failed, START, false)];
-    refused(
-        run_tombstone(&fixture(), attempts),
-        ErrorCode::Conflict,
-        "a tombstone must hold a done attempt",
-    );
+    assert_tombstone_refused(&[Outcome::Failed], "a tombstone must hold a done attempt");
 }
 
 #[test]
 fn test_activation_tombstone_rejects_open_only_attempts() {
-    let attempts = vec![attempt_state([31; 16], Outcome::Open, START, false)];
-    refused(
-        run_tombstone(&fixture(), attempts),
-        ErrorCode::Conflict,
-        "a tombstone must hold a done attempt",
-    );
+    assert_tombstone_refused(&[Outcome::Open], "a tombstone must hold a done attempt");
 }
 
 #[test]
 fn test_activation_tombstone_rejects_unknown_only_attempts() {
-    let attempts = vec![attempt_state([31; 16], Outcome::Unknown, START, false)];
-    refused(
-        run_tombstone(&fixture(), attempts),
-        ErrorCode::Conflict,
-        "a tombstone must hold a done attempt",
-    );
+    assert_tombstone_refused(&[Outcome::Unknown], "a tombstone must hold a done attempt");
 }
 
 #[test]
 fn test_activation_tombstone_rejects_done_and_open_attempts() {
-    let attempts = vec![
-        attempt_state([31; 16], Outcome::Done, START, false),
-        attempt_state([32; 16], Outcome::Open, START, false),
-    ];
-    refused(
-        run_tombstone(&fixture(), attempts),
-        ErrorCode::Conflict,
+    assert_tombstone_refused(
+        &[Outcome::Done, Outcome::Open],
         "a tombstone's attempts must all be done or failed",
     );
 }
 
 #[test]
 fn test_activation_tombstone_rejects_done_and_unknown_attempts() {
-    let attempts = vec![
-        attempt_state([31; 16], Outcome::Done, START, false),
-        attempt_state([32; 16], Outcome::Unknown, START, false),
-    ];
-    refused(
-        run_tombstone(&fixture(), attempts),
-        ErrorCode::Conflict,
+    assert_tombstone_refused(
+        &[Outcome::Done, Outcome::Unknown],
         "a tombstone's attempts must all be done or failed",
     );
 }
@@ -4175,16 +4053,7 @@ fn test_activation_evidence() {
             ..Claim::default()
         };
         let view = claim.view(&CLAIM_KEY, START, &|_| true);
-        TransitionProof::sign(
-            &old_key(),
-            &f.id,
-            ProofBody::new(
-                f.stubs[4].clone(),
-                b64(&CLAIM_KEY),
-                &ProofState::Claim(view.to_value()),
-            ),
-        )
-        .unwrap()
+        old_claim_proof(&f.id, &f.stubs[4], view.to_value())
     };
     f.uploads.proofs = vec![upload(settled(Some(START + DAY)))];
     refused(f.run(), ErrorCode::Conflict, "SETTLED");
@@ -4196,60 +4065,34 @@ fn test_activation_evidence() {
     f.uploads.proofs = vec![upload(settled(None))];
     refused(f.run(), ErrorCode::Conflict, "SETTLED");
     // A record proof of a delete holds with the record absent; of a write it doesn't.
-    let deleted = TransitionProof::sign(
-        &old_key(),
-        &f.id,
-        ProofBody::new(
-            f.stubs[3].clone(),
-            b64(&[3; 32]),
-            &ProofState::Record {
-                version: RecordVersion::new(1, 4),
-                deleted: true,
-                revision: record_revision(&f.stubs[3]),
-            },
-        ),
-    )
-    .unwrap();
-    f.uploads.proofs = vec![upload(deleted)];
-    f.run().unwrap();
-    let absent = TransitionProof::sign(
-        &old_key(),
-        &f.id,
-        ProofBody::new(
-            f.stubs[3].clone(),
-            b64(&[3; 32]),
-            &ProofState::Record {
-                version: RecordVersion::new(1, 4),
-                deleted: false,
-                revision: record_revision(&f.stubs[3]),
-            },
-        ),
-    )
-    .unwrap();
-    f.uploads.proofs = vec![upload(absent)];
-    refused(f.run(), ErrorCode::Conflict, "a record at a version");
-    // The held record is a create at (1, 4): one of its key's earlier deletes, which the
-    // old service forgot before the create, holds; a later delete doesn't.
-    let key = record_put().key;
-    let delete_at = |stub: usize, version: u64| {
+    let record_proof = |key: &[u8; 32], stub: &Stub, version, deleted| {
         TransitionProof::sign(
             &old_key(),
             &f.id,
             ProofBody::new(
-                f.stubs[stub].clone(),
-                b64(&key),
+                stub.clone(),
+                b64(key),
                 &ProofState::Record {
                     version: RecordVersion::new(1, version),
-                    deleted: true,
-                    revision: record_revision(&f.stubs[stub]),
+                    deleted,
+                    revision: record_revision(stub),
                 },
             ),
         )
         .unwrap()
     };
-    f.uploads.proofs = vec![upload(delete_at(2, 3))];
+    let deleted = record_proof(&[3; 32], &f.stubs[3], 4, true);
+    f.uploads.proofs = vec![upload(deleted)];
     f.run().unwrap();
-    f.uploads.proofs = vec![upload(delete_at(4, 6))];
+    let absent = record_proof(&[3; 32], &f.stubs[3], 4, false);
+    f.uploads.proofs = vec![upload(absent)];
+    refused(f.run(), ErrorCode::Conflict, "a record at a version");
+    // The held record is a create at (1, 4): one of its key's earlier deletes, which the
+    // old service forgot before the create, holds; a later delete doesn't.
+    let key = record_put().key;
+    f.uploads.proofs = vec![upload(record_proof(&key, &f.stubs[2], 3, true))];
+    f.run().unwrap();
+    f.uploads.proofs = vec![upload(record_proof(&key, &f.stubs[4], 6, true))];
     refused(f.run(), ErrorCode::Conflict, "a record at a version");
 }
 

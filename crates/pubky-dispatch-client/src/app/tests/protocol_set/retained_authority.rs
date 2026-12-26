@@ -23,7 +23,7 @@ async fn restore_without_layers(remove_all: bool) {
             layers.retain(|layer| !remove_all && layer["name"] != json!("chat"));
         });
         let mut result = Box::pin(App::restore(
-            p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+            p.fresh_env(),
             p.set(),
             World::config(),
             &changed,
@@ -75,14 +75,7 @@ async fn test_restore_complete_protocol_layers_keep_their_processed_effects() {
     let processed = p.send(app.app_id(), "chat.item");
     read(&mut app, 1).await;
     let backup = app.backup_layered().await.unwrap();
-    let restored = Box::pin(App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &backup,
-    ))
-    .await
-    .unwrap();
+    let restored = Box::pin(p.restore_fresh(&backup)).await;
     assert!(restored.state.seen.contains(&processed));
     assert_eq!(restored.protocol_scan("chat", b"").await.unwrap().len(), 1);
 }
@@ -293,14 +286,7 @@ async fn test_restore_empty_layers_and_plain_backups_keep_optional_state_valid()
         };
         p.tasks.restored.lock().unwrap().clear();
         p.chat.restored.lock().unwrap().clear();
-        let restored = Box::pin(App::restore(
-            p.w.env_on(Arc::new(MemoryStore::new())),
-            p.set(),
-            World::config(),
-            &backup,
-        ))
-        .await
-        .unwrap();
+        let restored = Box::pin(p.restore_fresh(&backup)).await;
         for protocol in [&p.tasks, &p.chat] {
             assert_eq!(*protocol.restored.lock().unwrap(), [layered]);
             assert!(
@@ -347,9 +333,32 @@ fn notice_count(protocol: &Named) -> usize {
         + *protocol.resends.lock().unwrap()
 }
 
+async fn with_retained_call(variant: usize, names: &[&str]) -> (Pair, App, String) {
+    use crate::app::{feed::Owed, state::key};
+    let notices = |name: &str| Named {
+        notice_bytes: 256,
+        ..named(name)
+    };
+    let p = Pair::with(notices("tasks"), notices("chat"));
+    let mut app = Box::pin(p.join_with(&[Permission::ListsRead])).await;
+    read(&mut app, 1).await;
+    let (generation, seq) = (app.cursor().generation, app.cursor().seq);
+    let at = key::owed(generation, seq);
+    let mut tx = app.tx().unwrap();
+    tx.put(
+        &at,
+        &Owed {
+            to: names.iter().map(|name| (*name).into()).collect(),
+            call: retained_call(variant, generation, seq),
+        },
+    )
+    .unwrap();
+    app.commit(tx).await.unwrap();
+    (p, app, at)
+}
+
 #[tokio::test]
 async fn test_retained_calls_reject_invalid_owner_sets_before_any_effect() {
-    use crate::app::{feed::Owed, state::key};
     for variant in 0..3 {
         for names in [
             vec![],
@@ -357,28 +366,7 @@ async fn test_retained_calls_reject_invalid_owner_sets_before_any_effect() {
             vec!["tasks", "tasks"],
             vec!["tasks", "chat", "chat"],
         ] {
-            let mut p = Pair::new();
-            p.tasks = Arc::new(Named {
-                notice_bytes: 256,
-                ..named("tasks")
-            });
-            p.chat = Arc::new(Named {
-                notice_bytes: 256,
-                ..named("chat")
-            });
-            let mut app = Box::pin(p.join_with(&[Permission::ListsRead])).await;
-            read(&mut app, 1).await;
-            let (generation, seq) = (app.cursor().generation, app.cursor().seq);
-            let mut tx = app.tx().unwrap();
-            tx.put(
-                &key::owed(generation, seq),
-                &Owed {
-                    to: names.iter().map(|name| (*name).into()).collect(),
-                    call: retained_call(variant, generation, seq),
-                },
-            )
-            .unwrap();
-            app.commit(tx).await.unwrap();
+            let (p, mut app, _) = with_retained_call(variant, &names).await;
             for reload in [false, true] {
                 if reload {
                     app = Box::pin(App::load(p.env(), p.set(), World::config(), app.app_id()))
@@ -404,31 +392,9 @@ async fn test_retained_calls_reject_invalid_owner_sets_before_any_effect() {
 
 #[tokio::test]
 async fn test_retained_call_remaining_subsets_commit_once_and_survive_reload() {
-    use crate::app::{feed::Owed, state::key};
+    use crate::app::feed::Owed;
     for variant in 0..3 {
-        let mut p = Pair::new();
-        p.tasks = Arc::new(Named {
-            notice_bytes: 256,
-            ..named("tasks")
-        });
-        p.chat = Arc::new(Named {
-            notice_bytes: 256,
-            ..named("chat")
-        });
-        let mut app = Box::pin(p.join_with(&[Permission::ListsRead])).await;
-        read(&mut app, 1).await;
-        let (generation, seq) = (app.cursor().generation, app.cursor().seq);
-        let at = key::owed(generation, seq);
-        let mut tx = app.tx().unwrap();
-        tx.put(
-            &at,
-            &Owed {
-                to: vec!["chat".into()],
-                call: retained_call(variant, generation, seq),
-            },
-        )
-        .unwrap();
-        app.commit(tx).await.unwrap();
+        let (p, mut app, at) = with_retained_call(variant, &["chat"]).await;
         app = Box::pin(App::load(p.env(), p.set(), World::config(), app.app_id()))
             .await
             .unwrap();
