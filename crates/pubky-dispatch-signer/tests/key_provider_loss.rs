@@ -15,10 +15,8 @@ use pubky_dispatch_client::testing::{
     DISPATCH_ORIGIN, Fault as DispatchFault, Router, ScriptedDispatch,
 };
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::{
-    AppCert, AppRecord, AppRecordBody, IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH,
-    app_record_path,
+    IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH, app_record_path,
 };
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
@@ -82,32 +80,6 @@ async fn lost_with_key(
         KeyRecoveryConfirmed::shown_and_confirmed(&shown, dropped),
     )
     .await
-}
-
-/// `app` publishes its record, carrying `cert`, on the Homeserver (Dispatch spec 4.2).
-fn publish_record(world: &World, app: &App, cert: &AppCert) {
-    let record =
-        AppRecord::sign(&app.keys, AppRecordBody::new(cert, Vec::new(), START_MS)).unwrap();
-    world.homeserver.set(
-        &app_record_path(&app.keys.app_id_bytes()),
-        serde_json::to_vec(record.signed()).unwrap(),
-    );
-}
-
-/// An app holding `notes`, approved and joined, its record published, with its certificate.
-async fn joined(world: &World, signer: &mut Signer, seed: u8) -> (App, AppCert) {
-    let app = App::with_keys(
-        AppKeys::from_secrets([seed; 32], [seed.wrapping_add(1); 32]),
-        &["notes", "notes_sync"],
-        None,
-        [seed; 32],
-    );
-    let review = signer.review(&app.request, &app.auth).unwrap();
-    let approved = signer.approve(review).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
-    let cert = world.join(&app, &approved);
-    publish_record(world, &app, &cert);
-    (app, cert)
 }
 
 /// The version `signer` delivered last names it, at the next generation after `lost`, at the
@@ -642,19 +614,7 @@ fn edit_state(world: &World, store: &MemoryStore, edit: impl FnOnce(&mut serde_j
 /// A backup holding `doc`, which lists no app, of the account the backup on the Homeserver
 /// names.
 fn backup_holding(world: &World, doc: &IdentityDoc) -> Vec<u8> {
-    let records = pubky_dispatch_core::records::SignerRecords::new(
-        pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
-        doc.clone(),
-        world.backup().account_created(),
-        &[],
-        &[],
-        pubky_dispatch_core::records::Limits::default(),
-        &[],
-        None,
-    )
-    .unwrap();
-    let backup = pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
-    serde_json::to_vec(&backup).unwrap()
+    backup_of(world, doc, world.backup().account_created(), &[])
 }
 
 /// `doc` at `version` and `generation`, naming `install`, signed by the identity key.

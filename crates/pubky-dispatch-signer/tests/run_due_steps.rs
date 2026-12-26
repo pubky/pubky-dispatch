@@ -4,6 +4,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+#[path = "common/run_due_setup.rs"]
+mod run_due_setup;
 
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -12,74 +14,15 @@ use std::task::{Context, Waker};
 use common::*;
 use pubky_dispatch_client::TransportError;
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StateStore, StoreHandle};
+use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StateStore};
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::{IDENTITY_PATH, Limits, app_record_path};
-use pubky_dispatch_signer::{Alert, CertChange, Homeserver, Protocols, Signer, SignerEnv};
+use pubky_dispatch_core::records::{IDENTITY_PATH, app_record_path};
+use pubky_dispatch_signer::{Alert, CertChange, Homeserver, Signer, SignerEnv};
+use run_due_setup::*;
 
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-const LIFETIME_MS: u64 = 365 * DAY_MS;
 const HOUR_MS: i64 = 60 * 60 * 1000;
-
-fn apps(n: u8) -> Vec<App> {
-    (0..n)
-        .map(|i| {
-            App::with_keys(
-                AppKeys::from_secrets([i + 1; 32], [i + 101; 32]),
-                &["notes"],
-                None,
-                [i + 1; 32],
-            )
-        })
-        .collect()
-}
-
-fn env_for_many(world: &World, store: Arc<dyn StateStore>) -> SignerEnv {
-    world.dispatch.set_enroll_limits(Limits {
-        app_limit: 40,
-        ..Limits::default()
-    });
-    world.env(store)
-}
-
-async fn enrolled_for_many(world: &World) -> Signer {
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(env_for_many(world, store), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
-    signer
-}
-
-fn renewed_since(signer: &Signer, ids: &[[u8; 16]], since: u64) -> Vec<[u8; 16]> {
-    let doc = signer.identity_doc().unwrap().unwrap();
-    let certs = signer.certificates().unwrap();
-    ids.iter()
-        .copied()
-        .filter(|id| {
-            let hash = doc.listed_cert(id).unwrap();
-            certs
-                .iter()
-                .find(|c| c.hash() == hash)
-                .is_some_and(|c| c.issued_at() >= since)
-        })
-        .collect()
-}
-
-fn clock_moves_at_the_first_read(world: &World, ms: i64) {
-    let clock = Arc::clone(&world.clock);
-    *world.homeserver.after_get.lock().unwrap() = Some((
-        IDENTITY_PATH.to_owned(),
-        1,
-        Box::new(move || {
-            let now = clock.now_ms();
-            clock.set_ms(now.saturating_add_signed(ms));
-        }),
-    ));
-}
 
 /// A refusal for good of the next request whose path holds `path`.
 fn refusal(path: &str) -> DispatchFault {
@@ -241,15 +184,8 @@ async fn test_run_due_cursor_survives_a_restart() {
     // again, and the next run, its clock jumping too, starts from the renewals: it renews `a`,
     // and `b`'s request waits. A run from the first step would answer `b` and leave `a`.
     let world = World::new();
-    let memory = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(
-        env_for_many(&world, memory.clone()),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
+    allow_many_apps(&world);
+    let (mut signer, memory) = world.enrolled().await;
     let all = apps(2);
     world.approve(&mut signer, &all[0]).await;
     world.clock.advance_ms(LIFETIME_MS / 2 + DAY_MS);
@@ -387,21 +323,15 @@ async fn test_run_due_dropped_run_leaves_each_later_call_its_own_budget() {
     // `renew_expiring` afterwards, outside any run, has a budget of its own: it renews the
     // four apps still due.
     let world = World::new();
-    world.dispatch.set_enroll_limits(Limits {
-        app_limit: 40,
-        ..Limits::default()
-    });
+    allow_many_apps(&world);
     let hanging = Arc::new(Hanging {
         inner: Arc::clone(&world.homeserver),
         path: Mutex::new(None),
         hung: Mutex::new(false),
     });
     let env = SignerEnv {
-        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
-        clock: world.clock.clone(),
-        transport: world.transport.clone(),
         homeserver: hanging.clone(),
-        protocols: Protocols::new(vec![Arc::new(Notes)]).unwrap(),
+        ..world.env(Arc::new(MemoryStore::new()))
     };
     let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
         .await

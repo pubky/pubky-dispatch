@@ -5,63 +5,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod common;
+#[path = "common/run_due_setup.rs"]
+mod run_due_setup;
 
 use std::sync::Arc;
 
 use common::*;
 use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::MemoryStore;
-use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
-use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_core::records::{IDENTITY_PATH, Limits, app_record_path};
+use pubky_dispatch_client::testing::Fault as DispatchFault;
+use pubky_dispatch_core::records::app_record_path;
 use pubky_dispatch_signer::{Signer, UserConfirmed};
-
-const DAY_MS: u64 = 24 * 60 * 60 * 1000;
-const LIFETIME_MS: u64 = 365 * DAY_MS;
-
-/// The `n` apps of these tests, each with keys of its own.
-fn apps(n: u8) -> Vec<App> {
-    (0..n)
-        .map(|i| {
-            App::with_keys(
-                AppKeys::from_secrets([i + 1; 32], [i + 101; 32]),
-                &["notes"],
-                None,
-                [i + 1; 32],
-            )
-        })
-        .collect()
-}
-
-/// A signer enrolled at a Dispatch that lets it list up to 40 apps.
-async fn enrolled_for_many(world: &World) -> Signer {
-    world.dispatch.set_enroll_limits(Limits {
-        app_limit: 40,
-        ..Limits::default()
-    });
-    let store = Arc::new(MemoryStore::new());
-    let mut signer = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap();
-    signer.resume().await.unwrap();
-    signer
-}
-
-/// The App IDs whose listed certificate in the newest version was issued at or after `since`.
-fn renewed_since(signer: &Signer, ids: &[[u8; 16]], since: u64) -> Vec<[u8; 16]> {
-    let doc = signer.identity_doc().unwrap().unwrap();
-    let certs = signer.certificates().unwrap();
-    ids.iter()
-        .copied()
-        .filter(|id| {
-            let hash = doc.listed_cert(id).unwrap();
-            certs
-                .iter()
-                .find(|c| c.hash() == hash)
-                .is_some_and(|c| c.issued_at() >= since)
-        })
-        .collect()
-}
+use run_due_setup::*;
 
 #[tokio::test]
 async fn test_run_due_renews_four_a_run_the_soonest_to_expire_first() {
@@ -247,20 +202,6 @@ async fn test_run_due_at_its_bounds_says_nothing_more_is_due() {
             .all(|id| world.dispatch.app(id).full_requested.is_none())
     );
     assert_eq!(report, pubky_dispatch_signer::RunDue::default());
-}
-
-/// Make the run's first read of the Homeserver's copy move the device clock by `ms`, ahead
-/// or, negative, back.
-fn clock_moves_at_the_first_read(world: &World, ms: i64) {
-    let clock = Arc::clone(&world.clock);
-    *world.homeserver.after_get.lock().unwrap() = Some((
-        IDENTITY_PATH.to_owned(),
-        1,
-        Box::new(move || {
-            let now = clock.now_ms();
-            clock.set_ms(now.saturating_add_signed(ms));
-        }),
-    ));
 }
 
 #[tokio::test]

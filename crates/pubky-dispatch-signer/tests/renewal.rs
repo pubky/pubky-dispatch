@@ -161,16 +161,7 @@ async fn test_renewal_cooperative_closes_at_the_time_the_dispatch_took_the_new_r
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
     world.clock.advance_ms(DAY_MS);
-    let doc = signer
-        .renew(
-            id,
-            CertChange {
-                scopes: None,
-                expires_at: Some(START_MS + 400 * DAY_MS),
-            },
-        )
-        .await
-        .unwrap();
+    let doc = signer.renew(id, expiring(400)).await.unwrap();
     // Before the app delivers its record, nothing closes.
     assert!(signer.complete_renewals().await.unwrap().is_empty());
     // An hour later the app delivers its record carrying the new certificate (Dispatch wire 3.8
@@ -178,17 +169,7 @@ async fn test_renewal_cooperative_closes_at_the_time_the_dispatch_took_the_new_r
     world.clock.advance_ms(3_600_000);
     let record_at = START_MS + DAY_MS + 3_600_000;
     let new = world.dispatch.app(&id).renewed.unwrap();
-    let record =
-        AppRecord::sign(&app.keys, AppRecordBody::new(&new, Vec::new(), record_at)).unwrap();
-    world
-        .dispatch
-        .app_op(
-            &app.keys,
-            OpKind::AppPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
+    put_app_record(&world, &app, &new, record_at);
     world.clock.advance_ms(DAY_MS);
     assert_eq!(signer.complete_renewals().await.unwrap(), [id]);
     let closed = signer.identity_doc().unwrap().unwrap();
@@ -257,25 +238,11 @@ async fn test_renewal_a_failing_publication_doesnt_hold_back_a_cooperative_closi
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
     *world.homeserver.failing_path.lock().unwrap() = Some(IDENTITY_PATH.into());
-    let change = CertChange {
-        scopes: None,
-        expires_at: Some(START_MS + 400 * DAY_MS),
-    };
-    signer.renew(id, change).await.unwrap_err();
+    signer.renew(id, expiring(400)).await.unwrap_err();
     world.clock.advance_ms(3_600_000);
     let new = world.dispatch.app(&id).renewed.unwrap();
     let record_at = START_MS + 3_600_000;
-    let record =
-        AppRecord::sign(&app.keys, AppRecordBody::new(&new, Vec::new(), record_at)).unwrap();
-    world
-        .dispatch
-        .app_op(
-            &app.keys,
-            OpKind::AppPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
+    put_app_record(&world, &app, &new, record_at);
     // The renewing version still isn't published, yet the closing goes to the Dispatch.
     let error = signer.run_due().await.unwrap_err();
     assert!(matches!(error, SignerError::Homeserver(_)), "{error:?}");
@@ -326,11 +293,7 @@ async fn test_renewal_a_given_up_rotation_is_completed_before_the_next() {
     world.approve(&mut signer, &a).await;
     world.approve(&mut signer, &b).await;
     let a_id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal("/identity"));
     signer
         .renew(a_id, reduce(&["notes_sync"]))
         .await
@@ -373,11 +336,7 @@ async fn test_renewal_full_bundle_request_replaces_a_part_for_another_certificat
     world.approve(&mut signer, &a).await;
     world.approve(&mut signer, &b).await;
     let a_id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal("/identity"));
     signer
         .renew(a_id, reduce(&["notes_sync"]))
         .await
@@ -422,25 +381,12 @@ async fn test_renewal_a_given_up_epoch_reaches_its_app_after_a_renewal_in_betwee
         .unwrap()
         .listed_cert(&a_id)
         .unwrap();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal("/identity"));
     signer
         .renew(a_id, reduce(&["notes_sync"]))
         .await
         .unwrap_err();
-    signer
-        .renew(
-            b_id,
-            CertChange {
-                scopes: None,
-                expires_at: Some(START_MS + 400 * DAY_MS),
-            },
-        )
-        .await
-        .unwrap();
+    signer.renew(b_id, expiring(400)).await.unwrap();
     signer.renew(b_id, reduce(&["notes_sync"])).await.unwrap();
     let parts = opened(&world, &a);
     assert!(parts.iter().all(|p| p.cert == listed));
@@ -473,10 +419,7 @@ async fn test_renewal_brings_back_an_app_whose_certificate_expired() {
         .unwrap_err();
     assert!(format!("{error:?}").contains("cert_expired"), "{error:?}");
     // Step 1 alone: the certificate and the bundle are stored, the delivery doesn't arrive.
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/identity"));
     signer.renew(id, CertChange::default()).await.unwrap_err();
     let new = world.dispatch.app(&id).renewed.unwrap();
     assert!(opened(&world, &app).iter().any(|p| p.cert == new.hash()));
@@ -529,11 +472,7 @@ async fn test_renewal_a_refused_batch_keeps_the_parts_stored_before_it() {
         .renew(a_id, reduce(&["notes_sync"]))
         .await
         .unwrap_err();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/ops".into(),
-        code: ErrorCode::Conflict,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal("/ops"));
     signer.resume().await.unwrap_err();
     assert_eq!(signer.identity_doc().unwrap().unwrap().data_epoch(), 1);
     assert!(opened(&world, &a).iter().all(|p| p.cert != listed));
@@ -617,10 +556,7 @@ async fn test_renewal_a_resumed_batch_waits_for_the_signer_check() {
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/ops"));
     signer.renew(id, CertChange::default()).await.unwrap_err();
     // Meanwhile another install takes over; the resumed batch isn't sent.
     let newest = signer.identity_doc().unwrap().unwrap();
@@ -642,10 +578,7 @@ async fn test_renewal_a_resumed_batch_waits_for_the_backup_check() {
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/ops"));
     signer.renew(id, CertChange::default()).await.unwrap_err();
     let newest = signer.identity_doc().unwrap().unwrap();
     let records = SignerRecords::new(
@@ -843,17 +776,10 @@ async fn test_renewal_removing_a_scope_no_protocol_owns_rotates() {
     assert!(holds(&world, &opened(&world, &chatter), 2, "chat"));
 }
 
-/// Advance the account's committed time with the app's ordinary renewed record.
-fn write_after_renewal(world: &World, app: &App) -> u64 {
-    world.clock.advance_ms(3_600_000);
-    let record_at = world.clock.now_ms();
-    let cert = world
-        .dispatch
-        .app(&app.keys.app_id_bytes())
-        .renewed
-        .unwrap();
+#[track_caller]
+fn put_app_record(world: &World, app: &App, cert: &AppCert, record_at: u64) {
     let record =
-        AppRecord::sign(&app.keys, AppRecordBody::new(&cert, Vec::new(), record_at)).unwrap();
+        AppRecord::sign(&app.keys, AppRecordBody::new(cert, Vec::new(), record_at)).unwrap();
     world
         .dispatch
         .app_op(
@@ -863,6 +789,18 @@ fn write_after_renewal(world: &World, app: &App) -> u64 {
             },
         )
         .unwrap();
+}
+
+/// Advance the account's committed time with the app's ordinary renewed record.
+fn write_after_renewal(world: &World, app: &App) -> u64 {
+    world.clock.advance_ms(3_600_000);
+    let record_at = world.clock.now_ms();
+    let cert = world
+        .dispatch
+        .app(&app.keys.app_id_bytes())
+        .renewed
+        .unwrap();
+    put_app_record(world, app, &cert, record_at);
     record_at
 }
 
@@ -930,10 +868,7 @@ async fn test_renewal_proofless_retry_closes_at_the_verified_account_read_after_
     // Lose the first account read. Both exact delivery retries (the pending send
     // and its one proof retry) finish; a later run retries only the read.
     let before = world.sent_docs().len();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/apps"));
     signer.resume().await.unwrap_err();
     let retried = world.sent_docs();
     assert_eq!(retried.len(), before + 2);
@@ -1008,11 +943,7 @@ async fn test_renewal_an_owed_closing_isnt_signed_while_the_records_are_behind()
         after: 1,
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal("/identity"));
     signer.resume().await.unwrap_err();
     let renewing = world.dispatch.identity_doc().unwrap();
     assert_eq!(renewals(&renewing, &id), [None]);
@@ -1033,10 +964,7 @@ async fn test_renewal_an_owed_closing_isnt_signed_while_the_records_are_behind()
     assert_eq!(world.sent_docs().len(), sent);
     assert_eq!(world.backup().identity_doc().signed(), &backup);
     // No closing version was signed, nor left as a flow to deliver.
-    let ns = format!(
-        "signer/{}",
-        pubky_dispatch_core::enc::zbase32_encode(&world.key.public())
-    );
+    let ns = signer_namespace(&world.key.public());
     assert!(memory.get(&ns, b"flow").unwrap().is_none());
     let state: serde_json::Value =
         serde_json::from_slice(&memory.get(&ns, b"state").unwrap().unwrap()).unwrap();
@@ -1060,11 +988,7 @@ async fn test_renewal_an_owed_closing_waits_for_a_held_alarm_to_be_cleared() {
         after: 1,
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal("/identity"));
     signer.resume().await.unwrap_err();
     let renewing = world.dispatch.identity_doc().unwrap();
     let mut body = renewing.body().clone();
@@ -1124,11 +1048,7 @@ async fn test_renewal_an_owed_closing_isnt_signed_through_a_rollback_alarm() {
         after: 1,
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal("/identity"));
     signer.resume().await.unwrap_err();
     world.dispatch.deliver_identity(&before).unwrap();
     let SignerError::Alarm(_) = signer.set_record_max_age(Some(60)).await.unwrap_err() else {
@@ -1178,12 +1098,7 @@ async fn test_renewal_a_reductions_closing_survives_a_crash_at_every_commit() {
     for n in 1..=12 {
         for fault in [Fault::StopBefore(n), Fault::StopAfter(n)] {
             let world = World::new();
-            let memory = Arc::new(MemoryStore::new());
-            let mut signer =
-                Signer::create(world.env(memory.clone()), world.keyring(), DISPATCH_ORIGIN)
-                    .await
-                    .unwrap();
-            signer.resume().await.unwrap();
+            let (mut signer, memory) = world.enrolled().await;
             let app = App::new(&["notes", "notes_tags"], None, [9; 32]);
             world.approve(&mut signer, &app).await;
             let id = app.keys.app_id_bytes();
@@ -1391,20 +1306,7 @@ async fn test_renewal_on_expiry_brings_back_an_app_whose_certificate_lapsed() {
     assert!(holds(&world, &opened(&world, &a), 1, "notes"));
 
     // The app takes it and delivers its record carrying it.
-    let record = AppRecord::sign(
-        &a.keys,
-        AppRecordBody::new(&cert, Vec::new(), world.clock.now_ms()),
-    )
-    .unwrap();
-    world
-        .dispatch
-        .app_op(
-            &a.keys,
-            OpKind::AppPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
+    put_app_record(&world, &a, &cert, world.clock.now_ms());
     signer.run_due().await.unwrap();
     let closed = signer.identity_doc().unwrap().unwrap();
     assert!(renewals(&closed, &id).iter().all(Option::is_some));
@@ -1536,10 +1438,7 @@ async fn test_renewal_on_expiry_cut_short_is_finished_then_the_rest_renewed() {
     world.approve(&mut signer, &a).await;
     world.approve(&mut signer, &b).await;
     world.clock.advance_ms(LIFETIME_MS / 2 + DAY_MS);
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/identity"));
     signer.run_due().await.unwrap_err();
     signer.run_due().await.unwrap();
     let newest = signer.identity_doc().unwrap().unwrap();
@@ -1552,11 +1451,8 @@ async fn test_renewal_on_expiry_cut_short_is_finished_then_the_rest_renewed() {
 /// `world`'s clock.
 async fn with_device_clock(world: &World, store: Arc<MemoryStore>, device_ms: u64) -> Signer {
     let env = SignerEnv {
-        store: pubky_dispatch_client::store::StoreHandle::inline(store),
         clock: Arc::new(pubky_dispatch_client::clock::TestClock::new(device_ms)),
-        transport: world.transport.clone(),
-        homeserver: world.homeserver.clone(),
-        protocols: Protocols::new(vec![Arc::new(Notes)]).unwrap(),
+        ..world.env(store)
     };
     Signer::open(env, world.keyring()).await.unwrap()
 }
@@ -1654,20 +1550,7 @@ async fn test_renewal_stops_after_two_untaken_and_starts_again_on_the_users_rene
     let newest = signer.identity_doc().unwrap().unwrap();
     assert_eq!(renewals(&newest, &id), vec![None; 4]);
     let cert = listed_cert(&signer, &newest, &id);
-    let record = AppRecord::sign(
-        &a.keys,
-        AppRecordBody::new(&cert, Vec::new(), world.clock.now_ms()),
-    )
-    .unwrap();
-    world
-        .dispatch
-        .app_op(
-            &a.keys,
-            OpKind::AppPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
+    put_app_record(&world, &a, &cert, world.clock.now_ms());
     signer.run_due().await.unwrap();
     let closed = signer.identity_doc().unwrap().unwrap();
     let entries = renewals(&closed, &id);
@@ -1707,20 +1590,7 @@ async fn test_renewal_record_carrying_the_newest_certificate_starts_the_count_ag
         // Back with the newest certificate after the first two renewals only.
         if round <= 2 {
             let cert = listed_cert(&signer, &newest, &id);
-            let record = AppRecord::sign(
-                &a.keys,
-                AppRecordBody::new(&cert, Vec::new(), world.clock.now_ms()),
-            )
-            .unwrap();
-            world
-                .dispatch
-                .app_op(
-                    &a.keys,
-                    OpKind::AppPut {
-                        record: record.signed().clone(),
-                    },
-                )
-                .unwrap();
+            put_app_record(&world, &a, &cert, world.clock.now_ms());
         }
     }
 }
@@ -1892,10 +1762,7 @@ async fn test_renewal_interrupted_before_its_delivery_counts_once() {
     world.approve(&mut signer, &a).await;
     let id = a.keys.app_id_bytes();
     world.clock.advance_ms(LIFETIME_MS / 2 + DAY_MS);
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/identity"));
     signer.renew_expiring().await.unwrap_err();
     assert_eq!(untaken_stored(&store, &signer, &id), 1);
     drop(signer);
@@ -1922,11 +1789,7 @@ async fn test_renewal_given_up_isnt_counted() {
     world.approve(&mut signer, &a).await;
     let id = a.keys.app_id_bytes();
     world.clock.advance_ms(LIFETIME_MS / 2 + DAY_MS);
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world.dispatch.fail_next(refusal("/identity"));
     signer.renew_expiring().await.unwrap_err();
     assert_eq!(untaken_stored(&store, &signer, &id), 0);
     assert_eq!(signer.renew_expiring().await.unwrap(), [id]);
@@ -2050,20 +1913,7 @@ async fn test_renewal_record_back_in_the_run_it_falls_due_renews_at_a_count_of_t
     let newest = signer.identity_doc().unwrap().unwrap();
     let cert = listed_cert(&signer, &newest, &id);
     world.clock.advance_ms(LIFETIME_MS / 2 + DAY_MS);
-    let record = AppRecord::sign(
-        &a.keys,
-        AppRecordBody::new(&cert, Vec::new(), world.clock.now_ms()),
-    )
-    .unwrap();
-    world
-        .dispatch
-        .app_op(
-            &a.keys,
-            OpKind::AppPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
+    put_app_record(&world, &a, &cert, world.clock.now_ms());
     assert_eq!(signer.renew_expiring().await.unwrap(), [id]);
     assert!(!renewals_stopped(&signer));
     let newest = signer.identity_doc().unwrap().unwrap();
@@ -2345,25 +2195,11 @@ async fn test_run_due_open_renewal_reads_the_dispatch_for_it() {
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
-    let change = CertChange {
-        scopes: None,
-        expires_at: Some(START_MS + 400 * DAY_MS),
-    };
-    signer.renew(id, change).await.unwrap();
+    signer.renew(id, expiring(400)).await.unwrap();
     world.clock.advance_ms(3_600_000);
     let new = world.dispatch.app(&id).renewed.unwrap();
     let record_at = START_MS + 3_600_000;
-    let record =
-        AppRecord::sign(&app.keys, AppRecordBody::new(&new, Vec::new(), record_at)).unwrap();
-    world
-        .dispatch
-        .app_op(
-            &app.keys,
-            OpKind::AppPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
+    put_app_record(&world, &app, &new, record_at);
     let before = sent(&world, "GET", "/apps");
     signer.run_due().await.unwrap();
     assert_eq!(
@@ -2417,12 +2253,7 @@ async fn test_run_due_step_reads_the_dispatch_again_after_delivering_an_owed_clo
     let mut found = false;
     for n in 1..=12 {
         let world = World::new();
-        let memory = Arc::new(MemoryStore::new());
-        let mut signer =
-            Signer::create(world.env(memory.clone()), world.keyring(), DISPATCH_ORIGIN)
-                .await
-                .unwrap();
-        signer.resume().await.unwrap();
+        let (mut signer, memory) = world.enrolled().await;
         let app = App::new(&["notes", "notes_tags"], None, [9; 32]);
         world.approve(&mut signer, &app).await;
         let id = app.keys.app_id_bytes();
@@ -2761,16 +2592,10 @@ async fn test_renewal_refused_tells_the_user_whichever_call_meets_it() {
                 let change = if reduction {
                     reduce(&["notes_sync"])
                 } else {
-                    CertChange {
-                        scopes: None,
-                        expires_at: Some(START_MS + 400 * DAY_MS),
-                    }
+                    expiring(400)
                 };
                 if when != "renew" {
-                    world.dispatch.fail_next(DispatchFault::Unreachable {
-                        path: path.into(),
-                        after: 0,
-                    });
+                    world.dispatch.fail_next(unreachable(path));
                     signer.renew(id, change).await.unwrap_err();
                     assert!(refused_renewals(&signer).is_empty(), "{case}: cut off only");
                     world.dispatch.fail_next(refusal(path));
@@ -2822,16 +2647,7 @@ async fn test_renewal_refused_alert_goes_once_the_app_is_renewed_or_removed() {
         // A second refused renewal the user asked for adds to what the first asked: the
         // alert stays a reduction's, in its place.
         world.dispatch.fail_next(refusal("/identity"));
-        signer
-            .renew(
-                a_id,
-                CertChange {
-                    scopes: None,
-                    expires_at: Some(START_MS + 400 * DAY_MS),
-                },
-            )
-            .await
-            .unwrap_err();
+        signer.renew(a_id, expiring(400)).await.unwrap_err();
         assert_eq!(
             refused_renewals(&signer),
             [(a_id, true)],
@@ -2842,16 +2658,7 @@ async fn test_renewal_refused_alert_goes_once_the_app_is_renewed_or_removed() {
             reduction: true,
             by_user: true,
         };
-        signer
-            .renew(
-                b_id,
-                CertChange {
-                    scopes: None,
-                    expires_at: Some(START_MS + 400 * DAY_MS),
-                },
-            )
-            .await
-            .unwrap();
+        signer.renew(b_id, expiring(400)).await.unwrap();
         signer.run_due().await.unwrap();
         assert_eq!(refused_renewals(&signer), [(a_id, true)], "{ending}: kept");
         // A renewal issued after the certificate the refused delivery stored with `cert.put`.
@@ -2917,25 +2724,12 @@ async fn test_renewal_refused_survives_a_crash_before_its_commit() {
     // tells the user then (Dispatch spec 3.2).
     for n in 1..=3 {
         let world = World::new();
-        let memory = Arc::new(MemoryStore::new());
-        let mut signer =
-            Signer::create(world.env(memory.clone()), world.keyring(), DISPATCH_ORIGIN)
-                .await
-                .unwrap();
-        signer.resume().await.unwrap();
-        let app = App::with_keys(
-            AppKeys::from_secrets([3; 32], [4; 32]),
-            &["notes", "notes_sync"],
-            None,
-            [9; 32],
-        );
+        let (mut signer, memory) = world.enrolled().await;
+        let app = App::new(&["notes", "notes_sync"], None, [9; 32]);
         world.approve(&mut signer, &app).await;
         let id = app.keys.app_id_bytes();
         let before = signer.identity_doc().unwrap().unwrap();
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/ops".into(),
-            after: 0,
-        });
+        world.dispatch.fail_next(unreachable("/ops"));
         signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
         drop(signer);
         let faulty: Arc<dyn StateStore> =
@@ -2993,10 +2787,7 @@ async fn test_renewal_refused_reduction_isnt_cleared_by_an_automatic_renewal() {
     let id = a.keys.app_id_bytes();
     let listed = signer.identity_doc().unwrap().unwrap().listed_cert(&id);
     world.clock.advance_ms(LIFETIME_MS / 2 - DAY_MS);
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/ops"));
     signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
     world.dispatch.fail_next(refusal("/ops"));
     signer.run_due().await.unwrap_err();
@@ -3048,10 +2839,7 @@ async fn test_renewal_refused_by_a_stale_identity_tells_the_user() {
                 world.dispatch.fail_next(stale);
                 signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
             } else {
-                world.dispatch.fail_next(DispatchFault::Unreachable {
-                    path: "/identity".into(),
-                    after: 0,
-                });
+                world.dispatch.fail_next(unreachable("/identity"));
                 signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
                 world.dispatch.fail_next(stale);
                 match when {
@@ -3081,26 +2869,13 @@ async fn test_renewal_refused_again_keeps_the_alerts_place() {
     world.approve(&mut signer, &b).await;
     let (a_id, b_id) = (a.keys.app_id_bytes(), b.keys.app_id_bytes());
     // An earlier expiry is a reduction that rotates nothing.
-    let shorter = || CertChange {
-        scopes: None,
-        expires_at: Some(START_MS + 30 * DAY_MS),
-    };
     world.dispatch.fail_next(refusal("/ops"));
-    signer.renew(a_id, shorter()).await.unwrap_err();
+    signer.renew(a_id, expiring(30)).await.unwrap_err();
     world.dispatch.fail_next(refusal("/ops"));
-    signer.renew(b_id, shorter()).await.unwrap_err();
+    signer.renew(b_id, expiring(30)).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(a_id, true), (b_id, true)]);
     world.dispatch.fail_next(refusal("/identity"));
-    signer
-        .renew(
-            a_id,
-            CertChange {
-                scopes: None,
-                expires_at: Some(START_MS + 400 * DAY_MS),
-            },
-        )
-        .await
-        .unwrap_err();
+    signer.renew(a_id, expiring(400)).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(a_id, false), (b_id, true)]);
 }
 
@@ -3117,10 +2892,7 @@ async fn test_renewal_ended_by_an_alarm_tells_the_user() {
     world.approve(&mut signer, &b).await;
     let id = a.keys.app_id_bytes();
     let before = signer.identity_doc().unwrap().unwrap();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/ops"));
     signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
     world.dispatch.fail_next(DispatchFault::Replace {
         path: "/apps".into(),
@@ -3161,10 +2933,7 @@ async fn test_renewal_not_made_after_its_epoch_completion_is_cut_off_tells_the_u
             .await
             .unwrap_err();
         let before = signer.identity_doc().unwrap().unwrap();
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/ops".into(),
-            after: 0,
-        });
+        world.dispatch.fail_next(unreachable("/ops"));
         signer
             .renew(b_id, reduce(&["notes_sync"]))
             .await
@@ -3200,10 +2969,7 @@ async fn test_renewal_of_an_app_revoked_meanwhile_isnt_told_as_refused() {
     world.approve(&mut signer, &a).await;
     world.approve(&mut signer, &b).await;
     let id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/ops"));
     signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
     let _ = signer
         .revoke(id, None, UserConfirmed::shown_and_confirmed())
@@ -3267,16 +3033,7 @@ async fn test_renewal_refused_reduction_stays_through_the_users_renewal_that_kee
     world.dispatch.fail_next(refusal("/ops"));
     signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
     world.clock.advance_ms(1_000);
-    signer
-        .renew(
-            id,
-            CertChange {
-                scopes: None,
-                expires_at: Some(START_MS + 400 * DAY_MS),
-            },
-        )
-        .await
-        .unwrap();
+    signer.renew(id, expiring(400)).await.unwrap();
     assert_eq!(refused_renewals(&signer), [(id, true)]);
 }
 
@@ -3344,42 +3101,15 @@ async fn test_renewal_refused_earlier_expiry_stays_until_the_certificate_expires
     let (a, _) = two_apps(&["notes"], &["notes"]);
     world.approve(&mut signer, &a).await;
     let id = a.keys.app_id_bytes();
-    let by = START_MS + 30 * DAY_MS;
+    let days = 30;
     world.dispatch.fail_next(refusal("/ops"));
-    signer
-        .renew(
-            id,
-            CertChange {
-                scopes: None,
-                expires_at: Some(by),
-            },
-        )
-        .await
-        .unwrap_err();
+    signer.renew(id, expiring(days)).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(id, true)]);
     world.clock.advance_ms(1_000);
-    signer
-        .renew(
-            id,
-            CertChange {
-                scopes: None,
-                expires_at: Some(START_MS + 200 * DAY_MS),
-            },
-        )
-        .await
-        .unwrap();
+    signer.renew(id, expiring(200)).await.unwrap();
     assert_eq!(refused_renewals(&signer), [(id, true)], "expires later");
     world.clock.advance_ms(1_000);
-    signer
-        .renew(
-            id,
-            CertChange {
-                scopes: None,
-                expires_at: Some(by - DAY_MS),
-            },
-        )
-        .await
-        .unwrap();
+    signer.renew(id, expiring(days - 1)).await.unwrap();
     assert!(refused_renewals(&signer).is_empty(), "expires by then");
 }
 
@@ -3399,36 +3129,8 @@ async fn test_renewal_refused_plain_renewal_ends_at_the_users_next_renewal() {
         .unwrap_err();
     assert_eq!(refused_renewals(&signer), [(id, false)]);
     world.clock.advance_ms(1_000);
-    signer
-        .renew(
-            id,
-            CertChange {
-                scopes: None,
-                expires_at: Some(START_MS + 400 * DAY_MS),
-            },
-        )
-        .await
-        .unwrap();
+    signer.renew(id, expiring(400)).await.unwrap();
     assert!(refused_renewals(&signer).is_empty());
-}
-
-/// The test protocol whose scopes now give no Dispatch permission: renewing under it removes
-/// `notes`'s `claims.read` only.
-struct NotesWithoutPermissions;
-
-impl Protocol for NotesWithoutPermissions {
-    fn name(&self) -> &str {
-        Notes.name()
-    }
-    fn scopes(&self) -> Vec<ScopeDef> {
-        Notes.scopes()
-    }
-    fn check_scopes(&self, scopes: &[&str]) -> Result<(), String> {
-        Notes.check_scopes(scopes)
-    }
-    fn permissions(&self, _: &[&str]) -> Vec<Permission> {
-        Vec::new()
-    }
 }
 
 #[tokio::test]
@@ -3444,7 +3146,7 @@ async fn test_renewal_refused_permission_only_reduction_is_a_reduction() {
     let id = a.keys.app_id_bytes();
     let expires = world.dispatch.app(&id).cert.expect("joined").expires_at();
     drop(signer);
-    let protocols = Protocols::new(vec![Arc::new(NotesWithoutPermissions)]).unwrap();
+    let protocols = Protocols::new(vec![Arc::new(NotesGiving(Vec::new()))]).unwrap();
     let mut signer = Signer::open(world.env_with(store, protocols), world.keyring())
         .await
         .unwrap();
@@ -3671,10 +3373,7 @@ async fn test_renewal_resumed_after_local_revocation_gives_up_without_sending_ba
         .unwrap();
 
     // Start a renewal and fail before the first batch reaches the service.
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/ops"));
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
 
     // Revoke the app locally while the service cannot be reached, so the cut-off is
@@ -3741,10 +3440,7 @@ async fn test_renewal_deliver_resumed_after_local_revocation_gives_up_without_de
         if fail_backup {
             *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
         } else {
-            world.dispatch.fail_next(DispatchFault::Unreachable {
-                path: "/identity".into(),
-                after: 0,
-            });
+            world.dispatch.fail_next(unreachable("/identity"));
         }
         signer.renew(id, reduce(&["notes"])).await.unwrap_err();
         *world.homeserver.failing_path.lock().unwrap() = None;
@@ -3806,10 +3502,7 @@ async fn test_renewal_resumed_after_local_revocation_of_another_app_still_comple
         .unwrap();
 
     // Start renewing `a` and fail before its first batch reaches the service.
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/ops"));
     signer.renew(id_a, reduce(&["notes"])).await.unwrap_err();
 
     // Locally revoke `b` while the Dispatch is unreachable.
@@ -3914,10 +3607,7 @@ async fn test_renewal_lost_reply_then_offline_revoke_with_apps_read_failing_keep
 
     // First run_due fails GET /apps during resume's cut-off check; the flow stays in place
     // so run_due's error path sends POST /apps/{id}/revoke without hitting RecordsBehind.
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/apps"));
     signer.run_due().await.unwrap_err();
     assert!(world.dispatch.app(&id).departed);
     assert!(!matches!(
@@ -3950,10 +3640,7 @@ async fn test_renewal_lost_reply_then_offline_revoke_stops_not_named_on_other_in
     let id = app.keys.app_id_bytes();
 
     // Stop at BackupWritten without reaching the Dispatch, then revoke locally while offline.
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/identity"));
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
 
     revoke_offline(&world, &mut signer, id).await;
@@ -4175,16 +3862,7 @@ async fn test_renewal_lost_extension_answer_is_published_while_the_revocation_is
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/identity".into(),
     });
-    signer
-        .renew(
-            id,
-            CertChange {
-                scopes: None,
-                expires_at: Some(START_MS + 400 * DAY_MS),
-            },
-        )
-        .await
-        .unwrap_err();
+    signer.renew(id, expiring(400)).await.unwrap_err();
     let renewing = world.dispatch.identity_doc().unwrap();
     assert_eq!(renewals(&renewing, &id), [None]);
     assert_ne!(world.published().unwrap().signed(), renewing.signed());

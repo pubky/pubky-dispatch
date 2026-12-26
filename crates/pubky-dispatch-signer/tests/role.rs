@@ -37,6 +37,13 @@ use serde_json::Value;
 
 const OTHER: [u8; 16] = [9; 16];
 
+fn unreachable(path: &str) -> Fault {
+    Fault::Unreachable {
+        path: path.into(),
+        after: 0,
+    }
+}
+
 /// The call that goes on by itself with the signer ID it holds, or the user's take-over.
 #[derive(Clone, Copy, Debug)]
 enum Call {
@@ -547,10 +554,7 @@ async fn test_restore_own_refused_past_a_key_recovery_says_who_signs() {
     let store = copy_of(world, &case.store);
     case.signs_ahead().await;
     case.lose_backup("missing");
-    world.dispatch.fail_next(Fault::Unreachable {
-        path: "/enroll".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/enroll"));
     let own = Call::Own(case.install);
     let stopped = own.on(world, &store).await.unwrap_err();
     assert!(matches!(stopped, SignerError::Dispatch(_)), "{stopped:?}");
@@ -612,10 +616,7 @@ async fn test_restore_own_refused_keeps_a_first_setup_that_is_held() {
                 .await
                 .unwrap();
             let other = if signed {
-                world.dispatch.fail_next(Fault::Unreachable {
-                    path: "/enroll".into(),
-                    after: 0,
-                });
+                world.dispatch.fail_next(unreachable("/enroll"));
                 signer.resume().await.unwrap_err();
                 world.enrolled().await.0.install_id()
             } else {
@@ -850,10 +851,7 @@ async fn test_role_restores_an_earlier_copy_with_a_version_unsent() {
         let mut signer = Signer::open(world.env(case.store.clone()), world.keyring())
             .await
             .unwrap();
-        world.dispatch.fail_next(Fault::Unreachable {
-            path: "/identity".into(),
-            after: 0,
-        });
+        world.dispatch.fail_next(unreachable("/identity"));
         signer.set_record_max_age(Some(60)).await.unwrap_err();
         let earlier = copy_of(world, &case.store);
         signer.resume().await.unwrap();
@@ -935,10 +933,6 @@ async fn test_role_failure_never_leads_to_the_key_alone() {
             let world = &case.world;
             let store = FlakyStore::new(case.store(damaged));
             let records = snapshot(world, &store.inner);
-            let unreachable = |path: &str| Fault::Unreachable {
-                path: path.into(),
-                after: 0,
-            };
             match fault {
                 "backup" => {
                     *world.homeserver.failing_read_path.lock().unwrap() =
@@ -1118,10 +1112,7 @@ async fn test_role_pending_recovery_goes_on_after_what_it_read_changed() {
         } else {
             Call::TakeOver
         };
-        case.world.dispatch.fail_next(Fault::Unreachable {
-            path: "/enroll".into(),
-            after: 0,
-        });
+        case.world.dispatch.fail_next(unreachable("/enroll"));
         let store = empty();
         call.on(&case.world, &store).await.unwrap_err();
         publish_record(&case.world, &case.lost, &case.lost_cert);
@@ -1491,10 +1482,7 @@ async fn test_role_backup_ahead_of_the_dispatch_back_during_the_call_is_restored
         let mut signer = Signer::open(world.env(case.store.clone()), world.keyring())
             .await
             .unwrap();
-        world.dispatch.fail_next(Fault::Unreachable {
-            path: "/identity".into(),
-            after: 0,
-        });
+        world.dispatch.fail_next(unreachable("/identity"));
         let reduced = CertChange {
             scopes: Some(vec!["notes_sync".into()]),
             expires_at: None,
@@ -1668,19 +1656,14 @@ impl Pending {
     async fn new(operation: Operation, ended: bool) -> Self {
         let world = World::new();
         let confirmed = UserConfirmed::shown_and_confirmed;
-        let unreachable = |path: &str| {
-            world.dispatch.fail_next(Fault::Unreachable {
-                path: path.into(),
-                after: 0,
-            });
-        };
+        let fail = |path: &str| world.dispatch.fail_next(unreachable(path));
         if operation == Operation::FirstSetup {
             let store = empty();
             let env = world.env(store.clone());
             let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
                 .await
                 .unwrap();
-            unreachable("/enroll");
+            fail("/enroll");
             signer.resume().await.unwrap_err();
             let copy = copy_of(&world, &store);
             if ended {
@@ -1714,7 +1697,7 @@ impl Pending {
                 failing.lock().unwrap().clear();
             }
             Operation::UnansweredErasure => {
-                unreachable("/erase");
+                fail("/erase");
                 signer.close_account(confirmed()).await.unwrap_err();
             }
             _ => {
@@ -2431,14 +2414,10 @@ impl Enrolled {
     /// A store of this install stopped part way through `held`.
     async fn stopped_in(&self, held: &str) -> Arc<MemoryStore> {
         let world = &self.world;
-        let unsent = |path: &str| Fault::Unreachable {
-            path: path.into(),
-            after: 0,
-        };
         if held == "a key recovery" {
             let (store, backup) = (empty(), world.homeserver.file(SIGNER_BACKUP_PATH).unwrap());
             self.lose_backup("missing");
-            world.dispatch.fail_next(unsent("/enroll"));
+            world.dispatch.fail_next(unreachable("/enroll"));
             Call::Own(self.install).on(world, &store).await.unwrap_err();
             world.homeserver.set(SIGNER_BACKUP_PATH, backup);
             return store;
@@ -2450,7 +2429,7 @@ impl Enrolled {
         let mut signer = Signer::open(env, world.keyring()).await.unwrap();
         let stopped = match held {
             "a version not sent" => {
-                world.dispatch.fail_next(unsent("/identity"));
+                world.dispatch.fail_next(unreachable("/identity"));
                 signer.set_record_max_age(Some(60)).await
             }
             "a version not answered" => {
@@ -2460,7 +2439,7 @@ impl Enrolled {
                 signer.set_record_max_age(Some(60)).await
             }
             "a renewal" => {
-                world.dispatch.fail_next(unsent("/ops"));
+                world.dispatch.fail_next(unreachable("/ops"));
                 let change = CertChange {
                     scopes: None,
                     expires_at: Some(START_MS + 400 * 86_400_000),
@@ -2468,7 +2447,7 @@ impl Enrolled {
                 signer.renew(self.kept, change).await
             }
             "a removal" => {
-                world.dispatch.fail_next(unsent("/revoke"));
+                world.dispatch.fail_next(unreachable("/revoke"));
                 let confirmed = UserConfirmed::shown_and_confirmed();
                 let stopped = signer.revoke(self.lost_id(), None, confirmed).await;
                 // The next run writes the backup that holds it.
@@ -2478,7 +2457,7 @@ impl Enrolled {
             _ => {
                 let not_enrolled = held == "a provider loss not enrolled";
                 let path = if not_enrolled { "/enroll" } else { "/identity" };
-                world.dispatch.fail_next(unsent(path));
+                world.dispatch.fail_next(unreachable(path));
                 let confirmed = UserConfirmed::shown_and_confirmed();
                 signer
                     .declare_provider_loss(DISPATCH_ORIGIN, confirmed)
@@ -2605,10 +2584,7 @@ async fn test_restore_own_with_a_removal_not_backed_up_leaves_the_role() {
         let world = &case.world;
         let env = world.env(case.store.clone());
         let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-        world.dispatch.fail_next(Fault::Unreachable {
-            path: "/revoke".into(),
-            after: 0,
-        });
+        world.dispatch.fail_next(unreachable("/revoke"));
         let confirmed = UserConfirmed::shown_and_confirmed();
         let pending = signer.revoke(case.lost_id(), None, confirmed).await;
         assert!(matches!(pending, Err(SignerError::Dispatch(_))), "{shown}");
@@ -2662,10 +2638,7 @@ async fn test_role_key_recovery_over_a_provider_loss_hands_back_no_signer_until_
     let store = case.stopped_in("a provider loss").await;
     case.started_again(Gone::Notice, "missing").await;
     for _ in 0..2 {
-        world.dispatch.fail_next(Fault::Unreachable {
-            path: "/enroll".into(),
-            after: 0,
-        });
+        world.dispatch.fail_next(unreachable("/enroll"));
         let refused = Call::TakeOver.on(world, &store).await.unwrap_err();
         assert!(
             matches!(refused, SignerError::Dispatch(ClientError::Transport(_))),
@@ -3209,12 +3182,7 @@ impl Enrolled {
     async fn before(&self, step: &str) -> Arc<MemoryStore> {
         let world = &self.world;
         let confirmed = UserConfirmed::shown_and_confirmed;
-        let fail = |path: &str| {
-            world.dispatch.fail_next(Fault::Unreachable {
-                path: path.into(),
-                after: 0,
-            });
-        };
+        let fail = |path: &str| world.dispatch.fail_next(unreachable(path));
         let env = world.env(self.store.clone());
         match step {
             "a removal not sent before" => {
@@ -3349,10 +3317,7 @@ async fn first_version_not_delivered(world: &World) -> Arc<MemoryStore> {
     let mut signer = Signer::create(env, world.keyring(), DISPATCH_ORIGIN)
         .await
         .unwrap();
-    world.dispatch.fail_next(Fault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/identity"));
     signer.resume().await.unwrap_err();
     store
 }
@@ -3646,12 +3611,7 @@ async fn test_run_due_returns_a_conflict_met_by_a_revocation_past_a_failure() {
             let label = format!("after {after}, elsewhere {elsewhere}");
             let case = Enrolled::new().await;
             let world = &case.world;
-            let fail = |path: &str| {
-                world.dispatch.fail_next(Fault::Unreachable {
-                    path: path.into(),
-                    after: 0,
-                });
-            };
+            let fail = |path: &str| world.dispatch.fail_next(unreachable(path));
             let env = world.env(case.store.clone());
             let mut signer = Signer::open(env, world.keyring()).await.unwrap();
             fail("/ops");
@@ -3704,10 +3664,7 @@ async fn test_run_due_ends_at_a_conflict_that_raises_the_alarm() {
         .await
         .unwrap();
     signer.abort_hand_over(confirmed()).await.unwrap();
-    world.dispatch.fail_next(Fault::Unreachable {
-        path: "/revoke".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/revoke"));
     let removed = signer.revoke(case.lost_id(), None, confirmed()).await;
     removed.unwrap_err();
     world.dispatch.request_full_bundle(case.kept);
@@ -3764,10 +3721,6 @@ impl Stopped {
         let confirmed = UserConfirmed::shown_and_confirmed();
         old.hand_over_to(&asks(&app.keys), confirmed).await.unwrap();
         let handed = old.identity_doc().unwrap().unwrap();
-        let unreachable = |path: &str| Fault::Unreachable {
-            path: path.into(),
-            after: 0,
-        };
         world.dispatch.fail_next(match reached {
             Reached::Saved => unreachable("/apps"),
             Reached::Signed => unreachable("/identity"),
