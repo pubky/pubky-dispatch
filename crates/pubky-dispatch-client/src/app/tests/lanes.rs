@@ -253,13 +253,22 @@ async fn highest_seen(app: &App) -> Vec<u64> {
     floors.into_iter().map(|(_, n)| n).collect()
 }
 
-/// Make `ask` and every request that follows from it.
+/// Make `ask` and every request that follows from it, also in the next turns.
 async fn finish(app: &mut App, work: &PeerWork, ask: StepAsk) {
     let mut next = Some(ask);
     while let Some(ask) = next {
         let answer = ask.ask().await;
-        next = app.peer_step(work, Some(answer)).await.unwrap();
+        next = next_ask(app, work, answer).await;
     }
+}
+
+/// The request that follows from `answer`, in the next turn if this one ends with it.
+async fn next_ask(app: &mut App, work: &PeerWork, answer: StepAnswer) -> Option<StepAsk> {
+    let next = app.peer_step(work, Some(answer)).await.unwrap();
+    if next.is_none() && app.work_due().contains(work) {
+        return app.peer_step(work, None).await.unwrap();
+    }
+    next
 }
 
 async fn drive(app: &mut App) {
@@ -2764,7 +2773,7 @@ async fn refused_meanwhile(
         Meanwhile::Renewed => renew(s, &mut app).await,
         _ => {}
     }
-    let next = app.peer_step(&work, Some(answer)).await.unwrap();
+    let next = next_ask(&mut app, &work, answer).await;
     (app, carol, id, next.map(|ask| (work, ask)))
 }
 

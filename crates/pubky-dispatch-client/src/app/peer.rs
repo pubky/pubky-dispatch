@@ -1205,8 +1205,9 @@ impl App {
         .await
     }
 
-    /// Go on with the lane to `to` with this app held, until the try of `msg_id` ended or somebody
-    /// else has the lane. What else is due there waits for [`drive_peers`] or the next flush.
+    /// Go on with the lane to `to` with this app held, until the try of `msg_id` ended, somebody
+    /// else has the lane, or its next turn can't begin yet. What is still due there then waits for
+    /// [`drive_peers`] or the next flush.
     pub(super) async fn drive_message(
         &mut self,
         to: [u8; 32],
@@ -1220,12 +1221,14 @@ impl App {
         if self.places.is_open((WorkKind::Lane, to), self.now()) {
             return Ok(());
         }
-        let mut next = self.peer_step(&work, None).await?;
-        while let Some(ask) = next
-            && self.lanes.messages().any(|id| id == msg_id)
-        {
-            let answer = ask.ask().await;
-            next = self.peer_step(&work, Some(answer)).await?;
+        let mut answer = None;
+        while self.lanes.messages().any(|id| id == msg_id) {
+            let begins = answer.is_none();
+            answer = match self.peer_step(&work, answer).await? {
+                Some(ask) => Some(ask.ask().await),
+                None if begins => break,
+                None => None,
+            };
         }
         Ok(())
     }

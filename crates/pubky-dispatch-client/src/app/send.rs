@@ -1498,17 +1498,6 @@ enum Tried {
     Failed(String),
 }
 
-impl Tried {
-    /// The same without the read of the recipient's `identity.json` that a refusal needs to
-    /// count: the message stays queued as it was.
-    fn not_confirmed(self) -> Self {
-        match self {
-            Self::Undeliverable(why, _) => Self::Queued(why),
-            tried => tried,
-        }
-    }
-}
-
 /// Where a flush has a message to one recipient go: the first deliveries before the re-sends,
 /// which the recipient may have already, and of each the oldest first. Between messages the
 /// Dispatch promises no order (Dispatch spec 5).
@@ -1519,8 +1508,9 @@ pub(super) struct Place {
     pub(super) msg_id: String,
 }
 
-/// What one try of a message keeps from one turn of its lane to the next (`lane.rs`). A try
-/// cut short keeps nothing: the next begins again, with what the outbox holds.
+/// What one try of a message keeps from one request of its lane to the next (`lane.rs`). A try
+/// cut short keeps nothing: the next begins again, with what the outbox holds. One that has the
+/// recipient's `identity.json` read again goes on after that.
 pub(super) struct Trying {
     pub(super) msg_id: String,
     /// What the app acted by when the step under way began ([`App::authority`]).
@@ -1563,9 +1553,10 @@ enum OwnIdentity {
 
 /// Why a try has the recipient's `identity.json` read again, whatever the age of the copy held.
 enum Reread {
-    /// What this service answered at this generation puts it in doubt. If the newest copy names
-    /// another of either the message goes there, otherwise this is what the try came to.
-    Address(Inbox, u64, Box<Tried>),
+    /// What this service answered at this generation, as this text says, puts it in doubt. If the
+    /// newest copy names another of either the message goes there. Otherwise it stays queued, and
+    /// if the service said that it doesn't host the recipient (`true`), that counts now.
+    Address(Inbox, u64, String, bool),
     /// `409 stale_key` names an app the copy held doesn't list: its `current`.
     NewApp(Value),
 }
@@ -1586,6 +1577,11 @@ impl Trying {
             reread: None,
             unreached: false,
         }
+    }
+
+    /// Whether it waits for the recipient's `identity.json` to be read again.
+    pub(super) fn rereads(&self) -> bool {
+        self.reread.is_some()
     }
 
     /// The answer to an append doesn't count, so the message may have been accepted.
@@ -2813,7 +2809,9 @@ impl App {
     /// servers answered, or gave no answer in the time the host allows them, so a host that
     /// uses the app for anything else meanwhile calls [`App::flush_message_apart`]. A message
     /// to a recipient the host is already sending to apart from the app goes with that, and is
-    /// still queued when the call returns.
+    /// still queued when the call returns. The call takes two turns of the recipient at most: an
+    /// answer that puts the `identity.json` held in doubt ends the first, and the second reads it
+    /// again and tries the message once more. It stays queued if that gives such an answer too.
     ///
     /// A try whose reply grant is owed sends one kept batch first, and the entry is written
     /// only once no batch is kept; otherwise the call sends no kept batch beyond the one each
@@ -3458,15 +3456,16 @@ impl App {
             (Some(error), ..) => self.try_failed(lane, trying, &mut item, error).await?,
             (_, Some(error), _) => self.append_failed(lane, trying, &mut item, error).await?,
             _ if held => Tried::Held,
-            // Nothing more is asked of a silent Dispatch, so the lane needs no turn for the rest.
-            _ if lane.silent.is_none() && self.turn_is_over(&lane.mark) => {
+            // Nothing more is asked of a silent Dispatch, so the lane needs no turn for the rest,
+            // nor for what a document read again shows.
+            _ if lane.silent.is_none() && !trying.rereads() && self.turn_is_over(&lane.mark) => {
                 return Ok(Step::GivesWay);
             }
             (.., Some(corrected)) => self.ask_corrected(trying, &item, corrected).await?,
             _ => self.deliver(lane, trying, &mut item).await?,
         };
         let tried = match tried {
-            Tried::Ask(_) | Tried::Again if held => Tried::Held,
+            Tried::Ask(_) | Tried::Again | Tried::GivesBack if held => Tried::Held,
             tried => tried,
         };
         let counts = !matches!(tried, Tried::Untimed(_));
@@ -3785,25 +3784,30 @@ impl App {
         // read.
         trying.unreached =
             self.lanes.just_read(&to, self.now()) == Some(true) && self.read_is_due(&to).await?;
+        let is_in_doubt = trying.rereads() && self.lanes.just_read(&to, self.now()).is_none();
         let doc = match self.lane_doc(&to).await {
-            Ok(Some(doc)) => doc,
-            Ok(None) => return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask)),
+            Ok(Some(doc)) if !is_in_doubt => doc,
+            Ok(_) => return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask)),
             Err(error) => return queued_or(error),
         };
         match trying.reread.take() {
             None => {}
-            Some(Reread::Address(answered, generation, tried)) => {
+            Some(Reread::Address(answered, generation, why, gone)) => {
                 self.peer_rereads.insert(to, self.now());
                 if *doc.inbox() == answered && doc.generation() == generation {
                     let was_read = self.lanes.just_read(&to, self.now()) == Some(false);
-                    return Ok(if was_read {
-                        *tried
+                    return Ok(if gone && was_read {
+                        Tried::Undeliverable(why, UndeliverableReason::NotHosted)
                     } else {
-                        tried.not_confirmed()
+                        Tried::Queued(why)
                     });
                 }
+                return Ok(Tried::Again);
             }
-            Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
+            Some(Reread::NewApp(current)) => {
+                self.take_stale_key(&to, &doc, &current).await?;
+                return Ok(Tried::Again);
+            }
         }
         // The directory just read isn't of the copy held now, which it may have brought itself, or
         // it was out of date already when it came: it is read again, once a lane. A recipient that
@@ -4047,19 +4051,16 @@ impl App {
         }
         trying.unreached |= no_answer(&error);
         let unverified = is_unverified(&error);
-        let tried = queued_or(error)?;
-        let gone = matches!(
-            tried,
-            Tried::Undeliverable(_, UndeliverableReason::NotHosted)
-        );
-        if own || !(unverified || gone) {
-            return Ok(tried);
-        }
+        let (why, gone) = match queued_or(error)? {
+            Tried::Undeliverable(why, UndeliverableReason::NotHosted) if !own => (why, true),
+            Tried::Queued(why) if !own && unverified => (why, false),
+            tried => return Ok(tried),
+        };
         trying.maybe_accepted |= unverified && item.envelope_sent;
         if !self.may_reread(&item.to) {
-            return Ok(tried.not_confirmed());
+            return Ok(Tried::Queued(why));
         }
-        self.read_again(lane, trying, item, tried).await
+        self.read_again(lane, trying, item, why, gone).await
     }
 
     /// Whether what a counterparty's Dispatch answered may have the `identity.json` of `pubky`
@@ -4071,24 +4072,25 @@ impl App {
         !self.peer_rereads.contains_key(pubky)
     }
 
-    /// Read the recipient's `identity.json` again, once a lane: the service at the address held
-    /// is no longer its own. The try goes on at the address and generation the newest copy
-    /// names, or comes to `tried` if they are the same.
+    /// Have the recipient's `identity.json` read again, once while anything is due to it: the
+    /// service at the address held is no longer its own. The next turn begins with that read, as
+    /// this one may have no time left for a whole one. [`Reread::Address`] says how the try goes on
+    /// then.
     async fn read_again(
         &mut self,
         lane: &mut Lane,
         trying: &mut Trying,
         item: &OutboxItem,
-        tried: Tried,
+        why: String,
+        gone: bool,
     ) -> Result<Tried, AppError> {
         let held = identity::held_copy(&self.reader(), &item.to).await?;
-        let Some((held, _)) = held.filter(|_| self.lane_may_reread(lane)) else {
-            return Ok(tried.not_confirmed());
+        let Some((held, _)) = held.filter(|_| !lane.reread) else {
+            return Ok(Tried::Queued(why));
         };
-        lane.reread = true;
         let (inbox, generation) = (held.inbox().clone(), held.generation());
-        trying.reread = Some(Reread::Address(inbox, generation, Box::new(tried)));
-        Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask))
+        trying.reread = Some(Reread::Address(inbox, generation, why, gone));
+        Ok(Tried::GivesBack)
     }
 
     /// Append the envelope `sealed` now, or without one the envelope sent before, unless a hold or the
@@ -4248,11 +4250,9 @@ impl App {
                     Some((doc, _)) if !own => doc,
                     _ => self.state.own_doc.clone(),
                 };
-                let is_new = !own && names_unlisted_app(&item.to, &doc, &current);
-                if is_new && self.lane_may_reread(lane) {
-                    lane.reread = true;
+                if !own && !lane.reread && names_unlisted_app(&item.to, &doc, &current) {
                     trying.reread = Some(Reread::NewApp(current));
-                    return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask));
+                    return Ok(Tried::GivesBack);
                 }
                 self.take_stale_key(&item.to, &doc, &current).await?;
                 Ok(Tried::Again)
@@ -4271,11 +4271,11 @@ impl App {
                 self.mark_directory_stale(&item.to).await?;
                 // Sent at the new service once the recipient's identity.json names it
                 // (Dispatch spec 11). The app follows its own by itself.
-                let tried = Tried::Queued("moved".into());
+                let why = "moved".to_owned();
                 if own {
-                    return Ok(tried);
+                    return Ok(Tried::Queued(why));
                 }
-                self.read_again(lane, trying, item, tried).await
+                self.read_again(lane, trying, item, why, false).await
             }
             error => self.try_failed(lane, trying, item, error).await,
         }

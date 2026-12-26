@@ -416,8 +416,9 @@ async fn test_turns_call_that_holds_the_app_gives_places_to_its_own_work() {
 }
 
 /// What the user sends while others have all places goes at once, and has the time it needs for
-/// each request, though others wait: strangers who have half of the places for whole reads, or
-/// contacts who have all of them and whose turns are over when they have been asked as long.
+/// each request, though others wait: strangers who are due for whole reads, or contacts, twice as
+/// many as there are places. Those are new work as well, so one of them would have this place
+/// after a turn. None of their earlier requests is out any more when the message comes.
 #[tokio::test]
 async fn test_turns_message_at_once_has_the_time_it_needs() {
     for strangers in [true, false] {
@@ -595,47 +596,109 @@ async fn flush_in_time(s: &Setup, app: &mut App) -> OutboxReport {
     report.unwrap()
 }
 
-/// The Dispatch of a contact says that it doesn't host the contact, whose Homeserver takes longer
-/// than a turn. Another driver has all places for whole reads, and their answers wait for the
-/// app, which a call that sends holds. The read that would confirm the refusal is cut short, and
-/// isn't made anew in each next turn: the call ends, and the refusal counts once a later call has
-/// a whole read.
-#[tokio::test]
-async fn test_turns_read_that_confirms_a_refusal_is_cut_short_once() {
-    let (s, mut app, latent, _) = known_contacts(0).await;
-    let carol = Contact::new(&s, "carol");
-    app.know(&carol.pubky).await;
-    latent.slow_ms.lock().unwrap().insert(carol.pubky, 3_000);
-    for _ in 0..100 {
+/// The Dispatch of `contact` says from now on that it doesn't host the contact.
+fn not_hosted(contact: &Contact) {
+    for route in ["peers", "inbox"].repeat(100) {
         let gone = pubky_dispatch_core::http::not_hosted_current();
-        carol.dispatch.fail_next("peers", ErrorCode::NotFound, gone);
+        let refused = ErrorCode::NotFound;
+        contact.dispatch.fail_next(route, refused, gone);
     }
-    let senders = silent_senders(&s, &latent, PEERS_ASKED_AT_ONCE / 2);
-    write_all(&s, &mut app, &senders).await;
-    latent.silent.lock().unwrap().clear();
-    let mut answers = Vec::new();
-    for work in app.work_due() {
-        let ask = app.peer_step(&work, None).await.unwrap().unwrap();
-        answers.push(ask.ask().await);
-    }
-    assert_eq!(answers.len(), PEERS_ASKED_AT_ONCE / 2);
-    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-    for (whole, reads) in [(false, 2), (true, 3)] {
-        if whole {
-            answers.clear();
-        }
-        assert_eq!(flush_in_time(&s, &mut app).await.queued, ids);
-        assert_eq!(s.reads_of(&carol.pubky), reads);
-        let delivery = app.delivery(&ids[0]).await.unwrap();
-        let Some(Delivery::Queued {
+}
+
+/// Whether a refusal of `msg_id`, which is still queued, counted.
+async fn refusal_counted(app: &App, msg_id: &str) -> bool {
+    match app.delivery(msg_id).await.unwrap() {
+        Some(Delivery::Queued {
             undeliverable_since_ms,
             ..
-        }) = delivery
-        else {
-            panic!("{delivery:?}");
-        };
-        assert_eq!(undeliverable_since_ms.is_some(), whole);
+        }) => undeliverable_since_ms.is_some(),
+        other => panic!("{other:?}"),
     }
+}
+
+/// The Dispatch of a contact says, at once or after a turn, that it doesn't host the contact, whose
+/// Homeserver takes longer than a turn too. Another driver has all places for whole reads, and
+/// their answers wait for the app, which a call that sends holds. The read that is to confirm the
+/// refusal waits for such a place, so the call ends without it, and the refusal counts in a later
+/// call.
+#[tokio::test]
+async fn test_turns_read_that_confirms_a_refusal_waits_for_a_whole_one() {
+    for slow_ms in [3_000, 0] {
+        let (s, mut app, latent, _) = known_contacts(0).await;
+        let carol = Contact::new(&s, "carol");
+        app.know(&carol.pubky).await;
+        latent.slow_ms.lock().unwrap().insert(carol.pubky, 3_000);
+        carol.silent.slow_ms.store(slow_ms, Ordering::SeqCst);
+        not_hosted(&carol);
+        let senders = silent_senders(&s, &latent, PEERS_ASKED_AT_ONCE / 2);
+        write_all(&s, &mut app, &senders).await;
+        latent.silent.lock().unwrap().clear();
+        let mut answers = Vec::new();
+        for work in app.work_due() {
+            let ask = app.peer_step(&work, None).await.unwrap().unwrap();
+            answers.push(ask.ask().await);
+        }
+        assert_eq!(answers.len(), PEERS_ASKED_AT_ONCE / 2);
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        for whole in [false, true] {
+            if whole {
+                answers.clear();
+            }
+            assert_eq!(flush_in_time(&s, &mut app).await.queued, ids);
+            assert_eq!(s.reads_of(&carol.pubky), 1 + u64::from(whole));
+            assert_eq!(refusal_counted(&app, &ids[0]).await, whole);
+        }
+        assert_eq!(carol.silent.paths.lock().unwrap().len(), 1);
+    }
+}
+
+/// The Dispatch of a contact says that it doesn't host the contact, and so does the one a newer
+/// document names. A call that sends with the app held has two turns for that, one for each of the
+/// answers. The second doesn't count, and another turn for it comes with the next call.
+#[tokio::test]
+async fn test_turns_call_takes_two_for_a_document_in_doubt() {
+    for one_message in [true, false] {
+        let (s, mut app, _, _) = known_contacts(0).await;
+        let carol = Contact::new(&s, "carol");
+        app.know(&carol.pubky).await;
+        carol.next_doc(|body| body.generation += 1);
+        not_hosted(&carol);
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        for counted in [false, true] {
+            let turns = app.places.turns;
+            if one_message {
+                app.flush_message(&ids[0]).await.unwrap();
+            } else {
+                app.flush_outbox().await.unwrap();
+            }
+            assert_eq!(app.places.turns - turns, 2, "{one_message} {counted}");
+            assert_eq!(refusal_counted(&app, &ids[0]).await, counted);
+            s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
+        }
+    }
+}
+
+/// Older first messages to people without a document have all places for whole reads at first. A
+/// contact whose document is no longer fresh comes last, and is asked by that one, as its own read
+/// is cut short. Its Dispatch says that it doesn't host the contact: that counts in the same
+/// flush, as the read that confirms it has a whole place once the others are done.
+#[tokio::test]
+async fn test_turns_refusal_counts_though_the_first_read_was_cut_short() {
+    let (s, mut app, latent, contacts) = known_contacts(1).await;
+    let carol = &contacts[0];
+    not_hosted(carol);
+    carol.silent.slow_ms.store(1_000, Ordering::SeqCst);
+    let nobody = |n| identity(&format!("nobody {n}")).public();
+    let mut to: Vec<_> = (0..PEERS_ASKED_AT_ONCE / 2).map(nobody).collect();
+    let reads_ms = to.iter().map(|pubky| (*pubky, 2_500));
+    let reads_ms = reads_ms.chain([(carol.pubky, 3_000)]);
+    latent.slow_ms.lock().unwrap().extend(reads_ms);
+    to.push(carol.pubky);
+    let reads = s.reads_of(&carol.pubky);
+    let ids = queue_to(&s, &mut app, &to).await;
+    assert_eq!(flush_in_time(&s, &mut app).await.queued.len(), ids.len());
+    assert_eq!(s.reads_of(&carol.pubky), reads + 2);
+    assert!(refusal_counted(&app, ids.last().unwrap()).await);
 }
 
 /// Another driver has all places but one, for people whose Homeservers never answer, and one more

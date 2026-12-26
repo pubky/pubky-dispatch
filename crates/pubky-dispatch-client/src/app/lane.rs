@@ -13,6 +13,10 @@
 //! since: what it was for is asked anew ([`Called`]). What a try keeps from one turn to the
 //! next is in its [`Trying`], which goes along with the request.
 //!
+//! An answer that puts the copy held of the counterparty's `identity.json` in doubt gives back the
+//! place, and the lane goes on with a whole read of it once it has a place for that. This happens
+//! once until nothing is due there any more: another such answer meanwhile counts for nothing.
+//!
 //! The reply grant of a first message goes to the own Dispatch before the counterparty's
 //! servers are asked anything, so it waits for none of their answers, and the turns after it
 //! find it held. For everything else a turn asks the counterparty's servers first and the own
@@ -204,8 +208,9 @@ pub(super) struct Lane {
     /// nothing after it in the lane asks that Dispatch again, which would take as long for each
     /// message.
     pub(super) silent: Option<String>,
-    /// Its `identity.json` was read again after an answer that puts the copy held in doubt, or
-    /// its directory after one that isn't of that copy or wasn't kept: once a lane.
+    /// Its `identity.json` was read again after an answer that puts the copy held in doubt, once
+    /// while anything is due to it, or its directory after one that isn't of that copy or wasn't
+    /// kept, once a lane.
     pub(super) reread: bool,
 }
 
@@ -230,6 +235,11 @@ pub(super) struct Lanes {
 struct Due {
     /// The message whose try gave way: the next turn begins with it.
     first: Option<String>,
+    /// That try, if an answer put the copy held of its `identity.json` in doubt: the next turn
+    /// begins with a whole read of it, by which the try goes on.
+    rereads: Option<Trying>,
+    /// [`Lane::reread`], for the turns that follow such a read.
+    reread: bool,
     /// The messages a call sends by themselves, in the order of the calls, and whether each goes
     /// at once ([`Turn::at_once`]). They go before the others.
     now: Vec<(String, bool)>,
@@ -260,6 +270,8 @@ impl Due {
     fn new(came: u64) -> Self {
         Self {
             first: None,
+            rereads: None,
+            reread: false,
             now: Vec::new(),
             messages: BTreeSet::new(),
             identity: false,
@@ -373,11 +385,15 @@ impl Lanes {
 
     /// `lane` gives its place to others. It goes on with the message it was at, once its next
     /// turn comes.
-    fn gave_way(&mut self, lane: &Lane, last: Ended, limit_ms: Option<u64>) {
+    fn gave_way(&mut self, lane: Lane, last: Ended, limit_ms: Option<u64>) {
         let came = self.comes();
         if let Some(due) = self.due.get_mut(&lane.to) {
             due.first = lane.trying.as_ref().map(|trying| trying.msg_id.clone());
             due.goes_on = true;
+            due.rereads = lane.trying.filter(Trying::rereads);
+            if due.rereads.is_some() {
+                (due.read, due.is_long, due.reread) = (None, true, true);
+            }
             due.waits_again(last, came, limit_ms);
         }
     }
@@ -448,8 +464,8 @@ pub(super) enum Step {
     /// Its turn is over, and somebody waits for its place.
     GivesWay,
     /// It gives back a place that is of no use for what it asks next: the Dispatch has its part of
-    /// the places, or the request ends only by itself. It keeps its number in the line if nothing
-    /// was done in its turn.
+    /// the places, or the request ends only by itself, as a read of the `identity.json` that an
+    /// answer put in doubt. It keeps its number in the line if nothing was done in its turn.
     GivesBack,
     /// It ended, whatever became of the message.
     Over,
@@ -472,16 +488,17 @@ impl App {
         }
         let turn = due.turn(to, &self.state.meta.identity);
         due.is_long = false;
+        let (trying, reread) = (due.rereads.take(), due.reread);
         let mark = self.places.take(turn, self.now());
         let lane = Lane {
             to: *to,
             mark,
-            trying: None,
+            trying,
             failed: None,
             appended: None,
             corrected: None,
             silent: None,
-            reread: false,
+            reread,
         };
         self.lane_turn(Box::new(lane), LaneAnswer::Nothing).await
     }
@@ -521,7 +538,7 @@ impl App {
                 let gives_back = matches!(step, Step::GivesBack);
                 let last = self.places.ended(&lane.mark, self.now(), gives_back);
                 let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
-                self.lanes.gave_way(&lane, last, limit_ms);
+                self.lanes.gave_way(*lane, last, limit_ms);
             }
             Ok(Step::Again | Step::Over) => self.lanes.close(&lane.to),
             Err(error) => {
@@ -747,13 +764,6 @@ impl App {
             .into()),
             _ => Ok(None),
         }
-    }
-
-    /// Whether an answer that puts the copy held of the counterparty's `identity.json` in doubt has
-    /// `lane` read it again: once a lane, and not after a read that failed or was cut short, which
-    /// would be made anew in each next turn. The message waits for the next flush then.
-    pub(super) fn lane_may_reread(&self, lane: &Lane) -> bool {
-        !lane.reread && self.lanes.just_read(&lane.to, self.now()) != Some(true)
     }
 
     /// The read of the counterparty's `identity.json`, for `lane`. `None` if its turn has no time

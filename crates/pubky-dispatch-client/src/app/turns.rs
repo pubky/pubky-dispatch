@@ -416,6 +416,9 @@ pub(super) struct Places {
     /// The only kind of work the driver under way does, which holds the app: nobody else gets a
     /// place meanwhile ([`App::drive_held`]).
     pub(super) only: Option<WorkKind>,
+    /// How many turns there were.
+    #[cfg(test)]
+    pub(super) turns: usize,
 }
 
 impl Places {
@@ -429,6 +432,10 @@ impl Places {
     pub(super) fn take(&mut self, turn: Turn, now: u64) -> Arc<Mark> {
         self.taken
             .retain(|taken| taken.mark.strong_count() > 0 && taken.place.turn.work != turn.work);
+        #[cfg(test)]
+        {
+            self.turns += 1;
+        }
         let mark = Mark::new();
         self.taken.push(Taken {
             mark: Arc::downgrade(&mark),
