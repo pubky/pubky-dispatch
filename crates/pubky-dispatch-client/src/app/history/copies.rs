@@ -94,6 +94,21 @@ impl App {
         matches!(own, Ok(Some(own)) if own.key == place.key)
     }
 
+    /// The keys of the records of the history `place` that the app knows only as deleted: what a
+    /// device gets of one that was written and moved while it was away.
+    pub(super) async fn only_deleted(&self, place: &Place) -> Result<Vec<[u8; 32]>, AppError> {
+        let mut keys = Vec::new();
+        for name in self.collections_of(place) {
+            let mut records = self.records_listed_for_care(&name).await?;
+            records.retain(|(record, _)| {
+                record.content == RecordContent::Deleted
+                    && self.belongs_to(place, &record.collection, &record.policy)
+            });
+            keys.extend(records.into_iter().map(|(record, _)| record.key));
+        }
+        Ok(keys)
+    }
+
     /// The deleted records of the history `place` that `index` lists and the app keeps something
     /// of: a copy over the delete, or the delete alone. Not one that no file can account for: a
     /// divergent one, one with a write the app doesn't take, or a copy whose value it can't read.

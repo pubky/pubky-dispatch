@@ -512,25 +512,40 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
     if let Some(open) = cx.state().open_indexes.get(&place.key, &name) {
         return Ok(Standing::Whole(open));
     }
-    let row = index_row(cx, place)?;
-    let Some(root) = row.root.filter(|root| root.name == name) else {
+    let last = index_row(cx, place)?.root;
+    if last.is_none_or(|root| root.name != name) {
+        return Ok(Standing::Behind(name));
+    }
+    let Some(open) = last_index(cx, place)? else {
         return Ok(Standing::Behind(name));
     };
-    let root = root.read()?;
+    let indexes = &cx.state().open_indexes;
+    indexes.lock().insert(place.key, Arc::clone(&open));
+    Ok(Standing::Whole(open))
+}
+
+/// The newest index of `place` whose every page the device keeps, which may not be the current one.
+pub(super) fn last_index(
+    cx: &ReceiveContext<'_>,
+    place: &Place,
+) -> Result<Option<Arc<KeptIndex>>, AppError> {
+    let row = index_row(cx, place)?;
+    let Some(root) = row.root else {
+        return Ok(None);
+    };
+    let (name, root) = (root.name, root.read()?);
     let mut kept = pages(cx, place)?;
     let named: Option<Vec<IndexPage>> = root.pages().iter().map(|name| kept.remove(name)).collect();
     let Some(named) = named else {
-        return Ok(Standing::Behind(name));
+        return Ok(None);
     };
     let index = Index::new(root, named).map_err(|_| store_corrupt())?;
     let others: Vec<_> = kept
         .into_values()
         .flat_map(|page| page.files().to_vec())
         .collect();
-    let open = Arc::new(KeptIndex::open(name, &index, &others, row.lost_before));
-    let indexes = &cx.state().open_indexes;
-    indexes.lock().insert(place.key, Arc::clone(&open));
-    Ok(Standing::Whole(open))
+    let open = KeptIndex::open(name, &index, &others, row.lost_before);
+    Ok(Some(Arc::new(open)))
 }
 
 /// Where the app saw a write of the history record that it didn't take, later than what it holds of

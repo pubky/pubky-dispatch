@@ -18,7 +18,7 @@ use super::super::state::decode;
 use super::super::{App, AppError, ReceiveContext};
 use super::Place;
 use super::files::{Opened, Unusable};
-use super::index::{KeptIndex, Standing, covers, row_name, row_names, standing};
+use super::index::{KeptIndex, Standing, covers, last_index, row_name, row_names, standing};
 use super::run::{FilesFor, Reads, Work};
 
 /// `histr/<collection ID>/<key>/<file>`: what this history file has of the record at this key.
@@ -138,11 +138,16 @@ impl App {
     }
 
     /// How many records the device may lack in [`App::filed_records`]: those the index lists in a
-    /// file the device has nothing of, but for the ones whose keys are in `here`, which the caller
-    /// has, as from [`App::records_of`] and [`App::filed_records`]. A run of [`HistoryRun::moving`]
-    /// reads those files. The index doesn't say which collection a record is of, so those of the
-    /// others with the same history count too. It is one at least for a history whose current index
-    /// isn't on the device.
+    /// file the device has nothing of, but for the ones whose keys are in `here`, of which the
+    /// caller has a value, as from [`App::records_of`] and [`App::filed_records`]. A run of
+    /// [`HistoryRun::moving`] reads those files. The index doesn't say which collection a record is
+    /// of, so those of the others with the same history count too.
+    ///
+    /// Until the device has read the current index, the last one it had counts, with the records it
+    /// knows only as deleted: it keeps a copy of any other that moved since. After a provider loss
+    /// or an older restore it may not know of all of them. It is one at least where the device has
+    /// had no index, as a new one or after the first move, and where the app can't go by the
+    /// history record.
     ///
     /// [`HistoryRun::moving`]: super::HistoryRun::moving
     ///
@@ -158,14 +163,25 @@ impl App {
         let here: BTreeSet<_> = here.iter().map(key_prefix).collect();
         let mut left = 0_usize;
         for place in self.histories_of(collection).await? {
-            let view = self.history_view();
-            let missing = match standing(&view, &place)?.0 {
-                Standing::None | Standing::Left => 0,
-                Standing::Whole(index) => {
-                    let listed = index.listed_beside(&kept_files(&view, &place)?);
-                    listed.difference(&here).count()
+            let (standing, _) = standing(&self.history_view(), &place)?;
+            let mut deleted = Vec::new();
+            let last = match standing {
+                Standing::None | Standing::Left => continue,
+                Standing::Whole(index) => Some(index),
+                Standing::Behind(_) => {
+                    deleted = self.only_deleted(&place).await?;
+                    last_index(&self.history_view(), &place)?
                 }
-                _ => 1,
+                _ => None,
+            };
+            let missing = match last {
+                Some(index) => {
+                    let kept = kept_files(&self.history_view(), &place)?;
+                    let mut lacking = index.listed_beside(&kept);
+                    lacking.extend(deleted.iter().map(key_prefix));
+                    lacking.difference(&here).count()
+                }
+                None => 1,
             };
             left = left.saturating_add(missing);
         }

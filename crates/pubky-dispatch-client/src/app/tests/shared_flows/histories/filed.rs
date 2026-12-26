@@ -22,11 +22,12 @@ async fn filed_values(s: &Setup, app: &App, natural: &str) -> Vec<Vec<u8>> {
     copies.into_iter().map(|copy| copy.value).collect()
 }
 
-/// How many records a list of `app` lacks.
+/// How many records a list of `app` lacks, which shows those it has a value of.
 async fn left(app: &App) -> usize {
     let held = app.records_of(&items().name).await.unwrap();
     let filed = app.filed_records(&items().name).await.unwrap();
-    let held = held.into_iter().map(|record| record.key);
+    let held = held.into_iter().filter(|r| r.content.value().is_some());
+    let held = held.map(|record| record.key);
     let here = held.chain(filed.into_iter().map(|copy| copy.key));
     app.filed_left(&items().name, &here.collect())
         .await
@@ -77,17 +78,21 @@ async fn assert_all_shown(s: &Setup, app: &App) -> usize {
 }
 
 /// Every record is shown with its value after each step, whatever moved, by the app that moves and
-/// by one that reads of it. So a stop after any of them loses nothing.
+/// by one that reads of it. So a stop after any of them loses nothing. None is counted as lacking
+/// but by a device that hasn't read its first index, a root and a page.
 #[tokio::test]
 async fn test_history_shows_a_record_at_every_step_of_its_move() {
     let (s, mut phone) = Box::pin(with_finished_records()).await;
     let mut tablet = joined(&s, "tablet").await;
     tablet.list_collection(&items()).await.unwrap();
-    for app in [&mut phone, &mut tablet] {
+    for (app, first_index) in [(&mut phone, 0), (&mut tablet, 2)] {
         app.receive(None).await.unwrap();
         let mut run = HistoryRun::moving(finished_since(&s, app, 0).await);
+        let mut tasks = 0;
         while let Some(task) = app.next_history_task(&mut run).await.unwrap() {
             assert_all_shown(&s, app).await;
+            assert_eq!(left(app).await, usize::from(tasks < first_index), "{tasks}");
+            tasks += 1;
             let answer = task.run(s.w.homeserver.as_ref()).await;
             app.finish_history_task(&mut run, answer).await.unwrap();
             assert_all_shown(&s, app).await;
@@ -201,6 +206,38 @@ async fn test_history_counts_no_record_that_the_app_holds_as_lacking() {
         assert_eq!(live_at_dispatch(&s, &tablet, "a"), is_live);
         assert_eq!(left(&tablet).await, 1);
     }
+    fill(&s, &mut tablet).await;
+    assert_eq!(left(&tablet).await, 0);
+}
+
+/// A device that has had an index lacks nothing of a move it follows, before it reads the new
+/// index. Of a record that was written and moved while it was away it has only the delete, and that
+/// one it lacks. After a provider loss it can't tell until the indexes are joined.
+#[tokio::test]
+async fn test_history_counts_no_move_that_the_device_followed_as_lacking() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let mut tablet = joined(&s, "tablet").await;
+    let one = value(&["1"]);
+    let mut files = Vec::new();
+    for (natural, follows, lacks) in [("a", true, 1), ("b", true, 0), ("c", false, 1)] {
+        let put = phone.put_record(&s.target(natural), &one, vec![]).await;
+        put.unwrap();
+        if follows {
+            tablet.receive(None).await.unwrap();
+        }
+        let earlier = files.clone();
+        files.push(move_record_after(&s, &mut phone, natural, &["1"], earlier).await);
+        tablet.receive(None).await.unwrap();
+        let shown = shown(&s, &tablet, natural).await;
+        assert_eq!(shown.is_empty(), !follows, "{natural}");
+        assert_eq!(left(&tablet).await, lacks, "{natural}");
+        fill(&s, &mut tablet).await;
+        assert_eq!(left(&tablet).await, 0, "{natural}");
+    }
+    lose_service(&s, 1);
+    follow_the_loss(&mut tablet).await;
+    assert_eq!(left(&tablet).await, 1);
     fill(&s, &mut tablet).await;
     assert_eq!(left(&tablet).await, 0);
 }
