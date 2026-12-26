@@ -116,6 +116,26 @@ fn record_put() -> RecordPut {
     record_at_policy(Policy::new(SCOPE, &[SCOPE]))
 }
 
+fn permanent_record_put(generation: u64) -> RecordPut {
+    let mut put = record_put();
+    put.policy = put.policy.permanent(Some(generation));
+    put.key = record_key_from_blinded(
+        &put.collection,
+        &put.id_inputs.blinded_key,
+        &put.policy.hash().unwrap(),
+    );
+    put.value_sealed = SealedValue::seal(
+        &identity().scope_key(1, SCOPE),
+        &identity().public(),
+        1,
+        SCOPE,
+        &put.key,
+        b"{}",
+    )
+    .unwrap();
+    put
+}
+
 fn record_at_policy(policy: Policy) -> RecordPut {
     let id = identity();
     let naming = NamingKey::from_root(&id.dispatch_root());
@@ -1889,7 +1909,7 @@ fn test_activation_record_addresses_bind_inline_chain_and_divergent_writes() {
     record_mut(&mut parts).op = carried;
     refused(f.run_with(&parts), ErrorCode::Conflict, "invalid address");
 
-    let f = fixture();
+    let f = divergent_fixture();
     let valid = record_put();
     for (put, key, accepted) in [
         (valid.clone(), valid.key, true),
@@ -1909,6 +1929,636 @@ fn test_activation_record_addresses_bind_inline_chain_and_divergent_writes() {
             refused(f.run_with(&parts), ErrorCode::Conflict, "invalid address");
         }
     }
+}
+
+fn divergent_parts(f: &Fixture, write: &SignedOp) -> Vec<Part> {
+    let OpKind::RecordPut(put) = &write.body().kind else {
+        unreachable!()
+    };
+    f.with(|parts| {
+        parts.push(Part::Divergent(DivergentPart {
+            key: put.key,
+            index: 0,
+            upload: write.signed().clone(),
+        }));
+    })
+}
+
+fn divergent_fixture() -> Fixture {
+    second_generation(vec![ServiceKeyEntry {
+        generation: 1,
+        key: old_key().verifying_key().to_bytes(),
+    }])
+}
+
+fn unscoped_source_and_write() -> (Fixture, SignedOp) {
+    let put = record_put();
+    let write = op(OpKind::RecordPut(put.clone()), batch(11, 1));
+    (fixture_of(&app(), &app(), put), write)
+}
+
+fn divergent_scoped_source_and_write() -> (Fixture, SignedOp) {
+    let (source, write) = scoped_source_and_write();
+    (
+        generation_two(
+            source,
+            vec![ServiceKeyEntry {
+                generation: 1,
+                key: old_key().verifying_key().to_bytes(),
+            }],
+            |_| {},
+        ),
+        write,
+    )
+}
+
+#[test]
+fn test_activation_divergent_rejects_zeroed_signature() {
+    let f = divergent_fixture();
+    let mut forged = op(OpKind::RecordPut(record_put()), batch(13, 1))
+        .signed()
+        .clone();
+    forged.sig = b64(&[0; 64]);
+    let forged = SignedOp::peek(&forged).unwrap();
+    let parts = divergent_parts(&f, &forged);
+    refused(f.run_with(&parts), ErrorCode::BadSignature, "divergent");
+}
+
+#[test]
+fn test_activation_divergent_rejects_non_base64_signature() {
+    let f = divergent_fixture();
+    let mut forged = op(OpKind::RecordPut(record_put()), batch(13, 1))
+        .signed()
+        .clone();
+    forged.sig = "not-base64!".into();
+    let forged = SignedOp::peek(&forged).unwrap();
+    let parts = divergent_parts(&f, &forged);
+    refused(f.run_with(&parts), ErrorCode::BadSignature, "divergent");
+}
+
+#[test]
+fn test_activation_divergent_rejects_wrong_length_signature() {
+    let f = divergent_fixture();
+    let mut forged = op(OpKind::RecordPut(record_put()), batch(13, 1))
+        .signed()
+        .clone();
+    forged.sig = b64(&[0; 63]);
+    let forged = SignedOp::peek(&forged).unwrap();
+    let parts = divergent_parts(&f, &forged);
+    refused(f.run_with(&parts), ErrorCode::BadSignature, "divergent");
+}
+
+#[test]
+fn test_activation_divergent_rejects_impersonated_writer() {
+    let f = divergent_fixture();
+    let impersonated = op_by(&other_app(), OpKind::RecordPut(record_put()), batch(13, 1));
+    let parts = divergent_parts(&f, &impersonated);
+    refused(f.run_with(&parts), ErrorCode::BadSignature, "divergent");
+}
+
+#[test]
+fn test_activation_divergent_requires_record_scope() {
+    let f = divergent_fixture();
+    let unauthorized = op(
+        OpKind::RecordPut(record_at_policy(Policy::new(SCOPE, &["scope-b"]))),
+        batch(13, 1),
+    );
+    let parts = divergent_parts(&f, &unauthorized);
+    refused(
+        f.run_with(&parts),
+        ErrorCode::Conflict,
+        "required record scope",
+    );
+}
+
+#[test]
+fn test_activation_divergent_retains_valid_write() {
+    let f = divergent_fixture();
+    let put = record_put();
+    let key = put.key;
+    let valid = op(OpKind::RecordPut(put), batch(13, 1));
+    let upload = valid.signed().clone();
+    let parts = divergent_parts(&f, &valid);
+    let import = f.run_with(&parts).unwrap();
+    assert_eq!(import.divergent, [(key, vec![upload])]);
+}
+
+#[test]
+fn test_activation_divergent_requires_app_id() {
+    let f = divergent_fixture();
+    let without_writer = SignedOp::sign(
+        &identity(),
+        OpBody {
+            identity: identity().public(),
+            app_id: None,
+            generation: 1,
+            batch: batch(13, 1),
+            conditions: Vec::new(),
+            kind: OpKind::RecordPut(record_put()),
+        },
+    )
+    .unwrap();
+    let parts = divergent_parts(&f, &without_writer);
+    refused(f.run_with(&parts), ErrorCode::Conflict, "no app writer");
+}
+
+#[test]
+fn test_activation_divergent_requires_verified_writer_certificate() {
+    let f = divergent_fixture();
+    let other = other_app();
+    let foreign = SignedOp::sign(
+        &other,
+        OpBody {
+            identity: identity().public(),
+            app_id: Some(other.app_id_bytes()),
+            generation: 1,
+            batch: batch(13, 1),
+            conditions: Vec::new(),
+            kind: OpKind::RecordPut(record_put()),
+        },
+    )
+    .unwrap();
+    let parts = divergent_parts(&f, &foreign);
+    refused(
+        f.run_with(&parts),
+        ErrorCode::Conflict,
+        "no certificate in the writer's app part",
+    );
+}
+
+#[test]
+fn test_activation_divergent_retains_app_certificate_refusal() {
+    let f = divergent_fixture();
+    let valid = op(OpKind::RecordPut(record_put()), batch(13, 1));
+    let mut parts = divergent_parts(&f, &valid);
+    let mut body = AppRecordBody::new(&f.cert, Vec::new(), START);
+    body.cert.body = b64(b"not json");
+    let bytes = body.to_json().unwrap();
+    let sig = crate::signing::Signs::sign_fields(&app(), crate::labels::sig::APP_RECORD, &[&bytes]);
+    app_mut(&mut parts).record = Some(SignedDoc::from_parts(&bytes, &sig));
+    refused(f.run_with(&parts), ErrorCode::BadSignature, "app-cert");
+}
+
+#[test]
+fn test_activation_divergent_enforces_generation_and_permanent_policy() {
+    let f = divergent_fixture();
+    let run = |put| {
+        let write = op(OpKind::RecordPut(put), batch(13, 1));
+        let parts = divergent_parts(&f, &write);
+        f.run_with(&parts)
+    };
+
+    let mut body = op(OpKind::RecordPut(record_put()), batch(13, 1))
+        .body()
+        .clone();
+    body.generation = 2;
+    let equal = SignedOp::sign(&app(), body.clone()).unwrap();
+    let parts = divergent_parts(&f, &equal);
+    refused(f.run_with(&parts), ErrorCode::Conflict, "later generation");
+    body.generation = 3;
+    let later = SignedOp::sign(&app(), body).unwrap();
+    let parts = divergent_parts(&f, &later);
+    refused(f.run_with(&parts), ErrorCode::Conflict, "later generation");
+
+    refused(
+        run(permanent_record_put(2)),
+        ErrorCode::Conflict,
+        "permanent policy",
+    );
+    run(permanent_record_put(1)).unwrap();
+}
+
+#[test]
+fn test_activation_divergent_receipts_bind_and_agree_on_date() {
+    // The current write also carried as divergent: its authenticated receipt is a valid date.
+    let (mut f, current) = divergent_scoped_source_and_write();
+    let parts = divergent_parts(&f, &current);
+    f.uploads.proofs = vec![record_upload(&f)];
+    f.run_with(&parts).unwrap();
+
+    // The same receipt does not bind another signed operation. With the divergent writer's
+    // grant expired but the current record's own grant valid, only a missing date allows this.
+    let (mut f, current) = divergent_scoped_source_and_write();
+    let OpKind::RecordPut(put) = &current.body().kind else {
+        unreachable!()
+    };
+    let other = op(OpKind::RecordPut(put.clone()), batch(13, 1));
+    let mut parts = divergent_parts(&f, &other);
+    expire_divergent_grant(&mut parts);
+    record_mut(&mut parts).cert = Some(f.cert.signed().clone());
+    f.uploads.proofs = vec![record_upload(&f)];
+    f.run_with(&parts).unwrap();
+
+    // A bound receipt whose stub is not the imported chain's at its seq is no date either.
+    let (mut f, current) = divergent_scoped_source_and_write();
+    let original = TransitionProof::peek(&f.record_proof).unwrap();
+    let env = original.envelope();
+    let (stub, _) = ChainTip {
+        generation: 1,
+        seq: 3,
+        chain_hash: f.stubs[2].chain_hash,
+    }
+    .append(
+        4,
+        env.server_time - 1,
+        ItemType::Op,
+        env.item_hash,
+        Some(batch(11, 1)),
+    )
+    .unwrap();
+    let mut body = original.body().clone();
+    body.chain = stub;
+    let off_chain = TransitionProof::sign(&old_key(), &f.id, body).unwrap();
+    f.uploads.proofs = vec![UploadedProof {
+        app_id: app().app_id_bytes(),
+        proof: off_chain,
+    }];
+    let parts = divergent_parts(&f, &current);
+    refused(
+        f.run_with(&parts),
+        ErrorCode::Conflict,
+        "not on the imported chain",
+    );
+
+    // Behind a checkpoint the chain hashes are unavailable, but two bound receipts still
+    // cannot establish different write times.
+    let key2 = SigningKey::from_bytes(&[15; 32]);
+    let (source, current) = scoped_source_and_write();
+    let mut f = generation_two(
+        source,
+        vec![ServiceKeyEntry {
+            generation: 1,
+            key: old_key().verifying_key().to_bytes(),
+        }],
+        |_| {},
+    );
+    let original = TransitionProof::peek(&f.record_proof).unwrap();
+    let env = original.envelope();
+    let (stub, _) = ChainTip {
+        generation: 1,
+        seq: 4,
+        chain_hash: f.stubs[3].chain_hash,
+    }
+    .append(
+        5,
+        env.server_time + 1,
+        ItemType::Op,
+        env.item_hash,
+        Some(batch(11, 1)),
+    )
+    .unwrap();
+    let mut body = original.body().clone();
+    body.chain = stub;
+    body.version = Some(5);
+    body.state["version"] = json!(5);
+    body.state["revision"]["seq"] = json!(5);
+    let conflicting = TransitionProof::sign(&old_key(), &f.id, body).unwrap();
+    f.uploads.proofs = vec![
+        record_upload(&f),
+        UploadedProof {
+            app_id: app().app_id_bytes(),
+            proof: conflicting,
+        },
+    ];
+    let parts = divergent_parts(&f, &current);
+    refused(
+        f.run_signed(&key2, &parts),
+        ErrorCode::Conflict,
+        "not on the imported chain",
+    );
+}
+
+#[test]
+fn test_activation_divergent_checks_scoped_grant_expiry_and_renewal() {
+    let key2 = SigningKey::from_bytes(&[15; 32]);
+    let service_key = || ServiceKeyEntry {
+        generation: 1,
+        key: old_key().verifying_key().to_bytes(),
+    };
+    let (source, current) = scoped_source_and_write();
+    let mut f = generation_two(source, vec![service_key()], |_| {});
+    let mut parts = divergent_parts(&f, &current);
+    expire_divergent_grant(&mut parts);
+    record_mut(&mut parts).cert = Some(f.cert.signed().clone());
+    f.uploads.proofs = vec![record_upload(&f)];
+    refused(
+        f.run_signed(&key2, &parts),
+        ErrorCode::Conflict,
+        "not in force at the write",
+    );
+
+    let write_at = START + 2_000;
+    for (until, accepted) in [
+        (None, true),
+        (Some(write_at + 1), true),
+        (Some(write_at), false),
+    ] {
+        let cert = cert_of(&app());
+        let (source, current) = scoped_source_and_write();
+        let mut f = generation_two(source, vec![service_key()], |b| {
+            b.apps[0].cert = [9; 32];
+            b.renewed.push(crate::records::RenewedCert {
+                app_id: cert.app_id(),
+                cert: cert.hash(),
+                until,
+            });
+        });
+        f.uploads.proofs = vec![record_upload(&f)];
+        let parts = divergent_parts(&f, &current);
+        let result = f.run_signed(&key2, &parts);
+        if accepted {
+            result.unwrap();
+        } else {
+            refused(result, ErrorCode::Conflict, "not in force at the write");
+        }
+    }
+}
+
+#[test]
+fn test_activation_divergent_checks_removed_writer_cutoff() {
+    let key2 = SigningKey::from_bytes(&[15; 32]);
+    let write_at = START + 2_000;
+    for (distrust_from, accepted) in [
+        (write_at - 1, false),
+        (write_at, true),
+        (write_at + 1, true),
+    ] {
+        let (source, current) = scoped_source_and_write();
+        let mut f = generation_two(
+            source,
+            vec![ServiceKeyEntry {
+                generation: 1,
+                key: old_key().verifying_key().to_bytes(),
+            }],
+            |b| {
+                b.apps.clear();
+                b.removed.push(crate::records::RemovedApp {
+                    app_id: app().app_id_bytes(),
+                    distrust_from,
+                });
+            },
+        );
+        f.uploads.proofs = vec![record_upload(&f)];
+        let parts = divergent_parts(&f, &current);
+        let result = f.run_signed(&key2, &parts);
+        if accepted {
+            result.unwrap();
+        } else {
+            refused(result, ErrorCode::Conflict, "not in force at the write");
+        }
+    }
+}
+
+fn run_divergent_with_original_stub(expired: bool, base: RecordVersion) -> Result<Import, Refusal> {
+    let (old, current) = scoped_source_and_write_with_base(base);
+    let key = SigningKey::from_bytes(&[15; 32]);
+    let f = generation_two(
+        old.clone(),
+        vec![ServiceKeyEntry {
+            generation: 1,
+            key: old_key().verifying_key().to_bytes(),
+        }],
+        |_| {},
+    );
+    let mut parts = f.parts.clone();
+    let earlier: Vec<_> = old
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Part::Chain(c) if (4..=6).contains(&c.seq) => Some(part.clone()),
+            _ => None,
+        })
+        .collect();
+    parts.splice(1..1, earlier);
+    parts.extend(
+        old.parts
+            .iter()
+            .filter(|p| matches!(p, Part::Batch(_)))
+            .cloned(),
+    );
+    if expired {
+        expire_divergent_grant(&mut parts);
+        record_mut(&mut parts).cert = Some(f.cert.signed().clone());
+    }
+    let OpKind::RecordPut(put) = &current.body().kind else {
+        unreachable!()
+    };
+    parts.push(Part::Divergent(DivergentPart {
+        key: put.key,
+        index: 0,
+        upload: current.signed().clone(),
+    }));
+    let mut body = f.manifest.body().clone();
+    body.parts = parts.len() as u64;
+    body.checkpoint = Some(SignedHead::sign(
+        &key,
+        &f.id,
+        &ChainTip {
+            generation: 1,
+            seq: 3,
+            chain_hash: old.stubs[2].chain_hash,
+        },
+    ));
+    f.run_manifest(&Manifest::sign(&key, body).unwrap(), &parts)
+}
+
+#[test]
+fn test_activation_divergent_uses_original_chain_date() {
+    run_divergent_with_original_stub(false, RecordVersion::NONE).unwrap();
+    refused(
+        run_divergent_with_original_stub(true, RecordVersion::NONE),
+        ErrorCode::Conflict,
+        "not in force at the write",
+    );
+}
+
+#[test]
+fn test_activation_divergent_chain_evidence_is_above_signed_base() {
+    for base in [4, 5] {
+        refused(
+            run_divergent_with_original_stub(false, RecordVersion::new(1, base)),
+            ErrorCode::Conflict,
+            "above the signed base",
+        );
+    }
+    run_divergent_with_original_stub(false, RecordVersion::new(1, 3)).unwrap();
+    run_divergent_with_original_stub(false, RecordVersion::new(1, 1)).unwrap();
+}
+
+fn run_divergent_receipt_with_base(base: RecordVersion) -> Result<Import, Refusal> {
+    let (source, current) = scoped_source_and_write_with_base(base);
+    let mut f = generation_two(
+        source,
+        vec![ServiceKeyEntry {
+            generation: 1,
+            key: old_key().verifying_key().to_bytes(),
+        }],
+        |_| {},
+    );
+    f.uploads.proofs = vec![record_upload(&f)];
+    let parts = divergent_parts(&f, &current);
+    f.run_with(&parts)
+}
+
+#[test]
+fn test_activation_divergent_receipt_evidence_is_above_signed_base() {
+    for base in [4, 5] {
+        refused(
+            run_divergent_receipt_with_base(RecordVersion::new(1, base)),
+            ErrorCode::Conflict,
+            "above the signed base",
+        );
+    }
+    run_divergent_receipt_with_base(RecordVersion::new(1, 3)).unwrap();
+    run_divergent_receipt_with_base(RecordVersion::new(1, 1)).unwrap();
+}
+
+fn removed_divergent(source: Fixture, distrust_from: u64, until: Option<u64>) -> Fixture {
+    generation_two(
+        source,
+        vec![ServiceKeyEntry {
+            generation: 1,
+            key: old_key().verifying_key().to_bytes(),
+        }],
+        |b| {
+            b.apps.clear();
+            b.removed.push(crate::records::RemovedApp {
+                app_id: app().app_id_bytes(),
+                distrust_from,
+            });
+            if let Some(until) = until {
+                let cert = cert_of(&app());
+                b.renewed.push(crate::records::RenewedCert {
+                    app_id: cert.app_id(),
+                    cert: cert.hash(),
+                    until: Some(until),
+                });
+            }
+        },
+    )
+}
+
+#[test]
+fn test_activation_divergent_removed_requires_date_for_every_policy() {
+    let write_at = START + 2_000;
+    let (source, current) = unscoped_source_and_write();
+    let f = removed_divergent(source, write_at + 1, None);
+    let parts = divergent_parts(&f, &current);
+    refused(
+        f.run_with(&parts),
+        ErrorCode::Conflict,
+        "not in force at the write",
+    );
+
+    let (source, current) = scoped_source_and_write();
+    let f = removed_divergent(source, write_at + 1, None);
+    let parts = divergent_parts(&f, &current);
+    refused(
+        f.run_with(&parts),
+        ErrorCode::Conflict,
+        "not in force at the write",
+    );
+
+    for (distrust_from, accepted) in [(write_at - 1, false), (write_at, true)] {
+        let (source, current) = unscoped_source_and_write();
+        let mut f = removed_divergent(source, distrust_from, None);
+        f.uploads.proofs = vec![record_upload(&f)];
+        let parts = divergent_parts(&f, &current);
+        let result = f.run_with(&parts);
+        if accepted {
+            result.unwrap();
+        } else {
+            refused(result, ErrorCode::Conflict, "not in force at the write");
+        }
+    }
+}
+
+#[test]
+fn test_activation_divergent_removed_closed_renewal_covers_both_policy_kinds() {
+    let write_at = START + 2_000;
+    for (until, accepted) in [(write_at, false), (write_at + 1, true)] {
+        let (source, current) = unscoped_source_and_write();
+        let mut unscoped = removed_divergent(source, write_at + 1, Some(until));
+        unscoped.uploads.proofs = vec![record_upload(&unscoped)];
+        let parts = divergent_parts(&unscoped, &current);
+        let result = unscoped.run_with(&parts);
+        if accepted {
+            result.unwrap();
+        } else {
+            refused(result, ErrorCode::Conflict, "not in force at the write");
+        }
+
+        let (source, current) = scoped_source_and_write();
+        let mut scoped = removed_divergent(source, write_at + 1, Some(until));
+        scoped.uploads.proofs = vec![record_upload(&scoped)];
+        let parts = divergent_parts(&scoped, &current);
+        let result = scoped.run_with(&parts);
+        if accepted {
+            result.unwrap();
+        } else {
+            refused(result, ErrorCode::Conflict, "not in force at the write");
+        }
+    }
+}
+
+#[test]
+fn test_activation_divergent_checks_shape_and_upload_base() {
+    let f = divergent_fixture();
+    let run = |put| {
+        let write = op(OpKind::RecordPut(put), batch(13, 1));
+        let parts = divergent_parts(&f, &write);
+        f.run_with(&parts)
+    };
+
+    let mut wrong_scope = record_put();
+    wrong_scope.value_sealed.scope = "scope-b".into();
+    refused(
+        run(wrong_scope),
+        ErrorCode::Conflict,
+        "sealed value's scope",
+    );
+    refused(
+        run(record_at_policy(Policy::new(SCOPE, &["not a scope"]))),
+        ErrorCode::Conflict,
+        "write_scopes entry",
+    );
+    let mut bad_ciphertext = record_put();
+    bad_ciphertext.value_sealed.ct = vec![0; 17];
+    refused(
+        run(bad_ciphertext),
+        ErrorCode::Conflict,
+        "sealed value whose length",
+    );
+
+    let mut later_base = record_put();
+    later_base.expected_version = RecordVersion::new(2, 1);
+    refused(run(later_base), ErrorCode::Conflict, "upload version");
+    let mut overflow = record_put();
+    overflow.expected_version = RecordVersion::new(1, crate::json::MAX_INT);
+    refused(run(overflow), ErrorCode::Conflict, "upload version");
+    let mut past_wire_integer = record_put();
+    past_wire_integer.expected_version = RecordVersion::new(1, crate::json::MAX_INT + 1);
+    let mut body = op(OpKind::RecordPut(record_put()), batch(13, 1))
+        .body()
+        .clone();
+    body.kind = OpKind::RecordPut(past_wire_integer.clone());
+    let bytes = body.to_json().unwrap();
+    let sig = crate::signing::Signs::sign_fields(
+        &app(),
+        crate::labels::sig::OP,
+        &[&body.identity, &bytes],
+    );
+    let mut parts = f.parts.clone();
+    parts.push(Part::Divergent(DivergentPart {
+        key: past_wire_integer.key,
+        index: 0,
+        upload: SignedDoc::from_parts(&bytes, &sig),
+    }));
+    refused(f.run_with(&parts), ErrorCode::Conflict, "invalid address");
+
+    let mut successor = record_put();
+    successor.expected_version = RecordVersion::new(1, 1);
+    run(successor).unwrap();
 }
 
 #[test]
@@ -1997,6 +2647,46 @@ fn test_activation_records() {
         f.run_with(&parts),
         ErrorCode::Conflict,
         "isn't its key's current write",
+    );
+}
+
+#[test]
+fn test_activation_current_inline_and_full_chain_require_above_base() {
+    let run = |f: &Fixture, inline: bool| {
+        if inline {
+            let parts = f.with(|parts| {
+                let op = chain_mut(parts, 4).doc.clone();
+                record_mut(parts).op = op;
+            });
+            f.run_with(&parts)
+        } else {
+            f.run()
+        }
+    };
+    for inline in [false, true] {
+        for base in [4, 5] {
+            let (f, _) = scoped_source_and_write_with_base(RecordVersion::new(1, base));
+            refused(
+                run(&f, inline),
+                ErrorCode::Conflict,
+                "above the signed base",
+            );
+        }
+        let (f, _) = scoped_source_and_write_with_base(RecordVersion::new(1, 3));
+        run(&f, inline).unwrap();
+    }
+}
+
+#[test]
+fn test_activation_current_attached_proof_requires_above_base() {
+    let (f, _) = scoped_source_and_write_with_base(RecordVersion::new(1, 4));
+    let parts = f.with(|parts| {
+        expire_record_grant(parts);
+    });
+    refused(
+        f.run_with(&parts),
+        ErrorCode::Conflict,
+        "above the signed base",
     );
 }
 
@@ -2136,8 +2826,30 @@ fn test_activation_scoped_record_receipt_matches_the_imported_chain() {
 }
 
 fn scoped_source() -> Fixture {
-    let put = record_at_policy(Policy::new(SCOPE, &[SCOPE]).with_create_scope(SCOPE));
-    fixture_of(&app(), &app(), put)
+    scoped_source_and_write().0
+}
+
+fn scoped_source_and_write() -> (Fixture, SignedOp) {
+    scoped_source_and_write_with_base(RecordVersion::NONE)
+}
+
+fn scoped_source_and_write_with_base(base: RecordVersion) -> (Fixture, SignedOp) {
+    let mut put = record_at_policy(Policy::new(SCOPE, &[SCOPE]).with_create_scope(SCOPE));
+    put.expected_version = base;
+    let write = op(OpKind::RecordPut(put.clone()), batch(11, 1));
+    (fixture_of(&app(), &app(), put), write)
+}
+
+fn record_upload(f: &Fixture) -> UploadedProof {
+    UploadedProof {
+        app_id: app().app_id_bytes(),
+        proof: TransitionProof::verify(
+            &f.record_proof,
+            &old_key().verifying_key().to_bytes(),
+            &f.id,
+        )
+        .unwrap(),
+    }
 }
 
 fn lost_scoped_import(source: Fixture) -> Fixture {
@@ -2198,14 +2910,33 @@ fn test_rule_import_at_checkpoint_undated() {
     );
 }
 
-fn expire_record_grant(parts: &mut [Part]) {
+fn expire_record_grant(parts: &mut [Part]) -> AppCert {
     let mut grant = cert_of(&app()).body().clone();
     grant.expires_at = START + 2_000;
-    record_mut(parts).cert = Some(AppCert::issue(&identity(), grant).unwrap().signed().clone());
+    let grant = AppCert::issue(&identity(), grant).unwrap();
+    record_mut(parts).cert = Some(grant.signed().clone());
+    grant
+}
+
+fn expire_divergent_grant(parts: &mut [Part]) {
+    let grant = expire_record_grant(parts);
+    app_mut(parts).record = Some(
+        AppRecord::sign(&app(), AppRecordBody::new(&grant, Vec::new(), START))
+            .unwrap()
+            .signed()
+            .clone(),
+    );
 }
 
 fn import_with_original_stub(expired: bool) -> Result<Import, Refusal> {
-    let old = scoped_source();
+    import_with_original_stub_at_base(expired, RecordVersion::NONE)
+}
+
+fn import_with_original_stub_at_base(
+    expired: bool,
+    base: RecordVersion,
+) -> Result<Import, Refusal> {
+    let (old, _) = scoped_source_and_write_with_base(base);
     let f = lost_scoped_import(old.clone());
     let key = SigningKey::from_bytes(&[15; 32]);
     let mut parts = f.parts.clone();
@@ -2254,21 +2985,25 @@ fn test_rule_import_after_checkpoint_dated_only_by_original_stub() {
 }
 
 #[test]
+fn test_activation_current_retained_stub_requires_above_base() {
+    refused(
+        import_with_original_stub_at_base(true, RecordVersion::new(1, 4)),
+        ErrorCode::Conflict,
+        "above the signed base",
+    );
+    import_with_original_stub_at_base(false, RecordVersion::new(1, 3)).unwrap();
+}
+
+#[test]
 fn test_rule_import_behind_checkpoint_dated_only_by_uploaded_receipt() {
     let mut f = lost_scoped_import(scoped_source());
     let key = SigningKey::from_bytes(&[15; 32]);
-    let parts = f.with(|p| expire_record_grant(p));
+    let parts = f.with(|p| {
+        expire_record_grant(p);
+    });
     // The original write is seq 4, behind checkpoint 6. No part receipt or original stub.
     assert_eq!(f.run_signed(&key, &parts).unwrap().records.len(), 1);
-    f.uploads.proofs.push(UploadedProof {
-        app_id: app().app_id_bytes(),
-        proof: TransitionProof::verify(
-            &f.record_proof,
-            &old_key().verifying_key().to_bytes(),
-            &f.id,
-        )
-        .unwrap(),
-    });
+    f.uploads.proofs.push(record_upload(&f));
     assert_eq!(f.run_signed(&key, &f.parts).unwrap().records.len(), 1);
     refused(
         f.run_signed(&key, &parts),
@@ -2371,25 +3106,7 @@ fn test_import_removed_writer_checks_its_retained_certificate_at_the_write() {
 fn test_activation_records_permanent_rule() {
     // The fixture's record is created in generation 1: at a policy naming generation 1 it
     // imports; at one naming generation 2 its create breaks the rule (Dispatch wire 6.2, 10.5).
-    let at = |generation: u64| {
-        let mut put = record_put();
-        put.policy = put.policy.permanent(Some(generation));
-        put.key = record_key_from_blinded(
-            &put.collection,
-            &put.id_inputs.blinded_key,
-            &put.policy.hash().unwrap(),
-        );
-        put.value_sealed = SealedValue::seal(
-            &identity().scope_key(1, SCOPE),
-            &identity().public(),
-            1,
-            SCOPE,
-            &put.key,
-            b"{}",
-        )
-        .unwrap();
-        fixture_of(&app(), &app(), put)
-    };
+    let at = |generation: u64| fixture_of(&app(), &app(), permanent_record_put(generation));
     at(1).run().unwrap();
     refused(
         at(2).run(),
