@@ -1297,13 +1297,18 @@ impl DispatchClient {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .upgrade();
-                let sent = self.transport.send(request);
                 match calls {
-                    Some(calls) => match select(sent, pin!(calls.called())).await {
-                        Either::Left((answer, _)) => answer,
-                        Either::Right(_) => Err(TransportError::GaveWay),
-                    },
-                    None => sent.await,
+                    // Nothing is sent for a call that waits already.
+                    Some(calls) if calls.any() => Err(TransportError::GaveWay),
+                    // The request is looked at first: an answer that came isn't given up.
+                    Some(calls) => {
+                        let sent = self.transport.send(request);
+                        match select(sent, pin!(calls.called())).await {
+                            Either::Left((answer, _)) => answer,
+                            Either::Right(_) => Err(TransportError::GaveWay),
+                        }
+                    }
+                    None => self.transport.send(request).await,
                 }
             }
         }

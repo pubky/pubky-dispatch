@@ -953,11 +953,17 @@ impl App {
         // the caller can tell its own batch kept from an earlier one that couldn't be sent:
         // a commit answered `StoreError::Unknown` may have kept it too.
         let result = match self.commit(tx).await {
+            // The batch is saved, which is all that a call that waits already needs of it.
+            Ok(()) if gives_way.as_ref().is_some_and(|calls| calls.any()) => {
+                Err(crate::error::TransportError::GaveWay.into())
+            }
             Ok(()) => {
                 if let Some(calls) = &gives_way {
                     self.client.give_way_to(std::sync::Arc::downgrade(calls));
                 }
-                self.run_pending(&id, &pending, &signed, false).await
+                let told = self.run_pending(&id, &pending, &signed, false).await;
+                self.client.give_way_to(std::sync::Weak::new());
+                told
             }
             Err(error) => Err(error),
         };

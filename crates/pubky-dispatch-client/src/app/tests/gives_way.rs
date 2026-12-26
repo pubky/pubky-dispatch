@@ -290,6 +290,81 @@ async fn test_reads_before_the_first_send_give_way_and_leave_it_unsent() {
     }
 }
 
+/// The app's own Dispatch, with whose answer to a request of a chosen kind a call comes.
+struct Calling {
+    inner: Arc<dyn Transport>,
+    path: &'static str,
+    calls: WaitingCalls,
+    waiting: Mutex<Option<WaitingCall>>,
+}
+
+impl Transport for Calling {
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(async move {
+            let calls = request.path_and_query.contains(self.path);
+            let answer = self.inner.send(request).await;
+            if calls {
+                *self.waiting.lock().unwrap() = Some(self.calls.add());
+            }
+            answer
+        })
+    }
+
+    fn send_before<'a>(
+        &'a self,
+        request: Request,
+        first: &'a FirstSend,
+    ) -> BoxFuture<'a, Result<Response, TransportError>> {
+        self.inner.send_before(request, first)
+    }
+}
+
+/// Nothing is sent for a call that waits already: not when it came before the batch was saved,
+/// which is then one never sent, nor when it came with the answer to an earlier request of the
+/// batch, which is taken. With the batch's own answer it ends nothing.
+#[tokio::test]
+async fn test_call_that_waits_already_keeps_the_next_request_from_being_sent() {
+    for comes_with in ["", "limit=0", "/ops"] {
+        let s = Setup::new(false);
+        let mut app = s.join("wallet").await;
+        // So that the batch reads a service time first.
+        s.w.clock
+            .advance_ms(crate::app::provider::RECENT_SERVICE_TIME_MS + 1);
+        let before = written(&s).len();
+        let (note, batch) = user_write(&s, &mut app, "n1").await;
+        let calls = WaitingCalls::default();
+        let calling = Arc::new(Calling {
+            inner: s.w.dispatch.transport(),
+            path: comes_with,
+            calls: calls.clone(),
+            waiting: Mutex::default(),
+        });
+        s.router
+            .add(ORIGIN, Arc::clone(&calling) as Arc<dyn Transport>);
+        let waits = comes_with.is_empty().then(|| calls.add());
+        let from = s.router.log().len();
+        let told = app.submit_batch(batch.gives_way_to(&calls)).await;
+        let sent = s.router.log().split_off(from);
+        let posted = sent.iter().any(|request| request.contains("/ops"));
+        if comes_with == "/ops" {
+            assert!(told.is_ok(), "{told:?}");
+            assert!(posted);
+        } else {
+            assert!(gave_way(&told), "{comes_with}: {told:?}");
+            assert_eq!(sent.is_empty(), comes_with.is_empty(), "{sent:?}");
+            assert!(!posted, "{sent:?}");
+            let kept = app.kept_in_order().await.unwrap();
+            if comes_with.is_empty() {
+                assert!(kept[0].1.kept_ms.is_none());
+            }
+        }
+        drop(waits);
+        send_all(&mut app).await;
+        assert_eq!(written(&s).len(), before + 1, "{comes_with}");
+        assert_eq!(s.peer.received(), [note], "{comes_with}");
+    }
+}
+
 /// A try the app ended itself tells nothing of the service, and no request after it gives way:
 /// the next one runs to its answer while a call waits, also when the first call was dropped in
 /// the middle of its try.

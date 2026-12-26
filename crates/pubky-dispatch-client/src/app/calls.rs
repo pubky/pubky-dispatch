@@ -47,8 +47,7 @@ struct Waiting {
 impl WaitingCalls {
     /// Count a call that waits from now on, until what this returns is dropped.
     pub fn add(&self) -> WaitingCall {
-        // Only the number counts: nothing else in memory is read by it.
-        self.0.calls.fetch_add(1, Ordering::Relaxed);
+        self.0.calls.fetch_add(1, Ordering::Release);
         self.0.waker.wake();
         WaitingCall(Arc::clone(&self.0))
     }
@@ -57,7 +56,7 @@ impl WaitingCalls {
     /// another, asks between two of them, as the read does between two items.
     #[must_use]
     pub fn any(&self) -> bool {
-        self.0.calls.load(Ordering::Relaxed) > 0
+        self.0.calls.load(Ordering::Acquire) > 0
     }
 
     /// Ends once a call waits. Only one of these waits at a time: that of the app's one call.
@@ -82,7 +81,7 @@ pub struct WaitingCall(Arc<Waiting>);
 
 impl Drop for WaitingCall {
     fn drop(&mut self) {
-        self.0.calls.fetch_sub(1, Ordering::Relaxed);
+        self.0.calls.fetch_sub(1, Ordering::Release);
     }
 }
 
