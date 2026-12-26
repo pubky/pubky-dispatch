@@ -330,6 +330,32 @@ async fn test_limited_message_of_the_user_is_tried_once() {
     assert_eq!(contact.dispatch.received()[1..], ids);
 }
 
+/// A message that its protocol held back in a step and that is put first again goes as it was
+/// sent: one of the user's is tried meanwhile, another waits.
+#[tokio::test]
+async fn test_limited_message_put_first_again_goes_as_it_was_sent() {
+    for at_once in [false, true] {
+        let (s, mut app, _, contact) = limited_contact(1).await;
+        send_apart(&s, &mut app, contact.pubky, 2).await;
+        drive(&mut app).await;
+        assert_eq!(refused(&contact), 1);
+        let id = queue_to(&s, &mut app, &[contact.pubky]).await.remove(0);
+        if at_once {
+            app.flush_message_at_once(&id).await.unwrap();
+        } else {
+            app.flush_message_apart(&id).await.unwrap();
+        }
+        let work = app.work_due().remove(0);
+        s.protocol.holds_back.store(true, Ordering::SeqCst);
+        assert!(app.peer_step(&work, None).await.unwrap().is_none());
+        s.protocol.holds_back.store(false, Ordering::SeqCst);
+        app.flush_message_first(&id).await.unwrap();
+        drive(&mut app).await;
+        assert_eq!(refused(&contact), 1 + usize::from(at_once));
+        assert_eq!(tries(&app, &[id]).await, [u64::from(at_once)]);
+    }
+}
+
 /// The wait is for the Dispatch that asked for it: a contact that moved gets its messages at the
 /// new one at once, until that one asks for a wait too.
 #[tokio::test]
