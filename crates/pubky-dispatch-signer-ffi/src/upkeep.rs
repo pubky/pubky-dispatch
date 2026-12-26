@@ -215,70 +215,19 @@ mod tests {
     mod scripted {
         use super::*;
         use crate::test_host::MemoryHost;
-        use crate::{
-            AppStandingView, FixtureService, HomeserverFailure, HostHomeserver, HostVault,
-            RefusalKind, SignerStatus, VaultAddOutcome, VaultFailure, protocol,
-        };
-        use std::collections::BTreeMap;
-        use std::sync::{Arc, Mutex as StdMutex};
+        use crate::test_host::scripted::{AcceptingVault, Home};
+        use crate::{AppStandingView, FixtureService, RefusalKind, SignerStatus, protocol};
 
-        const SEED: [u8; 32] = [
-            0xa2, 0xd4, 0xf5, 0x03, 0x88, 0xab, 0xcd, 0xad, 0x48, 0x49, 0x9c, 0xb7, 0x79, 0x87,
-            0xf5, 0xdc, 0xea, 0x0b, 0xa0, 0xb5, 0x62, 0x12, 0x48, 0xfc, 0xa2, 0x59, 0xac, 0x2f,
-            0x80, 0x47, 0x87, 0x52,
-        ];
         const ORIGIN: &str = "https://dispatch.example";
-
-        struct Vault;
-
-        impl HostVault for Vault {
-            fn load(&self) -> Result<Option<Vec<u8>>, VaultFailure> {
-                Ok(Some(SEED.to_vec()))
-            }
-            fn add(&self, _secret: Vec<u8>) -> Result<VaultAddOutcome, VaultFailure> {
-                Ok(VaultAddOutcome::Stored)
-            }
-            fn delete(&self, _expected: Vec<u8>) -> Result<(), VaultFailure> {
-                Ok(())
-            }
-        }
-
-        #[derive(Clone, Default)]
-        struct Home {
-            files: Arc<StdMutex<BTreeMap<String, Vec<u8>>>>,
-        }
-
-        #[async_trait::async_trait]
-        impl HostHomeserver for Home {
-            async fn get(
-                &self,
-                path: String,
-                limit: u64,
-            ) -> Result<Option<Vec<u8>>, HomeserverFailure> {
-                let files = self.files.lock().unwrap();
-                let bytes = files.get(&path);
-                if bytes.is_some_and(|bytes| bytes.len() as u64 > limit) {
-                    return Err(HomeserverFailure::TooLarge { limit });
-                }
-                Ok(bytes.cloned())
-            }
-            async fn put(&self, path: String, bytes: Vec<u8>) -> Result<(), HomeserverFailure> {
-                self.files.lock().unwrap().insert(path, bytes);
-                Ok(())
-            }
-            async fn delete(&self, path: String) -> Result<(), HomeserverFailure> {
-                self.files.lock().unwrap().remove(&path);
-                Ok(())
-            }
-        }
 
         #[tokio::test]
         async fn test_upkeep_revoke_purge_depart_full_bundles_and_run_due() {
             protocol::sample().unwrap();
-            let service = FixtureService::new(SEED.to_vec(), Box::new(Home::default())).unwrap();
+            let service =
+                FixtureService::new(AcceptingVault::SEED.to_vec(), Box::<Home>::default()).unwrap();
             let signer = service
                 .create_signer_with_joined_apps(
-                    Box::new(Vault),
+                    Box::new(AcceptingVault),
                     MemoryHost::default().boxed(),
                     ORIGIN.into(),
                     3,
