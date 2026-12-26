@@ -2378,7 +2378,8 @@ impl App {
             })
             .collect();
         // The marks, which the backup's check leaves out of where they don't fit.
-        (backup.seen_marks, backup.seen_marks_incomplete) = seen_marks::carry(reader).await?;
+        (backup.seen_marks, backup.seen_marks_incomplete) =
+            seen_marks::carry(reader, &BTreeSet::new()).await?;
         Ok(())
     }
 
@@ -2524,15 +2525,20 @@ impl App {
                 ));
             }
             // One layer per protocol, each over its own local state, read in this call.
+            let mut left_out = BTreeSet::new();
             for registered in self.protocols.iter() {
                 let mut local = self.protocol_scan(&registered.name, b"").await?;
                 let marks = backup.seen_marks.iter();
                 let marks: Vec<_> = marks.map(|held| (held.key(), held.mark())).collect();
                 let blind = |input: &[u8]| self.blind(input);
-                let out = registered
-                    .protocol
-                    .leave_out_of_backup(&mut local, &marks, &blind);
+                let out = registered.protocol.leave_out_of_backup(
+                    &state.cert,
+                    &mut local,
+                    &marks,
+                    &blind,
+                );
                 backup.seen_marks.retain(|held| !out.contains(&held.key()));
+                left_out.extend(out);
                 let data = registered.protocol.backup_layer(local).map_err(|why| {
                     AppError::InvalidData(format!(
                         "the backup layer of `{}`: {why}",
@@ -2549,6 +2555,14 @@ impl App {
                         .cloned()
                         .collect(),
                 });
+            }
+            // The marks the protocols left out made room for others that didn't fit beside them
+            // (Dispatch spec 12.4). No protocol is asked about these: one too many does no harm.
+            if backup.seen_marks_incomplete && !left_out.is_empty() {
+                // Only one selection is held at a time.
+                backup.seen_marks.clear();
+                (backup.seen_marks, backup.seen_marks_incomplete) =
+                    seen_marks::carry(&reader, &left_out).await?;
             }
             backup.beyond_cursor = Some(BeyondCursor {
                 protocols: self.protocols.names(),

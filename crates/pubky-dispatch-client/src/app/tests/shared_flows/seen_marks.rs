@@ -53,13 +53,16 @@ fn edited(
 
 /// Marks of `bytes` each, at `keys`, put in `app`'s store as a read would.
 async fn put_marks(app: &mut App, keys: &[[u8; 32]], bytes: usize) {
+    put_each(app, keys, &vec![b'm'; bytes]).await;
+}
+
+/// `mark` at each of `keys`, put in `app`'s store as a read would.
+async fn put_each(app: &mut App, keys: &[[u8; 32]], mark: &[u8]) {
     for chunk in keys.chunks(64) {
         let mut tx = app.tx().unwrap();
         for key in chunk {
-            let mark = SeenMark {
-                mark: vec![b'm'; bytes],
-            };
-            tx.put(&seen_key(key), &mark).unwrap();
+            let mark = mark.to_vec();
+            tx.put(&seen_key(key), &SeenMark { mark }).unwrap();
         }
         app.commit(tx).await.unwrap();
     }
@@ -426,9 +429,10 @@ async fn test_seen_marks_backup_holds_only_what_can_fit() {
         put_marks(&mut reader, chunk, 1_000 + i * 10).await;
     }
     // Every mark here takes at least 1,000 bytes as written, so 11,000 holds at most ten.
-    let (carried, incomplete) = crate::app::seen_marks::carry_within(&reader.reader(), 11_000)
-        .await
-        .unwrap();
+    let (carried, incomplete) =
+        crate::app::seen_marks::carry_within(&reader.reader(), 11_000, &BTreeSet::new())
+            .await
+            .unwrap();
     assert!(incomplete);
     // The reader's own small mark of `a` fits besides the ten.
     let others: Vec<[u8; 32]> = carried
@@ -459,9 +463,10 @@ async fn test_seen_marks_backup_selects_across_scan_pages() {
     assert!(before >= 2 * 512, "the small marks start past two pages");
     put_marks(&mut reader, &large, 10_000).await;
     put_marks(&mut reader, &small, 10).await;
-    let (carried, incomplete) = crate::app::seen_marks::carry_within(&reader.reader(), 15_000)
-        .await
-        .unwrap();
+    let (carried, incomplete) =
+        crate::app::seen_marks::carry_within(&reader.reader(), 15_000, &BTreeSet::new())
+            .await
+            .unwrap();
     assert!(incomplete);
     let kept: std::collections::BTreeSet<[u8; 32]> = carried
         .iter()
@@ -537,7 +542,7 @@ async fn test_seen_marks_restore_out_of_space_with_marks_goes_ahead_without_them
 }
 
 /// A protocol with a collection of its own and nothing else. It leaves its rows and marks that
-/// hold [`Other::UNNEEDED`] out of a backup.
+/// start with [`Other::UNNEEDED`] out of a backup.
 struct Other;
 
 impl Other {
@@ -551,12 +556,15 @@ impl Protocol for Other {
 
     fn leave_out_of_backup(
         &self,
+        _: &AppCert,
         state: &mut Vec<crate::store::KeyValue>,
         marks: &[([u8; 32], &[u8])],
         _: &dyn Fn(&[u8]) -> [u8; 32],
     ) -> BTreeSet<[u8; 32]> {
-        state.retain(|(_, value)| value != Self::UNNEEDED);
-        let unneeded = marks.iter().filter(|(_, mark)| *mark == Self::UNNEEDED);
+        state.retain(|(_, value)| !value.starts_with(Self::UNNEEDED));
+        let unneeded = marks
+            .iter()
+            .filter(|(_, mark)| mark.starts_with(Self::UNNEEDED));
         unneeded.map(|(key, _)| *key).collect()
     }
 
@@ -711,4 +719,61 @@ async fn test_seen_marks_left_out_by_a_protocol_dont_hide_one_that_cant_be_read(
         .await
         .unwrap();
     assert_eq!(incomplete(&restored.take_events()), ["sample", "other"]);
+}
+
+#[tokio::test]
+async fn test_seen_marks_a_protocol_leaves_out_make_room_for_others() {
+    // The largest marks go first, so beside as many unneeded ones as fit, each a byte smaller,
+    // not one needed mark of the full size does.
+    let most = usize::try_from(crate::store::MAX_BATCH_BYTES).unwrap() / FULL;
+    let fit = u16::try_from(most - 1).unwrap();
+    for (needed, all_fit) in [(1, true), (fit + 5, false)] {
+        let s = Setup::new();
+        let (_, reader, _, _) = seen(&s, &["a"]).await;
+        let mut app = with_unneeded(&s, reader, [5; 32], [6; 32]).await;
+        let (needed, unneeded) = (keys(1, needed), keys(2, fit));
+        let mut mark = Other::UNNEEDED.to_vec();
+        mark.resize(FULL - 1, b'm');
+        put_marks(&mut app, &needed, FULL).await;
+        put_each(&mut app, &unneeded, &mark).await;
+        let carried = |backup: &AppBackup| -> BTreeSet<[u8; 32]> {
+            backup.seen_marks.iter().map(|mark| mark.key()).collect()
+        };
+        let plain = app.backup().await.unwrap();
+        assert!(plain.seen_marks_incomplete);
+        assert!(needed.iter().all(|key| !carried(&plain).contains(key)));
+
+        let backup = app.backup_layered().await.unwrap();
+        assert_eq!(backup.seen_marks_incomplete, !all_fit);
+        let held = carried(&backup);
+        assert!(unneeded.iter().all(|key| !held.contains(key)));
+        let full = needed.iter().filter(|key| held.contains(*key)).count();
+        if all_fit {
+            assert_eq!(full, needed.len());
+        } else {
+            // The rest of the restore's commit takes the room of one at most.
+            assert!(
+                full < needed.len() && full + 1 >= usize::from(fit),
+                "{full}"
+            );
+        }
+
+        // Restored from its own store, the app holds the same marks as from the backup.
+        let me = app.app_id();
+        drop(app);
+        let mut restored = Box::pin(App::restore_from_store(
+            s.env(),
+            both(&s),
+            World::config(),
+            me,
+        ))
+        .await
+        .unwrap();
+        let told = incomplete(&restored.take_events());
+        assert_eq!(told.is_empty(), all_fit);
+        for key in needed.iter().chain(&unneeded).chain(&[[5; 32], [6; 32]]) {
+            let kept = restored.record_seen(key).await.unwrap().is_some();
+            assert_eq!(kept, held.contains(key));
+        }
+    }
 }

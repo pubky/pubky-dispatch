@@ -1625,18 +1625,22 @@ pub trait Protocol: Send + Sync {
     ///
     /// `marks` are those of every protocol's records, as a mark is kept without its collection:
     /// a protocol goes by what it reads in one, and names no record whose mark it didn't write.
-    /// `blind` is [`super::App::blind`].
+    /// Where not all marks fit, the backup carries others in the room of those left out, which
+    /// no protocol was asked about.
+    /// `cert` is the app's certificate, the one the backup carries. `blind` is
+    /// [`super::App::blind`].
     ///
     /// **Security:** after a restore the app checks a record without a mark as new, so it takes
     /// a write that goes back on what the backed-up app had seen of that record. A protocol
     /// leaves out only the marks of records on which nothing it does depends.
     fn leave_out_of_backup(
         &self,
+        cert: &AppCert,
         state: &mut Vec<KeyValue>,
         marks: &[([u8; 32], &[u8])],
         blind: &dyn Fn(&[u8]) -> [u8; 32],
     ) -> BTreeSet<[u8; 32]> {
-        let _ = (state, marks, blind);
+        let _ = (cert, state, marks, blind);
         BTreeSet::new()
     }
 

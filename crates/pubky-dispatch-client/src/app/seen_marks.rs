@@ -106,11 +106,15 @@ impl Ord for Candidate {
     }
 }
 
-/// The marks `reader` holds that a backup can carry, from the same read as the rest of the
-/// backup, and whether its marks are incomplete (Dispatch spec 12.4).
-pub(crate) async fn carry(reader: &Reader) -> Result<(Vec<CarriedMark>, bool), AppError> {
+/// The marks `reader` holds that a backup can carry, but those of the records `skip`, from the
+/// same read as the rest of the backup, and whether its marks are incomplete (Dispatch spec
+/// 12.4).
+pub(crate) async fn carry(
+    reader: &Reader,
+    skip: &BTreeSet<[u8; 32]>,
+) -> Result<(Vec<CarriedMark>, bool), AppError> {
     let room = most_room(&reader.ns);
-    carry_within(reader, room).await
+    carry_within(reader, room, skip).await
 }
 
 /// [`carry`] keeping at most `room` bytes of marks as a commit writes them. The store is read
@@ -119,10 +123,12 @@ pub(crate) async fn carry(reader: &Reader) -> Result<(Vec<CarriedMark>, bool), A
 /// first among equals, as [`write`] leaves them out. So what is held is bounded by `room` plus
 /// one mark and one scan page, whatever the store holds. A mark whose key or value doesn't
 /// read is left out, and so are the rest when the store reports the marks' scan corrupt: the
-/// marks are then incomplete, and nothing else of the backup depends on them.
+/// marks are then incomplete, and nothing else of the backup depends on them. One of `skip`
+/// that reads takes no room and leaves nothing incomplete.
 pub(crate) async fn carry_within(
     reader: &Reader,
     room: u64,
+    skip: &BTreeSet<[u8; 32]>,
 ) -> Result<(Vec<CarriedMark>, bool), AppError> {
     let ns = reader.ns.clone();
     let overhead = mark_overhead()?;
@@ -135,6 +141,7 @@ pub(crate) async fn carry_within(
                 .ok()
                 .and_then(|rest| unb64_array::<32>(rest).ok());
             match (key, decode::<SeenMark>(&bytes)) {
+                (Some(key), Ok(_)) if skip.contains(&key) => {}
                 (Some(key), Ok(mark)) if mark.mark.len() <= MAX_SEEN_MARK_BYTES => {
                     let size = written_len(&ns, overhead, &mark.mark);
                     total = total.saturating_add(size);
