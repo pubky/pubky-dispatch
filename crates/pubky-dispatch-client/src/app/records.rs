@@ -2252,7 +2252,7 @@ impl App {
         tx.delete(&seen_key(&key))
     }
 
-    /// As [`App::let_copy_go`], for a record of which the app has nothing but its mark, if that.
+    /// As [`App::let_all_go`], for a record of which the app has nothing but its mark, if that.
     pub(super) fn let_seen_go(
         &self,
         key: [u8; 32],
@@ -2320,15 +2320,26 @@ impl App {
         tx.local(&super::protocols::qualify(&owner.name, local))
     }
 
-    /// Let what the app keeps of a deleted record go, once a history file accounts for it: from now
-    /// on the app is as one that joined after the record moved, and has what the file holds
+    /// Let what the app keeps of these deleted records go, once a history file accounts for each:
+    /// from now on the app is as one that joined after they moved, and has what the file holds
     /// (Dispatch spec 10.4). Nothing else may, since the protocol is told so
-    /// ([`super::Protocol::record_let_go`]).
-    pub(super) async fn let_copy_go(&mut self, copy: &SharedRecord) -> Result<(), AppError> {
+    /// ([`super::Protocol::record_let_go`]). It all goes in one commit, with what the protocol
+    /// writes for each.
+    pub(super) async fn let_all_go(&mut self, copies: &[SharedRecord]) -> Result<(), AppError> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.tx()?;
+        for copy in copies {
+            self.let_copy_go(copy, &mut tx).await?;
+        }
+        self.commit(tx).await
+    }
+
+    async fn let_copy_go(&self, copy: &SharedRecord, tx: &mut Tx) -> Result<(), AppError> {
         let key = copy.key;
         let collection = Collection::new(&copy.collection, copy.policy.clone());
         let held = self.held_record(&key).await?;
-        let mut tx = self.tx()?;
         // The protocol hears of the end of a lifetime as at any other delete: of a collection that
         // has them, by the delete that ended it, if the service proved one.
         let deleted = held.as_ref().and_then(HeldRecord::proved_delete);
@@ -2336,24 +2347,21 @@ impl App {
         let has_lifetimes =
             owner.is_some_and(|owner| owner.protocol.mark_ends_at_delete(&copy.collection));
         match deleted.filter(|_| has_lifetimes) {
-            Some(version) => self.end_record_lifetime(key, &collection, version, &mut tx)?,
+            Some(version) => self.end_record_lifetime(key, &collection, version, tx)?,
             None => tx.delete(&seen_key(&key))?,
         }
-        self.tell_let_go(key, &collection, &mut tx)?;
-        self.set_care(&key, &copy.collection, false, &mut tx)
-            .await?;
+        self.tell_let_go(key, &collection, tx)?;
+        self.set_care(&key, &copy.collection, false, tx).await?;
         // Without its row, only this says that a listing before showed a record that is gone.
         if let Some(gone) = held.and_then(|held| held.gone_at()) {
             let id = collection.id(&self.identity(), &self.state.naming);
             let absent = inventory::Member::Absent;
-            self.observe_member(&id, &key, gone, absent, &mut tx)
-                .await?;
+            self.observe_member(&id, &key, gone, absent, tx).await?;
         }
         let index = collection_prefix(&self.collection_id(&copy.collection));
         tx.delete(&format!("{index}{}", b64(&key)))?;
         tx.delete(&record_key_of(&key))?;
-        tx.delete_prefix(&flag_prefix(&key))?;
-        self.commit(tx).await
+        tx.delete_prefix(&flag_prefix(&key))
     }
 
     // ---------------------------------------------------------------------------------

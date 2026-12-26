@@ -9,20 +9,22 @@ use super::moving::{
     found_in_files, held, live_at_dispatch, move_all, paths, put_value, with_finished_records,
 };
 use super::*;
+#[cfg(feature = "tokio")]
+use crate::app::tests::undecided::Asked;
 
 /// One more than fit a history file, whose records take three batches to delete.
-const SMALL: [&str; 17] = [
+pub(super) const SMALL: [&str; 17] = [
     "s00", "s01", "s02", "s03", "s04", "s05", "s06", "s07", "s08", "s09", "s10", "s11", "s12",
     "s13", "s14", "s15", "s16",
 ];
 
 /// A value of which sixteen fill a history file.
-fn small(id: &str) -> Vec<u8> {
+pub(super) fn small(id: &str) -> Vec<u8> {
     value(&[id, &"x".repeat(16_000)])
 }
 
 /// `app` writes [`SMALL`], and their time comes.
-async fn put_small(s: &Setup, app: &mut App) {
+pub(super) async fn put_small(s: &Setup, app: &mut App) {
     for natural in SMALL {
         put_value(s, app, natural, &small(natural)).await;
     }
@@ -30,13 +32,13 @@ async fn put_small(s: &Setup, app: &mut App) {
     app.receive(None).await.unwrap();
 }
 
-async fn small_run(s: &Setup, app: &App) -> HistoryRun {
+pub(super) async fn small_run(s: &Setup, app: &App) -> HistoryRun {
     HistoryRun::moving(finished_of(s, app, &SMALL, 0).await)
 }
 
 /// The app moves what it can of [`SMALL`]: a first run ends what an earlier one left, the second
 /// finds what is still to move.
-async fn move_small(s: &Setup, app: &mut App) {
+pub(super) async fn move_small(s: &Setup, app: &mut App) {
     for _ in 0..2 {
         let mut run = small_run(s, app).await;
         finish(s, app, &mut run).await;
@@ -108,7 +110,7 @@ async fn run_until(
 }
 
 /// Nothing that `app` holds is in doubt, and no note is left.
-async fn assert_settled(app: &App, what: &str) {
+pub(super) async fn assert_settled(app: &App, what: &str) {
     assert_eq!(app.alarm(), None, "{what}");
     assert!(app.flagged_writes().await.unwrap().is_empty(), "{what}");
     let notes = app.reader().scan_raw("histn/").await.unwrap();
@@ -134,27 +136,32 @@ async fn assert_all_files_listed(s: &Setup, app: &App) {
     );
 }
 
+/// An app whose calls can be dropped at a read of `store`.
+#[cfg(feature = "tokio")]
+pub(super) async fn joined_on(s: &Setup, name: &str, store: &Arc<Asked>) -> App {
+    let request = s.approve(&app_keys(name), &ALL_PERMISSIONS);
+    let env = s.env_on(store.clone());
+    let app = App::join(env, s.protocol.clone(), World::config(), request);
+    let mut app = app.await.unwrap();
+    app.env.store = StoreHandle::blocking(store.clone());
+    app
+}
+
 /// A copy goes only once the device keeps what its file has, so that it shows without the
 /// Homeserver. Where the call that takes a written index is dropped before that, the index is
 /// written once more, and the file isn't.
 #[cfg(feature = "tokio")]
 #[tokio::test]
 async fn test_history_copy_stays_until_the_device_keeps_its_file() {
-    use crate::app::tests::undecided::Asked;
-
     let s = with_history();
     let store = Arc::new(Asked::default());
-    let request = s.approve(&app_keys("phone"), &ALL_PERMISSIONS);
-    let env = s.env_on(store.clone());
-    let phone = App::join(env, s.protocol.clone(), World::config(), request);
-    let mut phone = phone.await.unwrap();
+    let mut phone = joined_on(&s, "phone", &store).await;
     for natural in RECORDS {
         put_value(&s, &mut phone, natural, &big(natural)).await;
     }
     s.w.clock.advance_ms(MOVE_AFTER);
     phone.receive(None).await.unwrap();
 
-    phone.env.store = StoreHandle::blocking(store.clone());
     let history = b64(&phone.record_key(&history()).unwrap());
     let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
     let mut file = None;
@@ -173,7 +180,7 @@ async fn test_history_copy_stays_until_the_device_keeps_its_file() {
             [path] if file.is_none() => {
                 let name = path.rsplit('/').next().unwrap();
                 store
-                    .drop_at(format!("histf/{history}/{name}"), taken)
+                    .drop_at(format!("histf/{history}/{name}"), 0, taken)
                     .await;
                 file = Some(path.clone());
             }
@@ -425,8 +432,8 @@ async fn test_history_refused_app_deletes_what_a_listed_file_has() {
         let there = paths_of_all(&s);
         let mut run = small_run(&s, &phone).await;
         let tasks = finish_at(&refuses, &mut phone, &mut run).await;
-        // The root, its page and the file, or the file alone.
-        assert_eq!(tasks, if writes { 3 } else { 1 });
+        // The root, its page and the file, then the pause after each batch, or the file alone.
+        assert_eq!(tasks, if writes { 5 } else { 1 });
         let mut run = small_run(&s, &phone).await;
         let tasks = finish_at(&refuses, &mut phone, &mut run).await;
         assert_eq!(tasks, usize::from(!writes));

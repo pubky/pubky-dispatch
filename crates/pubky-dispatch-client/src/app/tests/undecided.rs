@@ -284,18 +284,20 @@ pub(super) struct Asked {
 }
 
 impl Asked {
-    /// Run `call`, of an app whose store runs its calls beside it, until it reads `key`, and drop
-    /// it there.
+    /// Run `call`, of an app whose store runs its calls beside it, until it reads `key` after so
+    /// many reads of it `before`, and drop it there.
     #[cfg(feature = "tokio")]
     pub(super) async fn drop_at<T: std::fmt::Debug>(
         &self,
         key: String,
+        before: usize,
         call: impl Future<Output = T>,
     ) {
         let (reached, waiting) = tokio::sync::oneshot::channel();
         let (resume, paused) = tokio::sync::oneshot::channel();
         *self.gate.lock().unwrap() = Some(ReadGate {
             key,
+            before,
             reached,
             resume: paused,
         });
@@ -330,12 +332,7 @@ impl Asked {
 impl StateStore for Asked {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         #[cfg(feature = "tokio")]
-        if let Some(gate) = self
-            .gate
-            .lock()
-            .unwrap()
-            .take_if(|gate| key == gate.key.as_bytes())
-        {
+        if let Some(gate) = self.gate.lock().unwrap().take_if(|gate| gate.is_at(key)) {
             gate.reached.send(()).unwrap();
             let _ = gate.resume.blocking_recv();
         }
@@ -424,8 +421,20 @@ async fn test_undecided_read_that_brings_nothing_leaves_held_entries_alone() {
 #[cfg(feature = "tokio")]
 struct ReadGate {
     key: String,
+    /// How many reads of the key come first.
+    before: usize,
     reached: tokio::sync::oneshot::Sender<()>,
     resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "tokio")]
+impl ReadGate {
+    fn is_at(&mut self, key: &[u8]) -> bool {
+        let is_key = key == self.key.as_bytes();
+        let is_there = is_key && self.before == 0;
+        self.before -= usize::from(is_key && !is_there);
+        is_there
+    }
 }
 
 #[cfg(feature = "tokio")]
@@ -455,7 +464,7 @@ async fn drop_page(write_record: bool) {
     let second = s.note(me);
     app.env.store = StoreHandle::blocking(store.clone());
     let sender = key::ident_doc(&bob);
-    store.drop_at(sender, app.receive(None)).await;
+    store.drop_at(sender, 0, app.receive(None)).await;
     assert_eq!(app.cursor().seq, first);
     let note = format!("notes/{}", message.msg_id);
     assert_eq!(

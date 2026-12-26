@@ -788,7 +788,7 @@ impl App {
             }
             Err(error) => self.after_conflict(place, error, &mut at.moving).await?,
         };
-        Ok(Some(step))
+        Ok(Some(step.after_a_batch()))
     }
 
     /// This app deleted these records, each with its value in a file the index lists. The device
@@ -800,16 +800,14 @@ impl App {
         moving: &mut Moving,
     ) -> Result<(), AppError> {
         moving.drop_due(|record| keys.contains(&record.key));
+        let mut copies = Vec::with_capacity(keys.len());
         for key in keys {
             let held = self.shared_record(key).await?;
-            if let Some(held) = held
-                && held.content == RecordContent::Deleted
-                && is_trusted(&held)
-            {
-                self.let_copy_go(&held).await?;
-            }
+            copies.extend(
+                held.filter(|held| held.content == RecordContent::Deleted && is_trusted(held)),
+            );
         }
-        Ok(())
+        self.let_all_go(&copies).await
     }
 
     /// A batch that deletes up to `most` of the due records whose keys are in `keys`, and those
@@ -999,7 +997,7 @@ impl App {
         let entry = self
             .record_op(&place.target, Some(&value.to_json()?), Vec::new())
             .await?;
-        match self.submit_batch(batch.entry(entry)).await {
+        let step = match self.submit_batch(batch.entry(entry)).await {
             Ok(_) => {
                 let NewIndex { pages, root, .. } = *new;
                 let pages = pages.into_iter().map(|(stored, page)| (stored.name, page));
@@ -1007,16 +1005,17 @@ impl App {
                 self.keep_root(place, name, &root.1).await?;
                 at.moving.note_filed(written);
                 self.moved_away(&deleted, &mut at.moving).await?;
-                self.changed_since(place, &held).await
+                self.changed_since(place, &held).await?
             }
             Err(error) => {
                 self.rest_without_room(place, at.asked.as_ref(), &error);
                 let step = self.after_conflict(place, error, &mut at.moving).await?;
                 written.index = Some(new);
                 at.moving.written = Some(written);
-                Ok(step)
+                step
             }
-        }
+        };
+        Ok(step.after_a_batch())
     }
 
     /// Go on from what an earlier write noted: first the roots and pages in the note go that the

@@ -244,8 +244,9 @@ async fn test_history_missing_file_too_large_for_the_homeserver_holds_no_other_u
     }
     drop(run);
     assert_eq!(files(&s).len(), 1);
-    // The root and the page that the move replaced go, then the listing and the two files.
-    assert_eq!(tasks, 4);
+    // The pause after the deletes. The root and the page that the move replaced go, then the
+    // listing and the two files.
+    assert_eq!(tasks, 5);
     let homeserver = Lists::new(&s, |_, names| names);
     let more = move_more(&s, &mut phone, &homeserver, &MORE[1]).await;
     assert_eq!(more, (1, 1));

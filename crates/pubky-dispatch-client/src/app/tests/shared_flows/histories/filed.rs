@@ -310,7 +310,7 @@ async fn test_history_shows_what_moved_after_a_failed_save() {
 
 /// Whether `app` says that it has everything the files hold of each of these records, dated
 /// `dated_ms`.
-async fn in_full(s: &Setup, app: &App, natural: &[&str], dated_ms: u64) -> Vec<bool> {
+pub(super) async fn in_full(s: &Setup, app: &App, natural: &[&str], dated_ms: u64) -> Vec<bool> {
     let mut asked: Vec<_> = natural.iter().map(|n| wanted(s, app, n)).collect();
     for one in &mut asked {
         one.dated_ms = dated_ms;

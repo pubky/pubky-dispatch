@@ -99,6 +99,8 @@ pub(crate) struct ItemsProtocol {
     previous_must_be_empty: std::sync::atomic::AtomicBool,
     previous_read_count: std::sync::atomic::AtomicUsize,
     large_receipt: std::sync::atomic::AtomicBool,
+    /// The keys of the records it was told to let go of, in order.
+    told_let_go: Mutex<Vec<[u8; 32]>>,
 }
 
 pub(crate) fn items() -> Collection {
@@ -391,6 +393,7 @@ impl Protocol for ItemsProtocol {
         record: &crate::app::RecordMarkContext<'_>,
         cx: &crate::app::ReceiveContext<'_>,
     ) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
+        self.told_let_go.lock().unwrap().push(record.key);
         let key = kept_beside(&record.key);
         let Some(mut value) = cx.local_get(&key).unwrap() else {
             return Ok(Vec::new());

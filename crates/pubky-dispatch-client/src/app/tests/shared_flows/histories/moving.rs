@@ -696,7 +696,16 @@ async fn test_history_moves_on_after_a_stop_at_any_step() {
 /// ran, and nobody took its answer, or the batch went through and its answer was lost.
 #[tokio::test]
 async fn test_history_moves_on_after_an_answer_was_lost() {
-    for (tasks, batch) in [(1, false), (2, false), (2, true), (3, false), (3, true)] {
+    // The list, the first file, the pause after its records' deletes, and the second file.
+    let stops = [
+        (1, false),
+        (2, false),
+        (2, true),
+        (3, false),
+        (4, false),
+        (4, true),
+    ];
+    for (tasks, batch) in stops {
         let (s, mut phone) = Box::pin(with_finished_records()).await;
         let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
         for taken in 0..tasks {

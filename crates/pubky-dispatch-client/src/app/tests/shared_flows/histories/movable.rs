@@ -165,7 +165,8 @@ async fn test_history_movable_has_the_rest_of_a_listed_file() {
     assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 2);
     assert_eq!(movable(&s, &phone).await, RECORDS[..2]);
     let mut run = HistoryRun::moving(finished_of(&s, &phone, &RECORDS, 0).await);
-    assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 1);
+    // It reads the file again, and pauses after the deletes.
+    assert_eq!(finish_at(&refuses, &mut phone, &mut run).await, 2);
     assert!(movable(&s, &phone).await.is_empty());
 }
 

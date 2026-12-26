@@ -1542,8 +1542,10 @@ pub trait Protocol: Send + Sync {
     ///
     /// It is also called for a record of which the client holds nothing, once the device keeps
     /// what the file has: a restored backup can have brought back what the protocol keeps beside a
-    /// record that moved since. All such records of a file are told in one commit, so return only
-    /// what lets go.
+    /// record that moved since.
+    ///
+    /// All records that go together, such as those of a history file, are told in one commit, so
+    /// return only what lets go.
     ///
     /// Nothing else calls it: where a file is missing or lacks something, the copy stays, and an
     /// erasure or a restore tells nothing of a file. It can be called for the same record again, as

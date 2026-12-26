@@ -12,7 +12,7 @@ use super::super::{
     App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, WriteBase,
 };
 use super::Place;
-use super::files::{Opened, READS_AT_ONCE, Unusable};
+use super::files::{Opened, Unusable};
 use super::index::{KeptIndex, Standing, covers, standing};
 use super::run::{FilesFor, Reads, Step, Work};
 
@@ -56,28 +56,29 @@ impl Compared {
 }
 
 impl App {
-    /// Read the history files of the deleted records the app keeps something of, by `index`, which
-    /// the history record names as far as `known`.
+    /// Read the history files of a deleted record the app keeps something of, by `index`, which the
+    /// history record names as far as `known`. That is one file, unless the record moved more than
+    /// once, so that no call has the copies of many files to let go.
     pub(super) async fn compare_copies(
         &self,
         place: &Place,
         index: &KeptIndex,
         known: Option<FeedPosition>,
     ) -> Result<Step, AppError> {
-        let compared = &self.state.compared_copies.kept;
-        let mut files = BTreeSet::new();
-        for record in self.kept_deleted(place, index, known).await? {
-            let mut listed = index.listed_in(&record.key);
-            let copy = (record.key, record.version);
-            listed.retain(|file| !compared.has(&self.state, place, file, copy));
-            files.extend(listed);
-        }
-        let files: Vec<_> = files.into_iter().take(READS_AT_ONCE).collect();
-        Ok(if files.is_empty() {
-            Step::Done
-        } else {
-            Step::Task(Work::Read(Reads::Files(FilesFor::Listed), files))
+        let kept = self.kept_deleted(place, index, known).await?;
+        let mut files = kept.iter().map(|copy| self.uncompared(place, index, copy));
+        Ok(match files.find(|files| !files.is_empty()) {
+            Some(files) => Step::Task(Work::Read(Reads::Files(FilesFor::Listed), files)),
+            None => Step::Done,
         })
+    }
+
+    /// The files `index` lists the record of `copy` in that it is still to be compared with.
+    fn uncompared(&self, place: &Place, index: &KeptIndex, copy: &SharedRecord) -> Vec<[u8; 32]> {
+        let compared = &self.state.compared_copies.kept;
+        let mut files = index.listed_in(&copy.key);
+        files.retain(|file| !compared.has(&self.state, place, file, (copy.key, copy.version)));
+        files
     }
 
     /// The names of the registered collections that can have records of the history `place`, each
@@ -146,7 +147,8 @@ impl App {
 
     /// Let what the app keeps of each deleted record go that one of these files, read under
     /// `certificate`, accounts for: its value there goes back on nothing the app has seen of the
-    /// record.
+    /// record. One that is listed in another file too waits until that is read with them, since the
+    /// device is to have each. All that go do so in one commit.
     pub(super) async fn let_copies_go(
         &mut self,
         place: &Place,
@@ -157,7 +159,12 @@ impl App {
         let (Standing::Whole(index), known) = standing(&self.history_view(), place)? else {
             return Ok(());
         };
+        let mut accounted = Vec::new();
         for record in self.kept_deleted(place, &index, known).await? {
+            let left = self.uncompared(place, &index, &record);
+            if left.iter().any(|name| !files.contains_key(name)) {
+                continue;
+            }
             for name in index.listed_in(&record.key) {
                 let unread = match files.get(&name) {
                     // It wasn't read this time.
@@ -169,7 +176,7 @@ impl App {
                             && filed.collection == record.collection
                             && self.accounts_for(&record, filed.value()).await?
                         {
-                            self.let_copy_go(&record).await?;
+                            accounted.push(record);
                             break;
                         }
                         None
@@ -179,7 +186,7 @@ impl App {
                 compared.note(name, &record, unread);
             }
         }
-        Ok(())
+        self.let_all_go(&accounted).await
     }
 
     /// Whether `value`, of a history file, goes back on nothing the app has seen of `copy`: by the
