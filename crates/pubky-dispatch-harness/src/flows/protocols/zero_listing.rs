@@ -116,24 +116,14 @@ async fn prepare_listing(world: &World) -> Result<Box<ListingSetup>, Box<dyn std
     .await?;
     assert!(wallet.listing_owed().await?);
     Box::pin(wallet.keep_peer(&bob.public())).await?;
-    let (phone_tasks, phone_chat) = both();
-    let phone = Box::pin(joined_with_both(
+    let phone = Box::pin(joined_tasks_and_chat(
         world,
         &alice,
         &mut alice_signer,
         "phone",
-        set_of(&phone_tasks, &phone_chat)?,
     ))
     .await?;
-    let (shop_tasks, shop_chat) = both();
-    let shop = Box::pin(joined_with_both(
-        world,
-        &bob,
-        &mut bob_signer,
-        "shop",
-        set_of(&shop_tasks, &shop_chat)?,
-    ))
-    .await?;
+    let shop = Box::pin(joined_tasks_and_chat(world, &bob, &mut bob_signer, "shop")).await?;
     Ok(Box::new(ListingSetup {
         waiting: WaitingListing {
             wallet,

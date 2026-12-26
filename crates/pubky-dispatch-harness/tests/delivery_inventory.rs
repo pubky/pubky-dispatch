@@ -2,8 +2,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use pubky_dispatch_client::app::{
-    App, AppConfig, AppEvent, Delivery, DeliveryOrigin, DeliveryView, LocalWrite, MissedEntries,
-    OpBatch, OutgoingMessage, Protocol, ReceivedMessage, RecordTarget, ResendNeeded, StoreFailure,
+    App, AppBackup, AppConfig, AppEvent, Delivery, DeliveryOrigin, DeliveryView, LocalWrite,
+    MissedEntries, OpBatch, OutgoingMessage, Protocol, ReceivedMessage, RecordTarget, ResendNeeded,
+    StoreFailure,
 };
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{TestIdentity, TestProtocol};
@@ -92,6 +93,28 @@ async fn join(world: &World, who: &TestIdentity, name: &str, protocol: Arc<dyn P
     app
 }
 
+fn note(to: &TestIdentity, text: &str) -> OutgoingMessage {
+    OutgoingMessage::new(
+        to.public(),
+        NOTE_KIND,
+        json!({"text": text}).as_object().unwrap().clone(),
+    )
+}
+
+async fn restore_and_read(world: &World, protocol: Arc<dyn Protocol>, backup: &AppBackup) -> App {
+    let mut restored = Box::pin(App::restore(
+        world.app_env(Arc::new(MemoryStore::new())),
+        protocol,
+        AppConfig::default(),
+        backup,
+    ))
+    .await
+    .unwrap();
+    restored.refresh_identity().await.unwrap();
+    Box::pin(restored.receive_and_look_up(None)).await.unwrap();
+    restored
+}
+
 async fn flow(world: &World) -> Vec<(DeliveryOrigin, bool)> {
     let alice = world.identity("alice").unwrap();
     let bob = world.identity("bob").unwrap();
@@ -103,15 +126,8 @@ async fn flow(world: &World) -> Vec<(DeliveryOrigin, bool)> {
     let mut wallet = Box::pin(join(world, &alice, "wallet", protocol.clone())).await;
     let mut recipient = Box::pin(join(world, &bob, "recipient", protocol.clone())).await;
     Box::pin(recipient.invite(&alice.public())).await.unwrap();
-    let note = |text: &str| {
-        OutgoingMessage::new(
-            bob.public(),
-            NOTE_KIND,
-            json!({"text": text}).as_object().unwrap().clone(),
-        )
-    };
-    let original = wallet.sign_message(note("owed")).unwrap();
-    let reconstructed = wallet.sign_message(note("stored")).unwrap();
+    let original = wallet.sign_message(note(&bob, "owed")).unwrap();
+    let reconstructed = wallet.sign_message(note(&bob, "stored")).unwrap();
     wallet.queue_signed(original.clone()).await.unwrap();
     wallet
         .queue_stored(reconstructed.plaintext())
@@ -135,16 +151,7 @@ async fn flow(world: &World) -> Vec<(DeliveryOrigin, bool)> {
     ));
     let backup = wallet.backup().await.unwrap();
     drop(wallet);
-    let mut restored = Box::pin(App::restore(
-        world.app_env(Arc::new(MemoryStore::new())),
-        protocol.clone(),
-        AppConfig::default(),
-        &backup,
-    ))
-    .await
-    .unwrap();
-    restored.refresh_identity().await.unwrap();
-    Box::pin(restored.receive_and_look_up(None)).await.unwrap();
+    let mut restored = restore_and_read(world, protocol.clone(), &backup).await;
     let restored_list = restored.queued_messages("notes").await.unwrap();
     assert_eq!(restored_list.len(), 2);
     let own = restored_list
@@ -239,15 +246,8 @@ async fn restore_consumer(world: &World) -> (Vec<u64>, Vec<bool>, bool) {
     let mut wallet = Box::pin(join(world, &alice, "wallet", notes_protocol_with_records())).await;
     let received = notes_protocol();
     let mut recipient = Box::pin(join(world, &bob, "recipient", received.clone())).await;
-    let note = |text: &str| {
-        OutgoingMessage::new(
-            bob.public(),
-            NOTE_KIND,
-            json!({"text": text}).as_object().unwrap().clone(),
-        )
-    };
-    let wanted = wallet.queue(note("wanted")).await.unwrap();
-    let cancelled = wallet.queue(note("cancelled")).await.unwrap();
+    let wanted = wallet.queue(note(&bob, "wanted")).await.unwrap();
+    let cancelled = wallet.queue(note(&bob, "cancelled")).await.unwrap();
     // Bob doesn't admit alice yet: both stay queued.
     Box::pin(wallet.flush_outbox()).await.unwrap();
     let backup = wallet.backup().await.unwrap();
@@ -339,6 +339,19 @@ async fn test_delivery_inventory_restore_consumer_withdraws_a_cancelled_note_on_
     }
 }
 
+async fn assert_no_reply(sender: &mut App, stage: &str) {
+    assert!(
+        sender
+            .allow_list()
+            .await
+            .unwrap()
+            .peers
+            .iter()
+            .all(|peer| peer.reply.is_none()),
+        "{stage}"
+    );
+}
+
 async fn message_reply_grant(world: &World) {
     let alice = world.identity("alice").unwrap();
     let bob = world.identity("bob").unwrap();
@@ -349,65 +362,24 @@ async fn message_reply_grant(world: &World) {
     });
     let mut sender = Box::pin(join(world, &alice, "sender", protocol.clone())).await;
     let mut recipient = Box::pin(join(world, &bob, "recipient", notes_protocol())).await;
-    let note = |text: &str| {
-        OutgoingMessage::new(
-            bob.public(),
-            NOTE_KIND,
-            json!({"text": text}).as_object().unwrap().clone(),
-        )
-    };
-    let (direct, delivery) = Box::pin(sender.send(note(""))).await.unwrap();
+    let (direct, delivery) = Box::pin(sender.send(note(&bob, ""))).await.unwrap();
     assert!(matches!(delivery, Delivery::Queued { .. }));
-    assert!(
-        sender
-            .allow_list()
-            .await
-            .unwrap()
-            .peers
-            .iter()
-            .all(|peer| peer.reply.is_none())
-    );
+    assert_no_reply(&mut sender, "direct message queued").await;
     recipient.invite(&alice.public()).await.unwrap();
     assert!(matches!(
         Box::pin(sender.flush_message(&direct)).await.unwrap(),
         Some(Delivery::Accepted { .. })
     ));
-    assert!(
-        sender
-            .allow_list()
-            .await
-            .unwrap()
-            .peers
-            .iter()
-            .all(|peer| peer.reply.is_none())
-    );
+    assert_no_reply(&mut sender, "direct message delivered").await;
 
     let before = sender.backup().await.unwrap();
     drop(sender);
     // Queue one outstanding entry under a protocol that admits every first message.
-    let mut previous = Box::pin(App::restore(
-        world.app_env(Arc::new(MemoryStore::new())),
-        notes_protocol(),
-        AppConfig::default(),
-        &before,
-    ))
-    .await
-    .unwrap();
-    previous.refresh_identity().await.unwrap();
-    Box::pin(previous.receive_and_look_up(None)).await.unwrap();
-    let carried = previous.queue(note("")).await.unwrap();
+    let mut previous = restore_and_read(world, notes_protocol(), &before).await;
+    let carried = previous.queue(note(&bob, "")).await.unwrap();
     let backup = previous.backup().await.unwrap();
     drop(previous);
-    let mut sender = Box::pin(App::restore(
-        world.app_env(Arc::new(MemoryStore::new())),
-        protocol.clone(),
-        AppConfig::default(),
-        &backup,
-    ))
-    .await
-    .unwrap();
-    sender.refresh_identity().await.unwrap();
-    Box::pin(sender.receive_and_look_up(None)).await.unwrap();
+    let mut sender = restore_and_read(world, protocol.clone(), &backup).await;
     // The protocol, after its read, still wants the message the restore holds.
     sender
         .release_restore_hold(
@@ -421,19 +393,11 @@ async fn message_reply_grant(world: &World) {
         Box::pin(sender.flush_message(&carried)).await.unwrap(),
         Some(Delivery::Accepted { .. })
     ));
-    assert!(
-        sender
-            .allow_list()
-            .await
-            .unwrap()
-            .peers
-            .iter()
-            .all(|peer| peer.reply.is_none())
-    );
+    assert_no_reply(&mut sender, "restored message delivered").await;
 
-    let from_record = sender.sign_message(note("")).unwrap();
+    let from_record = sender.sign_message(note(&bob, "")).unwrap();
     sender.queue_stored(from_record.plaintext()).await.unwrap();
-    let batched = sender.sign_message(note("")).unwrap();
+    let batched = sender.sign_message(note(&bob, "")).unwrap();
     sender
         .submit_batch(
             OpBatch::new()
@@ -446,16 +410,7 @@ async fn message_reply_grant(world: &World) {
         .unwrap();
     let backup = sender.backup().await.unwrap();
     drop(sender);
-    let mut sender = Box::pin(App::restore(
-        world.app_env(Arc::new(MemoryStore::new())),
-        protocol,
-        AppConfig::default(),
-        &backup,
-    ))
-    .await
-    .unwrap();
-    sender.refresh_identity().await.unwrap();
-    Box::pin(sender.receive_and_look_up(None)).await.unwrap();
+    let mut sender = restore_and_read(world, protocol, &backup).await;
     for id in [from_record.msg_id(), batched.msg_id()] {
         sender
             .release_restore_hold(
@@ -469,18 +424,10 @@ async fn message_reply_grant(world: &World) {
             Box::pin(sender.flush_message(id)).await.unwrap(),
             Some(Delivery::Accepted { .. })
         ));
-        assert!(
-            sender
-                .allow_list()
-                .await
-                .unwrap()
-                .peers
-                .iter()
-                .all(|peer| peer.reply.is_none())
-        );
+        assert_no_reply(&mut sender, "stored or batched message delivered").await;
     }
 
-    let (ordinary, delivery) = Box::pin(sender.send(note("hello"))).await.unwrap();
+    let (ordinary, delivery) = Box::pin(sender.send(note(&bob, "hello"))).await.unwrap();
     assert!(matches!(delivery, Delivery::Accepted { .. }));
     let entries = sender.allow_list().await.unwrap().peers;
     assert_eq!(entries.len(), 1);
@@ -492,15 +439,11 @@ async fn message_reply_grant(world: &World) {
     );
     sender.remove_reply(&bob.public()).await.unwrap();
     Box::pin(sender.resend(&ordinary)).await.unwrap();
-    assert!(
-        sender
-            .allow_list()
-            .await
-            .unwrap()
-            .peers
-            .iter()
-            .all(|peer| peer.reply.is_none())
-    );
+    assert_no_reply(
+        &mut sender,
+        "ordinary message resent after removing the reply grant",
+    )
+    .await;
 }
 
 #[tokio::test]
