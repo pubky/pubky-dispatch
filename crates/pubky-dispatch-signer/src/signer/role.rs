@@ -333,7 +333,15 @@ impl Signer {
         }
         resumed?;
         cut_off.extend(self.unheld_apps()?);
-        self.complete_removals().await?;
+        let removed = self.complete_removals().await;
+        // The version a restore owes comes before a removal, and waits for the user itself while
+        // an alarm is held: the alarm is the answer, on this call as on the one that raised it.
+        if removed == Err(Refusal::FlowInProgress.into())
+            && let Some(alarm) = gate::held_alarm(&self.state)
+        {
+            return Err(SignerError::Alarm(alarm.clone()));
+        }
+        removed?;
         self.no_longer_listed(cut_off)
     }
 

@@ -4048,3 +4048,29 @@ async fn test_role_keeps_an_app_removed_that_only_a_cut_off_enrollment_shows() {
         signs_on(world, &mut restored.signer).await;
     }
 }
+
+#[tokio::test]
+async fn test_role_each_call_answers_with_the_alarm_while_a_restored_version_waits() {
+    // The version in the backup never reached the Dispatch, which now refuses it for good. The
+    // restore holds it as its newest, so the Dispatch looks behind it: every call says so.
+    for code in [ErrorCode::BadRequest, ErrorCode::TooLarge] {
+        let case = Enrolled::new().await;
+        let (world, store) = (&case.world, empty());
+        let before = world.dispatch.identity_doc().unwrap();
+        case.signs_ahead().await;
+        went_back_to(world, &before);
+        world.dispatch.fail_next(Fault::Error {
+            path: "/identity".into(),
+            code,
+            current: Value::Null,
+        });
+        let refused = Call::TakeOver.on(world, &store).await.unwrap_err();
+        assert!(matches!(refused, SignerError::Dispatch(_)), "{refused:?}");
+        for call in [Call::TakeOver, Call::Own(case.install), Call::TakeOver] {
+            let refused = call.on(world, &store).await.unwrap_err();
+            assert!(matches!(refused, SignerError::Alarm(_)), "{refused:?}");
+        }
+        let mut signer = declared_with_key(world, &store).await;
+        signs_on(world, &mut signer).await;
+    }
+}
