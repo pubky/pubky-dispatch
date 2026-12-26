@@ -268,12 +268,7 @@ async fn put_push(replay: &Replay, push: &Value) -> Value {
             ms(&at()),
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     body(&answer)
 }
 
@@ -322,21 +317,15 @@ fn to_wallet(byte: u8, notify: bool) -> Vec<u8> {
     .expect("seal")
 }
 
-async fn conn(replay: &Replay) -> sqlx::PgConnection {
-    sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn")
-}
-
 async fn sql(replay: &Replay, query: &str) {
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(query).execute(&mut conn).await.expect("sql");
     conn.close().await.expect("close");
 }
 
 /// The queued deliveries: handle, attempts, entry time, next attempt, oldest first.
 async fn queued(replay: &Replay) -> Vec<(String, i32, i64, i64)> {
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     let rows = sqlx::query_as(
         "SELECT handle, attempts, entry_at_ms, next_attempt_ms FROM push_deliveries ORDER BY id",
     )
@@ -359,7 +348,7 @@ async fn append_to(replay: &Replay, service: &Service, byte: u8, notify: bool) {
 
 /// An append of `envelope` from bob's shop to the wallet at `service`, accepted.
 async fn append_envelope(replay: &Replay, service: &Service, envelope: Vec<u8>) {
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     let version: i64 = sqlx::query_scalar("SELECT apps_version FROM accounts WHERE id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -369,12 +358,7 @@ async fn append_envelope(replay: &Replay, service: &Service, envelope: Vec<u8>) 
     let path = format!("/v1/{}/inbox?apps_version={version}", alice_id());
     let request = other_request("shop", ORIGIN, "POST", &path, envelope, None, ms(&at()));
     let answer = service.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 /// The newest queued entry's time, by the database's clock.
@@ -403,7 +387,7 @@ async fn elapse(replay: &Replay, ms: i64) {
 
 /// `count` deliveries due now for the first handle of `account`'s registration.
 async fn queue_rows(replay: &Replay, account: &str, count: u32) {
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "INSERT INTO push_deliveries (account_id, app_id, push_key_id, handle, entry_at_ms, \
          next_attempt_ms) SELECT r.account_id, r.app_id, r.push_key_id, r.handles[1], t, t \
@@ -429,7 +413,7 @@ async fn other_account(setup: &Setup) -> String {
         .await
         .expect("push key");
     let other = "other-account".to_string();
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "INSERT INTO accounts SELECT (jsonb_populate_record(NULL::accounts, \
          to_jsonb(a) || jsonb_build_object('id', $2::text))).* FROM accounts a WHERE a.id = $1",
@@ -465,7 +449,7 @@ async fn silent_account(setup: &Setup, id: &str) -> String {
         .generate_as(&KeyId::random().expect("id"))
         .await
         .expect("push key");
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "INSERT INTO accounts SELECT (jsonb_populate_record(NULL::accounts, \
          to_jsonb(a) || jsonb_build_object('id', $2::text))).* FROM accounts a WHERE a.id = $1",
@@ -588,7 +572,7 @@ fn relay_checks(seen: &Seen, push_key: &[u8; 32], handles: &[&str], now_ms: u64)
 }
 
 async fn registrations(replay: &Replay) -> i64 {
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM push_registrations")
         .fetch_one(&mut conn)
         .await
@@ -905,7 +889,7 @@ async fn test_push_delivery_goes_on_across_a_service_key_change() {
     let now = replay.time.read().base_ms;
     assert_eq!(relay_checks(&seen[0], &key, &[H1], now), H1);
 
-    let mut db = conn(replay).await;
+    let mut db = replay.fresh_connection().await;
     let entry: i64 = sqlx::query_scalar(
         "SELECT seq FROM inbox_entries WHERE account_id = $1 AND kind = 'entry'",
     )
@@ -944,12 +928,7 @@ async fn test_push_delivery_goes_on_across_a_service_key_change() {
         .service
         .handle(app_request(app(&keys, "wallet"), "POST", &path, cursor, at))
         .await;
-    assert_eq!(
-        moved.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&moved.body)
-    );
+    assert_ok(&moved);
     let request = app_request(
         app(&keys, "wallet"),
         "GET",
@@ -976,7 +955,7 @@ async fn test_push_delivery_of_a_restored_erased_account_is_never_sent() {
     let replay = &setup.replay;
     append(replay, 1, true).await;
     assert_eq!(queued(replay).await.len(), 1);
-    let mut db = conn(replay).await;
+    let mut db = replay.fresh_connection().await;
     let created: i64 = sqlx::query_scalar("SELECT created_at_ms FROM accounts WHERE id = $1")
         .bind(alice_id())
         .fetch_one(&mut db)
@@ -993,7 +972,7 @@ async fn test_push_delivery_of_a_restored_erased_account_is_never_sent() {
     assert!(setup.relay.seen().is_empty(), "no webhook");
     assert!(queued(replay).await.is_empty(), "erased with the account");
     assert_eq!(registrations(replay).await, 0);
-    let mut db = conn(replay).await;
+    let mut db = replay.fresh_connection().await;
     let accounts: i64 = sqlx::query_scalar("SELECT count(*) FROM accounts WHERE id = $1")
         .bind(alice_id())
         .fetch_one(&mut db)
@@ -1297,12 +1276,7 @@ async fn test_push_delivery_of_an_account_moved_away_sends_nothing() {
         .service
         .handle(signer_request("PUT", &path, delivery.to_json(), ms(&at())))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert_eq!(
         replay.service.deliver_pushes().await,
         PushRound {
@@ -1406,7 +1380,7 @@ async fn test_push_delivery_removal_waits_for_the_signature() {
     setup.replay.service = setup.instance();
     register(&setup.replay, &[H1], None).await;
     append(&setup.replay, 1, true).await;
-    let mut conn = conn(&setup.replay).await;
+    let mut conn = setup.replay.fresh_connection().await;
     let key_id: String = sqlx::query_scalar("SELECT push_key_id FROM push_registrations")
         .fetch_one(&mut conn)
         .await
@@ -1489,7 +1463,7 @@ async fn test_push_delivery_logs_no_handle_relay_or_key() {
     setup.private.store(true, Ordering::SeqCst);
     append(replay, 2, true).await;
     assert_eq!(replay.service.deliver_pushes().await.failed, 2);
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     let key_id: String = sqlx::query_scalar("SELECT push_key_id FROM push_registrations")
         .fetch_one(&mut conn)
         .await
@@ -1819,7 +1793,7 @@ async fn test_push_delivery_one_entry_queues_at_most_8_toward_a_host() {
             .await
             .expect("push key");
         let handles: Vec<String> = (0..8).map(|n| format!("{name}-handle-{n}")).collect();
-        let mut conn = conn(replay).await;
+        let mut conn = replay.fresh_connection().await;
         sqlx::query(
             "INSERT INTO push_registrations (account_id, app_id, relay_url, push_key_id, \
              push_public, handles, set_at_ms) VALUES ($1, $2, $3, $4, $5, $6, 0)",
@@ -1941,7 +1915,7 @@ async fn test_push_delivery_large_queue_of_one_account_holds_up_no_other() {
     let waited = started.elapsed();
     running.abort();
     let rows: Vec<(i32,)> = {
-        let mut conn = conn(replay).await;
+        let mut conn = replay.fresh_connection().await;
         let rows = sqlx::query_as("SELECT attempts FROM push_deliveries WHERE account_id = $1")
             .bind(&other)
             .fetch_all(&mut conn)
@@ -2060,7 +2034,7 @@ async fn test_push_delivery_hold_waits_at_most_a_second_for_a_locked_registratio
     queue_rows(replay, &alice_id(), 1).await;
     let store = replay.db.store();
     let push = store.claim_pushes(1).await.expect("claim").remove(0);
-    let mut locker = conn(replay).await;
+    let mut locker = replay.fresh_connection().await;
     sql_on(&mut locker, "BEGIN").await;
     sql_on(&mut locker, "SELECT 1 FROM push_registrations FOR UPDATE").await;
     let started = std::time::Instant::now();
@@ -2098,7 +2072,7 @@ async fn test_push_delivery_holds_take_at_most_a_quarter_of_the_pool() {
     queue_rows(replay, &second, 8).await;
     let pool = replay.db.store().max_connections();
     let holds = (pool / 4).max(1);
-    let mut locker = conn(replay).await;
+    let mut locker = replay.fresh_connection().await;
     sql_on(&mut locker, "BEGIN").await;
     sql_on(&mut locker, "SELECT 1 FROM push_registrations FOR UPDATE").await;
     let service = Arc::new(setup.instance());
@@ -2106,7 +2080,7 @@ async fn test_push_delivery_holds_take_at_most_a_quarter_of_the_pool() {
         let service = service.clone();
         async move { service.deliver_pushes().await }
     });
-    let mut watcher = conn(replay).await;
+    let mut watcher = replay.fresh_connection().await;
     let mut most = 0;
     let started = std::time::Instant::now();
     while started.elapsed() < Duration::from_secs(3) {
@@ -2151,7 +2125,7 @@ async fn test_push_handles_past_8_at_one_relay_host_are_refused() {
         .generate_as(&KeyId::random().expect("id"))
         .await
         .expect("push key");
-    let mut conn = conn(replay).await;
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "INSERT INTO push_registrations (account_id, app_id, relay_url, push_key_id, \
          push_public, handles, set_at_ms) VALUES ($1, $2, 'https://PUSH.example/v1/other', \
@@ -2258,7 +2232,7 @@ async fn test_push_delivery_attempt_runs_while_the_worker_waits_on_a_claim() {
     });
     gate.paused.notified().await;
     // The worker is in its next claim once the database sleeps in it.
-    let mut watcher = conn(&setup.replay).await;
+    let mut watcher = setup.replay.fresh_connection().await;
     let started = std::time::Instant::now();
     loop {
         let (sleeping,): (i64,) = sqlx::query_as(
@@ -2303,7 +2277,7 @@ async fn test_push_delivery_of_an_account_enrolled_after_an_erasure_is_sent() {
     let replay = &setup.replay;
     append(replay, 1, true).await;
     assert_eq!(queued(replay).await.len(), 1);
-    let mut db = conn(replay).await;
+    let mut db = replay.fresh_connection().await;
     let created: i64 = sqlx::query_scalar("SELECT created_at_ms FROM accounts WHERE id = $1")
         .bind(alice_id())
         .fetch_one(&mut db)

@@ -28,6 +28,7 @@ use pubky_dispatch_core::{
     time::{parse_rfc3339, rfc3339_seconds},
 };
 use serde_json::Value;
+use sqlx::Connection;
 
 pub const ORIGIN: &str = "https://inbox.example";
 
@@ -70,6 +71,13 @@ pub struct Replay {
 }
 
 impl Replay {
+    /// Open a separate connection to this test's database.
+    pub async fn fresh_connection(&self) -> sqlx::PgConnection {
+        sqlx::PgConnection::connect_with(self.db.options())
+            .await
+            .expect("conn")
+    }
+
     /// The key store's directory, where the service key, the ledger and the marks lie.
     pub fn key_dir(&self) -> &std::path::Path {
         self._key_dir.path()
@@ -407,6 +415,17 @@ pub fn vector_request(case: &Value) -> DispatchRequest {
         &refs,
         body,
     )
+}
+
+/// Require HTTP 200 and show the response body on failure.
+#[track_caller]
+pub fn assert_ok(answer: &DispatchResponse) {
+    assert_eq!(
+        answer.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
 }
 
 /// Read a JSON response, showing the raw body if parsing fails.
@@ -858,12 +877,7 @@ pub async fn enroll_alice_again_revoking(
         .service
         .handle(signer_request("POST", "/v1/enroll", body, at_ms))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let answer: Value = serde_json::from_slice(&answer.body).expect("json");
     pubky_dispatch_core::enc::unb64(answer["service_key"].as_str().expect("service_key"))
         .expect("b64")
@@ -873,9 +887,7 @@ pub async fn enroll_alice_again_revoking(
 
 /// The newest `identity.json` alice's account holds, read from the database.
 pub async fn alice_held(replay: &Replay) -> SignedDoc {
-    let mut conn = <sqlx::PgConnection as sqlx::Connection>::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let bytes: Vec<u8> = sqlx::query_scalar("SELECT identity_doc FROM accounts WHERE id = $1")
         .bind(
             alice(&vectors("keys.json"))["pubky_id"]
@@ -1216,7 +1228,6 @@ pub fn service_public(replay: &Replay) -> [u8; 32] {
 
 /// Refuse the insertion of a new service item in this replay's database.
 pub async fn refuse_service_items(replay: &Replay, refuse: bool) {
-    use sqlx::Connection;
     let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
         .await
         .expect("connection");
@@ -1255,7 +1266,6 @@ pub async fn assert_service_item(
     transition: &pubky_dispatch_core::chain::ServiceTransition,
 ) -> pubky_dispatch_core::chain::Stub {
     use pubky_dispatch_core::chain::{ItemType, item_hash};
-    use sqlx::Connection;
     let keys = vectors("keys.json");
     let identity = alice(&keys);
     let bytes = transition
@@ -1296,10 +1306,7 @@ pub async fn assert_service_item(
 /// The count of changed commits of `id`'s account, as the database holds it (Dispatch wire
 /// 7.3, "The state").
 pub async fn state_version_of(replay: &Replay, id: &str) -> u64 {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let count: i64 = sqlx::query_scalar("SELECT state_version FROM accounts WHERE id = $1")
         .bind(id)
         .fetch_one(&mut conn)
@@ -1312,10 +1319,7 @@ pub async fn state_version_of(replay: &Replay, id: &str) -> u64 {
 /// The tag of `id`'s account's count, as the database holds it (Dispatch wire 7.3, "The
 /// state").
 pub async fn state_tag_of(replay: &Replay, id: &str) -> [u8; 16] {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let tag: Vec<u8> = sqlx::query_scalar("SELECT state_tag FROM accounts WHERE id = $1")
         .bind(id)
         .fetch_one(&mut conn)
@@ -1328,10 +1332,7 @@ pub async fn state_tag_of(replay: &Replay, id: &str) -> [u8; 16] {
 /// Run the statements of `sql` on one connection that may write an account's state
 /// directly, as a restore does: its triggers and foreign keys off for the session.
 async fn restore_sql(replay: &Replay, sql: &str) {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::raw_sql(&format!(
         "SET session_replication_role = replica; {sql}; SET session_replication_role = origin"
     ))
@@ -1501,12 +1502,7 @@ pub async fn wallet_op_at(
     at: &str,
 ) {
     let answer = app_batch(replay, "wallet", batch, vec![op], ms(at)).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 /// The vectors' app `name` sends a batch of `ops` with ID `[batch; 16]` at `at_ms`.
@@ -1668,12 +1664,7 @@ pub async fn deliver_next(
         .service
         .handle(signer_request("PUT", &path, delivery, at_ms))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     doc
 }
 
@@ -1726,12 +1717,7 @@ pub async fn revoke_wallet(replay: &Replay) -> u64 {
         at,
     )
     .await;
-    assert_eq!(
-        failed.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&failed.body)
-    );
+    assert_ok(&failed);
     let keys = vectors("keys.json");
     let path = format!(
         "/v1/{}/apps/{}/revoke",
@@ -1742,22 +1728,14 @@ pub async fn revoke_wallet(replay: &Replay) -> u64 {
         .service
         .handle(signer_request("POST", &path, Vec::new(), at))
         .await;
-    assert_eq!(
-        revoked.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&revoked.body)
-    );
+    assert_ok(&revoked);
     at
 }
 
 /// How many rows `table` holds for alice's account whose `column` is `app`.
 pub async fn rows_naming(replay: &Replay, table: &str, column: &str, app: &[u8; 16]) -> i64 {
-    use sqlx::Connection;
     let keys = vectors("keys.json");
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let count: i64 = sqlx::query_scalar(&format!(
         "SELECT count(*) FROM {table} WHERE account_id = $1 AND {column} = $2"
     ))
@@ -1774,10 +1752,7 @@ pub async fn rows_naming(replay: &Replay, table: &str, column: &str, app: &[u8; 
 /// minute's sweep deletes (its statement, not an erasure's cascade or a recovery's clear),
 /// so a test can tell that a sweep ran.
 pub async fn log_swept_invite_codes(replay: &Replay) {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     for statement in [
         "CREATE TABLE swept_codes (statement TEXT NOT NULL)",
         "CREATE FUNCTION log_swept_code() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
@@ -1796,10 +1771,7 @@ pub async fn log_swept_invite_codes(replay: &Replay) {
 
 /// How many invite codes the minute's sweep deleted since [`log_swept_invite_codes`].
 pub async fn swept_invite_codes(replay: &Replay) -> i64 {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let count = sqlx::query_scalar("SELECT count(*) FROM swept_codes")
         .fetch_one(&mut conn)
         .await
@@ -1812,10 +1784,7 @@ pub async fn swept_invite_codes(replay: &Replay) -> i64 {
 /// its record, receive key records, key bundle parts and listing. Its kids stay
 /// ([`rows_naming`] on `receive_keys`).
 pub async fn holdings(replay: &Replay, app: &[u8; 16]) -> [i64; 4] {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let records: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM receive_keys WHERE account_id = $1 AND app_id = $2 \
          AND record IS NOT NULL",
@@ -1849,12 +1818,7 @@ pub async fn app_status(replay: &Replay, name: &str, at_ms: u64) -> Value {
         .service
         .handle(signer_request("GET", &path, Vec::new(), at_ms))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let id = pubky_dispatch_core::enc::zbase32_encode(&app_id_of(name));
     let body: Value = serde_json::from_slice(&answer.body).expect("json");
     body["apps"]
@@ -1869,10 +1833,7 @@ pub async fn app_status(replay: &Replay, name: &str, at_ms: u64) -> Value {
 /// Whether account `account`'s chain item at `seq` of its current sequence keeps its
 /// document, and its proof (Dispatch wire 7.5).
 pub async fn chain_document_kept(replay: &Replay, account: &str, seq: u64) -> (bool, bool) {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let kept: (bool, bool) = sqlx::query_as(
         "SELECT item_bytes IS NOT NULL, proof IS NOT NULL FROM chain_items \
          WHERE account_id = $1 AND seq = $2 \
@@ -1894,10 +1855,7 @@ pub async fn capture_documents(
     account: &str,
     into: &mut std::collections::BTreeMap<i64, (Vec<u8>, Option<Vec<u8>>)>,
 ) {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let rows: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
         "SELECT seq, item_bytes, proof FROM chain_items WHERE account_id = $1 \
          AND item_bytes IS NOT NULL \
@@ -1920,10 +1878,7 @@ pub async fn restore_documents(
     account: &str,
     from: &std::collections::BTreeMap<i64, (Vec<u8>, Option<Vec<u8>>)>,
 ) -> u64 {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let mut restored = 0;
     for (seq, (item, proof)) in from {
         restored += sqlx::query(
@@ -1946,10 +1901,7 @@ pub async fn restore_documents(
 
 /// Run `sql` with `$1` bound to `account`; the rows it changed.
 pub async fn sql_on(replay: &Replay, account: &str, sql: &str) -> u64 {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let changed = sqlx::query(sql)
         .bind(account)
         .execute(&mut conn)
@@ -2052,12 +2004,7 @@ pub async fn cert_put(
             ms(at),
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 /// A renewal of app `name`'s certificate by alice, issued at `issued_ms`.

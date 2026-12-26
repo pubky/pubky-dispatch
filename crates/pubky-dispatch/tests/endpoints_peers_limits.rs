@@ -22,7 +22,6 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
-use sqlx::Connection;
 use support::*;
 
 fn identity(name: &str) -> Value {
@@ -123,9 +122,7 @@ fn stranger_doc(seed: u8) -> ([u8; 32], SignedDoc) {
 }
 
 async fn table(replay: &Replay, sql: &str) -> Vec<(Vec<u8>, i64)> {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query_as(sql)
         .fetch_all(&mut conn)
         .await

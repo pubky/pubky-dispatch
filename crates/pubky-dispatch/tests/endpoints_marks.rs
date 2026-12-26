@@ -102,9 +102,7 @@ async fn mark_in(marks: &MarkStore) -> AccountMark {
 
 /// alice's account's last given-out `seq` and stamped time.
 async fn account_row(replay: &Replay) -> (i64, i64) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let row = sqlx::query_as("SELECT last_seq, stamped_time_ms FROM accounts WHERE id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -115,9 +113,7 @@ async fn account_row(replay: &Replay) -> (i64, i64) {
 }
 
 async fn sql(replay: &Replay, statements: &[&str]) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     for statement in statements {
         sqlx::query(statement)
             .execute(&mut conn)
@@ -296,12 +292,7 @@ async fn test_marks_lost_mark_answers_the_notice() {
     let (mark, base) = served(&replay).await;
     // Healthy, the mark in place: served with the head.
     let healthy = replay.service.handle(apps_read(base)).await;
-    assert_eq!(
-        healthy.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&healthy.body)
-    );
+    assert_ok(&healthy);
     assert!(header_text(&healthy, header::HEAD).is_some(), "the head");
     let (service, marks) = lose_mark(&replay, Limits::default()).await;
     assert_eq!(
@@ -388,12 +379,7 @@ async fn test_marks_state_ahead_of_the_mark_is_healthy_and_moves_it() {
     };
     let (mark, _) = served(&replay).await;
     let batch = replay.service.handle(wallet_batch(&replay, &[3, 4])).await;
-    assert_eq!(
-        batch.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&batch.body)
-    );
+    assert_ok(&batch);
     assert_moved(
         mark_in(&replay.marks).await,
         moved_to(&replay, &mark, 4).await,
@@ -422,12 +408,7 @@ async fn test_marks_state_ahead_of_the_mark_is_healthy_and_moves_it() {
     replay.clock.set_wall_ms(at);
     let answer = replay.service.handle(apps_read(at)).await;
     // State at or past the mark: healthy, served with the head (Dispatch wire 7.3, Table 1).
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert!(header_text(&answer, header::HEAD).is_some(), "the head");
     assert!(signed_with(
         &answer,
@@ -445,9 +426,7 @@ async fn test_marks_state_ahead_of_the_mark_is_healthy_and_moves_it() {
 
 /// The run of the service that stamped alice's state.
 async fn stamped_by(replay: &Replay) -> Vec<u8> {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let run = sqlx::query_scalar("SELECT stamped_by FROM accounts WHERE id = $1")
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -472,7 +451,7 @@ async fn read_raises_the_floor(replay: &Replay, read_at: u64) -> AccountMark {
     assert!(read_at > before.time_floor_ms);
     replay.clock.set_wall_ms(read_at);
     let read = replay.service.handle(public_read()).await;
-    assert_eq!(read.status, 200, "{}", String::from_utf8_lossy(&read.body));
+    assert_ok(&read);
     assert_eq!(time_shown(&read), read_at);
     let raised = mark_in(&replay.marks).await;
     assert_eq!(
@@ -522,7 +501,7 @@ async fn test_marks_restore_of_time_only_commits_stays_healthy_and_time_never_go
     let restarted = replay.restarted_with(Limits::default());
     replay.clock.set_wall_ms(read_at);
     let read = restarted.handle(public_read()).await;
-    assert_eq!(read.status, 200, "{}", String::from_utf8_lossy(&read.body));
+    assert_ok(&read);
     let floor_ms = read_at + pubky_dispatch::marks::TIME_FLOOR_STEP_MS;
     assert_eq!(time_shown(&read), floor_ms);
     let raised = mark_in(&replay.marks).await;
@@ -540,12 +519,7 @@ async fn test_marks_restore_of_time_only_commits_stays_healthy_and_time_never_go
     replay.clock.set_wall_ms(back);
     // Healthy: the next request is served, with the head, stamped no earlier than the read.
     let again = again_run.handle(apps_read(back)).await;
-    assert_eq!(
-        again.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&again.body)
-    );
+    assert_ok(&again);
     assert!(header_text(&again, header::HEAD).is_some(), "the head");
     assert_eq!(time_shown(&again), floor_ms);
     assert_eq!(again_run.mark_refusals(), 0);
@@ -609,7 +583,7 @@ async fn test_marks_restore_inside_one_floor_window_never_shows_an_earlier_time(
     let t2 = read_at + 10_000;
     replay.clock.set_wall_ms(t2);
     let b = replay.service.handle(public_read()).await;
-    assert_eq!(b.status, 200, "{}", String::from_utf8_lossy(&b.body));
+    assert_ok(&b);
     assert_eq!(time_shown(&b), t2);
     assert_eq!(mark_in(&replay.marks).await, raised, "B raised nothing");
     // A restore to just after A, with the service stopped: B's stamp is lost, and the state
@@ -627,12 +601,7 @@ async fn test_marks_restore_inside_one_floor_window_never_shows_an_earlier_time(
     );
     // The new run's first committed stamp is the floor.
     let again = restarted.handle(public_read()).await;
-    assert_eq!(
-        again.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&again.body)
-    );
+    assert_ok(&again);
     assert_eq!(time_shown(&again), raised.time_floor_ms);
     assert_eq!(
         account_row(&replay).await.1,
@@ -657,7 +626,7 @@ async fn test_marks_time_within_one_run_is_not_pushed_to_the_floor() {
     assert_eq!(refused.status, 401);
     assert_eq!(time_shown(&refused), read_at);
     let next = replay.service.handle(public_read()).await;
-    assert_eq!(next.status, 200, "{}", String::from_utf8_lossy(&next.body));
+    assert_ok(&next);
     assert_eq!(time_shown(&next), later);
     assert_eq!(
         account_row(&replay).await.1,
@@ -681,12 +650,7 @@ async fn test_marks_new_run_past_the_floor_stamps_the_raised_floor() {
     let past = raised.time_floor_ms + 5_000;
     replay.clock.set_wall_ms(past);
     let first = restarted.handle(apps_read(past)).await;
-    assert_eq!(
-        first.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&first.body)
-    );
+    assert_ok(&first);
     let floor_ms = past + pubky_dispatch::marks::TIME_FLOOR_STEP_MS;
     assert_eq!(mark_in(&replay.marks).await.time_floor_ms, floor_ms);
     assert_eq!(time_shown(&first), floor_ms);
@@ -696,7 +660,7 @@ async fn test_marks_new_run_past_the_floor_stamps_the_raised_floor() {
     );
     // From then on the run's own stamps: the next request doesn't jump again.
     let next = restarted.handle(apps_read(past)).await;
-    assert_eq!(next.status, 200, "{}", String::from_utf8_lossy(&next.body));
+    assert_ok(&next);
     assert_eq!(time_shown(&next), floor_ms);
     assert_eq!(mark_in(&replay.marks).await.time_floor_ms, floor_ms);
     replay.db.drop_database().await.expect("drop");
@@ -709,12 +673,7 @@ async fn test_marks_state_ahead_with_another_hash_at_the_mark_is_a_fork() {
     };
     let (mark, _) = served(&replay).await;
     let batch = replay.service.handle(wallet_batch(&replay, &[3, 4])).await;
-    assert_eq!(
-        batch.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&batch.body)
-    );
+    assert_ok(&batch);
     // A mark at seq 2 whose chain hash isn't the stub's there.
     replay.marks.delete(&alice_id()).await.expect("delete");
     let other = ChainTip {
@@ -1008,12 +967,7 @@ async fn test_marks_failed_move_answers_503_and_the_retry_moves_it() {
     // The state ahead of the mark: healthy; the same batch is a retry, answered as one with
     // the head, and the mark moves.
     let retry = Box::pin(service.handle(wallet_batch(&replay, &[3, 4]))).await;
-    assert_eq!(
-        retry.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&retry.body)
-    );
+    assert_ok(&retry);
     let retried = body(&retry);
     let chain = vectors("chain.json");
     let proofs: Vec<pubky_dispatch_core::sig::SignedDoc> =
@@ -1047,20 +1001,13 @@ fn cursor_sync(seq: u64, at_ms: u64) -> DispatchRequest {
 async fn wallet_in(replay: &Replay) -> (AccountMark, u64) {
     served(replay).await;
     let answer = Box::pin(replay.service.handle(wallet_batch(replay, &[3, 4]))).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     (mark_in(&replay.marks).await, time_of(3))
 }
 
 /// alice's wallet's cursor, as SQL values.
 async fn wallet_cursor(replay: &Replay) -> (String, String) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let (generation, seq): (Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT cursor_generation, cursor_seq FROM apps WHERE account_id = $1 AND app_id = $2",
     )
@@ -1095,12 +1042,7 @@ async fn test_marks_cursor_sync_lost_to_a_restore_is_behind_the_mark() {
     );
     let (generation, seq) = wallet_cursor(&replay).await;
     let answer = Box::pin(replay.service.handle(cursor_sync(4, base))).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     // The cursor moved, which counts, and the mark covers it, its head unchanged.
     assert_ne!(
         wallet_cursor(&replay).await,
@@ -1171,12 +1113,7 @@ async fn test_marks_crash_between_a_counted_commit_and_its_mark_move_fails_close
     // acknowledged before the mark catches up.
     let (service, marks) = restarted(&replay, Limits::default());
     let retry = Box::pin(service.handle(cursor_sync(3, base))).await;
-    assert_eq!(
-        retry.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&retry.body)
-    );
+    assert_ok(&retry);
     assert!(header_text(&retry, header::HEAD).is_some(), "the head");
     assert_eq!(counts(&replay, &marks).await, (count + 1, count + 1));
     assert_eq!(
@@ -1184,10 +1121,10 @@ async fn test_marks_crash_between_a_counted_commit_and_its_mark_move_fails_close
         state_tag_of(&replay, &alice_id()).await
     );
     let read = Box::pin(service.handle(apps_read(base))).await;
-    assert_eq!(read.status, 200, "{}", String::from_utf8_lossy(&read.body));
+    assert_ok(&read);
     assert_eq!(counts(&replay, &marks).await, (count + 1, count + 1));
     let next = Box::pin(service.handle(cursor_sync(4, base))).await;
-    assert_eq!(next.status, 200, "{}", String::from_utf8_lossy(&next.body));
+    assert_ok(&next);
     assert_eq!(counts(&replay, &marks).await, (count + 2, count + 2));
     assert_eq!(mark_in(&marks).await.head(), mark.head());
     assert_eq!(service.mark_refusals(), 0);
@@ -1218,15 +1155,10 @@ async fn test_marks_crash_after_the_mark_move_before_the_answer_is_healthy() {
     // A restart: healthy, and the app's retry is answered, changing nothing.
     let (service, marks) = restarted(&replay, Limits::default());
     let retry = Box::pin(service.handle(cursor_sync(4, base))).await;
-    assert_eq!(
-        retry.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&retry.body)
-    );
+    assert_ok(&retry);
     assert_eq!(counts(&replay, &marks).await, (count + 1, count + 1));
     let read = Box::pin(service.handle(apps_read(base))).await;
-    assert_eq!(read.status, 200, "{}", String::from_utf8_lossy(&read.body));
+    assert_ok(&read);
     assert_eq!(service.mark_refusals(), 0);
     replay.db.drop_database().await.expect("drop");
 }
@@ -1313,12 +1245,7 @@ async fn test_marks_failed_commit_leaves_the_mark() {
     sql(&replay, &["DROP TRIGGER fail_at_commit ON accounts"]).await;
     // Once commits hold again, the same batch commits and the mark moves.
     let answer = replay.service.handle(wallet_batch(&replay, &[3, 4])).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert_moved(
         mark_in(&replay.marks).await,
         moved_to(&replay, &mark, 4).await,
@@ -1437,21 +1364,14 @@ async fn test_marks_stale_instance_lock_refuses_a_write() {
     // Confirmed just now: the same write goes through.
     let fresh = with_lock(LockFreshness::confirmed_ago(Duration::ZERO, timing));
     let answer = fresh.handle(wallet_batch(&replay, &[3, 4])).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert_eq!(account_row(&replay).await.0, 4);
     // The restarted run's first stamp at alice is the mark's time floor, past the vectors'
     // time for the batch (Dispatch wire 7.3, "Time base"): the mark moves to the head the
     // account committed.
     assert!(time_shown(&answer) >= mark.time_floor_ms);
     let committed: Vec<u8> = {
-        let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-            .await
-            .expect("conn");
+        let mut conn = replay.fresh_connection().await;
         let hash = sqlx::query_scalar("SELECT chain_hash FROM accounts WHERE id = $1")
             .bind(alice_id())
             .fetch_one(&mut conn)
@@ -1612,12 +1532,7 @@ async fn test_marks_later_generation_over_a_forked_earlier_chain_is_a_fork() {
     };
     let (mark, _) = served(&replay).await;
     let batch = replay.service.handle(wallet_batch(&replay, &[3, 4])).await;
-    assert_eq!(
-        batch.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&batch.body)
-    );
+    assert_ok(&batch);
     // The state at generation 2, its chain's stubs those of generation 1, and a mark at
     // generation 1's seq 2 whose chain hash isn't the stub's there.
     sql(
