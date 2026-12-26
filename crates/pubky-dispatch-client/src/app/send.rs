@@ -88,7 +88,7 @@ use super::directory::{Address, CachedDirectory, Route, names_unlisted_app, no_r
 use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
 use super::identity;
-use super::lane::{Came, Corrected, Lane, LaneRequest, Step, no_answer};
+use super::lane::{Brought, Came, Corrected, Lane, LaneRequest, Step, no_answer};
 use super::peer::WorkKind;
 use super::state::key;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
@@ -3803,9 +3803,10 @@ impl App {
         }
         // A fresh copy that another read brought meanwhile stands for the one the lane couldn't
         // read.
-        trying.unreached =
-            self.lanes.just_read(&to, self.now()) == Some(None) && self.read_is_due(&to).await?;
-        let is_in_doubt = trying.rereads() && self.lanes.just_read(&to, self.now()).is_none();
+        let read = self.lanes.just_read(&to, self.now());
+        let brought_none = matches!(read, Some(Brought::Nothing | Brought::Cut));
+        trying.unreached = brought_none && self.read_is_due(&to).await?;
+        let is_in_doubt = trying.rereads() && read.is_none();
         let doc = match self.lane_doc(&to).await {
             Ok(Some(doc)) if !is_in_doubt => doc,
             Ok(_) => return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask)),
@@ -3822,10 +3823,12 @@ impl App {
             Some(Reread::NotHosted { by, reads, why }) => {
                 self.peer_rereads.insert(to, self.now());
                 if by == (doc.hash(), self.authority()) {
-                    let read = self.lanes.just_read(&to, self.now()).flatten();
-                    let same = read.filter(|(_, copy)| *copy == by.0);
+                    let same = match read {
+                        Some(Brought::Copy(number, copy)) if copy == by.0 => Some(number),
+                        _ => None,
+                    };
                     // One that began before the answer is followed by another.
-                    if same.is_some_and(|(number, _)| number <= reads) {
+                    if same.is_some_and(|number| number <= reads) {
                         trying.reread = Some(Reread::NotHosted { by, reads, why });
                         return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask));
                     }

@@ -46,7 +46,7 @@ use super::context::LocalView;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::identity::{self, DOC_CACHE_MS};
-use super::lane::{Came, LaneRequest};
+use super::lane::{Brought, Came, LaneRequest};
 use super::peer::{Asked, IdentityRead, PeerAnswer, PeerAsk, PeerRead, ReadBegan, ReadEnd};
 use super::state::{SourceReads, Tx};
 use super::{App, AppError};
@@ -608,13 +608,16 @@ impl App {
     }
 
     /// Whether this call couldn't read `pubky`'s `identity.json`, or its lane, still open, read
-    /// it, and then whether that read couldn't.
+    /// it, and then whether that read couldn't. A read of the lane that was cut short doesn't count.
     pub(super) fn just_looked_up(&self, pubky: &[u8; 32], now: u64) -> Option<bool> {
         if self.read_failed(pubky) {
             return Some(true);
         }
-        let read = self.lanes.just_read(pubky, now);
-        read.map(|copy| copy.is_none())
+        match self.lanes.just_read(pubky, now)? {
+            Brought::Copy(..) => Some(false),
+            Brought::Nothing => Some(true),
+            Brought::Cut => None,
+        }
     }
 
     /// Whether a send to `pubky` would read its `identity.json` ([`App::peer_identity`]).

@@ -1328,6 +1328,37 @@ async fn test_turns_look_up_cut_short_has_a_whole_read_next() {
     assert_eq!(s.reads_of(&bob) - reads, 2);
 }
 
+/// The same while a message waits for the contact, whose Dispatch never answers. The read for that
+/// message is cut short too, and the message goes by the document held. This says nothing about the
+/// look-up, which has its whole read, so the app reads what the contact wrote.
+#[tokio::test]
+async fn test_turns_read_cut_short_for_a_message_ends_no_look_up() {
+    let (before, count) = (PEERS_ASKED_AT_ONCE / 2 + 8, 5 * PEERS_ASKED_AT_ONCE);
+    let (s, mut app, latent, _) = known_contacts(0).await;
+    let bob = s.w.bob.public();
+    latent.slow_ms.lock().unwrap().insert(bob, 9_000);
+    let silent = Silent::new(s.peer.transport(), &s.w.clock);
+    *silent.route.lock().unwrap() = Some("inbox");
+    s.router.add(PEER_ORIGIN, Arc::new(silent));
+    let senders = silent_senders(&s, &latent, count);
+    for sender in &senders {
+        app.keep_peer(&sender.pubky()).await.unwrap();
+    }
+    write_all(&s, &mut app, &senders[..before]).await;
+    let id = queue_to(&s, &mut app, &[bob]).await;
+    app.flush_message_apart(&id[0]).await.unwrap();
+    let seq = s.note(app.app_id());
+    write_all(&s, &mut app, &senders[before..]).await;
+    let reads = s.reads_of(&bob);
+    // The look-up has its first turn after that of the message, and so waits for more others.
+    let next_ms = s.w.clock.now_ms() + 2 * TURN_MS + 3 * (READ_LIMIT_MS + TICK_MS);
+    drive_until(&s, &mut app, || s.w.clock.now_ms() >= next_ms).await;
+    assert!(app.messages_to_send().contains(&id[0]));
+    let report = app.receive(None).await.unwrap();
+    assert_eq!(received(&report.events), [seq]);
+    assert_eq!(s.reads_of(&bob) - reads, 3);
+}
+
 /// A contact who answers at once, but not as fast as two messages need, has one of them in its
 /// first turn. It is new work again by that, so the other goes behind the new work that waits,
 /// and not behind all those who gave no answer last time.
