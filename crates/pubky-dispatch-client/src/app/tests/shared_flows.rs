@@ -12410,6 +12410,47 @@ async fn test_receive_position_after_a_failed_save_and_reload_is_the_stored_one(
     assert_eq!(app.told("sample").1, seq);
 }
 
+/// A collection is told as current by the positions the store holds: while they can't be read
+/// after a failed save the call fails, and the next one reads them.
+#[tokio::test]
+async fn test_current_collection_waits_for_the_stored_positions() {
+    use crate::app::{order::TOLD_PREFIX, state::key};
+    let s = Setup::new();
+    let (mut app, store) = join_with_faults(&s).await;
+    let report = app.receive(None).await.unwrap();
+    let unavailable = AppError::Store(StoreError::Unavailable);
+    store.fail_put_once(key::DEVICE.as_bytes());
+    assert_eq!(app.set_multi_device(true).await.unwrap_err(), unavailable);
+    store.fail_scan(TOLD_PREFIX.as_bytes(), 0);
+    assert_eq!(app.pending_duty_events().await.unwrap_err(), unavailable);
+
+    store.fail_scan(TOLD_PREFIX.as_bytes(), 0);
+    let current = app.current_collection(&items(), &report).await;
+    assert_eq!(current.unwrap_err(), unavailable);
+    let current = app.current_collection(&items(), &report).await.unwrap();
+    assert!(current.is_some());
+}
+
+/// A backup holds no protocol's position, so a position that doesn't read stops the reads and
+/// not the backup.
+#[tokio::test]
+async fn test_backup_of_an_app_whose_position_does_not_read() {
+    let s = Setup::new();
+    let (mut app, store) = join_with_faults(&s).await;
+    let id = app.app_id();
+    let mut tx = app.tx().unwrap();
+    let position = format!("{}sample", crate::app::order::TOLD_PREFIX);
+    tx.put(&position, &json!("not a position")).unwrap();
+    app.commit(tx).await.unwrap();
+    drop((app, store));
+    let mut app = s.load(id).await.unwrap();
+    app.backup().await.unwrap();
+    assert_eq!(
+        app.receive(None).await.unwrap_err(),
+        AppError::Store(StoreError::Corrupt)
+    );
+}
+
 /// Dispatch spec 8.2, 8.3: a failed save followed by a failed reload hands a message to the
 /// protocol once, and makes the listing a `missed` item owes before the message behind it.
 #[tokio::test]

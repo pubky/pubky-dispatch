@@ -1940,8 +1940,11 @@ impl App {
     /// ([`AppError::Store`]) when the rest of it doesn't.
     pub async fn backup(&mut self) -> Result<AppBackup, AppError> {
         self.require_loaded()?;
-        // An interrupted feed page may have advanced the cursor in memory before its save.
-        self.reload_if_needed().await?;
+        // An interrupted feed page may have advanced the cursor in memory before its save. A
+        // backup holds no protocol's position, so one that doesn't read stops no backup.
+        if self.needs_reload() {
+            Box::pin(self.ready_local()).await?;
+        }
         if self.state.leave.is_some() {
             return Err(Refusal::Left.into());
         }
@@ -5833,8 +5836,10 @@ impl App {
         Ok(())
     }
 
+    /// [`App::ready_local`] where the state in memory, or a protocol's position in it, isn't
+    /// what the store holds: a reload can fail after the state, before the positions.
     async fn reload_if_needed(&mut self) -> Result<(), AppError> {
-        if self.needs_reload() {
+        if self.needs_reload() || !self.told_loaded {
             Box::pin(self.ready_local()).await?;
         }
         Ok(())
