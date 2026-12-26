@@ -597,7 +597,8 @@ pub struct SharedRecord {
     /// flagged, the content is what the app trusts, and its next write builds on that
     /// write's version (Dispatch spec 8.2). So is a delete of a record that belongs to a
     /// history, until the app holds what shows it to be one: the key that opens it, and a
-    /// certificate of its writer that grants it. A protocol that pauses
+    /// certificate of its writer that counts for it and grants it. One by an app removed since,
+    /// distrusted from before it, stays so. A protocol that pauses
     /// a record over a write it can't trust sees the pause here; it lasts until a write the app
     /// takes replaces it.
     pub not_taken: bool,
@@ -4612,20 +4613,33 @@ impl App {
                 Standing::Listed | Standing::RenewedOpen | Standing::RenewedClosed { .. } => false,
             }
         };
+        let excused = certs
+            .view
+            .iter()
+            .chain(&certs.known)
+            .find(|c| is_delete && excused_by_standing(c))
+            .cloned();
         if (delete_forbidden || (is_delete && has_history))
             && !unheld
             && proven.is_some()
             && !uniform_own
             && !counts
-            && !certs
-                .view
-                .iter()
-                .chain(&certs.known)
-                .any(excused_by_standing)
+            && excused.is_none()
         {
             return Ok(Err(Refused::Misbehaviour(
                 "Dispatch spec 10.3: proved delete without the required scopes".into(),
             )));
+        }
+        // Where the record belongs to a history, nobody is named for such a delete: the app keeps
+        // its copy as over one that nothing dates, and takes the delete without a copy (Dispatch
+        // spec 8.2).
+        let excused = excused.filter(|_| has_history && read.is_some() && !counts);
+        let is_excused = excused.is_some();
+        if let Some(excused) = excused {
+            if held.as_ref().is_some_and(HeldRecord::holds_copy) {
+                return unnamed(&excused);
+            }
+            cert = excused;
         }
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
             if unheld {
@@ -4634,6 +4648,7 @@ impl App {
             invalid(reason, &cert)
         };
         match standing {
+            _ if is_excused => {}
             Standing::Listed | Standing::RenewedOpen => {}
             // An undated own write keeps its earlier local standing check. Removal
             // still has its own cutoff and doubtful disposition (Dispatch spec 10.3).
