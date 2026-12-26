@@ -91,7 +91,7 @@ async fn test_history_records_moved_by_a_removed_app_are_looked_up_and_written_a
         panic!("{read:?}");
     };
     assert_eq!(read.content, RecordContent::Deleted);
-    assert!(!read.flagged && !read.not_taken);
+    assert!(read.doubtful && !read.flagged && !read.not_taken);
     for (app, natural) in [(&mut phone, "a"), (&mut late, "b")] {
         let again = value(&["first", "again"]);
         let written = app.put_record(&s.target(natural), &again, vec![]).await;

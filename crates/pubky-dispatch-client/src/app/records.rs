@@ -41,6 +41,7 @@ use evidence::{DeleteState, FollowedWrite, Historical, Placement, SignedDelete, 
 pub(super) use page_reader::PageReader;
 pub(super) mod previous;
 
+use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 pub(crate) use collection::CollectionPolicies;
@@ -587,7 +588,8 @@ pub struct SharedRecord {
     /// The content.
     pub content: RecordContent,
     /// A write by a removed app that nothing dates: no automatic attempt relies on it
-    /// (Dispatch spec 12.2 step 3).
+    /// (Dispatch spec 12.2 step 3). So is a delete of a record that belongs to a history, taken
+    /// without a copy though its writer's standing doesn't show it in force (Dispatch spec 8.2).
     pub doubtful: bool,
     /// The Dispatch's current write is one the app refused: the content is what the app
     /// trusts, and its next write builds on the refused write's version (Dispatch spec 8.2).
@@ -4595,6 +4597,8 @@ impl App {
         // Keep a removed writer's legitimate pre-removal delete (which may fail standing only
         // due to a backdated `distrust_from`) and a newer certificate not yet in the held
         // `identity.json` out of this alarm.
+        let listed = self.state.own_doc.listed_cert(&writer);
+        let listed = listed.and_then(|listed| certs.known.iter().find(|k| k.hash() == listed));
         let excused_by_standing = |c: &AppCert| {
             if !holds_write_role(c, put, time) || time.is_some_and(|t| c.expired_at(t)) {
                 return false;
@@ -4604,43 +4608,35 @@ impl App {
                     distrust_from,
                     until,
                 } => time.is_some_and(|t| t > distrust_from && until.is_none_or(|end| t < end)),
-                Standing::None => self
-                    .state
-                    .own_doc
-                    .listed_cert(&writer)
-                    .and_then(|listed| certs.known.iter().find(|k| k.hash() == listed))
-                    .is_none_or(|listed| c.issued_at() > listed.issued_at()),
+                Standing::None => listed.is_none_or(|listed| c.issued_at() > listed.issued_at()),
                 Standing::Listed | Standing::RenewedOpen | Standing::RenewedClosed { .. } => false,
             }
         };
-        let excused = certs
-            .view
-            .iter()
-            .chain(&certs.known)
-            .find(|c| is_delete && excused_by_standing(c))
-            .cloned();
         if (delete_forbidden || (is_delete && has_history))
             && !unheld
             && proven.is_some()
             && !uniform_own
             && !counts
-            && excused.is_none()
+            && !certs
+                .view
+                .iter()
+                .chain(&certs.known)
+                .any(excused_by_standing)
         {
             return Ok(Err(Refused::Misbehaviour(
                 "Dispatch spec 10.3: proved delete without the required scopes".into(),
             )));
         }
-        // Where the record belongs to a history, nobody is named for such a delete: the app keeps
-        // its copy as over one that nothing dates, and takes the delete without a copy (Dispatch
-        // spec 8.2).
-        let excused = excused.filter(|_| has_history && read.is_some() && !counts);
-        let is_excused = excused.is_some();
-        if let Some(excused) = excused {
-            if held.as_ref().is_some_and(HeldRecord::holds_copy) {
-                return unnamed(&excused);
-            }
-            cert = excused;
-        }
+        // Only its writer's standing speaks against this delete of a record that belongs to a
+        // history (Dispatch spec 8.2). An app with a copy keeps it and names nobody. One without
+        // takes the delete if it opened it and `identity.json` still names the certificate or its
+        // removed app. It stays doubtful, so nothing final follows: the next write builds on it.
+        let granted = has_history
+            && holds_write_role(&cert, put, time)
+            && !time.is_some_and(|t| cert.expired_at(t));
+        let has_copy = held.as_ref().is_some_and(HeldRecord::holds_copy);
+        let keeps = granted && has_copy && read.is_some();
+        let takes = granted && !has_copy && read == Some(DeleteState::Taken);
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
             if unheld {
                 return unnamed(&cert);
@@ -4648,7 +4644,6 @@ impl App {
             invalid(reason, &cert)
         };
         match standing {
-            _ if is_excused => {}
             Standing::Listed | Standing::RenewedOpen => {}
             // An undated own write keeps its earlier local standing check. Removal
             // still has its own cutoff and doubtful disposition (Dispatch spec 10.3).
@@ -4664,16 +4659,22 @@ impl App {
                 Some(_) => {}
                 // Nothing dates it: the service keeps the proof of every current write (Dispatch
                 // wire 7.4.9), so a missing one is the service's word. The write isn't taken
-                // and names no app; its version is followed. An app without a copy has nothing to
-                // follow it from, so it takes the delete of a record that belongs to a history
-                // (Dispatch spec 8.2).
-                None if has_history
-                    && read.is_some()
-                    && holds_write_role(&cert, put, time)
-                    && !held.as_ref().is_some_and(HeldRecord::holds_copy) => {}
+                // and names no app; its version is followed.
+                None if takes => doubtful = true,
                 None => return unnamed(&cert),
             },
-            Standing::Removed { distrust_from, .. } => match time {
+            Standing::Removed {
+                distrust_from,
+                until,
+            } => match time {
+                Some(t)
+                    if (keeps || takes) && t > distrust_from && until.is_none_or(|end| t < end) =>
+                {
+                    if keeps {
+                        return unnamed(&cert);
+                    }
+                    doubtful = true;
+                }
                 Some(t) if !standing.counts_for_write_at(t) => {
                     return invalid(if t > distrust_from {
                         "Dispatch wire 6.2 step 4: a removed app's write after distrust_from"
@@ -4684,6 +4685,12 @@ impl App {
                 Some(_) => {}
                 None => doubtful = true,
             },
+            // By a certificate newer than the one the held `identity.json` lists.
+            Standing::None
+                if keeps && listed.is_some_and(|listed| cert.issued_at() > listed.issued_at()) =>
+            {
+                return unnamed(&cert);
+            }
             Standing::None => {
                 return invalid("Dispatch wire 6.2 step 4: the writer has no standing");
             }
@@ -4867,7 +4874,7 @@ impl App {
     /// counts, so a renewal later doesn't change what an earlier write is judged with;
     /// else a known certificate, of those the one in the best standing now, which still
     /// authorizes the write when nothing dates it, as after an upload. When none counts,
-    /// the view's `cert`, or a known certificate in force, or the one in the best standing
+    /// the view's `cert`, or a known certificate in force, or the newest in the best standing
     /// now, whose failure the checks give.
     fn write_cert(
         &self,
@@ -4911,10 +4918,10 @@ impl App {
         if let Some(cert) = &certs.view {
             return Some(cert.clone());
         }
-        counting
-            .first()
-            .map(|cert| (*cert).clone())
-            .or_else(|| certs.known.iter().min_by_key(rank).cloned())
+        counting.first().map(|cert| (*cert).clone()).or_else(|| {
+            let newest = |cert: &&AppCert| (rank(cert), Reverse(cert.issued_at()));
+            certs.known.iter().min_by_key(newest).cloned()
+        })
     }
 
     /// Whether the newest own `identity.json` names a certificate of `writer` in force at
