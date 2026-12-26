@@ -432,7 +432,7 @@ async fn stored_epoch(world: &World) -> FlowResult {
     // Stop just after the signer writes the acknowledgment and before identity delivery.
     let faulty = Arc::new(FaultStore::new(store.clone(), Fault::StopAfter(1)));
     let mut signer = Box::pin(Signer::open(world.signer_env(&alice, faulty)?, key()?)).await?;
-    let start = world.trace().lines.len();
+    let start = world.trace_len();
     assert!(matches!(
         Box::pin(signer.resume()).await,
         Err(SignerError::Store(StoreError::Unavailable))
@@ -467,7 +467,7 @@ async fn stored_epoch(world: &World) -> FlowResult {
         Err(SignerError::Records(RecordsFault::Damaged(_)))
     ));
 
-    let start = world.trace().lines.len();
+    let start = world.trace_len();
     let signer = Box::pin(Signer::restore_over_unusable(
         env.clone(),
         key()?,

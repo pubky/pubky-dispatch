@@ -92,7 +92,7 @@ pub(super) async fn read_all(
     paths: Vec<String>,
 ) -> Vec<FileRead> {
     futures_util::stream::iter(paths)
-        .map(|path| homeserver.get(identity, path))
+        .map(|path| homeserver.get(identity, path, None))
         .buffered(READS_AT_ONCE)
         .collect()
         .await

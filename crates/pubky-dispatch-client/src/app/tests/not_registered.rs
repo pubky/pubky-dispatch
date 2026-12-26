@@ -18,6 +18,10 @@ use pubky_dispatch_core::http::{ErrorCode, header};
 struct Headless(Arc<dyn Transport>, ed25519_dalek::SigningKey);
 
 impl Transport for Headless {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.0.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let sent = crate::client::SentRequest::of(&request);
@@ -105,6 +109,10 @@ async fn test_not_registered_not_current_with_the_head_is_a_removal() {
 struct Counting(Arc<dyn Transport>, std::sync::atomic::AtomicUsize);
 
 impl Transport for Counting {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.0.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.0.send(request)

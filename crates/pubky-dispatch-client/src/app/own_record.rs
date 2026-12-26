@@ -1116,7 +1116,7 @@ impl App {
         }
         let identity = self.state.meta.identity;
         let path = app_record_path(&self.state.meta.app_id);
-        let Ok(copy) = self.env.homeserver.get(identity, path).await else {
+        let Ok(copy) = self.env.homeserver.get(identity, path, None).await else {
             return Ok(false);
         };
         let Some(copy) = copy
@@ -1268,7 +1268,7 @@ impl App {
         let path = app_record_path(&self.state.meta.app_id);
         let bytes = serde_json::to_vec(&record)
             .map_err(|_| AppError::InvalidData("the record doesn't serialize".into()))?;
-        let copy = match self.env.homeserver.get(identity, path.clone()).await {
+        let copy = match self.env.homeserver.get(identity, path.clone(), None).await {
             Ok(copy) => copy,
             Err(error) if owed => return Ok(self.publication_failed(error)),
             Err(error) => return Ok(Publication::Unchecked { error }),
@@ -1416,7 +1416,7 @@ impl App {
         let copy = self
             .env
             .homeserver
-            .get(identity, path.clone())
+            .get(identity, path.clone(), None)
             .await
             .map_err(AppError::Transport)?;
         if copy.is_none_or(|held| self.shows_other_cert(&held)) {

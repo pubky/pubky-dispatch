@@ -146,7 +146,7 @@ pub async fn connect_request(world: &World) -> FlowResult {
     world.advance_ms(STEP_MS);
 
     // The first call is refused for bob's document; the shop delivers it and asks again.
-    let sent = world.trace().lines.len();
+    let sent = world.trace_len();
     let first = ask(world, "bob's shop asked", &mut shop, alice.public()).await?;
     let answers: Vec<Option<String>> = world.trace().lines[sent..]
         .iter()

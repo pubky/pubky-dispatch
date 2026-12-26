@@ -20,16 +20,14 @@ use std::sync::Arc;
 use super::claim::view;
 use super::enrollment::enroll;
 use super::join::events;
-use super::messaging::{joined, joined_as};
+use super::messaging::{joined, joined_as, joined_with_records};
 use super::records::{look, shown};
 use super::recovery::{
     BOBS_FIRST_CALL, RECOVERY_ORIGIN, SENDERS_ORIGIN, ended, expect_answer, expect_staged,
     expect_upload, follow_recovery, recovered, send, upload_of,
 };
 use super::{ORIGIN, STEP_MS};
-use crate::parties::{
-    Asking, NOTES_READER, notes_collection, notes_protocol, notes_protocol_with_records,
-};
+use crate::parties::{Asking, NOTES_READER, notes_collection, notes_protocol};
 use crate::{FlowResult, World};
 
 /// alice's service is lost, and her signer recovers at another.
@@ -126,25 +124,8 @@ pub async fn recovery_upload_records(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch(ORIGIN, &[&alice]).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let asking = |name: &str| -> Result<Asking, crate::HarnessError> {
-        Asking::new(world.app_keys(&alice, name)?)
-    };
-    let (mut wallet, _) = joined_as(
-        world,
-        &alice,
-        &mut signer,
-        asking("wallet")?,
-        notes_protocol_with_records(),
-    )
-    .await?;
-    let (mut phone, _) = joined_as(
-        world,
-        &alice,
-        &mut signer,
-        asking("phone")?,
-        notes_protocol_with_records(),
-    )
-    .await?;
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
+    let (mut phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
 
     let list = RecordTarget::new(notes_collection(), b"shopping list");
     let book = RecordTarget::new(notes_collection(), b"address book");

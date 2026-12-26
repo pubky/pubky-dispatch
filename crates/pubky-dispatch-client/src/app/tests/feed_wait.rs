@@ -91,6 +91,10 @@ impl Gate {
 }
 
 impl Transport for Gate {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let query = request
@@ -220,18 +224,7 @@ impl Setup {
     /// A notice from alice's other app `phone` to `to`: an entry that applies nothing, so
     /// its cursor move is deferred.
     fn notice(&self, phone: &App, to: [u8; 16]) -> u64 {
-        self.w
-            .dispatch
-            .send(
-                &self.w.alice,
-                &app_keys("phone"),
-                phone.cert(),
-                "sample.notice",
-                json!({ "text": "hi" }),
-                &[to],
-            )
-            .unwrap()
-            .0
+        super::flows::notice(&self.w, phone, to, "hi").0
     }
 }
 
@@ -293,6 +286,34 @@ async fn test_feed_wait_is_ready_quiet_or_read_now() {
     s.w.clock
         .set_ms(app.cert().expires_at().saturating_add(1_000));
     assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
+}
+
+/// A kept batch that was refused for a rate goes by itself on a quiet feed: a wait that ends after
+/// the `retry_after` is a read.
+#[tokio::test]
+async fn test_feed_wait_reads_once_a_kept_batch_may_go() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let (path, after) = ("/ops".to_owned(), 0);
+    s.w.dispatch.fail_next(Fault::Unanswered { path, after });
+    let deny = OpBatch::new().op(OpKind::DenyPut { pubky: [9; 32] });
+    app.submit_batch(deny).await.unwrap_err();
+    s.w.dispatch.fail_next(Fault::Error {
+        path: "/ops".into(),
+        code: ErrorCode::RateLimited,
+        current: json!(null),
+    });
+    app.receive(None).await.unwrap();
+    let retry_ms = crate::testing::SCRIPTED_RETRY_AFTER_S * 1000;
+    assert_eq!(app.feed_wait(25).wait().await, Woken::Quiet);
+    s.w.clock.advance_ms(retry_ms - 25_000);
+    assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
+    s.w.clock.advance_ms(25_000);
+    assert_eq!(app.kept_batches().await.unwrap().len(), 1);
+    app.receive(None).await.unwrap();
+    assert!(app.kept_batches().await.unwrap().is_empty());
+    s.settle(&mut app).await;
+    assert_eq!(app.feed_wait(25).wait().await, Woken::Quiet);
 }
 
 fn feed_recovery_notice(permanent: bool) -> Fault {
@@ -802,19 +823,7 @@ async fn test_receive_sends_kept_batches_again_oldest_first_within_its_budget() 
     // are left; the next read sends the rest.
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
-    let next = SigningKey::from_bytes(&seed("service/alice/next"));
-    let freeze = Freeze::sign(
-        &s.w.alice,
-        FreezeBody {
-            identity: s.w.alice.public(),
-            inbox: Inbox::new("https://next.example", next.verifying_key().to_bytes()),
-            next_generation: 2,
-            issued_at: s.w.clock.now_ms(),
-            nonce: [2; 16],
-        },
-    )
-    .unwrap();
-    s.w.dispatch.freeze(&freeze).unwrap();
+    let freeze = s.freeze();
     let before = allow_puts(&s.w).len();
     for n in 0..6u8 {
         s.w.clock.advance_ms(1_000);
@@ -842,6 +851,7 @@ async fn test_receive_sends_kept_batches_again_oldest_first_within_its_budget() 
 /// waits for a flush, and its recipient is asked for nothing before.
 #[tokio::test]
 async fn test_send_kept_batches_sends_no_message() {
+    use crate::app::KeptBatchesLeft;
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
     let bob = s.w.bob.public();
@@ -859,7 +869,10 @@ async fn test_send_kept_batches_sends_no_message() {
     s.w.dispatch.unfreeze(&freeze).unwrap();
     let (reads, requests) = (s.reads_of(&bob), s.router.log().len());
     for sent in [KEPT_RESENDS_PER_READ, 5] {
-        app.send_kept_batches().await.unwrap();
+        let left = app.send_kept_batches().await.unwrap();
+        let more = sent < 5;
+        assert_eq!(left == KeptBatchesLeft::More, more, "{left:?}");
+        assert_eq!(left == KeptBatchesLeft::Nothing, !more, "{left:?}");
         let all: Vec<[u8; 32]> = (10..15).map(|n| [n; 32]).collect();
         assert_eq!(allow_puts(&s.w)[granted..], all[..sent]);
         assert_eq!(app.kept_batches().await.unwrap().len(), 5 - sent);
@@ -885,7 +898,7 @@ async fn test_send_kept_batches_sends_no_message() {
 /// message, which the call doesn't look at. A stopped app sends none.
 #[tokio::test]
 async fn test_send_kept_batches_keeps_one_that_gets_no_answer() {
-    use crate::app::Refusal;
+    use crate::app::{KeptBatchesLeft, Refusal};
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
     let lost = s.lose_answers();
@@ -893,7 +906,8 @@ async fn test_send_kept_batches_keeps_one_that_gets_no_answer() {
     let mut tx = app.tx().unwrap();
     tx.put("sent/unread", &json!({})).unwrap();
     app.commit(tx).await.unwrap();
-    app.send_kept_batches().await.unwrap();
+    let left = app.send_kept_batches().await.unwrap();
+    assert_eq!(left, KeptBatchesLeft::Unsent);
     assert_eq!(app.kept_batches().await.unwrap().len(), 1);
     lost.found();
     app.raise_rollback("sample", "older copy").await.unwrap();
@@ -1265,19 +1279,7 @@ async fn test_feed_wait_on_a_frozen_account_is_read_now() {
     let s = Setup::new(false);
     let mut app = s.join("wallet").await;
     s.settle(&mut app).await;
-    let next = SigningKey::from_bytes(&seed("service/alice/next"));
-    let freeze = Freeze::sign(
-        &s.w.alice,
-        FreezeBody {
-            identity: s.w.alice.public(),
-            inbox: Inbox::new("https://next.example", next.verifying_key().to_bytes()),
-            next_generation: 2,
-            issued_at: s.w.clock.now_ms(),
-            nonce: [2; 16],
-        },
-    )
-    .unwrap();
-    s.w.dispatch.freeze(&freeze).unwrap();
+    s.freeze();
     let sent = s.gate.waits().len();
     assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
     assert_eq!(s.gate.waits().len(), sent + 1, "the wait was sent");
@@ -1310,6 +1312,10 @@ struct LostAnswers {
 }
 
 impl Transport for LostAnswers {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let lose = self.on.load(std::sync::atomic::Ordering::SeqCst)
@@ -1431,19 +1437,7 @@ async fn test_receive_says_more_only_past_the_kept_batch_budget() {
     ] {
         let s = Setup::new(false);
         let mut app = s.join("wallet").await;
-        let next = SigningKey::from_bytes(&seed("service/alice/next"));
-        let freeze = Freeze::sign(
-            &s.w.alice,
-            FreezeBody {
-                identity: s.w.alice.public(),
-                inbox: Inbox::new("https://next.example", next.verifying_key().to_bytes()),
-                next_generation: 2,
-                issued_at: s.w.clock.now_ms(),
-                nonce: [2; 16],
-            },
-        )
-        .unwrap();
-        s.w.dispatch.freeze(&freeze).unwrap();
+        let freeze = s.freeze();
         for n in 0..writes {
             s.w.clock.advance_ms(1_000);
             let pubky = [u8::try_from(n).unwrap() + 10; 32];
@@ -1526,6 +1520,10 @@ struct Slow {
 }
 
 impl Transport for Slow {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let answer = self.inner.send(request).await;
@@ -1560,20 +1558,7 @@ impl Setup {
 
     /// Freeze alice's account, so every write is kept and answered `410 moved`.
     pub(super) fn freeze(&self) -> Freeze {
-        let next = SigningKey::from_bytes(&seed("service/alice/next"));
-        let freeze = Freeze::sign(
-            &self.w.alice,
-            FreezeBody {
-                identity: self.w.alice.public(),
-                inbox: Inbox::new("https://next.example", next.verifying_key().to_bytes()),
-                next_generation: 2,
-                issued_at: self.w.clock.now_ms(),
-                nonce: [2; 16],
-            },
-        )
-        .unwrap();
-        self.w.dispatch.freeze(&freeze).unwrap();
-        freeze
+        self.freeze_again(2)
     }
 }
 
@@ -2153,6 +2138,10 @@ struct CallsOff {
 }
 
 impl Transport for CallsOff {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let batch = request.method == "POST" && request.path_and_query.ends_with("/ops");
@@ -2318,12 +2307,14 @@ pub(super) struct Latent {
     pauses: Mutex<Option<([u8; 32], Arc<Gate>)>>,
     /// The identities whose reads don't end, while they are in it.
     pub(super) silent: Mutex<BTreeSet<[u8; 32]>>,
+    /// How long after its begin a read of these ends, by the clock.
+    pub(super) slow_ms: Mutex<std::collections::HashMap<[u8; 32], u64>>,
     /// The reads under way, and the most there were at once.
     pub(super) under_way: Mutex<(usize, usize)>,
 }
 
 /// One read under way.
-struct UnderWay<'a>(&'a Mutex<(usize, usize)>);
+pub(super) struct UnderWay<'a>(&'a Mutex<(usize, usize)>);
 
 impl<'a> UnderWay<'a> {
     fn new(reads: &'a Mutex<(usize, usize)>) -> Self {
@@ -2341,6 +2332,11 @@ impl Drop for UnderWay<'_> {
 }
 
 impl Latent {
+    /// Count one more request under way until the result is dropped.
+    pub(super) fn one_under_way(&self) -> impl Drop + Send + '_ {
+        UnderWay::new(&self.under_way)
+    }
+
     fn pause_after(&self, identity: [u8; 32], gate: Arc<Gate>) {
         *self.pauses.lock().unwrap() = Some((identity, gate));
     }
@@ -2351,19 +2347,28 @@ impl crate::app::HomeserverReader for Latent {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         let ms = self.ms.lock().unwrap().get(&identity).copied();
         Box::pin(async move {
             let _under_way = UnderWay::new(&self.under_way);
+            let began_ms = self.clock.now_ms();
             if let Some(ms) = ms {
                 let ends = self.clock.now_ms() + ms;
                 tokio::task::yield_now().await;
                 self.clock.set_ms(ends.max(self.clock.now_ms()));
             }
-            let answer = self.inner.get(identity, path).await;
+            let answer = self.inner.get(identity, path, limit_ms).await;
+            let slow_ms = self.slow_ms.lock().unwrap().get(&identity).copied();
+            let took_ms = || self.clock.now_ms().saturating_sub(began_ms);
             while *self.hangs.lock().unwrap() == Some(identity)
                 || self.silent.lock().unwrap().contains(&identity)
+                || slow_ms.is_some_and(|slow_ms| took_ms() < slow_ms)
             {
+                let took_ms = took_ms();
+                if limit_ms.is_some_and(|limit_ms| took_ms >= limit_ms) {
+                    return Err(TransportError::Timeout);
+                }
                 tokio::task::yield_now().await;
             }
             if let Some((paused, gate)) = &*self.pauses.lock().unwrap()
@@ -2401,6 +2406,7 @@ impl Setup {
             hangs: Mutex::default(),
             pauses: Mutex::default(),
             silent: Mutex::default(),
+            slow_ms: Mutex::default(),
             under_way: Mutex::default(),
         });
         let mut env = self
@@ -2689,7 +2695,7 @@ async fn test_flush_outbox_refused_recipient_copies_hold_up_no_other() {
             |e| matches!(e, AppEvent::PeerEquivocation { identity, .. } if *identity == carol)
         )
     );
-    // One known to equivocate isn't read again.
+    // One known to equivocate isn't read again right after.
     let reads = s.reads_of(&carol);
     app.flush_outbox().await.unwrap();
     assert_eq!(s.reads_of(&carol), reads);
@@ -2855,6 +2861,10 @@ impl SlowFailing {
 }
 
 impl Transport for SlowFailing {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        Box::pin(Arc::clone(&self.clock).sleep(ms))
+    }
+
     fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             self.clock.advance_ms(self.ms);

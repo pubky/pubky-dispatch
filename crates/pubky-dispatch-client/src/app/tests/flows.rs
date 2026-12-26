@@ -1605,17 +1605,7 @@ async fn test_app_holds_then_parks_an_unverifiable_sender() {
     w.homeserver.set_down(true);
     let (held, _) = w.note(me, "held");
     // A message from an own app after it goes on.
-    let (later, _) = w
-        .dispatch
-        .send(
-            &w.alice,
-            &app_keys("phone"),
-            phone.cert(),
-            "sample.notice",
-            json!({ "text": "hi" }),
-            &[me],
-        )
-        .unwrap();
+    let (later, _) = notice(&w, &phone, me, "hi");
     let report = wallet.receive_known(None).await.unwrap();
     assert!(has(
         &report.events,
@@ -1823,17 +1813,7 @@ async fn test_app_defers_a_cursor_only_move() {
     let mut wallet = w.join("wallet").await;
     let phone = w.join("phone").await;
     let me = wallet.app_id();
-    let (seq, _) = w
-        .dispatch
-        .send(
-            &w.alice,
-            &app_keys("phone"),
-            phone.cert(),
-            "sample.notice",
-            json!({ "text": "no effect" }),
-            &[me],
-        )
-        .unwrap();
+    let (seq, _) = notice(&w, &phone, me, "no effect");
     wallet.receive(None).await.unwrap();
     assert!(wallet.cursor().seq >= seq);
     assert!(w.dispatch.app(&me).cursor < seq, "deferred");
@@ -1841,17 +1821,7 @@ async fn test_app_defers_a_cursor_only_move() {
     wallet.receive(None).await.unwrap();
     assert!(w.dispatch.app(&me).cursor >= seq);
     // A move before going to the background is sent at once.
-    let (seq, _) = w
-        .dispatch
-        .send(
-            &w.alice,
-            &app_keys("phone"),
-            phone.cert(),
-            "sample.notice",
-            json!({ "text": "again" }),
-            &[me],
-        )
-        .unwrap();
+    let (seq, _) = notice(&w, &phone, me, "again");
     wallet.receive(None).await.unwrap();
     wallet.flush_cursor().await.unwrap();
     assert!(w.dispatch.app(&me).cursor >= seq);
@@ -3754,6 +3724,23 @@ async fn test_restore_naming_fetch_requires_an_opened_part() {
         .0
         .last_epoch = 2;
     assert_naming_refusal(&w, &backup, Arc::new(MemoryStore::new())).await;
+}
+
+pub(super) async fn restore_fresh(
+    w: &World,
+    protocol: Arc<dyn Protocol>,
+    backup: &AppBackup,
+) -> Result<App, AppError> {
+    restore_on(w, protocol, Arc::new(MemoryStore::new()), backup).await
+}
+
+pub(super) async fn restore_on(
+    w: &World,
+    protocol: Arc<dyn Protocol>,
+    store: Arc<dyn StateStore>,
+    backup: &AppBackup,
+) -> Result<App, AppError> {
+    App::restore(w.env_on(store), protocol, World::config(), backup).await
 }
 
 async fn restored(w: &World, backup: &AppBackup) -> (App, Arc<MemoryStore>) {
@@ -6683,14 +6670,9 @@ async fn test_deny_list_changes_since_a_backup_reach_the_restored_protocol() {
     manager.deny(&b).await.unwrap();
     manager.undeny(&a).await.unwrap();
     let restored_protocol = Arc::new(SampleProtocol::default());
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        Arc::clone(&restored_protocol) as Arc<dyn Protocol>,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, restored_protocol.clone(), &backup)
+        .await
+        .unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(denies(&restored_protocol), vec![(b, true), (a, false)]);
 }
@@ -6764,6 +6746,10 @@ impl Protocol for OrderedProtocol {
         self.log.lock().unwrap().push(("deny", change.seq));
         Ok(writes)
     }
+}
+
+async fn join_reader(w: &World, store: Arc<dyn StateStore>, protocol: Arc<dyn Protocol>) -> App {
+    join_on(w, "reader", &[Permission::ListsRead], store, protocol).await
 }
 
 /// An app `name` holding `permissions`, with `protocol`, in `store`.
@@ -6855,14 +6841,7 @@ async fn test_deny_list_change_owed_at_a_restore_in_place_is_handed_once_in_orde
     let mut manager = join_holding(&w, "manager", &[Permission::ListsManage]).await;
     let store = Arc::new(MemoryStore::new());
     let protocol = Arc::new(SampleProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
     reader.receive(None).await.unwrap();
     let backup = reader.backup().await.unwrap();
     let (x, a) = ([1; 32], [2; 32]);
@@ -6874,14 +6853,9 @@ async fn test_deny_list_change_owed_at_a_restore_in_place_is_handed_once_in_orde
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
     drop(reader);
     protocol.denies.lock().unwrap().clear();
-    let mut restored = App::restore(
-        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_on(&w, protocol.clone(), store.clone(), &backup)
+        .await
+        .unwrap();
     restored.receive(None).await.unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(denies(&protocol), vec![(x, true), (a, true)]);
@@ -6917,14 +6891,9 @@ async fn test_deny_list_changes_dropped_behind_a_checkpoint_tell_the_restored_pr
     assert!(w.dispatch.retained().1 > 0, "nothing dropped");
     drop(wallet);
     let restored_protocol = Arc::new(SampleProtocol::default());
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        Arc::clone(&restored_protocol) as Arc<dyn Protocol>,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, restored_protocol.clone(), &backup)
+        .await
+        .unwrap();
     let mut events = Vec::new();
     for _ in 0..3 {
         events.extend(restored.receive(None).await.unwrap().events);
@@ -7108,14 +7077,7 @@ async fn test_deny_list_change_after_an_owed_missed_call_waits_for_it() {
     let w = World::new();
     let mut manager = manager_of(&w).await;
     let kinds = Arc::new(KindsProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::new(MemoryStore::new()),
-        Arc::clone(&kinds) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, Arc::new(MemoryStore::new()), kinds.clone()).await;
     reader.receive(None).await.unwrap();
     let now = w.clock.now_ms();
     w.dispatch.push_missed(2, now, now);
@@ -7137,14 +7099,7 @@ async fn test_deny_list_owed_calls_at_a_restore_in_place_keep_feed_order() {
     let mut manager = manager_of(&w).await;
     let store = Arc::new(MemoryStore::new());
     let kinds = Arc::new(KindsProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store),
-        Arc::clone(&kinds) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, store.clone(), kinds.clone()).await;
     reader.receive(None).await.unwrap();
     let backup = reader.backup().await.unwrap();
     manager.deny(&[7; 32]).await.unwrap();
@@ -7155,14 +7110,9 @@ async fn test_deny_list_owed_calls_at_a_restore_in_place_keep_feed_order() {
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
     drop(reader);
     kinds.log.lock().unwrap().clear();
-    let mut restored = App::restore(
-        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
-        Arc::clone(&kinds) as Arc<dyn Protocol>,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_on(&w, kinds.clone(), store.clone(), &backup)
+        .await
+        .unwrap();
     for _ in 0..2 {
         let _ = restored.receive(None).await;
     }
@@ -7182,14 +7132,7 @@ async fn restored_with_a_carried_deny_change(
     denied_at_end: bool,
 ) -> (App, u64) {
     let mut manager = manager_of(w).await;
-    let mut reader = join_with(
-        w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(store),
-        Arc::clone(kinds) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(w, store.clone(), kinds.clone()).await;
     reader.receive_known(None).await.unwrap();
     if denied_at_end {
         manager.deny(&x).await.unwrap();
@@ -7216,14 +7159,9 @@ async fn restored_with_a_carried_deny_change(
     );
     let seq = reader.cursor().seq;
     drop(reader);
-    let restored = App::restore(
-        w.env_on(Arc::clone(store) as Arc<dyn StateStore>),
-        Arc::clone(kinds) as Arc<dyn Protocol>,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let restored = restore_on(w, kinds.clone(), store.clone(), &backup)
+        .await
+        .unwrap();
     (restored, seq)
 }
 
@@ -7313,14 +7251,7 @@ async fn restored_from_a_newer_backup(
     denied_at_end: bool,
 ) -> App {
     let mut manager = manager_of(w).await;
-    let mut reader = join_with(
-        w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(store),
-        Arc::clone(kinds) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(w, store.clone(), kinds.clone()).await;
     reader.receive_known(None).await.unwrap();
     manager.deny(&x).await.unwrap();
     if !denied_at_end {
@@ -7692,14 +7623,7 @@ async fn test_deny_list_owed_call_of_a_generation_not_followed_yet_waits() {
     let mut manager = manager_of(&w).await;
     let store = Arc::new(MemoryStore::new());
     let kinds = Arc::new(KindsProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store),
-        Arc::clone(&kinds) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, store.clone(), kinds.clone()).await;
     reader.receive(None).await.unwrap();
     assert!(reader.cursor().seq > 1);
     // The join's gap is told by that first read.
@@ -7737,14 +7661,7 @@ async fn restored_reader(
     backup: &crate::app::AppBackup,
     protocol: Arc<SampleProtocol>,
 ) -> App {
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        protocol as Arc<dyn Protocol>,
-        World::config(),
-        backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(w, protocol, backup).await.unwrap();
     for _ in 0..2 {
         let _ = restored.receive_known(None).await;
     }
@@ -7797,14 +7714,7 @@ async fn test_deny_list_change_by_a_writer_given_lists_manage_by_a_renewal_is_ha
     // hands the change over, with no gap.
     let w = World::new();
     let protocol = Arc::new(SampleProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::new(MemoryStore::new()),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, Arc::new(MemoryStore::new()), protocol.clone()).await;
     let mut manager = join_holding(&w, "manager", &[Permission::ListsRead]).await;
     reader.receive_known(None).await.unwrap();
     let held = reader.writer_certs_held(&manager.app_id()).await.unwrap();
@@ -7839,14 +7749,7 @@ async fn test_deny_list_change_whose_writer_lookup_fails_is_not_lost() {
     let mut manager = manager_of(&w).await;
     let store = Arc::new(MemoryStore::new());
     let protocol = Arc::new(SampleProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
     reader.receive(None).await.unwrap();
     let x = [7; 32];
     manager.deny(&x).await.unwrap();
@@ -7891,14 +7794,7 @@ async fn reader_owing_an_unchecked_deny_change(
     let mut manager = manager_of(w).await;
     let store = Arc::new(MemoryStore::new());
     let protocol = Arc::new(SampleProtocol::default());
-    let mut reader = join_with(
-        w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(w, store.clone(), protocol.clone()).await;
     reader.receive_known(None).await.unwrap();
     manager.deny(&x).await.unwrap();
     let ns = crate::store::client_namespace(&reader.app_id());
@@ -8383,14 +8279,7 @@ async fn test_deny_list_gap_told_after_an_older_owed_change() {
     let mut manager = manager_of(&w).await;
     let store = Arc::new(MemoryStore::new());
     let kinds = Arc::new(KindsProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store),
-        Arc::clone(&kinds) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, store.clone(), kinds.clone()).await;
     let a = [7; 32];
     manager.deny(&a).await.unwrap();
     reader.receive(None).await.unwrap();
@@ -8737,14 +8626,7 @@ async fn backup_taken_while_a_deny_change_is_owed(
     layered: bool,
 ) -> AppBackup {
     let mut manager = manager_of(w).await;
-    let mut reader = join_with(
-        w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(store),
-        Arc::clone(protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(w, store.clone(), protocol.clone()).await;
     manager.deny(&x).await.unwrap();
     if denied_at_end {
         manager.undeny(&x).await.unwrap();
@@ -8777,14 +8659,9 @@ async fn restored_and_read(
     protocol: &Arc<LayeredDenyProtocol>,
     backup: &AppBackup,
 ) -> App {
-    let mut restored = App::restore(
-        w.env_on(Arc::clone(store) as Arc<dyn StateStore>),
-        Arc::clone(protocol) as Arc<dyn Protocol>,
-        World::config(),
-        backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_on(w, protocol.clone(), store.clone(), backup)
+        .await
+        .unwrap();
     for _ in 0..4 {
         restored.receive_known(None).await.unwrap();
     }
@@ -8859,14 +8736,7 @@ async fn test_deny_list_restore_without_lists_read_notes_no_gap() {
     let backup = app.backup().await.unwrap();
     drop(app);
     let protocol = Arc::new(SampleProtocol::default());
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     assert!(
         !restored
             .reader()
@@ -8906,14 +8776,7 @@ async fn test_deny_list_restore_tells_a_gap_owed_when_the_backup_was_taken() {
     let mut manager = manager_of(&w).await;
     let store = Arc::new(MemoryStore::new());
     let protocol = Arc::new(LayeredDenyProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
     let x = [7; 32];
     manager.deny(&x).await.unwrap();
     reader.receive(None).await.unwrap();
@@ -8975,14 +8838,9 @@ async fn test_deny_list_restore_crash_at_each_commit_point_tells_the_list() {
                 Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
                 StoreFault::None,
             ));
-            let mut app = App::restore(
-                w.env_on(Arc::clone(&counting) as Arc<dyn StateStore>),
-                Arc::clone(&protocol) as Arc<dyn Protocol>,
-                World::config(),
-                &backup,
-            )
-            .await
-            .unwrap();
+            let mut app = restore_on(&w, protocol.clone(), counting.clone(), &backup)
+                .await
+                .unwrap();
             restore_steps(&mut app).await.unwrap();
             counting.commits()
         };
@@ -9069,14 +8927,7 @@ async fn owing_a_change_and_a_gap_at_the_cursor(
     let mut manager = manager_of(w).await;
     let store = Arc::new(MemoryStore::new());
     let kinds = Arc::new(KindsProtocol::default());
-    let mut reader = join_with(
-        w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store),
-        Arc::clone(&kinds) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(w, store.clone(), kinds.clone()).await;
     reader.receive_known(None).await.unwrap();
     manager.deny(&[8; 32]).await.unwrap();
     *kinds.sample.failing_deny.lock().unwrap() = 1;
@@ -9580,14 +9431,7 @@ async fn test_deny_list_unverifiable_change_after_a_restores_gap_is_not_lost() {
     let backup = reader.backup().await.unwrap();
     drop(reader);
     let protocol = Arc::new(SampleProtocol::default());
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     restored.receive(None).await.unwrap();
     let told = protocol.deny_gaps.lock().unwrap().clone();
     assert_eq!(
@@ -9647,14 +9491,9 @@ async fn restored_kinds(
     kinds: &Arc<KindsProtocol>,
     backup: &AppBackup,
 ) -> App {
-    let mut restored = App::restore(
-        w.env_on(Arc::clone(store) as Arc<dyn StateStore>),
-        Arc::clone(kinds) as Arc<dyn Protocol>,
-        World::config(),
-        backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_on(w, kinds.clone(), store.clone(), backup)
+        .await
+        .unwrap();
     for _ in 0..3 {
         restored.receive_known(None).await.unwrap();
     }
@@ -9771,14 +9610,9 @@ async fn test_backup_owed_call_restored_in_place_onto_an_older_store_is_made() {
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 0);
     drop(reader);
     // The store goes back to the older backup, with nothing owed, and isn't read.
-    let back = App::restore(
-        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
-        Arc::clone(&kinds) as Arc<dyn Protocol>,
-        World::config(),
-        &older,
-    )
-    .await
-    .unwrap();
+    let back = restore_on(&w, kinds.clone(), store.clone(), &older)
+        .await
+        .unwrap();
     assert_eq!(back.owed_protocol_calls().await.unwrap(), 0);
     drop(back);
     kinds.log.lock().unwrap().clear();
@@ -9811,14 +9645,7 @@ async fn test_backup_layered_carries_an_owed_call() {
     assert_eq!(backup.owed.len(), 1);
     drop(reader);
     protocol.sample.missed.lock().unwrap().clear();
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     restored.receive(None).await.unwrap();
     let missed = protocol.sample.missed.lock().unwrap().clone();
     assert_eq!(missed.iter().map(|m| m.seq).collect::<Vec<_>>(), [seq]);
@@ -9950,14 +9777,9 @@ async fn test_backup_owed_call_keeps_only_the_registered_protocols() {
     drop(reader);
     backup.owed[0].1["to"] = json!(["gone", "sample"]);
     let fresh = Arc::new(MemoryStore::new());
-    let mut restored = App::restore(
-        w.env_on(Arc::clone(&fresh) as Arc<dyn StateStore>),
-        Arc::clone(&kinds) as Arc<dyn Protocol>,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_on(&w, kinds.clone(), fresh.clone(), &backup)
+        .await
+        .unwrap();
     let events = restored.take_events();
     assert!(
         !has(&events, |e| matches!(e, AppEvent::RestoreLeftBehind { .. })),
@@ -10091,14 +9913,7 @@ async fn restore_gap_then_a_checkpoint(
     let backup = reader.backup().await.unwrap();
     drop(reader);
     let protocol = Arc::new(SampleProtocol::default());
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/feed".into(),
         after: 0,
@@ -10222,14 +10037,7 @@ async fn test_deny_list_reader_joined_after_a_deny_learns_it() {
     let x = [7; 32];
     manager.deny(&x).await.unwrap();
     let protocol = Arc::new(SampleProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::new(MemoryStore::new()),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, Arc::new(MemoryStore::new()), protocol.clone()).await;
     for _ in 0..3 {
         reader.receive(None).await.unwrap();
     }
@@ -10245,14 +10053,7 @@ async fn test_deny_list_reader_given_lists_read_by_a_renewal_learns_the_list() {
     let w = World::new();
     let mut manager = manager_of(&w).await;
     let protocol = Arc::new(SampleProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::new(MemoryStore::new()),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, Arc::new(MemoryStore::new()), protocol.clone()).await;
     for _ in 0..2 {
         reader.receive(None).await.unwrap();
     }
@@ -10327,14 +10128,7 @@ async fn test_deny_list_allow_list_crash_at_each_commit_point_tells_the_list() {
             fault,
         ));
         let protocol = Arc::new(SampleProtocol::default());
-        let reader = join_on(
-            &w,
-            "reader",
-            &[Permission::ListsRead],
-            Arc::clone(&store) as Arc<dyn StateStore>,
-            Arc::clone(&protocol) as Arc<dyn Protocol>,
-        )
-        .await;
+        let reader = join_reader(&w, store.clone(), protocol.clone()).await;
         (w, store, protocol, reader)
     };
     let (joined, commits) = {
@@ -10396,14 +10190,7 @@ async fn test_deny_list_allow_list_too_large_still_tells_the_list() {
         StoreFault::None,
     ));
     let protocol = Arc::new(SampleProtocol::default());
-    let mut reader = join_on(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store) as Arc<dyn StateStore>,
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
     store.refuse_puts_as_too_large_once(crate::app::admission::LIST_POSITION.as_bytes());
     let refused = reader.allow_list().await;
     assert!(
@@ -10465,14 +10252,7 @@ async fn test_deny_list_gap_told_without_the_list_is_owed_again() {
     let w = World::new();
     let store = Arc::new(MemoryStore::new());
     let protocol = Arc::new(SampleProtocol::default());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
     for _ in 0..2 {
         reader.receive(None).await.unwrap();
     }
@@ -10568,14 +10348,7 @@ async fn test_deny_list_owed_change_after_lists_read_is_removed_is_not_handed() 
     let mut manager = manager_of(&w).await;
     let protocol = Arc::new(SampleProtocol::default());
     let store = Arc::new(MemoryStore::new());
-    let mut reader = join_with(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store),
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
     let x = [7; 32];
     manager.deny(&x).await.unwrap();
     for _ in 0..2 {
@@ -10620,14 +10393,7 @@ async fn test_deny_list_gap_told_without_its_list_after_lists_too_large_is_owed_
         Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
         StoreFault::None,
     ));
-    let mut reader = join_on(
-        &w,
-        "reader",
-        &[Permission::ListsRead],
-        Arc::clone(&store) as Arc<dyn StateStore>,
-        Arc::clone(&protocol) as Arc<dyn Protocol>,
-    )
-    .await;
+    let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
     store.refuse_puts_as_too_large_once(crate::app::admission::LIST_POSITION.as_bytes());
     reader.receive(None).await.unwrap();
     assert!(

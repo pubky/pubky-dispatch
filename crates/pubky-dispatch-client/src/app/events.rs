@@ -726,7 +726,8 @@ pub enum AppEvent {
         skew_ms: u64,
     },
     /// A sender identity's `identity.json` was seen with two bodies at one version; the app
-    /// takes nothing more from that identity until resolved (Dispatch spec 4.3).
+    /// takes nothing more from that identity, and sends it nothing, until it takes a later
+    /// version of that document (Dispatch spec 11). Told once until then.
     PeerEquivocation {
         /// The identity.
         identity: [u8; 32],
@@ -969,7 +970,7 @@ pub enum AppEvent {
     /// The app gave up delivery of a message, or of a re-send of it, knowing the outcome
     /// (Dispatch spec 11). With `resend: false` no request carrying it can have reached the
     /// recipient's Dispatch, from this app or from a copy of its store. It was given up after
-    /// `403 not_admitted` or `403 not_current` refusals ([`super::UNDELIVERABLE_MS`]), for
+    /// refusals that may lift ([`super::UndeliverableReason`], [`super::UNDELIVERABLE_MS`]), for
     /// writes over the store's sizes ([`crate::error::StoreError::TooLarge`]), or withdrawn
     /// ([`super::App::withdraw_message`]); a re-send also past its replay deadline. A
     /// message never accepted is deleted from the outbox, plaintext and all. With `resend: true` only a re-send of a

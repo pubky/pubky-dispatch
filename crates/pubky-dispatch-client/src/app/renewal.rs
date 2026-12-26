@@ -719,6 +719,12 @@ impl App {
         if let Some(accepted) = &accepted {
             tx.put(key::ACCEPTED_RECORD, accepted)?;
         }
+        // A full bundle asked for under the earlier certificate: the parts made for this one
+        // are fetched first (`keys.rs`).
+        let mut bundle = self.state.bundle.clone();
+        if bundle.full_requested_ms.take().is_some() {
+            tx.put(key::BUNDLE, &bundle)?;
+        }
         let mut next_rotation = self.state.rotation;
         if scope_reduced {
             next_rotation.due_now = true;
@@ -744,6 +750,7 @@ impl App {
         self.renewed_since_base = true;
         // What a Dispatch refused under the earlier certificate goes again in the next flush.
         self.refused.clear();
+        self.state.bundle = bundle;
         self.state.rotation = next_rotation;
         self.state.cert_refused = None;
         self.time_fresh_at = None;

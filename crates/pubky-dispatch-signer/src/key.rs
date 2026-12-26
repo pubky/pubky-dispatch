@@ -41,7 +41,7 @@ use pubky_dispatch_core::enc::{kid, pubky_id};
 use pubky_dispatch_core::keys::{HandoverKey, IdentityKey};
 use pubky_dispatch_core::labels;
 use pubky_dispatch_core::records::{
-    AppCert, AppRequest, IdentityDoc, Limits, RemovedApp, SignerBackup, SignerHandover,
+    AppCert, AppClient, AppRequest, IdentityDoc, Limits, RemovedApp, SignerBackup, SignerHandover,
     SignerRecords, StoredPart,
 };
 use pubky_dispatch_core::signing::{Signs, SignsRequests};
@@ -522,11 +522,15 @@ pub(crate) struct BackupView {
     pub(crate) limits: Limits,
     /// The key bundle parts it stored.
     pub(crate) bundle_parts: Vec<StoredPart>,
+    /// The client IDs the listed apps were approved with, where known.
+    pub(crate) clients: Vec<AppClient>,
     /// The document hash of the version `identity_doc` builds on.
     pub(crate) prev: Option<[u8; 32]>,
     /// The earlier `distrust_from` picked for each app `identity_doc` still lists, or removes
     /// from a later time.
     pub(crate) pending_distrust: Vec<RemovedApp>,
+    /// The hash of its bytes, for one read on the Homeserver.
+    pub(crate) file: Option<[u8; 32]>,
 }
 
 impl BackupView {
@@ -539,8 +543,10 @@ impl BackupView {
             certs: records.certs().to_vec(),
             limits: *records.limits(),
             bundle_parts: records.bundle_parts().to_vec(),
+            clients: records.clients().to_vec(),
             prev: records.prev(),
             pending_distrust: records.pending_distrust().to_vec(),
+            file: None,
         }
     }
 
@@ -622,6 +628,7 @@ impl SigningKey {
         issued: &[AppCert],
         limits: Limits,
         parts: &[StoredPart],
+        clients: &[AppClient],
         prev: Option<[u8; 32]>,
         picked: &[RemovedApp],
     ) -> Result<SignerBackup, pubky_dispatch_core::Error> {
@@ -635,6 +642,7 @@ impl SigningKey {
             parts,
             prev,
         )?
+        .with_clients(clients)
         .with_pending_distrust(picked);
         SignerBackup::seal(&self.key, &records)
     }
@@ -661,6 +669,7 @@ impl SigningKey {
         issued: &[AppCert],
         limits: Limits,
         parts: &[StoredPart],
+        clients: &[AppClient],
         request: &AppRequest,
         _confirmed: &crate::signer::UserConfirmed,
     ) -> Result<SignerHandover, pubky_dispatch_core::Error> {
@@ -673,7 +682,8 @@ impl SigningKey {
             limits,
             parts,
             None,
-        )?;
+        )?
+        .with_clients(clients);
         SignerHandover::seal(&self.key, request, &records)
     }
 }
@@ -1106,7 +1116,17 @@ pub(crate) mod tests {
         );
         let doc = IdentityDoc::sign(&key, body).unwrap();
         let backup = key
-            .seal_backup(doc, 123, &[[2; 16]], &[], Limits::default(), &[], None, &[])
+            .seal_backup(
+                doc,
+                123,
+                &[[2; 16]],
+                &[],
+                Limits::default(),
+                &[],
+                &[],
+                None,
+                &[],
+            )
             .unwrap();
         let view = keyring.open_backup(&backup).unwrap().unwrap();
         assert_eq!(view.revoked_apps, [[2; 16]]);
@@ -1137,8 +1157,10 @@ pub(crate) mod tests {
             certs: Vec::new(),
             limits: Limits::default(),
             bundle_parts: Vec::new(),
+            clients: Vec::new(),
             prev,
             pending_distrust: Vec::new(),
+            file: None,
         };
         let (me, other) = ([1; 16], [2; 16]);
         let (built_on, elsewhere) = (Some([5; 32]), Some([9; 32]));

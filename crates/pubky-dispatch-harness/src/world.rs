@@ -830,31 +830,17 @@ impl World {
     /// facts `status`, `body.code` and `answer signed with`, each empty when the line has
     /// none. For a flow that holds a step to what it must be at either Dispatch.
     pub fn last_answer(&self, label: &str) -> Option<[String; 3]> {
-        let trace = self.recorder.trace();
-        let line = trace.lines.iter().rev().find(|line| line.label == label)?;
-        let fact = |name: &str| line.facts.get(name).cloned().unwrap_or_default();
-        Some([
-            fact("status"),
-            fact("body.code"),
-            fact("answer signed with"),
-        ])
+        self.recorder.last_answer(label)
     }
 
     /// One fact of the run's last request labelled `label`, as the trace keeps it.
     pub fn last_fact(&self, label: &str, fact: &str) -> Option<String> {
-        let trace = self.recorder.trace();
-        let line = trace.lines.iter().rev().find(|line| line.label == label)?;
-        line.facts.get(fact).cloned()
+        self.recorder.last_fact(label, fact)
     }
 
     /// How many requests the run has sent so far.
     pub fn requests_sent(&self) -> usize {
-        let trace = self.recorder.trace();
-        trace
-            .lines
-            .iter()
-            .filter(|line| !line.label.starts_with("outcome "))
-            .count()
+        self.recorder.requests_sent()
     }
 
     /// How many different enrollments the run has sent so far: one sent again counts once.
@@ -903,6 +889,11 @@ impl World {
                 timeout: pubky_dispatch_client::transport::TimeoutClass::Bulk,
             })
             .await
+    }
+
+    /// Number of lines in the trace, including outcomes and requests still in flight.
+    pub fn trace_len(&self) -> usize {
+        self.recorder.trace_len()
     }
 
     /// What this run showed so far.
@@ -960,6 +951,10 @@ impl Accounts {
 }
 
 impl Transport for Accounts {
+    fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(self.carry(request, None))
     }
@@ -994,7 +989,7 @@ impl OwnFiles {
 
 impl Homeserver for OwnFiles {
     fn get(&self, path: &str) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
-        self.files.get(self.identity, path.to_owned())
+        self.files.get(self.identity, path.to_owned(), None)
     }
 
     fn put(&self, path: &str, bytes: Vec<u8>) -> BoxFuture<'_, Result<(), TransportError>> {
@@ -1085,6 +1080,10 @@ mod tests {
     }
 
     impl Transport for GiveUp {
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.inner.sleep(ms)
+        }
+
         fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
             if !request.path_and_query.starts_with("/v1/enroll") {
                 return self.inner.send(request);

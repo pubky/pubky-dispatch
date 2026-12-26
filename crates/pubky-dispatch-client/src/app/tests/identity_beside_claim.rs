@@ -76,6 +76,10 @@ struct Own {
 }
 
 impl Transport for Own {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if !request.path_and_query.contains("/claims/") {
             return self.inner.send(request);
@@ -95,13 +99,14 @@ impl HomeserverReader for Home {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if identity != self.alice {
-            return self.inner.get(identity, path);
+            return self.inner.get(identity, path, limit_ms);
         }
         // The file is read when the answer is let go, not when it is asked for.
         Box::pin(self.arrivals.pass(Side::Identity, async move {
-            self.inner.get(identity, path).await
+            self.inner.get(identity, path, limit_ms).await
         }))
     }
 }

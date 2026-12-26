@@ -22,8 +22,8 @@ async fn test_zero_position_listing_restore_preserves_prerequisite() {
     Box::pin(wait_for_key(Continue::Restore)).await;
 }
 
-async fn wait_for_key(continuation: Continue) {
-    let p = Pair::with(
+fn listing_pair() -> Pair {
+    Pair::with(
         Named {
             collections: vec![crate::app::Collection::new(
                 "task_lists",
@@ -32,8 +32,13 @@ async fn wait_for_key(continuation: Continue) {
             ..named("tasks")
         },
         named("chat"),
-    );
-    let app = Box::pin(p.join()).await;
+    )
+}
+
+async fn move_to_generation_two(
+    p: &Pair,
+    app: &App,
+) -> (super::super::moves::Router, Arc<ScriptedDispatch>, App) {
     assert!(app.listing_owed().await.unwrap());
     let router = super::super::moves::Router::of(&p.w);
     let key = super::super::moves::next_key();
@@ -64,6 +69,11 @@ async fn wait_for_key(continuation: Continue) {
     assert_eq!(app.cursor().seq, 0);
     assert_eq!(app.own_identity().data_epoch(), 2);
     assert!(app.scope_key(2, "tasks").is_none());
+    (router, next, app)
+}
+
+#[track_caller]
+fn send_task_and_chat(p: &Pair, next: &ScriptedDispatch, app: &App) {
     for kind in ["tasks.item", "chat.item"] {
         next.send(
             &p.w.bob,
@@ -75,6 +85,56 @@ async fn wait_for_key(continuation: Continue) {
         )
         .unwrap();
     }
+}
+
+#[track_caller]
+fn publish_bundle(p: &Pair, next: &ScriptedDispatch, app: &App, app_id: [u8; 16]) {
+    for part in
+        pubky_dispatch_core::records::seal_bundle_parts(&p.w.alice, app.cert(), 1, 2, &|scope| {
+            matches!(scope, "tasks" | "chat")
+        })
+        .unwrap()
+    {
+        next.signer_op(OpKind::KeyBundlePut(
+            pubky_dispatch_core::ops::KeyBundlePut {
+                target_app_id: app_id,
+                bundle: part.bundle,
+                first_epoch: part.first_epoch,
+                last_epoch: part.last_epoch,
+            },
+        ))
+        .unwrap();
+    }
+}
+
+async fn assert_listing_complete(p: &Pair, app: &App) {
+    assert!(app.scope_key(2, "tasks").is_some());
+    assert!(
+        !app.listing_owed().await.unwrap(),
+        "the key lets the listing complete"
+    );
+    assert_eq!(
+        p.tasks
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(_, kind)| kind.as_str())
+            .collect::<Vec<_>>(),
+        ["tasks.item"]
+    );
+    assert_eq!(
+        p.chat.received.lock().unwrap().len(),
+        1,
+        "independent protocol is still handed once"
+    );
+}
+
+async fn wait_for_key(continuation: Continue) {
+    let p = listing_pair();
+    let app = Box::pin(p.join()).await;
+    let (router, next, mut app) = Box::pin(move_to_generation_two(&p, &app)).await;
+    send_task_and_chat(&p, &next, &app);
     for _ in 0..4 {
         app.receive_known(None).await.unwrap();
     }
@@ -125,45 +185,11 @@ async fn wait_for_key(continuation: Continue) {
         1,
         "no repeated handover"
     );
-    for part in
-        pubky_dispatch_core::records::seal_bundle_parts(&p.w.alice, app.cert(), 1, 2, &|scope| {
-            matches!(scope, "tasks" | "chat")
-        })
-        .unwrap()
-    {
-        next.signer_op(OpKind::KeyBundlePut(
-            pubky_dispatch_core::ops::KeyBundlePut {
-                target_app_id: app_id,
-                bundle: part.bundle,
-                first_epoch: part.first_epoch,
-                last_epoch: part.last_epoch,
-            },
-        ))
-        .unwrap();
-    }
+    publish_bundle(&p, &next, &app, app_id);
     for _ in 0..4 {
         app.receive_known(None).await.unwrap();
     }
-    assert!(app.scope_key(2, "tasks").is_some());
-    assert!(
-        !app.listing_owed().await.unwrap(),
-        "the key lets the listing complete"
-    );
-    assert_eq!(
-        p.tasks
-            .received
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, kind)| kind.as_str())
-            .collect::<Vec<_>>(),
-        ["tasks.item"]
-    );
-    assert_eq!(
-        p.chat.received.lock().unwrap().len(),
-        1,
-        "independent protocol is still handed once"
-    );
+    assert_listing_complete(&p, &app).await;
 }
 
 #[tokio::test]
@@ -194,47 +220,9 @@ enum GapContinue {
 }
 
 async fn gap_case(key_before_read: bool, continuation: GapContinue) {
-    let p = Pair::with(
-        Named {
-            collections: vec![crate::app::Collection::new(
-                "task_lists",
-                pubky_dispatch_core::ident::Policy::new("tasks", &["tasks"]),
-            )],
-            ..named("tasks")
-        },
-        named("chat"),
-    );
+    let p = listing_pair();
     let app = Box::pin(p.join_with(&[Permission::ListsRead])).await;
-    assert!(app.listing_owed().await.unwrap());
-    let router = super::super::moves::Router::of(&p.w);
-    let key = super::super::moves::next_key();
-    let next =
-        ScriptedDispatch::recovering(&p.w.alice, key.to_bytes(), p.w.clock.clone(), 2, 1).unwrap();
-    router.add(super::super::moves::NEXT, &next);
-    p.w.next_doc(|body| body.data_epoch = 2);
-    super::super::moves::publish_at(
-        &p.w,
-        &next,
-        pubky_dispatch_core::records::Inbox::new(
-            super::super::moves::NEXT,
-            key.verifying_key().to_bytes(),
-        ),
-        2,
-        Some(1),
-    );
-    let mut app = Box::pin(App::load(
-        router.env(&p.w, p.store.clone()),
-        p.set(),
-        World::config(),
-        app.app_id(),
-    ))
-    .await
-    .unwrap();
-    app.refresh_identity().await.unwrap();
-    app.follow_provider().await.unwrap();
-    assert_eq!(app.cursor().seq, 0);
-    assert_eq!(app.own_identity().data_epoch(), 2);
-    assert!(app.scope_key(2, "tasks").is_none());
+    let (router, next, mut app) = Box::pin(move_to_generation_two(&p, &app)).await;
     let backup = app.backup_layered().await.unwrap();
     let store = match continuation {
         GapContinue::InPlace => p.store.clone(),
@@ -266,37 +254,9 @@ async fn gap_case(key_before_read: bool, continuation: GapContinue) {
     p.tasks.gaps.lock().unwrap().clear();
     p.chat.gaps.lock().unwrap().clear();
     if key_before_read {
-        for part in pubky_dispatch_core::records::seal_bundle_parts(
-            &p.w.alice,
-            app.cert(),
-            1,
-            2,
-            &|scope| matches!(scope, "tasks" | "chat"),
-        )
-        .unwrap()
-        {
-            next.signer_op(OpKind::KeyBundlePut(
-                pubky_dispatch_core::ops::KeyBundlePut {
-                    target_app_id: app.app_id(),
-                    bundle: part.bundle,
-                    first_epoch: part.first_epoch,
-                    last_epoch: part.last_epoch,
-                },
-            ))
-            .unwrap();
-        }
+        publish_bundle(&p, &next, &app, app.app_id());
     }
-    for kind in ["tasks.item", "chat.item"] {
-        next.send(
-            &p.w.bob,
-            &p.w.bob_keys,
-            &p.w.bob_cert,
-            kind,
-            json!({}),
-            &[app.app_id()],
-        )
-        .unwrap();
-    }
+    send_task_and_chat(&p, &next, &app);
     for _ in 0..4 {
         app.receive_known(None).await.unwrap();
     }
@@ -312,49 +272,12 @@ async fn gap_case(key_before_read: bool, continuation: GapContinue) {
             p.chat.received.lock().unwrap().is_empty(),
             "shared gap holds every protocol"
         );
-        for part in pubky_dispatch_core::records::seal_bundle_parts(
-            &p.w.alice,
-            app.cert(),
-            1,
-            2,
-            &|scope| matches!(scope, "tasks" | "chat"),
-        )
-        .unwrap()
-        {
-            next.signer_op(OpKind::KeyBundlePut(
-                pubky_dispatch_core::ops::KeyBundlePut {
-                    target_app_id: app.app_id(),
-                    bundle: part.bundle,
-                    first_epoch: part.first_epoch,
-                    last_epoch: part.last_epoch,
-                },
-            ))
-            .unwrap();
-        }
+        publish_bundle(&p, &next, &app, app.app_id());
         for _ in 0..4 {
             app.receive_known(None).await.unwrap();
         }
     }
     assert_eq!(*p.tasks.gaps.lock().unwrap(), [(0, true)]);
     assert_eq!(*p.chat.gaps.lock().unwrap(), [(0, true)]);
-    assert!(app.scope_key(2, "tasks").is_some());
-    assert!(
-        !app.listing_owed().await.unwrap(),
-        "the key lets the listing complete"
-    );
-    assert_eq!(
-        p.tasks
-            .received
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(_, kind)| kind.as_str())
-            .collect::<Vec<_>>(),
-        ["tasks.item"]
-    );
-    assert_eq!(
-        p.chat.received.lock().unwrap().len(),
-        1,
-        "independent protocol is still handed once"
-    );
+    assert_listing_complete(&p, &app).await;
 }

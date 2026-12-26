@@ -679,9 +679,9 @@ impl IdentityDoc {
         }
     }
 
-    /// Check that `later` may follow this document at an app (Dispatch wire 3.3): a higher
-    /// version at no lower generation, the same data epoch or a higher one, and no App ID in
-    /// `apps` that this one lists in `removed`.
+    /// Check that `later` may follow this document at an app of its identity (Dispatch wire 3.3):
+    /// a higher version at no lower generation, the same data epoch or a higher one, and no App
+    /// ID in `apps` that this one lists in `removed`.
     ///
     /// # Errors
     ///
@@ -716,9 +716,10 @@ impl IdentityDoc {
 }
 
 /// The `identity.json` bodies an app has seen, one hash per identity and version, from any
-/// source (Dispatch wire 3.3, "Equivocation"). A second body at one version shows equivocation:
-/// the app stops acting on that identity, sending to it included, or on anything at all when
-/// it is its own, and alerts the user.
+/// source, as an app keeps them of its own identity (Dispatch wire 3.3, "Equivocation"). A
+/// second body at one version shows equivocation: the app stops acting on anything at all, and
+/// alerts the user. Another identity's document goes by the newest one held
+/// ([`IdentityDoc::compare`]).
 #[derive(Clone, Debug, Default)]
 pub struct SeenBodies {
     seen: BTreeMap<([u8; 32], u64), [u8; 32]>,

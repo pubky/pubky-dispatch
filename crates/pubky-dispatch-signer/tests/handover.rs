@@ -12,9 +12,10 @@ mod common;
 use std::sync::{Arc, Mutex};
 
 use common::*;
-use pubky_dispatch_client::StoreError;
 use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, StoreHandle, WriteBatch};
 use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
+use pubky_dispatch_client::transport::MockTransport;
+use pubky_dispatch_client::{ClientError, StoreError, TransportError};
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::{AppKeys, HandoverKey, IdentityKey};
@@ -93,6 +94,20 @@ async fn receive(
     vault: Arc<dyn SecretVault>,
 ) -> Result<Signer, SignerError> {
     Signer::receive_hand_over(env, target, one_time_vault(), vault).await
+}
+
+/// Leave backup writes blocked until the caller has kept or dropped the new signer.
+async fn receive_with_backup_blocked(
+    world: &World,
+    target: &ReceivingApp,
+) -> Result<Signer, SignerError> {
+    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
+    receive(
+        world.env(Arc::new(MemoryStore::new())),
+        target,
+        empty_vault(),
+    )
+    .await
 }
 
 /// The new signer resumes its take-over with the same one-time key.
@@ -423,6 +438,38 @@ async fn test_hand_over_target_expired_by_the_dispatchs_time_is_refused() {
         SignerError::Refused(Refusal::TargetNotCurrent)
     );
     assert_eq!(world.dispatch.stored_handover(), None);
+}
+
+#[tokio::test]
+async fn test_take_over_keeps_the_client_ids() {
+    // The hand-over carries the client ID each listed app was approved with, and the new
+    // signer's own backup carries them on (Dispatch wire 3.12, 3.13).
+    let world = World::new();
+    let mut s = setup(&world).await;
+    let other = App::with_keys(
+        AppKeys::from_secrets([5; 32], [6; 32]),
+        &["notes"],
+        None,
+        [10; 32],
+    );
+    let other = other.as_client("tasks.example", [10; 32]);
+    world.approve(&mut s.old, &other).await;
+    s.hand_over().await.unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let new = receive(world.env(store), &s.target, empty_vault())
+        .await
+        .unwrap();
+    let apps = new.apps().unwrap();
+    let shown: Vec<Option<&str>> = apps.iter().map(|app| app.client_id.as_deref()).collect();
+    assert_eq!(shown, [Some("app.example"), Some("tasks.example")]);
+    let mut backed_up: Vec<String> = world
+        .backup()
+        .clients()
+        .iter()
+        .map(|client| client.client_id.clone())
+        .collect();
+    backed_up.sort_unstable();
+    assert_eq!(backed_up, ["app.example", "tasks.example"]);
 }
 
 #[tokio::test]
@@ -1652,15 +1699,10 @@ async fn test_take_back_sent_again_and_read_back_has_won() {
         let world = World::new();
         let mut s = setup(&world).await;
         s.hand_over().await.unwrap();
-        *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
         drop(
-            receive(
-                world.env(Arc::new(MemoryStore::new())),
-                &s.target,
-                empty_vault(),
-            )
-            .await
-            .unwrap(),
+            receive_with_backup_blocked(&world, &s.target)
+                .await
+                .unwrap(),
         );
         *world.homeserver.failing_path.lock().unwrap() = None;
         let requests = world.transport.requests().len();
@@ -1703,15 +1745,10 @@ async fn test_take_back_asked_again_after_a_refusal_is_the_same_bytes() {
     let world = World::new();
     let mut s = setup(&world).await;
     s.hand_over().await.unwrap();
-    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     drop(
-        receive(
-            world.env(Arc::new(MemoryStore::new())),
-            &s.target,
-            empty_vault(),
-        )
-        .await
-        .unwrap(),
+        receive_with_backup_blocked(&world, &s.target)
+            .await
+            .unwrap(),
     );
     *world.homeserver.failing_path.lock().unwrap() = None;
     let requests = world.transport.requests().len();
@@ -1897,14 +1934,9 @@ async fn test_take_back_leaves_no_alert_that_another_install_signs() {
     let world = World::new();
     let mut s = setup(&world).await;
     s.hand_over().await.unwrap();
-    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let new = receive(
-        world.env(Arc::new(MemoryStore::new())),
-        &s.target,
-        empty_vault(),
-    )
-    .await
-    .unwrap();
+    let new = receive_with_backup_blocked(&world, &s.target)
+        .await
+        .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
     let install = new.install_id();
     let _ = s.old.resume().await;
@@ -2201,6 +2233,66 @@ async fn test_hand_over_take_over_detects_competing_abort_backup_on_same_prev() 
 }
 
 #[tokio::test]
+async fn test_take_over_that_won_backs_up_without_its_service() {
+    // The hand-over's service took the new signer's version, and is gone before its key is
+    // installed. The new signer writes its backup over that of the version handed over all the
+    // same. Over any other install's it asks the service first, which may serve that one.
+    for handed_over in [true, false] {
+        let world = World::new();
+        let mut s = setup(&world).await;
+        s.hand_over().await.unwrap();
+        let store = Arc::new(MemoryStore::new());
+        let vault = Arc::new(Flaky {
+            inner: Vault(Mutex::new(None)),
+            failing: Mutex::new(true),
+            failing_delete: Mutex::new(false),
+        });
+        let received = receive(world.env(store.clone()), &s.target, vault.clone()).await;
+        assert!(matches!(received, Err(SignerError::Key(_))));
+        *vault.failing.lock().unwrap() = false;
+        let won = world.dispatch.identity_doc().unwrap();
+        assert_eq!(won.version(), s.handed.version() + 1);
+        if !handed_over {
+            // Of an account from before this one.
+            let mut body = s.handed.body().clone();
+            body.apps.clear();
+            body.signer = [7; 16];
+            let other = IdentityDoc::sign(&world.key, body).unwrap();
+            let created = world.dispatch.created() - 1_000;
+            let bytes = common::backup_of(&world, &other, created, &[]);
+            world.homeserver.set(SIGNER_BACKUP_PATH, bytes);
+        }
+        let held = world.homeserver.file(SIGNER_BACKUP_PATH);
+
+        let mut env = world.env(store.clone());
+        env.transport = Arc::new(MockTransport::with_handler(|_| {
+            Err(TransportError::Connect("gone".into()))
+        }));
+        let resumed = resume_receiving(env, world.key.public(), vault.clone()).await;
+        if handed_over {
+            let error = resumed.unwrap_err();
+            assert!(
+                matches!(error, SignerError::Dispatch(ClientError::Transport(_))),
+                "{error:?}"
+            );
+            assert_eq!(world.backup().identity_doc().hash(), won.hash());
+        } else {
+            let signer = resumed.unwrap();
+            assert!(signer.alerts().contains(&Alert::BackupNotWritten));
+            assert!(world.homeserver.file(SIGNER_BACKUP_PATH) == held);
+        }
+
+        let keyring = IdentityKeyring::open(vault).unwrap();
+        let mut new = Signer::open(world.env(store), keyring).await.unwrap();
+        new.resume().await.unwrap();
+        assert!(!new.alerts().contains(&Alert::BackupNotWritten));
+        assert_eq!(world.backup().identity_doc().hash(), won.hash());
+        assert_eq!(world.published().unwrap().hash(), won.hash());
+        signs_on(&world, &mut new).await;
+    }
+}
+
+#[tokio::test]
 async fn test_hand_over_take_over_refuses_further_signing_until_backup_confirmed() {
     // While the Homeserver backup write/read-back confirmation for a take-over fails, the new
     // signer neither publishes its take-over nor signs any further version
@@ -2298,10 +2390,9 @@ async fn test_hand_over_take_over_and_old_signer_recover_on_fresh_empty_homeserv
     let mut s = setup(&world).await;
     s.hand_over().await.unwrap();
 
-    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let store = Arc::new(MemoryStore::new());
-    let vault = empty_vault();
-    let mut new = receive(world.env(store), &s.target, vault).await.unwrap();
+    let mut new = receive_with_backup_blocked(&world, &s.target)
+        .await
+        .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
     *world.homeserver.down.lock().unwrap() = true;
 
@@ -2347,10 +2438,9 @@ async fn test_hand_over_old_signer_takes_back_on_fresh_empty_homeserver_when_suc
     let mut s = setup(&world).await;
     s.hand_over().await.unwrap();
 
-    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let store = Arc::new(MemoryStore::new());
-    let vault = empty_vault();
-    let _lost_new = receive(world.env(store), &s.target, vault).await.unwrap();
+    let _lost_new = receive_with_backup_blocked(&world, &s.target)
+        .await
+        .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
     *world.homeserver.down.lock().unwrap() = true;
 
@@ -3106,14 +3196,7 @@ async fn test_hand_over_after_a_cleared_conflict_is_sealed_above_the_spent_versi
 /// the Dispatch still at the new signer's first version. Returns the new signer.
 async fn take_back_refused_for_good(world: &World, s: &mut Setup) -> Signer {
     s.hand_over().await.unwrap();
-    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let new = receive(
-        world.env(Arc::new(MemoryStore::new())),
-        &s.target,
-        empty_vault(),
-    )
-    .await
-    .unwrap();
+    let new = receive_with_backup_blocked(world, &s.target).await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
     world.dispatch.fail_next(DispatchFault::Error {
         path: "/identity".into(),
@@ -3222,14 +3305,9 @@ async fn test_hand_over_takes_effect_after_a_reopen_and_deletes_the_key() {
     let world = World::new();
     let mut s = setup(&world).await;
     s.hand_over().await.unwrap();
-    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let mut new = receive(
-        world.env(Arc::new(MemoryStore::new())),
-        &s.target,
-        empty_vault(),
-    )
-    .await
-    .unwrap();
+    let mut new = receive_with_backup_blocked(&world, &s.target)
+        .await
+        .unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
     assert!(matches!(
         s.old.resume().await.unwrap_err(),
@@ -3504,16 +3582,7 @@ async fn test_take_back_asked_again_raises_the_alarm_for_an_older_generation_cop
 /// old install see it without proof. Returns the new signer's first version.
 async fn successor_without_proof(world: &World, s: &mut Setup) -> IdentityDoc {
     s.hand_over().await.unwrap();
-    *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    drop(
-        receive(
-            world.env(Arc::new(MemoryStore::new())),
-            &s.target,
-            empty_vault(),
-        )
-        .await
-        .unwrap(),
-    );
+    drop(receive_with_backup_blocked(world, &s.target).await.unwrap());
     *world.homeserver.failing_path.lock().unwrap() = None;
     assert!(matches!(
         s.old.resume().await.unwrap_err(),
@@ -3909,15 +3978,11 @@ async fn test_take_back_carries_an_earlier_time() {
         s.old.resume().await.unwrap();
         s.old.run_due().await.unwrap();
         s.hand_over().await.unwrap();
-        *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-        let new = receive(
-            world.env(Arc::new(MemoryStore::new())),
-            &s.target,
-            empty_vault(),
-        )
-        .await
-        .unwrap();
-        drop(new);
+        drop(
+            receive_with_backup_blocked(&world, &s.target)
+                .await
+                .unwrap(),
+        );
         *world.homeserver.failing_path.lock().unwrap() = None;
         let Setup { old, old_store, .. } = s;
         drop(old);

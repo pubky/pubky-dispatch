@@ -17,15 +17,7 @@ async fn backup_layer(world: &World, corrupt: bool) -> FlowResult {
         set_of(&tasks, &chat)?,
     ))
     .await?;
-    let (shop_tasks, shop_chat) = both();
-    let mut shop = Box::pin(joined_with_both(
-        world,
-        &bob,
-        &mut bob_signer,
-        "shop",
-        set_of(&shop_tasks, &shop_chat)?,
-    ))
-    .await?;
+    let mut shop = Box::pin(joined_tasks_and_chat(world, &bob, &mut bob_signer, "shop")).await?;
     wallet.keep_peer(&bob.public()).await?;
     world.advance_ms(STEP_MS);
     shop.send(OutgoingMessage::new(

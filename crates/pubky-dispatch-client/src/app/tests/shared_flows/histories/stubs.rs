@@ -152,9 +152,7 @@ async fn interrupted_history_read(dropped: bool) {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&first));
-    name_root(&mut phone, root).await;
+    let (first, _) = name_index_with_a(&s, &mut phone).await;
     let target = s.target("b");
     phone
         .put_record(&target, &value(&["2"]), vec![])
@@ -241,9 +239,7 @@ async fn test_history_after_a_dropped_receive_keeps_the_earlier_stub() {
 async fn test_history_offline_uses_the_saved_index() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, _) = name_index_with_a(&s, &mut phone).await;
     phone.receive(None).await.unwrap();
     background(&s, &mut phone).await;
     // Only "c" was found absent after the last read of the history record.
@@ -344,25 +340,42 @@ async fn test_history_is_unknown_while_stubs_may_hide_that_a_record_moved() {
         let root = put_index(&s, &phone, &[file.clone(), other]);
         name_root(&mut phone, root).await;
         s.w.dispatch.lock().max_page_scan = Some(1);
-        let mut pages = 0;
-        loop {
-            {
+        // Each write here is a batch of one, so each read must advance one position.
+        let start = tablet.cursor().seq;
+        let head = s.w.dispatch.seq();
+        assert!(head > start + 3, "expected more than two interrupted reads");
+        for seq in start + 1..=head {
+            let limit = {
                 let mut dispatch = s.w.dispatch.lock();
-                dispatch.feed_limit = Some(dispatch.feed_reads + 1);
-            }
+                let limit = dispatch.feed_reads + 1;
+                dispatch.feed_limit = Some(limit);
+                limit
+            };
             let read = tablet.receive_known(None).await;
-            let case = format!("deleted {deleted}, page {pages}");
+            let case = format!("deleted {deleted}, position {seq} of {head}");
+            if seq == head {
+                read.unwrap();
+            } else {
+                let error = read.unwrap_err();
+                assert_eq!(
+                    error.code(),
+                    Some(ErrorCode::Unavailable),
+                    "{case}: {error:?}"
+                );
+            }
+            assert_eq!(s.w.dispatch.lock().feed_reads, limit, "{case}");
+            assert_eq!(tablet.cursor().seq, seq, "{case}");
             assert_eq!(moved(&s, &tablet, "b").await, MOVED_LATER, "{case}");
             assert_eq!(look_up(&s, &tablet, &["b"]).await, [FOUND_LATER], "{case}");
-            if read.is_ok() {
-                break;
-            }
-            pages += 1;
         }
-        assert!(pages > 2, "{pages}");
         background(&s, &mut tablet).await;
         let listed = Moved::Listed(vec![file.name]);
         assert_eq!(moved(&s, &tablet, "b").await, listed, "{deleted}");
+        assert_eq!(
+            look_up(&s, &tablet, &["b"]).await,
+            [Found::Values(vec![value(&["1"])])],
+            "{deleted}"
+        );
     }
 }
 
@@ -545,9 +558,7 @@ async fn test_history_record_not_taken_is_read_again_after_no_answer() {
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
         if case == "earlier record" {
-            let file = put_file(&s, &phone, &[("a", &["1"])]);
-            let root = put_index(&s, &phone, &[file]);
-            name_root(&mut phone, root).await;
+            name_index_with_a(&s, &mut phone).await;
         }
         let before = at_the_dispatch(&s, &phone);
         let file = put_file(&s, &phone, &[("b", &["1"])]);

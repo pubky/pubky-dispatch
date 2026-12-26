@@ -68,6 +68,17 @@ async fn restore_elsewhere(w: &World, backup: &AppBackup) -> App {
     .unwrap()
 }
 
+async fn restore_through_router(w: &World, router: &Router, backup: &AppBackup) -> App {
+    App::restore(
+        router.env(w, Arc::new(MemoryStore::new())),
+        w.protocol.clone(),
+        World::config(),
+        backup,
+    )
+    .await
+    .unwrap()
+}
+
 /// The requests of `transport` with this method whose path and query contain `path`.
 fn requests(transport: &MockTransport, method: &str, path: &str) -> usize {
     transport
@@ -763,14 +774,7 @@ async fn test_pause_not_set_by_a_move_while_a_restore_registers_its_key() {
     let mut old = moves::join(&w, &router).await;
     let backup = old.backup().await.unwrap();
     assert!(old.rotate().await.unwrap());
-    let mut app = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut app = restore_through_router(&w, &router, &backup).await;
     app.refresh_identity().await.unwrap();
     w.dispatch.fail_next(Fault::Unreachable {
         path: "ops".into(),
@@ -819,14 +823,7 @@ async fn test_restore_from_before_a_move_registers_its_own_key_at_the_next_servi
     router.add(NEXT, &next);
     let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
     moves::publish_at(&w, &next, inbox, 2, None);
-    let mut app = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut app = restore_through_router(&w, &router, &backup).await;
     app.refresh_identity().await.unwrap();
     for _ in 0..4 {
         let _ = app.receive(None).await;
@@ -848,14 +845,7 @@ async fn test_restore_after_a_loss_registers_one_key_at_the_next_service() {
     let mut old = moves::join(&w, &router).await;
     let backup = old.backup().await.unwrap();
     let next = declare_loss(&w, &router);
-    let mut app = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut app = restore_through_router(&w, &router, &backup).await;
     app.refresh_identity().await.unwrap();
     for _ in 0..2 {
         assert!(!app.receive(None).await.unwrap().stopped);
@@ -882,14 +872,7 @@ async fn test_restore_after_a_loss_registers_above_the_key_another_copy_register
     }
     let me = old.app_id();
     assert_eq!(next.app(&me).receive_n, Some(1));
-    let mut app = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut app = restore_through_router(&w, &router, &backup).await;
     app.refresh_identity().await.unwrap();
     for _ in 0..2 {
         assert!(!app.receive(None).await.unwrap().stopped);
@@ -915,14 +898,7 @@ async fn test_restore_after_a_loss_registers_its_key_before_it_uploads() {
     old.receive(None).await.unwrap();
     let me = old.app_id();
     assert_eq!(next.app(&me).receive_n, Some(1));
-    let mut app = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut app = restore_through_router(&w, &router, &backup).await;
     app.refresh_identity().await.unwrap();
     let from = router.log().len();
     app.follow_provider().await.unwrap();
@@ -1002,14 +978,7 @@ async fn loss_while_the_service_takes_no_key(records: usize) -> Vec<String> {
     old.receive(None).await.unwrap();
     let me = old.app_id();
     assert_eq!(next.app(&me).receive_n, Some(1));
-    let mut app = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut app = restore_through_router(&w, &router, &backup).await;
     app.keep_evidence(kept.collect()).await.unwrap();
     app.refresh_identity().await.unwrap();
     // Refused with its record, the record alone, then the key.
@@ -1174,14 +1143,7 @@ async fn test_restore_key_a_move_registers_is_the_restores_own() {
     let router = Router::of(&w);
     let mut old = moves::join(&w, &router).await;
     let backup = old.backup().await.unwrap();
-    let mut app = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut app = restore_through_router(&w, &router, &backup).await;
     w.dispatch.fail_next(Fault::Unreachable {
         path: "ops".into(),
         after: 0,
@@ -2197,14 +2159,7 @@ async fn test_pause_not_hidden_by_a_device_sync_from_before_a_provider_loss() {
         let mut app = moves::join(&w, &router).await;
         app.set_multi_device(true).await.unwrap();
         let backup = app.backup().await.unwrap();
-        let mut device = App::restore(
-            router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-            w.protocol.clone(),
-            World::config(),
-            &backup,
-        )
-        .await
-        .unwrap();
+        let mut device = restore_through_router(&w, &router, &backup).await;
         device.receive(None).await.unwrap();
         for _ in 0..3 {
             w.clock.advance_ms(1_000);
@@ -2242,14 +2197,7 @@ async fn test_pause_not_hidden_by_a_shared_key_no_service_registered() {
     let mut app = w.join("wallet").await;
     app.set_multi_device(true).await.unwrap();
     let backup = app.backup().await.unwrap();
-    let mut device = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut device = restore_elsewhere(&w, &backup).await;
     device.receive(None).await.unwrap();
     app.take_device_keys(device.device_keys()).await.unwrap();
     w.clock.advance_ms(1_000);

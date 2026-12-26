@@ -2155,19 +2155,8 @@ fn own_newer(world: &World, doc: &IdentityDoc, version: u64) -> (IdentityDoc, Ve
     body.version = version;
     body.data_epoch = 2;
     let newer = IdentityDoc::sign(&world.key, body).unwrap();
-    let records = SignerRecords::new(
-        IdentityKey::from_secret(SECRET),
-        newer.clone(),
-        world.backup().account_created(),
-        &[],
-        &[],
-        Limits::default(),
-        &[],
-        None,
-    )
-    .unwrap();
-    let backup = SignerBackup::seal(&world.key, &records).unwrap();
-    (newer, serde_json::to_vec(&backup).unwrap())
+    let backup = backup_of(world, &newer, world.backup().account_created(), &[]);
+    (newer, backup)
 }
 
 #[tokio::test]

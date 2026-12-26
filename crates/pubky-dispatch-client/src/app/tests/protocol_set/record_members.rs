@@ -210,14 +210,7 @@ async fn test_record_members_restore_holds_unsigned_edits_aside() {
             .any(|e| matches!(e, AppEvent::RecordEditsHeld { protocols, accepts_changed: false, .. } if protocols == &["tasks".to_string()]))
     );
     drop(in_place);
-    let mut fresh = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut fresh = p.restore_fresh(&backup).await;
     assert!(!fresh.protocol_record("tasks").await.unwrap().pending);
     assert_eq!(
         fresh.held_record_edit("tasks").await.unwrap(),
@@ -316,15 +309,7 @@ async fn finish_pending_removal(other_chat: u64) -> (AppRecord, AppRecord, u64) 
     later
         .protocols
         .insert("chat".into(), member(other_chat).unwrap());
-    let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
-    p.w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    let later = p.put_wallet_record(later);
     usage(app.publish_record().await, "chat");
     assert!(app.protocol_record("tasks").await.unwrap().pending);
     let before_renewal = p.w.dispatch.seq();
@@ -454,14 +439,7 @@ async fn test_record_members_fresh_restore_holds_the_backups_offer_aside() {
     );
     let backup = app.backup().await.unwrap();
     drop(app);
-    let mut restored = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = p.restore_fresh(&backup).await;
     assert!(!restored.protocol_record("tasks").await.unwrap().pending);
     let offer = restored.held_record_edit("tasks").await.unwrap().unwrap();
     assert_eq!(Some(offer.clone()), held(Some(9), RecordExpiry::At(until)));
@@ -470,14 +448,7 @@ async fn test_record_members_fresh_restore_holds_the_backups_offer_aside() {
     let policy = restored.protocol_record("tasks").await.unwrap().expiry;
     assert_ne!(policy, RecordExpiry::At(until));
     let again = restored.backup().await.unwrap();
-    let mut second = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &again,
-    )
-    .await
-    .unwrap();
+    let mut second = p.restore_fresh(&again).await;
     assert_eq!(
         second.held_record_edit("tasks").await.unwrap(),
         Some(offer.clone())
@@ -692,14 +663,7 @@ async fn test_record_members_fresh_restore_keeps_a_withdrawal_made_after_the_bac
     let withdrawal = app.record().clone();
     drop(app);
 
-    let mut restored = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = p.restore_fresh(&backup).await;
     p.w.clock.advance_ms(1);
     restored.receive(None).await.unwrap();
     assert_eq!(p.w.dispatch.app(&id).record.as_ref(), Some(&withdrawal));
@@ -729,12 +693,7 @@ async fn test_record_members_restored_app_signs_on_the_record_published_since() 
         }
         let backup = app.backup().await.unwrap();
         drop(app);
-        let fresh = || {
-            p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>)
-        };
-        let mut other = App::restore(fresh(), p.set(), World::config(), &backup)
-            .await
-            .unwrap();
+        let mut other = p.restore_fresh(&backup).await;
         other.receive(None).await.unwrap();
         p.w.clock.advance_ms(1);
         other
@@ -744,7 +703,7 @@ async fn test_record_members_restored_app_signs_on_the_record_published_since() 
         let withdrawal = other.record().clone();
         drop(other);
 
-        let env = if in_place { p.env() } else { fresh() };
+        let env = if in_place { p.env() } else { p.fresh_env() };
         let mut restored = App::restore(env, p.set(), World::config(), &backup)
             .await
             .unwrap();
@@ -820,14 +779,7 @@ async fn test_record_members_backup_with_a_held_and_a_pending_edit_restores_both
     assert!(app.protocol_record("chat").await.unwrap().pending);
     let backup = app.backup().await.unwrap();
     let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
-    let mut restored = App::restore(
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        p.set(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = p.restore_fresh(&backup).await;
     for name in ["tasks", "chat"] {
         let edit = restored.held_record_edit(name).await.unwrap().unwrap();
         assert_eq!(edit.member, payload_member(big));
@@ -941,16 +893,7 @@ async fn test_record_members_newest_held_edit_replaces_the_one_held_and_is_told_
     app = p.load(id).await.unwrap();
     // The read of the base after the load, before the edit (Dispatch spec 4.2).
     app.read_base_after_load().await.unwrap();
-    let told: Vec<Vec<String>> = app
-        .unacknowledged_events()
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|e| match e {
-            AppEvent::RecordEditsHeld { protocols, .. } => Some(protocols),
-            _ => None,
-        })
-        .collect();
+    let told = told_held(&mut app).await;
     assert_eq!(told, [vec!["chat"], vec!["chat"], vec!["tasks"]]);
     assert_eq!(
         app.held_record_edit("chat").await.unwrap(),
@@ -1202,12 +1145,7 @@ async fn test_record_members_restored_app_takes_the_dispatchs_record_of_the_same
     let unaccepted = record(&app);
     let backup = app.backup().await.unwrap();
     drop(app);
-    let fresh = || {
-        p.w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>)
-    };
-    let mut other = App::restore(fresh(), p.set(), World::config(), &earlier)
-        .await
-        .unwrap();
+    let mut other = p.restore_fresh(&earlier).await;
     other.receive(None).await.unwrap();
     other
         .set_protocol_member("tasks", None, None)
@@ -1218,9 +1156,7 @@ async fn test_record_members_restored_app_takes_the_dispatchs_record_of_the_same
     assert_eq!(accepted.updated_at(), unaccepted.updated_at());
     assert_ne!(accepted.body(), unaccepted.body());
 
-    let mut restored = App::restore(fresh(), p.set(), World::config(), &backup)
-        .await
-        .unwrap();
+    let mut restored = p.restore_fresh(&backup).await;
     assert_eq!(restored.record(), unaccepted.signed());
     restored.receive(None).await.unwrap();
     assert_eq!(restored.record(), accepted.signed());

@@ -4,6 +4,8 @@
 //! No text quotes a body, a message, a key or a document: each names the rule or the
 //! member that failed.
 
+use std::ops::Range;
+
 use pubky_dispatch_core::http::{ErrorCode, Retry};
 
 use crate::error::{BatchError, ClientError, StoreError, TransportError};
@@ -165,7 +167,9 @@ pub enum Refusal {
     /// first, one per call, and none of which it overtakes: its own batch is kept unsent
     /// behind them ([`AppError::Kept`]), to go after them. The host reads
     /// ([`super::App::receive`]), which sends the kept batches again oldest first, and finds
-    /// its batch's fate with [`super::App::kept_batch`].
+    /// its batch's fate with [`super::App::kept_batch`]. A batch that may wait is kept so
+    /// without a resend of any ([`super::OpBatch::may_wait`]). Inside [`AppError::Ahead`]
+    /// nothing of the write is kept.
     KeptBatchesAhead(KeptAhead),
     /// After a provider loss, the new service's deny list has no room for this app's deny
     /// entries: `over` of them don't fit, and the service merged nothing of the upload, or
@@ -389,13 +393,15 @@ pub enum AppError {
     /// A write's resend of the oldest batch kept from an earlier call failed with `error`,
     /// on the network or the Dispatch, other than `410 moved`: nothing of the write was kept
     /// or sent, since no write overtakes a kept batch. `ahead` names that batch and how long
-    /// it has been kept ([`KeptAhead`]).
+    /// it has been kept ([`KeptAhead`]). A batch that may wait fails with this too when it was
+    /// built before what a kept one writes and any is left after the resend, also when that
+    /// passed, or ended in `410 moved` ([`super::OpBatch::may_wait`]).
     /// [`AppError::code`] and [`AppError::unkept`] see through this variant.
     #[error("a batch kept from an earlier call is ahead and couldn't be sent: {error}")]
     Ahead {
         /// The kept batch ahead.
         ahead: KeptAhead,
-        /// Why its resend failed.
+        /// Why its resend failed, or [`Refusal::KeptBatchesAhead`] when it wasn't sent.
         error: Box<AppError>,
     },
 }
@@ -417,6 +423,30 @@ impl AppError {
             AppError::Dispatch(error) => error.code_text(),
             _ => None,
         }
+    }
+
+    /// The wait a Dispatch asks for that answered `429 rate_limited`, or an unknown code that asks
+    /// to try again later (Dispatch wire 7.6): from `now`, by the device clock. An answer given
+    /// before the body was read asks for one too, though it is final for nothing.
+    pub(super) fn asked_wait(&self, now: u64) -> Option<Range<u64>> {
+        let AppError::Dispatch(answer) = self else {
+            return None;
+        };
+        let seconds = match answer {
+            ClientError::BodyUnread {
+                code: ErrorCode::RateLimited,
+                retry_after,
+                ..
+            } => *retry_after,
+            ClientError::Dispatch { retry_after, .. }
+            | ClientError::UnknownCode { retry_after, .. } => {
+                let asks = answer.retry() == Some(Retry::AfterRetryAfter);
+                retry_after.filter(|_| asks)
+            }
+            _ => None,
+        };
+        let wait_ms = seconds?.saturating_mul(1000);
+        Some(now..now.saturating_add(wait_ms))
     }
 
     /// The error, without the [`AppError::Kept`] or [`AppError::Ahead`] around it.
@@ -883,6 +913,41 @@ mod tests {
             });
             assert_eq!(refused_for_good(&error), None, "{code}");
             assert_eq!(refused_at(&error), None, "{code}");
+        }
+    }
+
+    /// Also one that didn't read the body asks for a wait, and none is too long to count with.
+    #[test]
+    fn test_asked_wait_is_the_retry_after_of_a_rate_limit() {
+        let unread = |status, code| {
+            AppError::Dispatch(ClientError::BodyUnread {
+                status,
+                code,
+                retry_after: Some(5),
+            })
+        };
+        let read = |code, retry_after| {
+            AppError::Dispatch(ClientError::Dispatch {
+                status: 429,
+                code,
+                message: String::new(),
+                current: serde_json::Value::Null,
+                known_version: None,
+                retry_after,
+                head_present: false,
+            })
+        };
+        let limited = ErrorCode::RateLimited;
+        for (error, wait) in [
+            (read(limited, Some(5)), Some(7..5_007)),
+            (read(limited, Some(u64::MAX)), Some(7..u64::MAX)),
+            (read(limited, None), None),
+            (read(ErrorCode::QuotaExceeded, Some(5)), None),
+            (unread(429, limited), Some(7..5_007)),
+            (unread(413, ErrorCode::TooLarge), None),
+            (AppError::Transport(TransportError::Timeout), None),
+        ] {
+            assert_eq!(error.asked_wait(7), wait, "{error:?}");
         }
     }
 

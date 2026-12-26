@@ -12,8 +12,8 @@ use std::time::Duration;
 use pubky_dispatch::{
     keys::KeyId,
     store::{
-        DatabaseConfig, ErasedKey, HeldIdentity, NewAccount, RECOVERY_KEEPS, Recovery, Store,
-        StoreError, recovery_clears,
+        AccountTxn, DatabaseConfig, ErasedKey, HeldIdentity, NewAccount, RECOVERY_KEEPS, Recovery,
+        Store, StoreError, recovery_clears,
         testing::{TestDatabase, test_database},
     },
 };
@@ -93,15 +93,20 @@ async fn fixture() -> Option<Fixture> {
     Some(Fixture { db })
 }
 
+#[track_caller]
+fn expect_account(result: Result<Option<AccountTxn>, StoreError>) -> AccountTxn {
+    result.expect("begin").expect("account")
+}
+
 /// Append one chain item: a new seq, and the chain head moved to it.
-fn append(txn: &mut pubky_dispatch::store::AccountTxn, hash: u8) -> u64 {
+fn append(txn: &mut AccountTxn, hash: u8) -> u64 {
     let seq = txn.next_seq().expect("seq");
     txn.set_chain_head(seq, [hash; 32]).expect("chain head");
     seq
 }
 
 /// The PID of the backend serving `txn`'s connection.
-async fn backend_pid(txn: &mut pubky_dispatch::store::AccountTxn) -> i32 {
+async fn backend_pid(txn: &mut AccountTxn) -> i32 {
     sqlx::query_scalar("SELECT pg_backend_pid()")
         .fetch_one(txn.conn())
         .await
@@ -124,12 +129,7 @@ async fn test_store_creates_account_once() {
     let Some(fx) = fixture().await else { return };
     let account = fx.account(ID_A).await;
     assert!(!fx.store().create_account(&account).await.expect("again"));
-    let txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let txn = expect_account(fx.store().begin(ID_A).await);
     let head = txn.head();
     assert_eq!(head.id, ID_A);
     assert_eq!(head.generation, 1);
@@ -190,12 +190,7 @@ async fn test_store_kept_exclusion_schema_requires_event_provenance() {
     .await
     .expect("document exclusion");
     connection.close().await.expect("close");
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     let kept = txn.kept_entries().await.expect("kept entries");
     assert_eq!(kept.len(), 1);
     assert_eq!(kept[0].reason, pubky_dispatch::store::KeptReason::Document);
@@ -232,12 +227,7 @@ async fn test_store_kept_exclusion_reader_rejects_unknown_event_time() {
         .await
         .expect("corrupted event");
     connection.close().await.expect("close");
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     assert!(matches!(
         txn.kept_entries().await,
         Err(StoreError::Corrupt("a kept App ID's event provenance"))
@@ -250,12 +240,7 @@ async fn test_store_kept_exclusion_reader_rejects_unknown_event_time() {
 async fn test_store_commit_keeps_seq_chain_and_time() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(
         txn.stamp(T0 + 1_000, pubky_dispatch::store::ServiceRun::start()),
         T0 + 1_000
@@ -264,12 +249,7 @@ async fn test_store_commit_keeps_seq_chain_and_time() {
     assert_eq!(append(&mut txn, 0xaa), 2);
     let committed = txn.commit().await.expect("commit");
     assert_eq!(committed.head().last_seq, 2);
-    let txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(txn.head().last_seq, 2);
     assert_eq!(txn.head().chain, Some((2, [0xaa; 32])));
     assert_eq!(txn.head().stamped_time_ms, T0 + 1_000);
@@ -281,33 +261,18 @@ async fn test_store_commit_keeps_seq_chain_and_time() {
 async fn test_store_stamped_time_never_goes_back() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     txn.stamp(T0 + 60_000, pubky_dispatch::store::ServiceRun::start());
     txn.commit().await.expect("commit");
     // The time base went back, as after a wall-clock correction: the account keeps the
     // later time.
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(
         txn.stamp(T0 + 1_000, pubky_dispatch::store::ServiceRun::start()),
         T0 + 60_000
     );
     txn.commit().await.expect("commit");
-    let txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(txn.head().stamped_time_ms, T0 + 60_000);
     drop(txn);
     fx.finish().await;
@@ -317,12 +282,7 @@ async fn test_store_stamped_time_never_goes_back() {
 async fn test_store_chain_head_must_follow_given_seqs() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     assert!(matches!(
         txn.set_chain_head(1, [1; 32]),
         Err(StoreError::OutOfRange(_))
@@ -335,12 +295,7 @@ async fn test_store_chain_head_must_follow_given_seqs() {
     ));
     txn.commit().await.expect("commit");
     // A later request can't move the head to a seq an earlier one gave out.
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     assert!(matches!(
         txn.set_chain_head(seq, [3; 32]),
         Err(StoreError::OutOfRange(_))
@@ -356,21 +311,11 @@ async fn test_store_chain_head_refuses_a_seq_given_before_a_key_change() {
     // so the chain head can't move to it; only to a seq given out after the change.
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     let head = append(&mut txn, 1);
     let entry = txn.next_seq().expect("an inbox entry's seq");
     txn.commit().await.expect("commit");
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     let next = txn.head().generation + 1;
     txn.continue_sequence(next).await.expect("continue");
     assert!(matches!(
@@ -398,22 +343,12 @@ async fn test_store_recovery_lasts_through_a_key_change_in_place() {
         declared_at_ms: at,
         admission_staged: true,
     });
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     txn.start_afresh(2, 1, at, true).await.expect("afresh");
     append(&mut txn, 1);
     txn.commit().await.expect("commit");
     for generation in [3, 4] {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         txn.continue_sequence(generation).await.expect("continue");
         assert_eq!(txn.recovery().await.expect("recovery"), recovery);
         txn.commit().await.expect("commit");
@@ -422,12 +357,7 @@ async fn test_store_recovery_lasts_through_a_key_change_in_place() {
             Some(1)
         );
     }
-    let mut txn = fx
-        .store()
-        .begin(ID_B)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_B).await);
     let next = txn.head().generation + 1;
     txn.continue_sequence(next).await.expect("continue");
     assert_eq!(txn.recovery().await.expect("recovery"), None);
@@ -443,24 +373,14 @@ async fn test_store_continue_sequence_refuses_an_equal_lower_or_skipped_generati
     // is refused and changes nothing; the next one is taken.
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     txn.start_afresh(2, 1, T0 + 3_000, false)
         .await
         .expect("afresh");
     let seq = append(&mut txn, 1);
     txn.commit().await.expect("commit");
     for generation in [2, 1, 0, 4, u64::MAX] {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         assert!(
             matches!(
                 txn.continue_sequence(generation).await,
@@ -471,22 +391,12 @@ async fn test_store_continue_sequence_refuses_an_equal_lower_or_skipped_generati
         assert_eq!(txn.head().generation, 2, "{generation}");
         txn.commit().await.expect("commit");
     }
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(txn.head().generation, 2);
     txn.continue_sequence(3).await.expect("the next generation");
     assert!(append(&mut txn, 2) > seq);
     txn.commit().await.expect("commit");
-    let txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(txn.head().generation, 3);
     drop(txn);
     fx.finish().await;
@@ -500,22 +410,12 @@ async fn test_store_recovery_through_a_key_change_keeps_an_ended_admission_and_y
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
     let at = T0 + 3_000;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     txn.start_afresh(2, 1, at, true).await.expect("afresh");
     append(&mut txn, 1);
     assert!(txn.end_admission().await.expect("end"));
     txn.commit().await.expect("commit");
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     txn.continue_sequence(3).await.expect("continue");
     assert_eq!(
         txn.recovery().await.expect("recovery"),
@@ -528,12 +428,7 @@ async fn test_store_recovery_through_a_key_change_keeps_an_ended_admission_and_y
     assert!(!txn.admission_staged().await.expect("staged"));
     txn.commit().await.expect("commit");
     let later = at + 5_000;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     txn.start_afresh(4, 3, later, true)
         .await
         .expect("a later loss");
@@ -639,22 +534,12 @@ async fn test_store_check_schema_refuses_a_missing_partial_or_unknown_migration(
 async fn test_store_dropped_request_leaves_no_trace() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     append(&mut txn, 1);
     txn.stamp(T0 + 5_000, pubky_dispatch::store::ServiceRun::start());
     // A batch that fails part way: the request ends without a commit.
     drop(txn);
-    let txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(txn.head().last_seq, 0);
     assert_eq!(txn.head().chain, None);
     assert_eq!(txn.head().stamped_time_ms, T0);
@@ -666,12 +551,7 @@ async fn test_store_dropped_request_leaves_no_trace() {
 async fn test_store_crash_before_commit_leaves_no_trace() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     append(&mut txn, 1);
     // The request wrote, and its connection dies before the commit.
     sqlx::query("UPDATE accounts SET last_seq = 1 WHERE id = $1")
@@ -685,12 +565,7 @@ async fn test_store_crash_before_commit_leaves_no_trace() {
         txn.commit().await.is_err(),
         "a dead connection can't commit"
     );
-    let txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(txn.head().last_seq, 0);
     assert_eq!(txn.head().chain, None);
     drop(txn);
@@ -706,7 +581,7 @@ async fn test_store_serializes_one_account() {
     for _ in 0..12 {
         let store = store.clone();
         tasks.push(tokio::spawn(async move {
-            let mut txn = store.begin(ID_A).await.expect("begin").expect("account");
+            let mut txn = expect_account(store.begin(ID_A).await);
             let before = txn.head().last_seq;
             let seq = txn.next_seq().expect("seq");
             // Each request sees every earlier one's commit, and nothing in between.
@@ -725,7 +600,7 @@ async fn test_store_serializes_one_account() {
     }
     seqs.sort_unstable();
     assert_eq!(seqs, (1..=12).collect::<Vec<u64>>());
-    let txn = store.begin(ID_A).await.expect("begin").expect("account");
+    let txn = expect_account(store.begin(ID_A).await);
     assert_eq!(txn.head().last_seq, 12);
     assert_eq!(txn.head().chain.map(|(seq, _)| seq), Some(12));
     drop(txn);
@@ -790,12 +665,7 @@ async fn test_store_other_accounts_proceed_while_one_is_locked() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
     fx.account(ID_B).await;
-    let held = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let held = expect_account(fx.store().begin(ID_A).await);
     // Account B isn't held up by A's lock.
     let mut other = tokio::time::timeout(Duration::from_secs(2), fx.store().begin(ID_B))
         .await
@@ -807,7 +677,7 @@ async fn test_store_other_accounts_proceed_while_one_is_locked() {
     // A second request to A waits for the first.
     let store = fx.store().clone();
     let waiting = tokio::spawn(async move {
-        let txn = store.begin(ID_A).await.expect("begin").expect("account");
+        let txn = expect_account(store.begin(ID_A).await);
         txn.head().last_seq
     });
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -839,12 +709,7 @@ async fn test_store_lock_timeout_is_reported() {
     };
     let fx = Fixture { db };
     fx.account(ID_A).await;
-    let held = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let held = expect_account(fx.store().begin(ID_A).await);
     assert!(matches!(
         fx.store().begin(ID_A).await,
         Err(StoreError::LockTimeout)
@@ -952,12 +817,7 @@ async fn test_store_empty_database_comes_up_at_the_current_schema() {
     assert_eq!(recorded, embedded);
     // The schema holds an account, written and read back through the store.
     let account = fx.account(ID_A).await;
-    let txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(
         (txn.head().id.as_str(), txn.head().generation),
         (ID_A, account.generation)
@@ -1165,12 +1025,7 @@ async fn test_store_records_by_key_text_and_read_scope() {
     ];
     let mut written = Vec::new();
     {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         for first in [0xF8u8, 0xD0, 0x00, 0x68, 0xFC, 0x30] {
             for (j, scope) in scopes.iter().enumerate() {
                 let mut key = [first; 32];
@@ -1263,7 +1118,7 @@ async fn test_store_records_page_rows_stay_in_their_account() {
         (ID_A, shared_record(key, [1; 32], "tasks", false, 5)),
         (ID_B, shared_record(key, [1; 32], "tasks", false, 9)),
     ] {
-        let mut txn = fx.store().begin(id).await.expect("begin").expect("account");
+        let mut txn = expect_account(fx.store().begin(id).await);
         txn.put_record(&record).await.expect("put");
         txn.commit().await.expect("commit");
     }
@@ -1281,12 +1136,7 @@ async fn test_store_records_page_keeps_key_text_order_under_any_join() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
     {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         // Byte order differs from text order: 0xF8 begins with '-', 0xD0 with '0', 0x00
         // with 'A'.
         for first in [0x00u8, 0x30, 0x68, 0xD0, 0xF8, 0xFC] {
@@ -1354,12 +1204,7 @@ fn uploaded_record(
 }
 
 async fn record_at(fx: &Fixture, key: [u8; 32]) -> pubky_dispatch::store::StoredRecord {
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     let mut records = txn.records(&[key]).await.expect("records");
     drop(txn);
     records.pop().expect("the record")
@@ -1373,12 +1218,7 @@ async fn test_store_record_taken_from_an_upload_keeps_no_proof() {
     let uploaded = uploaded_record([0x51; 32], 9, 4);
     let key = uploaded.state.key;
     {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         txn.put_record(&uploaded).await.expect("put");
         txn.commit().await.expect("commit");
     }
@@ -1405,12 +1245,7 @@ async fn test_store_record_write_of_another_policy_is_refused() {
     let original = shared_record(blind, [1; 32], "tasks", false, 3);
     let key = original.state.key;
     {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         txn.put_record(&original).await.expect("put");
         txn.put_record(&shared_record(blind, [1; 32], "tasks", true, 4))
             .await
@@ -1427,12 +1262,7 @@ async fn test_store_record_write_of_another_policy_is_refused() {
         ([1; 32], Policy::new("tasks", &["tasks", "tasks_people"])),
         ([2; 32], ordinary.clone()),
     ] {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         let refused = txn
             .put_record(&record_at_policy(
                 key,
@@ -1454,12 +1284,7 @@ async fn test_store_record_write_of_another_policy_is_refused() {
         assert_eq!(held.state.collection, [1; 32]);
     }
     // The same policy is written as before.
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     txn.put_record(&shared_record(blind, [1; 32], "tasks", false, 5))
         .await
         .expect("put");
@@ -1487,12 +1312,7 @@ async fn test_store_record_written_here_keeps_its_upload_base() {
         }),
     };
     {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         txn.put_record(&record).await.expect("put");
         txn.commit().await.expect("commit");
     }
@@ -1513,12 +1333,7 @@ async fn test_store_divergent_uploads_keep_their_order_until_a_write_here() {
     let first_hash = first.doc_hash().expect("first operation hash");
     let second_hash = second.doc_hash().expect("second operation hash");
     {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         txn.put_record(&uploaded_record(blind, 9, 4))
             .await
             .expect("put");
@@ -1544,12 +1359,7 @@ async fn test_store_divergent_uploads_keep_their_order_until_a_write_here() {
         drop(txn);
     }
     {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         txn.put_record(&uploaded_record(blind, 9, 4))
             .await
             .expect("put");
@@ -1579,12 +1389,7 @@ async fn test_store_divergent_uploads_keep_their_order_until_a_write_here() {
     assert!(record_at(&fx, key).await.divergent);
     // A write here is a newer version at this service: it clears them.
     {
-        let mut txn = fx
-            .store()
-            .begin(ID_A)
-            .await
-            .expect("begin")
-            .expect("account");
+        let mut txn = expect_account(fx.store().begin(ID_A).await);
         txn.put_record(&shared_record(blind, [1; 32], "tasks", false, 20))
             .await
             .expect("write here");
@@ -1665,12 +1470,7 @@ async fn test_store_record_origin_checks_refuse_mixed_rows() {
 async fn test_store_kept_proof_generations_leave_out_uploaded_records() {
     let Some(fx) = fixture().await else { return };
     fx.account(ID_A).await;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     // An uploaded record of generation 1 keeps no proof, so it names no generation.
     txn.put_record(&uploaded_record([0x54; 32], 9, 4))
         .await
@@ -1730,12 +1530,7 @@ async fn test_store_kept_proof_generations_name_each_generation_once() {
             .await
             .expect(statement);
     }
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(
         txn.kept_proof_generations().await.expect("generations"),
         (vec![1, 3], vec![1, 3])
@@ -1793,12 +1588,7 @@ async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
         .expect("invite");
     }
     let later = T0 + 1_000;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     // No cursor waited for: every delete may go.
     assert_eq!(
         txn.forget_deleted_keys(u64::MAX, 2).await.expect("forget"),
@@ -1831,12 +1621,7 @@ async fn test_store_sweeps_take_at_most_their_bound_and_the_rest_later() {
         vec![vec![1u8; 32], vec![3u8; 16], vec![3u8; 32]],
         "the newest of each"
     );
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     // Only up to the lowest cursor waited for: the last delete is past it.
     assert_eq!(txn.forget_deleted_keys(8, 2).await.expect("forget"), 0);
     assert_eq!(
@@ -1897,12 +1682,7 @@ async fn test_store_forget_compares_positions_by_seq_within_the_sequence() {
         .await
         .expect("record");
     }
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     assert_eq!(txn.forget_deleted_keys(30, 8).await.expect("forget"), 2);
     txn.commit().await.expect("commit");
     let mut left: Vec<Vec<u8>> =
@@ -2152,7 +1932,7 @@ async fn seed_state(fx: &Fixture, id: &str) -> KeyId {
     .await
     .expect("kept app id");
     conn.close().await.expect("close");
-    let mut txn = fx.store().begin(id).await.expect("begin").expect("account");
+    let mut txn = expect_account(fx.store().begin(id).await);
     let seq = txn.next_seq().expect("seq");
     txn.set_chain_head(seq, [1; 32]).expect("chain head");
     txn.put_record(&shared_record([0x21; 32], [1; 32], "tasks", false, 1))
@@ -2200,12 +1980,7 @@ async fn test_store_erase_deletes_every_row_and_owes_the_push_keys() {
         assert_eq!(rows_of(&fx.db, table, ID_A).await, 1, "{table}");
     }
     let erased_at = T0 + 9_000;
-    let txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let txn = expect_account(fx.store().begin(ID_A).await);
     txn.erase(erased_at).await.expect("erase");
 
     assert!(fx.store().lookup(ID_A).await.expect("lookup").is_none());
@@ -2233,12 +2008,7 @@ async fn test_store_erase_that_fails_to_commit_keeps_the_account() {
     fx.account(ID_A).await;
     seed_state(&fx, ID_A).await;
     let before = holdings_of(&fx, ID_A).await;
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     let pid = backend_pid(&mut txn).await;
     kill_backend(&fx.db, pid).await;
     assert!(txn.erase(T0 + 9_000).await.is_err());
@@ -2265,22 +2035,12 @@ async fn test_store_start_afresh_keeps_and_empties_the_right_tables() {
     let at = T0 + 3_000;
 
     // Not committed: nothing changes.
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     txn.start_afresh(2, 1, at, true).await.expect("afresh");
     drop(txn);
     assert_eq!(holdings_of(&fx, ID_A).await, before_a);
 
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     let stamped = txn.head().stamped_time_ms;
     txn.start_afresh(2, 1, at, true).await.expect("afresh");
     assert_eq!(
@@ -2297,12 +2057,7 @@ async fn test_store_start_afresh_keeps_and_empties_the_right_tables() {
     for table in RECOVERY_KEEPS {
         assert!(rows_of(&fx.db, table, ID_A).await > 0, "{table} kept");
     }
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     let mut kept = txn.kept_app_ids().await.expect("kept");
     kept.sort_unstable();
     assert_eq!(kept, vec![[8; 16], [9; 16]], "the held App ID joins");
@@ -2364,12 +2119,7 @@ async fn test_store_lookup_reads_generation_chain_and_document() {
         (1, None, T0, T0, None)
     );
     let doc = identity_doc();
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     txn.stamp(T0 + 1_000, pubky_dispatch::store::ServiceRun::start());
     append(&mut txn, 0xab);
     txn.set_identity(&HeldIdentity {
@@ -2380,12 +2130,7 @@ async fn test_store_lookup_reads_generation_chain_and_document() {
     .expect("identity");
     txn.commit().await.expect("commit");
     // It doesn't wait for the account's lock, and reads what was committed.
-    let held = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let held = expect_account(fx.store().begin(ID_A).await);
     let found = tokio::time::timeout(Duration::from_secs(2), fx.store().lookup(ID_A))
         .await
         .expect("not blocked by the lock")
@@ -2453,7 +2198,7 @@ async fn test_store_claim_entries_read_within_the_sequence_of_their_generation()
     .await;
     let written = Some(vec![(0, 10), (1, 11)]);
     assert_eq!(read(1, account.created_at_ms).await, written);
-    let mut txn = store.begin(ID_A).await.expect("begin").expect("account");
+    let mut txn = expect_account(store.begin(ID_A).await);
     txn.continue_sequence(2).await.expect("continue");
     txn.commit().await.expect("commit");
     assert_eq!(read(1, account.created_at_ms).await, written);
@@ -2497,12 +2242,7 @@ async fn test_store_kept_stubs_name_their_own_generation() {
         .expect("chain item");
     }
     conn.close().await.expect("close");
-    let mut txn = fx
-        .store()
-        .begin(ID_A)
-        .await
-        .expect("begin")
-        .expect("account");
+    let mut txn = expect_account(fx.store().begin(ID_A).await);
     let kept: Vec<(u64, u64)> = txn
         .kept_stubs(0, 8)
         .await

@@ -42,6 +42,9 @@ pub struct FaultStore {
     /// Key prefixes whose scan fails with [`StoreError::Unavailable`], once each, after
     /// as many scans of it as given pass.
     failing_scans: Mutex<Vec<(Vec<u8>, usize, StoreError)>>,
+    /// The key whose read fails with [`StoreError::Unavailable`], once, after as many reads
+    /// of it as given pass.
+    failing_get: Mutex<Option<(Vec<u8>, usize)>>,
     /// A key prefix whose puts of values over a size make a commit fail with
     /// [`StoreError::TooLarge`], as a write over the working sizes would.
     too_large: Mutex<Option<TooLarge>>,
@@ -77,6 +80,7 @@ impl FaultStore {
             scans: AtomicU64::new(0),
             stopped: AtomicBool::new(false),
             failing_scans: Mutex::new(Vec::new()),
+            failing_get: Mutex::new(None),
             too_large: Mutex::new(None),
             failing_put: Mutex::new(None),
             unknown_put: Mutex::new(None),
@@ -158,6 +162,21 @@ impl FaultStore {
         }
     }
 
+    /// Fail a read of `key` with [`StoreError::Unavailable`], once, after `after` reads of it
+    /// pass; other calls pass through.
+    pub fn fail_get(&self, key: &[u8], after: usize) {
+        if let Ok(mut failing) = self.failing_get.lock() {
+            *failing = Some((key.to_vec(), after));
+        }
+    }
+
+    /// Withdraw a failure of [`FaultStore::fail_get`] still to come; returns whether one was.
+    pub fn withdraw_failing_get(&self) -> bool {
+        self.failing_get
+            .lock()
+            .is_ok_and(|mut failing| failing.take().is_some())
+    }
+
     /// The wrapped store, as a restarted process finds it.
     pub fn inner(&self) -> Arc<dyn StateStore> {
         Arc::clone(&self.inner)
@@ -196,6 +215,15 @@ impl StateStore for FaultStore {
     fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
         self.check_running()?;
         self.gets.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut failing) = self.failing_get.lock()
+            && let Some((_, after)) = failing.as_mut().filter(|(k, _)| k.as_slice() == key)
+        {
+            if *after == 0 {
+                *failing = None;
+                return Err(StoreError::Unavailable);
+            }
+            *after -= 1;
+        }
         self.inner.get(ns, key)
     }
 

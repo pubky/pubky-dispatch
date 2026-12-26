@@ -73,6 +73,10 @@ impl Recording {
 }
 
 impl Transport for Recording {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let feed = request.path_and_query.contains("/feed");

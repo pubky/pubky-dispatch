@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex};
 
 use pubky_dispatch_core::keys::IdentityKey;
+use pubky_dispatch_core::message::{MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::{KeyBundlePut, OpKind};
 use pubky_dispatch_core::records::{AppCert, seal_bundle_parts};
 
@@ -30,10 +31,11 @@ enum Mode {
     /// Without the key of this epoch, answer [`Outcome::AwaitKey`] for it; with it, write
     /// the note's record.
     Await(u64),
+    /// Wait for a scope the certificate does not grant, at the given or current epoch.
+    MissingScope(Option<u64>),
 }
 
-/// [`ItemsProtocol`], whose receive step writes one record per note, named by its
-/// `msg_id`, through the context.
+/// [`ItemsProtocol`] with a receive step that can wait for a key before writing a note.
 struct Keyed {
     items: ItemsProtocol,
     mode: Mutex<Mode>,
@@ -115,6 +117,13 @@ impl Protocol for Keyed {
             Mode::Write => None,
             Mode::Check => Some(cx.data_epoch()),
             Mode::Await(epoch) => Some(epoch),
+            Mode::MissingScope(epoch) => {
+                let data_epoch = epoch.unwrap_or(cx.data_epoch());
+                if !cx.holds_scope_key("sample-z", data_epoch) {
+                    return Outcome::AwaitKey { data_epoch };
+                }
+                return Outcome::Apply(Effect::default());
+            }
         };
         if let Some(data_epoch) = waits_for
             && !cx.holds_scope_key("sample-a", data_epoch)
@@ -966,22 +975,11 @@ async fn test_awaiting_key_drop_is_delivered_again_after_a_reload() {
     assert_eq!(protocol.runs_of(&note.msg_id), 1);
 }
 
-/// Two copies of one message wait for the key, accepted ten days apart. The earlier one
-/// ages out first: its drop still names that copy, while the later copy remains and is
-/// taken once the key comes.
-#[tokio::test]
-async fn test_awaiting_key_drop_names_the_copy_while_another_waits() {
-    use pubky_dispatch_core::message::{Message as Msg, Sender};
-    let w = World::new();
-    let protocol = Keyed::new(Mode::Check);
-    let transport = w.dispatch.transport();
-    let mut app = wallet(&w, &protocol, &transport).await;
-    let cert = app.cert().clone();
-    let app_id = app.app_id();
-    w.next_doc(|body| body.data_epoch = 2);
+/// Sign once so both deliveries carry the same message ID and bytes.
+fn signed_note(w: &World) -> (Message, MessagePlaintext) {
     let mut body = serde_json::Map::new();
     body.insert("text".into(), json!("twice"));
-    let message = Msg::new(
+    let message = Message::new(
         "sample.note",
         Sender::of_app(w.bob.public(), &w.bob_keys),
         w.alice.public(),
@@ -991,17 +989,33 @@ async fn test_awaiting_key_drop_names_the_copy_while_another_waits() {
     )
     .unwrap();
     let plaintext = message.sign(&w.bob_keys).unwrap();
-    let first = w
-        .dispatch
-        .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
-        .unwrap();
+    (message, plaintext)
+}
+
+fn send_copy(w: &World, app_id: [u8; 16], note: &MessagePlaintext) -> u64 {
+    w.dispatch
+        .send_plaintext(w.bob.public(), &w.bob_cert, note, &[app_id])
+        .unwrap()
+}
+
+/// Two copies of one message wait for the key, accepted ten days apart. The earlier one
+/// ages out first: its drop still names that copy, while the later copy remains and is
+/// taken once the key comes.
+#[tokio::test]
+async fn test_awaiting_key_drop_names_the_copy_while_another_waits() {
+    let w = World::new();
+    let protocol = Keyed::new(Mode::Check);
+    let transport = w.dispatch.transport();
+    let mut app = wallet(&w, &protocol, &transport).await;
+    let cert = app.cert().clone();
+    let app_id = app.app_id();
+    w.next_doc(|body| body.data_epoch = 2);
+    let (message, note) = signed_note(&w);
+    let first = send_copy(&w, app_id, &note);
     app.receive_known(None).await.unwrap();
     w.clock
         .advance_ms(10 * pubky_dispatch_core::records::DAY_MS);
-    let second = w
-        .dispatch
-        .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
-        .unwrap();
+    let second = send_copy(&w, app_id, &note);
     app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(first).map(|s| s.reason), awaiting(2));
     assert_eq!(app.stored_at(second).map(|s| s.reason), awaiting(2));
@@ -1034,7 +1048,6 @@ async fn test_awaiting_key_drop_names_the_copy_while_another_waits() {
 /// goes as a duplicate.
 #[tokio::test]
 async fn test_awaiting_key_two_copies_apply_once_when_the_key_comes() {
-    use pubky_dispatch_core::message::{Message as Msg, Sender};
     let w = World::new();
     let protocol = Keyed::new(Mode::Check);
     let transport = w.dispatch.transport();
@@ -1042,26 +1055,9 @@ async fn test_awaiting_key_two_copies_apply_once_when_the_key_comes() {
     let cert = app.cert().clone();
     let app_id = app.app_id();
     w.next_doc(|body| body.data_epoch = 2);
-    let mut body = serde_json::Map::new();
-    body.insert("text".into(), json!("twice"));
-    let message = Msg::new(
-        "sample.note",
-        Sender::of_app(w.bob.public(), &w.bob_keys),
-        w.alice.public(),
-        w.clock.now_ms(),
-        vec![],
-        body,
-    )
-    .unwrap();
-    let plaintext = message.sign(&w.bob_keys).unwrap();
-    let first = w
-        .dispatch
-        .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
-        .unwrap();
-    let second = w
-        .dispatch
-        .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
-        .unwrap();
+    let (_, note) = signed_note(&w);
+    let first = send_copy(&w, app_id, &note);
+    let second = send_copy(&w, app_id, &note);
     app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(first).map(|s| s.reason), awaiting(2));
     assert_eq!(app.stored_at(second).map(|s| s.reason), awaiting(2));
@@ -1076,122 +1072,27 @@ async fn test_awaiting_key_two_copies_apply_once_when_the_key_comes() {
     assert!(has(&events, |e| matches!(e, AppEvent::Duplicate { .. })));
 }
 
-/// A step that answers [`Outcome::AwaitKey`] for a scope its certificate isn't given, at
-/// the current data epoch or at `epoch`: no key bundle can bring that key.
-struct Unkeyed {
-    items: ItemsProtocol,
-    runs: Mutex<usize>,
-    epoch: Option<u64>,
-}
-
-impl Protocol for Unkeyed {
-    fn name(&self) -> String {
-        "sample".into()
-    }
-
-    fn has_keys(&self, scope: &str) -> bool {
-        self.items.has_keys(scope)
-    }
-
-    fn sent_between_own_apps(&self, kind: &str) -> bool {
-        self.items.sent_between_own_apps(kind)
-    }
-
-    fn check_scopes(
-        &self,
-        message: &Message,
-        sender: &AppCert,
-        own: &AppCert,
-    ) -> Result<(), String> {
-        self.items.check_scopes(message, sender, own)
-    }
-
-    fn accepts(&self, cert: &AppCert) -> Vec<String> {
-        self.items.accepts(cert)
-    }
-
-    fn check_body(&self, message: &ReceivedMessage) -> Result<(), String> {
-        self.items.check_body(message)
-    }
-
-    fn receive(&self, _: &ReceivedMessage, cx: &mut ReceiveContext<'_>) -> Outcome {
-        *self.runs.lock().unwrap() += 1;
-        let data_epoch = self.epoch.unwrap_or(cx.data_epoch());
-        if !cx.holds_scope_key("sample-z", data_epoch) {
-            return Outcome::AwaitKey { data_epoch };
-        }
-        Outcome::Apply(Effect::default())
-    }
-
-    fn resend_needed(
-        &self,
-        needed: &ResendNeeded,
-    ) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
-        self.items.resend_needed(needed)
-    }
-
-    fn missed(&self, missed: &MissedEntries) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
-        self.items.missed(missed)
-    }
-
-    fn collections(&self) -> Vec<Collection> {
-        vec![items()]
-    }
-}
-
 /// The step of a key the certificate is never given runs once, then not again while the
 /// keys the app holds stay as they are.
 #[tokio::test]
 async fn test_awaiting_key_for_a_scope_not_given_runs_the_step_only_once() {
     let w = World::new();
-    let protocol = Arc::new(Unkeyed {
-        items: ItemsProtocol::default(),
-        runs: Mutex::new(0),
-        epoch: None,
-    });
+    let protocol = Keyed::new(Mode::MissingScope(None));
     let transport = w.dispatch.transport();
-    let request = w.approve(&app_keys("wallet"), &["sample-a"]);
-    let env = w.signer.env_with(
-        Arc::new(MemoryStore::new()),
-        Arc::clone(&transport) as Arc<dyn crate::transport::Transport>,
-    );
-    let mut app = App::join(env, protocol.clone(), World::config(), request)
-        .await
-        .unwrap();
-    app.receive_known(None).await.unwrap();
+    let mut app = wallet_on(&w, &protocol, &transport, Arc::new(MemoryStore::new())).await;
     let (seq, _) = w.note(app.app_id(), "hello");
     app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(1));
-    let after_first = *protocol.runs.lock().unwrap();
+    let after_first = protocol.runs();
+    assert_eq!(after_first, 1);
     for _ in 0..5 {
         app.receive_known(None).await.unwrap();
     }
-    let runs = *protocol.runs.lock().unwrap();
+    let runs = protocol.runs();
     assert_eq!(
         runs, after_first,
         "later reads run the step: {after_first} then {runs}"
     );
-}
-
-fn unkeyed_wallet_request(w: &World) -> JoinRequest {
-    w.approve(&app_keys("wallet"), &["sample-a"])
-}
-
-async fn unkeyed_wallet(w: &World, protocol: &Arc<Unkeyed>, transport: &Arc<MockTransport>) -> App {
-    let env = w.signer.env_with(
-        Arc::new(MemoryStore::new()),
-        Arc::clone(transport) as Arc<dyn crate::transport::Transport>,
-    );
-    let mut app = App::join(
-        env,
-        protocol.clone(),
-        World::config(),
-        unkeyed_wallet_request(w),
-    )
-    .await
-    .unwrap();
-    app.receive_known(None).await.unwrap();
-    app
 }
 
 fn parked_events(events: &[AppEvent]) -> usize {
@@ -1207,18 +1108,14 @@ fn parked_events(events: &[AppEvent]) -> usize {
 #[tokio::test]
 async fn test_awaiting_key_waiting_again_for_the_same_epoch_is_not_stored_again() {
     let w = World::new();
-    let protocol = Arc::new(Unkeyed {
-        items: ItemsProtocol::default(),
-        runs: Mutex::new(0),
-        epoch: Some(1),
-    });
+    let protocol = Keyed::new(Mode::MissingScope(Some(1)));
     let transport = w.dispatch.transport();
-    let mut app = unkeyed_wallet(&w, &protocol, &transport).await;
+    let mut app = wallet_on(&w, &protocol, &transport, Arc::new(MemoryStore::new())).await;
     let cert = app.cert().clone();
     let (seq, _) = w.note(app.app_id(), "hello");
     let mut events = app.receive_known(None).await.unwrap().events;
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(1));
-    assert_eq!(*protocol.runs.lock().unwrap(), 1);
+    assert_eq!(protocol.runs(), 1);
     // A rotation brings the next epoch's keys: the entry is due and runs once.
     w.next_doc(|body| body.data_epoch = 2);
     store_parts(&w, app.app_id(), &cert, 1, 2);
@@ -1227,7 +1124,7 @@ async fn test_awaiting_key_waiting_again_for_the_same_epoch_is_not_stored_again(
         events.extend(app.receive_known(None).await.unwrap().events);
     }
     assert!(app.scope_key(2, "sample-a").is_some());
-    assert_eq!(*protocol.runs.lock().unwrap(), 2);
+    assert_eq!(protocol.runs(), 2);
     assert_eq!(app.stored_at(seq).map(|s| s.reason), awaiting(1));
     assert_eq!(parked_events(&events), 1, "{events:?}");
 }
@@ -1310,35 +1207,18 @@ async fn test_awaiting_key_of_a_later_epoch_isnt_due_for_an_earlier_epochs_keys(
 
 #[tokio::test]
 async fn test_awaiting_key_processed_copy_retires_waiting_entry() {
-    use pubky_dispatch_core::message::{Message as Msg, Sender};
     let w = World::new();
     let protocol = Keyed::new(Mode::Await(3));
     let transport = w.dispatch.transport();
     let mut app = wallet(&w, &protocol, &transport).await;
     let app_id = app.app_id();
-    let mut body = serde_json::Map::new();
-    body.insert("text".into(), json!("twice"));
-    let message = Msg::new(
-        "sample.note",
-        Sender::of_app(w.bob.public(), &w.bob_keys),
-        w.alice.public(),
-        w.clock.now_ms(),
-        vec![],
-        body,
-    )
-    .unwrap();
-    let plaintext = message.sign(&w.bob_keys).unwrap();
-    let waiting = w
-        .dispatch
-        .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
-        .unwrap();
+    let (_, note) = signed_note(&w);
+    let waiting = send_copy(&w, app_id, &note);
     app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(waiting).map(|s| s.reason), awaiting(3));
     // A second copy is processed while the first still waits.
     *protocol.mode.lock().unwrap() = Mode::Write;
-    w.dispatch
-        .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[app_id])
-        .unwrap();
+    send_copy(&w, app_id, &note);
     let report = app.receive_known(None).await.unwrap();
     assert!(app.stored_at(waiting).is_none());
     assert!(has(&report.events, |event| matches!(event,

@@ -8,7 +8,7 @@ use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::DAY_MS;
 
-use super::flows::received;
+use super::flows::{received, restore_fresh};
 use super::moves::has;
 use super::*;
 use crate::app::{AppError, AppEvent, ParkReason, ParkedSummary, Refusal, StoreFailure};
@@ -176,6 +176,13 @@ async fn wallet_on(w: &World, protocol: &Arc<ParkingProtocol>, store: Arc<dyn St
         .unwrap()
 }
 
+async fn fresh_wallet(mode: Mode) -> (World, Arc<ParkingProtocol>, App) {
+    let w = World::new();
+    let protocol = ParkingProtocol::new(mode);
+    let app = wallet_on(&w, &protocol, w.store.clone()).await;
+    (w, protocol, app)
+}
+
 /// The wallet loaded again on `store`.
 async fn load_on(w: &World, protocol: &Arc<ParkingProtocol>, store: Arc<dyn StateStore>) -> App {
     App::load(
@@ -267,9 +274,7 @@ fn usage<T: std::fmt::Debug>(result: Result<T, AppError>) -> bool {
 
 #[tokio::test]
 async fn test_parked_entries_are_listed_and_viewed_by_local_id() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (wide, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     let (rejected, _) = parked_as(&w, &mut app, &protocol, Mode::Rejected).await;
     assert!(wide.stored_id < rejected.stored_id && wide.seq < rejected.seq);
@@ -302,9 +307,7 @@ async fn test_parked_entries_are_listed_and_viewed_by_local_id() {
 
 #[tokio::test]
 async fn test_parked_forget_of_a_final_entry_keeps_its_message_a_duplicate() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (wide, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     let handed = protocol.handed();
     ack_all(&mut app).await;
@@ -323,9 +326,7 @@ async fn test_parked_forget_of_a_final_entry_keeps_its_message_a_duplicate() {
 
 #[tokio::test]
 async fn test_parked_forget_removes_every_stored_copy_of_the_message() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     // The message stored as refused, then a re-send of it stored for the store's failure.
     let (wide, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     protocol.set(Mode::Rejected);
@@ -361,9 +362,7 @@ async fn test_parked_forget_removes_every_stored_copy_of_the_message() {
 
 #[tokio::test]
 async fn test_parked_forget_while_a_duty_event_names_it_is_refused() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (wide, _) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     // `EffectRefused` and `Parked` name the entry and aren't acknowledged yet.
     let kept = app.unacknowledged_events().await.unwrap();
@@ -382,9 +381,7 @@ async fn test_parked_forget_while_a_duty_event_names_it_is_refused() {
 
 #[tokio::test]
 async fn test_parked_forget_with_another_hash_is_refused() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (wide, _) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     let (uncertain, _) = uncertain(&w, &mut app).await;
     ack_all(&mut app).await;
@@ -415,9 +412,7 @@ async fn forgotten(w: &World, app: &mut App, entry: ParkedSummary, message: &Mes
 
 #[tokio::test]
 async fn test_parked_forget_of_an_entry_stored_for_any_reason() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     // Tried again: a write over the quota.
     let (seq, message) = w.note(app.app_id(), "over the quota");
     w.dispatch.fail_next(Fault::Error {
@@ -467,9 +462,7 @@ async fn test_parked_forget_of_an_entry_stored_for_any_reason() {
 
 #[tokio::test]
 async fn test_parked_forget_of_an_unverifiable_copy_keeps_a_checked_message_processed() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     // The message stored once with its sender checked, its effect over one batch.
     let (wide, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     // A re-send of it stored once more, its sender's standing not checked.
@@ -501,9 +494,7 @@ async fn test_parked_forget_of_an_unverifiable_copy_keeps_a_checked_message_proc
 
 #[tokio::test]
 async fn test_parked_forget_of_an_unverifiable_entry_keeps_no_processed_pair() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     w.homeserver.set_down(true);
     let (seq, message) = w.note(app.app_id(), "unverifiable note");
     app.receive_known(None).await.unwrap();
@@ -528,9 +519,7 @@ async fn test_parked_forget_of_an_unverifiable_entry_keeps_no_processed_pair() {
 
 #[tokio::test]
 async fn test_parked_forget_of_a_corrupt_entry_removes_it() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (rejected, _) = parked_as(&w, &mut app, &protocol, Mode::Rejected).await;
     // Its stored plaintext no longer reads.
     let mut stored = app.state.parked.get(&rejected.stored_id).unwrap().clone();
@@ -564,9 +553,7 @@ async fn test_parked_forget_of_a_corrupt_entry_removes_it() {
 
 #[tokio::test]
 async fn test_parked_release_of_an_uncertain_entry_runs_it_once() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (entry, message) = uncertain(&w, &mut app).await;
     let id = entry.stored_id;
     // Before the release, a re-send is a duplicate.
@@ -597,9 +584,7 @@ async fn test_parked_release_of_an_uncertain_entry_runs_it_once() {
 
 #[tokio::test]
 async fn test_parked_release_declined_by_the_protocol_stays_processed() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (entry, message) = uncertain(&w, &mut app).await;
     protocol.set(Mode::DeclineReleased);
     let handed = protocol.handed();
@@ -642,9 +627,7 @@ async fn resent_before_the_released_run(
 
 #[tokio::test]
 async fn test_parked_resend_between_release_and_run_is_applied_once() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (_, applied) = resent_before_the_released_run(&w, &mut app, &protocol).await;
     // The released entry runs next, and is a duplicate: not applied again.
     app.receive_known(None).await.unwrap();
@@ -654,9 +637,7 @@ async fn test_parked_resend_between_release_and_run_is_applied_once() {
 
 #[tokio::test]
 async fn test_parked_released_entry_run_as_a_duplicate_keeps_a_duty_event() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (entry, _) = resent_before_the_released_run(&w, &mut app, &protocol).await;
     app.receive_known(None).await.unwrap();
     // Kept, so the host learns how its release ended after a reload too.
@@ -674,9 +655,7 @@ async fn test_parked_released_entry_run_as_a_duplicate_keeps_a_duty_event() {
 
 #[tokio::test]
 async fn test_parked_release_of_another_reason_is_refused() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (wide, _) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     let (rejected, _) = parked_as(&w, &mut app, &protocol, Mode::Rejected).await;
     assert!(usage(app.release_parked(wide.stored_id, &wide.hash).await));
@@ -694,9 +673,7 @@ async fn test_parked_release_of_another_reason_is_refused() {
 
 #[tokio::test]
 async fn test_parked_unknown_id_is_refused() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (_w, _protocol, mut app) = fresh_wallet(Mode::Plain).await;
     assert!(app.parked_entry(99).await.unwrap().is_none());
     assert!(usage(app.forget_parked(99, &[0; 32]).await));
     assert!(usage(app.release_parked(99, &[0; 32]).await));
@@ -710,9 +687,7 @@ fn snapshot(store: &MemoryStore) -> Vec<(Vec<u8>, Vec<u8>)> {
 
 #[tokio::test]
 async fn test_parked_forget_crash_is_all_or_nothing() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (entry, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     ack_all(&mut app).await;
     drop(app);
@@ -748,9 +723,7 @@ async fn test_parked_forget_crash_is_all_or_nothing() {
 
 #[tokio::test]
 async fn test_parked_release_crash_is_all_or_nothing() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (entry, _) = uncertain(&w, &mut app).await;
     drop(app);
     let before = snapshot(&w.store);
@@ -789,9 +762,7 @@ async fn test_parked_release_crash_is_all_or_nothing() {
 
 #[tokio::test]
 async fn test_parked_forget_while_its_effect_is_kept_is_refused_until_a_read_settles_it() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (entry, _) = parked_as(&w, &mut app, &protocol, Mode::Rejected).await;
     assert_eq!(entry.reason, ParkReason::StoreRejected);
     // Its retry builds the effect, keeps it and sends it: applied, the answer lost.
@@ -856,9 +827,7 @@ async fn processed(app: &App, message: &Message) -> bool {
 
 #[tokio::test]
 async fn test_parked_forget_of_a_forgery_keeps_the_genuine_copy() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     // The genuine message, checked and stored for good; a forgery under its `msg_id`.
     let (genuine, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     let forgery = forged_copy(&w, &mut app, &message).await;
@@ -877,9 +846,7 @@ async fn test_parked_forget_of_a_forgery_keeps_the_genuine_copy() {
 
 #[tokio::test]
 async fn test_parked_forget_of_a_genuine_copy_takes_a_forgery_under_its_msg_id() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (genuine, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     let forgery = forged_copy(&w, &mut app, &message).await;
     ack_all(&mut app).await;
@@ -952,48 +919,35 @@ async fn next_run_is_released(
 
 #[tokio::test]
 async fn test_parked_release_survives_a_quota() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let entry = released_then_stored(&w, &mut app, &protocol, ParkReason::Quota).await;
     next_run_is_released(&w, &mut app, &protocol, &entry).await;
 }
 
 #[tokio::test]
 async fn test_parked_release_survives_a_store_that_refuses() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let entry = released_then_stored(&w, &mut app, &protocol, ParkReason::StoreRejected).await;
     next_run_is_released(&w, &mut app, &protocol, &entry).await;
 }
 
 #[tokio::test]
 async fn test_parked_release_survives_an_unverifiable_sender() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let entry = released_then_stored(&w, &mut app, &protocol, ParkReason::Unverifiable).await;
     next_run_is_released(&w, &mut app, &protocol, &entry).await;
 }
 
 #[tokio::test]
 async fn test_parked_release_survives_a_backup_and_restore() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let entry = released_then_stored(&w, &mut app, &protocol, ParkReason::Quota).await;
     let backup = app.backup_layered().await.unwrap();
     drop(app);
     let restored_protocol = ParkingProtocol::new(Mode::Plain);
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        restored_protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, restored_protocol.clone(), &backup)
+        .await
+        .unwrap();
     assert!(listed(&mut restored, entry.stored_id).await.is_some());
     next_run_is_released(&w, &mut restored, &restored_protocol, &entry).await;
 }
@@ -1002,9 +956,7 @@ async fn test_parked_release_survives_a_backup_and_restore() {
 async fn test_parked_backup_of_a_kept_effect_whose_stored_entry_is_gone_is_corrupt() {
     // A kept effect names an entry stored locally that the store no longer holds, which no
     // path leaves: the backup is refused as a corrupt store, never given a made-up ID.
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, _protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (entry, _) = uncertain(&w, &mut app).await;
     app.release_parked(entry.stored_id, &entry.hash)
         .await
@@ -1024,9 +976,7 @@ async fn test_parked_backup_of_a_kept_effect_whose_stored_entry_is_gone_is_corru
 async fn test_parked_release_survives_a_backup_of_its_kept_effect() {
     // A released entry whose run applies its effect and loses the answer: the effect is
     // kept, and a backup holds the entry as uncertain, still released.
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, _protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (entry, _) = uncertain(&w, &mut app).await;
     app.release_parked(entry.stored_id, &entry.hash)
         .await
@@ -1039,14 +989,9 @@ async fn test_parked_release_survives_a_backup_of_its_kept_effect() {
         Some(entry.stored_id)
     );
     let backup = app.backup_layered().await.unwrap();
-    let restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        ParkingProtocol::new(Mode::Plain),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let restored = restore_fresh(&w, ParkingProtocol::new(Mode::Plain), &backup)
+        .await
+        .unwrap();
     let copy = restored.state.parked.get(&entry.stored_id).unwrap();
     assert_eq!(copy.reason, ParkReason::Uncertain);
     assert!(copy.released, "the copy lost its release");
@@ -1058,9 +1003,7 @@ async fn test_parked_backup_of_a_kept_effect_never_hands_its_entry_over_again() 
     // then holds the entry as uncertain. Restored after the processed pair of its message
     // has aged out, the app still never hands the entry over again by itself; the host's
     // release of the stored copy hands it over once.
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, _protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (seq, _) = w.note(app.app_id(), "kept note");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
@@ -1077,14 +1020,9 @@ async fn test_parked_backup_of_a_kept_effect_never_hands_its_entry_over_again() 
     w.clock.advance_ms(31 * DAY_MS);
     w.dispatch.lock().batches.clear();
     let restored_protocol = ParkingProtocol::new(Mode::Plain);
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        restored_protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, restored_protocol.clone(), &backup)
+        .await
+        .unwrap();
     restored.receive_known(None).await.unwrap();
     assert_eq!(
         restored_protocol.handed(),
@@ -1114,9 +1052,7 @@ async fn test_parked_backup_of_a_released_kept_effect_never_hands_its_entry_over
     // A released entry's run applies its effect and loses the answer: the backup's copy is
     // uncertain (released kept). Restored past 31 days, its feed entry and its copy are
     // never handed over again until the host releases the copy again.
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, _protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (entry, _) = uncertain(&w, &mut app).await;
     app.release_parked(entry.stored_id, &entry.hash)
         .await
@@ -1134,14 +1070,9 @@ async fn test_parked_backup_of_a_released_kept_effect_never_hands_its_entry_over
     w.clock.advance_ms(31 * DAY_MS);
     w.dispatch.lock().batches.clear();
     let restored_protocol = ParkingProtocol::new(Mode::Plain);
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        restored_protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, restored_protocol.clone(), &backup)
+        .await
+        .unwrap();
     assert!(!restored.state.seen.contains(&entry.seq));
     assert!(restored.cursor().seq >= entry.seq, "the entry was passed");
     restored.receive_known(None).await.unwrap();
@@ -1163,9 +1094,7 @@ async fn test_parked_backup_of_a_released_kept_effect_never_hands_its_entry_over
 async fn test_parked_backup_of_a_kept_effect_leaves_the_live_store_to_settle_it() {
     // The backup puts the kept effect's `seq` in its own `seen`, never the live one; the
     // live app's next read settles the effect, handing nothing over again.
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (seq, _) = w.note(app.app_id(), "kept note");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
@@ -1224,9 +1153,7 @@ async fn stored_copies(w: &World, app: &mut App, protocol: &ParkingProtocol) -> 
 
 #[tokio::test]
 async fn test_parked_processing_retires_all_copies_with_local_effect() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Wide);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Wide).await;
     let (before, _) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     let (_, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     protocol.set(Mode::Wide);
@@ -1257,9 +1184,7 @@ async fn test_parked_processing_retires_all_copies_with_local_effect() {
 
 #[tokio::test]
 async fn test_parked_processing_retires_conflicting_copies_after_effect_settles() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Wide);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Wide).await;
     let message = stored_copies(&w, &mut app, &protocol).await;
     protocol.set(Mode::Plain);
     resend(&w, &app, &message);
@@ -1278,9 +1203,7 @@ async fn test_parked_processing_retires_conflicting_copies_after_effect_settles(
 
 #[tokio::test]
 async fn test_parked_processing_from_a_retry_retires_other_copies() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Wide);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Wide).await;
     let (_, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     protocol.set(Mode::Rejected);
     resend(&w, &app, &message);
@@ -1294,9 +1217,7 @@ async fn test_parked_processing_from_a_retry_retires_other_copies() {
 
 #[tokio::test]
 async fn test_parked_processed_copy_waiting_for_sender_is_dropped() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Local);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, _protocol, mut app) = fresh_wallet(Mode::Local).await;
     let (_, message) = w.note(app.app_id(), "kept");
     app.receive_known(None).await.unwrap();
     w.homeserver.set_down(true);
@@ -1313,9 +1234,7 @@ async fn test_parked_processed_copy_waiting_for_sender_is_dropped() {
 
 #[tokio::test]
 async fn test_parked_unprocessed_copy_does_not_prevent_forgetting_no_pair() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Wide);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Wide).await;
     let (entry, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
     assert!(!processed(&app, &message).await);
     assert!(
@@ -1341,9 +1260,7 @@ async fn test_parked_unprocessed_copy_does_not_prevent_forgetting_no_pair() {
 #[tokio::test]
 async fn test_parked_processing_retires_copies_atomically_at_every_commit() {
     let receive = |fault| async move {
-        let w = World::new();
-        let protocol = ParkingProtocol::new(Mode::Wide);
-        let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+        let (w, protocol, mut app) = fresh_wallet(Mode::Wide).await;
         let message = stored_copies(&w, &mut app, &protocol).await;
         protocol.set(Mode::Local);
         resend(&w, &app, &message);
@@ -1433,9 +1350,7 @@ async fn test_parked_processing_keeps_the_same_id_from_another_sender() {
 
 #[tokio::test]
 async fn test_parked_processed_pair_drops_unchecked_changed_bytes_without_conflict() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Local);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Local).await;
     let (_, message) = w.note(app.app_id(), "kept");
     app.receive_known(None).await.unwrap();
     let keys = app_keys("unlisted-app");
@@ -1473,9 +1388,7 @@ async fn test_parked_processed_pair_drops_unchecked_changed_bytes_without_confli
 
 #[tokio::test]
 async fn test_parked_processing_refused_effect_keeps_copies_until_success() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Wide);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Wide).await;
     let message = stored_copies(&w, &mut app, &protocol).await;
     protocol.set(Mode::Plain);
     resend(&w, &app, &message);
@@ -1495,9 +1408,7 @@ async fn test_parked_processing_refused_effect_keeps_copies_until_success() {
 
 #[tokio::test]
 async fn test_parked_processing_backup_keeps_unknown_effect_and_copies() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Wide);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Wide).await;
     let message = stored_copies(&w, &mut app, &protocol).await;
     protocol.set(Mode::Plain);
     resend(&w, &app, &message);
@@ -1505,14 +1416,7 @@ async fn test_parked_processing_backup_keeps_unknown_effect_and_copies() {
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
     let backup = app.backup_layered().await.unwrap();
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new())),
-        protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     let applied = w.effects();
     restored.receive_known(None).await.unwrap();
     let entries = restored.parked_entries().await.unwrap();
@@ -1537,9 +1441,7 @@ async fn test_parked_processing_backup_keeps_unknown_effect_and_copies() {
 }
 
 async fn rejected_completion(mode: Mode) {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Wide);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Wide).await;
     let message = stored_copies(&w, &mut app, &protocol).await;
     let duties = app.unacknowledged_events().await.unwrap();
     protocol.set(mode);
@@ -1567,9 +1469,7 @@ async fn test_parked_body_rejection_retires_other_copies() {
 #[tokio::test]
 async fn test_parked_absent_pair_locals_commit_atomically_across_reload() {
     for after in [false, true] {
-        let w = World::new();
-        let protocol = ParkingProtocol::new(Mode::Wide);
-        let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+        let (w, protocol, mut app) = fresh_wallet(Mode::Wide).await;
         let (entry, message) = parked_as(&w, &mut app, &protocol, Mode::Wide).await;
         let duties = app.unacknowledged_events().await.unwrap();
         app.protocol_commit(
@@ -1647,14 +1547,7 @@ async fn test_parked_absent_pair_locals_commit_atomically_across_reload() {
         assert!(listed(&mut app, entry.stored_id).await.is_some());
         assert_eq!(app.unacknowledged_events().await.unwrap(), duties);
         let backup = app.backup_layered().await.unwrap();
-        let mut restored = App::restore(
-            w.env_on(Arc::new(MemoryStore::new())),
-            protocol,
-            World::config(),
-            &backup,
-        )
-        .await
-        .unwrap();
+        let mut restored = restore_fresh(&w, protocol, &backup).await.unwrap();
         assert!(listed(&mut restored, entry.stored_id).await.is_some());
         assert!(!processed(&restored, &message).await);
         assert_eq!(
@@ -1666,9 +1559,7 @@ async fn test_parked_absent_pair_locals_commit_atomically_across_reload() {
 
 #[tokio::test]
 async fn test_parked_forget_preserves_pending_and_uncertain_effect_locals() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (_, message) = w.note(app.app_id(), "pending");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
@@ -1693,14 +1584,7 @@ async fn test_parked_forget_preserves_pending_and_uncertain_effect_locals() {
             .is_none()
     );
     let backup = app.backup_layered().await.unwrap();
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new())),
-        protocol,
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, protocol, &backup).await.unwrap();
     restored.receive_known(None).await.unwrap();
     let entry = restored.parked_entries().await.unwrap().pop().unwrap();
     assert_eq!(entry.reason, ParkReason::Uncertain);
@@ -1747,9 +1631,7 @@ async fn test_parked_forget_preserves_pending_and_uncertain_effect_locals() {
 
 #[tokio::test]
 async fn test_parked_completion_keeps_release_ended_and_existing_duties() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Wide);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Wide).await;
     let message = stored_copies(&w, &mut app, &protocol).await;
     protocol.set(Mode::Plain);
     resend(&w, &app, &message);
@@ -1757,14 +1639,7 @@ async fn test_parked_completion_keeps_release_ended_and_existing_duties() {
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
     let backup = app.backup_layered().await.unwrap();
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new())),
-        protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     restored.receive_known(None).await.unwrap();
     let entry = restored
         .parked_entries()
@@ -1801,22 +1676,13 @@ async fn test_parked_completion_keeps_release_ended_and_existing_duties() {
 
 #[tokio::test]
 async fn test_parked_completion_keeps_an_independently_uncertain_copy() {
-    let w = World::new();
-    let protocol = ParkingProtocol::new(Mode::Plain);
-    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (_, mut message) = w.note(app.app_id(), "uncertain");
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
     let backup = app.backup_layered().await.unwrap();
-    let mut restored = App::restore(
-        w.env_on(Arc::new(MemoryStore::new())),
-        protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restore_fresh(&w, protocol.clone(), &backup).await.unwrap();
     restored.receive_known(None).await.unwrap();
     let original = restored.parked_entries().await.unwrap().pop().unwrap();
     assert_eq!(original.reason, ParkReason::Uncertain);
@@ -2452,9 +2318,7 @@ async fn test_effect_replay_retires_its_observation_before_another_page() {
     for uncertain in [false, true] {
         let mut reached = false;
         for cut in 1..30 {
-            let w = World::new();
-            let protocol = ParkingProtocol::new(Mode::Plain);
-            let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+            let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
             let (seq, _) = w.note(app.app_id(), "effect with a lost answer");
             w.dispatch
                 .fail_next(Fault::LoseAnswer { path: "ops".into() });

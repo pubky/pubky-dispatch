@@ -225,6 +225,7 @@ impl Signer {
                 &issued,
                 limits,
                 &self.state.bundle_parts,
+                &self.state.clients,
                 &request,
                 &confirmed,
             )?

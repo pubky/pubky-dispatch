@@ -189,9 +189,7 @@ async fn test_history_joins_every_index_after_a_provider_loss() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&first));
-    name_root(&mut phone, root).await;
+    let (first, _) = name_index_with_a(&s, &mut phone).await;
     background(&s, &mut phone).await;
     tablet.receive(None).await.unwrap();
     background(&s, &mut tablet).await;
@@ -321,9 +319,7 @@ async fn test_history_record_refused_with_a_later_version_is_left_as_it_is() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, &[file]);
-    name_root(&mut phone, root).await;
+    let (_, root) = name_index_with_a(&s, &mut phone).await;
     background(&s, &mut phone).await;
     tablet.receive(None).await.unwrap();
     *s.protocol.forbidden.lock().unwrap() = Some("x".into());
@@ -415,9 +411,7 @@ async fn test_history_whose_one_root_gives_way_to_a_write_lists_again() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, _) = name_index_with_a(&s, &mut phone).await;
     lose_service(&s, 1);
     follow_the_loss(&mut phone).await;
     follow_the_loss(&mut tablet).await;
@@ -622,9 +616,7 @@ async fn test_history_record_without_a_value_or_an_index_has_nothing_to_wait_for
 async fn test_history_names_the_only_index_again_after_a_provider_loss() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, root) = name_index_with_a(&s, &mut phone).await;
     background(&s, &mut phone).await;
     lose_service(&s, 1);
     follow_the_loss(&mut phone).await;
@@ -697,9 +689,7 @@ async fn test_history_a_loss_with_no_index_at_the_homeserver_moved_nothing() {
 async fn test_history_joins_the_indexes_of_a_divergent_record() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&first));
-    name_root(&mut phone, root).await;
+    let (first, _) = name_index_with_a(&s, &mut phone).await;
     background(&s, &mut phone).await;
     let second = put_file(&s, &phone, &[("b", &["2"])]);
     put_index(&s, &phone, std::slice::from_ref(&second));
@@ -758,9 +748,7 @@ async fn test_history_is_joined_by_an_app_that_may_write_the_record() {
 async fn test_history_joins_nothing_while_an_index_cant_be_read() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let first = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&first));
-    name_root(&mut phone, root).await;
+    let (_first, _) = name_index_with_a(&s, &mut phone).await;
     background(&s, &mut phone).await;
     let second = put_file(&s, &phone, &[("b", &["2"])]);
     let other = put_index(&s, &phone, std::slice::from_ref(&second));

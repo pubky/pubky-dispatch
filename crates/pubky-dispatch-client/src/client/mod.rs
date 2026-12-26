@@ -21,8 +21,10 @@ pub(crate) mod read;
 pub use batch::{Batch, Submitted};
 pub(crate) use calls::StartedCall;
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::pin::pin;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use futures_util::future::{Either, select};
 use pubky_dispatch_core::chain::{ChainError, SignedHead};
 use pubky_dispatch_core::enc::{b64, hash, pubky_id, zbase32_encode};
 use pubky_dispatch_core::http::{
@@ -35,6 +37,7 @@ use pubky_dispatch_core::signing::{Signs, SignsRequests};
 use pubky_dispatch_core::time::{MAX_TIME_MS, parse_rfc3339, rfc3339, rfc3339_seconds};
 use serde_json::Value;
 
+use crate::app::WaitingCalls;
 use crate::clock::Clock;
 use crate::error::{ClientError, TransportError};
 use crate::transport::{Header, Request, Response, TimeoutClass, Transport};
@@ -663,6 +666,8 @@ pub struct DispatchClient {
     call_times: Mutex<CallTimes>,
     own_hold: Option<u64>,
     pub(crate) own_reads: Option<Arc<own::OwnReads>>,
+    /// The calls the requests give way to, for as long as whoever set them holds them.
+    gives_way_to: Mutex<Weak<WaitingCalls>>,
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,
 }
@@ -723,6 +728,7 @@ impl DispatchClient {
             call_times: Mutex::new(CallTimes::default()),
             own_hold: None,
             own_reads: None,
+            gives_way_to: Mutex::default(),
             transport,
             clock,
         })
@@ -846,6 +852,24 @@ impl DispatchClient {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .refused_at
+    }
+
+    /// Have each request give way to a call that waits in `calls`, up to a batch's answer
+    /// ([`Self::submit_before`]) or until the caller drops them.
+    pub(crate) fn give_way_to(&self, calls: Weak<WaitingCalls>) {
+        *self
+            .gives_way_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = calls;
+    }
+
+    /// Whether a call waits now that the requests give way to.
+    pub(crate) fn call_waits(&self) -> bool {
+        self.gives_way_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+            .is_some_and(|calls| calls.any())
     }
 
     /// Consume only the evidence from the own signed request just taken by the app.
@@ -1276,7 +1300,26 @@ impl DispatchClient {
                 first.check()?;
                 self.transport.send_before(request, first).await
             }
-            _ => self.transport.send(request).await,
+            _ => {
+                let calls = self
+                    .gives_way_to
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .upgrade();
+                let sent = if self.account == self.credentials.identity() {
+                    self.transport.send(request)
+                } else {
+                    self.transport.send_to_another(request)
+                };
+                match calls {
+                    // The request is looked at first: an answer that came isn't given up.
+                    Some(calls) => match select(sent, pin!(calls.called())).await {
+                        Either::Left((answer, _)) => answer,
+                        Either::Right(_) => Err(TransportError::GaveWay),
+                    },
+                    None => sent.await,
+                }
+            }
         }
         .map_err(|error| match error {
             TransportError::UnreadableSignedHeader { status } => {
@@ -1413,6 +1456,10 @@ impl DispatchClient {
             None
         };
         let response = match self.send_response_before(signed.request, first).await {
+            // The app ended this one itself, which tells nothing of the service.
+            Err(error @ ClientError::Transport(TransportError::GaveWay)) => {
+                return Err(error.into());
+            }
             Err(error @ (ClientError::Transport(_) | ClientError::BadServiceSignature { .. }))
                 if own =>
             {

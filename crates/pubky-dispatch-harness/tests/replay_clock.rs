@@ -36,6 +36,10 @@ struct SlowDirectory {
 }
 
 impl Transport for SlowDirectory {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        Box::pin(Arc::clone(&self.clock).sleep(ms))
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let directory = request.method == "GET"
@@ -128,7 +132,7 @@ async fn prepare_at_deadline(world: &World, elapsed: u64) {
     world.advance_ms(deadline - 1 - world.now_ms());
     let reads = world.files().identity_reads(&bob.public());
     *directory.ms.lock().unwrap() = Some(elapsed);
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     let report = Box::pin(restored.flush_outbox()).await.unwrap();
     assert_eq!(world.files().identity_reads(&bob.public()), reads + 1);
     assert!(directory.ms.lock().unwrap().is_none());

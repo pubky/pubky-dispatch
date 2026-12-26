@@ -324,9 +324,7 @@ async fn test_history_takes_nothing_for_lost_without_an_answer_about_the_record(
         let (s, mut phone) = Box::pin(with_finished_records()).await;
         let first = at_the_dispatch(&s, &phone);
         let mut tablet = joined(&s, "tablet").await;
-        let file = put_file(&s, &phone, &[("a", &["1"])]);
-        let earlier = put_index(&s, &phone, std::slice::from_ref(&file));
-        name_root(&mut phone, earlier).await;
+        let (file, earlier) = name_index_with_a(&s, &mut phone).await;
         let pages = names(&s, StoredKind::Page);
         let other = put_file(&s, &phone, &[("b", &["2"])]);
         let root = put_index(&s, &phone, &[file, other]);

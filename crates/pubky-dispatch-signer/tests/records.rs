@@ -564,13 +564,9 @@ async fn test_records_damaged_first_origin_preserves_identity_alarm_and_unsigned
     };
     replace(&world, &store, &change(&damaged, b"state", keep_alarm));
     let requests = world.transport.requests().len();
-    let repaired = Box::pin(Signer::restore_over_unusable(
-        world.env(store.clone()),
-        world.keyring(),
-        discard_confirmed(),
-    ))
-    .await
-    .unwrap();
+    let repaired = Box::pin(restore_records(&world, store.clone()))
+        .await
+        .unwrap();
     assert!(repaired.alerts().contains(&alarm));
     drop(repaired);
     let expected = change(&signed, b"state", keep_alarm);
@@ -725,13 +721,7 @@ async fn test_records_renewal_binding_repair_requires_the_original_account_and_a
     assert_confirmed_refusal(&world, &store, &missing, Refusal::FlowInProgress.into()).await;
     world.homeserver.set(SIGNER_BACKUP_PATH, backup);
     replace(&world, &store, &missing);
-    let signer = Box::pin(Signer::restore_over_unusable(
-        world.env(store),
-        world.keyring(),
-        discard_confirmed(),
-    ))
-    .await
-    .unwrap();
+    let signer = Box::pin(restore_records(&world, store)).await.unwrap();
     assert_eq!(
         signer.status(),
         pubky_dispatch_signer::SignerStatus::Signing
@@ -780,13 +770,7 @@ async fn test_records_erasure_requires_the_accepted_documents_account() {
         assert_eq!(snapshot(&world, &store), damaged);
         assert_eq!(world.transport.requests().len(), sent);
         assert!(world.homeserver.deletes.lock().unwrap().is_empty());
-        let restored = Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed(),
-        )
-        .await
-        .unwrap();
+        let restored = restore_records(&world, store.clone()).await.unwrap();
         let doc = restored.identity_doc().unwrap().unwrap();
         assert_eq!(doc.version(), original_version + 1);
         assert_eq!(world.backup().identity_doc().hash(), doc.hash());
@@ -936,42 +920,33 @@ fn discard_confirmed() -> RecordsDiscarded {
     RecordsDiscarded::shown_and_confirmed()
 }
 
+fn restore_records(
+    world: &World,
+    store: Arc<dyn StateStore>,
+) -> impl Future<Output = Result<Signer, SignerError>> {
+    Signer::restore_over_unusable(world.env(store), world.keyring(), discard_confirmed())
+}
+
 #[tokio::test]
 async fn test_records_confirmed_restore_uses_its_owned_current_read() {
     let world = World::new();
     let (old, store) = world.enrolled().await;
     let old_install = old.install_id();
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(&world, store.clone()).await.unwrap_err(),
         SignerError::Store(StoreError::InUse)
     );
     drop(old);
     let original = snapshot(&world, &store);
     let sent = world.transport.requests().len();
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(&world, store.clone()).await.unwrap_err(),
         SignerError::Refused(Refusal::AlreadySetUp)
     );
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(Arc::new(MemoryStore::new())),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(&world, Arc::new(MemoryStore::new()))
+            .await
+            .unwrap_err(),
         SignerError::Refused(Refusal::NotSetUp)
     );
     let damaged = unreadable_state(&original);
@@ -990,13 +965,7 @@ async fn test_records_confirmed_restore_uses_its_owned_current_read() {
         ] {
             *wrapper.fail.lock().unwrap() = Some((key.to_vec(), error.clone()));
             assert_eq!(
-                Signer::restore_over_unusable(
-                    world.env(wrapper.clone()),
-                    world.keyring(),
-                    discard_confirmed()
-                )
-                .await
-                .unwrap_err(),
+                restore_records(&world, wrapper.clone()).await.unwrap_err(),
                 SignerError::Store(error)
             );
             assert_eq!(snapshot(&world, &store), damaged);
@@ -1007,13 +976,7 @@ async fn test_records_confirmed_restore_uses_its_owned_current_read() {
     // An earlier unusable read is no authority after the actual records are repaired.
     replace(&world, &store, &original);
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(wrapper.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(&world, wrapper.clone()).await.unwrap_err(),
         SignerError::Refused(Refusal::AlreadySetUp)
     );
     replace(&world, &store, &damaged);
@@ -1035,13 +998,7 @@ async fn test_records_confirmed_restore_uses_its_owned_current_read() {
     );
     drop(signer);
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(&world, store.clone()).await.unwrap_err(),
         SignerError::Refused(Refusal::AlreadySetUp)
     );
     let signer = Signer::open(world.env(store), world.keyring())
@@ -1069,13 +1026,7 @@ async fn test_records_confirmed_restore_checks_backup_before_replacement() {
         serde_json::to_vec(original_doc.signed()).unwrap(),
     );
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(&world, store.clone()).await.unwrap_err(),
         SignerError::Refused(Refusal::StaleBackup)
     );
     assert_eq!(snapshot(&world, &store), damaged);
@@ -1090,13 +1041,7 @@ async fn test_records_confirmed_restore_checks_backup_before_replacement() {
         .unwrap()
         .remove(SIGNER_BACKUP_PATH);
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(&world, store.clone()).await.unwrap_err(),
         SignerError::Refused(Refusal::NoBackup)
     );
     assert_eq!(snapshot(&world, &store), damaged);
@@ -1104,24 +1049,13 @@ async fn test_records_confirmed_restore_checks_backup_before_replacement() {
         .homeserver
         .set(SIGNER_BACKUP_PATH, b"unreadable".to_vec());
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(&world, store.clone()).await.unwrap_err(),
         SignerError::Refused(Refusal::UnreadableBackup)
     );
     assert_eq!(snapshot(&world, &store), damaged);
     *world.homeserver.failing_read_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.into());
     assert!(matches!(
-        Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await,
+        restore_records(&world, store.clone()).await,
         Err(SignerError::Homeserver(_))
     ));
     assert_eq!(snapshot(&world, &store), damaged);
@@ -1130,25 +1064,13 @@ async fn test_records_confirmed_restore_checks_backup_before_replacement() {
     world.dispatch.deliver_identity(&original_doc).unwrap();
     // A newer verified Homeserver copy also refuses while the service is at the backup.
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(&world, store.clone()).await.unwrap_err(),
         SignerError::Refused(Refusal::StaleBackup)
     );
     assert_eq!(snapshot(&world, &store), damaged);
     world.dispatch.deliver_identity(&current_doc).unwrap();
     world.homeserver.set(SIGNER_BACKUP_PATH, current_backup);
-    let signer = Signer::restore_over_unusable(
-        world.env(store.clone()),
-        world.keyring(),
-        discard_confirmed(),
-    )
-    .await
-    .unwrap();
+    let signer = restore_records(&world, store.clone()).await.unwrap();
     assert_eq!(signer.high_water().unwrap().unwrap().version, 3);
     assert_eq!(
         world.dispatch.identity_doc().unwrap().body().signer,
@@ -1195,13 +1117,7 @@ async fn test_records_confirmed_restore_reopens_the_atomic_replacement() {
         );
         let mut signer = if committed {
             assert_eq!(
-                Signer::restore_over_unusable(
-                    world.env(store.clone()),
-                    world.keyring(),
-                    discard_confirmed()
-                )
-                .await
-                .unwrap_err(),
+                restore_records(&world, store.clone()).await.unwrap_err(),
                 SignerError::Refused(Refusal::AlreadySetUp)
             );
             Signer::open(world.env(store.clone()), world.keyring())
@@ -1209,13 +1125,7 @@ async fn test_records_confirmed_restore_reopens_the_atomic_replacement() {
                 .unwrap()
         } else {
             assert_eq!(snapshot(&world, &store), damaged);
-            Signer::restore_over_unusable(
-                world.env(store.clone()),
-                world.keyring(),
-                discard_confirmed(),
-            )
-            .await
-            .unwrap()
+            restore_records(&world, store.clone()).await.unwrap()
         };
         signer.resume().await.unwrap();
         let doc = signer.identity_doc().unwrap().unwrap();
@@ -1237,13 +1147,7 @@ async fn assert_confirmed_refusal(
     let writes = world.homeserver.writes.lock().unwrap().len();
     let deletes = world.homeserver.deletes.lock().unwrap().len();
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(world, store.clone()).await.unwrap_err(),
         expected
     );
     assert_eq!(snapshot(world, store), damaged);
@@ -1374,13 +1278,7 @@ async fn test_records_repair_an_alarmed_signers_original_account() {
     .await;
     replace(&world, &store, &damaged);
     let sent = world.transport.requests().len();
-    let signer = Signer::restore_over_unusable(
-        world.env(store.clone()),
-        world.keyring(),
-        discard_confirmed(),
-    )
-    .await
-    .unwrap();
+    let signer = restore_records(&world, store.clone()).await.unwrap();
     assert_eq!(snapshot(&world, &store), original);
     assert!(
         world.transport.requests()[sent..]
@@ -1634,13 +1532,7 @@ async fn test_records_damaged_renewal_binding_and_batch_keep_signed_floors() {
         s["epoch_through"] = before.data_epoch().into();
     });
     replace(&world, &store, &records);
-    let mut restored = Box::pin(Signer::restore_over_unusable(
-        world.env(store),
-        world.keyring(),
-        discard_confirmed(),
-    ))
-    .await
-    .unwrap();
+    let mut restored = Box::pin(restore_records(&world, store)).await.unwrap();
     assert_ne!(restored.install_id(), old_install);
     assert_eq!(
         restored.identity_doc().unwrap().unwrap().version(),
@@ -1799,13 +1691,9 @@ async fn check_pending_removal(case: PendingRemoval) {
     });
     assert_confirmed_refusal(&world, &store, &no_bundle, Refusal::FlowInProgress.into()).await;
     replace(&world, &store, &damaged);
-    let recovered = Box::pin(Signer::restore_over_unusable(
-        world.env(store.clone()),
-        world.keyring(),
-        discard_confirmed(),
-    ))
-    .await
-    .unwrap();
+    let recovered = Box::pin(restore_records(&world, store.clone()))
+        .await
+        .unwrap();
     assert_eq!(recovered.install_id(), install);
     assert_eq!(recovered.identity_doc().unwrap().unwrap().signed(), &signed);
     assert_eq!(world.dispatch.identity_doc().unwrap().signed(), &signed);
@@ -1970,13 +1858,9 @@ async fn check_interrupted_rotation(cut: RotationCut) {
     .await;
     replace(&world, &store, &damaged);
     let before = world.transport.requests().len();
-    let recovered = Box::pin(Signer::restore_over_unusable(
-        world.env(store.clone()),
-        world.keyring(),
-        discard_confirmed(),
-    ))
-    .await
-    .unwrap();
+    let recovered = Box::pin(restore_records(&world, store.clone()))
+        .await
+        .unwrap();
     assert_eq!(recovered.install_id(), install);
     assert_eq!(recovered.identity_doc().unwrap().unwrap().signed(), &signed);
     assert_eq!(world.dispatch.identity_doc().unwrap().signed(), &signed);
@@ -2230,23 +2114,11 @@ async fn test_records_confirmed_restore_reconciles_a_lost_delivery_answer() {
     world.dispatch.fail_next(Fault::LoseAnswer {
         path: "/identity".into(),
     });
-    Signer::restore_over_unusable(
-        world.env(store.clone()),
-        world.keyring(),
-        discard_confirmed(),
-    )
-    .await
-    .unwrap_err();
+    restore_records(&world, store.clone()).await.unwrap_err();
     let accepted = world.dispatch.identity_doc().unwrap();
     assert_eq!(accepted.version(), 2);
     assert_eq!(
-        Signer::restore_over_unusable(
-            world.env(store.clone()),
-            world.keyring(),
-            discard_confirmed()
-        )
-        .await
-        .unwrap_err(),
+        restore_records(&world, store.clone()).await.unwrap_err(),
         SignerError::Refused(Refusal::AlreadySetUp)
     );
     let mut signer = Signer::open(world.env(store), world.keyring())
@@ -2711,13 +2583,7 @@ async fn test_records_restore_keeps_a_removal_only_a_damaged_flow_signed() {
         break_signature(flow.pointer_mut("/Deliver/backup").unwrap())
     }));
     replace(&world, &store, &damaged);
-    let signer = Box::pin(Signer::restore_over_unusable(
-        world.env(store),
-        world.keyring(),
-        discard_confirmed(),
-    ))
-    .await
-    .unwrap();
+    let signer = Box::pin(restore_records(&world, store)).await.unwrap();
     assert!(signer.alerts().contains(&Alert::RevocationPending {
         app_id: id,
         at_dispatch: false,
@@ -2870,13 +2736,7 @@ async fn test_records_renewal_binding_repair_keeps_a_signed_removal_on_the_homes
         s["newest"]["account"] = Value::Null;
     });
     replace(&world, &store, &missing);
-    let signer = Box::pin(Signer::restore_over_unusable(
-        world.env(store),
-        world.keyring(),
-        discard_confirmed(),
-    ))
-    .await
-    .unwrap();
+    let signer = Box::pin(restore_records(&world, store)).await.unwrap();
     for doc in [
         signer.identity_doc().unwrap().unwrap(),
         world.dispatch.identity_doc().unwrap(),
@@ -2922,13 +2782,7 @@ async fn test_records_alarm_repair_keeps_a_signed_removal_on_the_homeserver() {
         state["newest"]["account"] = Value::Null;
     });
     replace(&world, &store, &damaged);
-    let signer = Signer::restore_over_unusable(
-        world.env(store.clone()),
-        world.keyring(),
-        discard_confirmed(),
-    )
-    .await
-    .unwrap();
+    let signer = restore_records(&world, store.clone()).await.unwrap();
     drop(signer);
     let mut signer = Signer::open(world.env(store), world.keyring())
         .await
@@ -3004,13 +2858,7 @@ async fn test_records_alarm_repair_keeps_an_earlier_time_for_an_app_already_remo
         state["newest"]["account"] = Value::Null;
     });
     replace(&world, &store, &damaged);
-    let signer = Signer::restore_over_unusable(
-        world.env(store.clone()),
-        world.keyring(),
-        discard_confirmed(),
-    )
-    .await
-    .unwrap();
+    let signer = restore_records(&world, store.clone()).await.unwrap();
     drop(signer);
     let mut signer = Signer::open(world.env(store), world.keyring())
         .await

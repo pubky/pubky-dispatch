@@ -24,7 +24,7 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
-use support::*;
+use support::{doc as document, *};
 
 /// The time of the tests' writes and reads, after the registration.
 const AT: &str = "2026-01-01T00:01:00.000Z";
@@ -34,29 +34,8 @@ const TASK_ITEMS: &str = "task_items";
 /// alice's current data epoch, at which the service takes sealed values (wire 6.2).
 const DATA_EPOCH: u64 = 2;
 
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
 fn alice_key() -> IdentityKey {
     IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code_of(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
-}
-
-fn document(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
 }
 
 /// A batch of `app_name`'s (a `keys.json` app of alice's), with batch ID `[id; 16]`.
@@ -89,12 +68,7 @@ async fn post(replay: &Replay, app_name: &str, ops: &[SignedOp], at: &str) -> Ve
         ms(at),
     );
     let answer = replay.service.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     serde_json::from_value(body(&answer)["proofs"].clone()).expect("proofs")
 }
 
@@ -316,12 +290,7 @@ async fn test_records_get_shows_the_view_to_a_reader_of_its_scope() {
     let wallet = app(&keys, "wallet");
     // The wallet holds tasks_people: the whole view, with the head.
     let answer = get_as(&replay, "wallet", &format!("records/{}", b64(&people))).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert!(header_text(&answer, "dispatch-head").is_some(), "the head");
     let view = body(&answer);
     let proof_value = serde_json::to_value(&proof).expect("proof");
@@ -471,12 +440,7 @@ async fn test_records_list_shows_what_the_reader_may_read_by_key_text() {
     readable_by_phone.sort();
     let seq = last_seq(&replay).await;
     let answer = get_as(&replay, "wallet", &list_path(&task_items(), "")).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert!(header_text(&answer, "dispatch-head").is_some(), "the head");
     let page = body(&answer);
     assert_eq!(keys_of(&page), all);
@@ -594,12 +558,7 @@ async fn test_records_list_reads_the_state_under_the_lock_not_after() {
         pause.resume.notify_one();
         let _ = write;
     });
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let page = body(&answer);
     assert_eq!(keys_of(&page), vec![b64(&first)]);
     assert_eq!(page["seq"], seq);
@@ -656,12 +615,7 @@ async fn test_records_lists_of_an_account_wait_their_turn() {
         .await
         .expect("both lists ended");
     assert_eq!(first.status, 200);
-    assert_eq!(
-        second.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&second.body)
-    );
+    assert_ok(&second);
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -695,10 +649,7 @@ async fn test_records_list_reads_past_one_read_of_the_snapshot() {
 /// the upload will: no proof, listed by the `upload` transition at `upload_seq`, its version
 /// a lower bound; with one divergent upload kept when `divergent`.
 async fn as_uploaded(replay: &Replay, key: &[u8; 32], upload_seq: u64, divergent: bool) {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "UPDATE shared_records SET from_upload = true, proof = NULL, upload_seq = $3, \
          version_exact = false, application_generation = generation + 1, application_seq = $3 \
@@ -757,7 +708,6 @@ async fn test_records_view_of_a_record_taken_from_an_upload() {
 
 #[tokio::test]
 async fn test_records_write_here_on_an_uploaded_record_keeps_its_base() {
-    use sqlx::Connection;
     let Some(replay) = registered(Limits::default()).await else {
         return;
     };
@@ -773,9 +723,7 @@ async fn test_records_write_here_on_an_uploaded_record_keeps_its_base() {
         .doc_hash()
         .expect("hash");
     let base_of = || async {
-        let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-            .await
-            .expect("conn");
+        let mut conn = replay.fresh_connection().await;
         let row: (bool, Option<i64>, Option<i64>, i64, Option<Vec<u8>>) = sqlx::query_as(
             "SELECT from_upload, upload_base_generation, upload_base_version, \
              (SELECT count(*) FROM divergent_uploads d WHERE d.account_id = $1 \
@@ -855,10 +803,7 @@ async fn post_answer(
 }
 
 async fn divergent_count(replay: &Replay, key: &[u8; 32]) -> (bool, i64) {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query_as(
         "SELECT from_upload, (SELECT count(*) FROM divergent_uploads d WHERE d.account_id = $1 \
          AND d.key = $2) FROM shared_records WHERE account_id = $1 AND key = $2",
@@ -906,7 +851,6 @@ async fn test_records_conflict_on_an_uploaded_record_shows_its_view() {
 /// the upload base, and the divergent upload goes.
 #[tokio::test]
 async fn test_records_create_over_an_uploaded_delete_keeps_its_base() {
-    use sqlx::Connection;
     let Some(replay) = registered(Limits::default()).await else {
         return;
     };
@@ -970,9 +914,7 @@ async fn test_records_create_over_an_uploaded_delete_keeps_its_base() {
         AT,
     )
     .await;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let base: (Option<i64>, Option<i64>) = sqlx::query_as(
         "SELECT upload_base_generation, upload_base_version FROM shared_records \
          WHERE account_id = $1 AND key = $2",
@@ -1074,12 +1016,7 @@ async fn move_cursor(replay: &Replay, name: &str, seq: u64, at: &str) {
         ms(at),
     );
     let answer = replay.service.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 /// A minute on: the next request runs the minute's sweep (Dispatch wire 9.1).
@@ -1142,10 +1079,7 @@ async fn created_and_deleted(replay: &Replay, id: u8, natural: &[u8]) -> ([u8; 3
 }
 
 async fn record_rows(replay: &Replay, key: &[u8; 32]) -> i64 {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query_scalar("SELECT count(*) FROM shared_records WHERE account_id = $1 AND key = $2")
         .bind(alice_id())
         .bind(key.as_slice())
@@ -1155,10 +1089,7 @@ async fn record_rows(replay: &Replay, key: &[u8; 32]) -> i64 {
 }
 
 async fn execute(replay: &Replay, sql: &str, key: &[u8; 32]) {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(sql)
         .bind(alice_id())
         .bind(key.as_slice())
@@ -1253,10 +1184,7 @@ fn app_id(name: &str) -> Vec<u8> {
 }
 
 async fn sql_account(replay: &Replay, sql: &str) {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(sql)
         .bind(alice_id())
         .execute(&mut conn)
@@ -1265,10 +1193,7 @@ async fn sql_account(replay: &Replay, sql: &str) {
 }
 
 async fn sql_app(replay: &Replay, sql: &str, name: &str) {
-    use sqlx::Connection;
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(sql)
         .bind(alice_id())
         .bind(app_id(name))
@@ -1387,12 +1312,7 @@ async fn test_records_deleted_key_a_divergent_upload_names_is_kept() {
     .await;
     next_minute(&replay);
     let answer = get_as(&replay, "wallet", &format!("records/{}", b64(&key))).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert_eq!(record_rows(&replay, &key).await, 1);
     replay.db.drop_database().await.expect("drop");
 }
@@ -1412,12 +1332,7 @@ async fn test_records_deleted_key_taken_from_an_upload_is_kept() {
     all_past(&replay, deleted_at).await;
     next_minute(&replay);
     let answer = get_as(&replay, "wallet", &format!("records/{}", b64(&key))).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert_eq!(record_rows(&replay, &key).await, 1);
     assert_eq!(
         record_rows(&replay, &here).await,
@@ -1621,12 +1536,7 @@ async fn test_records_superseded_write_loses_its_document() {
 /// The items of `name`'s feed read at `query`, in one page.
 async fn feed_items(replay: &Replay, name: &str, query: &str) -> Vec<Value> {
     let answer = get_as(replay, name, &format!("feed?limit=500{query}")).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let page = body(&answer);
     assert_eq!(page["more"], json!(false), "one page");
     page["items"].as_array().expect("items").clone()
@@ -1896,7 +1806,6 @@ async fn test_record_current_listing_keeps_snapshot_reference() {
 
 #[tokio::test]
 async fn test_record_current_store_failure_and_restart_keep_application() {
-    use sqlx::Connection;
     let Some(replay) = registered(Limits::default()).await else {
         return;
     };
@@ -1907,9 +1816,7 @@ async fn test_record_current_store_failure_and_restart_keep_application() {
     let expected = RecordVersion::new(1, before["version"].as_u64().expect("version"));
     let put = record_put(TASK_ITEMS, b"durable", "tasks", expected, b"{\"n\":2}");
     let ops = guarded("wallet", 2, current_guard(key, &before), put);
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let app_id = pubky_dispatch_core::enc::app_id_decode(
         app(&vectors("keys.json"), "wallet")["app_id"]
             .as_str()
@@ -2011,7 +1918,6 @@ async fn test_record_current_store_failure_and_restart_keep_application() {
 
 #[tokio::test]
 async fn test_record_current_stored_reference_is_checked() {
-    use sqlx::Connection;
     let Some(replay) = registered(Limits::default()).await else {
         return;
     };
@@ -2027,9 +1933,7 @@ async fn test_record_current_stored_reference_is_checked() {
         b"{\"n\":2}",
     );
     let ops = guarded("wallet", 2, current_guard(key, &before), put);
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     let reference = pubky_dispatch_core::shared::ApplicationRef::parse(
         &serde_json::to_vec(&before["revision"]).expect("json"),
     )
