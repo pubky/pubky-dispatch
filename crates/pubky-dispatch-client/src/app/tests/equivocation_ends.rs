@@ -174,3 +174,34 @@ async fn test_equivocation_counts_only_at_the_version_held() {
         app.peer_identity(&bob, false).await.unwrap_err();
     }
 }
+
+/// Bob's two bodies at one version are of different generations, as after a provider loss.
+/// Whichever alice's app saw first, a later version of the earlier generation would lead back to
+/// the Dispatch he left, and ends nothing. One of the later generation does.
+#[tokio::test]
+async fn test_equivocation_ends_at_no_lower_generation_than_either_body() {
+    for [first, second] in [[1, 2], [2, 1]] {
+        let s = Setup::new(false);
+        let bob = s.w.bob.public();
+        let mut app = s.join("wallet").await;
+        for (version, generation, equivocates) in [
+            (2, first, false),
+            (2, second, true),
+            (3, 1, true),
+            (3, 2, false),
+        ] {
+            publish(&s, |body| {
+                body.version = version;
+                body.generation = generation;
+            });
+            s.w.clock.advance_ms(DOC_CACHE_MS);
+            let held = app.peer_identity(&bob, false).await;
+            let case = format!("{first} {version} {generation}");
+            assert_eq!(held.is_err(), equivocates, "{case}");
+            assert_eq!(app.has_equivocated(&bob).await.unwrap(), equivocates);
+        }
+        assert_eq!(told(&s, &app.take_events()), 1);
+        let held = app.peer_identity(&bob, false).await.unwrap();
+        assert_eq!((held.version(), held.generation()), (3, 2));
+    }
+}
