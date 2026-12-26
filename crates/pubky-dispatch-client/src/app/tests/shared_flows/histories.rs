@@ -494,6 +494,8 @@ fn spoil(s: &Setup, kind: StoredKind, name: &[u8; 32], bytes: Option<&[u8]>) {
 async fn follow_the_loss(app: &mut App) {
     app.refresh_identity().await.unwrap();
     app.receive(None).await.unwrap();
+    // The listing the loss owes once its steps are done.
+    app.receive(None).await.unwrap();
 }
 
 /// What the device keeps: the root whose pages it has all, and the names of its pages.

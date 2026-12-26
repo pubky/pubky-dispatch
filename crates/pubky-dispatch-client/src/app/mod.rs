@@ -571,8 +571,9 @@ pub struct AppBackup {
     /// covers it.
     owed: Vec<(String, serde_json::Value)>,
     /// The seen mark of every record the app holds one for (`hw/`), as the store holds it,
-    /// but those that didn't fit the restore's one commit: every restore installs them in
-    /// place of the store's own (Dispatch spec 8.2, 12.4 "Seen marks").
+    /// but those that didn't fit the restore's one commit and those a protocol left out
+    /// ([`Protocol::leave_out_of_backup`]): every restore installs them in place of the store's
+    /// own (Dispatch spec 8.2, 12.4 "Seen marks").
     seen_marks: Vec<seen_marks::CarriedMark>,
     /// Whether the backup's marks are incomplete: some didn't fit and were left out, or one
     /// couldn't be read when the backup was taken and was skipped. The restore tells each
@@ -984,6 +985,9 @@ pub struct App {
     unreachable_after_ms: u64,
     /// The last Homeserver read that confirmed the own `identity.json`; kept in memory only.
     identity_confirmed: Option<identity::Confirmed>,
+    /// When a read of the own `identity.json` from the Homeserver was last tried, answered or
+    /// not ([`App::own_look_due`]). In memory only.
+    own_doc_tried: Option<crate::clock::ClockSample>,
     /// The listed certificates the own directory answered a read for, to judge a record
     /// write: each is read for once while the app runs. Kept in memory only.
     directory_asked: Vec<[u8; 32]>,
@@ -1469,6 +1473,7 @@ impl App {
                 pending_health: None,
                 unreachable_after_ms: health::DEFAULT_UNREACHABLE_MS,
                 identity_confirmed: None,
+                own_doc_tried: None,
                 directory_asked: Vec::new(),
                 directory_failed_ms: None,
                 events: Vec::new(),
@@ -1694,6 +1699,7 @@ impl App {
                 pending_health: None,
                 unreachable_after_ms: health::DEFAULT_UNREACHABLE_MS,
                 identity_confirmed: None,
+                own_doc_tried: None,
                 directory_asked: Vec::new(),
                 directory_failed_ms: None,
                 events: Vec::new(),
@@ -1934,8 +1940,11 @@ impl App {
     /// ([`AppError::Store`]) when the rest of it doesn't.
     pub async fn backup(&mut self) -> Result<AppBackup, AppError> {
         self.require_loaded()?;
-        // An interrupted feed page may have advanced the cursor in memory before its save.
-        self.reload_if_needed().await?;
+        // An interrupted feed page may have advanced the cursor in memory before its save. A
+        // backup holds no protocol's position, so one that doesn't read stops no backup.
+        if self.needs_reload() {
+            Box::pin(self.ready_local()).await?;
+        }
         if self.state.leave.is_some() {
             return Err(Refusal::Left.into());
         }
@@ -2385,7 +2394,8 @@ impl App {
             })
             .collect();
         // The marks, which the backup's check leaves out of where they don't fit.
-        (backup.seen_marks, backup.seen_marks_incomplete) = seen_marks::carry(reader).await?;
+        (backup.seen_marks, backup.seen_marks_incomplete) =
+            seen_marks::carry(reader, &BTreeSet::new()).await?;
         Ok(())
     }
 
@@ -2531,8 +2541,20 @@ impl App {
                 ));
             }
             // One layer per protocol, each over its own local state, read in this call.
+            let mut left_out = BTreeSet::new();
             for registered in self.protocols.iter() {
-                let local = self.protocol_scan(&registered.name, b"").await?;
+                let mut local = self.protocol_scan(&registered.name, b"").await?;
+                let marks = backup.seen_marks.iter();
+                let marks: Vec<_> = marks.map(|held| (held.key(), held.mark())).collect();
+                let blind = |input: &[u8]| self.blind(input);
+                let out = registered.protocol.leave_out_of_backup(
+                    &state.cert,
+                    &mut local,
+                    &marks,
+                    &blind,
+                );
+                backup.seen_marks.retain(|held| !out.contains(&held.key()));
+                left_out.extend(out);
                 let data = registered.protocol.backup_layer(local).map_err(|why| {
                     AppError::InvalidData(format!(
                         "the backup layer of `{}`: {why}",
@@ -2549,6 +2571,14 @@ impl App {
                         .cloned()
                         .collect(),
                 });
+            }
+            // The marks the protocols left out made room for others that didn't fit beside them
+            // (Dispatch spec 12.4). No protocol is asked about these: one too many does no harm.
+            if backup.seen_marks_incomplete && !left_out.is_empty() {
+                // Only one selection is held at a time.
+                backup.seen_marks.clear();
+                (backup.seen_marks, backup.seen_marks_incomplete) =
+                    seen_marks::carry(&reader, &left_out).await?;
             }
             backup.beyond_cursor = Some(BeyondCursor {
                 protocols: self.protocols.names(),
@@ -3736,6 +3766,7 @@ impl App {
                 pending_health: None,
                 unreachable_after_ms: health::DEFAULT_UNREACHABLE_MS,
                 identity_confirmed: None,
+                own_doc_tried: None,
                 directory_asked: Vec::new(),
                 directory_failed_ms: None,
                 events: Vec::new(),
@@ -5808,8 +5839,10 @@ impl App {
         Ok(())
     }
 
+    /// [`App::ready_local`] where the state in memory, or a protocol's position in it, isn't
+    /// what the store holds: a reload can fail after the state, before the positions.
     async fn reload_if_needed(&mut self) -> Result<(), AppError> {
-        if self.needs_reload() {
+        if self.needs_reload() || !self.told_loaded {
             Box::pin(self.ready_local()).await?;
         }
         Ok(())
