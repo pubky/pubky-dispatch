@@ -673,7 +673,7 @@ async fn test_receive_need_crash_at_each_commit_point_settles_once() {
 // Batches sealed again after the data epoch rises (Dispatch spec 3.5, 13.4)
 
 /// The signer raises the data epoch to 2 and stores the app's key bundle through it.
-fn raise_epoch(w: &World, app: &App) {
+pub(super) fn raise_epoch(w: &World, app: &App) {
     let cert = app.cert().clone();
     let has_keys = |scope: &str| SampleProtocol::default().has_keys(scope);
     w.next_doc(|body| body.data_epoch = 2);

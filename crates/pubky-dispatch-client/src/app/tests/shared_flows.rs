@@ -8153,6 +8153,53 @@ async fn test_claims_and_records_hand_over_their_evidence() {
     assert!(evidence.proofs.is_empty());
 }
 
+/// The evidence of one record or claim is what the whole collection holds of it, and none of
+/// another's.
+#[tokio::test]
+async fn test_shared_evidence_of_one_record_or_claim_is_read_by_its_key() {
+    let s = Setup::new();
+    let (mut app, deadline) = settled(&s).await;
+    let other = [8; 32];
+    app.write_claim(
+        ClaimOp::attempt(other, 0, [9; 16], 3600, Some(deadline)),
+        vec![],
+        ObligationDeadline::At(deadline),
+    )
+    .await
+    .unwrap();
+    for name in ["n1", "n2"] {
+        app.put_record(&s.target(name), &value(&[name]), vec![])
+            .await
+            .unwrap();
+    }
+    let all = app.shared_evidence().await.unwrap().ops;
+    let mut by_key = Vec::new();
+    for name in ["n1", "n2"] {
+        let key = app.record_key(&s.target(name)).unwrap();
+        let op = app.kept_record_op(&key).await.unwrap().unwrap();
+        let body = SignedOp::peek(&op.op).unwrap();
+        assert!(matches!(&body.body().kind, OpKind::RecordPut(put) if put.key == key));
+        by_key.push(op);
+    }
+    let settled = app.kept_claim_ops(&CLAIM).await.unwrap();
+    let open = app.kept_claim_ops(&other).await.unwrap();
+    assert_eq!((settled.len(), open.len()), (2, 1));
+    for (claim, ops) in [(CLAIM, &settled), (other, &open)] {
+        assert!(ops.iter().all(|op| {
+            let body = SignedOp::peek(&op.op).unwrap();
+            matches!(&body.body().kind, OpKind::Claim(c) if c.claim_key == claim)
+        }));
+    }
+    by_key.extend(settled);
+    by_key.extend(open);
+    assert_eq!(by_key.len(), all.len());
+    assert!(by_key.iter().all(|op| all.contains(op)));
+    // Nothing for a record or claim the app holds nothing of.
+    let none = app.record_key(&s.target("n3")).unwrap();
+    assert!(app.kept_record_op(&none).await.unwrap().is_none());
+    assert!(app.kept_claim_ops(&[7; 32]).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn test_shared_evidence_goes_into_the_uploads() {
     let s = Setup::new();
@@ -18720,6 +18767,29 @@ async fn test_records_write_served_with_an_earlier_cert_names_no_app() {
 /// the directory for the renewed certificate, which counts, and takes the write. With
 /// `fail_first`, that directory read fails to connect first.
 async fn earlier_cert_view_read_with_the_directory(fail_first: bool) -> (Setup, App, [u8; 32]) {
+    let (s, mut phone, target, key) = earlier_cert_view().await;
+    if fail_first {
+        s.w.dispatch.fail_next(Fault::Unreachable {
+            path: "/directory".into(),
+            after: 0,
+        });
+        phone.read_record(&target).await.unwrap();
+        assert!(phone.shared_record(&key).await.unwrap().is_none());
+        s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
+    }
+    phone.read_record(&target).await.unwrap();
+    (s, phone, key)
+}
+
+/// [`earlier_cert_view`] for the tests beside this module.
+pub(super) async fn phone_with_an_earlier_cert_view()
+-> (World, Arc<Router>, App, RecordTarget, [u8; 32]) {
+    let (s, phone, target, key) = earlier_cert_view().await;
+    (s.w, s.router, phone, target, key)
+}
+
+/// What [`earlier_cert_view_read_with_the_directory`] reads, not read yet.
+async fn earlier_cert_view() -> (Setup, App, RecordTarget, [u8; 32]) {
     let s = Setup::new();
     let mut phone = s.join("phone").await;
     let (mut wallet, _, _, earlier) = own_write_under_a_closed_renewal(&s).await;
@@ -18737,17 +18807,7 @@ async fn earlier_cert_view_read_with_the_directory(fail_first: bool) -> (Setup, 
         .unwrap()
         .cert = Some(earlier.signed().clone());
     phone.refresh_identity().await.unwrap();
-    if fail_first {
-        s.w.dispatch.fail_next(Fault::Unreachable {
-            path: "/directory".into(),
-            after: 0,
-        });
-        phone.read_record(&target).await.unwrap();
-        assert!(phone.shared_record(&key).await.unwrap().is_none());
-        s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
-    }
-    phone.read_record(&target).await.unwrap();
-    (s, phone, key)
+    (s, phone, target, key)
 }
 
 /// A healthy directory: the phone takes the wallet's write at its first read.

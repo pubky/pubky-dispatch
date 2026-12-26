@@ -278,6 +278,7 @@ impl HttpTransport {
 
     async fn call(
         &self,
+        client: &reqwest::Client,
         request: Request,
         first: Option<&super::FirstSend>,
     ) -> Result<Response, TransportError> {
@@ -301,11 +302,6 @@ impl HttpTransport {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
             .map_err(|_| TransportError::InvalidRequest("the method".into()))?;
         let timeout = call_timeout(&request, self.request_timeout, self.long_timeout);
-        let client = if request.is_to_another() {
-            &self.peers
-        } else {
-            &self.client
-        };
         let mut call = client.request(method, url).timeout(timeout);
         for Header { name, value } in &request.headers {
             let name = HeaderName::from_bytes(name.as_bytes())
@@ -456,11 +452,15 @@ impl Transport for HttpTransport {
         request: Request,
         first: &'a super::FirstSend,
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
-        Box::pin(self.call(request, Some(first)))
+        Box::pin(self.call(&self.client, request, Some(first)))
     }
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-        Box::pin(self.call(request, None))
+        Box::pin(self.call(&self.client, request, None))
+    }
+
+    fn send_to_another(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(self.call(&self.peers, request, None))
     }
 
     fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
@@ -750,18 +750,6 @@ mod tests {
         assert!(!matches!(error, TransportError::Refused(_)), "{error:?}");
     }
 
-    /// A request of one identity to the account of the one whose key has the byte `account`; its
-    /// own has 1.
-    fn asks_account(origin: &str, account: u8) -> Request {
-        let id = |byte| pubky_dispatch_core::enc::pubky_id(&[byte; 32]);
-        let identity = pubky_dispatch_core::http::header::IDENTITY;
-        Request {
-            path_and_query: format!("/v1/{}/directory", id(account)),
-            headers: vec![Header::new(identity, &id(1))],
-            ..request(origin)
-        }
-    }
-
     /// A server that answers one request on each connection. Returns its port, and for each
     /// connection when the client closed it.
     async fn answers() -> (u16, tokio::sync::mpsc::UnboundedReceiver<()>) {
@@ -796,10 +784,14 @@ mod tests {
         let transport =
             HttpTransport::without_address_checks_for_loopback_tests(HttpConfig::default())
                 .unwrap();
-        for account in [1, 2] {
+        for to_another in [false, true] {
             let mut read = [0; 8192];
             let mut socket = {
-                let mut call = transport.send(asks_account(&origin, account));
+                let mut call = if to_another {
+                    transport.send_to_another(request(&origin))
+                } else {
+                    transport.send(request(&origin))
+                };
                 let asked = async {
                     let (mut socket, _) = listener.accept().await.unwrap();
                     assert!(socket.read(&mut read).await.unwrap() > 0);
@@ -811,7 +803,7 @@ mod tests {
                 }
             };
             let closes = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut read));
-            assert!(matches!(closes.await, Ok(Ok(0) | Err(_))), "{account}");
+            assert!(matches!(closes.await, Ok(Ok(0) | Err(_))), "{to_another}");
         }
     }
 
@@ -828,9 +820,9 @@ mod tests {
         transport.peers = built(peers).unwrap();
         let held = names.acquire().await.unwrap();
         let origin = "http://localhost:1";
-        let own = transport.send(asks_account(origin, 1)).await.unwrap_err();
+        let own = transport.send(request(origin)).await.unwrap_err();
         assert!(!matches!(own, TransportError::Refused(_)), "{own:?}");
-        let mut other = transport.send(asks_account(origin, 2));
+        let mut other = transport.send_to_another(request(origin));
         let short = Duration::from_millis(200);
         assert!(tokio::time::timeout(short, &mut other).await.is_err());
         drop(held);
@@ -843,20 +835,22 @@ mod tests {
         let transport =
             HttpTransport::without_address_checks_for_loopback_tests(HttpConfig::default())
                 .unwrap();
-        let closes = |account| {
+        let closes = |to_another| {
             let transport = &transport;
             async move {
                 let (port, mut closes) = answers().await;
                 let origin = format!("http://127.0.0.1:{port}");
-                transport
-                    .send(asks_account(&origin, account))
-                    .await
-                    .unwrap();
+                let call = if to_another {
+                    transport.send_to_another(request(&origin))
+                } else {
+                    transport.send(request(&origin))
+                };
+                call.await.unwrap();
                 let limit = Duration::from_millis(3 * TURN_MS);
                 tokio::time::timeout(limit, closes.recv()).await.is_ok()
             }
         };
-        let (own, other) = tokio::join!(closes(1), closes(2));
+        let (own, other) = tokio::join!(closes(false), closes(true));
         assert_eq!((own, other), (false, true));
     }
 
