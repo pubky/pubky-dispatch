@@ -18,7 +18,7 @@ use super::super::state::decode;
 use super::super::{App, AppError, ReceiveContext};
 use super::Place;
 use super::files::{Opened, Unusable};
-use super::index::{KeptIndex, Standing, covers, row_name, standing};
+use super::index::{KeptIndex, Standing, covers, row_name, row_names, standing};
 use super::run::{FilesFor, Reads, Work};
 
 /// `histr/<collection ID>/<key>/<file>`: what this history file has of the record at this key.
@@ -69,12 +69,6 @@ fn value_key(id: &[u8; 32], key: &[u8; 32], file: &[u8; 32]) -> String {
     format!("{}{}/{}", values_prefix(id), b64(key), b64(file))
 }
 
-/// The record's key and the file of a row, by the rest of its key after [`values_prefix`].
-fn value_names(rest: &str) -> Option<([u8; 32], [u8; 32])> {
-    let (key, file) = rest.split_once('/')?;
-    unb64_array(key).ok().zip(unb64_array(file).ok())
-}
-
 fn files_prefix(place: &Place) -> String {
     format!("{FILE_PREFIX}{}/", b64(&place.key))
 }
@@ -82,24 +76,28 @@ fn files_prefix(place: &Place) -> String {
 /// Whether `value` reads as the row `histr/<collection ID>/<key>/<file>` it is under, `rest` being
 /// its key after the prefix.
 pub(super) fn is_value_row(rest: &str, value: &[u8]) -> bool {
-    let names = rest.split_once('/').and_then(|(_, rest)| value_names(rest));
-    names.is_some() && decode::<ValueRow>(value).is_ok()
+    let (id, names) = rest.split_once('/').unwrap_or_default();
+    let is_named = unb64_array::<32>(id).is_ok() && row_names(names).is_some();
+    is_named && decode::<ValueRow>(value).is_ok()
 }
 
-/// Whether `rest`, a key after the prefix, names a row `histf/<K>/<file>`. Nothing reads more of it.
-pub(super) fn is_file_row(rest: &str, _: &[u8]) -> bool {
-    value_names(rest).is_some()
+/// Whether `value` reads as the row `histf/<K>/<file>` it is under, `rest` being its key after the
+/// prefix.
+pub(super) fn is_file_row(rest: &str, value: &[u8]) -> bool {
+    row_names(rest).is_some() && decode::<bool>(value).is_ok()
 }
 
-/// What the device has of the record at `key` of the collection `id` in the history file `file`,
-/// `None` where it has no such row: it may not have opened that file.
+/// What the device has of the record at `key` of the collection `id` in the history file `file` of
+/// `place`, `None` where it has no such row: it may not have opened that file.
 pub(super) fn kept_value(
     cx: &ReceiveContext<'_>,
+    place: &Place,
     id: &[u8; 32],
     key: &[u8; 32],
     file: &[u8; 32],
 ) -> Result<Option<Vec<u8>>, AppError> {
     let row = cx.committed::<ValueRow>(&value_key(id, key, file))?;
+    let row = row.filter(|row| row.history == place.key);
     Ok(row.map(|row| row.value.into_bytes()))
 }
 
@@ -186,7 +184,7 @@ impl App {
         let mut members = BTreeMap::new();
         let mut copies = Vec::new();
         for (rest, row) in rows {
-            let names = value_names(&format!("{head}{rest}"));
+            let names = row_names(&format!("{head}{rest}"));
             let (key, file) = names.ok_or_else(store_corrupt)?;
             let member = match members.entry((row.history, row.scope)) {
                 Entry::Occupied(known) => known.into_mut(),

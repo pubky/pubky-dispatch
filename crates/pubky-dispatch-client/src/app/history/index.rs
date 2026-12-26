@@ -399,8 +399,7 @@ pub(super) fn is_index_row(_: &str, value: &[u8]) -> bool {
 /// Whether `value` reads as the row `histp/<K>/<page>` it is under, `rest` being its key after the
 /// prefix.
 pub(super) fn is_page_row(rest: &str, value: &[u8]) -> bool {
-    let name = rest.rsplit('/').next().unwrap_or_default();
-    row_name(name.as_bytes()).is_ok() && read_page(value).is_ok()
+    row_names(rest).is_some() && read_page(value).is_ok()
 }
 
 /// The names alone of the pages the device keeps of the history `K`: reading what is in them
@@ -408,6 +407,12 @@ pub(super) fn is_page_row(rest: &str, value: &[u8]) -> bool {
 fn page_names(cx: &ReceiveContext<'_>, place: &Place) -> Result<BTreeSet<[u8; 32]>, AppError> {
     let names = cx.committed_keys_under(&page_prefix(place))?;
     names.iter().map(|rest| row_name(rest)).collect()
+}
+
+/// The two names a row is under, by the rest of its key after the prefix, and nothing else.
+pub(super) fn row_names(rest: &str) -> Option<([u8; 32], [u8; 32])> {
+    let (first, second) = rest.split_once('/')?;
+    unb64_array(first).ok().zip(unb64_array(second).ok())
 }
 
 /// The name a row is under, by the rest of its key after the prefix.

@@ -160,7 +160,7 @@ impl App {
             if let (Moved::Listed(names), Some(place)) = (&judged.moved, &place) {
                 let id = self.collection_id(collection);
                 for name in names {
-                    let kept = kept_value(&view, &id, key, name)?;
+                    let kept = kept_value(&view, place, &id, key, name)?;
                     own.push(kept.map_or_else(
                         || {
                             Listed::Read(*places.entry((place.key, *name)).or_insert_with(|| {

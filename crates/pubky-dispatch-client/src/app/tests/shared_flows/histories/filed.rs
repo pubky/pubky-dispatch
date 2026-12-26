@@ -9,8 +9,6 @@ use super::moving::{
 use super::*;
 use crate::app::FiledCopy;
 use crate::app::records::{SeenMark, seen_key};
-use crate::app::state::encode;
-use crate::error::StoreError;
 
 /// What `app` has of the record in history files, without asking anybody.
 async fn filed(s: &Setup, app: &App, natural: &str) -> Vec<FiledCopy> {
@@ -317,6 +315,16 @@ async fn test_history_looks_up_from_the_device_what_it_keeps() {
     let found = [value(&["1"])].to_vec();
     let both = [Found::Values(found.clone()), Found::Values(found.clone())];
     assert_eq!(look_up(&s, &phone, &["a", "b"]).await, both);
+    // A row of another history says nothing of this one.
+    let (rest, kept) = phone.reader().scan_raw("histr/").await.unwrap().remove(0);
+    let mut other: Value = serde_json::from_slice(&kept).unwrap();
+    other["d"]["history"] = json!(b64(&[1; 32]));
+    for (row, is_local) in [(serde_json::to_vec(&other).unwrap(), false), (kept, true)] {
+        let mut tx = phone.tx().unwrap();
+        tx.put_raw(&format!("histr/{rest}"), row).unwrap();
+        phone.commit(tx).await.unwrap();
+        assert_eq!(phone.look_up(&asked).await.unwrap().is_local(), is_local);
+    }
     s.w.homeserver.set_down(false);
     let second = put_file(&s, &phone, &[("a", &["1", "2"])]);
     let root = put_index(&s, &phone, &[first, second.clone()]);
@@ -473,43 +481,45 @@ async fn test_history_values_go_when_the_app_leaves() {
 }
 
 /// A row that the device can't read goes with a restore in place, and the app reads the files
-/// again.
+/// again that it may have lost something of. Another restore from the same backup then has nothing
+/// to do.
 #[tokio::test]
 async fn test_history_reads_the_files_again_after_a_damaged_row() {
-    let not_a_row = encode(&json!({ "value": "x" })).unwrap();
-    for prefix in ["histr/", "histf/"] {
+    // A damaged row of a value may not tell its file, so with it all of them are read again.
+    for (prefix, is_name, tasks) in [
+        ("histr/", false, 2),
+        ("histr/", true, 2),
+        ("histf/", false, 1),
+        ("histf/", true, 0),
+        ("histp/", true, 0),
+    ] {
+        let case = format!("{prefix}, its name: {is_name}");
         let s = with_history();
         let mut phone = joined(&s, "phone").await;
         let backup = phone.backup().await.unwrap();
         filed_alone(&s, &mut phone, &["a", "b"]).await;
         fill(&s, &mut phone).await;
-        let (rest, _) = phone.reader().scan_raw(prefix).await.unwrap().remove(0);
-        // The name says nothing of a file's row but which file it is.
-        let damaged = if prefix == "histr/" {
-            rest
+        let (rest, row) = phone.reader().scan_raw(prefix).await.unwrap().remove(0);
+        let (rest, row) = if is_name {
+            (rest.replacen('/', "/x/", 1), row)
         } else {
-            format!("{rest}x")
+            (rest, b"not a value".to_vec())
         };
         let mut tx = phone.tx().unwrap();
-        tx.put_raw(&format!("{prefix}{damaged}"), not_a_row.clone())
-            .unwrap();
+        tx.put_raw(&format!("{prefix}{rest}"), row).unwrap();
         phone.commit(tx).await.unwrap();
-        let error = if prefix == "histr/" {
-            phone.filed_records(&items().name).await.unwrap_err()
-        } else {
-            let here = BTreeSet::new();
-            phone.filed_left(&items().name, &here).await.unwrap_err()
-        };
-        assert!(matches!(error, AppError::Store(StoreError::Corrupt)));
-        drop(phone);
-        let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &backup);
-        let mut phone = Box::pin(restored).await.unwrap();
-        phone.receive(None).await.unwrap();
-        let tasks = if prefix == "histr/" { 2 } else { 0 };
-        assert_eq!(fill(&s, &mut phone).await, tasks, "{prefix}");
-        for natural in ["a", "b"] {
-            assert_eq!(filed_values(&s, &phone, natural).await, [value(&["1"])]);
+        for already in [false, true] {
+            drop(phone);
+            let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &backup);
+            phone = Box::pin(restored).await.unwrap();
+            assert_eq!(phone.already_restored(), already, "{case}");
         }
-        assert_eq!(left(&phone).await, 0);
+        phone.receive(None).await.unwrap();
+        assert_eq!(fill(&s, &mut phone).await, tasks, "{case}");
+        for natural in ["a", "b"] {
+            let values = filed_values(&s, &phone, natural).await;
+            assert_eq!(values, [value(&["1"])], "{case}");
+        }
+        assert_eq!(left(&phone).await, 0, "{case}");
     }
 }
