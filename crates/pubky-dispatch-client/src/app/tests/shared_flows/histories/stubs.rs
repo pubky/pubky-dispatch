@@ -375,6 +375,11 @@ async fn test_history_is_unknown_while_stubs_may_hide_that_a_record_moved() {
         background(&s, &mut tablet).await;
         let listed = Moved::Listed(vec![file.name]);
         assert_eq!(moved(&s, &tablet, "b").await, listed, "{deleted}");
+        assert_eq!(
+            look_up(&s, &tablet, &["b"]).await,
+            [Found::Values(vec![value(&["1"])])],
+            "{deleted}"
+        );
     }
 }
 
