@@ -2120,6 +2120,8 @@ impl App {
                 // commit, as a kept batch's refusal does; no caller waits for this one.
                 let submitted = match self.run_pending(id, &renewed, &signed, true).await {
                     Ok(submitted) => submitted,
+                    // Too late for its first send: dropped, as its event says.
+                    Err(AppError::ExpiredUnsent) => return Ok(()),
                     Err(error) if refused_at(&error) == Some(RefusalPlace::Caller) => {
                         return Err(error);
                     }

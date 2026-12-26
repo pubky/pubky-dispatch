@@ -369,7 +369,7 @@ impl PeerWork {
 pub(super) struct PeerRequests {
     /// How many reads were asked for. An entry is met at this count, so a read asked for since
     /// has a higher number, whatever the clock shows at either.
-    reads: u64,
+    pub(super) reads: u64,
     /// The count at which this app value first met each entry held on the feed, by `seq`.
     met: BTreeMap<u64, u64>,
     /// The last request of each kind made of each counterparty.

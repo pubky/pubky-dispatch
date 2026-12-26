@@ -1086,6 +1086,41 @@ async fn test_send_to_an_identity_not_hosted_is_queued_then_told_after_30_days()
     }
 }
 
+/// The own Dispatch saying it doesn't host the identity ends no message to the own apps: nobody
+/// reads the own `identity.json` for that message to confirm it, and the app follows its own
+/// service by itself.
+#[tokio::test]
+async fn test_send_to_the_own_apps_not_hosted_stays_queued() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let _shop = s.join("shop").await;
+    app.refresh_own_apps().await.unwrap();
+    let notice = OutgoingMessage::new(s.w.alice.public(), "sample.notice", Map::new());
+    let msg_id = app.queue(notice).await.unwrap();
+    for _ in 0..=crate::app::UNDELIVERABLE_TRIES {
+        s.w.dispatch.fail_next(Fault::Error {
+            path: "directory".into(),
+            code: ErrorCode::NotFound,
+            current: pubky_dispatch_core::http::not_hosted_current(),
+        });
+        let _ = app.flush_message(&msg_id).await.unwrap();
+        let delivery = app.delivery(&msg_id).await.unwrap();
+        assert!(
+            matches!(
+                delivery,
+                Some(Delivery::Queued {
+                    undeliverable_since_ms: None,
+                    undeliverable_reason: None,
+                    ..
+                })
+            ),
+            "{delivery:?}"
+        );
+        s.w.clock
+            .advance_ms(crate::app::UNDELIVERABLE_TRY_SPACING_MS);
+    }
+}
+
 #[tokio::test]
 async fn test_send_not_admitted_stays_queued_and_goes_once_admitted() {
     let s = Setup::new();
