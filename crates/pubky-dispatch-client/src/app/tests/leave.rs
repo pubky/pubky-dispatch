@@ -21,7 +21,7 @@ use crate::transport::MockTransport;
 
 const HOUR: u64 = 3_600_000;
 
-fn now() -> LeaveMode {
+pub(super) fn now() -> LeaveMode {
     LeaveMode::Immediate(UserConfirmed::new())
 }
 
@@ -54,7 +54,7 @@ async fn assert_ended(w: &World, mut app: App, report: LeaveReport) {
 }
 
 /// The signer removed `me`: the service and `identity.json` say so.
-fn removed(w: &World, me: [u8; 16]) {
+pub(super) fn removed(w: &World, me: [u8; 16]) {
     w.dispatch.revoke(me).unwrap();
     w.next_doc(|body| {
         body.apps.retain(|listed| listed.app_id != me);

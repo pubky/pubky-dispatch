@@ -26,7 +26,7 @@ use super::*;
 use crate::app::{
     AppError, AppEvent, FeedWait, KEPT_RESENDS_PER_READ, LISTING_PAGES_PER_READ, LeaveMode,
     LeaveReport, MAX_PAUSE_MS, MAX_WAIT_SECONDS, MIN_PAUSE_MS, OpBatch, OutgoingMessage,
-    RecordTarget, UPKEEP_READ_MS, WaitPace, Woken,
+    RecordTarget, ReplyGrantOnRelease, UPKEEP_READ_MS, WaitPace, Woken,
 };
 use crate::error::TransportError;
 use crate::testing::DISPATCH_ORIGIN as ORIGIN;
@@ -2824,7 +2824,11 @@ async fn test_flush_outbox_asks_a_silent_own_dispatch_once() {
     for n in 0..6 {
         s.w.clock.advance_ms(1);
         let signed = app.sign_message(note_to_bob(&s, &format!("n{n}"))).unwrap();
-        ids.push(app.queue_stored(signed.plaintext()).await.unwrap());
+        ids.push(
+            app.queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                .await
+                .unwrap(),
+        );
     }
     s.w.clock
         .advance_ms(crate::app::provider::FRESH_SERVICE_TIME_MS + 1);

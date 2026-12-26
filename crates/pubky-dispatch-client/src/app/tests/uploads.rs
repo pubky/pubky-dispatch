@@ -69,6 +69,8 @@ async fn followed(store: &Arc<MemoryStore>, record: bool) -> (Lost, App) {
     if app.reconcile_mode() {
         app.end_reconcile_all().await.unwrap();
     }
+    // The listing the loss owes once its steps are done.
+    app.receive(None).await.unwrap();
     (lost, app)
 }
 

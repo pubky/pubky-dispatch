@@ -766,6 +766,7 @@ impl App {
         evidence: &mut Option<evidence::Pages>,
     ) -> Result<(), AppError> {
         let mut list_step = lists::ListStep::Nothing;
+        let mut recovered = false;
         match loss.step {
             RecoveryStep::Register => {
                 match Box::pin(self.read_before_registering(&mut loss.batch)).await? {
@@ -885,6 +886,7 @@ impl App {
             RecoveryStep::ReplyPeers => {
                 self.loss_reply_peers(loss).await?;
                 loss.step = RecoveryStep::Done;
+                recovered = true;
                 self.events.push(AppEvent::ProviderRecovered {
                     generation: loss.generation,
                 });
@@ -926,10 +928,26 @@ impl App {
             lists::ListStep::Nothing => {}
         }
         tx.put(keys::LOSS, &*loss)?;
+        let mut listing = None;
+        if recovered {
+            // What was listed before the loss is of the lost generation: every protocol is
+            // owed the listing again, in the commit that ends the steps (Dispatch spec 12.6
+            // step 4, 8.3).
+            let mut due = super::records::list_due_in(&self.reader(), &tx).await?;
+            for name in self.protocols.names() {
+                due.owe(name, None);
+            }
+            super::records::put_list_due(&mut tx, &due)?;
+            listing = Some(due);
+        }
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
         }
-        self.commit(tx).await
+        self.commit(tx).await?;
+        if let Some(due) = listing {
+            self.listing_due = due;
+        }
+        Ok(())
     }
 
     /// Step 1: the kept batch delivers the record and registers the new key; then the
@@ -1427,8 +1445,8 @@ impl App {
     }
 
     /// `POST /recovery/upload` at the service followed; its head goes to the chain view. A
-    /// refusal the service may lift, `503` (unavailable or staged) or `429 rate_limited`,
-    /// fails the step, which is sent again at a later call, after the wait the
+    /// refusal the service may lift, `503` (unavailable or staged) or `429 rate_limited`, one
+    /// given before the body was read included, fails the step, which is sent again at a later call, after the wait the
     /// answer's `retry_after` asks: the recovery doesn't move on past an upload that may still land,
     /// such as the one that ends staged admission (Dispatch wire 7.6, 7.4.14). So does a refusal
     /// whose code this client doesn't know, final for no bytes. Any other refusal is final: reported, and the recovery goes on.
@@ -1442,7 +1460,11 @@ impl App {
         }
         self.check_own_key().await?;
         let result = self.client.recovery_upload_body(body, false).await;
-        match self.take(result).await {
+        let answer = self.take(result).await;
+        if let Some(wait) = answer.as_ref().err().and_then(|e| e.asked_wait(now)) {
+            self.loss_upload_wait = Some(wait.end);
+        }
+        match answer {
             Ok(answer) => {
                 if let Some(head) = answer.head {
                     let proofs: Vec<TransitionProof> = answer.proof.iter().cloned().collect();
@@ -1461,9 +1483,9 @@ impl App {
                 error @ (ClientError::Dispatch { retry_after, .. }
                 | ClientError::UnknownCode { retry_after, .. }),
             )) if matches!(error.retry(), Some(Retry::Yes | Retry::AfterRetryAfter)) => {
-                if error.retry() == Some(Retry::AfterRetryAfter) {
-                    let wait_ms = retry_after.unwrap_or(60).saturating_mul(1000);
-                    self.loss_upload_wait = Some(now.saturating_add(wait_ms));
+                // One that names no time to wait for has a minute.
+                if error.retry() == Some(Retry::AfterRetryAfter) && retry_after.is_none() {
+                    self.loss_upload_wait = Some(now.saturating_add(60_000));
                 }
                 Err(AppError::Dispatch(error))
             }
@@ -1532,13 +1554,14 @@ impl App {
     /// deny list without room is told by its event and waits, without being sent again by
     /// later reads, until the upload's entries or the room change or the host calls
     /// [`App::follow_provider`]; a failure for now is tried again at the next read (Dispatch
-    /// spec 12.6 step 2, wire 7.4.14).
-    pub(crate) async fn list_step_after_read(&mut self) -> Result<(), AppError> {
+    /// spec 12.6 step 2, wire 7.4.14). Returns whether this ended the loss, so that the listing
+    /// it owes is the next read's.
+    pub(crate) async fn list_step_after_read(&mut self) -> Result<bool, AppError> {
         let Some(loss) = self.loss_record().await? else {
-            return Ok(());
+            return Ok(false);
         };
         if loss.done() || loss.step != RecoveryStep::Lists || self.refuse_when_halted().is_err() {
-            return Ok(());
+            return Ok(false);
         }
         // A waiting upload is tried again after a while too: an app that can't read the lists
         // sees no room another device makes.
@@ -1547,17 +1570,18 @@ impl App {
             && since <= now
             && now < since.saturating_add(lists::WAIT_RETRY_MS)
         {
-            return Ok(());
+            return Ok(false);
         }
-        let Err(error) = self.run_loss(loss).await else {
-            return Ok(());
+        let error = match self.run_loss(loss).await {
+            Ok(ended) => return Ok(ended),
+            Err(error) => error,
         };
         match error.unkept() {
             // The list step itself keeps the upload waiting (`App::list_upload_waits`).
             AppError::Refused(Refusal::DenyListFull { .. })
             | AppError::Dispatch(_)
             | AppError::Transport(_)
-            | AppError::Refused(Refusal::NotNow(_)) => Ok(()),
+            | AppError::Refused(Refusal::NotNow(_)) => Ok(false),
             _ => Err(error),
         }
     }
