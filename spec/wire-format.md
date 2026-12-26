@@ -1147,6 +1147,7 @@ The files of a history at the Homeserver and the value of its history record (sp
 - **Stored bytes:** the JSON of a Sealed value (6.2), without unknown members: a reader refuses a file with one. `scope` is the read scope of the history record's policy, sealed at the writer's current data epoch. In the AAD the place of the record key is taken by `derive("pubky-dispatch/v1/history-file", K, kind)`, `K` being the history record's key (32 raw bytes) and `kind` the ASCII bytes of the kind. So a file opens only as its own kind, in its own history, of its own identity. The padding and limits are those of a record's value. An empty plaintext is refused.
 - **Reading:** at most 350,571 bytes: 349,547 characters for the largest `ct` in base64url and 1,024 for the rest. A longer file is refused unread.
 - Files aren't sealed again when the data epoch changes. An approval gives an app the keys of every epoch so far (spec 3.5).
+- **The same file again** (spec 10.4, A lost part): an app that has a lost file's records and keeps its `data_epoch` and `nonce` seals them with these. If the hash of the bytes is the file's name, it writes them. If not, it discards them: other content under the same key and nonce would give away what the two differ in, so it never leaves the app.
 
 **History record** (a shared record value):
 
