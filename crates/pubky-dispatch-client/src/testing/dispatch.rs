@@ -500,6 +500,9 @@ pub(crate) struct Inner {
     /// `404` an app can't check, an intermediary's or the service's under a key it changed
     /// to (Dispatch wire 7.4.16, spec 12.5), for tests of an erasure the app can't confirm.
     pub(crate) not_hosted_unpinned: bool,
+    /// While set, a `429 rate_limited` given before the body was read ([`Fault::BeforeTheBody`])
+    /// names no `retry_after`.
+    pub(crate) unread_names_no_wait: bool,
     /// The identity's mark, its retirements and its erasure's record, apart from the
     /// account's state (Dispatch wire 7.3, "Accounts and marks").
     pub(crate) marks: marks::MarkStore,
@@ -591,6 +594,7 @@ impl Inner {
             handover: None,
             held_app_ids: Vec::new(),
             not_hosted_unpinned: false,
+            unread_names_no_wait: false,
             marks: marks::MarkStore::default(),
             created_at_ms: stamped_ms,
         }
@@ -1479,7 +1483,12 @@ impl ScriptedDispatch {
                     return Ok(inner.respond_with(&key, request, status, &body));
                 }
                 Some(Fault::BeforeTheBody { code, .. }) => {
-                    let (status, body) = bad(code, "scripted", Value::Null);
+                    let (status, mut body) = bad(code, "scripted", Value::Null);
+                    if inner.unread_names_no_wait
+                        && let Some(body) = body.as_object_mut()
+                    {
+                        body.remove("retry_after");
+                    }
                     let at = inner.now();
                     return Ok(inner.respond_bound(
                         &inner.service,

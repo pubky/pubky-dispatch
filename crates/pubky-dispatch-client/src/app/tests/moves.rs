@@ -2734,37 +2734,77 @@ async fn owed_after_a_landed_upload() -> (
     (w, router, next, app, phone, carol, dave)
 }
 
+/// The next service answers an owed upload with `fault`, which is on its way for `late_ms`. From
+/// then on no call sends the upload again before the wait is over that it asks for, a minute where
+/// it `names_no_wait`, and the next one after that does (Dispatch wire 7.1, 7.6).
+async fn upload_waits(fault: Fault, late_ms: u64, names_no_wait: bool) {
+    let what = format!("{fault:?}, {late_ms} ms late, names none: {names_no_wait}");
+    let wait_ms = if names_no_wait {
+        60_000
+    } else {
+        crate::testing::SCRIPTED_RETRY_AFTER_S * 1000
+    };
+    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
+    let (w, router, next, mut app) = owed_upload_of(&[Permission::ListsRead], &[], &[dave]).await;
+    next.lock().unread_names_no_wait = names_no_wait;
+    next.fail_next(fault);
+    let (service, clock) = (Arc::clone(&next), Arc::clone(&w.clock));
+    let answers = move |request: &crate::transport::Request| {
+        let answer = service.handle(request);
+        if request.path_and_query.contains("recovery/upload") {
+            clock.advance_ms(late_ms);
+        }
+        answer
+    };
+    let transport = crate::transport::MockTransport::with_handler(answers);
+    router.add_transport(NEXT, Arc::new(transport));
+    assert!(app.follow_provider().await.is_err(), "{what}");
+    let sent = upload_requests(&router);
+    for passed_ms in [0, wait_ms - 1_000] {
+        w.clock.advance_ms(passed_ms);
+        let waits = app.follow_provider().await;
+        assert!(waits.is_err(), "{what}: {waits:?}");
+        assert_eq!(upload_requests(&router), sent, "{what}");
+    }
+    w.clock.advance_ms(1_000);
+    app.follow_provider().await.unwrap();
+    assert!(upload_requests(&router) > sent, "{what}");
+    assert!(next.lock().shared.deny.contains(&dave), "{what}");
+}
+
 #[tokio::test]
 async fn test_loss_upload_waits_out_the_retry_after_of_a_rate_limit() {
-    // Also of one given before the upload was read: no call sends the upload again before the
-    // wait is over, and the next one after it does (Dispatch wire 7.1, 7.6).
-    let dave = IdentityKey::from_secret(seed("dave/identity")).public();
-    for unread in [false, true] {
-        let (w, router, next, mut app) =
-            owed_upload_of(&[Permission::ListsRead], &[], &[dave]).await;
-        let (path, code) = ("recovery/upload".into(), ErrorCode::RateLimited);
-        next.fail_next(if unread {
-            Fault::BeforeTheBody { path, code }
-        } else {
-            Fault::Error {
-                path,
-                code,
-                current: serde_json::Value::Null,
-            }
-        });
-        assert!(app.follow_provider().await.is_err(), "unread {unread}");
-        let sent = upload_requests(&router);
-        let retry_ms = crate::testing::SCRIPTED_RETRY_AFTER_S * 1000;
-        for passed_ms in [0, retry_ms - 1_000] {
-            w.clock.advance_ms(passed_ms);
-            let waits = app.follow_provider().await;
-            assert!(waits.is_err(), "unread {unread}: {waits:?}");
-            assert_eq!(upload_requests(&router), sent, "unread {unread}");
+    // Also of one given before the upload was read, and from when the answer came.
+    let (path, code) = ("recovery/upload".to_owned(), ErrorCode::RateLimited);
+    let read = Fault::Error {
+        path: path.clone(),
+        code,
+        current: serde_json::Value::Null,
+    };
+    let unread = Fault::BeforeTheBody { path, code };
+    for fault in [read, unread] {
+        for late_ms in [0, 20_000] {
+            upload_waits(fault.clone(), late_ms, false).await;
         }
-        w.clock.advance_ms(1_000);
-        app.follow_provider().await.unwrap();
-        assert!(upload_requests(&router) > sent, "unread {unread}");
-        assert!(next.lock().shared.deny.contains(&dave), "unread {unread}");
+    }
+}
+
+/// An answer that asks for a wait and doesn't say for how long asks for a minute.
+#[tokio::test]
+async fn test_loss_upload_waits_a_minute_where_a_rate_limit_names_no_time() {
+    let path = "recovery/upload".to_owned();
+    let unread = Fault::BeforeTheBody {
+        path: path.clone(),
+        code: ErrorCode::RateLimited,
+    };
+    let unknown = Fault::UnknownCode {
+        path,
+        status: 429,
+        code: "teapot".into(),
+        retry_after: None,
+    };
+    for fault in [unread, unknown] {
+        upload_waits(fault, 0, true).await;
     }
 }
 

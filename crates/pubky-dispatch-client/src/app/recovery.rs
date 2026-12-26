@@ -1461,6 +1461,8 @@ impl App {
         self.check_own_key().await?;
         let result = self.client.recovery_upload_body(body, false).await;
         let answer = self.take(result).await;
+        // A wait counts from the answer, however long that took.
+        let now = self.now();
         if let Some(wait) = answer.as_ref().err().and_then(|e| e.asked_wait(now)) {
             self.loss_upload_wait = Some(wait.end);
         }
@@ -1487,6 +1489,16 @@ impl App {
                 if error.retry() == Some(Retry::AfterRetryAfter) && retry_after.is_none() {
                     self.loss_upload_wait = Some(now.saturating_add(60_000));
                 }
+                Err(AppError::Dispatch(error))
+            }
+            Err(AppError::Dispatch(
+                error @ ClientError::BodyUnread {
+                    code: ErrorCode::RateLimited,
+                    retry_after: None,
+                    ..
+                },
+            )) => {
+                self.loss_upload_wait = Some(now.saturating_add(60_000));
                 Err(AppError::Dispatch(error))
             }
             Err(AppError::Dispatch(error)) => {
