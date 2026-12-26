@@ -1249,34 +1249,10 @@ async fn test_push_delivery_of_an_account_moved_away_sends_nothing() {
     };
     let replay = &setup.replay;
     append(replay, 1, true).await;
-    let keys = vectors("keys.json");
-    let key =
-        pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
-    let v3: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 3");
-    let mut moved: pubky_dispatch_core::records::IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("identity body");
-    moved.version = 4;
-    moved.inbox.url = "https://other.example".into();
-    let delivery = pubky_dispatch_core::http::IdentityDelivery {
-        identity: pubky_dispatch_core::records::IdentityDoc::sign(&key, moved)
-            .expect("sign")
-            .signed()
-            .clone(),
-        prev: Some(v3.doc_hash().expect("hash")),
-    };
-    let path = format!("/v1/{}/identity", alice_id());
-    let answer = replay
-        .service
-        .handle(signer_request("PUT", &path, delivery.to_json(), ms(&at())))
-        .await;
-    assert_ok(&answer);
+    deliver_next(replay, &alice_version_3(), ms(&at()), |next| {
+        next.inbox.url = "https://other.example".into();
+    })
+    .await;
     assert_eq!(
         replay.service.deliver_pushes().await,
         PushRound {

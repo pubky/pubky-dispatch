@@ -27,9 +27,8 @@ use pubky_dispatch::{
 };
 use pubky_dispatch_core::{
     enc::{app_id_decode, b64, unb64},
-    http::{IdentityDelivery, header},
-    keys::IdentityKey,
-    records::{IdentityBody, IdentityDoc, RemovedApp},
+    http::header,
+    records::RemovedApp,
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
@@ -551,35 +550,6 @@ async fn test_push_departure_removes_the_registration_and_its_key() {
     replay.db.drop_database().await.expect("drop");
 }
 
-/// alice's version 3, with the wallet moved to `removed` as version 4.
-fn without_the_wallet() -> IdentityDelivery {
-    let keys = vectors("keys.json");
-    let key = IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
-    let v3: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 3");
-    let mut next: IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("identity body");
-    next.version = 4;
-    next.apps.retain(|listed| listed.app_id != wallet());
-    next.removed.push(RemovedApp {
-        app_id: wallet(),
-        distrust_from: ms(&at()),
-    });
-    next.data_epoch = 3;
-    let v4 = IdentityDoc::sign(&key, next).expect("sign");
-    let held = IdentityDoc::verify(&v3, &key.public()).expect("version 3");
-    IdentityDelivery {
-        identity: v4.signed().clone(),
-        prev: Some(held.hash()),
-    }
-}
-
 #[tokio::test]
 async fn test_push_delivery_that_ends_the_apps_currency_removes_it() {
     // An `identity.json` that no longer lists the wallet: it isn't current, so its
@@ -589,17 +559,16 @@ async fn test_push_delivery_that_ends_the_apps_currency_removes_it() {
     };
     started(&replay, RELAY, None).await;
     let id = stored(&replay).await.expect("held").1;
-    let path = format!("/v1/{}/identity", alice_id());
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "PUT",
-            &path,
-            without_the_wallet().to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_ok(&answer);
+    let held = verified_alice_version_3();
+    deliver_next(&replay, held.signed(), ms(&at()), |next| {
+        next.apps.retain(|listed| listed.app_id != wallet());
+        next.removed.push(RemovedApp {
+            app_id: wallet(),
+            distrust_from: ms(&at()),
+        });
+        next.data_epoch = 3;
+    })
+    .await;
     assert!(stored(&replay).await.is_none());
     assert!(!exists(&keys, &id).await);
     replay.db.drop_database().await.expect("drop");
@@ -618,32 +587,13 @@ async fn test_push_recovery_in_place_removes_every_registration() {
     assert_eq!(deliveries(&replay).await, 1);
     // The next generation at this service, naming its service key, with `recovery_from`:
     // a provider loss in place, which starts the account afresh (7.4.2).
-    let key = IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]));
-    let v3: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 3");
-    let held = IdentityDoc::verify(&v3, &key.public()).expect("version 3");
-    let mut next: IdentityBody = held.body().clone();
-    next.version += 1;
-    next.generation += 1;
-    next.inbox.service_key = service_public(&replay);
-    next.recovery_from = Some(held.generation());
-    let next = IdentityDoc::sign(&key, next).expect("sign");
-    let delivery = IdentityDelivery {
-        identity: next.signed().clone(),
-        prev: Some(held.hash()),
-    };
-    let path = format!("/v1/{}/identity", alice_id());
-    let answer = replay
-        .service
-        .handle(signer_request("PUT", &path, delivery.to_json(), ms(&at())))
-        .await;
-    assert_ok(&answer);
+    let held = verified_alice_version_3();
+    deliver_next(&replay, held.signed(), ms(&at()), |next| {
+        next.generation += 1;
+        next.inbox.service_key = service_public(&replay);
+        next.recovery_from = Some(held.generation());
+    })
+    .await;
     assert_eq!(registrations(&replay).await, 0);
     assert_eq!(deliveries(&replay).await, 0);
     assert!(!exists(&keys, &id).await);
@@ -959,32 +909,6 @@ async fn test_push_relay_host_that_never_resolves_is_bad_request() {
     replay.db.drop_database().await.expect("drop");
 }
 
-/// alice's version 3 as version 4, naming another Dispatch: the account no longer serves
-/// here, and the wallet stays current.
-fn moved_away() -> IdentityDelivery {
-    let keys = vectors("keys.json");
-    let key = IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
-    let v3: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 3");
-    let mut next: IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("identity body");
-    next.version = 4;
-    next.inbox.url = "https://other.example".into();
-    IdentityDelivery {
-        identity: IdentityDoc::sign(&key, next)
-            .expect("sign")
-            .signed()
-            .clone(),
-        prev: Some(v3.doc_hash().expect("hash")),
-    }
-}
-
 #[tokio::test]
 async fn test_push_account_moved_away_is_staged() {
     // An `identity.json` naming another Dispatch: the account is staged (7.3 step 7), so a
@@ -993,17 +917,10 @@ async fn test_push_account_moved_away_is_staged() {
     let Some((replay, keys)) = pushing().await else {
         return;
     };
-    let path = format!("/v1/{}/identity", alice_id());
-    let delivered = replay
-        .service
-        .handle(signer_request(
-            "PUT",
-            &path,
-            moved_away().to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_ok(&delivered);
+    deliver_next(&replay, &alice_version_3(), ms(&at()), |next| {
+        next.inbox.url = "https://other.example".into();
+    })
+    .await;
     let answer = put(&replay, "wallet", &start(RELAY, None)).await;
     assert_eq!(code(&answer), (503, json!("staged")));
     for minted in keys.minted() {

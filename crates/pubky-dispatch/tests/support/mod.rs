@@ -4,6 +4,8 @@
 // Test helpers fail the test on any error; not every test file uses every helper.
 #![allow(clippy::expect_used, clippy::panic, dead_code)]
 
+pub mod peers;
+
 use std::{path::PathBuf, sync::Arc};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
@@ -1505,6 +1507,75 @@ pub async fn wallet_op_at(
     assert_ok(&answer);
 }
 
+/// The directory `http.json` signs for bob's shop.
+pub fn directory_answer() -> Value {
+    named(
+        &vectors("http.json")["responses"],
+        "app of another identity: directory, known_version in the body",
+    )
+    .clone()
+}
+
+/// alice's account after `chain.json` up to `seq` 8, before the phone's revocation, with the
+/// phone and the executor registered with the records of `http.json`'s directory: three
+/// current apps.
+pub async fn register_three_apps(replay: &Replay) {
+    use pubky_dispatch_core::ops::OpKind;
+    let chain = vectors("chain.json");
+    serve_alice(replay).await;
+    replay_batch(replay, &chain, &[3, 4]).await;
+    // `seq` 5 is the inbox entry's.
+    assert_eq!(replay.db.give_out_seq(&alice_id()).await.expect("seq"), 5);
+    replay_batch(replay, &chain, &[6]).await;
+    replay_batch(replay, &chain, &[7, 8]).await;
+    let at = item_time(chain_item(&chain, 8));
+    set_time(&replay.clock, &at);
+    let directory: Value =
+        serde_json::from_str(directory_answer()["body"].as_str().expect("body")).expect("json");
+    let keys = vectors("keys.json");
+    for (name, batch) in [("phone", 101), ("executor", 102)] {
+        let id = app(&keys, name)["app_id"].clone();
+        let listed = directory["apps"]
+            .as_array()
+            .expect("apps")
+            .iter()
+            .find(|listed| listed["app_id"] == id)
+            .expect("listed");
+        let signed =
+            |value: &Value| -> SignedDoc { serde_json::from_value(value.clone()).expect("signed") };
+        let answer = app_batch(
+            replay,
+            name,
+            batch,
+            vec![
+                OpKind::AppPut {
+                    record: signed(&listed["record"]),
+                },
+                OpKind::ReceiveKeyPut {
+                    record: signed(&listed["receive_key"]),
+                },
+            ],
+            ms(&at),
+        )
+        .await;
+        assert_eq!(
+            answer.status,
+            200,
+            "{name}: {}",
+            String::from_utf8_lossy(&answer.body)
+        );
+    }
+}
+
+/// Register alice's executor with its app record alone.
+pub async fn register_executor_record(replay: &Replay, batch: u8, at_ms: u64) {
+    let op = pubky_dispatch_core::ops::OpKind::AppPut {
+        record: doc("executor app record"),
+    };
+    let answer = app_batch(replay, "executor", batch, vec![op], at_ms).await;
+    assert_ok(&answer);
+}
+
 /// The vectors' app `name` sends a batch of `ops` with ID `[batch; 16]` at `at_ms`.
 pub async fn app_batch(
     replay: &Replay,
@@ -1678,6 +1749,15 @@ pub fn alice_version_3() -> SignedDoc {
             .clone(),
     )
     .expect("document")
+}
+
+/// The same version verified with alice's public key.
+pub fn verified_alice_version_3() -> pubky_dispatch_core::records::IdentityDoc {
+    let keys = vectors("keys.json");
+    let key =
+        pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
+    pubky_dispatch_core::records::IdentityDoc::verify(&alice_version_3(), &key.public())
+        .expect("version 3")
 }
 
 /// The vectors' chain through the phone's revocation, then the wallet's attempt failed by

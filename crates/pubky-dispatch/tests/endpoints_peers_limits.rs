@@ -9,117 +9,14 @@
 
 mod support;
 
-use pubky_dispatch::{
-    http::{DispatchResponse, Handler},
-    limits::Limits,
-};
+use pubky_dispatch::{http::Handler, limits::Limits};
 use pubky_dispatch_core::{
-    admission::PeerReason,
     ident::invite_code_hash,
-    keys::IdentityKey,
     ops::{InviteCodePut, OpKind},
-    records::{IdentityBody, IdentityDoc, IdentityPolicy, Inbox, RemovedApp},
-    sig::SignedDoc,
 };
-use serde_json::{Value, json};
+use serde_json::json;
+use support::peers::*;
 use support::*;
-
-fn identity(name: &str) -> Value {
-    vectors("keys.json")["identities"]
-        .as_array()
-        .expect("identities")
-        .iter()
-        .find(|identity| identity["name"] == name)
-        .cloned()
-        .expect("identity")
-}
-
-fn delivery(doc: &SignedDoc) -> Vec<u8> {
-    serde_json::to_vec(doc).expect("body")
-}
-
-fn changed(name: &str, base: &SignedDoc, change: impl FnOnce(&mut IdentityBody)) -> SignedDoc {
-    let mut body: IdentityBody =
-        serde_json::from_slice(&base.body_bytes().expect("body")).expect("identity body");
-    change(&mut body);
-    let key = IdentityKey::from_secret(hex32(&identity(name)["secret_hex"]));
-    IdentityDoc::sign(&key, body)
-        .expect("sign")
-        .signed()
-        .clone()
-}
-
-async fn keep_peer(replay: &Replay, pubky: [u8; 32], add: bool, batch: u8, at: &str) {
-    let op = if add {
-        OpKind::AllowPut {
-            pubky,
-            reason: PeerReason::Kept,
-        }
-    } else {
-        OpKind::AllowDelete {
-            pubky,
-            reason: PeerReason::Kept,
-        }
-    };
-    wallet_op_at(replay, op, batch, at).await;
-}
-
-fn alice_path() -> String {
-    format!(
-        "/v1/{}/peers",
-        identity("alice")["pubky_id"].as_str().expect("id")
-    )
-}
-
-async fn from_wallet(replay: &Replay, doc: &SignedDoc, at: &str) -> DispatchResponse {
-    let keys = vectors("keys.json");
-    let request = app_request(
-        app(&keys, "wallet"),
-        "PUT",
-        &alice_path(),
-        delivery(doc),
-        ms(at),
-    );
-    replay.service.handle(request).await
-}
-
-async fn from_shop(
-    replay: &Replay,
-    doc: &SignedDoc,
-    code: Option<&str>,
-    at: &str,
-) -> DispatchResponse {
-    let request = other_request(
-        "shop",
-        ORIGIN,
-        "PUT",
-        &alice_path(),
-        delivery(doc),
-        code,
-        ms(at),
-    );
-    replay.service.handle(request).await
-}
-
-fn stranger_doc(seed: u8) -> ([u8; 32], SignedDoc) {
-    let key = IdentityKey::from_secret([seed; 32]);
-    let body = IdentityBody::first(
-        key.public(),
-        [seed; 16],
-        Inbox {
-            url: "https://inbox.other.example".into(),
-            service_key: [seed; 32],
-        },
-        IdentityPolicy::default(),
-    );
-    (
-        key.public(),
-        IdentityDoc::sign(&key, body)
-            .expect("sign")
-            .signed()
-            .clone(),
-    )
-}
 
 async fn table(replay: &Replay, sql: &str) -> Vec<(Vec<u8>, i64)> {
     let mut conn = replay.fresh_connection().await;
@@ -203,14 +100,7 @@ async fn test_peers_removed_app_gets_no_older_document_held() {
     let at = item_time(chain_item(&vectors("chain.json"), 9));
     let bob = hex32(&identity("bob")["public_hex"]);
     let bob_v1 = doc("bob identity.json");
-    let removed = changed("bob", &bob_v1, |b| {
-        let app = b.apps.remove(0);
-        b.removed.push(RemovedApp {
-            app_id: app.app_id,
-            distrust_from: ms(&at),
-        });
-        b.version = 2;
-    });
+    let removed = shop_removed(&bob_v1, &at);
     // bob is a kept peer; an own app delivers his revocation (version 2); carol's copy then
     // pushes it out, leaving a floor at 2.
     keep_peer(&replay, bob, true, 71, &at).await;
@@ -254,14 +144,7 @@ async fn test_peers_removed_app_cannot_use_a_kept_reason() {
     let at = item_time(chain_item(&vectors("chain.json"), 9));
     let bob = hex32(&identity("bob")["public_hex"]);
     let bob_v1 = doc("bob identity.json");
-    let removed = changed("bob", &bob_v1, |b| {
-        let app = b.apps.remove(0);
-        b.removed.push(RemovedApp {
-            app_id: app.app_id,
-            distrust_from: ms(&at),
-        });
-        b.version = 2;
-    });
+    let removed = shop_removed(&bob_v1, &at);
     keep_peer(&replay, bob, true, 81, &at).await;
     // Listed only in the delivered document.
     let answer = from_shop(&replay, &removed, None, &at).await;
@@ -365,14 +248,7 @@ async fn test_peers_removed_apps_copy_never_pushes_out_an_admitted_one() {
     let at = item_time(chain_item(&vectors("chain.json"), 9));
     let bob = hex32(&identity("bob")["public_hex"]);
     let bob_v1 = doc("bob identity.json");
-    let removed = changed("bob", &bob_v1, |b| {
-        let app = b.apps.remove(0);
-        b.removed.push(RemovedApp {
-            app_id: app.app_id,
-            distrust_from: ms(&at),
-        });
-        b.version = 2;
-    });
+    let removed = shop_removed(&bob_v1, &at);
     let (carol, carol_v1) = stranger_doc(70);
     keep_peer(&replay, carol, true, 41, &at).await;
     assert_eq!(from_wallet(&replay, &carol_v1, &at).await.status, 200);
@@ -414,14 +290,7 @@ async fn test_peers_removed_app_is_charged_the_invite_codes_rate() {
     replay_chain_through_revoke(&replay).await;
     let at = item_time(chain_item(&vectors("chain.json"), 9));
     let bob_v1 = doc("bob identity.json");
-    let removed = changed("bob", &bob_v1, |b| {
-        let app = b.apps.remove(0);
-        b.removed.push(RemovedApp {
-            app_id: app.app_id,
-            distrust_from: ms(&at),
-        });
-        b.version = 2;
-    });
+    let removed = shop_removed(&bob_v1, &at);
     let code = "IRrC78oNIjZ4hcet2fYnJQ";
     wallet_op_at(
         &replay,
