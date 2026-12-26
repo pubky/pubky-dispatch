@@ -68,17 +68,6 @@ fn signed_later(w: &World, cert: &AppCert, value: Value) -> AppRecord {
     AppRecord::sign(&app_keys("wallet"), body).unwrap()
 }
 
-fn delivers(w: &World, record: &AppRecord) {
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: record.signed().clone(),
-            },
-        )
-        .unwrap();
-}
-
 /// A publishing app loaded again, whose first change found its entry not to verify.
 async fn loaded_over_a_bad_entry(w: &World, garble: impl Fn(&World, [u8; 16])) -> App {
     let (app, _) = backed_up(w).await;
@@ -587,19 +576,7 @@ async fn test_own_record_listed_renewal_waits_for_the_second_read() {
     let id = app.app_id();
     let old = app.cert().clone();
     drop(app);
-    w.clock.advance_ms(1_000);
-    let renewed = cert_for(
-        &w.alice,
-        &app_keys("wallet"),
-        w.clock.now_ms(),
-        &["sample-a"],
-    );
-    w.dispatch
-        .signer_batch(vec![OpKind::CertPut {
-            target_app_id: id,
-            cert: renewed.signed().clone(),
-        }])
-        .unwrap();
+    let renewed = renew_without_listing(&w, id, &["sample-a"]);
     list_renewal(&w, id, &old, &renewed);
     unverifiable_record(&w, id);
     let mut restored = restored_publishing(&w, &backup).await;

@@ -1238,6 +1238,24 @@ async fn test_removal_refuses_when_only_listed_history_exceeds_cap() {
     assert!(near_limit(&over.signer));
 }
 
+async fn receive_on_phone(old: &OldSigner, phone: &super::ReceivingApp) -> Signer {
+    let env = SignerEnv {
+        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
+        clock: old.clock.clone(),
+        transport: old.transport.clone(),
+        homeserver: old.homeserver.clone(),
+        protocols: Protocols::new(vec![Arc::new(VectorScopes::new())]).unwrap(),
+    };
+    Signer::receive_hand_over(
+        env,
+        phone,
+        phone_one_time_vault(),
+        Arc::new(Vault(Mutex::new(None))),
+    )
+    .await
+    .unwrap()
+}
+
 /// A new signer taking over an identity near the size a delivery may carry is told at its
 /// take-over, not only at its own next delivery (Dispatch wire 3.7, 3.12, 7.1).
 #[tokio::test]
@@ -1257,21 +1275,7 @@ async fn test_vectors_new_signer_is_told_of_a_large_identity_at_its_take_over() 
         origin: v3.inbox().url.clone(),
         service_key: v3.inbox().service_key,
     };
-    let env = SignerEnv {
-        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
-        clock: old.clock.clone(),
-        transport: old.transport.clone(),
-        homeserver: old.homeserver.clone(),
-        protocols: Protocols::new(vec![Arc::new(VectorScopes::new())]).unwrap(),
-    };
-    let new = Signer::receive_hand_over(
-        env,
-        &phone,
-        phone_one_time_vault(),
-        Arc::new(Vault(Mutex::new(None))),
-    )
-    .await
-    .unwrap();
+    let new = receive_on_phone(&old, &phone).await;
     assert!(near_limit(&new));
 }
 
@@ -1307,19 +1311,8 @@ async fn test_vectors_old_signer_counts_the_closings_its_open_renewals_owe() {
     assert!(removed.body().renewed.is_empty());
 }
 
-/// A version whose delivery would land within the headroom kept under the cap is refused,
-/// not only one over it: a later version adds a digit or two, and its closing must still be
-/// deliverable (Dispatch wire 7.1).
-#[tokio::test]
-async fn test_vectors_old_signer_keeps_headroom_under_the_cap() {
-    let mut old = old_signer().await;
-    let mut future = old.signer.identity_doc().unwrap().unwrap().body().clone();
-    future.version = 6;
-    future.record_max_age = Some(60);
-    future.renewed.clear();
-    let (entries, origin) = size_parameters(&old, &future, 0, 7);
-    old = Box::pin(old_signer_at(&origin)).await;
-    let large = with_renewed(&mut old, entries, Some(VECTOR_START_MS)).await;
+async fn deliver_padded_v5(old: &mut OldSigner, entries: u32) -> IdentityDoc {
+    let large = with_renewed(old, entries, Some(VECTOR_START_MS)).await;
     let mut body = large.body().clone();
     body.version = 5;
     let five = IdentityDoc::sign(&old.key, body).unwrap();
@@ -1333,10 +1326,31 @@ async fn test_vectors_old_signer_keeps_headroom_under_the_cap() {
         )
         .await
         .unwrap();
-    let mut next = five.body().clone();
-    next.version = 6;
-    next.record_max_age = Some(60);
-    let measure = binding(&old.signer, &next, Some(five.hash()));
+    five
+}
+
+/// Pad version 5 so the proposed age change in version 6 lands lo..=hi bytes under the cap.
+async fn prepare_age_change(old: &mut OldSigner, lo: usize, hi: usize) -> super::Measure {
+    let mut future = old.signer.identity_doc().unwrap().unwrap().body().clone();
+    future.version = 6;
+    future.record_max_age = Some(60);
+    future.renewed.clear();
+    let (entries, origin) = size_parameters(old, &future, lo, hi);
+    *old = Box::pin(old_signer_at(&origin)).await;
+    let five = deliver_padded_v5(old, entries).await;
+    let mut six = five.body().clone();
+    six.version = 6;
+    six.record_max_age = Some(60);
+    binding(&old.signer, &six, Some(five.hash()))
+}
+
+/// A version whose delivery would land within the headroom kept under the cap is refused,
+/// not only one over it: a later version adds a digit or two, and its closing must still be
+/// deliverable (Dispatch wire 7.1).
+#[tokio::test]
+async fn test_vectors_old_signer_keeps_headroom_under_the_cap() {
+    let mut old = old_signer().await;
+    let measure = prepare_age_change(&mut old, 0, 7).await;
     assert_eq!(measure.body, SizedBody::Enrollment);
     assert!(measure.bytes <= measure.limit && measure.bytes + 8 > measure.limit);
     let refused = old.signer.set_record_max_age(Some(60)).await.unwrap_err();
@@ -1659,30 +1673,7 @@ fn enrollment_measure(
 /// `lo..=hi` bytes under the enrollment cap, then version 6 signed by the signer. Returns
 /// version 6 and the cap.
 async fn at_the_edge(old: &mut OldSigner, lo: usize, hi: usize) -> (IdentityDoc, usize) {
-    let mut future = old.signer.identity_doc().unwrap().unwrap().body().clone();
-    future.version = 6;
-    future.record_max_age = Some(60);
-    future.renewed.clear();
-    let (entries, origin) = size_parameters(old, &future, lo, hi);
-    *old = Box::pin(old_signer_at(&origin)).await;
-    let large = with_renewed(old, entries, Some(VECTOR_START_MS)).await;
-    let mut body = large.body().clone();
-    body.version = 5;
-    let five = IdentityDoc::sign(&old.key, body).unwrap();
-    old.dispatch.deliver_identity(&five).unwrap();
-    old.signer
-        .delivered(
-            old.signer.service().unwrap(),
-            five.signed().clone(),
-            Some(large.hash()),
-            None,
-        )
-        .await
-        .unwrap();
-    let mut six = five.body().clone();
-    six.version = 6;
-    six.record_max_age = Some(60);
-    let measure = binding(&old.signer, &six, Some(five.hash()));
+    let measure = prepare_age_change(old, lo, hi).await;
     assert_eq!(measure.body, SizedBody::Enrollment);
     assert!(measure.bytes + lo <= measure.limit && measure.bytes + hi >= measure.limit);
     let six = old.signer.set_record_max_age(Some(60)).await.unwrap();
@@ -1825,21 +1816,7 @@ async fn test_vectors_new_signer_takes_over_at_the_edge_after_a_revocation_at_th
         origin: six.inbox().url.clone(),
         service_key: account.service_key,
     };
-    let env = SignerEnv {
-        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
-        clock: old.clock.clone(),
-        transport: old.transport.clone(),
-        homeserver: old.homeserver.clone(),
-        protocols: Protocols::new(vec![Arc::new(VectorScopes::new())]).unwrap(),
-    };
-    let new = Signer::receive_hand_over(
-        env,
-        &phone,
-        phone_one_time_vault(),
-        Arc::new(Vault(Mutex::new(None))),
-    )
-    .await
-    .unwrap();
+    let new = receive_on_phone(&old, &phone).await;
     assert!(new.state.tombstones.contains(&wallet));
     let taken = new.identity_doc().unwrap().unwrap();
     assert_eq!(old.dispatch.identity_doc().unwrap().hash(), taken.hash());
@@ -1899,21 +1876,7 @@ async fn test_vectors_new_signer_takes_over_at_the_edge_ignoring_removals_of_app
         origin: six.inbox().url.clone(),
         service_key: account.service_key,
     };
-    let env = SignerEnv {
-        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
-        clock: old.clock.clone(),
-        transport: old.transport.clone(),
-        homeserver: old.homeserver.clone(),
-        protocols: Protocols::new(vec![Arc::new(VectorScopes::new())]).unwrap(),
-    };
-    let new = Signer::receive_hand_over(
-        env,
-        &phone,
-        phone_one_time_vault(),
-        Arc::new(Vault(Mutex::new(None))),
-    )
-    .await
-    .unwrap();
+    let new = receive_on_phone(&old, &phone).await;
     assert!(
         NEVER_LISTED
             .iter()
@@ -1947,20 +1910,7 @@ async fn reduction_at_the_edge(old: &mut OldSigner) -> ([u8; 16], CertChange) {
     baseline.renewed.clear();
     let (entries, origin) = size_parameters(old, &renewing(&baseline), 16, 20);
     *old = Box::pin(old_signer_at(&origin)).await;
-    let large = with_renewed(old, entries, Some(VECTOR_START_MS)).await;
-    let mut body = large.body().clone();
-    body.version = 5;
-    let five = IdentityDoc::sign(&old.key, body).unwrap();
-    old.dispatch.deliver_identity(&five).unwrap();
-    old.signer
-        .delivered(
-            old.signer.service().unwrap(),
-            five.signed().clone(),
-            Some(large.hash()),
-            None,
-        )
-        .await
-        .unwrap();
+    let five = deliver_padded_v5(old, entries).await;
     let measure = binding(&old.signer, &renewing(five.body()), Some(five.hash()));
     assert_eq!(measure.body, SizedBody::Enrollment);
     assert!(measure.bytes + 16 <= measure.limit && measure.bytes + 20 >= measure.limit);
@@ -2300,21 +2250,7 @@ async fn test_hand_over_checks_removal_room_and_take_over_accepts_and_refuses_gr
         origin: v3.inbox().url.clone(),
         service_key: v3.inbox().service_key,
     };
-    let env = SignerEnv {
-        store: StoreHandle::inline(Arc::new(MemoryStore::new())),
-        clock: old.clock.clone(),
-        transport: old.transport.clone(),
-        homeserver: old.homeserver.clone(),
-        protocols: Protocols::new(vec![Arc::new(VectorScopes::new())]).unwrap(),
-    };
-    let mut new = Signer::receive_hand_over(
-        env,
-        &phone,
-        phone_one_time_vault(),
-        Arc::new(Vault(Mutex::new(None))),
-    )
-    .await
-    .unwrap();
+    let mut new = receive_on_phone(&old, &phone).await;
     assert!(near_limit(&new));
     assert!(matches!(
         new.set_record_max_age(Some(60)).await,

@@ -726,7 +726,8 @@ pub enum AppEvent {
         skew_ms: u64,
     },
     /// A sender identity's `identity.json` was seen with two bodies at one version; the app
-    /// takes nothing more from that identity until resolved (Dispatch spec 4.3).
+    /// takes nothing more from that identity, and sends it nothing, until it takes a later
+    /// version of that document (Dispatch spec 11). Told once until then.
     PeerEquivocation {
         /// The identity.
         identity: [u8; 32],

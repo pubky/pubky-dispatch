@@ -45,8 +45,8 @@ pub enum AppFateView {
         /// The earliest time picked to distrust it from, in Unix milliseconds.
         distrust_from: Option<u64>,
     },
-    /// No copy of its certificate was found: it is revoked, and approved again under a new
-    /// key (Dispatch wire 3.8).
+    /// No copy of its newest certificate was found, or the copies disagree about it: it is
+    /// revoked, and approved again under a new key (Dispatch spec 12.8, wire 3.8).
     CertificateNotFound,
     /// A fate these bindings don't name (Dispatch spec 12.8).
     Unknown,

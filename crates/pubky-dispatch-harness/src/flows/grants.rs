@@ -103,7 +103,7 @@ pub async fn grant_paths_declined(world: &World) -> FlowResult {
     let allowing = World::start(world.backend())?.ok_or("the second world didn't start")?;
     let (other_signer, other_wallet, allowed) = approved(&allowing, false).await?;
     let differences = compare::differences(&world.trace(), &allowing.trace());
-    let lines = (world.trace().lines.len(), allowing.trace().lines.len());
+    let lines = (world.trace_len(), allowing.trace_len());
     drop((other_signer, other_wallet));
     allowing.close().await?;
     if !names_the_paths(&allowed) || !differences.is_empty() || lines.0 != lines.1 {

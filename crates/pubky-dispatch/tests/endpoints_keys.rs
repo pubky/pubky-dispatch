@@ -19,33 +19,13 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
+use support::{code_of as code, *};
 
 fn app_id(name: &str) -> String {
     app(&vectors("keys.json"), name)["app_id"]
         .as_str()
         .expect("id")
         .to_string()
-}
-
-fn revoke_time() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
 }
 
 /// The wallet's certificate, from its `app.put` at `seq` 3.
@@ -108,12 +88,7 @@ async fn store_parts(
             ms(at),
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     bundles
 }
 
@@ -168,12 +143,7 @@ async fn test_keys_get_answers_the_parts_in_order() {
     let at = revoke_time();
     let bundles = store_parts(&replay, &[(2, 2), (1, 1)], 41, &at).await;
     let answer = keys_call(&replay, "wallet", "GET", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert!(
         header_text(&answer, header::HEAD).is_some(),
         "Dispatch-Head"
@@ -275,12 +245,7 @@ async fn test_keys_request_keeps_the_first_time_until_covered() {
     let at = revoke_time();
     assert_eq!(full_bundle_requested(&replay, &at).await, Value::Null);
     let answer = keys_call(&replay, "wallet", "POST", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert!(
         header_text(&answer, header::HEAD).is_some(),
         "Dispatch-Head"
@@ -389,9 +354,8 @@ async fn test_keys_refused_to_an_expired_or_unregistered_app() {
 /// the earlier one open in `renewed` (Dispatch wire 3.8). Returns the stored parts' bundles.
 async fn renew_wallet(replay: &Replay, at: &str) -> Vec<KeyBundle> {
     use pubky_dispatch_core::{
-        http::IdentityDelivery,
         keys::AppKeys,
-        records::{AppCertBody, IdentityBody, IdentityDoc, RenewedCert, seal_bundle_parts},
+        records::{AppCertBody, RenewedCert, seal_bundle_parts},
     };
     let keys = vectors("keys.json");
     let wallet = app(&keys, "wallet");
@@ -447,55 +411,22 @@ async fn renew_wallet(replay: &Replay, at: &str) -> Vec<KeyBundle> {
             ms(at),
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-    let v3: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 3");
-    let mut next: IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("identity body");
-    next.version = 4;
-    let listed = next
-        .apps
-        .iter_mut()
-        .find(|listed| listed.app_id == renewed.app_id())
-        .expect("the wallet is listed");
-    listed.cert = renewed.hash();
-    next.renewed.push(RenewedCert {
-        app_id: renewed.app_id(),
-        cert: earlier.hash(),
-        until: None,
-    });
-    let v4 = IdentityDoc::sign(&identity, next).expect("sign");
-    let held = IdentityDoc::verify(&v3, &identity.public()).expect("version 3");
-    let delivery = IdentityDelivery {
-        identity: v4.signed().clone(),
-        prev: Some(held.hash()),
-    };
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "PUT",
-            &format!("/v1/{}/identity", alice_id()),
-            delivery.to_json(),
-            ms(at),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
+    let held = verified_alice_version_3();
+    deliver_next(replay, held.signed(), ms(at), |next| {
+        let listed = next
+            .apps
+            .iter_mut()
+            .find(|listed| listed.app_id == renewed.app_id())
+            .expect("the wallet is listed");
+        listed.cert = renewed.hash();
+        next.renewed.push(RenewedCert {
+            app_id: renewed.app_id(),
+            cert: earlier.hash(),
+            until: None,
+        });
+    })
+    .await;
     bundles
 }
 
@@ -512,12 +443,7 @@ async fn test_keys_lapsed_app_reads_its_parts_once_renewed() {
     assert_eq!(code(&refused), (403, json!("cert_expired")));
     let bundles = renew_wallet(&replay, lapsed).await;
     let answer = keys_call(&replay, "wallet", "GET", "wallet", Vec::new(), lapsed).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let parts = body(&answer)["bundles"]
         .as_array()
         .expect("bundles")
@@ -530,12 +456,7 @@ async fn test_keys_lapsed_app_reads_its_parts_once_renewed() {
         );
     }
     let answer = keys_call(&replay, "wallet", "POST", "wallet", Vec::new(), lapsed).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -546,39 +467,10 @@ async fn test_keys_staged_account_is_unavailable() {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
-    let v3: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "alice identity.json",
-        )["signed"]
-            .clone(),
-    )
-    .expect("version 3");
-    let mut moved: pubky_dispatch_core::records::IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("body");
-    moved.version = 4;
-    moved.inbox.url = "https://other.example".into();
-    let key = IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]));
-    let moved = pubky_dispatch_core::records::IdentityDoc::sign(&key, moved)
-        .expect("sign")
-        .signed()
-        .clone();
-    let delivery = pubky_dispatch_core::http::IdentityDelivery {
-        identity: moved,
-        prev: Some(v3.doc_hash().expect("hash")),
-    }
-    .to_json();
-    let path = format!("/v1/{}/identity", alice_id());
-    let delivered = replay
-        .service
-        .handle(signer_request("PUT", &path, delivery, ms(&at)))
-        .await;
-    assert_eq!(
-        delivered.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&delivered.body)
-    );
+    deliver_next(&replay, &alice_version_3(), ms(&at), |next| {
+        next.inbox.url = "https://other.example".into();
+    })
+    .await;
     for method in ["GET", "POST"] {
         let answer = keys_call(&replay, "wallet", method, "wallet", Vec::new(), &at).await;
         assert_eq!(code(&answer), (503, json!("staged")), "{method}");
@@ -601,12 +493,7 @@ async fn wallet_cursor(replay: &Replay, seq: u64, at: &str) {
         ms(at),
     );
     let answer = replay.service.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 /// The wallet's `bundle_ranges` in `GET /apps`.
@@ -648,12 +535,7 @@ async fn wallet_item(replay: &Replay, after: u64, seq: u64, at: &str) -> Value {
         ms(at),
     );
     let answer = replay.service.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     body(&answer)["items"]
         .as_array()
         .expect("items")
@@ -724,12 +606,7 @@ async fn test_keys_a_cursor_move_keeps_parts_while_a_full_bundle_is_requested() 
     let at = revoke_time();
     store_parts(&replay, &[(1, 1)], 60, &at).await;
     let asked = keys_call(&replay, "wallet", "POST", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        asked.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&asked.body)
-    );
+    assert_ok(&asked);
     wallet_cursor(&replay, 10, &at).await;
     assert_eq!(bundle_ranges(&replay, &at).await, json!([[1, 1]]));
     replay.db.drop_database().await.expect("drop");
@@ -777,12 +654,7 @@ async fn test_keys_a_request_stays_in_force_until_the_completing_part_is_passed(
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let asked = keys_call(&replay, "wallet", "POST", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        asked.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&asked.body)
-    );
+    assert_ok(&asked);
     store_parts(&replay, &[(1, 1)], 60, &at).await;
     wallet_cursor(&replay, 10, &at).await;
     store_parts(&replay, &[(3, 3)], 61, &at).await;
@@ -816,12 +688,7 @@ async fn test_keys_a_request_stays_in_force_for_the_rest_of_the_completing_batch
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let asked = keys_call(&replay, "wallet", "POST", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        asked.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&asked.body)
-    );
+    assert_ok(&asked);
     store_parts(&replay, &[(1, 1)], 60, &at).await;
     wallet_cursor(&replay, 10, &at).await;
     store_parts(&replay, &[(2, 2), (3, 3)], 61, &at).await;
@@ -841,12 +708,7 @@ async fn test_keys_a_part_replacing_the_completing_one_carries_the_force() {
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let asked = keys_call(&replay, "wallet", "POST", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        asked.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&asked.body)
-    );
+    assert_ok(&asked);
     store_parts(&replay, &[(1, 1)], 60, &at).await;
     wallet_cursor(&replay, 10, &at).await;
     store_parts(&replay, &[(2, 2)], 61, &at).await;
@@ -945,12 +807,7 @@ async fn test_keys_replacing_another_part_while_in_force_keeps_the_force_where_i
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let asked = keys_call(&replay, "wallet", "POST", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        asked.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&asked.body)
-    );
+    assert_ok(&asked);
     store_parts(&replay, &[(1, 1)], 60, &at).await; // seq 10
     wallet_cursor(&replay, 10, &at).await;
     store_parts(&replay, &[(2, 2)], 61, &at).await; // seq 11, completes
@@ -980,12 +837,7 @@ async fn test_keys_a_replacement_after_the_force_ended_doesnt_restart_it() {
     })
     .await;
     let asked = keys_call(&replay, "wallet", "POST", "wallet", Vec::new(), &at).await;
-    assert_eq!(
-        asked.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&asked.body)
-    );
+    assert_ok(&asked);
     store_parts(&replay, &[(1, 1)], 60, &at).await; // seq 11
     store_parts(&replay, &[(2, 2)], 61, &at).await; // seq 12
     store_parts(&replay, &[(3, 3)], 62, &at).await; // seq 13, completes

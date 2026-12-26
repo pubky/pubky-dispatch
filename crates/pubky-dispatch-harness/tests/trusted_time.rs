@@ -112,7 +112,7 @@ async fn test_trusted_time_missing_for_hours_loses_nothing_and_asks_nothing() {
     let before = wallet
         .sign_message(note(&bob, "signed as it began"))
         .unwrap();
-    Box::pin(wallet.queue_signed(before)).await.unwrap();
+    let before_id = Box::pin(wallet.queue_signed(before)).await.unwrap();
     let error = Box::pin(alices.revoke(tablet_id, None, UserConfirmed::shown_and_confirmed()))
         .await
         .unwrap_err();
@@ -136,11 +136,12 @@ async fn test_trusted_time_missing_for_hours_loses_nothing_and_asks_nothing() {
     let setting_up = carols.status();
     assert_ne!(setting_up, SignerStatus::Signing);
 
+    let mut during_id = None;
     for hour in 0..8 {
         world.clock().advance_ms(HOUR_MS);
         if hour == 4 {
             let during = wallet.sign_message(note(&bob, "signed meanwhile")).unwrap();
-            Box::pin(wallet.queue_signed(during)).await.unwrap();
+            during_id = Some(Box::pin(wallet.queue_signed(during)).await.unwrap());
         }
         for app in [&mut wallet, &mut shop] {
             for _ in 0..3 {
@@ -188,7 +189,16 @@ async fn test_trusted_time_missing_for_hours_loses_nothing_and_asks_nothing() {
         Box::pin(wallet.flush_outbox()).await.unwrap();
         Box::pin(shop.receive_and_look_up(None)).await.unwrap();
     }
-    assert_eq!(received.received().len(), 2);
+    let during_id = during_id.unwrap();
+    assert_ne!(before_id, during_id);
+    let delivered = received.received();
+    assert_eq!(delivered.len(), 2);
+    for id in [before_id, during_id] {
+        assert!(
+            delivered.iter().any(|m| m.message.msg_id == id),
+            "missing {id}"
+        );
+    }
     assert_eq!(wallet.provider_health(), ProviderHealth::Ok);
     assert_eq!(shop.provider_health(), ProviderHealth::Ok);
     world.close().await.unwrap();

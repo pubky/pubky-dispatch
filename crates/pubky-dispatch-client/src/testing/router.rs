@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::ScriptedDispatch;
+use crate::clock::TestClock;
 use crate::error::TransportError;
 use crate::transport::{BoxFuture, Request, Response, TimeoutClass, Transport};
 
@@ -21,6 +22,8 @@ pub struct Router {
     feeds_left: Mutex<Option<u64>>,
     /// The longest a call takes, as far as the router says.
     limit_ms: Mutex<Option<u64>>,
+    /// What its timers go by.
+    clock: Mutex<Option<Arc<TestClock>>>,
 }
 
 impl std::fmt::Debug for Router {
@@ -57,6 +60,11 @@ impl Router {
     /// fails.
     pub fn limit_feeds(&self, reads: u64) {
         *lock(&self.feeds_left) = Some(reads);
+    }
+
+    /// Have the timers go by `clock` ([`Transport::sleep`]). Without one they never end.
+    pub fn set_clock(&self, clock: &Arc<TestClock>) {
+        *lock(&self.clock) = Some(Arc::clone(clock));
     }
 
     /// Say that no call takes longer than `limit_ms` ([`Transport::limit_ms`]).
@@ -105,6 +113,13 @@ impl Transport for Router {
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let routed = self.route(&request);
         Box::pin(async move { routed?.send(request).await })
+    }
+
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        match lock(&self.clock).clone() {
+            Some(clock) => Box::pin(clock.sleep(ms)),
+            None => Box::pin(std::future::pending()),
+        }
     }
 
     fn limit_ms(&self, _class: TimeoutClass) -> Option<u64> {

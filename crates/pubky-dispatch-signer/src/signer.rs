@@ -33,7 +33,7 @@ use pubky_dispatch_client::clock::Clock;
 use pubky_dispatch_client::store::{OwnedStoreHandle, StoreHandle};
 use pubky_dispatch_client::transport::{Transport, TransportError};
 use pubky_dispatch_client::{ClientError, StoreError};
-use pubky_dispatch_core::enc::{pubky_id, random_bytes};
+use pubky_dispatch_core::enc::{hash, pubky_id, random_bytes};
 use pubky_dispatch_core::http::{ErrorCode, IdentityDelivery};
 
 use pubky_dispatch_core::records::{
@@ -1207,6 +1207,12 @@ impl Signer {
             Box::pin(self.remove_unheld()).await?;
             return Ok(None);
         }
+        // Cut off between that version and the rotations it calls for.
+        let newest = self.state.newest_doc()?;
+        if newest.is_some_and(|newest| newest.data_epoch() < self.state.rotates_to) {
+            Box::pin(self.rotate_up_to(self.state.rotates_to)).await?;
+            return Ok(None);
+        }
         if self.owes_closing()? {
             self.resume().await?;
             // The delivery changed what the Dispatch holds.
@@ -1245,6 +1251,11 @@ impl Signer {
     /// 3.13).
     async fn judge_backup(&mut self, found: &BackupView) -> Result<()> {
         let doc = &found.identity_doc;
+        // The very backup the user gave up with the provider loss they confirmed.
+        let given_up = self.state.key_loss.as_ref().and_then(|loss| loss.backup);
+        if given_up.is_some() && given_up == found.file {
+            return Ok(());
+        }
         let mark = self.state.newest_doc()?;
         // The backup this install's records came from, before a version of its own, as after
         // a restore whose delivery of that version was refused mid-recovery: it shows no
@@ -1934,25 +1945,29 @@ impl Signer {
 
     /// Hold a first setup in progress where the Homeserver shows the identity set up by another
     /// install, whatever the service this one chose answers: that one can be gone, or never have
-    /// been a Dispatch (Dispatch account binding 3). Returns whether one is held. A read that
-    /// fails, or a file that doesn't read, shows nothing.
+    /// been a Dispatch (Dispatch account binding 3). Returns whether one is held.
     pub(super) async fn hold_where_set_up_elsewhere(&mut self) -> Result<bool> {
-        if !matches!(self.flow, Some(Flow::Enroll { .. })) {
-            return Ok(false);
-        }
-        if !self.first_enrollment_held() {
-            if !matches!(self.shown_at_homeserver().await, Ok(true)) {
-                return Ok(false);
-            }
+        let overtaken = self.first_setup_overtaken().await;
+        if overtaken && !self.first_enrollment_held() {
             self.keep_first_enrollment_held().await?;
         }
-        Ok(true)
+        Ok(overtaken)
+    }
+
+    /// Whether a first setup is in progress and held, or would be
+    /// ([`Signer::hold_where_set_up_elsewhere`]), with nothing written. A read that fails, or
+    /// a file that doesn't read, shows nothing.
+    async fn first_setup_overtaken(&self) -> bool {
+        matches!(self.flow, Some(Flow::Enroll { .. }))
+            && (self.first_enrollment_held()
+                || matches!(self.shown_at_homeserver().await, Ok(true)))
     }
 
     /// The outcome of a first setup whose service gave `failed` for an answer: it is tried
     /// again, unless the identity was set up elsewhere ([`Signer::hold_where_set_up_elsewhere`]).
+    /// A failure of this install's own key or store is no answer, and is told.
     async fn first_setup_failed(&mut self, failed: SignerError) -> Result<()> {
-        if self.hold_where_set_up_elsewhere().await? {
+        if matches!(failed, SignerError::Dispatch(_)) && self.hold_where_set_up_elsewhere().await? {
             return Err(Refusal::FirstEnrollmentHeld.into());
         }
         Err(failed)
@@ -2387,6 +2402,7 @@ impl Signer {
             .map_err(SignerError::Homeserver)?;
         // A newer backup replaces one a restore owed.
         state.backup_owed = false;
+        state.key_loss = None;
         state.backed_up = holds;
         state.alerts.retain(|a| *a != Alert::BackupNotWritten);
         let flow = Flow::Deliver {
@@ -2406,12 +2422,15 @@ impl Signer {
     /// ([`Signer::judge_backup`]). Another install's backup that builds on what the mark built
     /// on and isn't the mark itself is a losing delivery's, whatever its version, and is
     /// written over.
-    /// One that doesn't open, or none where this signer has written one, is written over only
-    /// while the Dispatch still holds the newest version this signer delivered: then no other
-    /// install has taken over, since one that takes over delivers before it writes its
-    /// backup. Returns the alert the write raises, if any, and the proof the write takes: a
-    /// backup there that opens and passes is a verified copy, and its removals, its revoked
-    /// App IDs and picked times included, are kept in the records first (Dispatch spec 12.8).
+    /// Another install's that passes, one that doesn't open, or none where this signer has
+    /// written one, is written over only while the Dispatch still holds the newest version this
+    /// signer delivered: then no other install has taken over, since one that takes over
+    /// delivers before it writes its backup, and no earlier account or version is back at the
+    /// service, where another install may sign. Only a hand-over's take-over writes over the
+    /// backup of the version handed over without asking. Returns the alert the write raises, if
+    /// any, and the proof the write takes: a backup there that opens and passes is a verified
+    /// copy, and its removals, its revoked App IDs and picked times included, are kept in the
+    /// records first (Dispatch spec 12.8).
     ///
     /// The Homeserver has no conditional write, so a backup written between this read and
     /// the write can't be told apart: the check narrows the race to that window.
@@ -2450,6 +2469,21 @@ impl Signer {
             Some(bytes) => match self.open_backup(&bytes)? {
                 Some(found) => {
                     self.judge_backup(&found).await?;
+                    // The backup alone doesn't show that the service still serves the mark: one
+                    // with an earlier account or version back may serve the install that wrote
+                    // it. A recovery can't ask the lost service. The backup of the very version
+                    // handed over isn't of an install that signs: its signer writes none until
+                    // an abort or a take-back, whose backups are judged above, and it keeps its
+                    // key until it sees this one (Dispatch wire 3.12).
+                    let newest = self.state.newest.as_ref();
+                    let handed_over = self.state.handover_outcome
+                        && newest.and_then(|n| n.prev) == Some(found.identity_doc.hash());
+                    if found.identity_doc.body().signer != self.state.install
+                        && !self.state.recovering
+                        && !handed_over
+                    {
+                        self.dispatch_at_mark().await?;
+                    }
                     Ok((None, Some(found)))
                 }
                 None if self.state.newest.is_none() => {
@@ -2850,7 +2884,11 @@ impl Signer {
         let Ok(backup) = serde_json::from_slice::<SignerBackup>(bytes) else {
             return Ok(None);
         };
-        self.keyring.open_backup(&backup)
+        let opened = self.keyring.open_backup(&backup)?;
+        Ok(opened.map(|view| BackupView {
+            file: Some(hash(bytes)),
+            ..view
+        }))
     }
 
     /// Whether `backup`, sealed but not yet written, holds every removal the records hold
@@ -3549,8 +3587,10 @@ impl Signer {
         }
         let mut state = self.state.clone();
         state.generation_seen = state.generation_seen.max(generation);
-        // A backup owed would hold the older records: the one there is newer.
+        // A backup owed would hold the older records: the one there is newer. The end of a
+        // staged admission is the newer copy's to send.
         state.backup_owed = false;
+        state.admission_settled();
         state.records_behind = Some(version);
         state.signed_through = state.signed_through.max(version);
         state.alert(Alert::RecordsBehind {
@@ -5197,25 +5237,34 @@ mod tests {
     /// `[6; 16]`'s closed entries because the conservatively priced delivery already fits.
     fn removals_at_the_cap(listed: u128) -> Vec<(SignerState, IdentityBody)> {
         let prev = [8; 32];
+        let mut previous = None;
         (0..48)
             .map(|pad| {
                 let (mut state, body) = removal_at_roll_over(listed, pad);
-                let fits_move = |state: &SignerState| {
-                    let kept = Signer::select_removal_entries(state, body.clone(), prev).unwrap();
-                    Signer::over_limit(state, &kept, SizeCheck::Growing)
+                let mut fits_move = |count| {
+                    state.tombstones = tombstones(count);
+                    let kept = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
+                    Signer::over_limit(&state, &kept, SizeCheck::Growing)
                         .unwrap()
                         .is_none()
                 };
-                let (mut low, mut high): (u128, u128) = (1, 12_000);
-                while low < high {
-                    let mid = (low + high).div_ceil(2);
-                    state.tombstones = tombstones(mid);
-                    if fits_move(&state) {
-                        low = mid;
-                    } else {
-                        high = mid - 1;
-                    }
-                }
+                // One more byte of URL usually leaves the same number of tombstones.
+                // Use that count only if this pad still straddles the cap there.
+                let low = previous
+                    .filter(|&n| fits_move(n) && !fits_move(n + 1))
+                    .unwrap_or_else(|| {
+                        let (mut low, mut high): (u128, u128) = (1, 12_000);
+                        while low < high {
+                            let mid = (low + high).div_ceil(2);
+                            if fits_move(mid) {
+                                low = mid;
+                            } else {
+                                high = mid - 1;
+                            }
+                        }
+                        low
+                    });
+                previous = Some(low);
                 assert!(low > 1 && low < 12_000, "pad {pad}");
                 // One tombstone over the move cap: dropping buys no enrollment fit while the
                 // conservatively priced delivery already fits, so all closed entries of `[6; 16]`

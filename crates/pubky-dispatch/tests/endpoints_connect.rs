@@ -23,32 +23,7 @@ use pubky_dispatch_core::records::{
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::{Value, json};
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-fn at() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
-}
-
-fn doc(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
-}
+use support::{code_of as code, revoke_time as at, *};
 
 /// The document hash of the newest `identity.json` alice's account holds.
 async fn held_identity_hash(replay: &Replay) -> [u8; 32] {

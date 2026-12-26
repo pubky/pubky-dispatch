@@ -102,6 +102,20 @@ impl TestClock {
         let now = self.now_ms().saturating_add(ms);
         self.set_ms(now);
     }
+
+    /// Wait until the clock was moved forward by `ms`, as a timer that goes by it. It looks
+    /// again each time it is polled, and asks for that itself.
+    pub async fn sleep(self: Arc<Self>, ms: u64) {
+        let until = self.now_ms().saturating_add(ms);
+        std::future::poll_fn(|cx| {
+            if self.now_ms() >= until {
+                return std::task::Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        })
+        .await;
+    }
 }
 
 #[cfg(feature = "test-support")]

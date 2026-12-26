@@ -257,12 +257,7 @@ async fn test_new_accounts_count_in_the_minute_the_lock_was_taken() {
             drop(held);
         }
     );
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 
     // So the new minute's one account is taken.
     let new = enrollment(&replay, &last, 1, ms(after)).await;
@@ -356,12 +351,7 @@ async fn test_new_accounts_limit_lets_a_lost_accounts_owner_in() {
         .service
         .handle(sent_from(SHARED, &owner, &recovering, ms(T)))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let again = replay
         .service
         .handle(sent_from(SHARED, &owner, &recovering, ms(T)))

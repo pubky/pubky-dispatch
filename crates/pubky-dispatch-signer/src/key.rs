@@ -529,6 +529,8 @@ pub(crate) struct BackupView {
     /// The earlier `distrust_from` picked for each app `identity_doc` still lists, or removes
     /// from a later time.
     pub(crate) pending_distrust: Vec<RemovedApp>,
+    /// The hash of its bytes, for one read on the Homeserver.
+    pub(crate) file: Option<[u8; 32]>,
 }
 
 impl BackupView {
@@ -544,6 +546,7 @@ impl BackupView {
             clients: records.clients().to_vec(),
             prev: records.prev(),
             pending_distrust: records.pending_distrust().to_vec(),
+            file: None,
         }
     }
 
@@ -1157,6 +1160,7 @@ pub(crate) mod tests {
             clients: Vec::new(),
             prev,
             pending_distrust: Vec::new(),
+            file: None,
         };
         let (me, other) = ([1; 16], [2; 16]);
         let (built_on, elsewhere) = (Some([5; 32]), Some([9; 32]));

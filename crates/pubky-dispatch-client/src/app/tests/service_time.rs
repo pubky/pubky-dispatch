@@ -6,7 +6,7 @@ use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::scopes::Permission;
 
-use super::moves::{Router, approve_with, join};
+use super::moves::{Router, approve_with, join, join_with_world_store};
 use super::*;
 use crate::app::OpBatch;
 use crate::app::provider::{FRESH_SERVICE_TIME_MS, RECENT_SERVICE_TIME_MS};
@@ -40,9 +40,7 @@ async fn stamp_of_a_kept_write(w: &World, app: &mut App) -> u64 {
 
 #[tokio::test]
 async fn test_service_time_recent_and_of_the_current_key_is_not_read_for_a_first_send() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, router, mut app) = join_with_world_store().await;
     app.receive(None).await.unwrap();
     let held = app.highest_service_time().unwrap();
     // Up to a day on, a later call's first send reads no time: its batch goes alone.
@@ -58,9 +56,7 @@ async fn test_service_time_recent_and_of_the_current_key_is_not_read_for_a_first
 
 #[tokio::test]
 async fn test_service_time_older_than_a_day_is_read_before_a_first_send() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, router, mut app) = join_with_world_store().await;
     app.receive(None).await.unwrap();
     w.clock.advance_ms(RECENT_SERVICE_TIME_MS + 1);
     let from = router.log().len();
@@ -77,9 +73,7 @@ async fn test_service_time_older_than_a_day_is_read_before_a_first_send() {
 
 #[tokio::test]
 async fn test_service_time_of_another_key_or_none_is_read_before_a_first_send() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, router, mut app) = join_with_world_store().await;
     app.receive(None).await.unwrap();
     let key = app.state.meta.service_key;
     for held in [
@@ -135,9 +129,7 @@ async fn test_service_time_ahead_of_the_device_clock_is_not_read_and_the_device_
 
 #[tokio::test]
 async fn test_service_time_read_for_a_kept_batch_is_a_page_with_no_items() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (w, router, mut app) = join_with_world_store().await;
     app.receive(None).await.unwrap();
     stamp_of_a_kept_write(&w, &mut app).await;
     // A later call sends the kept batch again: its age is judged at a time read in that
@@ -154,9 +146,7 @@ async fn test_service_time_read_for_a_kept_batch_is_a_page_with_no_items() {
 
 #[tokio::test]
 async fn test_service_time_brought_before_a_change_of_service_isnt_fresh_after_it() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+    let (_w, router, mut app) = join_with_world_store().await;
     app.receive(None).await.unwrap();
     // A time an answer of this call brought counts for the call.
     let from = router.log().len();

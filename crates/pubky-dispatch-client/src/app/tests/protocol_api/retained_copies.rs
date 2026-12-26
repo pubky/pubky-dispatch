@@ -14,6 +14,8 @@ struct RowCount {
     rows: AtomicUsize,
     gets: AtomicUsize,
     scans: AtomicUsize,
+    sent_rows: AtomicUsize,
+    queued_rows: AtomicUsize,
 }
 
 impl StateStore for RowCount {
@@ -32,6 +34,11 @@ impl StateStore for RowCount {
     ) -> Result<Vec<KeyValue>, StoreError> {
         self.scans.fetch_add(1, SeqCst);
         let page = self.inner.scan(ns, prefix, after, limit)?;
+        if prefix == b"sent/" {
+            self.sent_rows.fetch_add(page.len(), SeqCst);
+        } else if prefix == b"out/" {
+            self.queued_rows.fetch_add(page.len(), SeqCst);
+        }
         self.rows.fetch_add(page.len(), SeqCst);
         Ok(page)
     }
@@ -56,6 +63,44 @@ fn assert_corrupt<T: std::fmt::Debug>(result: Result<T, AppError>, case: &str) {
         matches!(result, Err(AppError::Store(StoreError::Corrupt))),
         "{case}: {result:?}"
     );
+}
+
+/// The layered backup checks retained copies once, then selects the queued messages
+/// within its byte budget (Dispatch spec 11 and 12.4).
+#[tokio::test]
+async fn test_layered_backup_checks_retained_copies_once() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let store = Arc::new(RowCount::default());
+    let mut wallet = p
+        .join_on(&p.alice, "wallet", protocol.clone(), store.clone())
+        .await;
+    let mut shop = p.join(&p.bob, "shop", &protocol).await;
+    shop.invite(&p.alice.identity().public()).await.unwrap();
+    send_accepted(&mut wallet, &p.bob, "sent").await;
+    let held = wallet.queue(Pair::note(&p.bob, "held")).await.unwrap();
+    assert!(wallet.hold_message("sample", &held).await.unwrap());
+    p.clock.advance_ms(1);
+    wallet.queue(Pair::note(&p.bob, "waiting")).await.unwrap();
+    let before = wallet.queued_messages("sample").await.unwrap();
+    assert_eq!(before.len(), 2);
+
+    store.sent_rows.store(0, SeqCst);
+    store.queued_rows.store(0, SeqCst);
+    let backup = wallet.backup_layered().await.unwrap();
+    assert!(store.sent_rows.load(SeqCst) <= 1);
+    assert!(store.queued_rows.load(SeqCst) <= 2 * before.len());
+    assert!(backup.outbox_left_out.is_empty());
+
+    let restored = restored_wallet(&p, &protocol, &backup).await;
+    let after = restored.queued_messages("sample").await.unwrap();
+    assert_eq!(after.len(), before.len());
+    for (old, new) in before.iter().zip(&after) {
+        assert_eq!(new.msg_id, old.msg_id);
+        assert_eq!(new.hash, old.hash);
+        assert_eq!(new.held, old.msg_id == held);
+        assert_eq!(new.restore_held, old.msg_id != held);
+    }
 }
 
 async fn send_accepted(wallet: &mut App, to: &TestSigner, text: &str) -> String {
@@ -225,6 +270,7 @@ async fn test_outbox_damaged_sent_copy_is_found_at_load_backup_and_restore() {
         wallet.flush_outbox().await.unwrap();
 
         assert_corrupt(wallet.backup().await, "backup");
+        assert_corrupt(wallet.backup_layered().await, "layered backup");
         let app_id = wallet.app_id();
         drop(wallet);
         let loaded = App::load(

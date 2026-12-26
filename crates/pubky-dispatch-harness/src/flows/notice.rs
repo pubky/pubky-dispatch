@@ -192,7 +192,7 @@ pub async fn notice_behind(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     let (mut signer, mut wallet) = serving(world).await?;
     world.restore_behind_mark(ORIGIN, &alice).await?;
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     every_caller_asks(world, &mut signer, &mut wallet, "behind its mark").await?;
     // A delivery other than the start gets the notice too (Dispatch wire 7.3, Table 2).
     let delivered = signer.set_record_max_age(Some(60)).await;
@@ -226,7 +226,7 @@ pub async fn notice_mark_lost(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     let (mut signer, mut wallet) = serving(world).await?;
     world.lose_mark(ORIGIN, &alice).await?;
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     every_caller_asks(world, &mut signer, &mut wallet, "the mark lost").await?;
     let notice = Notice {
         generation: 1,
@@ -249,7 +249,7 @@ pub async fn notice_fork(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     let (mut signer, mut wallet) = serving(world).await?;
     world.fork_mark(ORIGIN, &alice).await?;
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     every_caller_asks(world, &mut signer, &mut wallet, "a fork").await?;
     let notice = Notice {
         generation: 1,
@@ -282,7 +282,7 @@ pub async fn notice_account_lost(world: &World) -> FlowResult {
         reason: "behind",
         permanent: false,
     };
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     every_caller_asks(world, &mut signer, &mut wallet, "the account lost").await?;
     expect_notices(world, from, notice, 3)?;
 
@@ -304,7 +304,7 @@ pub async fn notice_account_lost(world: &World) -> FlowResult {
         )
         .into());
     }
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     every_caller_asks(world, &mut signer, &mut wallet, "the mark taken over").await?;
     expect_notices(world, from, notice, 3)?;
 
@@ -333,13 +333,13 @@ pub async fn notice_retired(world: &World) -> FlowResult {
         reason: "behind",
         permanent: false,
     };
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     every_caller_asks(world, &mut signer, &mut wallet, "behind its mark").await?;
     expect_notices(world, from, notice, 3)?;
 
     world.retire(ORIGIN, &alice, 1).await?;
     notice.permanent = true;
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     every_caller_asks(world, &mut signer, &mut wallet, "retired").await?;
     expect_notices(world, from, notice, 3)?;
     recover_in_place(world, &mut signer, &mut wallet).await

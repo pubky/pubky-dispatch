@@ -212,7 +212,20 @@ impl FirstSend {
 /// redirects and connects only where the Dispatch origin rules allow (Dispatch wire 7.1).
 pub trait Transport: Send + Sync {
     /// Send one request and return its response, whatever its status.
+    ///
+    /// Dropping the future ends the request, and frees its connection or its part of one: the app
+    /// gives up a request to one person's server that way for others that wait, and asks these at
+    /// once. A transport that hands its requests to a task or a component of the host passes the
+    /// end on.
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>>;
+
+    /// [`Transport::send`] for a request to the account of another person than the one who asks,
+    /// which the public read of an `identity.json` alone doesn't show (Dispatch wire 7.4.15). A
+    /// transport can keep the many servers of others apart from the own Dispatch with it. The same
+    /// as `send` by default.
+    fn send_to_another(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        self.send(request)
+    }
 
     /// Carry a batch whose first local handoff has a deadline. A transport that
     /// delegates or queues the request passes the check to the component releasing
@@ -235,6 +248,11 @@ pub trait Transport: Send + Sync {
     fn limit_ms(&self, _class: TimeoutClass) -> Option<u64> {
         None
     }
+
+    /// A timer that ends after `ms` milliseconds. The app ends a request with it whose
+    /// counterparty has had its turn while others wait ([`crate::app::StepAsk::ask`]). A
+    /// transport that hands its requests on to another one hands this on too.
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()>;
 }
 
 #[cfg(test)]

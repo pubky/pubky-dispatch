@@ -11,10 +11,10 @@ use serde_json::json;
 
 use super::enrollment::enroll;
 use super::join::events;
-use super::messaging::joined_as;
+use super::messaging::joined_with_records;
 use super::records::shown;
 use super::{ORIGIN, STEP_MS};
-use crate::parties::{Asking, notes_collection, notes_protocol_with_records};
+use crate::parties::notes_collection;
 use crate::{FlowResult, World};
 
 const HOUR_MS: u64 = 3_600_000;
@@ -114,14 +114,8 @@ pub async fn full_limits(world: &World) -> FlowResult {
     let alice = world.identity("alice")?;
     world.add_dispatch_with(ORIGIN, &[&alice], small()).await?;
     let mut signer = enroll(world, &alice, ORIGIN).await?;
-    let mut join = async |name: &str| -> Result<App, Box<dyn std::error::Error>> {
-        let asking = Asking::new(world.app_keys(&alice, name)?)?;
-        let protocol = notes_protocol_with_records();
-        let (app, _) = joined_as(world, &alice, &mut signer, asking, protocol).await?;
-        Ok(app)
-    };
-    let mut wallet = join("wallet").await?;
-    let mut phone = join("phone").await?;
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
+    let (mut phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
 
     let batch = record(&mut wallet, "large", Some(10_000)).await?;
     taken(world, "a large record", &mut wallet, batch).await?;

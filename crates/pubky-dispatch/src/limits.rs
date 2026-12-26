@@ -497,96 +497,31 @@ mod tests {
 
     #[test]
     fn test_limits_validation_failures() {
-        let cases: Vec<(Limits, &str)> = vec![
-            (
-                Limits {
-                    app_limit: 256,
-                    ..Limits::default()
-                },
-                "app_limit",
-            ),
-            (
-                Limits {
-                    app_limit: 0,
-                    ..Limits::default()
-                },
-                "app_limit",
-            ),
-            (
-                Limits {
-                    max_claim_age_ms: fixed::MIN_CLAIM_AGE_MS - 1,
-                    ..Limits::default()
-                },
-                "max_claim_age_ms",
-            ),
-            (
-                Limits {
-                    batch_proofs_ms: DAYS_30_MS - 1,
-                    ..Limits::default()
-                },
-                "batch_proofs_ms",
-            ),
-            (
-                Limits {
-                    claim_share_percent: 0,
-                    ..Limits::default()
-                },
-                "claim_share_percent",
-            ),
-            (
-                Limits {
-                    sender_share_percent: 101,
-                    ..Limits::default()
-                },
-                "sender_share_percent",
-            ),
-            (
-                Limits {
-                    checkpoint_behind: 0,
-                    ..Limits::default()
-                },
-                "checkpoint_behind",
-            ),
-            (
-                Limits {
-                    retention_per_request: 999,
-                    ..Limits::default()
-                },
-                "retention_per_request",
-            ),
-            (
-                Limits {
-                    retention_per_request: 7,
-                    checkpoint_behind: 7,
-                    ..Limits::default()
-                },
-                "retention_per_request",
-            ),
-            (
-                Limits {
-                    sender_per_min: 0,
-                    ..Limits::default()
-                },
-                "sender_per_min",
-            ),
-            (
-                Limits {
-                    new_accounts_per_source_per_min: 0,
-                    ..Limits::default()
-                },
-                "new_accounts_per_source_per_min",
-            ),
-            (
-                Limits {
-                    entry_overhead_bytes: 0,
-                    ..Limits::default()
-                },
-                "entry_overhead_bytes",
-            ),
-        ];
-        for (limits, name) in cases {
-            let error = limits.validate().expect_err(name);
-            assert_eq!(error.name, name);
+        #[track_caller]
+        fn assert_rejected(name: &str, change: fn(&mut Limits)) {
+            let mut limits = Limits::default();
+            change(&mut limits);
+            assert_eq!(limits.validate().expect_err(name).name, name);
         }
+
+        assert_rejected("app_limit", |c| c.app_limit = 256);
+        assert_rejected("app_limit", |c| c.app_limit = 0);
+        assert_rejected("max_claim_age_ms", |c| {
+            c.max_claim_age_ms = fixed::MIN_CLAIM_AGE_MS - 1;
+        });
+        assert_rejected("batch_proofs_ms", |c| c.batch_proofs_ms = DAYS_30_MS - 1);
+        assert_rejected("claim_share_percent", |c| c.claim_share_percent = 0);
+        assert_rejected("sender_share_percent", |c| c.sender_share_percent = 101);
+        assert_rejected("checkpoint_behind", |c| c.checkpoint_behind = 0);
+        assert_rejected("retention_per_request", |c| c.retention_per_request = 999);
+        assert_rejected("retention_per_request", |c| {
+            c.retention_per_request = 7;
+            c.checkpoint_behind = 7;
+        });
+        assert_rejected("sender_per_min", |c| c.sender_per_min = 0);
+        assert_rejected("new_accounts_per_source_per_min", |c| {
+            c.new_accounts_per_source_per_min = 0;
+        });
+        assert_rejected("entry_overhead_bytes", |c| c.entry_overhead_bytes = 0);
     }
 }

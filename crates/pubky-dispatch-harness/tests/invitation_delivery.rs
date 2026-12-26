@@ -187,7 +187,7 @@ async fn invitation_delivery(world: &World) -> FlowResult {
     assert!(!creator.cert().has_permission(Permission::ListsManage));
     assert!(keeper.cert().has_permission(Permission::ListsManage));
     assert!(!keeper.cert().has_permission(Permission::ReplyAdd));
-    let before = world.trace().lines.len();
+    let before = world.trace_len();
     assert!(matches!(
         creator.keep_peer(&bob.public()).await,
         Err(AppError::Refused(Refusal::Usage(_)))
@@ -203,7 +203,7 @@ async fn invitation_delivery(world: &World) -> FlowResult {
         Err(AppError::Refused(Refusal::Usage(_)))
     ));
     assert_eq!(
-        world.trace().lines.len(),
+        world.trace_len(),
         before,
         "permission refusals send nothing"
     );

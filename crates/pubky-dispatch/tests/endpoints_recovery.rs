@@ -32,13 +32,6 @@ use support::*;
 /// An App ID an enrollment at the serving account names in its `revoked_apps`.
 const HELD_REVOKED: [u8; 16] = [7; 16];
 
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .into()
-}
-
 fn alice_key() -> IdentityKey {
     IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]))
 }

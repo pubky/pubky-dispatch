@@ -588,6 +588,7 @@ impl HomeserverReader for Failing<'_> {
         &self,
         identity: [u8; 32],
         path: String,
+        limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if self.left.load(SeqCst) == 0 {
             return Self::stopped();
@@ -595,7 +596,7 @@ impl HomeserverReader for Failing<'_> {
         let changed = self
             .changes
             .is_some_and(|kind| path.starts_with(&kind.folder(FOLDER)));
-        let read = self.inner.get(identity, path);
+        let read = self.inner.get(identity, path, limit_ms);
         Box::pin(async move {
             read.await.map(|bytes| {
                 bytes.map(|mut bytes| {

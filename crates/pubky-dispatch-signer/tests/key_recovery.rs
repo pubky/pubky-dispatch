@@ -41,6 +41,20 @@ async fn survey(world: &World, store: &Arc<MemoryStore>) -> Result<KeyRecoverySu
     Signer::survey_key_recovery_new(world.env(store.clone()), world.keyring()).await
 }
 
+/// Confirm the existing survey without dropping any apps or surveying again.
+async fn restore_shown(
+    world: &World,
+    store: Arc<MemoryStore>,
+    shown: &KeyRecoverySurvey,
+) -> Result<Signer, SignerError> {
+    Signer::restore_new(
+        world.env(store),
+        world.keyring(),
+        KeyRecoveryConfirmed::shown_and_confirmed(shown, &[]),
+    )
+    .await
+}
+
 /// A new install on a store of its own, recovered with the key alone once the user saw the
 /// survey, dropping `dropped`.
 async fn recovered(world: &World, dropped: &[[u8; 16]]) -> Result<Signer, SignerError> {
@@ -123,13 +137,7 @@ async fn test_key_recovery_new_device_after_a_racer_lost_its_backup() {
         }
     );
     assert_eq!(shown.apps, [(app.keys.app_id_bytes(), AppFate::Stays)]);
-    let mut signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
+    let mut signer = restore_shown(&world, store, &shown).await.unwrap();
     let doc = signer.identity_doc().unwrap().unwrap();
     assert_eq!(doc.version(), before.version() + 2);
     assert_eq!(doc.body().apps, before.body().apps);
@@ -344,13 +352,7 @@ async fn test_key_recovery_over_a_losing_siblings_backup() {
             distrust_from: Some(picked)
         }
     )));
-    let mut signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
+    let mut signer = restore_shown(&world, store, &shown).await.unwrap();
     // The recovery's version, on the racer's, then the removal.
     assert!(
         world
@@ -410,12 +412,7 @@ async fn test_key_recovery_with_the_backup_missing_corrupt_or_rolled_back() {
         drop(first);
         let refusal = match backup {
             "missing" => {
-                world
-                    .homeserver
-                    .files
-                    .lock()
-                    .unwrap()
-                    .remove(SIGNER_BACKUP_PATH);
+                drop(take_backup(&world));
                 Refusal::NoBackup
             }
             "corrupt" => {
@@ -448,13 +445,7 @@ async fn test_key_recovery_with_the_backup_missing_corrupt_or_rolled_back() {
             ],
             "{backup}"
         );
-        let mut signer = Signer::restore_new(
-            world.env(store),
-            world.keyring(),
-            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-        )
-        .await
-        .unwrap();
+        let mut signer = restore_shown(&world, store, &shown).await.unwrap();
         // The recovery's version, the copy's content, then the one that removes the app whose
         // certificate wasn't found, revoked at the Dispatch first.
         let sent = world.sent_docs();
@@ -493,12 +484,7 @@ async fn test_key_recovery_over_unusable_records_with_no_backup() {
     let spent = world.backup().identity_doc().version();
     drop(first);
     damage_flow(&world, &memory);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let shown = survey(&world, &memory).await.unwrap();
     let mut signer = Signer::restore_over_unusable(
         world.env(memory),
@@ -524,12 +510,7 @@ async fn test_key_recovery_over_damaged_account_binding_without_a_backup() {
     edit_state(&world, &store, |state| {
         state["newest"]["account"] = serde_json::Value::Null;
     });
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     assert_eq!(
         Signer::restore_over_unusable(
             world.env(store.clone()),
@@ -628,13 +609,7 @@ async fn test_key_recovery_leaves_a_matching_backup_to_the_restore() {
     let shown = survey(&world, &store).await.unwrap();
     assert_eq!(shown.backup, BackupFound::Matches);
     let requests = world.transport.requests().len();
-    let signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
+    let signer = restore_shown(&world, store, &shown).await.unwrap();
     world.assert_request_attempts(requests, "POST", "/enroll", 0);
     let doc = signer.identity_doc().unwrap().unwrap();
     assert_eq!(doc.version(), before.version() + 1);
@@ -789,12 +764,7 @@ async fn test_key_recovery_lost_race_ends_not_named_and_runs_again() {
     let world = World::new();
     let (first, _) = world.enrolled().await;
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let late_store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &late_store).await.unwrap();
     world.dispatch.fail_next(DispatchFault::Unreachable {
@@ -831,12 +801,7 @@ async fn test_key_recovery_twice_in_a_row_after_a_lost_device() {
     let world = World::new();
     let (first, _) = world.enrolled().await;
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     *world.homeserver.failing_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     let lost = recovered(&world, &[]).await.unwrap();
     assert!(lost.alerts().contains(&Alert::BackupNotWritten));
@@ -856,25 +821,16 @@ async fn test_key_recovery_crash_after_its_commit_resends_the_same_bytes() {
     let world = World::new();
     let (first, _) = world.enrolled().await;
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
     let requests = world.transport.requests().len();
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/identity".into(),
     });
-    Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    restore_shown(&world, store.clone(), &shown)
+        .await
+        .unwrap_err();
     let mut signer = Signer::open(world.env(store), world.keyring())
         .await
         .unwrap();
@@ -898,12 +854,7 @@ async fn test_key_recovery_crash_before_its_version_goes_on() {
         let world = World::new();
         let (first, _) = world.enrolled().await;
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         let store = Arc::new(MemoryStore::new());
         let shown = survey(&world, &store).await.unwrap();
         let confirmation = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
@@ -967,25 +918,16 @@ async fn test_key_recovery_refused_before_signing_leaves_nothing() {
     let (mut first, _) = world.enrolled().await;
     let (app, _) = joined(&world, &mut first, 3).await;
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/enroll".into(),
         after: 0,
     });
-    Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    restore_shown(&world, store.clone(), &shown)
+        .await
+        .unwrap_err();
     let mut signer = Signer::open(world.env(store.clone()), world.keyring())
         .await
         .unwrap();
@@ -1058,24 +1000,13 @@ async fn test_key_recovery_needs_the_confirmed_survey() {
     let (mut first, _) = world.enrolled().await;
     let (app, _) = joined(&world, &mut first, 3).await;
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
     withhold_certificate(&world, app.keys.app_id_bytes());
     let requests = world.transport.requests().len();
     assert_eq!(
-        Signer::restore_new(
-            world.env(store),
-            world.keyring(),
-            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-        )
-        .await
-        .unwrap_err(),
+        restore_shown(&world, store, &shown).await.unwrap_err(),
         refused(KeyRecoveryStop::SurveyChanged)
     );
     world.assert_request_attempts(requests, "POST", "/enroll", 0);
@@ -1088,12 +1019,7 @@ async fn test_key_recovery_removes_an_app_the_user_dropped() {
     let (dropped, _) = joined(&world, &mut first, 3).await;
     let (kept, _) = joined(&world, &mut first, 5).await;
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     // An ID the copy doesn't list is no app to drop: it isn't kept as revoked.
     let mut signer = recovered(&world, &[dropped.keys.app_id_bytes(), [9; 16]])
         .await
@@ -1118,12 +1044,7 @@ async fn test_key_recovery_takes_no_certificate_the_copy_doesnt_name() {
         &app_record_path(&lost.keys.app_id_bytes()),
         serde_json::to_vec(record.signed()).unwrap(),
     );
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
     assert!(
@@ -1142,12 +1063,7 @@ async fn test_key_recovery_rule_1_needs_a_serving_account() {
         let world = World::new();
         let (first, _) = world.enrolled().await;
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         match case {
             "erased" => {
                 let created = world.dispatch.created();
@@ -1209,12 +1125,7 @@ async fn test_key_recovery_service_unavailable_is_asked_again_not_lost() {
         let world = World::new();
         let (first, _) = world.enrolled().await;
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         let fault = || DispatchFault::Error {
             path: path.into(),
             code: ErrorCode::Unavailable,
@@ -1250,12 +1161,7 @@ async fn test_key_recovery_unknown_code_is_read_by_its_status() {
         let world = World::new();
         let (first, _) = world.enrolled().await;
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         let store = Arc::new(MemoryStore::new());
         world.dispatch.fail_next(DispatchFault::UnknownCode {
             path: "/apps".into(),
@@ -1284,12 +1190,7 @@ async fn test_key_recovery_rule_2_needs_the_copy_at_that_origin_and_key() {
         let (first, _) = world.enrolled().await;
         let doc = first.identity_doc().unwrap().unwrap();
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         let mut body = doc.body().clone();
         body.version += 1;
         let value = match case {
@@ -1540,12 +1441,7 @@ async fn test_key_recovery_rule_6_takes_revoked_ids_but_not_pending_apps() {
     let world = World::new();
     let (first, _) = world.enrolled().await;
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let at = pubky_dispatch_core::time::rfc3339(START_MS);
     let hash = pubky_dispatch_core::enc::b64(&[1; 32]);
     world.dispatch.fail_next(DispatchFault::Replace {
@@ -1571,10 +1467,20 @@ async fn test_key_recovery_rule_6_takes_revoked_ids_but_not_pending_apps() {
     assert_eq!(shown.revoked, [[1; 16], [2; 16], [3; 16]]);
 }
 
-/// The signer backup is gone from the Homeserver.
+#[track_caller]
+fn take_backup(world: &World) -> Option<Vec<u8>> {
+    world
+        .homeserver
+        .files
+        .lock()
+        .unwrap()
+        .remove(SIGNER_BACKUP_PATH)
+}
+
+/// Require an existing backup and remove it from the Homeserver.
+#[track_caller]
 fn lose_backup(world: &World) {
-    let mut files = world.homeserver.files.lock().unwrap();
-    files.remove(SIGNER_BACKUP_PATH).unwrap();
+    take_backup(world).unwrap();
 }
 
 #[tokio::test]
@@ -1596,13 +1502,7 @@ async fn test_key_recovery_keeps_an_app_whose_certificate_only_the_service_holds
             (id, AppFate::Stays)
         ]
     );
-    let mut signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
+    let mut signer = restore_shown(&world, store, &shown).await.unwrap();
     let newest = signer.identity_doc().unwrap().unwrap();
     // One version, naming this install: nothing was removed, so nothing rotated.
     assert_eq!(newest.version(), before.version() + 1);
@@ -1663,13 +1563,7 @@ async fn test_key_recovery_takes_the_listed_certificate_during_a_renewal() {
     assert_eq!(shown.apps, [(id, AppFate::Stays)]);
     // The earlier one is in no source, so its `renewed` entry goes.
     assert_eq!(shown.renewals_dropped, [id]);
-    let mut signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
+    let mut signer = restore_shown(&world, store, &shown).await.unwrap();
     let newest = signer.identity_doc().unwrap().unwrap();
     assert_eq!(newest.listed_cert(&id), Some(listed));
     assert!(world.backup().certs().iter().any(|c| c.hash() == listed));
@@ -1725,19 +1619,30 @@ async fn test_key_recovery_takes_no_certificate_the_service_plants() {
             ],
             "{shows}"
         );
-        let mut signer = Signer::restore_new(
-            world.env(store),
-            world.keyring(),
-            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-        )
-        .await
-        .unwrap();
+        let mut signer = restore_shown(&world, store, &shown).await.unwrap();
         let newest = signer.identity_doc().unwrap().unwrap();
         assert_eq!(newest.version(), before.version() + 2, "{shows}");
         assert!(newest.listed_cert(&id).is_none(), "{shows}");
         assert!(newest.lists_removed(&id), "{shows}");
         signs_on(&world, &mut signer).await;
     }
+}
+
+/// Stop the recovery with its revocation still pending in the new store.
+async fn interrupted_revocation(world: &World) -> Arc<MemoryStore> {
+    // Both sends of the revocation the recovery makes.
+    for _ in 0..2 {
+        world.dispatch.fail_next(DispatchFault::Unreachable {
+            path: "/revoke".into(),
+            after: 0,
+        });
+    }
+    let store = Arc::new(MemoryStore::new());
+    let shown = survey(world, &store).await.unwrap();
+    restore_shown(world, store.clone(), &shown)
+        .await
+        .unwrap_err();
+    store
 }
 
 #[tokio::test]
@@ -1747,28 +1652,8 @@ async fn test_key_recovery_owed_backup_waits_for_the_certificates() {
     // its own.
     let world = World::new();
     let (_kept, lost, _) = two_apps(&world).await;
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
-    // Both sends of the revocation the recovery makes.
-    for _ in 0..2 {
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/revoke".into(),
-            after: 0,
-        });
-    }
-    let store = Arc::new(MemoryStore::new());
-    let shown = survey(&world, &store).await.unwrap();
-    Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    drop(take_backup(&world));
+    let store = interrupted_revocation(&world).await;
     assert!(world.homeserver.file(SIGNER_BACKUP_PATH).is_none());
     let mut signer = Signer::open(world.env(store), world.keyring())
         .await
@@ -1797,13 +1682,7 @@ async fn test_key_recovery_only_past_a_refused_backup() {
         current: serde_json::Value::Null,
     });
     let requests = world.transport.requests().len();
-    let error = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    let error = restore_shown(&world, store, &shown).await.unwrap_err();
     assert!(matches!(error, SignerError::Dispatch(_)), "{error:?}");
     world.assert_request_attempts(requests, "POST", "/enroll", 0);
 }
@@ -1856,25 +1735,16 @@ async fn test_key_recovery_refused_after_its_commit_leaves_nothing() {
         let world = World::new();
         let (first, _) = world.enrolled().await;
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         let store = Arc::new(MemoryStore::new());
         let shown = survey(&world, &store).await.unwrap();
         world.dispatch.fail_next(DispatchFault::Unreachable {
             path: "/enroll".into(),
             after: 0,
         });
-        Signer::restore_new(
-            world.env(store.clone()),
-            world.keyring(),
-            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-        )
-        .await
-        .unwrap_err();
+        restore_shown(&world, store.clone(), &shown)
+            .await
+            .unwrap_err();
         let mut signer = Signer::open(world.env(store.clone()), world.keyring())
             .await
             .unwrap();
@@ -1963,12 +1833,7 @@ async fn test_key_recovery_at_a_rotated_enrollment_key_keeps_an_unfinished_surve
     let (first, _) = world.enrolled().await;
     let service_key = first.identity_doc().unwrap().unwrap().inbox().service_key;
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
@@ -2026,12 +1891,7 @@ async fn test_key_recovery_answers_a_held_alarm_while_its_service_is_unreadable(
     // recovery kept, and the discovery's next success ends it.
     let world = World::new();
     let (mut signer, store) = world.enrolled().await;
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let shown = signer.survey_key_recovery().await.unwrap();
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/enroll".into(),
@@ -2074,12 +1934,7 @@ async fn test_key_recovery_saved_enrollment_cannot_move_to_a_recreated_account()
 
     let world = World::new();
     let (mut old, _) = world.enrolled().await;
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let memory = Arc::new(MemoryStore::new());
     let shown = survey(&world, &memory).await.unwrap();
     // The original existing enrollment succeeded; the answer is durable before the
@@ -2102,12 +1957,7 @@ async fn test_key_recovery_saved_enrollment_cannot_move_to_a_recreated_account()
     world.clock.advance_ms(2000);
     let (mut current, _) = world.enrolled().await;
     assert!(world.dispatch.created() > created);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let current_survey = survey(&world, &memory).await.unwrap();
     assert_ne!(current_survey, shown);
     let before = current.identity_doc().unwrap().unwrap();
@@ -2190,12 +2040,7 @@ async fn test_key_recovery_takes_revoked_ids_from_each_source() {
         match case {
             "copy" => {
                 first.revoke(id, None, confirmed()).await.unwrap();
-                world
-                    .homeserver
-                    .files
-                    .lock()
-                    .unwrap()
-                    .remove(SIGNER_BACKUP_PATH);
+                drop(take_backup(&world));
             }
             "backup" => {
                 revoked_and_purged(&mut first, &app).await;
@@ -2203,12 +2048,7 @@ async fn test_key_recovery_takes_revoked_ids_from_each_source() {
             }
             _ => {
                 revoked_and_purged(&mut first, &app).await;
-                world
-                    .homeserver
-                    .files
-                    .lock()
-                    .unwrap()
-                    .remove(SIGNER_BACKUP_PATH);
+                drop(take_backup(&world));
             }
         }
         drop(first);
@@ -2291,23 +2131,12 @@ async fn test_key_recovery_drops_a_renewal_whose_earlier_certificate_is_gone() {
     let current = world.dispatch.app(&id).renewed.unwrap();
     publish_record(&world, &app, &current);
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
     assert_eq!(shown.apps, [(id, AppFate::Stays)]);
     assert_eq!(shown.renewals_dropped, [id]);
-    let mut signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
+    let mut signer = restore_shown(&world, store, &shown).await.unwrap();
     let newest = signer.identity_doc().unwrap().unwrap();
     assert!(newest.body().renewed.is_empty());
     assert!(newest.listed_cert(&id).is_some());
@@ -2322,12 +2151,7 @@ async fn test_key_recovery_waits_for_a_removal_time_before_removing() {
     // time for it: nothing is signed that would list it with no backup possible.
     let world = World::new();
     let (_kept, lost, _) = two_apps(&world).await;
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     // Both sends of the revocation the recovery makes.
     for _ in 0..2 {
         world.dispatch.fail_next(DispatchFault::LoseAnswer {
@@ -2336,13 +2160,9 @@ async fn test_key_recovery_waits_for_a_removal_time_before_removing() {
     }
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
-    let error = Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    let error = restore_shown(&world, store.clone(), &shown)
+        .await
+        .unwrap_err();
     assert!(matches!(error, SignerError::Dispatch(_)), "{error:?}");
     world.dispatch.forget_removal_time(lost.keys.app_id_bytes());
     let mut signer = Signer::open(world.env(store), world.keyring())
@@ -2396,28 +2216,8 @@ async fn test_key_recovery_run_returns_the_dispatch_error_of_its_revocation() {
         let world = World::new();
         let (_kept, lost, _) = two_apps(&world).await;
         let id = lost.keys.app_id_bytes();
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
-        // Both sends of the revocation the recovery makes.
-        for _ in 0..2 {
-            world.dispatch.fail_next(DispatchFault::Unreachable {
-                path: "/revoke".into(),
-                after: 0,
-            });
-        }
-        let store = Arc::new(MemoryStore::new());
-        let shown = survey(&world, &store).await.unwrap();
-        Signer::restore_new(
-            world.env(store.clone()),
-            world.keyring(),
-            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-        )
-        .await
-        .unwrap_err();
+        drop(take_backup(&world));
+        let store = interrupted_revocation(&world).await;
         let mut signer = Signer::open(world.env(store), world.keyring())
             .await
             .unwrap();
@@ -2449,12 +2249,7 @@ async fn test_key_recovery_removal_waits_for_a_revocation_the_dispatch_refuses_a
     let world = World::new();
     let (_kept, lost, _) = two_apps(&world).await;
     let id = lost.keys.app_id_bytes();
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     // The recovery's version goes through; the removal after it doesn't.
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/identity".into(),
@@ -2462,13 +2257,9 @@ async fn test_key_recovery_removal_waits_for_a_revocation_the_dispatch_refuses_a
     });
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
-    Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    restore_shown(&world, store.clone(), &shown)
+        .await
+        .unwrap_err();
     assert!(world.dispatch.app(&id).departed);
     let mut signer = Signer::open(world.env(store), world.keyring())
         .await
@@ -2532,12 +2323,7 @@ async fn test_key_recovery_removes_past_an_epoch_a_given_up_rotation_sent() {
         .unwrap_err();
     drop(first);
     assert_eq!(world.dispatch.identity_doc().unwrap().hash(), before.hash());
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     withhold_certificate(&world, lost.keys.app_id_bytes());
     let mut signer = recovered(&world, &[]).await.unwrap();
     let newest = signer.identity_doc().unwrap().unwrap();
@@ -2605,12 +2391,7 @@ async fn test_key_recovery_over_unusable_records_keeps_their_floors_and_marks() 
         first.set_record_max_age(Some(60)).await.unwrap();
         let newer = first.identity_doc().unwrap().unwrap();
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         let expected = match case {
             "epoch" => {
                 edit_state(&world, &memory, |state| {
@@ -2679,12 +2460,7 @@ async fn test_key_recovery_over_unusable_records_keeps_the_signed_distrust_time(
     let served = signer.set_record_max_age(Some(60)).await.unwrap();
     assert!(served.listed_cert(&id).is_some());
     drop(signer);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
 
     let shown = survey(&world, &store).await.unwrap();
     assert_eq!(
@@ -2796,25 +2572,16 @@ async fn test_key_recovery_flow_holds_only_an_existing_enrollment() {
         let (first, _) = world.enrolled().await;
         let doc = first.identity_doc().unwrap().unwrap();
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         let store = Arc::new(MemoryStore::new());
         let shown = survey(&world, &store).await.unwrap();
         world.dispatch.fail_next(DispatchFault::Unreachable {
             path: "/enroll".into(),
             after: 0,
         });
-        Signer::restore_new(
-            world.env(store.clone()),
-            world.keyring(),
-            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-        )
-        .await
-        .unwrap_err();
+        restore_shown(&world, store.clone(), &shown)
+            .await
+            .unwrap_err();
         let ns = signer_namespace(&world.key.public());
         let bytes = store.get(&ns, b"flow").unwrap().unwrap();
         let mut flow: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -2897,12 +2664,7 @@ async fn test_key_recovery_survey_binds_the_revoked_set_the_backup_and_the_copy(
                 }
             }
             "backup" => {
-                world
-                    .homeserver
-                    .files
-                    .lock()
-                    .unwrap()
-                    .remove(SIGNER_BACKUP_PATH);
+                drop(take_backup(&world));
             }
             _ => {
                 let other =
@@ -2914,13 +2676,7 @@ async fn test_key_recovery_survey_binds_the_revoked_set_the_backup_and_the_copy(
             }
         }
         assert_eq!(
-            Signer::restore_new(
-                world.env(store),
-                world.keyring(),
-                KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-            )
-            .await
-            .unwrap_err(),
+            restore_shown(&world, store, &shown).await.unwrap_err(),
             refused(KeyRecoveryStop::SurveyChanged),
             "{case}"
         );
@@ -2936,12 +2692,7 @@ async fn test_key_recovery_leaves_a_departure_to_the_routine_removal() {
     let (app, _) = joined(&world, &mut first, 3).await;
     drop(first);
     world.dispatch.leave(app.keys.app_id_bytes()).unwrap();
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
     assert_eq!(
@@ -2954,13 +2705,7 @@ async fn test_key_recovery_leaves_a_departure_to_the_routine_removal() {
         )]
     );
     assert!(!shown.revoked.contains(&app.keys.app_id_bytes()));
-    let signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
+    let signer = restore_shown(&world, store, &shown).await.unwrap();
     let newest = signer.identity_doc().unwrap().unwrap();
     assert!(newest.listed_cert(&app.keys.app_id_bytes()).is_none());
     assert!(signer.alerts().contains(&Alert::RemovedAtDispatch {
@@ -2985,35 +2730,9 @@ async fn test_key_recovery_survey_shows_a_backup_one_version_ahead_as_matching()
     assert_eq!(shown.backup, BackupFound::Matches);
 }
 
-#[tokio::test]
-async fn test_key_recovery_then_a_provider_loss_before_the_removal() {
-    // The recovery's version lists an app whose certificate wasn't found, and the service is
-    // lost before the version removing it: the provider loss goes on at another service, its
-    // backup written once its version has won, and the app is removed there.
-    const NEW_ORIGIN: &str = "https://recovery.example";
-    let world = World::new();
-    let (kept, lost, _) = two_apps(&world).await;
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
-    for _ in 0..2 {
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/revoke".into(),
-            after: 0,
-        });
-    }
-    let store = Arc::new(MemoryStore::new());
-    let shown = survey(&world, &store).await.unwrap();
-    Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+const NEW_ORIGIN: &str = "https://recovery.example";
+
+fn replacement_service(world: &World) -> (Arc<ScriptedDispatch>, Arc<Router>) {
     let service = ScriptedDispatch::unenrolled_at(
         &world.key,
         [0x5e; 32],
@@ -3022,6 +2741,19 @@ async fn test_key_recovery_then_a_provider_loss_before_the_removal() {
     );
     let router = Arc::new(Router::new());
     router.add_dispatch(NEW_ORIGIN, &service);
+    (service, router)
+}
+
+#[tokio::test]
+async fn test_key_recovery_then_a_provider_loss_before_the_removal() {
+    // The recovery's version lists an app whose certificate wasn't found, and the service is
+    // lost before the version removing it: the provider loss goes on at another service, its
+    // backup written once its version has won, and the app is removed there.
+    let world = World::new();
+    let (kept, lost, _) = two_apps(&world).await;
+    drop(take_backup(&world));
+    let store = interrupted_revocation(&world).await;
+    let (_service, router) = replacement_service(&world);
     let mut env = world.env(store);
     env.transport = router.clone();
     let mut signer = Signer::open(env, world.keyring()).await.unwrap();
@@ -3043,38 +2775,11 @@ async fn test_key_recovery_provider_loss_backup_waits_for_the_removal() {
     // As above, and the revocation at the new service fails too: the provider loss's version
     // is delivered, and its backup stays owed, shown, until the version removing the app
     // writes it.
-    const NEW_ORIGIN: &str = "https://recovery.example";
     let world = World::new();
     let (kept, lost, _) = two_apps(&world).await;
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
-    for _ in 0..2 {
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/revoke".into(),
-            after: 0,
-        });
-    }
-    let store = Arc::new(MemoryStore::new());
-    let shown = survey(&world, &store).await.unwrap();
-    Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
-    let service = ScriptedDispatch::unenrolled_at(
-        &world.key,
-        [0x5e; 32],
-        Arc::clone(&world.clock),
-        NEW_ORIGIN,
-    );
-    let router = Arc::new(Router::new());
-    router.add_dispatch(NEW_ORIGIN, &service);
+    drop(take_backup(&world));
+    let store = interrupted_revocation(&world).await;
+    let (service, router) = replacement_service(&world);
     let mut env = world.env(store);
     env.transport = router.clone();
     let mut signer = Signer::open(env, world.keyring()).await.unwrap();
@@ -3144,19 +2849,8 @@ async fn test_key_recovery_counts_retained_revocations_before_taking_new_ids() {
     let shown = survey(&world, &store).await.unwrap();
     assert_eq!(shown.revoked.len(), retained.len());
     assert_eq!(shown.revoked, retained);
-    let mut signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    let mut signer = restore_shown(&world, store, &shown).await.unwrap();
+    drop(take_backup(&world));
     let again = signer.survey_key_recovery().await.unwrap();
     assert_eq!(again.revoked, retained);
     signer
@@ -3178,12 +2872,7 @@ async fn test_key_recovery_leaves_room_for_the_identitys_own_versions() {
     let world = World::new();
     let (first, _) = world.enrolled().await;
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let at = pubky_dispatch_core::time::rfc3339(START_MS);
     let many: Vec<serde_json::Value> = (0..10_000u32)
         .map(|i| {
@@ -3238,12 +2927,7 @@ async fn test_key_recovery_over_unusable_records_keeps_their_revocations() {
         .unwrap_err();
     drop(first);
     damage_flow(&world, &memory);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let shown = survey(&world, &memory).await.unwrap();
     assert_eq!(
         shown.apps,
@@ -3298,12 +2982,7 @@ async fn test_key_recovery_reads_the_copy_as_signed() {
         let (first, _) = world.enrolled().await;
         let doc = first.identity_doc().unwrap().unwrap();
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         let mut body = doc.body().clone();
         body.version += 1;
         let plain = IdentityDoc::sign(&world.key, body).unwrap();
@@ -3353,12 +3032,7 @@ async fn test_key_recovery_takes_a_copy_in_another_writers_encoding() {
         let (first, _) = world.enrolled().await;
         let doc = first.identity_doc().unwrap().unwrap();
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         let mut body = doc.body().clone();
         body.version += 1;
         let plain = IdentityDoc::sign(&world.key, body).unwrap();
@@ -3727,21 +3401,11 @@ async fn test_key_recovery_waits_out_its_own_service_failing_for_now() {
         path: "/apps".into(),
         after: 0,
     });
-    let error = Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    let error = restore_shown(&world, store.clone(), &shown)
+        .await
+        .unwrap_err();
     assert!(matches!(error, SignerError::Dispatch(_)), "{error:?}");
-    let mut signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
+    let mut signer = restore_shown(&world, store, &shown).await.unwrap();
     signs_on(&world, &mut signer).await;
 }
 
@@ -3803,12 +3467,7 @@ async fn test_key_recovery_at_a_service_the_user_gives() {
         let (app, _) = joined(&world, &mut first, 5).await;
         let doc = first.identity_doc().unwrap().unwrap();
         drop(first);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         let router = Arc::new(Router::new());
         router.add_dispatch(
             pubky_dispatch_client::testing::DISPATCH_ORIGIN,
@@ -3879,12 +3538,7 @@ async fn test_key_recovery_at_a_given_service_keeps_the_rules() {
     let doc = first.identity_doc().unwrap().unwrap();
     first.set_record_max_age(Some(60)).await.unwrap();
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let mut body = doc.body().clone();
     body.version += 5;
     let ahead = IdentityDoc::sign(&world.key, body).unwrap();
@@ -3925,12 +3579,7 @@ fn copy_edited(world: &World, edit: impl FnOnce(&mut serde_json::Value)) -> Iden
     world
         .homeserver
         .set(IDENTITY_PATH, serde_json::to_vec(edited.signed()).unwrap());
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(world));
     edited
 }
 
@@ -4038,31 +3687,17 @@ async fn test_key_recovery_never_delivers_into_a_replaced_account() {
     let world = World::new();
     let (first, _) = world.enrolled().await;
     drop(first);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/enroll".into(),
     });
-    Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    restore_shown(&world, store.clone(), &shown)
+        .await
+        .unwrap_err();
     world.create_after_erasure().await;
-    let result = Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await;
+    let result = restore_shown(&world, store.clone(), &shown).await;
     assert!(result.is_err());
     assert!(world.dispatch.identity_doc().is_none());
     assert!(survey(&world, &Arc::new(MemoryStore::new())).await.is_err());
@@ -4089,13 +3724,7 @@ async fn pending_with_x(
     let (mut first, memory) = world.enrolled().await;
     let (x, _) = joined(world, &mut first, 3).await;
     let before = first.identity_doc().unwrap().unwrap();
-    let backup = world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH)
-        .unwrap();
+    let backup = take_backup(world).unwrap();
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/enroll".into(),
     });
@@ -4104,13 +3733,9 @@ async fn pending_with_x(
             drop(first);
             let store = Arc::new(MemoryStore::new());
             let shown = survey(world, &store).await.unwrap();
-            Signer::restore_new(
-                world.env(store.clone()),
-                world.keyring(),
-                KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-            )
-            .await
-            .unwrap_err();
+            restore_shown(world, store.clone(), &shown)
+                .await
+                .unwrap_err();
             (store, None)
         }
         Pending::InPlace => {
@@ -4629,13 +4254,7 @@ async fn test_key_recovery_pending_answered_by_its_own_service_can_still_be_stop
     drop(signer);
     let shown = survey(&world, &store).await.unwrap();
     assert_eq!(shown.backup, BackupFound::Matches);
-    let mut signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
+    let mut signer = restore_shown(&world, store, &shown).await.unwrap();
     restored_from_the_backup(&world, &mut signer, x, &before).await;
 }
 
@@ -4783,12 +4402,7 @@ async fn moved_twice(world: &World) -> MovedTwice {
     );
     signer.set_record_max_age(Some(60)).await.unwrap();
     drop(signer);
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(world));
     current.fail_next(DispatchFault::LoseAnswer {
         path: "/enroll".into(),
     });
@@ -5281,12 +4895,7 @@ async fn test_key_recovery_pending_goes_on_past_a_backup_its_former_service_stil
         let at_b = signer.identity_doc().unwrap().unwrap();
         assert!(at_b.listed_cert(&x).is_none());
         drop(signer);
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH);
+        drop(take_backup(&world));
         b.fail_next(DispatchFault::LoseAnswer {
             path: "/enroll".into(),
         });
@@ -5414,13 +5023,7 @@ async fn test_key_recovery_pending_goes_on_to_the_account_the_user_confirmed() {
         let (x, _) = joined(&world, &mut first, 3).await;
         let x = x.keys.app_id_bytes();
         drop(first);
-        let backup = world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH)
-            .unwrap();
+        let backup = take_backup(&world).unwrap();
         let b = ScriptedDispatch::unenrolled_at(
             &world.key,
             [0x6e; 32],
@@ -5438,13 +5041,9 @@ async fn test_key_recovery_pending_goes_on_to_the_account_the_user_confirmed() {
             path: "/enroll".into(),
         });
         let shown = survey(&world, &store).await.unwrap();
-        Signer::restore_new(
-            world.env(store.clone()),
-            world.keyring(),
-            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-        )
-        .await
-        .unwrap_err();
+        restore_shown(&world, store.clone(), &shown)
+            .await
+            .unwrap_err();
         let mut other = Signer::open(routed(&world, &enrolled, &router), world.keyring())
             .await
             .unwrap();
@@ -5548,13 +5147,7 @@ async fn test_key_recovery_pending_in_place_keeps_an_app_it_revoked() {
     // place: the version removing it again keeps the time picked.
     let world = World::new();
     let (mut signer, revoked, _) = revoked_then_listed_again(&world).await;
-    let backup = world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH)
-        .unwrap();
+    let backup = take_backup(&world).unwrap();
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/enroll".into(),
     });
@@ -5584,25 +5177,15 @@ async fn revoked_then_listed_again_on_a_new_store(world: &World) -> (Arc<MemoryS
         IDENTITY_PATH,
         serde_json::to_vec(revoking.signed()).unwrap(),
     );
-    let backup = world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH)
-        .unwrap();
+    let backup = take_backup(world).unwrap();
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/enroll".into(),
     });
     let store = Arc::new(MemoryStore::new());
     let shown = survey(world, &store).await.unwrap();
-    Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    restore_shown(world, store.clone(), &shown)
+        .await
+        .unwrap_err();
     world.homeserver.set(SIGNER_BACKUP_PATH, backup);
     (store, revoked)
 }
@@ -5615,13 +5198,7 @@ async fn test_key_recovery_pending_on_a_new_store_keeps_an_app_published_as_remo
     let world = World::new();
     let (store, revoked) = revoked_then_listed_again_on_a_new_store(&world).await;
     let shown = survey(&world, &store).await.unwrap();
-    let signer = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap();
+    let signer = restore_shown(&world, store, &shown).await.unwrap();
     still_revoked(&signer, revoked);
 }
 
@@ -5634,13 +5211,7 @@ async fn test_key_recovery_pending_reads_the_backup_once() {
     let world = World::new();
     let (store, _, x, before) = pending_with_x(&world, Pending::NewStore, false).await;
     let confirmation = dropping_x(&world, &store, None, x, true).await;
-    let backup = world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH)
-        .unwrap();
+    let backup = take_backup(&world).unwrap();
     let homeserver = Arc::clone(&world.homeserver);
     *world.homeserver.after_get.lock().unwrap() = Some((
         SIGNER_BACKUP_PATH.to_owned(),
@@ -5836,13 +5407,9 @@ async fn test_key_recovery_pending_keeps_an_earlier_distrust_time() {
             assert!(signer.pending_key_recovery().is_some());
         } else {
             let shown = survey(&world, &store).await.unwrap();
-            Signer::restore_new(
-                world.env(store.clone()),
-                world.keyring(),
-                KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-            )
-            .await
-            .unwrap_err();
+            restore_shown(&world, store.clone(), &shown)
+                .await
+                .unwrap_err();
         }
         world.homeserver.set(
             SIGNER_BACKUP_PATH,
@@ -5860,13 +5427,7 @@ async fn test_key_recovery_pending_keeps_an_earlier_distrust_time() {
             drop(signer);
             let shown = survey(&world, &store).await.unwrap();
             assert_eq!(shown.backup, BackupFound::Matches, "in place: {in_place}");
-            Signer::restore_new(
-                world.env(store),
-                world.keyring(),
-                KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-            )
-            .await
-            .unwrap()
+            restore_shown(&world, store, &shown).await.unwrap()
         };
         assert_eq!(signer.pending_key_recovery(), None, "in place: {in_place}");
         let doc = signer.identity_doc().unwrap().unwrap();
@@ -5889,13 +5450,7 @@ async fn test_key_recovery_pending_in_place_takes_a_backup_over_an_unfinished_re
     let (x, _) = joined(&world, &mut signer, 3).await;
     let (y, _) = joined(&world, &mut signer, 4).await;
     let (x, y) = (x.keys.app_id_bytes(), y.keys.app_id_bytes());
-    let backup = world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH)
-        .unwrap();
+    let backup = take_backup(&world).unwrap();
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/revoke".into(),
         after: 0,
@@ -5954,24 +5509,15 @@ async fn test_key_recovery_pending_refuses_a_backup_changed_since_the_survey() {
             pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
         serde_json::to_vec(&backup).unwrap()
     };
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/enroll".into(),
     });
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
-    Signer::restore_new(
-        world.env(store.clone()),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    restore_shown(&world, store.clone(), &shown)
+        .await
+        .unwrap_err();
     world.homeserver.set(SIGNER_BACKUP_PATH, holding(&[x]));
     let shown = survey(&world, &store).await.unwrap();
     assert_eq!(shown.backup, BackupFound::Matches);
@@ -5982,13 +5528,7 @@ async fn test_key_recovery_pending_refuses_a_backup_changed_since_the_survey() {
             .any(|(app, fate)| *app == x && matches!(fate, AppFate::RevocationPending { .. }))
     );
     world.homeserver.set(SIGNER_BACKUP_PATH, holding(&[]));
-    let error = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .unwrap_err();
+    let error = restore_shown(&world, store, &shown).await.unwrap_err();
     assert_eq!(error, refused(KeyRecoveryStop::SurveyChanged));
     assert_eq!(world.dispatch.identity_doc().unwrap().hash(), doc.hash());
 }
@@ -6434,13 +5974,7 @@ async fn test_key_recovery_pending_before_the_first_version_ends_once_refused() 
         let (x, _) = joined(&world, &mut serving, 3).await;
         let x = x.keys.app_id_bytes();
         drop(serving);
-        let backup = world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH)
-            .unwrap();
+        let backup = take_backup(&world).unwrap();
         let shown = first
             .survey_first_enrollment_restore(DISPATCH_ORIGIN)
             .await
@@ -6475,13 +6009,7 @@ async fn test_key_recovery_pending_before_the_first_version_ends_once_refused() 
                 });
             }
             _ => {
-                let backup = world
-                    .homeserver
-                    .files
-                    .lock()
-                    .unwrap()
-                    .remove(SIGNER_BACKUP_PATH)
-                    .unwrap();
+                let backup = take_backup(&world).unwrap();
                 let homeserver = Arc::clone(&world.homeserver);
                 *world.homeserver.after_get.lock().unwrap() = Some((
                     SIGNER_BACKUP_PATH.to_owned(),
@@ -6542,13 +6070,7 @@ async fn test_key_recovery_pending_keeps_no_refused_confirmation_over_a_stopped_
                 current: serde_json::Value::Null,
             });
         } else {
-            let backup = world
-                .homeserver
-                .files
-                .lock()
-                .unwrap()
-                .remove(SIGNER_BACKUP_PATH)
-                .unwrap();
+            let backup = take_backup(&world).unwrap();
             let homeserver = Arc::clone(&world.homeserver);
             *world.homeserver.after_get.lock().unwrap() = Some((
                 SIGNER_BACKUP_PATH.to_owned(),
@@ -6641,13 +6163,7 @@ async fn test_key_recovery_pending_takes_no_removal_on_the_services_word_alone()
         }
         let shown = survey(&world, &store).await.unwrap();
         assert_eq!(shown.backup, BackupFound::Matches);
-        let restored = Signer::restore_new(
-            world.env(store),
-            world.keyring(),
-            KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-        )
-        .await
-        .unwrap();
+        let restored = restore_shown(&world, store, &shown).await.unwrap();
         let doc = restored.identity_doc().unwrap().unwrap();
         assert!(doc.listed_cert(&x).is_some());
         if signed_removal {
@@ -6737,13 +6253,7 @@ async fn test_key_recovery_pending_unsent_reads_its_survey_after_the_enrollment(
     let (mut first, _) = world.enrolled().await;
     joined(&world, &mut first, 3).await;
     drop(first);
-    let backup = world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH)
-        .unwrap();
+    let backup = take_backup(&world).unwrap();
     let store = Arc::new(MemoryStore::new());
     let shown = survey(&world, &store).await.unwrap();
     assert_eq!(shown.backup, BackupFound::Missing);
@@ -6768,14 +6278,7 @@ async fn test_key_recovery_pending_unsent_reads_its_survey_after_the_enrollment(
         1,
         Box::new(move || homeserver.set(SIGNER_BACKUP_PATH, backup)),
     ));
-    let error = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .err()
-    .unwrap();
+    let error = restore_shown(&world, store, &shown).await.err().unwrap();
     assert_eq!(error, refused(KeyRecoveryStop::SurveyChanged));
 }
 
@@ -6890,13 +6393,7 @@ async fn test_key_recovery_in_place_refused_for_good_owes_nothing_more() {
         let (mut signer, _) = world.enrolled().await;
         joined(&world, &mut signer, 3).await;
         let held = signer.identity_doc().unwrap().unwrap();
-        world
-            .homeserver
-            .files
-            .lock()
-            .unwrap()
-            .remove(SIGNER_BACKUP_PATH)
-            .unwrap();
+        lose_backup(&world);
         let shown = signer.survey_key_recovery().await.unwrap();
         // A `409 stale_identity` carries the copy the Dispatch holds: V.
         let current = match code {
@@ -7004,14 +6501,7 @@ async fn test_key_recovery_pending_refuses_a_takeover_whose_signed_removal_went(
         .unwrap()
         .remove(IDENTITY_PATH)
         .unwrap();
-    let error = Signer::restore_new(
-        world.env(store),
-        world.keyring(),
-        KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]),
-    )
-    .await
-    .err()
-    .unwrap();
+    let error = restore_shown(&world, store, &shown).await.err().unwrap();
     assert_eq!(error, refused(KeyRecoveryStop::SurveyChanged));
     assert_eq!(world.dispatch.identity_doc().unwrap().hash(), before.hash());
 }
@@ -7106,13 +6596,7 @@ async fn test_key_recovery_pending_unsent_keeps_no_new_confirmation_it_refuses()
             let (mut first, memory) = world.enrolled().await;
             let (app, _) = joined(&world, &mut first, 3).await;
             let x = app.keys.app_id_bytes();
-            let backup = world
-                .homeserver
-                .files
-                .lock()
-                .unwrap()
-                .remove(SIGNER_BACKUP_PATH)
-                .unwrap();
+            let backup = take_backup(&world).unwrap();
             let store = match at {
                 Pending::NewStore => {
                     drop(first);
@@ -7198,12 +6682,7 @@ async fn test_key_recovery_pending_unsent_keeps_no_new_confirmation_it_refuses()
             if store.get(&ns, b"flow").unwrap().is_some() {
                 assert_eq!(saved_confirmation(&world, &store), before, "{case}");
             }
-            world
-                .homeserver
-                .files
-                .lock()
-                .unwrap()
-                .remove(SIGNER_BACKUP_PATH);
+            drop(take_backup(&world));
             if let Ok(mut reopened) = Signer::open(world.env(store.clone()), world.keyring()).await
             {
                 let _ = reopened.resume().await;
@@ -7239,13 +6718,7 @@ async fn test_key_recovery_pending_unsent_sends_nothing_for_a_survey_it_refuses(
             let world = World::new();
             let (mut first, memory) = world.enrolled().await;
             joined(&world, &mut first, 3).await;
-            let backup = world
-                .homeserver
-                .files
-                .lock()
-                .unwrap()
-                .remove(SIGNER_BACKUP_PATH)
-                .unwrap();
+            let backup = take_backup(&world).unwrap();
             let held = first.identity_doc().unwrap().unwrap();
             drop(first);
             let store = match at {
@@ -7362,13 +6835,7 @@ async fn test_key_recovery_in_place_keeps_its_version_while_the_answer_doesnt_ve
     let (mut signer, _) = world.enrolled().await;
     joined(&world, &mut signer, 3).await;
     let held = signer.identity_doc().unwrap().unwrap();
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH)
-        .unwrap();
+    lose_backup(&world);
     let shown = signer.survey_key_recovery().await.unwrap();
     let distinct = |world: &World| {
         world
@@ -7468,12 +6935,7 @@ async fn test_key_recovery_over_unusable_records_keeps_an_app_id_held_apart() {
     edit_state(&world, &store, |state| {
         state["newest"]["account"] = serde_json::Value::Null;
     });
-    world
-        .homeserver
-        .files
-        .lock()
-        .unwrap()
-        .remove(SIGNER_BACKUP_PATH);
+    drop(take_backup(&world));
     let shown = survey(&world, &store).await.unwrap();
     assert!(shown.revoked.contains(&held_apart));
     Box::pin(Signer::restore_over_unusable(

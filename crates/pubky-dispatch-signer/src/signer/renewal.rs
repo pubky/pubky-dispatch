@@ -326,8 +326,24 @@ impl Signer {
         statuses: &[AppStatus],
         dispatch_time: u64,
     ) -> Result<()> {
-        self.rotate_through(statuses, dispatch_time, self.state.epoch_through)
-            .await
+        let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
+        let next = newest.data_epoch().saturating_add(1);
+        self.rotate_through(statuses, dispatch_time, next).await?;
+        self.rotate_up_to(self.state.epoch_through).await
+    }
+
+    /// Rotate until the newest version's epoch is `through`, by one epoch at a time: an app
+    /// takes no key past the epoch after the one it knows (Dispatch spec 3.5).
+    pub(super) async fn rotate_up_to(&mut self, through: u64) -> Result<()> {
+        loop {
+            let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
+            if newest.data_epoch() >= through {
+                return Ok(());
+            }
+            let (statuses, answered_at) = self.dispatch_apps_at().await?;
+            let next = newest.data_epoch().saturating_add(1);
+            self.rotate_through(&statuses, answered_at, next).await?;
+        }
     }
 
     /// Bring every current app the newest version lists through epoch `through`, and deliver
@@ -346,7 +362,8 @@ impl Signer {
         let batches = self.sign_batches(&key, newest.generation(), ops)?;
         let (doc, flow) = self.next_version_closing(&key, |body| body.data_epoch = through)?;
         drop(key);
-        let state = self.state.clone();
+        let mut state = self.state.clone();
+        state.epoch_through = state.epoch_through.max(through);
         self.commit_batches(state, &newest, statuses, alerts, batches, &doc, flow)
             .await?;
         self.resume().await

@@ -29,25 +29,29 @@ fn confirmed() -> UserConfirmed {
     UserConfirmed::shown_and_confirmed()
 }
 
+fn unreachable(path: &str) -> DispatchFault {
+    DispatchFault::Unreachable {
+        path: path.into(),
+        after: 0,
+    }
+}
+
+fn refusal(path: &str, code: ErrorCode) -> DispatchFault {
+    DispatchFault::Error {
+        path: path.into(),
+        code,
+        current: serde_json::Value::Null,
+    }
+}
+
 /// A version `version` of this install's own above `doc`, at data epoch 2, and its backup.
 fn own_newer(world: &World, doc: &IdentityDoc, version: u64) -> (IdentityDoc, Vec<u8>) {
     let mut body = doc.body().clone();
     body.version = version;
     body.data_epoch = 2;
     let newer = IdentityDoc::sign(&world.key, body).unwrap();
-    let records = SignerRecords::new(
-        IdentityKey::from_secret(SECRET),
-        newer.clone(),
-        world.backup().account_created(),
-        &[],
-        &[],
-        Limits::default(),
-        &[],
-        None,
-    )
-    .unwrap();
-    let backup = SignerBackup::seal(&world.key, &records).unwrap();
-    (newer, serde_json::to_vec(&backup).unwrap())
+    let backup = backup_of(world, &newer, &[], &[], &[]);
+    (newer, backup)
 }
 
 /// Two apps holding `notes` (and `a` also `notes_sync`), approved and joined.
@@ -67,6 +71,10 @@ async fn two_joined(world: &World, signer: &mut Signer) -> (App, App) {
     world.approve(signer, &a).await;
     world.approve(signer, &b).await;
     (a, b)
+}
+
+async fn reopen(world: &World, store: Arc<MemoryStore>) -> Result<Signer, SignerError> {
+    Signer::open(world.env(store), world.keyring()).await
 }
 
 /// A new install on a store of its own, restored from the backup.
@@ -92,9 +100,7 @@ async fn test_restore_in_place_clears_records_behind() {
     let (nine, backup) = own_newer(&world, &first, 9);
     world.dispatch.deliver_identity(&nine).unwrap();
     world.homeserver.set(SIGNER_BACKUP_PATH, backup);
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     signer.set_record_max_age(Some(60)).await.unwrap_err();
     assert_eq!(signer.status(), SignerStatus::RecordsBehind { version: 9 });
     let ten = signer.restore(confirmed()).await.unwrap();
@@ -142,9 +148,7 @@ async fn test_restore_on_a_new_install_takes_over() {
         expires_at: Some(START_MS + 400 * 86_400_000),
     };
     signer.renew(a.keys.app_id_bytes(), change).await.unwrap();
-    let mut old = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut old = reopen(&world, memory).await.unwrap();
     assert_eq!(
         old.set_record_max_age(Some(60)).await.unwrap_err(),
         SignerError::NotNamed {
@@ -187,10 +191,7 @@ async fn test_restore_delivers_the_backups_version_first_when_the_dispatch_is_be
     // version 3 as its own.
     let world = World::new();
     let (mut old, _) = world.enrolled().await;
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/identity"));
     old.set_record_max_age(Some(86_400)).await.unwrap_err();
     drop(old);
     assert_eq!(world.dispatch.identity_doc().unwrap().version(), 1);
@@ -317,11 +318,9 @@ async fn test_restore_keeps_the_epoch_floor_the_dispatch_shows() {
     old.renew(a.keys.app_id_bytes(), reduce())
         .await
         .unwrap_err();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/ops".into(),
-        code: ErrorCode::Conflict,
-        current: serde_json::Value::Null,
-    });
+    world
+        .dispatch
+        .fail_next(refusal("/ops", ErrorCode::Conflict));
     old.resume().await.unwrap_err();
     drop(old);
     assert_eq!(world.backup().identity_doc().data_epoch(), 1);
@@ -468,10 +467,7 @@ async fn test_restore_in_place_keeps_a_revocation_asked_for() {
     let (mut signer, _) = world.enrolled().await;
     let (a, _) = two_joined(&world, &mut signer).await;
     let id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/revoke".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/revoke"));
     signer.revoke(id, None, confirmed()).await.unwrap_err();
     signer.restore(confirmed()).await.unwrap();
     assert!(matches!(
@@ -601,11 +597,9 @@ async fn test_restore_keeps_the_versions_this_install_spent() {
     let (mut signer, _) = world.enrolled().await;
     let (a, _) = two_joined(&world, &mut signer).await;
     let newest = signer.identity_doc().unwrap().unwrap();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/ops".into(),
-        code: ErrorCode::Conflict,
-        current: serde_json::Value::Null,
-    });
+    world
+        .dispatch
+        .fail_next(refusal("/ops", ErrorCode::Conflict));
     let change = CertChange {
         scopes: None,
         expires_at: Some(START_MS + 400 * 86_400_000),
@@ -668,9 +662,7 @@ async fn test_restore_whose_take_over_answer_is_lost_writes_its_backup_on_reopen
     let accepted = world.dispatch.identity_doc().unwrap();
     assert_eq!(accepted.version(), predecessor.version() + 1);
     assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH).unwrap(), original);
-    let mut signer = Signer::open(world.env(store), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, store).await.unwrap();
     signer.run_due().await.unwrap();
     let active = world.dispatch.identity_doc().unwrap();
     assert_eq!(active.signed(), accepted.signed());
@@ -700,18 +692,7 @@ async fn test_restore_keeps_a_departure_time_from_before_it() {
 
 /// Another install's records holding `doc`, as its backup.
 fn others_backup(world: &World, doc: &IdentityDoc) -> Vec<u8> {
-    let records = SignerRecords::new(
-        IdentityKey::from_secret(SECRET),
-        doc.clone(),
-        world.backup().account_created(),
-        &[],
-        &[],
-        Limits::default(),
-        &[],
-        None,
-    )
-    .unwrap();
-    serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap()
+    backup_of(world, doc, &[], &[], &[])
 }
 
 /// `doc` as the Dispatch's copy, the published copy and the backup's, all at once.
@@ -734,9 +715,7 @@ async fn test_restore_in_place_never_goes_below_its_own_version_it_saw() {
     drop(signer);
     let (nine, backup) = own_newer(&world, &first, 9);
     everywhere(&world, &nine, backup);
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     signer.set_record_max_age(Some(60)).await.unwrap_err();
     assert_eq!(signer.status(), SignerStatus::RecordsBehind { version: 9 });
     let (six, backup) = own_newer(&world, &first, 6);
@@ -878,9 +857,7 @@ async fn test_restore_in_place_keeps_an_owed_deletion_whose_record_is_gone() {
     // The removal is done, so `revoke` answers `Ok`; only the cleanup's commit stopped.
     let _ = signer.revoke(id, None, confirmed()).await;
     drop(signer);
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let reminder = Alert::GrantRevocationOwed { app_id: id };
     assert!(!signer.alerts().contains(&reminder));
     assert!(
@@ -1125,18 +1102,7 @@ async fn test_restore_owed_backup_stops_at_a_newer_backup_of_its_own() {
     let mut body = doc.body().clone();
     body.version += 3;
     let newer = IdentityDoc::sign(&world.key, body).unwrap();
-    let records = SignerRecords::new(
-        IdentityKey::from_secret(SECRET),
-        newer.clone(),
-        world.backup().account_created(),
-        &[],
-        &[],
-        Limits::default(),
-        &[],
-        None,
-    )
-    .unwrap();
-    let backup = serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap();
+    let backup = backup_of(&world, &newer, &[], &[], &[]);
     world.homeserver.set(SIGNER_BACKUP_PATH, backup.clone());
     assert_eq!(
         signer.resume().await.unwrap_err(),
@@ -1196,11 +1162,9 @@ async fn test_restore_winner_writes_over_a_losing_backup_past_its_mark() {
     let app = App::new(&["notes"], None, [9; 32]);
     world.approve(&mut old, &app).await;
     let mark = old.identity_doc().unwrap().unwrap();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/ops".into(),
-        code: ErrorCode::Conflict,
-        current: serde_json::Value::Null,
-    });
+    world
+        .dispatch
+        .fail_next(refusal("/ops", ErrorCode::Conflict));
     old.renew(app.keys.app_id_bytes(), CertChange::default())
         .await
         .unwrap_err();
@@ -1240,12 +1204,8 @@ async fn test_restore_winner_writes_over_a_losing_backup_past_its_mark() {
     drop(old);
     drop(winner);
 
-    let mut old = Signer::open(world.env(old_store), world.keyring())
-        .await
-        .unwrap();
-    let mut winner = Signer::open(world.env(winner_store), world.keyring())
-        .await
-        .unwrap();
+    let mut old = reopen(&world, old_store).await.unwrap();
+    let mut winner = reopen(&world, winner_store).await.unwrap();
     let install = winner.install_id();
     assert_eq!(next.body().signer, install);
     assert_eq!(old.status(), SignerStatus::ManagedBy { install });
@@ -1317,17 +1277,13 @@ async fn test_restore_refused_next_version_leaves_the_source_signing() {
     drop(old);
     let held = world.homeserver.file(SIGNER_BACKUP_PATH).unwrap();
     let store = Arc::new(MemoryStore::new());
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world
+        .dispatch
+        .fail_next(refusal("/identity", ErrorCode::BadRequest));
     Signer::restore_new(world.env(store.clone()), world.keyring(), confirmed())
         .await
         .unwrap_err();
-    let mut restoring = Signer::open(world.env(store), world.keyring())
-        .await
-        .unwrap();
+    let mut restoring = reopen(&world, store).await.unwrap();
     assert_eq!(
         restoring.identity_doc().unwrap().unwrap().body().signer,
         source
@@ -1416,11 +1372,9 @@ async fn test_restore_brings_back_no_refused_renewal() {
     );
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/ops".into(),
-        code: ErrorCode::Conflict,
-        current: serde_json::Value::Null,
-    });
+    world
+        .dispatch
+        .fail_next(refusal("/ops", ErrorCode::Conflict));
     let reduce = CertChange {
         scopes: Some(vec!["notes_sync".into()]),
         expires_at: None,
@@ -1453,10 +1407,7 @@ async fn test_restore_first_commit_keeps_the_take_over_owed() {
         let world = World::new();
         let (mut old, _) = world.enrolled().await;
         if deliver_backup_first {
-            world.dispatch.fail_next(DispatchFault::Unreachable {
-                path: "/identity".into(),
-                after: 0,
-            });
+            world.dispatch.fail_next(unreachable("/identity"));
             old.set_record_max_age(Some(60)).await.unwrap_err();
         }
         let backup = world.backup().identity_doc().clone();
@@ -1469,9 +1420,7 @@ async fn test_restore_first_commit_keeps_the_take_over_owed() {
                 .unwrap_err(),
             SignerError::Store(StoreError::Unknown)
         );
-        let mut signer = Signer::open(world.env(store), world.keyring())
-            .await
-            .unwrap();
+        let mut signer = reopen(&world, store).await.unwrap();
         signer.resume().await.unwrap();
         let restored = signer.identity_doc().unwrap().unwrap();
         assert_eq!(restored.version(), backup.version() + 1);
@@ -1493,11 +1442,9 @@ async fn test_restore_in_place_keeps_the_local_epoch_floor() {
         scopes: Some(vec!["notes_sync".into()]),
         expires_at: None,
     };
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/ops".into(),
-        code: ErrorCode::Conflict,
-        current: serde_json::Value::Null,
-    });
+    world
+        .dispatch
+        .fail_next(refusal("/ops", ErrorCode::Conflict));
     signer
         .renew(a.keys.app_id_bytes(), reduce())
         .await
@@ -1521,11 +1468,9 @@ async fn test_restore_refuses_a_backup_below_the_readable_epoch_floor() {
         expires_at: None,
     };
     signer.renew(a.keys.app_id_bytes(), reduce()).await.unwrap();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/ops".into(),
-        code: ErrorCode::Conflict,
-        current: serde_json::Value::Null,
-    });
+    world
+        .dispatch
+        .fail_next(refusal("/ops", ErrorCode::Conflict));
     signer
         .renew(b.keys.app_id_bytes(), reduce())
         .await
@@ -1617,11 +1562,9 @@ async fn test_restore_in_place_at_the_same_service_doesnt_send_a_taken_revocatio
     let (a, _) = two_joined(&world, &mut signer).await;
     let id = a.keys.app_id_bytes();
     let before = snapshot(&world);
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world
+        .dispatch
+        .fail_next(refusal("/identity", ErrorCode::BadRequest));
     signer.revoke(id, None, confirmed()).await.unwrap_err();
     let revoked_at = world.dispatch.app(&id).revoked_at.unwrap();
     assert!(
@@ -1660,10 +1603,7 @@ async fn revoking_beside_anothers_open_reduction(
     let (mut signer, memory) = world.enrolled().await;
     let (a, _) = two_joined(world, &mut signer).await;
     let id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/revoke".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/revoke"));
     signer.revoke(id, None, confirmed()).await.unwrap_err();
     drop(signer);
     let mut other = restored(world).await.unwrap();
@@ -1681,10 +1621,7 @@ async fn revoking_beside_anothers_open_reduction(
             }),
         ));
     } else {
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/identity".into(),
-            after: 0,
-        });
+        world.dispatch.fail_next(unreachable("/identity"));
     }
     other.renew(id, reduce).await.unwrap_err();
     drop(other);
@@ -1697,9 +1634,7 @@ async fn revoking_beside_anothers_open_reduction(
     } else {
         assert_eq!(at_dispatch.signed(), before.signed());
     }
-    let signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let signer = reopen(world, memory).await.unwrap();
     (signer, id)
 }
 
@@ -1782,27 +1717,17 @@ async fn restore_an_undelivered_removal(fault: impl FnOnce(&IdentityDoc) -> Disp
     let (a, _) = two_joined(&world, &mut signer).await;
     let id = a.keys.app_id_bytes();
     let listing = signer.identity_doc().unwrap().unwrap();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/revoke".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/revoke"));
     signer.revoke(id, None, confirmed()).await.unwrap_err();
     drop(signer);
     let kept = records_copy(&world, &memory);
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    let mut signer = reopen(&world, memory).await.unwrap();
+    world.dispatch.fail_next(unreachable("/identity"));
     signer.run_due().await.unwrap_err();
     drop(signer);
     assert!(world.dispatch.app(&id).departed);
     assert!(world.backup().identity_doc().listed_cert(&id).is_none());
-    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, kept.clone()).await.unwrap();
     let pending = |signer: &Signer| {
         signer
             .alerts()
@@ -1819,9 +1744,7 @@ async fn restore_an_undelivered_removal(fault: impl FnOnce(&IdentityDoc) -> Disp
     let shown = pending(&signer);
     drop(signer);
     // The records say the same when opened again.
-    let signer = Signer::open(world.env(kept), world.keyring())
-        .await
-        .unwrap();
+    let signer = reopen(&world, kept).await.unwrap();
     assert_eq!(pending(&signer), shown, "{:?}", signer.alerts());
     shown
 }
@@ -1905,24 +1828,17 @@ async fn kept_over_a_delivered_removal(
     let (mut signer, memory) = world.enrolled().await;
     let (a, _) = two_joined(world, &mut signer).await;
     let id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/revoke".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/revoke"));
     signer.revoke(id, None, confirmed()).await.unwrap_err();
     drop(signer);
     let kept = records_copy(world, &memory);
-    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(world, memory.clone()).await.unwrap();
     signer.run_due().await.unwrap();
     drop(signer);
     let removal = world.dispatch.identity_doc().unwrap();
     assert!(removal.listed_cert(&id).is_none());
     assert_eq!(world.backup().identity_doc().signed(), removal.signed());
-    let signer = Signer::open(world.env(kept.clone()), world.keyring())
-        .await
-        .unwrap();
+    let signer = reopen(world, kept.clone()).await.unwrap();
     assert!(revocation_alert(&signer, &id));
     (kept, memory, id)
 }
@@ -1951,9 +1867,7 @@ async fn assert_removed_without_an_alert(
     };
     check(&signer);
     drop(signer);
-    let signer = Signer::open(world.env(store.clone()), world.keyring())
-        .await
-        .unwrap();
+    let signer = reopen(world, store.clone()).await.unwrap();
     check(&signer);
 }
 
@@ -1964,17 +1878,13 @@ async fn test_restore_settles_a_revocation_alert_the_dispatch_completed() {
     // and its alert goes and stays gone (Dispatch spec 12.2).
     let world = World::new();
     let (kept, _, id) = kept_over_a_delivered_removal(&world).await;
-    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, kept.clone()).await.unwrap();
     signer.restore(confirmed()).await.unwrap();
     assert!(!revocation_alert(&signer, &id), "{:?}", signer.alerts());
     signer.run_due().await.unwrap();
     assert!(!revocation_alert(&signer, &id), "{:?}", signer.alerts());
     drop(signer);
-    let signer = Signer::open(world.env(kept), world.keyring())
-        .await
-        .unwrap();
+    let signer = reopen(&world, kept).await.unwrap();
     assert!(!revocation_alert(&signer, &id), "{:?}", signer.alerts());
 }
 
@@ -1986,13 +1896,8 @@ async fn test_restore_settles_a_revocation_alert_when_its_own_version_isnt_deliv
     let world = World::new();
     let (kept, _, id) = kept_over_a_delivered_removal(&world).await;
     let removal = world.dispatch.identity_doc().unwrap();
-    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
-        .await
-        .unwrap();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    let mut signer = reopen(&world, kept.clone()).await.unwrap();
+    world.dispatch.fail_next(unreachable("/identity"));
     signer.restore(confirmed()).await.unwrap_err();
     assert_eq!(
         world.dispatch.identity_doc().unwrap().signed(),
@@ -2016,14 +1921,9 @@ async fn test_restore_with_the_key_alone_settles_a_revocation_alert_the_dispatch
         .lock()
         .unwrap()
         .remove(SIGNER_BACKUP_PATH);
-    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, kept.clone()).await.unwrap();
     let shown = signer.survey_key_recovery().await.unwrap();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/identity"));
     signer
         .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
         .await
@@ -2044,23 +1944,13 @@ async fn test_restore_settles_a_revocation_alert_when_the_dispatch_holds_the_bac
     let world = World::new();
     let (kept, memory, id) = kept_over_a_delivered_removal(&world).await;
     let removal = world.dispatch.identity_doc().unwrap();
-    let mut other = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    let mut other = reopen(&world, memory).await.unwrap();
+    world.dispatch.fail_next(unreachable("/identity"));
     other.set_record_max_age(Some(60)).await.unwrap_err();
     drop(other);
     assert_eq!(world.backup().prev(), Some(removal.hash()));
-    let mut signer = Signer::open(world.env(kept.clone()), world.keyring())
-        .await
-        .unwrap();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    let mut signer = reopen(&world, kept.clone()).await.unwrap();
+    world.dispatch.fail_next(unreachable("/identity"));
     signer.restore(confirmed()).await.unwrap_err();
     assert_eq!(
         world.dispatch.identity_doc().unwrap().signed(),
@@ -2079,10 +1969,7 @@ async fn test_restore_settles_a_revocation_alert_another_install_completed_at_a_
     let (mut signer, memory) = world.enrolled().await;
     let (a, _) = two_joined(&world, &mut signer).await;
     let id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/revoke".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/revoke"));
     signer.revoke(id, None, confirmed()).await.unwrap_err();
     assert!(revocation_alert(&signer, &id));
     let listing = signer.identity_doc().unwrap().unwrap();
@@ -2113,13 +2000,8 @@ async fn test_restore_settles_a_revocation_alert_another_install_completed_at_a_
     .unwrap();
     let backup = serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap();
     everywhere(&world, &theirs, backup);
-    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-        .await
-        .unwrap();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
+    let mut signer = reopen(&world, memory.clone()).await.unwrap();
+    world.dispatch.fail_next(unreachable("/identity"));
     signer.restore(confirmed()).await.unwrap_err();
     assert_eq!(
         world.dispatch.identity_doc().unwrap().signed(),
@@ -2509,9 +2391,7 @@ async fn test_restore_in_place_keeps_an_earlier_time_its_records_hold() {
         .put(&ns, b"state".to_vec(), serde_json::to_vec(&state).unwrap())
         .unwrap();
     store.commit(batch).unwrap();
-    let mut signer = Signer::open(world.env(store), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, store).await.unwrap();
     signer.restore(confirmed()).await.unwrap();
     let doc = signer.identity_doc().unwrap().unwrap();
     assert!(doc.version() > removed.version());
@@ -2585,9 +2465,7 @@ async fn test_restore_stopped_after_its_commit_keeps_the_earlier_time_when_repea
     // T2, the records' T1 is taken: the version signed next removes `a` from T1.
     let world = World::new();
     let (memory, id, t1) = interrupted_restore(&world).await;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     // The delivery the restore committed goes first; the service has its version already.
     signer.resume().await.unwrap();
     let before = signer.identity_doc().unwrap().unwrap().version();
@@ -2733,9 +2611,7 @@ async fn test_restore_in_place_owes_a_removal_again_until_the_service_takes_it()
                 .unwrap();
             store.commit(batch).unwrap();
         }
-        let mut signer = Signer::open(world.env(store), world.keyring())
-            .await
-            .unwrap();
+        let mut signer = reopen(&world, store).await.unwrap();
         signer.restore(confirmed()).await.unwrap();
         let pending = |signer: &Signer, at_dispatch: bool| {
             signer.alerts().contains(&Alert::RevocationPending {
@@ -2745,10 +2621,7 @@ async fn test_restore_in_place_owes_a_removal_again_until_the_service_takes_it()
         };
         assert!(pending(&signer, false), "stale alert: {stale_alert}");
         assert!(!pending(&signer, true), "stale alert: {stale_alert}");
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/revoke".into(),
-            after: 0,
-        });
+        world.dispatch.fail_next(unreachable("/revoke"));
         let _ = signer.complete_removals().await;
         let doc = signer.identity_doc().unwrap().unwrap();
         assert!(doc.listed_cert(&id).is_some(), "stale alert: {stale_alert}");
@@ -2790,9 +2663,7 @@ async fn test_restore_stopped_after_its_commit_keeps_a_removal_found_on_resume()
     world
         .homeserver
         .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     signer.resume().await.unwrap();
     assert!(signer.identity_doc().unwrap().unwrap().version() > doc.version());
     assert!(world.backup().revoked_apps().contains(&id));
@@ -2871,9 +2742,7 @@ async fn test_restore_resumed_revokes_a_tombstoned_app_a_signed_copy_removes() {
     world
         .homeserver
         .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     signer.resume().await.unwrap();
     let removal = RemovedApp {
         app_id: id,
@@ -2890,9 +2759,7 @@ async fn test_restore_resumed_keeps_a_revocation_only_the_backup_holds() {
     // own backup over it: `a` is removed from T1.
     let world = World::new();
     let (memory, b, removal) = stopped_with_a_revocation_in_the_backup(&world, false).await;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     signer.resume().await.unwrap();
     assert!(world.backup().revoked_apps().contains(&removal.app_id));
     removed_again(&world, &mut signer, removal, &b).await;
@@ -2975,9 +2842,7 @@ async fn test_restore_stopped_signs_no_setting_before_its_own_version() {
     // (Dispatch spec 12.8, wire 3.13).
     let world = World::new();
     let (memory, b, removal) = stopped_with_a_revocation_in_the_backup(&world, false).await;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let before = before_own_version(&world, &signer);
     assert_eq!(
         signer
@@ -2998,9 +2863,7 @@ async fn test_restore_stopped_completes_no_removal_before_its_own_version() {
     // and removes `a` (Dispatch spec 12.2, 12.8, wire 3.13).
     let world = World::new();
     let (memory, b, removal) = stopped_with_a_revocation_in_the_backup(&world, true).await;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let before = before_own_version(&world, &signer);
     assert_eq!(
         signer.complete_removals().await,
@@ -3018,9 +2881,7 @@ async fn test_restore_stopped_closes_no_account_before_its_own_version() {
     // 12.7, 12.8, wire 3.13).
     let world = World::new();
     let (memory, b, removal) = stopped_with_a_revocation_in_the_backup(&world, false).await;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let before = before_own_version(&world, &signer);
     assert_eq!(
         signer.close_account(confirmed()).await,
@@ -3039,9 +2900,7 @@ async fn test_restore_stopped_runs_nothing_due_after_its_own_version_failed() {
     let world = World::new();
     let (memory, a, _, _) = restore_stopped_before_its_own_version(&world, true).await;
     let id = a.keys.app_id_bytes();
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let before = before_own_version(&world, &signer);
     *world.homeserver.failing_read_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
     let homeserver = Arc::clone(&world.homeserver);
@@ -3086,18 +2945,14 @@ async fn test_restore_resumed_keeps_a_removal_when_the_backup_read_fails() {
         .homeserver
         .set(IDENTITY_PATH, serde_json::to_vec(older.signed()).unwrap());
     *world.homeserver.failing_read_path.lock().unwrap() = Some(SIGNER_BACKUP_PATH.to_owned());
-    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory.clone()).await.unwrap();
     signer.resume().await.unwrap_err();
     drop(signer);
     *world.homeserver.failing_read_path.lock().unwrap() = None;
     world
         .homeserver
         .set(IDENTITY_PATH, serde_json::to_vec(doc.signed()).unwrap());
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     signer.resume().await.unwrap();
     assert!(world.backup().revoked_apps().contains(&id));
     let removal = RemovedApp {
@@ -3127,9 +2982,7 @@ async fn test_restore_stopped_keeps_a_removal_read_while_an_alarm_holds_signing(
     Signer::restore_new(world.env(faulty), world.keyring(), confirmed())
         .await
         .unwrap_err();
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let restored = signer.identity_doc().unwrap().unwrap();
     assert_ne!(restored.body().signer, signer.install_id());
     let listing = world.homeserver.file(IDENTITY_PATH).unwrap();
@@ -3224,9 +3077,7 @@ async fn test_restore_stopped_under_an_alarm_stays_named_with_a_record_deletion_
     Signer::restore_new(world.env(faulty), world.keyring(), confirmed())
         .await
         .unwrap_err();
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let mut body = purged.body().clone();
     body.record_max_age = Some(11);
     let other = IdentityDoc::sign(&world.key, body).unwrap();
@@ -3262,9 +3113,7 @@ async fn test_restore_stopped_keeps_its_own_version_when_the_answer_is_lost() {
     // resume confirms its version and removes `a` (Dispatch spec 12.2, 12.8, wire 3.13).
     let world = World::new();
     let (memory, b, removal) = stopped_with_a_revocation_in_the_backup(&world, false).await;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/identity".into(),
     });
@@ -3296,10 +3145,7 @@ async fn own_restore_stopped(
     let (a, b) = two_joined(world, &mut signer).await;
     let id = a.keys.app_id_bytes();
     let install = signer.install_id();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/revoke".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/revoke"));
     signer.revoke(id, None, confirmed()).await.unwrap_err();
     let held = world.dispatch.identity_doc().unwrap();
     drop(signer);
@@ -3334,9 +3180,7 @@ async fn test_restore_in_place_of_its_own_backup_signs_its_own_version_after_the
     let world = World::new();
     let (memory, held, a, _) = own_restore_stopped(&world, true).await;
     let id = a.keys.app_id_bytes();
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let _ = signer.resume().await;
     let _ = signer.resume().await;
     let own = signer.identity_doc().unwrap().unwrap();
@@ -3360,9 +3204,7 @@ async fn test_restore_stopped_with_the_dispatch_unconfirmed_resumes_on_its_own()
     // naming this install (Dispatch spec 4.3, wire 3.13).
     let world = World::new();
     let (memory, held, _, _) = own_restore_stopped(&world, false).await;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     world.dispatch.fail_next(DispatchFault::Replace {
         path: "/apps".into(),
         member: "identity".into(),
@@ -3375,10 +3217,7 @@ async fn test_restore_stopped_with_the_dispatch_unconfirmed_resumes_on_its_own()
         .find(|alert| matches!(alert, Alert::Rollback { .. }))
         .cloned()
         .expect("the copy left out raises an alarm");
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/apps"));
     signer
         .clear_alert(&occurrence(&signer, &rollback))
         .await
@@ -3415,9 +3254,7 @@ async fn test_restore_stopped_and_managed_reads_nothing_under_an_alarm() {
     // (Dispatch spec 4.3, wire 3.12).
     let world = World::new();
     let (memory, held, a, b) = own_restore_stopped(&world, false).await;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let mut body = held.body().clone();
     body.record_max_age = Some(11);
     let other = IdentityDoc::sign(&world.key, body).unwrap();
@@ -3469,9 +3306,7 @@ async fn test_restore_of_its_own_backup_refused_for_good_owes_nothing_more() {
     for code in REFUSED_FOR_GOOD {
         let world = World::new();
         let (memory, held, _, _) = own_restore_stopped(&world, false).await;
-        let mut signer = Signer::open(world.env(memory), world.keyring())
-            .await
-            .unwrap();
+        let mut signer = reopen(&world, memory).await.unwrap();
         // A `409 stale_identity` carries the copy the Dispatch holds: V.
         let current = match code {
             ErrorCode::StaleIdentity => serde_json::json!({
@@ -3545,14 +3380,10 @@ async fn test_restore_whose_replay_of_its_own_backup_is_refused_for_good() {
     // spec 4.3, 12.8, wire 3.13).
     let world = World::new();
     let (memory, held, _, _) = own_restore_stopped(&world, true).await;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    let mut signer = reopen(&world, memory).await.unwrap();
+    world
+        .dispatch
+        .fail_next(refusal("/identity", ErrorCode::BadRequest));
     let before = world.sent_docs().len();
     assert!(matches!(
         signer.resume().await.unwrap_err(),
@@ -3597,9 +3428,7 @@ async fn test_restore_keeps_its_own_version_while_the_answer_doesnt_verify() {
     // it is delivered and nothing more is owed (Dispatch wire 3.13, 7.4.2).
     let world = World::new();
     let (memory, held, _, _) = own_restore_stopped(&world, false).await;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let distinct = |world: &World| {
         world
             .sent_docs()
@@ -3686,18 +3515,14 @@ async fn test_restore_owing_its_version_keeps_a_removal_a_revocation_reads() {
     let world = World::new();
     let (memory, _, a, b) = own_restore_stopped(&world, false).await;
     let b_id = b.keys.app_id_bytes();
-    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory.clone()).await.unwrap();
     backup_seen_once(&world, backup_gaining(&world, &[&a, &b], &[b_id], &[]));
     let _ = signer.complete_removals().await;
     assert!(world.homeserver.after_get.lock().unwrap().is_none());
     // The revocation the backup shows goes to the Dispatch in that same call.
     assert!(world.dispatch.app(&b_id).revoked_at.is_some());
     drop(signer);
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     for _ in 0..3 {
         let _ = signer.resume().await;
         let _ = signer.complete_removals().await;
@@ -3726,9 +3551,7 @@ async fn test_restore_owing_its_version_keeps_an_earlier_time_a_revocation_reads
     let (memory, _, a, b) = own_restore_stopped(&world, false).await;
     let id = a.keys.app_id_bytes();
     let earlier = START_MS - 60_000;
-    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory.clone()).await.unwrap();
     backup_seen_once(
         &world,
         backup_gaining(
@@ -3744,9 +3567,7 @@ async fn test_restore_owing_its_version_keeps_an_earlier_time_a_revocation_reads
     let _ = signer.complete_removals().await;
     assert!(world.homeserver.after_get.lock().unwrap().is_none());
     drop(signer);
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     for _ in 0..3 {
         let _ = signer.resume().await;
         let _ = signer.complete_removals().await;
@@ -3872,14 +3693,10 @@ async fn test_restore_in_place_whose_own_version_cant_be_signed_lets_room_be_mad
                 "{other} {error:?}"
             );
         };
-        let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-            .await
-            .unwrap();
+        let mut signer = reopen(&world, memory.clone()).await.unwrap();
         let restored = signer.restore(confirmed()).await;
         drop(signer);
-        let mut signer = Signer::open(world.env(memory), world.keyring())
-            .await
-            .unwrap();
+        let mut signer = reopen(&world, memory).await.unwrap();
         if other {
             too_large(restored.unwrap_err());
             too_large(signer.resume().await.unwrap_err());
@@ -3917,14 +3734,10 @@ async fn test_restore_of_another_installs_version_that_cant_be_signed_erases_and
     // nothing is unpublished, erased or sent (Dispatch wire 3.13).
     let world = World::new();
     let (memory, full, _) = at_the_size_edge(&world, true).await;
-    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory.clone()).await.unwrap();
     signer.restore(confirmed()).await.unwrap_err();
     drop(signer);
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let sent = world.sent_docs().len();
     let flow_in_progress = SignerError::Refused(Refusal::FlowInProgress);
     assert_eq!(
@@ -3960,9 +3773,7 @@ async fn test_restore_of_its_own_version_that_cant_be_signed_owes_nothing_more()
             .unwrap();
         signer.restore(confirmed()).await.unwrap_err();
         drop(signer);
-        let mut signer = Signer::open(world.env(memory), world.keyring())
-            .await
-            .unwrap();
+        let mut signer = reopen(&world, memory).await.unwrap();
         let answer = match call {
             "purge" => signer.purge_removed(b_id).await.map(drop),
             "removals" => signer.complete_removals().await.map(drop),
@@ -3973,10 +3784,7 @@ async fn test_restore_of_its_own_version_that_cant_be_signed_owes_nothing_more()
             // The service is unreachable, so the closing stops at its first read: past the
             // gate, which answers before any read.
             _ => {
-                world.dispatch.fail_next(DispatchFault::Unreachable {
-                    path: "/apps".into(),
-                    after: 0,
-                });
+                world.dispatch.fail_next(unreachable("/apps"));
                 signer.close_account(confirmed()).await.map(drop)
             }
         };
@@ -3998,9 +3806,7 @@ async fn test_restore_of_its_own_version_ahead_that_cant_be_signed_owes_it_until
     // (Dispatch wire 3.13).
     let world = World::new();
     let (memory, full, _) = at_the_size_edge(&world, true).await;
-    let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory.clone()).await.unwrap();
     let mut body = full.body().clone();
     body.version += 1;
     body.signer = signer.install_id();
@@ -4024,11 +3830,9 @@ async fn test_restore_of_its_own_version_ahead_that_cant_be_signed_owes_it_until
     .unwrap();
     let sealed = serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap();
     world.homeserver.set(SIGNER_BACKUP_PATH, sealed.clone());
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/identity".into(),
-        code: ErrorCode::BadRequest,
-        current: serde_json::Value::Null,
-    });
+    world
+        .dispatch
+        .fail_next(refusal("/identity", ErrorCode::BadRequest));
     signer.restore(confirmed()).await.unwrap_err();
     assert_eq!(world.dispatch.identity_doc().unwrap().hash(), full.hash());
     let sent = world.sent_docs().len();
@@ -4036,9 +3840,7 @@ async fn test_restore_of_its_own_version_ahead_that_cant_be_signed_owes_it_until
         let _ = signer.resume().await;
     }
     drop(signer);
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     let _ = signer.resume().await;
     assert!(
         world.homeserver.file(SIGNER_BACKUP_PATH) == Some(sealed),
@@ -4096,9 +3898,7 @@ async fn test_restore_after_a_refused_replay_owes_its_version_while_the_dispatch
                 current: serde_json::Value::Null,
             })
         };
-        let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-            .await
-            .unwrap();
+        let mut signer = reopen(&world, memory.clone()).await.unwrap();
         refuse();
         signer.restore(confirmed()).await.unwrap_err();
         let replayed = world.sent_docs().len();
@@ -4109,9 +3909,7 @@ async fn test_restore_after_a_refused_replay_owes_its_version_while_the_dispatch
             let _ = signer.resume().await;
         }
         drop(signer);
-        let mut signer = Signer::open(world.env(memory), world.keyring())
-            .await
-            .unwrap();
+        let mut signer = reopen(&world, memory).await.unwrap();
         let _ = signer.resume().await;
         assert!(
             world.homeserver.file(SIGNER_BACKUP_PATH) == Some(sealed),
@@ -4143,13 +3941,8 @@ async fn test_restore_refusal_of_its_own_version_waits_for_the_dispatch_read_bef
         world.dispatch.deliver_identity(&nine).unwrap();
         world.homeserver.set(SIGNER_BACKUP_PATH, backup);
         hold_as_own(&world, &memory, &nine, None);
-        let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-            .await
-            .unwrap();
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/identity".into(),
-            after: 0,
-        });
+        let mut signer = reopen(&world, memory.clone()).await.unwrap();
+        world.dispatch.fail_next(unreachable("/identity"));
         signer.restore(confirmed()).await.unwrap_err();
         let refuse = || {
             world.dispatch.fail_next(DispatchFault::Error {
@@ -4159,15 +3952,10 @@ async fn test_restore_refusal_of_its_own_version_waits_for_the_dispatch_read_bef
             })
         };
         refuse();
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/apps".into(),
-            after: 0,
-        });
+        world.dispatch.fail_next(unreachable("/apps"));
         signer.resume().await.unwrap_err();
         drop(signer);
-        let mut signer = Signer::open(world.env(memory.clone()), world.keyring())
-            .await
-            .unwrap();
+        let mut signer = reopen(&world, memory.clone()).await.unwrap();
         refuse();
         let _ = signer.resume().await;
         let _ = signer.run_due().await;
@@ -4211,9 +3999,7 @@ async fn test_restore_stopped_publishes_nothing_before_its_own_version_once_conf
     let (memory, a, b, doc) = restore_stopped_before_its_own_version(&world, false).await;
     let id = a.keys.app_id_bytes();
     let at = START_MS - 3_600_000;
-    let mut signer = Signer::open(world.env(memory), world.keyring())
-        .await
-        .unwrap();
+    let mut signer = reopen(&world, memory).await.unwrap();
     world.dispatch.fail_next(DispatchFault::Replace {
         path: "/apps".into(),
         member: "identity".into(),
@@ -4226,10 +4012,7 @@ async fn test_restore_stopped_publishes_nothing_before_its_own_version_once_conf
         matches!(alert, Alert::Rollback { version: None, .. }),
         "{alert:?}"
     );
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
+    world.dispatch.fail_next(unreachable("/apps"));
     let _ = signer.clear_alert(&occurrence(&signer, &alert)).await;
     assert!(!signer.alerts().contains(&alert), "{:?}", signer.alerts());
     let older = older_removal_of(&world, &doc, id, at);

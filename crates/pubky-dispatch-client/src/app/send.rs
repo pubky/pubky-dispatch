@@ -34,7 +34,8 @@
 //!    `identity.json` names no more counts as no answer. `409 stale_key` has the records
 //!    checked and the same signed plaintext sealed again; `409 identity_needed` has the own
 //!    `identity.json` delivered and the append retried; `410 moved` has the counterparty's
-//!    `identity.json` read again; `429` and `503` wait for the next flush.
+//!    `identity.json` read again; `503` waits for the next flush, and so does a `429`, or for the
+//!    time it names, with all the messages to the recipient.
 //!
 //! The acceptance is committed as soon as the append is answered, before anything else is done
 //! with the answer, so a crash never sends the same bytes again: in that commit the message
@@ -88,8 +89,8 @@ use super::directory::{Address, CachedDirectory, Route, names_unlisted_app, no_r
 use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
 use super::identity;
-use super::lane::{Came, Corrected, Lane, LaneRequest, Step, no_answer};
-use super::peer::Part;
+use super::lane::{Brought, Came, Corrected, Lane, LaneRequest, Step, no_answer};
+use super::peer::WorkKind;
 use super::state::key;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use crate::client::answers::AppendAnswer;
@@ -1482,6 +1483,10 @@ enum Tried {
     Ask(LaneRequest),
     /// Nothing yet: it goes on at once.
     Again,
+    /// Nothing yet: [`Step::GivesWay`].
+    GivesWay,
+    /// Nothing yet: [`Step::GivesBack`].
+    GivesBack,
     /// The current hold decision stopped the remaining delivery work, without an answer.
     Held,
     Withdraw,
@@ -1494,17 +1499,6 @@ enum Tried {
     Failed(String),
 }
 
-impl Tried {
-    /// The same without the read of the recipient's `identity.json` that a refusal needs to
-    /// count: the message stays queued as it was.
-    fn not_confirmed(self) -> Self {
-        match self {
-            Self::Undeliverable(why, _) => Self::Queued(why),
-            tried => tried,
-        }
-    }
-}
-
 /// Where a flush has a message to one recipient go: the first deliveries before the re-sends,
 /// which the recipient may have already, and of each the oldest first. Between messages the
 /// Dispatch promises no order (Dispatch spec 5).
@@ -1515,8 +1509,9 @@ pub(super) struct Place {
     pub(super) msg_id: String,
 }
 
-/// What one try of a message keeps from one turn of its lane to the next (`lane.rs`). A try
-/// cut short keeps nothing: the next begins again, with what the outbox holds.
+/// What one try of a message keeps from one request of its lane to the next (`lane.rs`). A try
+/// cut short keeps nothing: the next begins again, with what the outbox holds. One whose lane gave
+/// back its place, or that has the recipient's `identity.json` read again, goes on after that.
 pub(super) struct Trying {
     pub(super) msg_id: String,
     /// What the app acted by when the step under way began ([`App::authority`]).
@@ -1533,14 +1528,17 @@ pub(super) struct Trying {
     at: Option<(Address, u64)>,
     /// Whether that version went there.
     own_identity: OwnIdentity,
-    /// The directory read for the next seal, until it is used.
-    directory: Option<Box<CachedDirectory>>,
+    /// The directory read for the next seal, until it is used, and its mark
+    /// ([`super::peer::PeerRequests::directory_read`]).
+    directory: Option<(Box<CachedDirectory>, Arc<()>)>,
     /// The directory was read, but it was out of date when it came, and no other is held.
     unkept: bool,
     /// The times the message was sealed again after `409 stale_key`.
     resealed: usize,
     /// What waits for the recipient's `identity.json` to be read again.
     reread: Option<Reread>,
+    /// That read, begun after what the try came to, brought the same document again.
+    confirmed: bool,
     /// [`OutboxDelivery::unreached`].
     pub(super) unreached: bool,
 }
@@ -1560,8 +1558,19 @@ enum OwnIdentity {
 /// Why a try has the recipient's `identity.json` read again, whatever the age of the copy held.
 enum Reread {
     /// What this service answered at this generation puts it in doubt. If the newest copy names
-    /// another of either the message goes there, otherwise this is what the try came to.
-    Address(Inbox, u64, Box<Tried>),
+    /// another of either the message goes there, otherwise it stays queued with this text.
+    Address(Inbox, u64, String),
+    /// The service it names says that it doesn't host the recipient.
+    NotHosted {
+        /// The hash of that copy, and what the app acted by ([`App::authority`]). If the app holds
+        /// a newer one now, or acts by another, the message goes by what stands now.
+        by: ([u8; 32], [[u8; 32]; 2]),
+        /// The number of the last read asked for when the answer came
+        /// ([`super::peer::ReadBegan::number`]): only one with a higher number began after it.
+        reads: u64,
+        /// What the answer said, as a text.
+        why: String,
+    },
     /// `409 stale_key` names an app the copy held doesn't list: its `current`.
     NewApp(Value),
 }
@@ -1580,8 +1589,14 @@ impl Trying {
             unkept: false,
             resealed: 0,
             reread: None,
+            confirmed: false,
             unreached: false,
         }
+    }
+
+    /// Whether it waits for the recipient's `identity.json` to be read again.
+    pub(super) fn rereads(&self) -> bool {
+        self.reread.is_some()
     }
 
     /// The answer to an append doesn't count, so the message may have been accepted.
@@ -1596,10 +1611,10 @@ impl Trying {
     }
 
     /// The recipient's directory was read. `directory` is the one to send by, `None` when it is to
-    /// be read again ([`App::take_directory_read`]).
-    pub(super) fn directory_came(&mut self, directory: Option<CachedDirectory>) {
+    /// be read again ([`App::take_directory_read`]), and `mark` its mark from then on.
+    pub(super) fn directory_came(&mut self, directory: Option<CachedDirectory>, mark: Arc<()>) {
         self.unkept = directory.is_none();
-        self.directory = directory.map(Box::new);
+        self.directory = directory.map(|directory| (Box::new(directory), mark));
     }
 
     /// The recipient's Dispatch answered to the own `identity.json`.
@@ -2825,7 +2840,9 @@ impl App {
     /// servers answered, or gave no answer in the time the host allows them, so a host that
     /// uses the app for anything else meanwhile calls [`App::flush_message_apart`]. A message
     /// to a recipient the host is already sending to apart from the app goes with that, and is
-    /// still queued when the call returns.
+    /// still queued when the call returns. The call takes two turns of the recipient at most: an
+    /// answer that puts the `identity.json` held in doubt ends the first, and the second reads it
+    /// again and tries the message once more. It stays queued if that gives such an answer too.
     ///
     /// A try whose reply grant is owed sends one kept batch first, and the entry is written
     /// only once no batch is kept; otherwise the call sends no kept batch beyond the one each
@@ -2845,28 +2862,47 @@ impl App {
     }
 
     /// [`App::flush_message`] that asks nobody anything: it notes that `msg_id` is to be sent,
-    /// and [`super::drive_peers`] sends it, at once whatever is being sent to others. If a
-    /// message to the same recipient is being sent it goes right after that one, before all
-    /// others due there. A message the host holds isn't noted. One its protocol holds back is:
+    /// and [`super::drive_peers`] sends it once the recipient's turn comes
+    /// ([`App::work_due`]). It goes before all others due to the same recipient, but for one
+    /// being sent already. A message the host holds isn't noted. One its protocol holds back is:
     /// the protocol is asked again right before the message would go. One past its replay
     /// deadline is given up right away. Nothing happens for a message whose delivery the outbox
     /// doesn't owe.
+    ///
+    /// For what the user does with one person, and waits for, there is
+    /// [`App::flush_message_at_once`].
     ///
     /// # Errors
     ///
     /// [`Refusal::Stopped`] or [`Refusal::Left`]; a store failure.
     pub async fn flush_message_apart(&mut self, msg_id: &str) -> Result<(), AppError> {
+        self.flush_message_as(msg_id, false).await
+    }
+
+    /// [`App::flush_message_apart`] for what the user does with one person: the recipient is
+    /// listed at once, however many others are being asked, and gives way to nobody. Each such
+    /// recipient is one more request at the same time, so a host never uses it for what the app
+    /// does by itself, which may be hundreds of messages.
+    ///
+    /// # Errors
+    ///
+    /// As [`App::flush_message_apart`].
+    pub async fn flush_message_at_once(&mut self, msg_id: &str) -> Result<(), AppError> {
+        self.flush_message_as(msg_id, true).await
+    }
+
+    async fn flush_message_as(&mut self, msg_id: &str, at_once: bool) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            self.note_message(msg_id).await.map(drop)
+            self.note_message(msg_id, at_once).await.map(drop)
         })
         .await
     }
 
     /// Send the queued message `msg_id` while the app waits.
     async fn send_queued(&mut self, msg_id: &str) -> Result<(), AppError> {
-        match self.note_message(msg_id).await? {
+        match self.note_message(msg_id, true).await? {
             // Boxed where it is made, as `App::try_item` says.
             Some(to) => Box::pin(self.drive_message(to, msg_id)).await,
             None => Ok(()),
@@ -2875,7 +2911,11 @@ impl App {
 
     /// Note that `msg_id` is to be sent now. Returns its recipient, `None` when it isn't tried:
     /// the outbox owes no delivery of it, it is held, or it is too old, which ends it here.
-    async fn note_message(&mut self, msg_id: &str) -> Result<Option<[u8; 32]>, AppError> {
+    async fn note_message(
+        &mut self,
+        msg_id: &str,
+        at_once: bool,
+    ) -> Result<Option<[u8; 32]>, AppError> {
         let item = self.read_row(msg_id, &[]).await?;
         let Some(item) = item.filter(OutboxItem::delivery_pending) else {
             return Ok(None);
@@ -2890,7 +2930,8 @@ impl App {
             return Ok(None);
         }
         self.lanes.asked_to_send();
-        self.lanes.send_now(item.to, msg_id, item.unreached);
+        self.lanes
+            .send_now(item.to, msg_id, item.unreached, at_once);
         Ok(Some(item.to))
     }
 
@@ -2925,8 +2966,9 @@ impl App {
     }
 
     /// Queue a message sent in the last 30 days to be sent again, without a try: the next
-    /// [`App::flush_outbox`] or [`App::flush_message`] makes it, by the rules of
-    /// [`App::resend`]. A message still waiting for its first acceptance stays as it is.
+    /// [`App::flush_outbox`] or [`App::flush_message`] makes it, or the read that ends a wait
+    /// the recipient's Dispatch asked for, by the rules of [`App::resend`]. A message still waiting
+    /// for its first acceptance stays as it is.
     ///
     /// # Errors
     ///
@@ -3145,12 +3187,13 @@ impl App {
     /// own `identity.json` owed, and forget sent messages past their retention, and the ends
     /// of kept batches past theirs ([`super::App::kept_batch`]).
     ///
-    /// Every recipient is sent to at the same time, up to [`super::PEERS_ASKED_AT_ONCE`] of
-    /// those that answered last and as many of those that didn't, and the messages to one go in
-    /// the order they were queued. The call holds the app until the last of them ended, so for
-    /// as long as the slowest of their servers takes. A host that uses the app for anything
-    /// else meanwhile calls [`App::flush_outbox_apart`]. What it is already sending apart from
-    /// the app goes with that, and is still queued when the call returns.
+    /// Every recipient is sent to at the same time, up to [`super::PEERS_ASKED_AT_ONCE`] of them
+    /// ([`App::work_due`]), and the messages to one go in the order they were queued. The call
+    /// holds the app until the last of them ended, so for as long as the slowest of their servers
+    /// takes. Nobody gives way to others meanwhile: with more recipients than places, the last
+    /// ones wait until requests of the first ended. A host that uses the app for anything else
+    /// meanwhile calls [`App::flush_outbox_apart`]. What it is already sending apart from the app
+    /// goes with that, and is still queued when the call returns.
     ///
     /// - A try first writes the reply grant the message owes. Then it reads the recipient's
     ///   `identity.json` from its Homeserver, unless the copy held is at most 10 minutes old,
@@ -3176,7 +3219,10 @@ impl App {
     /// A message whose try failed stays queued for the host's next flush, on the triggers of
     /// Dispatch spec 11: on start, on returning to the foreground, when the network comes back,
     /// or on a timer of the host's own. A send or a read doesn't flush what is queued for
-    /// others.
+    /// others. After `429 rate_limited` the messages to that counterparty, and the own
+    /// `identity.json` still owed there, wait for the `retry_after` of the answer: until the first
+    /// flush or [`App::receive`] after that time none is tried but those a call sends at once. That
+    /// read notes all the outbox owes the counterparty.
     ///
     /// # Errors
     ///
@@ -3185,7 +3231,7 @@ impl App {
         Box::pin(async move {
             let told = self.events.len();
             let msg_ids = self.note_outbox().await?;
-            self.drive_held(Part::Lanes).await?;
+            self.drive_held(WorkKind::Lane).await?;
             self.outbox_report(msg_ids, told).await
         })
         .await
@@ -3230,8 +3276,11 @@ impl App {
             items.push(item);
         }
         items.sort_by_cached_key(OutboxItem::place);
-        self.note_owed_identities().await?;
-        let cutoff = self.now().saturating_sub(SENT_RETENTION_MS);
+        let now = self.now();
+        let limited = self.limited(now).await?;
+        self.note_owed_identities(|to| !limited.contains(to))
+            .await?;
+        let cutoff = now.saturating_sub(SENT_RETENTION_MS);
         let mut msg_ids = Vec::new();
         for item in items {
             match &item.failed {
@@ -3242,17 +3291,52 @@ impl App {
                     self.commit(tx).await?;
                     continue;
                 }
-                Some(_) => {}
-                None if self.rests(&item) => {}
-                None => self
-                    .lanes
-                    .message_due(item.to, item.place(), item.unreached),
+                // One that waits is due only once its time is over.
+                _ if limited.contains(&item.to) && !self.is_too_old(&item) => {}
+                _ => self.note_owed(&item),
             }
             msg_ids.push(item.msg_id);
         }
+        // Not before all that waited is noted: a failure until here leaves it to the next read.
+        self.lanes.end_waits(now);
         self.prune_sent().await?;
         self.prune_kept_ends().await?;
         Ok(msg_ids)
+    }
+
+    /// At a read, for each recipient whose wait is over: note that everything the outbox owes them
+    /// is to be sent, and the own `identity.json` if their Dispatch is owed it, as a flush does.
+    pub(super) async fn note_waited(&mut self) -> Result<(), AppError> {
+        let now = self.now();
+        let over = self.lanes.waits_over(now);
+        if over.is_empty() {
+            return Ok(());
+        }
+        let items = self.reader().scan::<OutboxItem>(OUT_PREFIX).await?;
+        self.note_owed_identities(|to| over.contains(to)).await?;
+        self.lanes.end_waits(now);
+        self.lanes.asked_to_send();
+        for (_, item) in items {
+            if over.contains(&item.to) {
+                self.note_owed(&item);
+            }
+        }
+        Ok(())
+    }
+
+    /// Note that `item` is to be sent, unless it was refused for good or rests. One whose time is
+    /// over goes first, so nothing its recipient answers to another keeps it from its end.
+    fn note_owed(&mut self, item: &OutboxItem) {
+        if !item.delivery_pending() || self.rests(item) {
+            return;
+        }
+        if self.is_too_old(item) {
+            self.lanes
+                .send_now(item.to, &item.msg_id, item.unreached, false);
+        } else {
+            self.lanes
+                .message_due(item.to, item.place(), item.unreached);
+        }
     }
 
     /// What became of `msg_ids`, which the outbox held when the app had told its first `told`
@@ -3420,7 +3504,8 @@ impl App {
             self.give_up_outbox(item).await?;
             return Ok(Step::Over);
         }
-        if held && !trying.begun {
+        // Nor does a try begin while the recipient's Dispatch has the messages wait.
+        if !trying.begun && (held || self.is_limited(&item.to, Some(&item.msg_id)).await?) {
             return Ok(Step::Over);
         }
         // Without an answer to its look at its own entry the app asks nobody: the message
@@ -3444,11 +3529,16 @@ impl App {
             (Some(error), ..) => self.try_failed(lane, trying, &mut item, error).await?,
             (_, Some(error), _) => self.append_failed(lane, trying, &mut item, error).await?,
             _ if held => Tried::Held,
+            // Nothing more is asked of a silent Dispatch, so the lane needs no turn for the rest,
+            // nor for what a document read again shows.
+            _ if lane.silent.is_none() && !trying.rereads() && self.turn_is_over(&lane.mark) => {
+                return Ok(Step::GivesWay);
+            }
             (.., Some(corrected)) => self.ask_corrected(trying, &item, corrected).await?,
             _ => self.deliver(lane, trying, &mut item).await?,
         };
         let tried = match tried {
-            Tried::Ask(_) | Tried::Again if held => Tried::Held,
+            Tried::Ask(_) | Tried::Again | Tried::GivesBack if held => Tried::Held,
             tried => tried,
         };
         let counts = !matches!(tried, Tried::Untimed(_));
@@ -3456,10 +3546,19 @@ impl App {
         match tried {
             Tried::Ask(request) => return Ok(Step::Ask(request)),
             Tried::Again => return Ok(Step::Again),
+            Tried::GivesWay => return Ok(Step::GivesWay),
+            Tried::GivesBack => return Ok(Step::GivesBack),
             Tried::Held => {}
             Tried::Withdraw => ends = true,
             Tried::Accepted(answer) => return self.accepted(trying, item, &answer).await,
             Tried::Queued(why) | Tried::Untimed(why) => item.last_error = Some(why),
+            // Only a read of the recipient's `identity.json` begun after it that brings the same
+            // again shows that the recipient isn't at another Dispatch: until then the message
+            // stays queued as it was. The app follows its own by itself, so one to the own
+            // identity never counts.
+            Tried::Undeliverable(why, UndeliverableReason::NotHosted) if !trying.confirmed => {
+                item.last_error = Some(why);
+            }
             Tried::Undeliverable(why, reason) => {
                 item.last_error = Some(why);
                 item.count_undeliverable(self.now(), reason);
@@ -3696,14 +3795,10 @@ impl App {
     /// holds none and no kept peer (Dispatch spec 7), and its certificate has `reply.add`. A row
     /// a restore brought back that nothing verified since doesn't count (Dispatch spec 12.4).
     pub(super) async fn reply_grant_owed(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
-        use super::admission::observations::verified_row;
         if !self.state.cert.has_permission(Permission::ReplyAdd) {
             return Ok(false);
         }
-        let reader = self.reader();
-        // A restored row nothing verified since doesn't count as held (Dispatch spec 12.4).
-        Ok(!verified_row(&reader, false, pubky).await?
-            && !verified_row(&reader, true, pubky).await?)
+        Ok(!self.knows(pubky).await?)
     }
 
     /// The reply grant for `pubky`, unless it isn't owed ([`App::reply_grant_owed`]). It is
@@ -3767,34 +3862,55 @@ impl App {
         }
         // A fresh copy that another read brought meanwhile stands for the one the lane couldn't
         // read.
-        trying.unreached =
-            self.lanes.just_read(&to, self.now()) == Some(true) && self.read_is_due(&to).await?;
+        let read = self.lanes.just_read(&to, self.now());
+        let brought_none = matches!(read, Some(Brought::Nothing | Brought::Cut));
+        trying.unreached = brought_none && self.read_is_due(&to).await?;
+        let is_in_doubt = trying.rereads() && read.is_none();
         let doc = match self.lane_doc(&to).await {
-            Ok(Some(doc)) => doc,
-            Ok(None) => return Ok(Tried::Ask(self.ask_lane_doc(&to))),
+            Ok(Some(doc)) if !is_in_doubt => doc,
+            Ok(_) => return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask)),
             Err(error) => return queued_or(error),
         };
         match trying.reread.take() {
             None => {}
-            Some(Reread::Address(answered, generation, tried)) => {
+            Some(Reread::Address(answered, generation, why)) => {
                 self.peer_rereads.insert(to, self.now());
                 if *doc.inbox() == answered && doc.generation() == generation {
-                    let was_read = self.lanes.just_read(&to, self.now()) == Some(false);
-                    return Ok(if was_read {
-                        *tried
-                    } else {
-                        tried.not_confirmed()
-                    });
+                    return Ok(Tried::Queued(why));
+                }
+            }
+            Some(Reread::NotHosted { by, reads, why }) => {
+                self.peer_rereads.insert(to, self.now());
+                if by == (doc.hash(), self.authority()) {
+                    let same = match read {
+                        Some(Brought::Copy(number, copy)) if copy == by.0 => Some(number),
+                        _ => None,
+                    };
+                    // One that began before the answer is followed by another.
+                    if same.is_some_and(|number| number <= reads) {
+                        trying.reread = Some(Reread::NotHosted { by, reads, why });
+                        return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask));
+                    }
+                    trying.confirmed = same.is_some();
+                    return Ok(Tried::Undeliverable(why, UndeliverableReason::NotHosted));
                 }
             }
             Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
         }
+        // Whatever the app learnt of that directory while the lane waited for a place counts, and
+        // not the one the try keeps.
+        let requests = &self.peer_requests;
+        trying.directory = trying
+            .directory
+            .take()
+            .filter(|(read, mark)| requests.shows_newest(mark, read.directory_version));
         // The directory just read isn't of the copy held now, which it may have brought itself, or
         // it was out of date already when it came: it is read again, once a lane. A recipient that
         // names a newer document at each read would keep the app reading, so its messages wait for
         // the next flush.
         let read = trying.directory.as_ref();
-        if std::mem::take(&mut trying.unkept) || read.is_some_and(|read| !read.is_under(&doc)) {
+        if std::mem::take(&mut trying.unkept) || read.is_some_and(|(read, _)| !read.is_under(&doc))
+        {
             trying.directory = None;
             if std::mem::replace(&mut lane.reread, true) {
                 let why = "Dispatch spec 8.1: each read of the recipient's directory was out of \
@@ -3810,6 +3926,9 @@ impl App {
         if trying.at.as_ref() != Some(&at) {
             trying.at = Some(at);
             trying.own_identity = OwnIdentity::IfOlder;
+        }
+        if !own && !self.lane_fits_at(lane, &doc) {
+            return Ok(Tried::GivesBack);
         }
         // One that was never sent isn't sent now either: the recipient may have removed an app
         // since.
@@ -3851,17 +3970,16 @@ impl App {
             } else {
                 // A cached directory that leaves no app is read again once before the
                 // recipient counts as unreachable (Dispatch spec 8.1).
-                let read = trying.directory.take();
-                let just_read = read.is_some();
-                let directory = match read {
-                    Some(directory) => Some(*directory),
+                let read = trying.directory.as_ref().map(|(read, _)| read.as_ref());
+                let cached = match read {
+                    Some(_) => None,
                     None => self.usable_directory(&to, &doc).await?,
                 };
-                if let Some(directory) = directory {
-                    let routes = self.choose(&to, &doc, &directory, &message).await?;
+                if let Some(directory) = read.or(cached.as_ref()) {
+                    let routes = self.choose(&to, &doc, directory, &message).await?;
                     if !routes.is_empty() {
                         routed = Some((routes, directory.apps_version));
-                    } else if just_read {
+                    } else if read.is_some() {
                         return queued_or(no_reachable_app());
                     }
                 }
@@ -3873,6 +3991,11 @@ impl App {
         if let Some(stopped) = self.judge_deadline(item, trying.by_deadline()).await? {
             return Ok(stopped);
         }
+        // The append that uses up the code is never given up for others.
+        if !own && item.invite_code.is_some() && !self.lane_may_stay(lane) {
+            return Ok(Tried::GivesBack);
+        }
+        trying.directory = None;
         let sealed = match routed {
             Some((routes, apps_version)) => match seal(item, &doc, &routes, apps_version) {
                 Ok(sealed) => Some(sealed),
@@ -3948,9 +4071,9 @@ impl App {
             return Ok(None);
         }
         // Nothing is sent to an identity seen equivocating, so nothing is granted for it
-        // either (Dispatch spec 4.3).
-        if let Err(error) = self.refuse_equivocated(&item.to).await {
-            return queued_or(error).map(Some);
+        // either (Dispatch spec 4.3). The try only looks for a newer document of theirs.
+        if self.has_equivocated(&item.to).await? {
+            return Ok(None);
         }
         if let Some(stopped) = self.judge_deadline(item, by_deadline).await? {
             return Ok(Some(stopped));
@@ -4024,19 +4147,16 @@ impl App {
         }
         trying.unreached |= no_answer(&error);
         let unverified = is_unverified(&error);
-        let tried = queued_or(error)?;
-        let gone = matches!(
-            tried,
-            Tried::Undeliverable(_, UndeliverableReason::NotHosted)
-        );
-        if own || !(unverified || gone) {
-            return Ok(tried);
-        }
+        let (why, gone) = match queued_or(error)? {
+            Tried::Undeliverable(why, UndeliverableReason::NotHosted) if !own => (why, true),
+            Tried::Queued(why) if !own && unverified => (why, false),
+            tried => return Ok(tried),
+        };
         trying.maybe_accepted |= unverified && item.envelope_sent;
         if !self.may_reread(&item.to) {
-            return Ok(tried.not_confirmed());
+            return Ok(Tried::Queued(why));
         }
-        self.read_again(lane, trying, item, tried).await
+        self.read_again(lane, trying, item, why, gone).await
     }
 
     /// Whether what a counterparty's Dispatch answered may have the `identity.json` of `pubky`
@@ -4048,24 +4168,34 @@ impl App {
         !self.peer_rereads.contains_key(pubky)
     }
 
-    /// Read the recipient's `identity.json` again, once a lane: the service at the address held
-    /// is no longer its own. The try goes on at the address and generation the newest copy
-    /// names, or comes to `tried` if they are the same.
+    /// Have the recipient's `identity.json` read again, once while anything is due to it: the
+    /// service at the address held is no longer its own. The next turn begins with that read, as
+    /// this one may have no time left for a whole one. The try goes on at another address or
+    /// generation that the newest copy names, or comes to what the service said if they are the
+    /// same. If that was that it doesn't host the recipient (`gone`), any newer copy counts, and a
+    /// read under way that shows none is followed by another.
     async fn read_again(
         &mut self,
         lane: &mut Lane,
         trying: &mut Trying,
         item: &OutboxItem,
-        tried: Tried,
+        why: String,
+        gone: bool,
     ) -> Result<Tried, AppError> {
         let held = identity::held_copy(&self.reader(), &item.to).await?;
         let Some((held, _)) = held.filter(|_| !lane.reread) else {
-            return Ok(tried.not_confirmed());
+            return Ok(Tried::Queued(why));
         };
-        lane.reread = true;
-        let (inbox, generation) = (held.inbox().clone(), held.generation());
-        trying.reread = Some(Reread::Address(inbox, generation, Box::new(tried)));
-        Ok(Tried::Ask(self.ask_lane_doc(&item.to)))
+        trying.reread = Some(if gone {
+            Reread::NotHosted {
+                by: (held.hash(), self.authority()),
+                reads: self.peer_requests.reads,
+                why,
+            }
+        } else {
+            Reread::Address(held.inbox().clone(), held.generation(), why)
+        });
+        Ok(Tried::GivesBack)
     }
 
     /// Append the envelope `sealed` now, or without one the envelope sent before, unless a hold or the
@@ -4133,9 +4263,11 @@ impl App {
                 };
                 Came::Appended(result.map_err(Into::into))
             };
+            let redeems = item.invite_code.is_some();
             return Ok(Tried::Ask(self.lane_request(
                 Address::of(doc),
                 true,
+                redeems,
                 start,
                 finish,
             )));
@@ -4224,9 +4356,8 @@ impl App {
                     _ => self.state.own_doc.clone(),
                 };
                 if !own && !lane.reread && names_unlisted_app(&item.to, &doc, &current) {
-                    lane.reread = true;
                     trying.reread = Some(Reread::NewApp(current));
-                    return Ok(Tried::Ask(self.ask_lane_doc(&item.to)));
+                    return Ok(Tried::GivesBack);
                 }
                 self.take_stale_key(&item.to, &doc, &current).await?;
                 Ok(Tried::Again)
@@ -4245,11 +4376,11 @@ impl App {
                 self.mark_directory_stale(&item.to).await?;
                 // Sent at the new service once the recipient's identity.json names it
                 // (Dispatch spec 11). The app follows its own by itself.
-                let tried = Tried::Queued("moved".into());
+                let why = "moved".to_owned();
                 if own {
-                    return Ok(tried);
+                    return Ok(Tried::Queued(why));
                 }
-                self.read_again(lane, trying, item, tried).await
+                self.read_again(lane, trying, item, why, false).await
             }
             error => self.try_failed(lane, trying, item, error).await,
         }

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -33,6 +33,9 @@ use crate::testing::DISPATCH_ORIGIN as ORIGIN;
 use crate::testing::{Fault, PeerDispatch};
 use crate::transport::{BoxFuture, Request, Response, Transport};
 
+mod limited;
+mod turns;
+
 /// The requests of a first message to a contact, in the order its lane makes them: its
 /// `identity.json`, the delivery of the own one, its directory, and the message.
 pub(super) const FIRST_MESSAGE: [&str; 4] = ["identity.json", "peers", "directory", "inbox"];
@@ -51,22 +54,78 @@ pub(super) struct Contact {
 /// them, while one is set.
 struct Silent {
     inner: Arc<dyn Transport>,
+    clock: Arc<crate::clock::TestClock>,
     route: Mutex<Option<&'static str>>,
     fails: Mutex<Option<&'static str>>,
+    /// It answers the next request to the route it leaves unanswered.
+    answers_one: AtomicBool,
+    /// It takes the requests it leaves unanswered.
+    takes: AtomicBool,
+    /// How long after a request its answer comes, by the clock.
+    slow_ms: AtomicU64,
+    /// When a request without an answer ends, by the clock, and how many did.
+    limit_ms: AtomicU64,
+    timed_out: AtomicUsize,
+    /// Whose requests under way are counted together, if they are.
+    counted: Mutex<Option<Arc<Latent>>>,
+    /// The paths asked, in order.
+    paths: Mutex<Vec<String>>,
+}
+
+impl Silent {
+    fn new(inner: Arc<dyn Transport>, clock: &Arc<crate::clock::TestClock>) -> Self {
+        Self {
+            inner,
+            clock: Arc::clone(clock),
+            route: Mutex::default(),
+            fails: Mutex::default(),
+            answers_one: AtomicBool::default(),
+            takes: AtomicBool::default(),
+            slow_ms: AtomicU64::default(),
+            limit_ms: AtomicU64::new(u64::MAX),
+            timed_out: AtomicUsize::default(),
+            counted: Mutex::default(),
+            paths: Mutex::default(),
+        }
+    }
 }
 
 impl Transport for Silent {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let path = request.path_and_query.split('?').next().unwrap_or_default();
             let route = path.rsplit('/').next().unwrap_or_default().to_owned();
-            while *self.route.lock().unwrap() == Some(route.as_str()) {
+            self.paths.lock().unwrap().push(path.to_owned());
+            let counted = self.counted.lock().unwrap().clone();
+            let _under_way = counted.as_deref().map(Latent::one_under_way);
+            let began_ms = self.clock.now_ms();
+            let took_ms = || self.clock.now_ms() - began_ms;
+            let mut request = Some(request);
+            let mut answer = None;
+            if self.takes.load(Ordering::SeqCst) {
+                answer = Some(self.inner.send(request.take().unwrap()).await);
+            }
+            let is_silent = || *self.route.lock().unwrap() == Some(route.as_str());
+            let answers = is_silent() && self.answers_one.swap(false, Ordering::SeqCst);
+            while is_silent() && !answers || took_ms() < self.slow_ms.load(Ordering::SeqCst) {
+                if took_ms() >= self.limit_ms.load(Ordering::SeqCst) {
+                    self.timed_out.fetch_add(1, Ordering::SeqCst);
+                    return Err(TransportError::Timeout);
+                }
                 tokio::task::yield_now().await;
             }
             if *self.fails.lock().unwrap() == Some(route.as_str()) {
                 return Err(TransportError::Timeout);
             }
-            self.inner.send(request).await
+            match (answer, request) {
+                (Some(answer), _) => answer,
+                (None, Some(request)) => self.inner.send(request).await,
+                (None, None) => unreachable!("it was sent, so there is an answer"),
+            }
         })
     }
 }
@@ -77,7 +136,8 @@ impl Contact {
         let key = identity(name);
         let pubky = key.public();
         let clock = Arc::clone(&s.w.clock);
-        let dispatch = PeerDispatch::new(key, origin, clock, Arc::clone(&s.w.homeserver));
+        let homeserver = Arc::clone(&s.w.homeserver);
+        let dispatch = PeerDispatch::new(key, origin, clock, homeserver);
         dispatch
             .add_app(
                 "shop",
@@ -86,11 +146,7 @@ impl Contact {
                 false,
             )
             .unwrap();
-        let silent = Arc::new(Silent {
-            inner: dispatch.transport(),
-            route: Mutex::default(),
-            fails: Mutex::default(),
-        });
+        let silent = Arc::new(Silent::new(dispatch.transport(), &s.w.clock));
         s.router
             .add(origin, Arc::clone(&silent) as Arc<dyn Transport>);
         Self {
@@ -177,6 +233,19 @@ async fn lane_after(app: &mut App, to: &[u8; 32], answered: usize) -> (PeerWork,
     (work, ask)
 }
 
+/// Queue messages for Carol and stop with the next request after `answered` replies.
+async fn outgoing_lane<const MESSAGES: usize>(
+    s: &Setup,
+    answered: usize,
+) -> (App, Contact, Vec<String>, PeerWork, StepAsk) {
+    let (mut app, _) = latent_app(s).await;
+    let carol = Contact::new(s, "carol");
+    let ids = queue_to(s, &mut app, &[carol.pubky; MESSAGES]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+    (app, carol, ids, work, ask)
+}
+
 /// Make `ask`, a request for `part` of [`FIRST_MESSAGE`], which gets its answer once the
 /// returned future is polled again. What is asked meanwhile is answered.
 async fn out(
@@ -198,13 +267,22 @@ async fn highest_seen(app: &App) -> Vec<u64> {
     floors.into_iter().map(|(_, n)| n).collect()
 }
 
-/// Make `ask` and every request that follows from it.
+/// Make `ask` and every request that follows from it, also in the next turns.
 async fn finish(app: &mut App, work: &PeerWork, ask: StepAsk) {
     let mut next = Some(ask);
     while let Some(ask) = next {
         let answer = ask.ask().await;
-        next = app.peer_step(work, Some(answer)).await.unwrap();
+        next = next_ask(app, work, answer).await;
     }
+}
+
+/// The request that follows from `answer`, in the next turn if this one ends with it.
+async fn next_ask(app: &mut App, work: &PeerWork, answer: StepAnswer) -> Option<StepAsk> {
+    let next = app.peer_step(work, Some(answer)).await.unwrap();
+    if next.is_none() && app.work_due().contains(work) {
+        return app.peer_step(work, None).await.unwrap();
+    }
+    next
 }
 
 async fn drive(app: &mut App) {
@@ -222,7 +300,7 @@ async fn test_lanes_silent_contacts_hold_up_nobody_else() {
     for part in FIRST_MESSAGE {
         let s = Setup::new(false);
         let (mut app, latent) = latent_app(&s).await;
-        let silent: Vec<Contact> = (0..47)
+        let silent: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE + 15)
             .map(|n| Contact::new(&s, &format!("silent-{n}")))
             .collect();
         let mut ids = Vec::new();
@@ -242,7 +320,7 @@ async fn test_lanes_silent_contacts_hold_up_nobody_else() {
             let bob = s.w.bob.public();
             let mut app = shared.lock().await;
             let id = app.queue(note_to_bob(&s, "apart")).await.unwrap();
-            app.flush_message_apart(&id).await.unwrap();
+            app.flush_message_at_once(&id).await.unwrap();
             assert_eq!(app.work_due().len(), 1);
             drop(app);
             // Whichever of the two takes it up.
@@ -388,11 +466,7 @@ async fn test_lanes_reply_grant_is_written_once_over_a_crash() {
 #[tokio::test]
 async fn test_lanes_reply_grant_removed_meanwhile_is_written_before_the_append() {
     let s = Setup::new(false);
-    let (mut app, _) = latent_app(&s).await;
-    let carol = Contact::new(&s, "carol");
-    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-    app.flush_outbox_apart().await.unwrap();
-    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND - 1).await;
+    let (mut app, carol, ids, work, ask) = outgoing_lane::<1>(&s, APPEND - 1).await;
     assert_eq!(grants_to(&s, &carol.pubky), 1);
     app.remove_reply(&carol.pubky).await.unwrap();
     finish(&mut app, &work, ask).await;
@@ -472,11 +546,7 @@ async fn test_lanes_reply_grant_is_owed_until_the_envelope_goes() {
 async fn test_lanes_message_taken_back_meanwhile_isnt_sent() {
     for answered in 0..APPEND {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let carol = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let (mut app, carol, ids, work, ask) = outgoing_lane::<2>(&s, answered).await;
         assert!(app.withdraw_message("sample", &ids[0]).await.unwrap());
         finish(&mut app, &work, ask).await;
         assert_eq!(carol.dispatch.received(), ids[1..], "{answered}");
@@ -491,11 +561,7 @@ async fn test_lanes_message_taken_back_meanwhile_isnt_sent() {
 async fn test_lanes_contact_held_meanwhile_gets_nothing() {
     for answered in 0..APPEND {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let carol = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let (mut app, carol, ids, work, ask) = outgoing_lane::<2>(&s, answered).await;
         app.hold_queued(&carol.pubky).await.unwrap();
         let answer = ask.ask().await;
         let requests = s.router.log().len();
@@ -557,11 +623,7 @@ async fn test_lanes_answer_of_another_lane_changes_nothing() {
 async fn test_lanes_contact_that_moved_meanwhile_is_asked_at_its_new_dispatch() {
     for (answered, read_meanwhile) in [(1, false), (1, true), (2, false), (2, true)] {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let old = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[old.pubky]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &old.pubky, answered).await;
+        let (mut app, old, ids, work, ask) = outgoing_lane::<1>(&s, answered).await;
         let new = Contact::at(&s, "carol", "https://new.example");
         app.know(&new.pubky).await;
         if read_meanwhile {
@@ -585,11 +647,7 @@ async fn test_lanes_contact_that_moved_meanwhile_is_asked_at_its_new_dispatch() 
 async fn test_lanes_contact_no_longer_hosted_is_looked_up_again() {
     for (answered, part) in FIRST_MESSAGE.into_iter().enumerate().skip(1) {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let old = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[old.pubky]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &old.pubky, answered).await;
+        let (mut app, old, ids, work, ask) = outgoing_lane::<1>(&s, answered).await;
         let gone = pubky_dispatch_core::http::not_hosted_current();
         old.dispatch.fail_next(part, ErrorCode::NotFound, gone);
         let new = Contact::at(&s, "carol", "https://new.example");
@@ -601,16 +659,131 @@ async fn test_lanes_contact_no_longer_hosted_is_looked_up_again() {
     }
 }
 
+/// A Dispatch that says the contact moved, or whose answer doesn't verify, has the contact's
+/// `identity.json` read again, and the message goes to the one named there now. As long as it names
+/// the same one, that isn't asked again before the next flush, also if the document changed in
+/// something else, or the app took a renewed certificate during the read.
+#[tokio::test]
+async fn test_lanes_dispatch_still_named_is_not_asked_again() {
+    for moved in [true, false] {
+        for case in ["new service", "newer document", "certificate renewed"] {
+            let s = Setup::new(false);
+            let (mut app, _) = latent_app(&s).await;
+            let old = Contact::new(&s, "carol");
+            let ids = queue_to(&s, &mut app, &[old.pubky]).await;
+            app.flush_outbox_apart().await.unwrap();
+            let (work, ask) = lane_after(&mut app, &old.pubky, APPEND).await;
+            if moved {
+                old.dispatch
+                    .fail_next("inbox", ErrorCode::Moved, json!(null));
+            } else {
+                old.dispatch.sign_with(Some([7; 32]));
+            }
+            let answer = ask.ask().await;
+            old.dispatch.sign_with(None);
+            let next = next_ask(&mut app, &work, answer).await;
+            let ask = next.expect("the contact is looked up");
+            let new = || Contact::at(&s, "carol", "https://new.example");
+            let mut at_new = None;
+            match case {
+                "new service" => at_new = Some(new()),
+                "newer document" => old.next_doc(|_| {}),
+                _ => renew(&s, &mut app).await,
+            }
+            finish(&mut app, &work, ask).await;
+            assert_eq!(old.asked("POST inbox"), 1, "{case}, moved: {moved}");
+            let at_new = if let Some(at_new) = at_new {
+                at_new
+            } else {
+                let left = app.delivery(&ids[0]).await.unwrap();
+                assert!(
+                    matches!(left, Some(Delivery::Queued { tries: 1, .. })),
+                    "{case}, moved: {moved}: {left:?}"
+                );
+                let at_new = new();
+                s.w.clock.advance_ms(DOC_CACHE_MS);
+                app.flush_outbox().await.unwrap();
+                at_new
+            };
+            assert_eq!(at_new.dispatch.received(), ids, "{case}, moved: {moved}");
+        }
+    }
+}
+
+/// A look-up of `contact` by the host, whose answer from the Homeserver is there but comes only
+/// once somebody waits for it.
+async fn look_up_under_way(
+    app: &mut App,
+    contact: &Contact,
+    latent: &Latent,
+) -> BoxFuture<'static, crate::app::PeerAnswer> {
+    let begun = app.begin_identity_lookup(&contact.pubky, true).await;
+    let ask = begun.unwrap().ask.unwrap();
+    contact.silence(latent, FIRST_MESSAGE[0]);
+    let mut under_way: BoxFuture<'static, _> = Box::pin(ask.ask());
+    assert!(under_way.as_mut().now_or_never().is_none());
+    contact.answer(latent);
+    under_way
+}
+
+/// A contact whose Dispatch never hosts it again reaches the last refusal of a message: each try
+/// counts whose reads show the same document, also where a look-up is under way at every one.
+#[tokio::test]
+async fn test_lanes_not_hosted_for_good_ends_a_message_whatever_is_looked_up() {
+    for looks_up in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, latent) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        for left in (0..crate::app::UNDELIVERABLE_TRIES).rev() {
+            app.flush_outbox_apart().await.unwrap();
+            let due = app.work_due();
+            let work = due.iter().find(|work| work.contact() == carol.pubky);
+            let work = work.expect("its lane is due").clone();
+            let gone = pubky_dispatch_core::http::not_hosted_current();
+            carol.dispatch.fail_next("peers", ErrorCode::NotFound, gone);
+            let (mut next, mut look_up) = (app.peer_step(&work, None).await.unwrap(), None);
+            while let Some(ask) = next {
+                if looks_up && look_up.is_none() {
+                    look_up = Some(look_up_under_way(&mut app, &carol, &latent).await);
+                }
+                let answer = ask.ask().await;
+                next = next_ask(&mut app, &work, answer).await;
+            }
+            let delivery = app.delivery(&ids[0]).await.unwrap();
+            assert_eq!(delivery.is_some(), left > 0, "{looks_up}: {delivery:?}");
+            s.w.clock
+                .advance_ms(crate::app::UNDELIVERABLE_TRY_SPACING_MS);
+        }
+        assert!(carol.dispatch.received().is_empty());
+    }
+}
+
 /// The `404` of a Dispatch that doesn't host the contact counts only with a read of the
-/// contact's `identity.json` after it that shows no change. At what would be the last refusal
-/// of a message, the contact is there again under the next generation, the read failed, or
-/// another message had it made just before: none of them ends the message.
+/// contact's `identity.json` after it that brings the one it was for, to the app it was for. At
+/// what would be the last refusal of a message, the contact is there again under the next
+/// generation, also where a look-up already under way still shows the earlier one or is the only
+/// one that shows the next, the app takes a renewed certificate meanwhile, the read or the look-up
+/// under way failed, the read brought an earlier document, or another message had it made just
+/// before: none of them ends the message.
 #[tokio::test]
 async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again() {
-    for case in ["next generation", "read failed", "read just before"] {
+    for case in [
+        "next generation",
+        "next generation after a look-up under way",
+        "next generation and an earlier clock after a look-up under way",
+        "next generation by a look-up under way",
+        "certificate renewed",
+        "read failed",
+        "read failed that was under way",
+        "read brought an earlier one",
+        "read just before",
+    ] {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
+        let (mut app, latent) = latent_app(&s).await;
         let carol = Contact::new(&s, "carol");
+        let earlier = s.w.homeserver.file(carol.pubky, IDENTITY_PATH).unwrap();
+        carol.next_doc(|body| body.generation += 1);
         let gone = || {
             let gone = pubky_dispatch_core::http::not_hosted_current();
             carol.dispatch.fail_next("peers", ErrorCode::NotFound, gone);
@@ -630,17 +803,48 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
         }
         app.flush_message_apart(&ids[0]).await.unwrap();
         let answered = usize::from(case != "read just before");
-        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let (work, mut ask) = lane_after(&mut app, &carol.pubky, answered).await;
         gone();
         let published = s.w.homeserver.file(carol.pubky, IDENTITY_PATH).unwrap();
+        let next_generation = || carol.next_doc(|body| body.generation += 1);
+        let mut look_up = None;
         match case {
-            "next generation" => carol.next_doc(|body| body.generation += 1),
+            "next generation" => next_generation(),
+            "next generation after a look-up under way"
+            | "next generation and an earlier clock after a look-up under way" => {
+                look_up = Some(look_up_under_way(&mut app, &carol, &latent).await);
+                if case.contains("clock") {
+                    s.w.clock.set_ms(s.w.clock.now_ms() - 1);
+                }
+                next_generation();
+            }
+            "next generation by a look-up under way" => {
+                next_generation();
+                look_up = Some(look_up_under_way(&mut app, &carol, &latent).await);
+                s.w.homeserver.put(carol.pubky, IDENTITY_PATH, earlier);
+            }
+            "certificate renewed" => {
+                let refused = ask.ask().await;
+                let next = next_ask(&mut app, &work, refused).await;
+                ask = next.expect("the contact is looked up");
+                renew(&s, &mut app).await;
+            }
             "read failed" => s.w.homeserver.remove(carol.pubky, IDENTITY_PATH),
+            "read failed that was under way" => {
+                s.w.homeserver.remove(carol.pubky, IDENTITY_PATH);
+                look_up = Some(look_up_under_way(&mut app, &carol, &latent).await);
+                let same = published.clone();
+                s.w.homeserver.put(carol.pubky, IDENTITY_PATH, same);
+            }
+            "read brought an earlier one" => {
+                s.w.homeserver.put(carol.pubky, IDENTITY_PATH, earlier);
+            }
             _ => {}
         }
         finish(&mut app, &work, ask).await;
-        if case == "next generation" {
-            assert_eq!(carol.dispatch.received(), ids);
+        drop(look_up);
+        if !case.starts_with("read") {
+            assert_eq!(carol.dispatch.received(), ids, "{case}");
             continue;
         }
         let delivery = app.delivery(&ids[0]).await.unwrap();
@@ -648,6 +852,12 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
             matches!(delivery, Some(Delivery::Queued { .. })),
             "{case}: {delivery:?}"
         );
+        if case == "read brought an earlier one" {
+            // That a read confirmed the tries before says nothing about this one, nor the next.
+            s.w.clock.advance_ms(SENDER_REREAD_MS);
+            gone();
+            assert_eq!(app.flush_outbox().await.unwrap().queued, ids, "{case}");
+        }
         // The next refusal counts, as the read after it shows no change.
         s.w.homeserver.put(carol.pubky, IDENTITY_PATH, published);
         s.w.clock.advance_ms(SENDER_REREAD_MS);
@@ -725,20 +935,37 @@ async fn test_lanes_call_waits_for_its_own_message_alone() {
     }
 }
 
-/// The contact of a message a call sends by itself needs no free place, but takes one: a flush
-/// has that many fewer contacts asked meanwhile.
+/// The contact of a message a call sends at once needs no free place, but takes one: a flush has
+/// that many fewer contacts asked meanwhile. One of a message sent by itself waits for its turn.
 #[tokio::test]
-async fn test_lanes_contact_of_a_message_sent_by_itself_takes_a_place() {
+async fn test_lanes_contact_of_a_message_sent_at_once_takes_a_place() {
     let s = Setup::new(false);
     let (mut app, _) = latent_app(&s).await;
     let to: Vec<_> = (0..PEERS_ASKED_AT_ONCE + 2)
         .map(|n| Contact::new(&s, &format!("contact-{n}")).pubky)
         .collect();
     let ids = queue_to(&s, &mut app, &to).await;
-    app.flush_message_apart(&ids[0]).await.unwrap();
-    let _open = lane_after(&mut app, &to[0], 0).await;
-    app.flush_outbox_apart().await.unwrap();
-    assert_eq!(app.work_due().len(), PEERS_ASKED_AT_ONCE - 1);
+    app.flush_message_at_once(&ids[0]).await.unwrap();
+    let mut open = vec![lane_after(&mut app, &to[0], 0).await];
+    for id in &ids[1..] {
+        app.flush_message_apart(id).await.unwrap();
+    }
+    for contact in &to[1..PEERS_ASKED_AT_ONCE] {
+        open.push(lane_after(&mut app, contact, 0).await);
+    }
+    assert!(app.work_due().is_empty());
+
+    let last = PEERS_ASKED_AT_ONCE + 1;
+    app.flush_message_at_once(&ids[last]).await.unwrap();
+    let due = app.work_due();
+    assert_eq!(
+        due.iter().map(PeerWork::contact).collect::<Vec<_>>(),
+        [to[last]]
+    );
+    open.push(lane_after(&mut app, &to[last], 0).await);
+    open.pop();
+    open.pop();
+    assert_eq!(app.work_due().len(), 1);
 }
 
 /// While a lane works through what a flush noted, a message sent by itself goes right after the
@@ -748,11 +975,7 @@ async fn test_lanes_contact_of_a_message_sent_by_itself_takes_a_place() {
 async fn test_lanes_message_sent_by_itself_goes_next() {
     for answered in 0..FIRST_MESSAGE.len() {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let carol = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[carol.pubky; 5]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let (mut app, carol, ids, work, ask) = outgoing_lane::<5>(&s, answered).await;
         let new = queue_to(&s, &mut app, &[carol.pubky]).await;
         app.flush_message_apart(&new[0]).await.unwrap();
         app.flush_message_apart(&ids[3]).await.unwrap();
@@ -1406,6 +1629,10 @@ struct Restless {
 }
 
 impl Transport for Restless {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.dispatch.transport().sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let left = self.left.load(Ordering::SeqCst);
         if request.path_and_query.ends_with("/directory") && left > 0 {
@@ -1647,11 +1874,7 @@ async fn test_lanes_document_taken_late_keeps_the_newer_copy() {
 async fn test_lanes_document_asked_for_long_ago_is_read_once_more() {
     for failed in [false, true] {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let carol = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &carol.pubky, 0).await;
+        let (mut app, carol, ids, work, ask) = outgoing_lane::<1>(&s, 0).await;
         s.w.homeserver.set_down(failed);
         let answer = ask.ask().await;
         s.w.homeserver.set_down(false);
@@ -1761,7 +1984,7 @@ async fn test_lanes_flush_reads_the_outbox_once() {
     // Values read by key, scans and commits, first of the flush, then of the lanes. A lane takes
     // two steps here, before and after the read that fails, and each looks up the one row of the
     // reply grant the app holds. That asks nothing of any server.
-    let (flush, lane) = ((1, 5, 0), 19);
+    let (flush, lane) = ((1, 5, 0), 16);
     assert_eq!(costs, [(flush, (lane, 0, 0)), (flush, (47 * lane, 0, 0))]);
 }
 
@@ -1888,7 +2111,7 @@ async fn test_lanes_step_without_a_request_takes_its_contact_off_the_list() {
     for case in ["taken back", "held", "too old", "equivocating", "identity"] {
         let s = Setup::new(false);
         let (mut app, _) = latent_app(&s).await;
-        let contacts: Vec<Contact> = (0..PEERS_ASKED_AT_ONCE + 2)
+        let contacts: Vec<Contact> = (0..=PEERS_ASKED_AT_ONCE)
             .map(|n| Contact::new(&s, &format!("contact-{n}")))
             .collect();
         let to: Vec<[u8; 32]> = contacts.iter().map(|contact| contact.pubky).collect();
@@ -1912,11 +2135,9 @@ async fn test_lanes_step_without_a_request_takes_its_contact_off_the_list() {
             let due = app.work_due();
             due.iter().map(PeerWork::contact).collect()
         };
-        let stays = *to.iter().max().unwrap();
-        assert!(
-            !listed(&app).contains(&stays),
-            "{case}: it has no place yet"
-        );
+        let before = listed(&app);
+        let mut waiting = to.iter().filter(|to| !before.contains(*to));
+        let stays = *waiting.next().expect("one has no place yet");
         for (n, (to, id)) in to.iter().zip(&first).enumerate() {
             if *to == stays {
                 continue;
@@ -2001,11 +2222,7 @@ async fn test_lanes_owed_identity_goes_to_the_address_named_now() {
 #[tokio::test]
 async fn test_lanes_owed_identity_goes_after_the_message_out() {
     let s = Setup::new(false);
-    let (mut app, _) = latent_app(&s).await;
-    let carol = Contact::new(&s, "carol");
-    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-    app.flush_outbox_apart().await.unwrap();
-    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+    let (mut app, carol, ids, work, ask) = outgoing_lane::<1>(&s, APPEND).await;
     s.remove_an_app(&mut app).await;
     finish(&mut app, &work, ask).await;
     assert_eq!(carol.dispatch.received(), ids);
@@ -2021,11 +2238,7 @@ async fn test_lanes_owed_identity_goes_after_the_message_out() {
 async fn test_lanes_silence_counts_whatever_the_request_was_made_under() {
     for (answered, part) in FIRST_MESSAGE.into_iter().enumerate().skip(1) {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let carol = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let (mut app, carol, ids, work, ask) = outgoing_lane::<1>(&s, answered).await;
         *carol.silent.fails.lock().unwrap() = Some(part);
         let answer = ask.ask().await;
         s.remove_an_app(&mut app).await;
@@ -2205,11 +2418,7 @@ async fn test_lanes_message_is_kept_as_possibly_sent_before_it_leaves() {
 async fn test_lanes_message_being_sent_isnt_taken_back_as_unsent() {
     for answered in 0..=APPEND {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let carol = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let (mut app, carol, ids, work, ask) = outgoing_lane::<1>(&s, answered).await;
         let taken = app
             .withdraw_unsent_message("sample", &ids[0])
             .await
@@ -2282,11 +2491,7 @@ async fn test_lanes_contact_held_meanwhile_gets_no_more_than_the_message_out() {
     ];
     for code in refused {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let carol = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+        let (mut app, carol, ids, work, ask) = outgoing_lane::<2>(&s, APPEND).await;
         match code {
             None => {}
             Some(ErrorCode::StaleTimestamp) => carol.refuse_time(&s, "inbox"),
@@ -2332,11 +2537,7 @@ async fn test_lanes_contact_held_meanwhile_gets_no_more_than_the_message_out() {
 #[tokio::test]
 async fn test_lanes_answer_counts_before_the_own_entry_is_read_again() {
     let s = Setup::new(false);
-    let (mut app, _) = latent_app(&s).await;
-    let carol = Contact::new(&s, "carol");
-    let ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
-    app.flush_outbox_apart().await.unwrap();
-    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+    let (mut app, carol, ids, work, ask) = outgoing_lane::<2>(&s, APPEND).await;
     let refused = ErrorCode::NotAdmitted;
     carol.dispatch.fail_next("inbox", refused, json!(null));
     let answer = ask.ask().await;
@@ -2366,11 +2567,7 @@ async fn test_lanes_answer_counts_before_the_own_entry_is_read_again() {
 #[tokio::test]
 async fn test_lanes_acceptance_at_an_address_left_since_is_lost() {
     let s = Setup::new(false);
-    let (mut app, _) = latent_app(&s).await;
-    let old = Contact::new(&s, "carol");
-    let ids = queue_to(&s, &mut app, &[old.pubky]).await;
-    app.flush_outbox_apart().await.unwrap();
-    let (work, ask) = lane_after(&mut app, &old.pubky, APPEND).await;
+    let (mut app, old, ids, work, ask) = outgoing_lane::<1>(&s, APPEND).await;
     let answer = ask.ask().await;
     assert_eq!(old.dispatch.received(), ids);
     let new = Contact::at(&s, "carol", "https://new.example");
@@ -2393,6 +2590,45 @@ async fn test_lanes_acceptance_at_an_address_left_since_is_lost() {
     assert_eq!(sent, Some(Delivery::Accepted { accepted_at_ms }));
     let deadline = app.sent_replay_until_ms(&ids[0]).await;
     assert!(deadline.is_some(), "the first one may have arrived too");
+}
+
+/// So is one accepted while the contact showed another body of the version held, of a later
+/// generation and at another Dispatch: that one names the address left. Nothing goes there while
+/// the equivocation stands. A later document ends it, and the same message goes to its address.
+#[tokio::test]
+async fn test_lanes_acceptance_at_the_lower_generation_of_two_bodies_is_lost() {
+    let s = Setup::new(false);
+    let (mut app, _) = latent_app(&s).await;
+    let old = Contact::new(&s, "carol");
+    let ids = queue_to(&s, &mut app, &[old.pubky]).await;
+    app.flush_outbox_apart().await.unwrap();
+    let (work, ask) = lane_after(&mut app, &old.pubky, APPEND).await;
+    let answer = ask.ask().await;
+    assert_eq!(old.dispatch.received(), ids);
+    let held = app.peer_identity(&old.pubky, false).await.unwrap();
+    let new = Contact::at(&s, "carol", "https://new.example");
+    {
+        let mut dispatch = new.dispatch.lock();
+        dispatch.body.version = held.version();
+        dispatch.body.generation = held.generation() + 1;
+        dispatch.publish().unwrap();
+    }
+    app.know(&new.pubky).await;
+    assert!(app.has_equivocated(&new.pubky).await.unwrap());
+    let next = app.peer_step(&work, Some(answer)).await.unwrap();
+    assert!(next.is_none());
+    let queued = app.delivery(&ids[0]).await.unwrap();
+    assert!(
+        matches!(queued, Some(Delivery::Queued { .. })),
+        "{queued:?}"
+    );
+    app.flush_outbox().await.unwrap();
+    assert!(new.dispatch.received().is_empty());
+    new.next_doc(|_| ());
+    app.know(&new.pubky).await;
+    app.flush_outbox().await.unwrap();
+    assert_eq!(new.dispatch.received(), ids);
+    assert_eq!(old.dispatch.received(), ids);
 }
 
 /// Without a verified service time to judge its deadline by, a message that may have arrived
@@ -2523,11 +2759,7 @@ async fn test_lanes_own_version_nobody_can_show_is_read_for_once_a_minute() {
 #[tokio::test]
 async fn test_lanes_own_entry_is_read_again_before_the_next_request() {
     let s = Setup::new(false);
-    let (mut app, _) = latent_app(&s).await;
-    let carol = Contact::new(&s, "carol");
-    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-    app.flush_outbox_apart().await.unwrap();
-    let (work, ask) = lane_after(&mut app, &carol.pubky, 1).await;
+    let (mut app, carol, ids, work, ask) = outgoing_lane::<1>(&s, 1).await;
     let answer = ask.ask().await;
     let own = s.own_dispatch();
     let silent = SlowFailing::new(&s, 1_000);
@@ -2551,11 +2783,7 @@ async fn test_lanes_own_entry_is_read_again_before_the_next_request() {
 #[tokio::test]
 async fn test_lanes_acceptance_counts_past_the_replay_deadline() {
     let s = Setup::new(false);
-    let (mut app, _) = latent_app(&s).await;
-    let carol = Contact::new(&s, "carol");
-    let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-    app.flush_outbox_apart().await.unwrap();
-    let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+    let (mut app, _carol, ids, work, ask) = outgoing_lane::<1>(&s, APPEND).await;
     let answer = ask.ask().await;
     let accepted_at_ms = s.w.clock.now_ms();
     s.w.clock.advance_ms(SENT_RETENTION_MS);
@@ -2602,11 +2830,7 @@ async fn test_lanes_corrected_time_is_another_request() {
     for (answered, (refusals, meanwhile)) in asked_for {
         let case = format!("{} {refusals} {meanwhile:?}", routes[answered - 1]);
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let carol = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &carol.pubky, answered).await;
+        let (mut app, carol, ids, work, ask) = outgoing_lane::<1>(&s, answered).await;
         for _ in 0..refusals {
             carol.refuse_time(&s, FIRST_MESSAGE[answered]);
         }
@@ -2721,7 +2945,7 @@ async fn refused_meanwhile(
         Meanwhile::Renewed => renew(s, &mut app).await,
         _ => {}
     }
-    let next = app.peer_step(&work, Some(answer)).await.unwrap();
+    let next = next_ask(&mut app, &work, answer).await;
     (app, carol, id, next.map(|ask| (work, ask)))
 }
 
@@ -2821,11 +3045,7 @@ async fn test_lanes_refusal_under_an_earlier_certificate_counts_for_nothing() {
 async fn test_lanes_acceptance_counts_whatever_the_request_was_made_under() {
     for meanwhile in [Meanwhile::Equivocated, Meanwhile::Renewed] {
         let s = Setup::new(false);
-        let (mut app, _) = latent_app(&s).await;
-        let carol = Contact::new(&s, "carol");
-        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
-        app.flush_outbox_apart().await.unwrap();
-        let (work, ask) = lane_after(&mut app, &carol.pubky, APPEND).await;
+        let (mut app, carol, ids, work, ask) = outgoing_lane::<1>(&s, APPEND).await;
         let answer = ask.ask().await;
         match meanwhile {
             Meanwhile::Equivocated => contradict(&s, &mut app, "carol").await,
@@ -2846,11 +3066,7 @@ async fn test_lanes_acceptance_counts_whatever_the_request_was_made_under() {
 #[tokio::test]
 async fn test_lanes_message_that_may_have_arrived_waits_for_a_service_time() {
     let s = Setup::new(false);
-    let (mut app, _) = latent_app(&s).await;
-    let old = Contact::new(&s, "carol");
-    let ids = queue_to(&s, &mut app, &[old.pubky]).await;
-    app.flush_outbox_apart().await.unwrap();
-    let (work, ask) = lane_after(&mut app, &old.pubky, APPEND).await;
+    let (mut app, old, ids, work, ask) = outgoing_lane::<1>(&s, APPEND).await;
     let answer = ask.ask().await;
     assert_eq!(old.dispatch.received(), ids);
     let new = Contact::at(&s, "carol", "https://new.example");
@@ -3037,6 +3253,10 @@ struct SlowFor {
 }
 
 impl Transport for SlowFor {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        Box::pin(Arc::clone(&self.clock).sleep(ms))
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
             let left = self.left.load(Ordering::SeqCst);
@@ -3089,8 +3309,8 @@ async fn test_lanes_late_answer_counts_for_nothing_while_the_message_is_out_agai
     }
 }
 
-/// Late requests take no place from the others: one more contact than there are places waits
-/// until they are late, and is listed then. One nobody replaced still counts.
+/// Late requests take no place from the others: those they were made for are listed again, in
+/// their order, before one who waited meanwhile. One nobody replaced still counts.
 #[tokio::test]
 async fn test_lanes_late_request_nobody_replaced_counts() {
     let s = Setup::new(false);
@@ -3115,10 +3335,13 @@ async fn test_lanes_late_request_nobody_replaced_counts() {
     app.flush_outbox_apart().await.unwrap();
     assert!(app.work_due().is_empty(), "every place is taken");
     s.w.clock.advance_ms(1_001);
+    let due = app.work_due();
+    assert_eq!(due.iter().map(PeerWork::contact).collect::<Vec<_>>(), to);
+    app.put_off(&late.remove(0).0);
     let (work, ask) = lane_after(&mut app, &waiting.pubky, 0).await;
     finish(&mut app, &work, ask).await;
     assert_eq!(waiting.dispatch.received(), id);
-    for ((work, late), (contact, id)) in late.into_iter().zip(asked.iter().zip(&ids)) {
+    for ((work, late), (contact, id)) in late.into_iter().zip(asked.iter().zip(&ids).skip(1)) {
         let answer = late.await;
         assert!(app.peer_step(&work, Some(answer)).await.unwrap().is_none());
         assert_eq!(contact.dispatch.received(), std::slice::from_ref(id));

@@ -7,7 +7,7 @@ use crate::app::RecordBaseCause;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{AppCert, AppRecord};
 
-const TASKS: &str = "tasks";
+pub(super) const TASKS: &str = "tasks";
 
 fn protocols(w: &World) -> crate::app::ProtocolSet {
     let tasks = crate::testing::TestProtocol::new(ProtocolSpec {
@@ -17,8 +17,7 @@ fn protocols(w: &World) -> crate::app::ProtocolSet {
     crate::app::ProtocolSet::new(vec![w.protocol.clone(), Arc::new(tasks)]).unwrap()
 }
 
-/// An app of two protocols on `store`, with a member of each, delivered and read.
-async fn joined(w: &World, store: &Arc<MemoryStore>) -> App {
+pub(super) async fn join_with_members(w: &World, store: &Arc<MemoryStore>) -> App {
     let request = w.approve(&app_keys("wallet"), &["sample-a"]);
     let mut app = App::join(
         w.env_on(Arc::clone(store) as Arc<dyn StateStore>),
@@ -34,11 +33,16 @@ async fn joined(w: &World, store: &Arc<MemoryStore>) -> App {
     app.set_protocol_member(TASKS, member(json!({ "t": 1 })), None)
         .await
         .unwrap();
+    app
+}
+
+async fn joined(w: &World, store: &Arc<MemoryStore>) -> App {
+    let mut app = join_with_members(w, store).await;
     app.receive(None).await.unwrap();
     app
 }
 
-async fn loaded(w: &World, store: &Arc<MemoryStore>, id: [u8; 16]) -> App {
+pub(super) async fn loaded(w: &World, store: &Arc<MemoryStore>, id: [u8; 16]) -> App {
     App::load(
         w.env_on(Arc::clone(store) as Arc<dyn StateStore>),
         protocols(w),
@@ -51,21 +55,9 @@ async fn loaded(w: &World, store: &Arc<MemoryStore>, id: [u8; 16]) -> App {
 
 /// Another device of the app delivers a later record with its own member of `tasks`.
 fn other_device_delivers(w: &World, id: [u8; 16], tasks: serde_json::Value) -> AppRecord {
-    w.clock.advance_ms(1_000);
-    let held = AppRecord::verify(&w.held(id).unwrap(), &w.alice.public()).unwrap();
-    let mut body = held.body().clone();
-    body.updated_at = w.clock.now_ms();
-    body.protocols.insert(TASKS.into(), member(tasks).unwrap());
-    let later = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
-    later
+    other_device_changes(w, id, |body| {
+        body.protocols.insert(TASKS.into(), member(tasks).unwrap());
+    })
 }
 
 fn directory_unreachable(w: &World) {
@@ -273,14 +265,7 @@ async fn test_own_record_load_retirement_builds_on_the_later_record_at_the_dispa
     body.protocols
         .insert(PROTO.into(), member(json!({ "a": 7 })).unwrap());
     let later = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &later);
     // The retirement reads the base first: a directory that can't be reached fails it.
     let app = loaded(&w, &store, id).await;
     directory_unreachable(&w);
@@ -320,14 +305,7 @@ async fn test_own_record_load_kept_record_meeting_another_of_the_same_time_is_he
     body.protocols
         .insert(TASKS.into(), member(json!({ "t": 2 })).unwrap());
     let theirs = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: theirs.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(&w, &theirs);
     let mut app = loaded(&w, &store, id).await;
     w.clock.advance_ms(1_000);
     app.publish_record().await.unwrap();
@@ -339,12 +317,12 @@ async fn test_own_record_load_kept_record_meeting_another_of_the_same_time_is_he
 }
 
 /// The record the Dispatch holds for `id`, verified.
-fn at_dispatch(w: &World, id: [u8; 16]) -> AppRecord {
+pub(super) fn at_dispatch(w: &World, id: [u8; 16]) -> AppRecord {
     AppRecord::verify(&w.held(id).unwrap(), &w.alice.public()).unwrap()
 }
 
 /// Another device delivers a later record that `change` makes of the one the Dispatch holds.
-fn other_device_changes(
+pub(super) fn other_device_changes(
     w: &World,
     id: [u8; 16],
     change: impl FnOnce(&mut pubky_dispatch_core::records::AppRecordBody),
@@ -354,14 +332,7 @@ fn other_device_changes(
     body.updated_at = w.clock.now_ms();
     change(&mut body);
     let later = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: later.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(w, &later);
     later
 }
 
@@ -396,23 +367,6 @@ fn member_changes(events: &[AppEvent]) -> Vec<String> {
             _ => None,
         })
         .collect()
-}
-
-/// A certificate of the app's App ID with its signing key and another bundle key: no
-/// renewal of the one it presents.
-fn other_keys_cert(w: &World) -> pubky_dispatch_core::records::AppCert {
-    let spec = crate::app::tests::sample_app(&["sample-a"]);
-    let issued = w.clock.now_ms();
-    let body = pubky_dispatch_core::records::AppCertBody::new(
-        w.alice.public(),
-        app_keys("wallet").signing_public(),
-        app_keys("other").bundle_public(),
-        spec.scopes.clone(),
-        &spec.permissions,
-        issued,
-        issued + 30 * pubky_dispatch_core::records::DAY_MS,
-    );
-    pubky_dispatch_core::records::AppCert::issue(&w.alice, body).unwrap()
 }
 
 #[tokio::test]
@@ -456,7 +410,7 @@ async fn test_own_record_load_over_a_record_under_another_certificate_holds_the_
     let id = app.app_id();
     drop(app);
     w.clock.advance_ms(1_000);
-    let other = other_keys_cert(&w);
+    let other = restore_base::other_keys_cert(&w, &["sample-a"]);
     let body = pubky_dispatch_core::records::AppRecordBody::new(&other, vec![], w.clock.now_ms());
     let shown = AppRecord::sign(&app_keys("wallet"), body).unwrap();
     w.dispatch.lock().apps.get_mut(&id).unwrap().record = Some(shown.signed().clone());
@@ -475,20 +429,6 @@ async fn test_own_record_load_over_a_record_under_another_certificate_holds_the_
     assert!(!app.record_waits_for_renewal());
 }
 
-/// The signer renews `cert` with `scopes`: the renewal is put at the Dispatch, and no document
-/// lists it yet.
-fn renew(w: &World, cert: &AppCert, scopes: &[&str]) -> AppCert {
-    w.clock.advance_ms(1_000);
-    let renewed = cert_for(&w.alice, &app_keys("wallet"), w.clock.now_ms(), scopes);
-    w.dispatch
-        .signer_batch(vec![OpKind::CertPut {
-            target_app_id: cert.app_id(),
-            cert: renewed.signed().clone(),
-        }])
-        .unwrap();
-    renewed
-}
-
 /// An app just loaded, whose own document lists a renewal with a scope no protocol takes, and
 /// another device's record is under it; with that renewal.
 async fn under_a_refused_renewal(w: &World, store: &Arc<MemoryStore>) -> (App, AppCert) {
@@ -496,19 +436,12 @@ async fn under_a_refused_renewal(w: &World, store: &Arc<MemoryStore>) -> (App, A
     let id = app.app_id();
     let old = app.cert().clone();
     drop(app);
-    let renewed = renew(w, &old, &["sample-a", "news"]);
+    let renewed = renew_without_listing(w, old.app_id(), &["sample-a", "news"]);
     list_renewal(w, id, &old, &renewed);
     w.clock.advance_ms(1_000);
     let body = pubky_dispatch_core::records::AppRecordBody::new(&renewed, vec![], w.clock.now_ms());
     let theirs = AppRecord::sign(&app_keys("wallet"), body).unwrap();
-    w.dispatch
-        .app_op(
-            &app_keys("wallet"),
-            OpKind::AppPut {
-                record: theirs.signed().clone(),
-            },
-        )
-        .unwrap();
+    delivers(w, &theirs);
     (loaded(w, store, id).await, renewed)
 }
 
@@ -542,7 +475,7 @@ async fn test_own_record_under_a_refused_renewal_waits_while_a_newer_one_is_list
     let (mut app, refused) = under_a_refused_renewal(&w, &store).await;
     let id = app.app_id();
     assert_change_held(&mut app).await;
-    let next = renew(&w, &refused, &["sample-a"]);
+    let next = renew_without_listing(&w, refused.app_id(), &["sample-a"]);
     list_renewal(&w, id, &refused, &next);
     app.refresh_identity().await.unwrap();
     assert_eq!(app.own_identity().listed_cert(&id), Some(next.hash()));
@@ -564,7 +497,7 @@ async fn test_own_record_under_a_refused_renewal_waits_until_another_is_taken() 
         let id = app.app_id();
         assert_change_held(&mut app).await;
         assert!(app.record_waits_for_renewal());
-        let next = renew(&w, &refused, &["sample-a"]);
+        let next = renew_without_listing(&w, refused.app_id(), &["sample-a"]);
         app.receive(None).await.unwrap();
         assert!(app.record_waits_for_renewal(), "kept, not listed yet");
         list_renewal(&w, id, &refused, &next);
@@ -601,14 +534,7 @@ async fn test_own_record_waits_for_a_renewal_while_the_listed_one_is_refused() {
         (&["sample-a", "news"][..], true),
         (&["sample-a"][..], false),
     ] {
-        w.clock.advance_ms(1_000);
-        let renewed = cert_for(&w.alice, &app_keys("wallet"), w.clock.now_ms(), scopes);
-        w.dispatch
-            .signer_batch(vec![OpKind::CertPut {
-                target_app_id: id,
-                cert: renewed.signed().clone(),
-            }])
-            .unwrap();
+        let renewed = renew_without_listing(&w, id, scopes);
         list_renewal(&w, id, &listed, &renewed);
         app.receive(None).await.unwrap();
         assert_eq!(app.record_waits_for_renewal(), waits);
@@ -637,19 +563,7 @@ async fn test_own_record_load_takes_no_kept_renewal_before_the_base_is_read() {
     let mut app = joined(&w, &store).await;
     let id = app.app_id();
     let old = app.cert().clone();
-    w.clock.advance_ms(1_000);
-    let renewed = cert_for(
-        &w.alice,
-        &app_keys("wallet"),
-        w.clock.now_ms(),
-        &["sample-a"],
-    );
-    w.dispatch
-        .signer_batch(vec![OpKind::CertPut {
-            target_app_id: id,
-            cert: renewed.signed().clone(),
-        }])
-        .unwrap();
+    let renewed = renew_without_listing(&w, id, &["sample-a"]);
     app.receive(None).await.unwrap();
     assert_eq!(app.kept_renewal().map(|r| r.hash()), Some(renewed.hash()));
     drop(app);
@@ -848,7 +762,7 @@ async fn test_own_record_load_settle_cut_by_a_store_failure_leaves_the_read_due(
     let id = app.app_id();
     drop(app);
     w.clock.advance_ms(1_000);
-    let other = other_keys_cert(&w);
+    let other = restore_base::other_keys_cert(&w, &["sample-a"]);
     let body = pubky_dispatch_core::records::AppRecordBody::new(&other, vec![], w.clock.now_ms());
     let shown = AppRecord::sign(&app_keys("wallet"), body).unwrap();
     w.dispatch.lock().apps.get_mut(&id).unwrap().record = Some(shown.signed().clone());

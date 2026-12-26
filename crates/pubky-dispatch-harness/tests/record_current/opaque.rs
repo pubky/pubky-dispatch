@@ -102,7 +102,7 @@ fn check_export(view: pubky_dispatch_client::client::answers::SharedRecordView) 
 pub(super) async fn wire_names(world: &World) {
     let mut w = Box::pin(writer_with(world, &[NOTES], notes_protocol_with_records())).await;
     watch(world);
-    let start = world.trace().lines.len();
+    let start = world.trace_len();
     let one = RecordTarget::new(notes_collection(), b"one");
     let two = RecordTarget::new(notes_collection(), b"two");
     let key = w.app.put_record(&one, b"{}", vec![]).await.unwrap().key;
