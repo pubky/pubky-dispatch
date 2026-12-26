@@ -275,7 +275,7 @@ async fn test_undecided_stored_entry_that_doesnt_read_counts_until_forgotten() {
 /// A store that notes what it is asked: every key read, every prefix listed, and every key
 /// written with its value.
 #[derive(Default)]
-struct Asked {
+pub(super) struct Asked {
     inner: MemoryStore,
     read: Mutex<Vec<Vec<u8>>>,
     written: Mutex<Vec<KeyValue>>,
@@ -284,6 +284,28 @@ struct Asked {
 }
 
 impl Asked {
+    /// Run `call`, of an app whose store runs its calls beside it, until it reads `key`, and drop
+    /// it there.
+    #[cfg(feature = "tokio")]
+    pub(super) async fn drop_at<T: std::fmt::Debug>(
+        &self,
+        key: String,
+        call: impl Future<Output = T>,
+    ) {
+        let (reached, waiting) = tokio::sync::oneshot::channel();
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        *self.gate.lock().unwrap() = Some(ReadGate {
+            key,
+            reached,
+            resume: paused,
+        });
+        tokio::select! {
+            result = call => panic!("the call ended before the gate: {result:?}"),
+            reached = waiting => reached.unwrap(),
+        }
+        resume.send(()).unwrap();
+    }
+
     fn note(&self, batch: &WriteBatch) {
         for write in batch.writes() {
             let (key, value) = match write {
@@ -431,19 +453,9 @@ async fn drop_page(write_record: bool) {
     // of its sender's cached document, before the page commits.
     let (first, message) = notice(&s.w, &phone, me, "first");
     let second = s.note(me);
-    let (reached, waiting) = tokio::sync::oneshot::channel();
-    let (resume, paused) = tokio::sync::oneshot::channel();
-    *store.gate.lock().unwrap() = Some(ReadGate {
-        key: key::ident_doc(&bob),
-        reached,
-        resume: paused,
-    });
     app.env.store = StoreHandle::blocking(store.clone());
-    tokio::select! {
-        result = app.receive(None) => panic!("read ended before the gate: {result:?}"),
-        reached = waiting => reached.unwrap(),
-    }
-    resume.send(()).unwrap();
+    let sender = key::ident_doc(&bob);
+    store.drop_at(sender, app.receive(None)).await;
     assert_eq!(app.cursor().seq, first);
     let note = format!("notes/{}", message.msg_id);
     assert_eq!(

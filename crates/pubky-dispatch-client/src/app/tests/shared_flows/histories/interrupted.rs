@@ -133,6 +133,58 @@ async fn assert_all_files_listed(s: &Setup, app: &App) {
     );
 }
 
+/// A copy goes only once the device keeps what its file has, so that it shows without the
+/// Homeserver. Where the call that takes a written index is dropped before that, the index is
+/// written once more, and the file isn't.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_history_copy_stays_until_the_device_keeps_its_file() {
+    use crate::app::tests::undecided::Asked;
+
+    let s = with_history();
+    let store = Arc::new(Asked::default());
+    let request = s.approve(&app_keys("phone"), &ALL_PERMISSIONS);
+    let env = s.env_on(store.clone());
+    let phone = App::join(env, s.protocol.clone(), World::config(), request);
+    let mut phone = phone.await.unwrap();
+    for natural in RECORDS {
+        put_value(&s, &mut phone, natural, &big(natural)).await;
+    }
+    s.w.clock.advance_ms(MOVE_AFTER);
+    phone.receive(None).await.unwrap();
+
+    phone.env.store = StoreHandle::blocking(store.clone());
+    let history = b64(&phone.record_key(&history()).unwrap());
+    let mut run = HistoryRun::moving(finished_since(&s, &phone, 0).await);
+    let mut file = None;
+    while let Some(task) = phone.next_history_task(&mut run).await.unwrap() {
+        s.w.homeserver.set_down(true);
+        for natural in RECORDS {
+            if held(&s, &phone, natural).await.is_none() {
+                let found = look_up(&s, &phone, &[natural]).await;
+                assert_eq!(found, [Found::Values(vec![big(natural)])], "{natural}");
+            }
+        }
+        s.w.homeserver.set_down(false);
+        let answer = task.run(s.w.homeserver.as_ref()).await;
+        let taken = phone.finish_history_task(&mut run, answer);
+        match &paths(&s, StoredKind::File)[..] {
+            [path] if file.is_none() => {
+                let name = path.rsplit('/').next().unwrap();
+                store
+                    .drop_at(format!("histf/{history}/{name}"), taken)
+                    .await;
+                file = Some(path.clone());
+            }
+            _ => taken.await.unwrap(),
+        }
+    }
+    assert!(paths(&s, StoredKind::File).contains(&file.unwrap()));
+    assert!(held(&s, &phone, RECORDS[7]).await.is_none());
+    assert_no_left_overs(&s, 2);
+    assert_settled(&phone, "the end").await;
+}
+
 /// A file of many records takes several batches. A stop before, between and after them loses
 /// nothing, and the next run ends the move with no second file.
 #[tokio::test]

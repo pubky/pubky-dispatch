@@ -107,7 +107,7 @@ struct Written {
     file: ListedFile,
     /// The file itself until it is at the Homeserver.
     stored: Option<Stored>,
-    /// Its records until the device keeps them, and what its bytes were made with.
+    /// Its records, for the device to keep, and what its bytes were made with.
     content: Option<(HistoryFile, Sealing)>,
     /// The due records it has with exactly the value held.
     filed: BTreeSet<[u8; 32]>,
@@ -133,11 +133,11 @@ impl Moving {
         }
     }
 
-    /// The records of the file no history record names yet, with its name, once.
-    pub(super) fn take_content(&mut self) -> Option<([u8; 32], HistoryFile, Sealing)> {
-        let written = self.written.as_mut()?;
-        let (file, sealing) = written.content.take()?;
-        Some((written.file.name, file, sealing))
+    /// The records of the file no history record names yet, with its name.
+    pub(super) fn content(&self) -> Option<([u8; 32], &HistoryFile, Sealing)> {
+        let written = self.written.as_ref()?;
+        let (file, sealing) = written.content.as_ref()?;
+        Some((written.file.name, file, *sealing))
     }
 
     /// The file of this run that no history record names yet.

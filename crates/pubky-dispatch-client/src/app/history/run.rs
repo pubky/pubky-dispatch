@@ -1032,13 +1032,13 @@ impl App {
                 run.at.seen.extend(names);
                 run.at.list_anew();
                 // The device keeps an index that a move wrote once the history record names it: the
-                // app removes one that none comes to name. It keeps the file's records now, since
-                // the app's own deletes replace the values it holds.
-                let written = run.at.moving.written(new);
-                if let Some((name, file, sealing)) = run.at.moving.take_content() {
-                    self.keep_file(&place, &name, &file, sealing).await?;
+                // app removes one that none comes to name. It keeps the file's records before that:
+                // the app's own deletes replace the values it holds. Where the call is dropped
+                // first, the history record doesn't name this index: the run writes another.
+                if let Some((name, file, sealing)) = run.at.moving.content() {
+                    self.keep_file(&place, &name, file, sealing).await?;
                 }
-                if let Err(new) = written {
+                if let Err(new) = run.at.moving.written(new) {
                     let NewIndex {
                         base, pages, root, ..
                     } = *new;
