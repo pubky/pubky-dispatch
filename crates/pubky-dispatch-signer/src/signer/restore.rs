@@ -11,9 +11,10 @@
 //!   every answer there is checked with it; after a service key change, an answer the key
 //!   the version names didn't sign is read again under the key the Homeserver's copy of the
 //!   lost generation names, at that origin and below the backup's version, and under no
-//!   other key. Either way its copy of the lost generation below the backup's version, or a
-//!   signed `503 recovery_required` naming the lost generation or the backup's, counts as no
-//!   copy. Any other copy makes the backup stale, and the restore is refused;
+//!   other key. Either way its copy of the lost generation or an earlier one below the
+//!   backup's version, or a signed `503 recovery_required` naming a generation up to the
+//!   backup's, counts as no copy. Any other copy makes the backup stale, and the restore is
+//!   refused;
 //! - the Homeserver's copy is neither newer than the backup's version nor another document at
 //!   it.
 //!
@@ -219,6 +220,8 @@ pub(super) struct RestoreLocal {
     /// The version a damaged flow or a take-over signed, when it verifies: a source of removals
     /// only. It may never have reached a service, so it is no floor for a backup or a copy.
     pub(super) flow_signed: Option<Box<IdentityDoc>>,
+    /// The App IDs the enrollment of a provider loss in progress names revoked for good.
+    pub(super) flow_revoked: Vec<[u8; 16]>,
     /// Whether these are what is left of records that don't read or verify, whose replacement
     /// raises [`Alert::RecordsReplaced`].
     pub(super) unusable: bool,
@@ -230,9 +233,9 @@ pub(super) enum SavedTakeOver {
     /// It does, as any operation with calls of its own.
     Binds,
     /// It doesn't, unless it has won and its records read: [`Signer::resume_take_over`] always
-    /// goes on with that one, while any other may have lost the one-time key it needs. For the
-    /// calls the user makes with the identity key in hand ([`Signer::restore_own`],
-    /// [`Signer::take_over_signing`]).
+    /// goes on with that one, while any other may have lost the one-time key it needs. Nor does
+    /// a recovery in records that don't read ([`recovers`]). For the calls the user makes with
+    /// the identity key in hand ([`Signer::restore_own`], [`Signer::take_over_signing`]).
     GivenUp,
 }
 
@@ -254,6 +257,7 @@ impl RestoreLocal {
             repair_on_install: None,
             first_account_origin: None,
             flow_signed: None,
+            flow_revoked: Vec::new(),
             unusable: false,
         };
         for copy in &local.copies {
@@ -376,7 +380,8 @@ impl RestoreLocal {
         }
         let verified_flow = flow.as_ref().filter(|_| intact_flow);
         let pending = verified_flow.is_some_and(|flow| {
-            flow.blocks_restore() && !(given_up && matches!(flow, Flow::TakingOver { .. }))
+            let replaced = matches!(flow, Flow::TakingOver { .. }) || recovers(flow, identity);
+            flow.blocks_restore() && !(given_up && replaced)
         });
         let mut local = Self::from_state(state, identity);
         if given_up && let Some(state) = &mut local.state {
@@ -396,6 +401,9 @@ impl RestoreLocal {
             local.signed_through = Some(local.signed_through.unwrap_or(0).max(doc.version()));
             local.epoch_through = Some(local.epoch_through.unwrap_or(0).max(doc.data_epoch()));
             local.flow_signed = Some(Box::new(doc));
+        }
+        if let Some(flow) = &flow {
+            local.flow_revoked = flow.enrolled_revoked(identity);
         }
         if pending
             && local.state.as_ref().is_none_or(|state| {
@@ -426,6 +434,19 @@ impl RestoreLocal {
             return Err(Refusal::FlowInProgress.into());
         }
         Ok(local)
+    }
+}
+
+/// Whether `flow` is a recovery's, of a provider loss or with the key alone: its enrollment, or
+/// the delivery of the start it signed. These calls replace one in usable records too, and with
+/// records that don't read nothing else goes on with it (Dispatch spec 12.8).
+fn recovers(flow: &Flow, identity: &[u8; 32]) -> bool {
+    match flow {
+        Flow::Recover { .. } | Flow::KeyRecover { .. } => true,
+        Flow::Deliver {
+            doc, prev: None, ..
+        } => state::stored_identity(doc, identity).is_ok_and(|start| is_recovery_doc(&start)),
+        _ => false,
     }
 }
 
@@ -468,6 +489,7 @@ pub(super) fn restored_alerts(state: &SignerState) -> Vec<Alert> {
                     | Alert::RenewalsStopped { .. }
                     | Alert::LapsingWithOpenAttempts { .. }
                     | Alert::RenewalRefused { .. }
+                    | Alert::AdmissionNotEnded
                     | Alert::TakeOverRefused
                     | Alert::KeyNotInstalled
             )
@@ -1277,8 +1299,8 @@ impl Signer {
             // A recovery's version is in progress again also where the service the recovery
             // went to can't be reached (Dispatch spec 12.6 step 1, wire 3.13).
             Err(ClientError::Transport(_)) if is_recovery(&view) => no_copy(),
-            // In place, before the service takes the version, its notice for the lost
-            // generation or the version's counts as no copy (Dispatch wire 3.13).
+            // In place, before the service takes the version, its notice for a generation up to
+            // the version's counts as no copy (Dispatch wire 3.13).
             Err(ClientError::Dispatch {
                 code: ErrorCode::RecoveryRequired,
                 current,
@@ -1324,8 +1346,8 @@ impl Signer {
             .identity
             .as_ref()
             .and_then(|signed| IdentityDoc::verify(signed, &identity).ok());
-        // In place, the service still serves the lost generation until it takes the version:
-        // its copy of that generation counts as no copy (Dispatch wire 3.13).
+        // In place, the service still serves the lost generation or an earlier one until it
+        // takes the version: its copy counts as no copy (Dispatch wire 3.13).
         let answer = without_the_lost_copy(&view, answer, &identity);
         let (first, verified) = self
             .check_restore(&view, answer.identity.as_ref(), local.as_ref(), read)
@@ -1752,6 +1774,7 @@ impl Signer {
         // The install the records came from published its versions (Dispatch wire 3.12, 3.13).
         state.ever_published = true;
         state.bundle_parts = view.bundle_parts.clone();
+        state.clients = view.clients.clone();
         state.cleanup = cleanup;
         tombstones.sort_unstable();
         tombstones.dedup();
@@ -1803,9 +1826,9 @@ impl Signer {
     /// `GET /apps` read again under `serving`, the key the recovery's service served the
     /// lost generation with before it changed its key (Dispatch wire 3.13). The answer is
     /// returned whole: [`Signer::restore_from_copy`] takes its copy as a source of removals
-    /// and then leaves a copy of the lost generation out, as for every answer. A signed
-    /// `503 recovery_required` naming the lost generation or the backup's shows no copy, and
-    /// the restore is that recovery in progress again.
+    /// and then leaves a copy of the lost generation or an earlier one out, as for every
+    /// answer. A signed `503 recovery_required` naming a generation up to the backup's shows no
+    /// copy, and the restore is that recovery in progress again.
     async fn apps_under_serving_key(
         &self,
         view: &BackupView,
@@ -1963,7 +1986,8 @@ impl Signer {
         let (revoked, picked) = verified_removals(&doc, &copies, Some(&view), kept);
         // Every one is kept for good; only those the version lists are revoked again, with
         // their alerts ([`Signer::taken_records`]).
-        for app in revoked {
+        let enrolled = local.into_iter().flat_map(|local| &local.flow_revoked);
+        for app in revoked.into_iter().chain(enrolled.copied()) {
             if !view.revoked_apps.contains(&app) {
                 view.revoked_apps.push(app);
             }
@@ -1985,10 +2009,10 @@ impl Signer {
     /// (Dispatch wire 3.13 "When it is written"), or again when the one written lacks a removal
     /// the records hold ([`SignerState::backup_behind`]). It passes the checks of every backup write
     /// first ([`Signer::check_backup_write`]): a backup there that another install wrote at or
-    /// past the mark, or a newer one of this install's own, is never written over, and the
-    /// install stops as those checks say. A write, or a check, that fails on the Homeserver or
-    /// the Dispatch raises [`Alert::BackupNotWritten`] and stays owed; nothing is held back by
-    /// it.
+    /// past the mark, or while the Dispatch no longer holds the mark, or a newer one of this
+    /// install's own, is never written over, and the install stops as those checks say. A
+    /// write, or a check, that fails on the Homeserver or the Dispatch raises
+    /// [`Alert::BackupNotWritten`] and stays owed; nothing is held back by it.
     pub(super) async fn write_owed_backup(&mut self) -> Result<()> {
         Box::pin(self.write_owed_backup_steps()).await
     }
@@ -2093,6 +2117,7 @@ impl Signer {
             // Written, and confirmed where a hand-over's outcome asks it.
             state.backed_up = holds;
             state.backup_owed = false;
+            state.key_loss = None;
             state.alerts.retain(|a| *a != Alert::BackupNotWritten);
         } else {
             state.alert(Alert::BackupNotWritten);
@@ -2336,10 +2361,16 @@ impl Signer {
         // or once its enrollment is answered, which refused the set it was sent with (Dispatch
         // spec 12.6 step 1, 12.8). Its deletion check is withheld too, which would delete the
         // record of an app the enrollment doesn't yet refuse; the declaration keeps both.
-        if self.state.recovering
-            && let Some(base) = state.recovery_base.as_ref()
-        {
-            let base = state::stored_identity(base, &state.identity)?;
+        // A loss declared with the key alone reads the backup it gave up once more after its
+        // delivery: a removal there that its enrollment had no room for is held apart too.
+        let base = match &state.recovery_base {
+            Some(base) if self.state.recovering => {
+                Some(state::stored_identity(base, &state.identity)?)
+            }
+            _ if self.state.key_loss.is_some() => state.newest_doc()?,
+            _ => None,
+        };
+        if let Some(base) = base {
             let withheld: Vec<[u8; 16]> = state
                 .tombstones
                 .iter()
@@ -2498,8 +2529,9 @@ fn serving_key_in_place(view: &BackupView, published: Option<&IdentityDoc>) -> O
 }
 
 /// `answer` with its copy left out when, under a backup of a recovery's version, that copy is
-/// the lost generation's, at the origin the version names and below its version: the service
-/// still serving there until it takes the version, a recovery in place (Dispatch wire 3.13).
+/// the lost generation's or an earlier one's, at the origin the version names and below its
+/// version: the service still serving there until it takes the version, a recovery in place
+/// (Dispatch wire 3.13).
 // Its one caller is `restore_from_copy`, after it has taken the verified copy as a source:
 // no path into the restore leaves the copy out before that.
 fn without_the_lost_copy(
@@ -2514,7 +2546,7 @@ fn without_the_lost_copy(
             .as_ref()
             .and_then(|signed| IdentityDoc::verify(signed, identity).ok())
             .is_some_and(|copy| {
-                Some(copy.generation()) == doc.body().recovery_from
+                copy.generation() < doc.generation()
                     && copy.version() < doc.version()
                     && copy.inbox().url == doc.inbox().url
             });
@@ -2524,16 +2556,14 @@ fn without_the_lost_copy(
     answer
 }
 
-/// Whether a signed `503 recovery_required`'s `current` names the lost generation or the
+/// Whether a signed `503 recovery_required`'s `current` names a generation up to the
 /// version's, under a backup of a recovery's version: the service before it takes the version
 /// (Dispatch wire 3.13, 7.6).
 fn notice_before_the_recovery(view: &BackupView, current: &serde_json::Value) -> bool {
     let doc = &view.identity_doc;
     is_recovery(view)
-        && pubky_dispatch_core::http::RecoveryNotice::from_current(current).is_ok_and(|notice| {
-            Some(notice.generation) == doc.body().recovery_from
-                || notice.generation == doc.generation()
-        })
+        && pubky_dispatch_core::http::RecoveryNotice::from_current(current)
+            .is_ok_and(|notice| notice.generation <= doc.generation())
 }
 
 /// Whether the backup `view` holds the version that starts a recovery: `recovery_from` the

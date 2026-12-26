@@ -48,21 +48,18 @@ async fn test_history_look_up_of_a_file_it_cant_read_cant_tell() {
             _ => spoil(&s, StoredKind::File, &second.name, Some(b"{}")),
         }
         let found = look_up(&s, &phone, &["a", "b"]).await;
-        let cant_tell = if spoiled == "down" {
-            FOUND_LATER
+        let expected = if spoiled == "down" {
+            [FOUND_LATER, FOUND_LATER]
         } else {
-            let values = vec![value(&["1"])];
-            Found::CantTell {
-                later: false,
-                values,
-            }
+            [
+                Found::CantTell {
+                    later: false,
+                    values: vec![value(&["1"])],
+                },
+                Found::Values(vec![value(&["2"])]),
+            ]
         };
-        assert_eq!(found.first(), Some(&cant_tell), "{spoiled}");
-        assert_eq!(
-            found.get(1) == Some(&Found::Values(vec![value(&["2"])])),
-            spoiled != "down",
-            "{spoiled}: {found:?}"
-        );
+        assert_eq!(found, expected, "{spoiled}");
     }
 }
 
@@ -163,9 +160,7 @@ async fn test_history_index_of_a_record_reads_only_its_index() {
         finish_at(&homeserver, phone, &mut run).await
     };
     assert_eq!(index_of(&mut phone).await, 0);
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, _) = name_index_with_a(&s, &mut phone).await;
     // The root, then its page.
     assert_eq!(index_of(&mut phone).await, 2);
     assert_eq!(moved(&s, &phone, "a").await, Moved::Listed(vec![file.name]));
@@ -246,9 +241,7 @@ async fn test_history_index_of_a_record_compares_no_copy() {
 async fn test_history_index_of_a_record_goes_beside_the_background_work() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
-    let file = put_file(&s, &phone, &[("a", &["1"])]);
-    let root = put_index(&s, &phone, std::slice::from_ref(&file));
-    name_root(&mut phone, root).await;
+    let (file, _) = name_index_with_a(&s, &mut phone).await;
     let mut first = HistoryRun::reading();
     let task = phone.next_history_task(&mut first).await.unwrap().unwrap();
     let mut run = HistoryRun::index_of(&[wanted(&s, &phone, "a")]);

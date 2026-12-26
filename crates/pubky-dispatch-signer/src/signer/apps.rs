@@ -45,6 +45,11 @@ pub struct AppSummary {
     /// for a removed app, and for a listed one whose certificate this install doesn't hold,
     /// as in a version it adopted from another install.
     pub cert: Option<AppCert>,
+    /// The client ID of the newest auth request it was approved with, by which a host finds the
+    /// apps of one client: all those with the same one. `None` for a removed app, and for a listed
+    /// one whose client ID these records don't hold, as after a recovery with nothing but the
+    /// identity key: not known, never another client's.
+    pub client_id: Option<String>,
     /// Whether a renewal of it is open: an earlier certificate of it is in `renewed` without
     /// an `until` yet (Dispatch wire 3.8).
     pub renewal_open: bool,
@@ -117,6 +122,7 @@ impl Signer {
                     .iter()
                     .any(|renewed| renewed.app_id == app_id && renewed.until.is_none()),
                 listed_cert: Some(listed.cert),
+                client_id: self.state.client_id(&app_id).map(str::to_owned),
                 protocols: scopes.map(|scopes| {
                     self.env
                         .protocols
@@ -138,6 +144,7 @@ impl Signer {
                 standing: AppStanding::Removed,
                 listed_cert: None,
                 cert: None,
+                client_id: None,
                 renewal_open: false,
                 protocols: None,
                 unowned_scopes: None,

@@ -1,6 +1,8 @@
 //! Moving records while something goes wrong (Dispatch spec 10.4): a stop anywhere, for a moment or
 //! for months, a provider loss, another Homeserver, and a side that refuses or doesn't answer.
 
+use std::collections::BTreeSet;
+
 use super::moving::{
     Failing, MOVE_AFTER, RECORDS, assert_no_left_overs, big, finished_of, finished_since, found_by,
     found_in_files, held, live_at_dispatch, move_all, paths, put_value, with_finished_records,
@@ -112,6 +114,25 @@ async fn assert_settled(app: &App, what: &str) {
     assert!(notes.is_empty(), "{what}");
 }
 
+/// The sole page of the named index lists exactly the files at the Homeserver.
+async fn assert_all_files_listed(s: &Setup, app: &App) {
+    let root = stored_json(s, app, StoredKind::Root, &named_root(app).await);
+    let pages = root["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 1);
+    let name = unb64_array(pages[0].as_str().unwrap()).unwrap();
+    let page = stored_json(s, app, StoredKind::Page, &name);
+    let files = page["files"].as_array().unwrap();
+    assert_no_left_overs(s, files.len());
+    let listed = files.iter().map(|file| {
+        let name = unb64_array(file["name"].as_str().unwrap()).unwrap();
+        StoredKind::File.path(FOLDER, &name)
+    });
+    assert_eq!(
+        BTreeSet::from_iter(paths(s, StoredKind::File)),
+        BTreeSet::from_iter(listed)
+    );
+}
+
 /// A file of many records takes several batches. A stop before, between and after them loses
 /// nothing, and the next run ends the move with no second file.
 #[tokio::test]
@@ -172,7 +193,7 @@ async fn test_history_moves_on_after_a_stop_for_months() {
             let mut other = joined(&s, "after").await;
             let filed = found_by(&s, &mut other, &SMALL, small).await;
             assert_eq!(filed.len(), 16, "{stop:?}");
-            assert_no_left_overs(&s, paths(&s, StoredKind::File).len());
+            assert_all_files_listed(&s, &other).await;
             assert!(paths(&s, StoredKind::File).len() <= 2, "{stop:?}");
             assert_settled(&phone, &format!("{stop:?}")).await;
             if !stopped {
@@ -225,7 +246,7 @@ async fn test_history_two_apps_move_many_records_at_once() {
         let mut other = joined(&s, "after").await;
         assert_eq!(found_by(&s, &mut other, &SMALL, small).await.len(), 16);
         assert_eq!(found_by(&s, &mut other, &RECORDS, big).await.len(), 8);
-        assert_no_left_overs(&s, paths(&s, StoredKind::File).len());
+        assert_all_files_listed(&s, &other).await;
     }
 }
 
@@ -636,16 +657,35 @@ async fn test_history_names_no_index_without_deletes_after_a_stop() {
     let (stopped, _) = run_until(&s, &mut phone, &mut run, Stop::Answers(1)).await;
     assert!(stopped);
     drop(run);
+    let files = paths(&s, StoredKind::File);
+    assert_eq!(files.len(), 1);
     let mut phone = restarted(&s, phone).await;
     let written = s.w.dispatch.applied().len();
-    move_all(&s, &mut phone).await;
+    // Resume one full file so the next one hasn't replaced its index yet.
+    let mut run = HistoryRun::moving(finished_of(&s, &phone, &RECORDS[..5], 0).await);
+    finish(&s, &mut phone, &mut run).await;
     let key = phone.record_key(&history()).unwrap();
     let applied = s.w.dispatch.applied();
-    let OpKind::RecordPut(first) = &applied[written].body().kind else {
+    let resumed = &applied[written..];
+    let body = resumed[0].body();
+    let OpKind::RecordPut(first) = &body.kind else {
         panic!("not a record write");
     };
     assert_ne!(first.key, key);
     assert!(first.value_sealed.looks_like_delete());
+    let mut writes = resumed.iter().filter_map(|op| {
+        let OpKind::RecordPut(put) = &op.body().kind else {
+            return None;
+        };
+        (put.key == key).then_some((op.body().batch.id, put))
+    });
+    let (batch, pointer) = writes.next().expect("the batch must name the index");
+    assert_eq!(batch, body.batch.id);
+    assert!(!pointer.value_sealed.looks_like_delete());
+    assert!(writes.next().is_none());
+    assert_all_files_listed(&s, &phone).await;
+    assert_eq!(paths(&s, StoredKind::File), files);
+    move_all(&s, &mut phone).await;
 }
 
 /// An app reads the history record anew before it removes a root or a page. While the Dispatch

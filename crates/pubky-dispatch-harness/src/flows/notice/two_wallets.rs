@@ -21,7 +21,7 @@ async fn receive_notice(
     name: &str,
     store: Arc<MemoryStore>,
 ) -> Result<App, Box<dyn std::error::Error>> {
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     let report = Box::pin(wallet.receive(None)).await?;
     assert!(report.stopped);
     let notice = wallet

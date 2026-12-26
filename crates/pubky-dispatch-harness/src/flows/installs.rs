@@ -1101,7 +1101,7 @@ mod tests {
         world
             .files()
             .put(alice.public(), SIGNER_BACKUP_PATH, backup);
-        let start = world.trace().lines.len();
+        let start = world.trace_len();
         let repaired = Box::pin(Signer::restore_over_unusable(
             env.clone(),
             world.keyring(&alice)?,

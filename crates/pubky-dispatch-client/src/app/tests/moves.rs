@@ -12,11 +12,12 @@ use pubky_dispatch_core::records::{DAY_MS, Freeze, FreezeBody, IDENTITY_PATH, Re
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
+use super::held_cursor::declare_loss;
 use super::*;
 use crate::app::{
-    AppBackup, AppError, AppEvent, ClaimOp, Collection, Evidence, LocalWrite, LossActions,
-    MAX_STEP_LOCAL_BYTES, ObligationDeadline, ParkReason, ProviderLoss, ProviderStatus, PushRelay,
-    Refusal, RefusedCall, Woken,
+    AppBackup, AppError, AppEvent, ClaimOp, Collection, Evidence, KeptBatchDrop, KeptBatchStatus,
+    KeptBatchesLeft, LocalWrite, LossActions, MAX_STEP_LOCAL_BYTES, ObligationDeadline, ParkReason,
+    ProviderLoss, ProviderStatus, PushRelay, Refusal, RefusedCall, Woken,
 };
 use crate::error::{ClientError, StoreError};
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -201,6 +202,13 @@ pub(crate) fn approve_with(w: &World, permissions: &[Permission]) -> JoinRequest
     w.signer.approve(&app_keys("wallet"), &app).unwrap()
 }
 
+pub(super) async fn join_with_world_store() -> (World, Router, App) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let app = join(&w, &router).await;
+    (w, router, app)
+}
+
 pub(crate) async fn join_on(
     w: &World,
     router: &Router,
@@ -218,15 +226,42 @@ pub(crate) async fn join_on(
     .unwrap()
 }
 
-pub(crate) async fn join(w: &World, router: &Router) -> App {
+async fn join_with_permissions(w: &World, router: &Router, permissions: &[Permission]) -> App {
     join_on(
         w,
         router,
         Arc::clone(&w.store) as Arc<dyn StateStore>,
         w.protocol.clone(),
-        &[Permission::ReplyAdd],
+        permissions,
     )
     .await
+}
+
+pub(crate) async fn join(w: &World, router: &Router) -> App {
+    join_with_permissions(w, router, &[Permission::ReplyAdd]).await
+}
+
+async fn join_with_fresh_store() -> (World, Router, App) {
+    let w = World::new();
+    let router = Router::of(&w);
+    let app = join_on(
+        &w,
+        &router,
+        Arc::new(MemoryStore::new()),
+        w.protocol.clone(),
+        &[Permission::ReplyAdd],
+    )
+    .await;
+    (w, router, app)
+}
+
+#[track_caller]
+fn import_at_next(w: &World, router: &Router) -> (SigningKey, Arc<ScriptedDispatch>) {
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(w, &n_key, 2)).unwrap();
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    (n_key, next)
 }
 
 pub(crate) fn next_key() -> SigningKey {
@@ -267,6 +302,16 @@ pub(crate) fn publish_at(
         .unwrap();
     to.deliver_identity(&doc).unwrap();
     doc
+}
+
+fn publish_generation_two(w: &World, next: &ScriptedDispatch, key: &SigningKey) {
+    publish_at(
+        w,
+        next,
+        Inbox::new(NEXT, key.verifying_key().to_bytes()),
+        2,
+        None,
+    );
 }
 
 /// The transition proof of the first chain item the app wrote at `dispatch`.
@@ -362,13 +407,7 @@ async fn test_move_followed_from_a_frozen_feed() {
     assert!(report.stopped);
     assert_eq!(next.uploads().len(), 1);
     // The signer publishes generation 2 naming the next service.
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
     assert!(!report.stopped, "{:?}", report.events);
     assert!(has(&report.events, |e| matches!(
@@ -441,13 +480,7 @@ async fn test_move_followed_from_a_410_answer() {
     assert_eq!(next.uploads().len(), 1);
     // Nothing was applied at the frozen service.
     assert_eq!(w.effects(), 0);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
@@ -487,13 +520,7 @@ async fn test_move_found_through_the_public_read() {
         ProviderStatus::AwaitingMove { next_generation: 2 }
     );
     assert_eq!(next.uploads().len(), 1);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     assert_eq!(
         app.follow_provider().await.unwrap(),
         ProviderStatus::Followed { generation: 2 }
@@ -777,10 +804,7 @@ async fn test_move_import_conflict_is_reported_and_the_move_goes_on() {
     let w = World::new();
     let router = Router::of(&w);
     let mut app = join(&w, &router).await;
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     next.fail_next(Fault::Error {
         path: "recovery/upload".into(),
         code: ErrorCode::Conflict,
@@ -791,13 +815,7 @@ async fn test_move_import_conflict_is_reported_and_the_move_goes_on() {
         e,
         AppEvent::EvidenceRefused { code } if code == "conflict"
     )));
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     assert_eq!(
         app.follow_provider().await.unwrap(),
         ProviderStatus::Followed { generation: 2 }
@@ -808,11 +826,9 @@ async fn test_move_import_conflict_is_reported_and_the_move_goes_on() {
 async fn test_move_compares_the_admission_lists() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
+    let mut app = join_with_permissions(
         &w,
         &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
         &[
             Permission::ListsRead,
             Permission::ListsManage,
@@ -834,10 +850,7 @@ async fn test_move_compares_the_admission_lists() {
         )
         .unwrap();
     app.receive(None).await.unwrap();
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     // A faulty export: carol is gone, erin was never added, and an invite code in this
     // app's name that it never registered.
     let planted = [1u8; 32];
@@ -849,13 +862,7 @@ async fn test_move_compares_the_admission_lists() {
                            "written_by": pubky_dispatch_core::enc::zbase32_encode(&me) }],
     }));
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
@@ -890,31 +897,16 @@ async fn test_move_compares_the_admission_lists() {
 async fn test_sender_disposition_move_keeps_the_flags_and_the_refresh_time() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsRead, Permission::ReplyAdd],
-    )
-    .await;
+    let mut app =
+        join_with_permissions(&w, &router, &[Permission::ListsRead, Permission::ReplyAdd]).await;
     w.dispatch.lock().shared.flagged.insert(FLAGGED, 3);
     app.receive(None).await.unwrap();
     let before = lists_copy_in(&w.store);
     assert!(before.0 && before.1.is_some());
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     w.clock.advance_ms(60_000);
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     app.receive(None).await.unwrap();
     assert_eq!(app.cursor().generation, 2);
     // The export carried the flags: the copy stays as it was, refreshed no sooner.
@@ -932,10 +924,7 @@ async fn test_move_registers_again_a_key_the_next_service_rolled_back() {
     w.clock.advance_ms(25 * 3_600_000);
     app.receive(None).await.unwrap();
     assert_eq!(w.dispatch.app(&me).receive_n, Some(1));
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     // The export shows the app's older key as current, and its kid index holds that key's
     // kid alone.
     let first_kid = first.as_ref().map(|record| {
@@ -950,13 +939,7 @@ async fn test_move_registers_again_a_key_the_next_service_rolled_back() {
         inner.kids.retain(|kid, _| Some(*kid) == first_kid);
     }
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
@@ -978,10 +961,7 @@ async fn test_move_next_service_showing_another_copys_key_pauses() {
     let router = Router::of(&w);
     let mut app = join(&w, &router).await;
     let me = app.app_id();
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     // Another copy of the app followed the move first, and rotated there.
     let theirs = pubky_dispatch_core::keys::ReceiveKey::generate(1).unwrap();
     let record = wallet_key_record(&app, &theirs);
@@ -992,13 +972,7 @@ async fn test_move_next_service_showing_another_copys_key_pauses() {
         held.receive_n = Some(1);
     }
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let applied = next.applied().len();
     let report = app.receive(None).await.unwrap();
     assert!(report.stopped);
@@ -1080,14 +1054,7 @@ async fn test_key_changes_caught_up_take_the_skipped_generations_service_items()
 async fn test_move_with_kept_batches_at_the_cap_completes() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsManage, Permission::ReplyAdd],
-    )
-    .await;
+    let mut app = lists_app(&w, &router).await;
     let n_key = next_key();
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     // While frozen every batch is kept: each with 3.5 MiB of local writes, 4.7 MiB kept,
@@ -1118,13 +1085,7 @@ async fn test_move_with_kept_batches_at_the_cap_completes() {
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The switch's one commit carries both kept batches; the move completes.
     app.receive(None).await.unwrap();
     assert_eq!(app.cursor().generation, 2);
@@ -1167,14 +1128,8 @@ async fn test_lists_too_large_refresh_is_tried_again_after_a_provider_loss() {
 async fn test_lists_too_large_refresh_is_tried_again_after_a_provider_change() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsRead, Permission::ReplyAdd],
-    )
-    .await;
+    let mut app =
+        join_with_permissions(&w, &router, &[Permission::ListsRead, Permission::ReplyAdd]).await;
     let ns = crate::store::client_namespace(&app.app_id());
     let held = |key: &[u8]| w.store.get(&ns, key).unwrap().is_some();
     {
@@ -1224,17 +1179,8 @@ async fn moved_world(store: Arc<dyn StateStore>) -> (World, Router, Arc<Scripted
     app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
         .await
         .unwrap();
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    let (n_key, next) = import_at_next(&w, &router);
+    publish_generation_two(&w, &next, &n_key);
     let seq = note_at(&w, &next, me, "after");
     (w, router, next, seq)
 }
@@ -1487,17 +1433,7 @@ pub(crate) async fn lost_world_beside(
         .await
         .unwrap();
     w.clock.advance_ms(60_000);
-    let n_key = next_key();
-    let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-        .unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     // The old service is unreachable.
     w.dispatch.lock().not_hosted_unpinned = true;
     Lost {
@@ -2359,17 +2295,7 @@ async fn test_proved_kept_peer_add_and_removal_contribute_to_the_recovery_upload
     assert!(app.admits(&old).await.unwrap());
     assert!(!app.admits(&added).await.unwrap());
 
-    let key = next_key();
-    let next =
-        ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1).unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     router.remove(ORIGIN);
     app.refresh_identity().await.unwrap();
     app.follow_provider().await.unwrap();
@@ -2460,32 +2386,14 @@ async fn test_loss_deny_entries_past_the_limit_are_left_out_by_the_user() {
         } else {
             &[Permission::ListsRead]
         };
-        let mut app = join_on(
-            &w,
-            &router,
-            Arc::clone(&w.store) as Arc<dyn StateStore>,
-            w.protocol.clone(),
-            permissions,
-        )
-        .await;
+        let mut app = join_with_permissions(&w, &router, permissions).await;
         let full = many_peers(7, MAX_DENY);
         w.dispatch.lock().shared.deny.extend(full.iter().copied());
         assert_eq!(app.allow_list().await.unwrap().deny.len(), full.len());
         app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
             .await
             .unwrap();
-        let key = next_key();
-        let next =
-            ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-                .unwrap();
-        router.add(NEXT, &next);
-        publish_at(
-            &w,
-            &next,
-            Inbox::new(NEXT, key.verifying_key().to_bytes()),
-            2,
-            Some(1),
-        );
+        let next = declare_loss(&w, &router);
         router.remove(ORIGIN);
         next.fail_next(Fault::Unanswered {
             path: "recovery/upload".into(),
@@ -2586,11 +2494,9 @@ async fn test_loss_list_removals_are_never_undone_by_the_upload() {
     ] {
         let w = World::new();
         let router = Router::of(&w);
-        let mut app = join_on(
+        let mut app = join_with_permissions(
             &w,
             &router,
-            Arc::clone(&w.store) as Arc<dyn StateStore>,
-            w.protocol.clone(),
             &[Permission::ListsRead, Permission::ListsManage],
         )
         .await;
@@ -2603,18 +2509,7 @@ async fn test_loss_list_removals_are_never_undone_by_the_upload() {
         app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
             .await
             .unwrap();
-        let key = next_key();
-        let next =
-            ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-                .unwrap();
-        router.add(NEXT, &next);
-        publish_at(
-            &w,
-            &next,
-            Inbox::new(NEXT, key.verifying_key().to_bytes()),
-            2,
-            Some(1),
-        );
+        let next = declare_loss(&w, &router);
         router.remove(ORIGIN);
         next.fail_next(fault);
         app.refresh_identity().await.unwrap();
@@ -2629,14 +2524,7 @@ async fn test_loss_list_removals_are_never_undone_by_the_upload() {
         assert_eq!(owed.iter().map(|e| e.pubky).collect::<Vec<_>>(), [frank]);
         let backup = app.backup().await.unwrap();
         drop(app);
-        let mut restored = App::restore(
-            router.env(&w, Arc::new(MemoryStore::new())),
-            w.protocol.clone(),
-            World::config(),
-            &backup,
-        )
-        .await
-        .unwrap();
+        let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
         restored.follow_provider().await.unwrap();
         {
             let held = next.lock();
@@ -2725,17 +2613,7 @@ async fn owed_upload_in(
     app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
         .await
         .unwrap();
-    let key = next_key();
-    let next =
-        ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1).unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     router.remove(ORIGIN);
     next.fail_next(Fault::Unanswered {
         path: "recovery/upload".into(),
@@ -2828,11 +2706,9 @@ async fn owed_after_a_landed_upload() -> (
 ) {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
+    let mut app = join_with_permissions(
         &w,
         &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
         &[Permission::ListsRead, Permission::ListsManage],
     )
     .await;
@@ -2843,17 +2719,7 @@ async fn owed_after_a_landed_upload() -> (
     app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
         .await
         .unwrap();
-    let key = next_key();
-    let next =
-        ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1).unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     router.remove(ORIGIN);
     next.fail_next(Fault::LoseAnswerAfter {
         path: "recovery/upload".into(),
@@ -2934,45 +2800,7 @@ async fn test_loss_list_removal_seen_in_the_feed_is_left_out_of_the_upload() {
     // removes carol and unblocks dave at the new service. This app's next read sees both in
     // its feed, though its complete read of the lists already covers them, and the upload it
     // sends again leaves both out (Dispatch spec 12.6 step 3).
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsRead, Permission::ListsManage],
-    )
-    .await;
-    let [carol, dave] = ["carol", "dave"]
-        .map(|n| IdentityKey::from_secret(seed(&format!("{n}/identity"))).public());
-    app.keep_peer(&carol).await.unwrap();
-    app.deny(&dave).await.unwrap();
-    app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
-        .await
-        .unwrap();
-    let key = next_key();
-    let next =
-        ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1).unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
-    router.remove(ORIGIN);
-    next.fail_next(Fault::LoseAnswerAfter {
-        path: "recovery/upload".into(),
-        after: 1,
-    });
-    app.refresh_identity().await.unwrap();
-    assert!(app.follow_provider().await.is_err());
-    assert!(next.lock().shared.kept.contains(&carol));
-    assert!(next.lock().shared.deny.contains(&dave));
-    app.protocol_commit("sample", &[]).await.unwrap();
-    let phone = other_app_at(&w, &next, "phone", &[Permission::ListsManage]);
+    let (_w, _router, next, mut app, phone, carol, dave) = owed_after_a_landed_upload().await;
     next.app_op(
         &phone,
         OpKind::AllowDelete {
@@ -3354,14 +3182,7 @@ async fn test_upload_that_added_to_the_lists_takes_the_lists_again() {
     // spec 8.3, Dispatch wire 7.4.14).
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsRead],
-    )
-    .await;
+    let mut app = join_with_permissions(&w, &router, &[Permission::ListsRead]).await;
     app.receive(None).await.unwrap();
     let erin = IdentityKey::from_secret(seed("erin/identity")).public();
     w.dispatch.lock().shared.deny.insert(erin);
@@ -3985,11 +3806,9 @@ async fn test_loss_deny_removed_after_its_page_is_accepted_stays_removed_in_the_
 async fn two_page_upload() -> (World, Router, Arc<ScriptedDispatch>, App) {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
+    let mut app = join_with_permissions(
         &w,
         &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
         &[Permission::ListsRead, Permission::ListsManage],
     )
     .await;
@@ -4014,17 +3833,7 @@ async fn two_page_upload() -> (World, Router, Arc<ScriptedDispatch>, App) {
     app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
         .await
         .unwrap();
-    let key = next_key();
-    let next =
-        ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1).unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     router.remove(ORIGIN);
     next.fail_next(Fault::Unanswered {
         path: "recovery/upload".into(),
@@ -4213,44 +4022,9 @@ async fn test_loss_deny_entries_past_the_limit_hold_the_list_step() {
     // many don't fit, the kept peer the app also denies isn't restored without its deny
     // entry, and the step runs again once the user has removed enough entries with `undeny`
     // (Dispatch wire 7.4.14 "Lists").
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut manager = lists_app(&w, &router).await;
+    let (w, _router, next, mut manager, room) = deny_room_short().await;
     let first = w.bob.public();
     let second = IdentityKey::from_secret(seed("carol/identity")).public();
-    manager.deny(&first).await.unwrap();
-    manager.keep_peer(&second).await.unwrap();
-    manager.deny(&second).await.unwrap();
-    manager
-        .keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
-        .await
-        .unwrap();
-    let key = next_key();
-    let next =
-        ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1).unwrap();
-    let filler = |n: u64| {
-        let mut key = [9u8; 32];
-        key[24..].copy_from_slice(&n.to_be_bytes());
-        key
-    };
-    {
-        let mut state = next.lock();
-        state
-            .shared
-            .deny
-            .extend((0..pubky_dispatch_core::ops::MAX_DENY - 1).map(filler));
-        state.admission_staged = true;
-    }
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
-    router.remove(ORIGIN);
-    manager.refresh_identity().await.unwrap();
     assert_eq!(
         manager.follow_provider().await.unwrap_err(),
         AppError::Refused(Refusal::DenyListFull { over: 1 })
@@ -4277,18 +4051,9 @@ async fn test_loss_deny_entries_past_the_limit_hold_the_list_step() {
         );
         assert!(held.admission_staged);
     }
-    manager.undeny(&filler(0)).await.unwrap();
+    manager.undeny(&room).await.unwrap();
     manager.follow_provider().await.unwrap();
-    {
-        let held = next.lock();
-        assert!(held.shared.deny.contains(&first) && held.shared.deny.contains(&second));
-        assert_eq!(
-            u64::try_from(held.shared.deny.len()).unwrap(),
-            pubky_dispatch_core::ops::MAX_DENY
-        );
-        assert_eq!(held.shared.kept, [second].into_iter().collect());
-        assert!(!held.admission_staged);
-    }
+    deny_room_made(&next, [first, second]);
     assert!(!manager.admits(&first).await.unwrap());
     assert!(!manager.admits(&second).await.unwrap());
 }
@@ -4453,17 +4218,7 @@ async fn test_large_signed_lists_resume_only_the_unanswered_page_after_restore()
     app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
         .await
         .unwrap();
-    let key = next_key();
-    let next =
-        ScriptedDispatch::recovering(&w.alice, key.to_bytes(), Arc::clone(&w.clock), 2, 1).unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     router.remove(ORIGIN);
     next.fail_next(Fault::Unanswered {
         path: "recovery/upload".into(),
@@ -4546,14 +4301,7 @@ async fn test_large_signed_lists_resume_only_the_unanswered_page_after_restore()
     )
     .await;
     assert!(matches!(stale, Err(AppError::Refused(Refusal::NotNow(_)))));
-    let mut restored = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new())),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     restored.follow_provider().await.unwrap();
     assert!(restored.recovery_info().await.unwrap().unwrap().steps_done);
     let uploads = third.uploads();
@@ -5055,11 +4803,9 @@ async fn test_move_adds_back_deny_entries_before_kept_peers() {
     // step 4).
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
+    let mut app = join_with_permissions(
         &w,
         &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
         &[Permission::ListsRead, Permission::ListsManage],
     )
     .await;
@@ -5077,13 +4823,7 @@ async fn test_move_adds_back_deny_entries_before_kept_peers() {
     }
     router.add(NEXT, &next);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     app.refresh_identity().await.unwrap();
     let _ = app.receive(None).await;
     app.receive(None).await.unwrap();
@@ -5107,14 +4847,7 @@ async fn test_move_without_lists_read_compares_nothing_and_completes() {
     // none, adds nothing back, and follows the move (Dispatch spec 12.5 step 4).
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsManage],
-    )
-    .await;
+    let mut app = join_with_permissions(&w, &router, &[Permission::ListsManage]).await;
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     app.keep_peer(&carol).await.unwrap();
     let n_key = next_key();
@@ -5124,13 +4857,7 @@ async fn test_move_without_lists_read_compares_nothing_and_completes() {
     next.lock().shared.kept.remove(&carol);
     router.add(NEXT, &next);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     app.refresh_identity().await.unwrap();
     let _ = app.receive(None).await;
     app.receive(None).await.unwrap();
@@ -6253,10 +5980,7 @@ async fn test_evidence_takes_only_record_and_claim_operations() {
     assert_eq!(format!("{proof:?}"), "Evidence::Proof");
     app.keep_evidence(vec![proof.clone()]).await.unwrap();
     app.forget_evidence(&[proof]).await.unwrap();
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (_n_key, next) = import_at_next(&w, &router);
     app.receive(None).await.unwrap();
     assert_eq!(next.uploads()[0].0["proofs"], json!([]));
 }
@@ -6314,14 +6038,7 @@ pub(crate) fn change_key(w: &World, router: &Router) -> Arc<ScriptedDispatch> {
 async fn test_claim_read_after_a_key_change_checks_earlier_proofs_with_their_key() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &Permission::ALL,
-    )
-    .await;
+    let mut app = join_with_permissions(&w, &router, &Permission::ALL).await;
     app.write_claim(
         ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
         vec![],
@@ -6345,14 +6062,7 @@ async fn test_claim_read_after_a_key_change_checks_earlier_proofs_with_their_key
 async fn test_claim_attempt_made_again_after_a_key_change_gets_the_conflict() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &Permission::ALL,
-    )
-    .await;
+    let mut app = join_with_permissions(&w, &router, &Permission::ALL).await;
     let attempt = ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None);
     app.write_claim(attempt, vec![], ObligationDeadline::NoDeadline)
         .await
@@ -6393,14 +6103,7 @@ async fn test_claim_entry_of_an_earlier_generation_in_the_feed_is_kept() {
     .await
     .unwrap();
     phone.receive(None).await.unwrap();
-    let mut wallet = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &Permission::ALL,
-    )
-    .await;
+    let mut wallet = join_with_permissions(&w, &router, &Permission::ALL).await;
     wallet
         .write_claim(
             ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
@@ -6540,22 +6243,13 @@ async fn test_move_reads_the_old_feed_past_pages_of_entries_alone() {
     for i in 0..5 {
         w.note(me, &format!("note {i}"));
     }
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     // A read of the old feed that never ends fails here instead of running on.
     router.limit_feeds(50);
     let report = app.receive_known(None).await.unwrap();
     assert!(report.stopped);
     assert_eq!(next.uploads().len(), 1, "{:?}", report.events);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
@@ -6572,18 +6266,9 @@ async fn test_move_stuck_at_a_gone_next_service_follows_a_newer_loss() {
     let router = Router::of(&w);
     let mut app = join(&w, &router).await;
     let me = app.app_id();
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The next service is gone before the app re-registers there: the move is stuck.
     router.remove(NEXT);
     let error = app.receive(None).await.unwrap_err();
@@ -6659,14 +6344,7 @@ async fn test_loss_stuck_at_a_gone_service_follows_a_newer_loss() {
 async fn test_move_carries_kept_batches_to_the_next_service() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsManage, Permission::ReplyAdd],
-    )
-    .await;
+    let mut app = lists_app(&w, &router).await;
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     let erin = IdentityKey::from_secret(seed("erin/identity")).public();
     let dave = IdentityKey::from_secret(seed("dave/identity")).public();
@@ -6693,13 +6371,7 @@ async fn test_move_carries_kept_batches_to_the_next_service() {
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
@@ -6735,14 +6407,7 @@ async fn test_move_carries_kept_batches_to_the_next_service() {
 
 /// An app with kept peers to write, joined at the first service.
 async fn lists_app(w: &World, router: &Router) -> App {
-    join_on(
-        w,
-        router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsManage, Permission::ReplyAdd],
-    )
-    .await
+    join_with_permissions(w, router, &[Permission::ListsManage, Permission::ReplyAdd]).await
 }
 
 pub(crate) fn kept_peer_batch(pubky: [u8; 32]) -> crate::app::OpBatch {
@@ -6825,13 +6490,7 @@ async fn test_unseen_move_sends_a_kept_batch_again_and_its_conflict_shows_it_app
     let n_key = next_key();
     let next = w.dispatch.import_into_at(n_key.to_bytes(), NEXT);
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The app learns of the move from its identity.json, before reading the old feed.
     app.refresh_identity().await.unwrap();
     let report = app.receive(None).await.unwrap();
@@ -6857,14 +6516,8 @@ async fn test_unseen_move_after_a_lost_reply_grant_answer_keeps_receiving() {
     // the service takes as a repeat (Dispatch spec 7, 12.5).
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsRead, Permission::ReplyAdd],
-    )
-    .await;
+    let mut app =
+        join_with_permissions(&w, &router, &[Permission::ListsRead, Permission::ReplyAdd]).await;
     app.allow_list().await.unwrap();
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     w.dispatch
@@ -6873,13 +6526,7 @@ async fn test_unseen_move_after_a_lost_reply_grant_answer_keeps_receiving() {
     let n_key = next_key();
     let next = w.dispatch.import_into_at(n_key.to_bytes(), NEXT);
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     app.refresh_identity().await.unwrap();
     let report = app.receive(None).await.unwrap();
     assert!(
@@ -6902,32 +6549,16 @@ async fn test_move_after_a_lost_reply_removal_answer_forgets_the_grant() {
     // the peer may reply, so its next send writes the grant again (Dispatch spec 7, 12.5).
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsManage, Permission::ReplyAdd],
-    )
-    .await;
+    let mut app = lists_app(&w, &router).await;
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     app.invite(&carol).await.unwrap();
     assert!(app.admits(&carol).await.unwrap());
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.remove_reply(&carol).await.is_err());
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
@@ -6948,30 +6579,14 @@ async fn test_move_after_a_lost_reply_grant_answer_grants_again_at_the_next_send
     // which the next service, holding the imported grant, takes as a repeat (Dispatch spec 7).
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsManage, Permission::ReplyAdd],
-    )
-    .await;
+    let mut app = lists_app(&w, &router).await;
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.invite(&carol).await.is_err());
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     assert!(app.receive(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(
         e,
@@ -6999,14 +6614,7 @@ async fn test_restore_in_place_of_an_older_backup_never_widens_admission() {
         } else {
             &[Permission::ListsManage, Permission::ReplyAdd]
         };
-        let mut app = join_on(
-            &w,
-            &router,
-            Arc::clone(&w.store) as Arc<dyn StateStore>,
-            w.protocol.clone(),
-            permissions,
-        )
-        .await;
+        let mut app = join_with_permissions(&w, &router, permissions).await;
         let carol = IdentityKey::from_secret(seed("carol/identity")).public();
         let dave = IdentityKey::from_secret(seed("dave/identity")).public();
         let erin = IdentityKey::from_secret(seed("erin/identity")).public();
@@ -7019,14 +6627,13 @@ async fn test_restore_in_place_of_an_older_backup_never_widens_admission() {
         // A peer the backup has no row of, denied since.
         app.deny(&erin).await.unwrap();
         drop(app);
-        let mut restored = App::restore(
-            router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>),
-            w.protocol.clone(),
-            World::config(),
+        let mut restored = restored_at(
+            &w,
+            &router,
+            Arc::clone(&w.store) as Arc<dyn StateStore>,
             &backup,
         )
-        .await
-        .unwrap();
+        .await;
         for app in [&restored] {
             assert!(
                 !app.admits(&dave).await.unwrap(),
@@ -7064,11 +6671,9 @@ async fn test_restore_then_move_keeps_no_peer_the_backup_alone_keeps() {
     {
         let w = World::new();
         let router = Router::of(&w);
-        let mut app = join_on(
+        let mut app = join_with_permissions(
             &w,
             &router,
-            Arc::clone(&w.store) as Arc<dyn StateStore>,
-            w.protocol.clone(),
             &[
                 Permission::ListsRead,
                 Permission::ListsManage,
@@ -7080,27 +6685,11 @@ async fn test_restore_then_move_keeps_no_peer_the_backup_alone_keeps() {
         app.keep_peer(&carol).await.unwrap();
         let backup = app.backup().await.unwrap();
         app.remove_kept_peer(&carol).await.unwrap();
-        let n_key = next_key();
-        w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-        let next = w.dispatch.import_into(n_key.to_bytes());
-        router.add(NEXT, &next);
+        let (n_key, next) = import_at_next(&w, &router);
         assert!(app.receive(None).await.unwrap().stopped);
         drop(app);
-        let mut restored = App::restore(
-            router.env(&w, Arc::new(MemoryStore::new())),
-            w.protocol.clone(),
-            World::config(),
-            &backup,
-        )
-        .await
-        .unwrap();
-        publish_at(
-            &w,
-            &next,
-            Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-            2,
-            None,
-        );
+        let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
+        publish_generation_two(&w, &next, &n_key);
         restored.refresh_identity().await.unwrap();
         let _ = restored.receive(None).await;
         restored.receive(None).await.unwrap();
@@ -7244,6 +6833,98 @@ async fn test_key_change_signs_a_kept_batch_again_only_on_stale_generation() {
     assert!(app.kept_batches().await.unwrap().is_empty());
 }
 
+/// A kept batch signed again after a key change can be too late for a first send by then: it is
+/// dropped, and the call goes on with the one behind it. Whoever saved that one was told which is
+/// ahead, and learns of its end by the event and by its ID. One that only can't be sent now stays,
+/// and so does the one behind it.
+#[tokio::test]
+async fn test_key_change_batch_signed_again_too_late_holds_up_none_behind_it() {
+    for too_late in [true, false] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = lists_app(&w, &router).await;
+        let [carol, dave] = ["carol/identity", "dave/identity"]
+            .map(|name| IdentityKey::from_secret(seed(name)).public());
+        let before = w.clock.now_ms() + 600_000;
+        let unavailable = || Fault::Error {
+            path: "ops".into(),
+            code: ErrorCode::Unavailable,
+            current: Value::Null,
+        };
+        w.dispatch.fail_next(unavailable());
+        let first = kept_peer_batch(carol).first_send_before(before);
+        let error = app.submit_batch(first).await.unwrap_err();
+        let first = error.kept_batch().unwrap();
+        let behind = kept_peer_batch(dave).may_wait();
+        let error = app.submit_batch(behind).await.unwrap_err();
+        let behind = error.kept_batch().unwrap();
+        assert!(
+            matches!(
+                error.unkept(),
+                AppError::Refused(Refusal::KeptBatchesAhead(ahead)) if ahead.batch_id == first
+            ),
+            "{error:?}"
+        );
+        // The first resend after the change can't connect.
+        let changed = change_key(&w, &router);
+        changed.fail_next(Fault::Unreachable {
+            path: "ops".into(),
+            after: 0,
+        });
+        assert!(app.receive(None).await.is_err());
+        assert_eq!(app.kept_batches().await.unwrap().len(), 2);
+        app.take_events();
+        if too_late {
+            w.clock.set_ms(before);
+        } else {
+            // The old bytes are refused for their generation, and the new ones get no answer.
+            changed.fail_next(Fault::Error {
+                path: "ops".into(),
+                code: ErrorCode::StaleGeneration,
+                current: Value::Null,
+            });
+            changed.fail_next(unavailable());
+        }
+        let left = app.send_kept_batches().await.unwrap();
+        let dropped = has(
+            &app.take_events(),
+            |e| matches!(e, AppEvent::KeptBatchDropped { batch_id, .. } if *batch_id == first),
+        );
+        assert_eq!(dropped, too_late);
+        assert_eq!(allow_ops_for(&changed.applied(), carol), 0);
+        assert_eq!(
+            allow_ops_for(&changed.applied(), dave),
+            usize::from(too_late)
+        );
+        let [first, behind] = [
+            app.kept_batch(first).await.unwrap().unwrap(),
+            app.kept_batch(behind).await.unwrap().unwrap(),
+        ];
+        if too_late {
+            assert_eq!(left, KeptBatchesLeft::Nothing);
+            assert!(
+                matches!(
+                    first,
+                    KeptBatchStatus::Dropped {
+                        reason: KeptBatchDrop::Unsent,
+                        ..
+                    }
+                ),
+                "{first:?}"
+            );
+            assert!(
+                matches!(behind, KeptBatchStatus::Applied { .. }),
+                "{behind:?}"
+            );
+        } else {
+            assert_eq!(left, KeptBatchesLeft::Unsent);
+            for one in [first, behind] {
+                assert!(matches!(one, KeptBatchStatus::Kept { .. }), "{one:?}");
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_key_change_resend_past_the_window_drops_instead_of_signing_again() {
     let w = World::new();
@@ -7333,17 +7014,22 @@ async fn test_key_change_kept_peer_past_the_window_doesnt_undo_a_deletion() {
     assert!(!app.admits(&carol).await.unwrap());
 }
 
-#[tokio::test]
-async fn test_key_change_effect_resend_past_the_window_parks_its_entry() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
+async fn join_with_kept_effect(w: &World, router: &Router) -> (App, [u8; 16], u64, Message) {
+    let mut app = join(w, router).await;
     let me = app.app_id();
     let (seq, message) = w.note(me, "before");
     // The effect is applied at generation 1, and its answer lost.
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
+    (app, me, seq, message)
+}
+
+#[tokio::test]
+async fn test_key_change_effect_resend_past_the_window_parks_its_entry() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let (mut app, _, seq, message) = join_with_kept_effect(&w, &router).await;
     assert_eq!(w.effects(), 1);
     w.clock.advance_ms(29 * DAY_MS);
     let changed = change_key(&w, &router);
@@ -7420,14 +7106,7 @@ async fn test_kept_effect_without_its_entry_is_corrupt_state() {
 async fn test_key_change_drops_a_kept_batch_older_than_the_batch_window() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &Permission::ALL,
-    )
-    .await;
+    let mut app = join_with_permissions(&w, &router, &Permission::ALL).await;
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     w.dispatch.fail_next(Fault::Unanswered {
         path: "ops".into(),
@@ -7486,12 +7165,7 @@ async fn test_key_change_drops_a_kept_batch_older_than_the_batch_window() {
 async fn test_move_settling_an_applied_effect_clears_its_retry_count() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
-    let me = app.app_id();
-    let (seq, _) = w.note(me, "before");
-    w.dispatch
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive_known(None).await.is_err());
+    let (mut app, me, seq, _) = join_with_kept_effect(&w, &router).await;
     // The entry's receive step had been retried for the store before.
     app.ready_local().await.unwrap();
     let retry = crate::app::state::RetryEntry {
@@ -7502,17 +7176,8 @@ async fn test_move_settling_an_applied_effect_clears_its_retry_count() {
     tx.put(&crate::app::state::key::retry(seq), &retry).unwrap();
     app.commit(tx).await.unwrap();
     app.state.retries.insert(seq, retry);
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    let (n_key, next) = import_at_next(&w, &router);
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     // Settled at the Dispatch: processed, its count gone, in memory and in the store.
@@ -7532,25 +7197,10 @@ async fn test_move_settling_an_applied_effect_clears_its_retry_count() {
 async fn test_move_settles_an_effect_the_old_service_applied() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
-    let me = app.app_id();
-    let (seq, message) = w.note(me, "before");
-    // The effect is applied at the old service, and its answer lost.
-    w.dispatch
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive_known(None).await.is_err());
+    let (mut app, _, seq, message) = join_with_kept_effect(&w, &router).await;
     assert_eq!(w.effects(), 1);
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    let (n_key, next) = import_at_next(&w, &router);
+    publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
     assert!(
         has(&report.events, |e| matches!(
@@ -7577,13 +7227,7 @@ async fn test_move_settles_an_effect_the_old_service_applied() {
 async fn test_key_change_sends_a_kept_effect_again_and_settles_it_once() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
-    let me = app.app_id();
-    let (seq, message) = w.note(me, "before");
-    // The effect is applied at generation 1, and its answer lost.
-    w.dispatch
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive_known(None).await.is_err());
+    let (mut app, _, seq, message) = join_with_kept_effect(&w, &router).await;
     assert_eq!(w.effects(), 1);
     let changed = change_key(&w, &router);
     // Sent again unchanged at generation 2, its answer shows it applied: its outcome
@@ -7663,13 +7307,7 @@ async fn resend_is_a_duplicate(
 async fn test_key_change_parks_a_kept_effect_older_than_the_batch_window() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
-    let me = app.app_id();
-    let (seq, message) = w.note(me, "before");
-    // The effect is applied at generation 1, and its answer lost.
-    w.dispatch
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive_known(None).await.is_err());
+    let (mut app, me, seq, message) = join_with_kept_effect(&w, &router).await;
     assert_eq!(w.effects(), 1);
     w.clock
         .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
@@ -7741,13 +7379,7 @@ async fn test_kept_effect_resend_refused_before_the_lookup_stays_kept() {
     for code in [ErrorCode::CertExpired, ErrorCode::BadSignature] {
         let w = World::new();
         let router = Router::of(&w);
-        let mut app = join(&w, &router).await;
-        let me = app.app_id();
-        let (seq, _) = w.note(me, "before");
-        // Applied, its answer lost.
-        w.dispatch
-            .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(app.receive_known(None).await.is_err());
+        let (mut app, _, seq, _) = join_with_kept_effect(&w, &router).await;
         assert_eq!(w.effects(), 1);
         // Sent again, refused before the service looks at its batch ID: that tells
         // nothing, so the effect stays kept (Dispatch wire 6.4 steps 1 to 5).
@@ -7779,12 +7411,7 @@ async fn test_kept_effect_unknown_code_to_its_resend_stays_kept() {
     for status in [403, 409, 429, 503] {
         let w = World::new();
         let router = Router::of(&w);
-        let mut app = join(&w, &router).await;
-        let me = app.app_id();
-        let (seq, _) = w.note(me, "before");
-        w.dispatch
-            .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(app.receive_known(None).await.is_err());
+        let (mut app, _, seq, _) = join_with_kept_effect(&w, &router).await;
         assert_eq!(w.effects(), 1);
         w.dispatch.fail_next(Fault::UnknownCode {
             path: "ops".into(),
@@ -7814,12 +7441,7 @@ async fn key_change_with_a_kept_effect(
 ) -> Option<(World, App, Arc<ScriptedDispatch>, u64)> {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
-    let me = app.app_id();
-    let (seq, _) = w.note(me, "before");
-    w.dispatch
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive_known(None).await.is_err());
+    let (mut app, _, seq, _) = join_with_kept_effect(&w, &router).await;
     let changed = change_key(&w, &router);
     changed.fail_next(Fault::Unreachable {
         path: "ops".into(),
@@ -7880,13 +7502,7 @@ async fn test_kept_effect_past_the_window_isnt_sent_again_at_the_same_generation
     for forgotten in [false, true] {
         let w = World::new();
         let router = Router::of(&w);
-        let mut app = join(&w, &router).await;
-        let me = app.app_id();
-        let (seq, message) = w.note(me, "before");
-        // Applied, its answer lost.
-        w.dispatch
-            .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(app.receive_known(None).await.is_err());
+        let (mut app, _, seq, message) = join_with_kept_effect(&w, &router).await;
         assert_eq!(w.effects(), 1);
         let built = w.protocol.received.lock().unwrap().len();
         // 31 days on, the service dropped the batch's proofs, or forgot its ID: a resend
@@ -7930,12 +7546,7 @@ async fn test_kept_effect_past_the_window_isnt_sent_again_at_the_same_generation
 async fn test_kept_effect_window_is_measured_against_the_verified_service_time() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join(&w, &router).await;
-    let me = app.app_id();
-    let (seq, _) = w.note(me, "before");
-    w.dispatch
-        .fail_next(Fault::LoseAnswer { path: "ops".into() });
-    assert!(app.receive_known(None).await.is_err());
+    let (mut app, _, seq, _) = join_with_kept_effect(&w, &router).await;
     // The device clock reads as when the effect was kept, but the app has verified a
     // service time past the window: the window is closed.
     app.ready_local().await.unwrap();
@@ -8308,12 +7919,7 @@ async fn test_kept_effect_refused_for_its_bytes_is_parked_at_once() {
     for code in [ErrorCode::BadRequest, ErrorCode::TooLarge] {
         let w = World::new();
         let router = Router::of(&w);
-        let mut app = join(&w, &router).await;
-        let me = app.app_id();
-        let (seq, message) = w.note(me, "before");
-        w.dispatch
-            .fail_next(Fault::LoseAnswer { path: "ops".into() });
-        assert!(app.receive_known(None).await.is_err());
+        let (mut app, me, seq, message) = join_with_kept_effect(&w, &router).await;
         let (later, _) = w.note(me, "later");
         // Sent again, refused for its own shape: the same bytes would be again, so the
         // entry is stored as uncertain at once, and the read goes on to the feed.
@@ -8383,14 +7989,7 @@ async fn test_kept_batch_refused_for_its_bytes_is_dropped_at_once() {
 async fn test_kept_batch_signed_again_then_refused_for_good_is_reported() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &Permission::ALL,
-    )
-    .await;
+    let mut app = join_with_permissions(&w, &router, &Permission::ALL).await;
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     // The claim is at step 1 already.
     app.write_claim(
@@ -8497,14 +8096,7 @@ async fn dropped_with_its_attempt(app: &mut App) {
 async fn test_kept_batch_refused_about_the_caller_past_the_window_is_dropped() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &Permission::ALL,
-    )
-    .await;
+    let mut app = join_with_permissions(&w, &router, &Permission::ALL).await;
     let (id, pending, batch) = kept_attempt_batch(&w, &mut app).await;
     // Within the window a refusal about the caller keeps it.
     let kept = app
@@ -8526,14 +8118,7 @@ async fn test_kept_batch_of_an_earlier_generation_past_the_window_is_dropped_at_
     for code in [Some(ErrorCode::CertExpired), None] {
         let w = World::new();
         let router = Router::of(&w);
-        let mut app = join_on(
-            &w,
-            &router,
-            Arc::clone(&w.store) as Arc<dyn StateStore>,
-            w.protocol.clone(),
-            &Permission::ALL,
-        )
-        .await;
+        let mut app = join_with_permissions(&w, &router, &Permission::ALL).await;
         let (id, pending, batch) = kept_attempt_batch(&w, &mut app).await;
         let changed = change_key(&w, &router);
         // Followed to generation 2 with the batch still kept for generation 1.
@@ -8809,13 +8394,7 @@ async fn test_not_current_from_a_service_the_identity_left_follows_the_move() {
     let n_key = next_key();
     let next = w.dispatch.import_into_at(n_key.to_bytes(), NEXT);
     router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The old service answers `403 not_current`, which says nothing once the identity left
     // it (Dispatch wire 7.2).
     w.dispatch.fail_next(Fault::Error {
@@ -8945,11 +8524,9 @@ async fn test_device_sync_doesnt_bring_back_a_deleted_key() {
 async fn test_move_lists_batch_is_kept_and_sent_again_unchanged() {
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
+    let mut app = join_with_permissions(
         &w,
         &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
         &[
             Permission::ListsRead,
             Permission::ListsManage,
@@ -8969,22 +8546,13 @@ async fn test_move_lists_batch_is_kept_and_sent_again_unchanged() {
         )
         .unwrap();
     app.receive(None).await.unwrap();
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     // The export lacks carol.
     next.lock().allow = Some(json!({
         "peers": [], "deny": [], "flagged": [], "invite_codes": [],
     }));
     app.receive(None).await.unwrap();
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The re-registration goes through; the batch adding carol back doesn't.
     next.fail_next(Fault::Unreachable {
         path: "ops".into(),
@@ -9018,17 +8586,8 @@ async fn test_unsigned_404_with_a_newer_own_document_is_followed_not_erased() {
     let w = World::new();
     let router = Router::of(&w);
     let mut app = join(&w, &router).await;
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    let (n_key, next) = import_at_next(&w, &router);
+    publish_generation_two(&w, &next, &n_key);
     // The app holds the verified document naming the next service; then the old service
     // drops the account and the Homeserver serves no identity.json.
     assert!(matches!(
@@ -9170,14 +8729,7 @@ async fn test_move_kept_batch_proofs_name_their_generation_until_they_expire() {
     // same retry is answered `409 conflict`.
     let w = World::new();
     let router = Router::of(&w);
-    let _app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &[Permission::ListsManage],
-    )
-    .await;
+    let _app = join_with_permissions(&w, &router, &[Permission::ListsManage]).await;
     let wallet = app_keys("wallet");
     let carol = IdentityKey::from_secret(seed("carol/identity")).public();
     let batch = w
@@ -9224,11 +8776,9 @@ async fn test_move_kept_batch_proofs_name_their_generation_until_they_expire() {
 async fn test_move_kept_proofs_keep_their_generation_key() {
     let w = World::new();
     let router = Router::of(&w);
-    let _app = join_on(
+    let _app = join_with_permissions(
         &w,
         &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
         &[Permission::ClaimsWrite, Permission::ReplyAdd],
     )
     .await;
@@ -9433,14 +8983,7 @@ async fn test_claim_step_past_its_last_entry_outside_a_loss_is_a_rollback() {
     // last entry's contradicts the answer: the read alarms.
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::clone(&w.store) as Arc<dyn StateStore>,
-        w.protocol.clone(),
-        &Permission::ALL,
-    )
-    .await;
+    let mut app = join_with_permissions(&w, &router, &Permission::ALL).await;
     app.write_claim(
         ClaimOp::attempt(CLAIM, 0, ATTEMPT, 3600, None),
         vec![],
@@ -9589,17 +9132,8 @@ async fn test_restore_meeting_a_move_takes_a_later_registration() {
     let w = World::new();
     let router = Router::of(&w);
     let backup = backed_up_then_rotated(&w, &router).await;
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    let (n_key, next) = import_at_next(&w, &router);
+    publish_generation_two(&w, &next, &n_key);
     let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     let mut events = Vec::new();
     for _ in 0..2 {
@@ -9654,17 +9188,7 @@ async fn test_restore_meeting_a_loss_takes_a_later_registration() {
     let mut app = join(&w, &router).await;
     let backup = app.backup().await.unwrap();
     w.clock.advance_ms(60_000);
-    let n_key = next_key();
-    let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-        .unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     w.dispatch.lock().not_hosted_unpinned = true;
     // The device follows the loss, registering a fresh key there.
     app.refresh_identity().await.unwrap();
@@ -9981,13 +9505,7 @@ async fn test_feed_wait_across_a_move_followed_outside_a_read() {
         app.check_for_move().await.unwrap(),
         ProviderStatus::AwaitingMove { next_generation: 2 }
     );
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     // The document naming the next generation, taken outside a read: no wait at this
     // service can tell anything, and none is sent.
     app.refresh_identity().await.unwrap();
@@ -10047,13 +9565,7 @@ pub(super) async fn writes_kept_during_a_freeze_reach_the_next_service() {
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     assert!(app.receive_known(None).await.unwrap().stopped);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    publish_generation_two(&w, &next, &n_key);
     for _ in 0..6 {
         if !app.receive_known(None).await.unwrap().more {
             break;
@@ -10153,17 +9665,7 @@ async fn loss_upload_with_records(count: usize) {
         "the aggregate, not one operation, exceeds the cap"
     );
     w.clock.advance_ms(60_000);
-    let n_key = next_key();
-    let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-        .unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     w.dispatch.lock().not_hosted_unpinned = true;
     drop(app);
     let load = || {
@@ -10289,16 +9791,7 @@ async fn test_move_after_a_restore_takes_the_renewal_listed_since_the_backup() {
     // before it registers there (Dispatch spec 12.4 "Certificate"); without a renewal since
     // the backup the move goes as before.
     for renewed_since in [false, true] {
-        let w = World::new();
-        let router = Router::of(&w);
-        let mut app = join_on(
-            &w,
-            &router,
-            Arc::new(MemoryStore::new()),
-            w.protocol.clone(),
-            &[Permission::ReplyAdd],
-        )
-        .await;
+        let (w, router, mut app) = join_with_fresh_store().await;
         let me = app.app_id();
         app.receive(None).await.unwrap();
         let backup = app.backup().await.unwrap();
@@ -10315,25 +9808,9 @@ async fn test_move_after_a_restore_takes_the_renewal_listed_since_the_backup() {
         }
         drop(app);
         w.clock.advance_ms(1_000);
-        let n_key = next_key();
-        w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-        let next = w.dispatch.import_into(n_key.to_bytes());
-        router.add(NEXT, &next);
-        publish_at(
-            &w,
-            &next,
-            Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-            2,
-            None,
-        );
-        let mut restored = App::restore(
-            router.env(&w, Arc::new(MemoryStore::new())),
-            w.protocol.clone(),
-            World::config(),
-            &backup,
-        )
-        .await
-        .unwrap();
+        let (n_key, next) = import_at_next(&w, &router);
+        publish_generation_two(&w, &next, &n_key);
+        let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
         for _ in 0..3 {
             w.clock.advance_ms(1_000);
             restored.receive(None).await.unwrap();
@@ -10361,16 +9838,7 @@ async fn test_loss_after_a_restore_takes_the_listed_certificate_before_registeri
     // device of the app registered at the next service under the renewal. The restored
     // app reads its entry there and takes the listed certificate before it registers
     // (Dispatch spec 12.4 "Certificate"); its record under the earlier one would be refused.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10384,28 +9852,11 @@ async fn test_loss_after_a_restore_takes_the_listed_certificate_before_registeri
     let theirs = app.record().clone();
     drop(app);
     w.clock.advance_ms(60_000);
-    let n_key = next_key();
-    let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-        .unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     w.dispatch.lock().not_hosted_unpinned = true;
     next.app_op(&app_keys("wallet"), OpKind::AppPut { record: theirs })
         .unwrap();
-    let mut restored = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new())),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     restored.refresh_identity().await.unwrap();
     for _ in 0..2 {
         w.clock.advance_ms(1_000);
@@ -10420,33 +9871,14 @@ async fn test_loss_after_a_restore_takes_the_listed_certificate_before_registeri
 async fn test_loss_after_a_restore_registers_over_an_entry_that_does_not_verify() {
     // At the next service the app's entry doesn't verify, at two reads: the restored app
     // signs the record it holds again and registers with it, in the same call.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
     let record = app.record().clone();
     drop(app);
     w.clock.advance_ms(60_000);
-    let n_key = next_key();
-    let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-        .unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     w.dispatch.lock().not_hosted_unpinned = true;
     next.app_op(
         &app_keys("wallet"),
@@ -10461,14 +9893,13 @@ async fn test_loss_after_a_restore_registers_over_an_entry_that_does_not_verify(
         entry.shown_record = backup.receive_keys.last().map(|held| held.record.clone());
         entry.shown_key = Some(record.clone());
     }
-    let mut restored = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
+    let mut restored = restored_at(
+        &w,
+        &router,
+        Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
         &backup,
     )
-    .await
-    .unwrap();
+    .await;
     restored.refresh_identity().await.unwrap();
     restored.receive(None).await.unwrap();
     assert_eq!(restored.cursor().generation, 2);
@@ -10491,16 +9922,7 @@ async fn test_move_after_a_restore_and_a_document_read_takes_the_listed_certific
     // As above, but the restored app reads its newest identity.json first, so it follows
     // the move without reading the old service: it takes the listed certificate from its
     // entry at the next service before it registers there.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10513,25 +9935,9 @@ async fn test_move_after_a_restore_and_a_document_read_takes_the_listed_certific
     assert_eq!(app.cert().hash(), renewed.hash());
     drop(app);
     w.clock.advance_ms(1_000);
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
-    let mut restored = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new())),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let (n_key, next) = import_at_next(&w, &router);
+    publish_generation_two(&w, &next, &n_key);
+    let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     restored.refresh_identity().await.unwrap();
     for _ in 0..3 {
         w.clock.advance_ms(1_000);
@@ -10546,16 +9952,7 @@ async fn test_move_after_a_restore_and_a_document_read_takes_the_listed_certific
 /// and the registration goes.
 #[tokio::test]
 async fn test_loss_to_an_empty_service_settles_a_base_left_unread() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10573,14 +9970,7 @@ async fn test_loss_to_an_empty_service_settles_a_base_left_unread() {
     );
     let shown = pubky_dispatch_core::records::AppRecord::sign(&app_keys("wallet"), body).unwrap();
     w.dispatch.lock().apps.get_mut(&me).unwrap().record = Some(shown.signed().clone());
-    let mut restored = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new())),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     w.clock.advance_ms(2_000);
     restored.receive(None).await.unwrap();
     assert_eq!(
@@ -10588,17 +9978,7 @@ async fn test_loss_to_an_empty_service_settles_a_base_left_unread() {
         Some(crate::app::RecordBaseCause::OtherCertificate)
     );
     w.clock.advance_ms(60_000);
-    let n_key = next_key();
-    let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-        .unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     w.dispatch.lock().not_hosted_unpinned = true;
     restored.refresh_identity().await.unwrap();
     for _ in 0..2 {
@@ -10615,16 +9995,7 @@ async fn test_loss_to_an_empty_service_settles_a_base_left_unread() {
 /// read sends the registration under the certificate taken, not the bytes kept before.
 #[tokio::test]
 async fn test_loss_after_a_restore_sends_the_registration_for_the_record_taken() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10637,17 +10008,7 @@ async fn test_loss_after_a_restore_sends_the_registration_for_the_record_taken()
     let theirs = app.record().clone();
     drop(app);
     w.clock.advance_ms(60_000);
-    let n_key = next_key();
-    let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-        .unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     w.dispatch.lock().not_hosted_unpinned = true;
     next.app_op(&app_keys("wallet"), OpKind::AppPut { record: theirs })
         .unwrap();
@@ -10655,14 +10016,13 @@ async fn test_loss_after_a_restore_sends_the_registration_for_the_record_taken()
         Arc::new(MemoryStore::new()),
         StoreFault::None,
     ));
-    let mut restored = App::restore(
-        router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
+    let mut restored = restored_at(
+        &w,
+        &router,
+        Arc::clone(&store) as Arc<dyn StateStore>,
         &backup,
     )
-    .await
-    .unwrap();
+    .await;
     restored.refresh_identity().await.unwrap();
     // The loss starts; its read at the next service fails once.
     next.fail_next(Fault::Unreachable {
@@ -10699,16 +10059,7 @@ async fn test_loss_after_a_restore_sends_the_registration_for_the_record_taken()
 /// registration for the record taken.
 #[tokio::test]
 async fn test_move_after_a_restore_sends_the_registration_for_the_record_taken() {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10720,29 +10071,19 @@ async fn test_move_after_a_restore_sends_the_registration_for_the_record_taken()
     }
     drop(app);
     w.clock.advance_ms(1_000);
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    let (n_key, next) = import_at_next(&w, &router);
+    publish_generation_two(&w, &next, &n_key);
     let store = Arc::new(FaultStore::new(
         Arc::new(MemoryStore::new()),
         StoreFault::None,
     ));
-    let mut restored = App::restore(
-        router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
-        w.protocol.clone(),
-        World::config(),
+    let mut restored = restored_at(
+        &w,
+        &router,
+        Arc::clone(&store) as Arc<dyn StateStore>,
         &backup,
     )
-    .await
-    .unwrap();
+    .await;
     restored.refresh_identity().await.unwrap();
     next.fail_next(Fault::Unreachable {
         path: "/directory".into(),
@@ -10787,44 +10128,18 @@ async fn test_loss_after_a_restore_registers_nothing_at_a_service_named_no_more(
     // After a restore the app follows a loss to the next service and reads its entry there
     // first. That answer carries a newer own identity.json, of a later generation: the
     // app registers nothing there, and the read follows that document.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
     let record = app.record().clone();
     drop(app);
     w.clock.advance_ms(60_000);
-    let n_key = next_key();
-    let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-        .unwrap();
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
+    let next = declare_loss(&w, &router);
     w.dispatch.lock().not_hosted_unpinned = true;
     next.app_op(&app_keys("wallet"), OpKind::AppPut { record })
         .unwrap();
-    let mut restored = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new())),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     restored.refresh_identity().await.unwrap();
     let third = SigningKey::from_bytes(&seed("service/alice/third"));
     publish_at(
@@ -10843,24 +10158,12 @@ async fn test_loss_after_a_restore_registers_nothing_at_a_service_named_no_more(
 async fn test_move_after_a_restore_registers_nothing_at_a_service_named_no_more() {
     // As above, for a move: the next service's answer carries a document of a later
     // generation, and nothing is registered there.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
     drop(app);
     w.clock.advance_ms(1_000);
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
+    let (n_key, next) = import_at_next(&w, &router);
     let second = publish_at(
         &w,
         &next,
@@ -10868,14 +10171,7 @@ async fn test_move_after_a_restore_registers_nothing_at_a_service_named_no_more(
         2,
         None,
     );
-    let mut restored = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new())),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     restored.refresh_identity().await.unwrap();
     // The later generation's document, at the next service only: the app meets it there.
     let third = SigningKey::from_bytes(&seed("service/alice/third"));
@@ -10925,16 +10221,7 @@ async fn read_into_nothing_here(
     change: Change,
     answer: NothingHere,
 ) -> (Router, App, Result<crate::app::ReceiveReport, AppError>) {
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive_known(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -10969,14 +10256,7 @@ async fn read_into_nothing_here(
             (next, second)
         }
     };
-    let mut restored = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new())),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     restored.refresh_identity().await.unwrap();
     // The newer document, at the next service only: the app meets it in that directory.
     let mut body = second.body().clone();
@@ -11105,16 +10385,7 @@ async fn test_move_reregister_directory_read_takes_newer_identity_doc() {
         NothingHere::LaterGeneration,
     ] {
         let row = format!("reregister {answer:?}");
-        let w = World::new();
-        let router = Router::of(&w);
-        let mut app = join_on(
-            &w,
-            &router,
-            Arc::new(MemoryStore::new()),
-            w.protocol.clone(),
-            &[Permission::ReplyAdd],
-        )
-        .await;
+        let (w, router, mut app) = join_with_fresh_store().await;
         let me = app.app_id();
         app.receive(None).await.unwrap();
         let n_key = next_key();
@@ -11176,16 +10447,7 @@ async fn test_move_to_destination_without_app_record_reaches_registration() {
     // headless refusal as no entry there and proceed to send the kept registration batch,
     // which is the app's first call at that service.
     for restored_case in [false, true] {
-        let w = World::new();
-        let router = Router::of(&w);
-        let mut app = join_on(
-            &w,
-            &router,
-            Arc::new(MemoryStore::new()),
-            w.protocol.clone(),
-            &[Permission::ReplyAdd],
-        )
-        .await;
+        let (w, router, mut app) = join_with_fresh_store().await;
         let me = app.app_id();
         app.receive(None).await.unwrap();
         let backup = app.backup().await.unwrap();
@@ -11240,16 +10502,7 @@ async fn test_unlisted_app_in_feed_stops_as_not_current() {
     // An `identity.json` delivered in the feed that lists the app in neither `apps` nor
     // `removed` (standing "none", Dispatch wire 3.8) stops the feed at that item, sets
     // `read_short`, emits `AppEvent::Removed`, and marks the app gone.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, _router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let mut body = app.own_identity().body().clone();
@@ -11269,16 +10522,7 @@ async fn test_move_over_an_entry_that_does_not_verify_registers_no_second_fresh_
     // Restored over an entry that doesn't verify, the app went on. A move then takes it to
     // the next service, whose entry doesn't verify either: it registers there as it is,
     // with no other fresh key and no other notice.
-    let w = World::new();
-    let router = Router::of(&w);
-    let mut app = join_on(
-        &w,
-        &router,
-        Arc::new(MemoryStore::new()),
-        w.protocol.clone(),
-        &[Permission::ReplyAdd],
-    )
-    .await;
+    let (w, router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
@@ -11288,14 +10532,7 @@ async fn test_move_over_an_entry_that_does_not_verify_registers_no_second_fresh_
         let entry = dispatch.apps.get_mut(&me).unwrap();
         entry.shown_key = entry.record.clone();
     }
-    let mut restored = App::restore(
-        router.env(&w, Arc::new(MemoryStore::new())),
-        w.protocol.clone(),
-        World::config(),
-        &backup,
-    )
-    .await
-    .unwrap();
+    let mut restored = restored_at(&w, &router, Arc::new(MemoryStore::new()), &backup).await;
     restored.receive(None).await.unwrap();
     assert_eq!(
         restored.state.base_unread,
@@ -11305,17 +10542,8 @@ async fn test_move_over_an_entry_that_does_not_verify_registers_no_second_fresh_
     restored.take_events();
 
     w.clock.advance_ms(1_000);
-    let n_key = next_key();
-    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
-    let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(NEXT, &next);
-    publish_at(
-        &w,
-        &next,
-        Inbox::new(NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        None,
-    );
+    let (n_key, next) = import_at_next(&w, &router);
+    publish_generation_two(&w, &next, &n_key);
     for _ in 0..3 {
         w.clock.advance_ms(1_000);
         restored.receive(None).await.unwrap();

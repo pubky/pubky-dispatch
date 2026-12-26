@@ -68,6 +68,10 @@ impl MockTransport {
 }
 
 impl Transport for MockTransport {
+    fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
     fn send_before<'a>(
         &'a self,
         request: Request,

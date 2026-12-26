@@ -68,6 +68,7 @@ mod retirement;
 mod rotation;
 mod seen_marks;
 mod state;
+mod turns;
 mod unverified;
 mod uploaded;
 mod wait;
@@ -109,8 +110,7 @@ pub use parked::{ParkedMessage, ParkedSummary};
 pub use pause::Pause;
 pub use peek::{PEEK_PAGES, PeekReport, Peeked};
 pub use peer::{
-    FileRead, PEERS_ASKED_AT_ONCE, PeerAnswer, PeerAsk, PeerTurn, PeerWork, StepAnswer, StepAsk,
-    drive_peers,
+    FileRead, PeerAnswer, PeerAsk, PeerTurn, PeerWork, StepAnswer, StepAsk, drive_peers,
 };
 pub use protocol::{
     AdmissionCustody, DeferCustody, DenyListChange, DenyListGap, Effect, EntryReceipt,
@@ -137,6 +137,9 @@ pub use recovery::{
     Evidence, LOSS_WINDOW_MS, LossActions, ProviderLoss, RecoveryInfo, RecoveryStep,
 };
 pub use state::{PROTOCOL_PREFIX, SCHEMA_VERSION};
+pub use turns::PEERS_ASKED_AT_ONCE;
+#[cfg(feature = "http")]
+pub(crate) use turns::TURN_MS;
 pub use unverified::{
     MAX_UNVERIFIED_AGE_MS, MAX_UNVERIFIED_PER_SENDER, MAX_UNVERIFIED_TOTAL,
     UNVERIFIED_DROPS_PER_COMMIT,
@@ -148,7 +151,8 @@ pub use wait::{
 
 pub use admission::{INVITE_CODE_BYTES, InviteCode, LISTS_TOO_LARGE_RETRY_MS, SenderDisposition};
 pub use batch::{
-    KEPT_RESENDS_PER_READ, KEPT_RESENDS_PER_WRITE, MAX_KEPT_BATCHES_BYTES, OpBatch, server_time_in,
+    KEPT_RESENDS_PER_READ, KEPT_RESENDS_PER_WRITE, KeptBatchesLeft, MAX_KEPT_BATCHES_BYTES,
+    OpBatch, server_time_in,
 };
 pub use claims::{
     CLAIM_REREADS_PER_READ, ClaimDoubt, ClaimEntryRead, ClaimEvidence, ClaimLookup, ClaimOp,
@@ -1065,6 +1069,8 @@ pub struct App {
     refused: HashMap<String, ([u8; 32], u64)>,
     /// What is to be sent, and the lanes it goes in (`lane.rs`). In memory only.
     lanes: lane::Lanes,
+    /// Who is being asked, and since when (`turns.rs`). In memory only.
+    places: turns::Places,
     /// The identities whose `identity.json` the public call under way couldn't read from their
     /// Homeservers, which it asks no second time ([`App::begin_reads`]).
     failed_reads: directory::FailedReads,
@@ -1355,6 +1361,7 @@ impl App {
             peer_rereads: HashMap::new(),
             refused: HashMap::new(),
             lanes: lane::Lanes::default(),
+            places: turns::Places::default(),
             failed_reads: directory::FailedReads::default(),
             peer_requests: Box::default(),
             reads_begun: 0,
@@ -1577,8 +1584,7 @@ impl App {
                 )?;
             }
             tx.put(key::BUNDLE, &app.state.bundle)?;
-            let taken =
-                identity::take_copy(&app.reader(), &mut tx, &doc, None, Default::default()).await?;
+            let taken = identity::take_copy(&app.reader(), &mut tx, &doc, None).await?;
             if taken.is_err() {
                 return Err(AppError::InvalidData(
                     "Dispatch spec 4.3: the approval's identity.json equivocates".into(),
@@ -1923,8 +1929,9 @@ impl App {
         }
         self.check_own_key().await?;
         let mut backup = self.backup_of(&self.state, self.highest_service_time())?;
-        self.carry_outbox(&self.reader(), &self.state, &mut backup)
-            .await?;
+        let reader = self.reader();
+        send::validate_outbox(&reader, &self.state.meta, &self.state.cert).await?;
+        self.carry_outbox(&reader, &self.state, &mut backup).await?;
         // The restore is built, not committed, as for a layered backup: one that can never
         // be installed is refused now.
         // A protocol may refuse to restore without its layer, its host restoring from a
@@ -2284,13 +2291,14 @@ impl App {
     /// Put the outbox in `backup`, as `reader` holds it (Dispatch spec 11), so a restore
     /// delivers what was queued before the backup with the same `msg_id` and bytes.
     /// The expiries the protocols asked of the record go with it.
+    /// The caller must validate the outbox on this reader first, as `read_state`
+    /// already does for a layered backup, with no writes in between.
     async fn carry_outbox(
         &self,
         reader: &Reader,
         state: &AppState,
         backup: &mut AppBackup,
     ) -> Result<(), AppError> {
-        send::validate_outbox(reader, &state.meta, &state.cert).await?;
         backup.waiting.notices = unverified::waiting_notices(reader).await?;
         backup.record_settlements = put_back::settlements(reader).await?;
         backup.peers = admission::observations::SavedPeers::collect(
@@ -5429,7 +5437,8 @@ impl App {
                 None => {
                     let identity = self.state.meta.identity;
                     let doc =
-                        identity::read_homeserver(self.env.homeserver.as_ref(), &identity).await?;
+                        identity::read_homeserver(self.env.homeserver.as_ref(), &identity, None)
+                            .await?;
                     let me = &self.state.meta.app_id;
                     // An older copy may be from before the app was listed.
                     let removed = doc.as_ref().is_some_and(|d| {
@@ -5736,9 +5745,8 @@ impl App {
     async fn ready_local(&mut self) -> Result<(), AppError> {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
-        let reload = self.needs_reload();
-        let told = reload || !self.told_loaded;
-        if reload {
+        if self.needs_reload() {
+            self.told_loaded = false;
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
@@ -5759,7 +5767,7 @@ impl App {
         self.keep_read_decisions().await?;
         self.client
             .hold_own_writes(self.recovery_required().map(|n| n.generation));
-        if told {
+        if !self.told_loaded {
             self.load_told().await?;
         }
         Ok(())
@@ -6057,14 +6065,15 @@ impl App {
     }
 
     /// The batch's operations, signed for the generation the app follows, with the
-    /// deferred cursor move when there is room for it (Dispatch spec 8.2).
+    /// deferred cursor move when there is room for it (Dispatch spec 8.2) and no key bundle
+    /// part to read before it ([`App::key_parts_owed`]).
     pub(crate) fn sign_ops(
         &self,
         ops: Vec<(Vec<Condition>, OpKind)>,
         cursor_to: Option<u64>,
     ) -> Result<Batch, AppError> {
         let cursor = cursor_to
-            .filter(|seq| *seq > self.state.cursor.at_service)
+            .filter(|seq| *seq > self.state.cursor.at_service && !self.key_parts_owed())
             .map(|seq| seq.min(self.put_back_limit(None)))
             .map(|seq| Position {
                 generation: self.state.cursor.generation,

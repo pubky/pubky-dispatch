@@ -325,13 +325,7 @@ async fn test_own_record_public_copy_matching_unaccepted_choice_does_not_settle_
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
     w.clock.advance_ms(1_000);
-    w.dispatch.fail_next(Fault::Unreachable {
-        path: "/ops".into(),
-        after: 0,
-    });
-    app.set_protocol_member(PROTO, member(json!({ "a": 1 })), None)
-        .await
-        .unwrap_err();
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
     let held = app.record().clone();
     let backup = app.backup().await.unwrap();
     drop(app);

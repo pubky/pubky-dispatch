@@ -360,6 +360,10 @@ impl BetweenPages {
 }
 
 impl Transport for BetweenPages {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         let list = request.path_and_query.contains("/claims?")
             || request.path_and_query.ends_with("/claims");
@@ -481,6 +485,10 @@ struct Changed {
 }
 
 impl Transport for Changed {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.old.sleep(ms)
+    }
+
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if request.path_and_query.contains("claims?after") {
             self.new.send(request)

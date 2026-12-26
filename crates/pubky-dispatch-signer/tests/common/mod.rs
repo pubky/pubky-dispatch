@@ -714,6 +714,21 @@ impl App {
             request,
         }
     }
+
+    /// The same app, with the same keys, asking anew as the client `client_id`.
+    pub fn as_client(&self, client_id: &str, secret: [u8; 32]) -> Self {
+        let asked = AppRequest::verify(&self.request).unwrap();
+        let mut auth = self.auth.clone();
+        auth.client_id = client_id.into();
+        auth.secret = secret;
+        let body = AppRequestBody::new(&self.keys, asked.body().scopes.clone(), &auth);
+        let request = AppRequest::sign(&self.keys, body).unwrap().signed().clone();
+        Self {
+            keys: self.keys.clone(),
+            auth,
+            request,
+        }
+    }
 }
 
 impl World {
@@ -936,6 +951,24 @@ pub fn backup_of(world: &World, doc: &IdentityDoc, created: u64, revoked: &[[u8;
         Limits::default(),
         &[],
         None,
+    )
+    .unwrap();
+    serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap()
+}
+
+/// The signer backup of `doc`, built on `prev`, with the certificates and the account of the one
+/// on the Homeserver.
+pub fn backup_on(world: &World, doc: &IdentityDoc, prev: &IdentityDoc) -> Vec<u8> {
+    let held = world.backup();
+    let records = SignerRecords::new(
+        IdentityKey::from_secret(SECRET),
+        doc.clone(),
+        held.account_created(),
+        &[],
+        held.certs(),
+        Limits::default(),
+        &[],
+        Some(prev.hash()),
     )
     .unwrap();
     serde_json::to_vec(&SignerBackup::seal(&world.key, &records).unwrap()).unwrap()

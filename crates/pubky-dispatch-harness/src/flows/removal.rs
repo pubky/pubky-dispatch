@@ -147,7 +147,7 @@ pub async fn revocation_held(world: &World) -> FlowResult {
 
     // The host holds bob's messages; the next one stays queued, untried.
     wallet.hold_queued(&bob.public()).await?;
-    let from = world.trace().lines.len();
+    let from = world.trace_len();
     let (held, queued) = wallet.send(note("held")).await?;
     world.outcome(
         "the wallet queued a message to bob, held",
@@ -160,7 +160,7 @@ pub async fn revocation_held(world: &World) -> FlowResult {
 
     // The delivery may come in the wallet's read or its flush, and once or more (Dispatch spec
     // 12.2 step 5): what counts is that one arrives.
-    let delivered_from = world.trace().lines.len();
+    let delivered_from = world.trace_len();
     let removing = alice_signer
         .revoke(phone.app_id(), None, UserConfirmed::shown_and_confirmed())
         .await?;

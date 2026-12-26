@@ -13,7 +13,7 @@ use serde_json::json;
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
 use super::{ORIGIN, STEP_MS};
-use crate::parties::{Asking, NOTE_KIND, notes_protocol};
+use crate::parties::{Asking, NOTE_KIND, notes_protocol, notes_protocol_with_records};
 use crate::{FlowResult, World};
 
 /// alice's wallet saves bob as a kept peer; bob's shop looks alice up, delivers bob's
@@ -90,6 +90,24 @@ pub(crate) async fn joined(
 ) -> Result<(App, Arc<TestProtocol>), Box<dyn std::error::Error>> {
     let asking = Asking::new(world.app_keys(identity, name)?)?;
     joined_as(world, identity, signer, asking, notes_protocol()).await
+}
+
+/// Join a notes app with the records collection and default configuration.
+pub(super) async fn joined_with_records(
+    world: &World,
+    identity: &TestIdentity,
+    signer: &mut Signer,
+    name: &str,
+) -> Result<(App, Arc<TestProtocol>), Box<dyn std::error::Error>> {
+    let asking = Asking::new(world.app_keys(identity, name)?)?;
+    Box::pin(joined_as(
+        world,
+        identity,
+        signer,
+        asking,
+        notes_protocol_with_records(),
+    ))
+    .await
 }
 
 /// The app that asks with `asking`, approved by `identity`'s `signer` and joined with

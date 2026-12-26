@@ -7,6 +7,7 @@ mod support;
 use pubky_dispatch::{
     http::{DispatchRequest, DispatchResponse, Handler},
     marks::{MarkRead, MarkStore},
+    store::FoundAccount,
     time::{Clock, TimeSample},
 };
 use pubky_dispatch_core::{
@@ -30,6 +31,10 @@ fn key() -> IdentityKey {
     IdentityKey::from_secret(support::hex32(
         &support::alice(&support::vectors("keys.json"))["secret_hex"],
     ))
+}
+
+async fn alice_account(replay: &Replay) -> Option<FoundAccount> {
+    replay.db.store().lookup(&key().id()).await.unwrap()
 }
 
 fn path(suffix: &str) -> String {
@@ -183,15 +188,7 @@ async fn test_account_binding_expiry_uses_authenticated_elapsed_time() {
         .await;
     status(&answer, 409);
     assert_eq!(value(&answer)["current"]["binding"], "expired");
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(&replay).await.is_none());
     assert_eq!(
         replay.marks.read(&key().id()).await.unwrap(),
         MarkRead::Missing
@@ -215,14 +212,7 @@ async fn test_account_binding_valid_observation_ignores_small_wall_advance() {
     status(&answer, 200);
     assert_eq!(value(&answer)["created"], rfc3339(NOW + 299_999));
     assert_eq!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at_ms,
+        alice_account(&replay).await.unwrap().created_at_ms,
         NOW + 299_999
     );
 }
@@ -261,15 +251,7 @@ async fn erase(replay: &Replay, created: u64, identity_hash: Option<&[u8; 32]>, 
         ))
         .await;
     status(&answer, 200);
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(replay).await.is_none());
 }
 
 #[tokio::test]
@@ -278,13 +260,7 @@ async fn test_account_binding_discovery_and_expired_receipt_are_read_only() {
         return;
     };
     let (enrollment, created) = create(&replay, NOW, 1).await;
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     let mark = replay.marks.read(&key().id()).await.unwrap();
     let observed = discover(&replay, NOW + 1).await;
     assert_eq!(
@@ -300,13 +276,7 @@ async fn test_account_binding_discovery_and_expired_receipt_are_read_only() {
         .await;
     status(&answer, 200);
     assert_eq!(value(&answer)["created"], rfc3339(created));
-    let after = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let after = alice_account(&replay).await.unwrap();
     assert_eq!(after.stamped_time_ms, before.stamped_time_ms);
     assert_eq!(after.chain, before.chain);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
@@ -1053,13 +1023,7 @@ async fn test_account_binding_saved_delivery_cannot_activate_recreated_account()
     status(&answer, 409);
     assert_eq!(value(&answer)["current"]["created"], rfc3339(second));
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    let held = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let held = alice_account(&replay).await.unwrap();
     assert!(held.identity_doc.is_none());
     assert!(held.chain.is_none());
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), before);
@@ -1097,15 +1061,7 @@ async fn test_account_binding_saved_existing_enrollment_cannot_recreate() {
     status(&answer, 404);
     assert_eq!(value(&answer)["current"]["hosted"], false);
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(&replay).await.is_none());
     assert_eq!(
         replay.marks.read(&key().id()).await.unwrap(),
         MarkRead::Missing
@@ -1130,15 +1086,7 @@ async fn test_account_binding_fresh_creation_expiry_is_exact() {
         status(&answer, expected);
         if expected == 409 {
             assert_eq!(value(&answer)["current"]["binding"], "expired");
-            assert!(
-                replay
-                    .db
-                    .store()
-                    .lookup(&key().id())
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(alice_account(&replay).await.is_none());
             assert_eq!(
                 replay.marks.read(&key().id()).await.unwrap(),
                 MarkRead::Missing
@@ -1162,15 +1110,7 @@ async fn test_account_binding_future_or_unusable_time_never_creates() {
             .await,
         503,
     );
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(&replay).await.is_none());
     let service = replay.without_trusted_time();
     status(
         &service
@@ -1233,15 +1173,7 @@ async fn test_account_binding_replaced_store_rejects_old_authority() {
     status(&refused, 409);
     assert_eq!(value(&refused)["current"]["binding"], "changed");
     assert_eq!(enrollment.signed(), &intent_bytes);
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(&replay).await.is_none());
     let distinct = make_enrollment(
         EnrollmentIntent::Create {
             observation: current,
@@ -1384,13 +1316,7 @@ async fn test_account_binding_corrupt_mark_observation_requires_a_readable_accou
         return;
     };
     let (_, created) = create(&replay, NOW, 51).await;
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     let mark = replay
         .key_dir()
         .join("accounts")
@@ -1408,13 +1334,7 @@ async fn test_account_binding_corrupt_mark_observation_requires_a_readable_accou
             .created,
         Some(created)
     );
-    let after = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let after = alice_account(&replay).await.unwrap();
     assert_eq!(
         (after.stamped_time_ms, after.chain),
         (before.stamped_time_ms, before.chain)
@@ -1430,15 +1350,7 @@ async fn test_account_binding_corrupt_mark_observation_requires_a_readable_accou
     status(&answer, 503);
     assert_eq!(value(&answer)["code"], "unavailable");
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(&replay).await.is_none());
     assert_eq!(std::fs::read(&mark).unwrap(), b"not a mark");
 }
 
@@ -1457,15 +1369,7 @@ async fn test_account_binding_zero_mark_requires_distinct_takeover() {
             .await,
         503,
     );
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(&replay).await.is_none());
     let MarkRead::Mark(before) = replay.marks.read(&key().id()).await.unwrap() else {
         panic!("the mark preceded insertion")
     };
@@ -1477,15 +1381,7 @@ async fn test_account_binding_zero_mark_requires_distinct_takeover() {
         .await;
     status(&repeated, 409);
     assert_eq!(value(&repeated)["current"]["binding"], "changed");
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(&replay).await.is_none());
     let observation = discover(&replay, NOW).await;
     assert_eq!(
         AccountObservationBody::from_json(&observation.body)
@@ -1534,13 +1430,7 @@ async fn test_account_binding_surviving_account_keeps_lost_mark_and_rejects_old_
         return;
     };
     let (original, created) = create(&replay, NOW, 13).await;
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     std::fs::rename(
         replay.key_dir().join("accounts"),
         replay.key_dir().join("accounts.saved"),
@@ -1587,13 +1477,7 @@ async fn test_account_binding_surviving_account_keeps_lost_mark_and_rejects_old_
             .created,
         Some(created)
     );
-    let after = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let after = alice_account(&replay).await.unwrap();
     assert_eq!(
         (after.stamped_time_ms, after.chain),
         (before.stamped_time_ms, before.chain)
@@ -1628,13 +1512,7 @@ async fn test_account_binding_discovery_does_not_resolve_erasure() {
         status(&replay.service.handle(erasure).await, 503);
         let attempt = pending_bytes(&replay).unwrap();
         let mark = replay.marks.read(&key().id()).await.unwrap();
-        let present = replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_some();
+        let present = alice_account(&replay).await.is_some();
         let response = replay
             .service
             .handle(signed("GET", &path("account"), vec![], None, NOW))
@@ -1643,16 +1521,7 @@ async fn test_account_binding_discovery_does_not_resolve_erasure() {
         assert!(support::header_text(&response, header::HEAD).is_none());
         assert_eq!(pending_bytes(&replay), Some(attempt));
         assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
-        assert_eq!(
-            replay
-                .db
-                .store()
-                .lookup(&key().id())
-                .await
-                .unwrap()
-                .is_some(),
-            present
-        );
+        assert_eq!(alice_account(&replay).await.is_some(), present);
         assert_eq!(replay.marks.erasure(&key().id()).await.unwrap(), None);
     }
 }
@@ -1663,13 +1532,7 @@ async fn test_account_binding_header_and_erasure_body_refuse_before_state_change
         return;
     };
     let (_, created) = create(&replay, NOW, 15).await;
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     replay.clock.set_wall_ms(NOW + 1000);
     let missing = replay
         .service
@@ -1699,13 +1562,7 @@ async fn test_account_binding_header_and_erasure_body_refuse_before_state_change
         .await;
     status(&discovery, 400);
     assert!(pending_bytes(&replay).is_none());
-    let after = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let after = alice_account(&replay).await.unwrap();
     assert_eq!(after.stamped_time_ms, before.stamped_time_ms);
     erase(&replay, created, None, NOW + 1000).await;
 }
@@ -1773,15 +1630,7 @@ async fn mark_only_conflict(activate: bool) {
         Some(rfc3339(NOW + 1000).as_str())
     );
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(&replay).await.is_none());
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
     let matching = replay
         .service
@@ -1826,13 +1675,7 @@ async fn test_account_binding_creation_conflict_uses_current_time_without_stampi
         "UPDATE accounts SET stamped_time_ms = stamped_time_ms + 10000",
     )
     .await;
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     let mark = replay.marks.read(&key().id()).await.unwrap();
     replay.clock.set_wall_ms(NOW + 1000);
     let answer = replay
@@ -1851,13 +1694,7 @@ async fn test_account_binding_creation_conflict_uses_current_time_without_stampi
         Some(rfc3339(NOW + 1000).as_str())
     );
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    let after = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let after = alice_account(&replay).await.unwrap();
     assert_eq!(after.stamped_time_ms, before.stamped_time_ms);
     assert_eq!(after.chain, before.chain);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
@@ -1873,7 +1710,7 @@ async fn observe_directional_account(sql_created: u64, expected: AccountAssociat
         &format!("UPDATE accounts SET created_at_ms = {sql_created}"),
     )
     .await;
-    let before = replay.db.store().lookup(&key().id()).await.unwrap();
+    let before = alice_account(&replay).await;
     let mark = replay.marks.read(&key().id()).await.unwrap();
     let observation = discover(&replay, NOW + 2000).await;
     let checked = observation.verify(&key().public(), ORIGIN).unwrap();
@@ -1881,7 +1718,7 @@ async fn observe_directional_account(sql_created: u64, expected: AccountAssociat
         (checked.body().association, checked.body().created),
         (expected, Some(sql_created.max(mark_created)))
     );
-    assert_eq!(replay.db.store().lookup(&key().id()).await.unwrap(), before);
+    assert_eq!(alice_account(&replay).await, before);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
     let selected = checked.enrollment_intent().unwrap();
     assert!(matches!(
@@ -1917,7 +1754,7 @@ async fn test_account_discovery_covered_older_sql_refuses_without_cleanup() {
         &format!("UPDATE accounts SET created_at_ms = {first}"),
     )
     .await;
-    let before = replay.db.store().lookup(&key().id()).await.unwrap();
+    let before = alice_account(&replay).await;
     let mark = replay.marks.read(&key().id()).await.unwrap();
     let erased = replay.marks.erasure(&key().id()).await.unwrap();
     let answer = replay
@@ -1927,7 +1764,7 @@ async fn test_account_discovery_covered_older_sql_refuses_without_cleanup() {
     status(&answer, 503);
     assert_eq!(value(&answer)["code"], "unavailable");
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert_eq!(replay.db.store().lookup(&key().id()).await.unwrap(), before);
+    assert_eq!(alice_account(&replay).await, before);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
     assert_eq!(replay.marks.erasure(&key().id()).await.unwrap(), erased);
 }
@@ -1960,7 +1797,7 @@ async fn test_account_discovery_covered_older_mark_refuses_without_cleanup() {
         replay.time.clone(),
         pubky_dispatch::limits::Limits::default(),
     );
-    let before = replay.db.store().lookup(&key().id()).await.unwrap();
+    let before = alice_account(&replay).await;
     let erased = replay.marks.erasure(&key().id()).await.unwrap();
     let answer = service
         .handle(signed("GET", &path("account"), vec![], None, NOW + 2000))
@@ -1968,7 +1805,7 @@ async fn test_account_discovery_covered_older_mark_refuses_without_cleanup() {
     status(&answer, 503);
     assert_eq!(value(&answer)["code"], "unavailable");
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert_eq!(replay.db.store().lookup(&key().id()).await.unwrap(), before);
+    assert_eq!(alice_account(&replay).await, before);
     assert_eq!(std::fs::read(&mark_path).unwrap(), old_mark);
     assert_eq!(replay.marks.erasure(&key().id()).await.unwrap(), erased);
 }
@@ -2038,13 +1875,7 @@ async fn test_account_association_existing_does_not_apply_to_superseded_sql() {
         "DELETE FROM accounts; INSERT INTO accounts SELECT * FROM prior_account",
     )
     .await;
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     assert_eq!(before.created_at_ms, first);
     let mark = replay.marks.read(&key().id()).await.unwrap();
     assert!(matches!(mark, MarkRead::Mark(mark) if mark.created_at_ms == current));
@@ -2057,10 +1888,7 @@ async fn test_account_association_existing_does_not_apply_to_superseded_sql() {
     status(&answer, 404);
     assert_eq!(value(&answer)["current"]["hosted"], false);
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert_eq!(
-        replay.db.store().lookup(&key().id()).await.unwrap(),
-        Some(before)
-    );
+    assert_eq!(alice_account(&replay).await, Some(before));
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
 }
 
@@ -2074,13 +1902,7 @@ async fn test_account_association_newer_sql_binds_ordinary_requests() {
     assert!(
         matches!(reopened.read(&key().id()).await.unwrap(), MarkRead::Mark(mark) if mark.created_at_ms == first)
     );
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     assert_eq!(before.created_at_ms, current);
     replay.clock.set_wall_ms(NOW + 2000);
     let answer = service
@@ -2095,10 +1917,7 @@ async fn test_account_association_newer_sql_binds_ordinary_requests() {
     status(&answer, 503);
     assert_eq!(value(&answer)["current"]["reason"], "mark_lost");
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert_eq!(
-        replay.db.store().lookup(&key().id()).await.unwrap(),
-        Some(before)
-    );
+    assert_eq!(alice_account(&replay).await, Some(before));
     assert_eq!(
         std::fs::read(
             replay
@@ -2122,13 +1941,7 @@ async fn test_account_association_newer_sql_keeps_its_exact_receipt() {
     assert!(
         matches!(reopened.read(&key().id()).await.unwrap(), MarkRead::Mark(mark) if mark.created_at_ms == first)
     );
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     assert_eq!(before.created_at_ms, current);
     replay.clock.set_wall_ms(NOW + 600_000);
     let answer = service
@@ -2137,10 +1950,7 @@ async fn test_account_association_newer_sql_keeps_its_exact_receipt() {
     status(&answer, 200);
     assert_eq!(value(&answer)["created"], rfc3339(current));
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert_eq!(
-        replay.db.store().lookup(&key().id()).await.unwrap(),
-        Some(before)
-    );
+    assert_eq!(alice_account(&replay).await, Some(before));
     assert_eq!(
         std::fs::read(
             replay
@@ -2213,13 +2023,7 @@ async fn retained_lifetimes_with_mark(
             .await,
         200,
     );
-    let original = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let original = alice_account(&replay).await.unwrap();
     assert_eq!(original.identity_doc.as_ref(), Some(doc.signed()));
     assert_eq!(
         (original.generation, original.stamped_time_ms),
@@ -2269,13 +2073,7 @@ async fn test_account_takeover_replaces_older_sql_with_recovery_requirement() {
     let Some((replay, doc, first, current)) = retained_lifetimes().await else {
         return;
     };
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     assert_eq!(before.created_at_ms, first);
     let MarkRead::Mark(mark) = replay.marks.read(&key().id()).await.unwrap() else {
         panic!("readable mark");
@@ -2300,13 +2098,7 @@ async fn test_account_takeover_replaces_older_sql_with_recovery_requirement() {
     let created = parse_rfc3339(value(&answer)["created"].as_str().unwrap()).unwrap();
     assert!(created > current);
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    let held = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let held = alice_account(&replay).await.unwrap();
     assert_eq!(held.created_at_ms, created);
     assert_eq!(held.generation, 8);
     assert_eq!(held.identity_doc.as_ref(), Some(doc.signed()));
@@ -2402,17 +2194,7 @@ async fn test_account_association_create_refuses_superseded_sql_with_binding_con
         "DELETE FROM accounts; INSERT INTO accounts SELECT * FROM prior_account",
     )
     .await;
-    assert_eq!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .unwrap()
-            .created_at_ms,
-        first
-    );
+    assert_eq!(alice_account(&replay).await.unwrap().created_at_ms, first);
     assert!(
         matches!(replay.marks.read(&key().id()).await.unwrap(), MarkRead::Mark(mark) if mark.created_at_ms == current && mark.generation == 0 && mark.seq == 0)
     );
@@ -2471,13 +2253,7 @@ async fn test_account_activation_requirement_survives_restart_and_receipt_evicti
         replay.time.clone(),
         pubky_dispatch::limits::Limits::default(),
     );
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     let retry = reopened.handle(delivered(&doc, created, NOW + 4000)).await;
     status(&retry, 503);
     assert_eq!(value(&retry)["code"], "recovery_required");
@@ -2502,10 +2278,7 @@ async fn test_account_activation_requirement_survives_restart_and_receipt_evicti
         assert_eq!(value(&answer)["code"], "recovery_required");
         assert!(support::header_text(&answer, header::HEAD).is_none());
     }
-    assert_eq!(
-        replay.db.store().lookup(&key().id()).await.unwrap(),
-        Some(before)
-    );
+    assert_eq!(alice_account(&replay).await, Some(before));
 }
 
 #[tokio::test]
@@ -2517,13 +2290,7 @@ async fn test_account_activation_requires_higher_version_and_generation() {
     // This account's ordinary requests cannot cover its mark. Only its authorized
     // higher-generation delivery can use the final slot.
     seed_staged_history(&replay, 1023).await;
-    let before = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let before = alice_account(&replay).await.unwrap();
     let mut body = doc.body().clone();
     body.generation = 9;
     body.recovery_from = Some(8);
@@ -2534,10 +2301,7 @@ async fn test_account_activation_requires_higher_version_and_generation() {
         .await;
     status(&answer, 409);
     assert_eq!(value(&answer)["code"], "stale_identity");
-    assert_eq!(
-        replay.db.store().lookup(&key().id()).await.unwrap(),
-        Some(before.clone())
-    );
+    assert_eq!(alice_account(&replay).await, Some(before.clone()));
     body.version = 9;
     body.generation = 8;
     body.recovery_from = Some(7);
@@ -2548,10 +2312,7 @@ async fn test_account_activation_requires_higher_version_and_generation() {
         .await;
     status(&answer, 503);
     assert_eq!(value(&answer)["code"], "recovery_required");
-    assert_eq!(
-        replay.db.store().lookup(&key().id()).await.unwrap(),
-        Some(before)
-    );
+    assert_eq!(alice_account(&replay).await, Some(before));
     body.generation = 9;
     body.recovery_from = Some(8);
     let higher = IdentityDoc::sign(&key(), body).unwrap();
@@ -2561,13 +2322,7 @@ async fn test_account_activation_requires_higher_version_and_generation() {
         .await;
     status(&answer, 200);
     assert!(support::header_text(&answer, header::HEAD).is_some());
-    let after = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let after = alice_account(&replay).await.unwrap();
     assert_eq!(after.state_version, 1024);
     assert_eq!(after.activation, AccountActivation::Ordinary);
     assert_eq!(after.generation, 9);
@@ -2645,13 +2400,7 @@ async fn test_account_association_newer_sql_recovery_replaces_exact_older_mark()
 
 async fn marked_lifetime_with_older_sql() -> Option<(Replay, u64, u64)> {
     let (replay, retained, older, current) = retained_lifetimes_with_mark(true).await?;
-    let row = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let row = alice_account(&replay).await.unwrap();
     assert_eq!(row.created_at_ms, older);
     assert_eq!(row.identity_doc.as_ref(), Some(retained.signed()));
     assert!(
@@ -2677,15 +2426,7 @@ async fn test_account_association_erasure_deletes_physical_older_sql() {
         .await;
     status(&answer, 200);
     assert_eq!(value(&answer)["erased"], true);
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(&replay).await.is_none());
     assert_eq!(
         replay.marks.read(&key().id()).await.unwrap(),
         MarkRead::Missing
@@ -2698,7 +2439,7 @@ async fn test_account_association_erasure_preserves_older_sql_on_delete_failure(
     let Some((replay, _, current)) = marked_lifetime_with_older_sql().await else {
         return;
     };
-    let before = replay.db.store().lookup(&key().id()).await.unwrap();
+    let before = alice_account(&replay).await;
     let marked = replay.marks.read(&key().id()).await.unwrap();
     sql(&replay, "CREATE FUNCTION reject_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'delete unavailable'; END $$; CREATE TRIGGER reject_delete BEFORE DELETE ON accounts FOR EACH ROW EXECUTE FUNCTION reject_delete()").await;
     let request = || {
@@ -2713,20 +2454,12 @@ async fn test_account_association_erasure_preserves_older_sql_on_delete_failure(
     let answer = replay.service.handle(request()).await;
     status(&answer, 503);
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert_eq!(replay.db.store().lookup(&key().id()).await.unwrap(), before);
+    assert_eq!(alice_account(&replay).await, before);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), marked);
     assert!(replay.marks.erasure(&key().id()).await.unwrap().is_none());
     sql(&replay, "DROP TRIGGER reject_delete ON accounts").await;
     status(&replay.service.handle(request()).await, 200);
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(alice_account(&replay).await.is_none());
 }
 
 #[tokio::test]
@@ -2795,7 +2528,7 @@ async fn test_account_enrollment_removed_app_stays_excluded_after_recovery() {
         identity: relisted.signed().clone(),
         prev: Some(recovered.hash()),
     };
-    let before = replay.db.store().lookup(&key().id()).await.unwrap();
+    let before = alice_account(&replay).await;
     sql(&replay, "DELETE FROM enrollment_answers").await;
     let reopened = pubky_dispatch::service::Service::new(
         ORIGIN.into(),
@@ -2823,8 +2556,8 @@ async fn test_account_enrollment_removed_app_stays_excluded_after_recovery() {
         other => panic!("no mark: {other:?}"),
     };
     assert_eq!(
-        replay.db.store().lookup(&key().id()).await.unwrap(),
-        before.map(|before| pubky_dispatch::store::FoundAccount {
+        alice_account(&replay).await,
+        before.map(|before| FoundAccount {
             stamped_time_ms: floor,
             stamped_by: reopened.run().id(),
             ..before
@@ -2851,7 +2584,7 @@ async fn test_account_takeover_failed_commit_keeps_older_sql() {
     let Some((replay, _, first, marked)) = retained_lifetimes().await else {
         return;
     };
-    let before = replay.db.store().lookup(&key().id()).await.unwrap();
+    let before = alice_account(&replay).await;
     let observation = discover(&replay, NOW + 4000).await;
     let enrollment = make_enrollment(
         EnrollmentIntent::Takeover {
@@ -2867,7 +2600,7 @@ async fn test_account_takeover_failed_commit_keeps_older_sql() {
         .await;
     status(&answer, 503);
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert_eq!(replay.db.store().lookup(&key().id()).await.unwrap(), before);
+    assert_eq!(alice_account(&replay).await, before);
     let MarkRead::Mark(mark) = replay.marks.read(&key().id()).await.unwrap() else {
         panic!("readable mark");
     };
@@ -2880,7 +2613,7 @@ async fn test_account_takeover_failed_commit_keeps_older_sql() {
         .await;
     status(&retry, 409);
     assert_eq!(value(&retry)["current"], json!({"binding":"changed"}));
-    assert_eq!(replay.db.store().lookup(&key().id()).await.unwrap(), before);
+    assert_eq!(alice_account(&replay).await, before);
     let observation = discover(&replay, NOW + 5000).await;
     let distinct = make_enrollment(
         EnrollmentIntent::Takeover {
@@ -2897,14 +2630,7 @@ async fn test_account_takeover_failed_commit_keeps_older_sql() {
         200,
     );
     assert_eq!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .unwrap()
-            .activation,
+        alice_account(&replay).await.unwrap().activation,
         pubky_dispatch_core::records::AccountActivation::Recovery
     );
 }
@@ -2915,7 +2641,7 @@ async fn test_account_activation_failed_recovery_commit_keeps_requirement() {
     let Some((replay, doc, created)) = replacement_account().await else {
         return;
     };
-    let before = replay.db.store().lookup(&key().id()).await.unwrap();
+    let before = alice_account(&replay).await;
     let marked = replay.marks.read(&key().id()).await.unwrap();
     let mut body = doc.body().clone();
     body.version = 9;
@@ -2929,7 +2655,7 @@ async fn test_account_activation_failed_recovery_commit_keeps_requirement() {
         .await;
     status(&answer, 503);
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert_eq!(replay.db.store().lookup(&key().id()).await.unwrap(), before);
+    assert_eq!(alice_account(&replay).await, before);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), marked);
     sql(&replay, "DROP TRIGGER reject_recovery ON accounts").await;
     status(
@@ -2940,14 +2666,7 @@ async fn test_account_activation_failed_recovery_commit_keeps_requirement() {
         200,
     );
     assert_eq!(
-        replay
-            .db
-            .store()
-            .lookup(&key().id())
-            .await
-            .unwrap()
-            .unwrap()
-            .activation,
+        alice_account(&replay).await.unwrap().activation,
         AccountActivation::Ordinary
     );
 }
@@ -2969,13 +2688,7 @@ async fn test_account_takeover_committed_without_answer_retries_after_restart() 
     let exact_body = request.body.clone();
     let exact_headers = request.headers.clone();
     drop(replay.service.handle(request).await);
-    let committed = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let committed = alice_account(&replay).await.unwrap();
     assert!(committed.created_at_ms > marked, "replacement committed");
     assert_eq!(
         committed.activation,
@@ -3000,10 +2713,7 @@ async fn test_account_takeover_committed_without_answer_retries_after_restart() 
     status(&answer, 200);
     assert_eq!(value(&answer)["created"], rfc3339(committed.created_at_ms));
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert_eq!(
-        replay.db.store().lookup(&key().id()).await.unwrap(),
-        Some(committed)
-    );
+    assert_eq!(alice_account(&replay).await, Some(committed));
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
     let after: Vec<Value> = sqlx::query_scalar("SELECT to_jsonb(e) FROM enrollment_answers e")
         .fetch_all(&mut connection)
@@ -3048,13 +2758,7 @@ async fn test_account_recovery_committed_before_older_mark_write_failure() {
             tokio::time::timeout(std::time::Duration::from_secs(10), pause.reached())
                 .await
                 .unwrap();
-            let committed = replay
-                .db
-                .store()
-                .lookup(&key().id())
-                .await
-                .unwrap()
-                .unwrap();
+            let committed = alice_account(&replay).await.unwrap();
             assert_eq!(committed.created_at_ms, current);
             assert_eq!(
                 committed.generation, 2,
@@ -3072,10 +2776,7 @@ async fn test_account_recovery_committed_before_older_mark_write_failure() {
     status(&answer, 503);
     assert_eq!(value(&answer)["code"], "unavailable");
     assert!(support::header_text(&answer, header::HEAD).is_none());
-    assert_eq!(
-        replay.db.store().lookup(&key().id()).await.unwrap(),
-        Some(committed)
-    );
+    assert_eq!(alice_account(&replay).await, Some(committed));
     assert_eq!(marks.read(&key().id()).await.unwrap(), old_mark);
     let ordinary = service
         .handle(signed(
@@ -3125,13 +2826,7 @@ async fn test_account_takeover_retried_after_a_key_change_moves_the_mark_to_the_
             .handle(enrollment_request(&enrollment, NOW + 4000))
             .await,
     );
-    let committed = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let committed = alice_account(&replay).await.unwrap();
     assert_eq!(
         committed.activation,
         pubky_dispatch_core::records::AccountActivation::Recovery
@@ -3180,13 +2875,7 @@ async fn recovery_beside_an_older_mark_after_a_key_change()
     status(&answer, 200);
     let current = parse_rfc3339(value(&answer)["created"].as_str().unwrap()).unwrap();
     assert!(current > marked);
-    let committed = replay
-        .db
-        .store()
-        .lookup(&key().id())
-        .await
-        .unwrap()
-        .unwrap();
+    let committed = alice_account(&replay).await.unwrap();
     assert_eq!(
         (committed.created_at_ms, committed.activation),
         (

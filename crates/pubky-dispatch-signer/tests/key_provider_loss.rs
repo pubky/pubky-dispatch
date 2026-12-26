@@ -15,14 +15,12 @@ use pubky_dispatch_client::testing::{
     DISPATCH_ORIGIN, Fault as DispatchFault, Router, ScriptedDispatch,
 };
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::{
-    AppCert, AppRecord, AppRecordBody, IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH,
-    app_record_path,
+    IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH, app_record_path,
 };
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
-    AddOutcome, Alert, AlertOccurrence, AppFate, BackupFound, IdentitySecret, KeyError,
+    AddOutcome, Alert, AlertOccurrence, AppFate, BackupFound, CertChange, IdentitySecret, KeyError,
     KeyRecoveryConfirmed, KeyRecoveryKind, KeyRecoveryStop, KeyRecoverySurvey, ReceivingApp,
     Refusal, SecretVault, Signer, SignerEnv, SignerError, SignerStatus, UserAction, UserConfirmed,
     VaultError,
@@ -82,32 +80,6 @@ async fn lost_with_key(
         KeyRecoveryConfirmed::shown_and_confirmed(&shown, dropped),
     )
     .await
-}
-
-/// `app` publishes its record, carrying `cert`, on the Homeserver (Dispatch spec 4.2).
-fn publish_record(world: &World, app: &App, cert: &AppCert) {
-    let record =
-        AppRecord::sign(&app.keys, AppRecordBody::new(cert, Vec::new(), START_MS)).unwrap();
-    world.homeserver.set(
-        &app_record_path(&app.keys.app_id_bytes()),
-        serde_json::to_vec(record.signed()).unwrap(),
-    );
-}
-
-/// An app holding `notes`, approved and joined, its record published, with its certificate.
-async fn joined(world: &World, signer: &mut Signer, seed: u8) -> (App, AppCert) {
-    let app = App::with_keys(
-        AppKeys::from_secrets([seed; 32], [seed.wrapping_add(1); 32]),
-        &["notes", "notes_sync"],
-        None,
-        [seed; 32],
-    );
-    let review = signer.review(&app.request, &app.auth).unwrap();
-    let approved = signer.approve(review).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
-    let cert = world.join(&app, &approved);
-    publish_record(world, &app, &cert);
-    (app, cert)
 }
 
 /// The version `signer` delivered last names it, at the next generation after `lost`, at the
@@ -172,6 +144,46 @@ async fn test_key_provider_loss_new_device_at_a_dead_service() {
     assert!(doc.version() > held.version());
     assert!(doc.listed_cert(&app.keys.app_id_bytes()).is_some());
     signs_at(&world, &service, &mut signer, 1).await;
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_keeps_the_client_ids_it_finds() {
+    // The backup carries the client ID an app was approved with, whatever its age, and so do
+    // the install's own records. With neither the app stays, by the certificate its record
+    // shows, and its client ID isn't known (Dispatch wire 3.12 `clients`).
+    for (found, own_records, backup) in [
+        ("the backup", false, true),
+        ("the records", true, false),
+        ("neither", false, false),
+    ] {
+        let world = World::new();
+        let (mut old, old_store) = world.enrolled().await;
+        let (app, _) = joined(&world, &mut old, 40).await;
+        drop(old);
+        if !backup {
+            remove_file(&world, SIGNER_BACKUP_PATH);
+        }
+        let store = if own_records {
+            old_store
+        } else {
+            Arc::new(MemoryStore::new())
+        };
+        let (_, router) = picked_service(&world);
+        let declared = lost_with_key(&world, &store, &router, &[]).await;
+        let signer = declared.unwrap_or_else(|error| panic!("{found}: {error:?}"));
+        let apps = signer.apps().unwrap();
+        assert_eq!(apps.len(), 1, "{found}");
+        assert_eq!(apps[0].app_id, app.keys.app_id_bytes(), "{found}");
+        assert!(apps[0].cert.is_some(), "{found}");
+        let expected = (own_records || backup).then_some("app.example");
+        assert_eq!(apps[0].client_id.as_deref(), expected, "{found}");
+        let backed_up = world.backup();
+        assert_eq!(
+            backed_up.clients().len(),
+            usize::from(expected.is_some()),
+            "{found}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -602,19 +614,7 @@ fn edit_state(world: &World, store: &MemoryStore, edit: impl FnOnce(&mut serde_j
 /// A backup holding `doc`, which lists no app, of the account the backup on the Homeserver
 /// names.
 fn backup_holding(world: &World, doc: &IdentityDoc) -> Vec<u8> {
-    let records = pubky_dispatch_core::records::SignerRecords::new(
-        pubky_dispatch_core::keys::IdentityKey::from_secret(SECRET),
-        doc.clone(),
-        world.backup().account_created(),
-        &[],
-        &[],
-        pubky_dispatch_core::records::Limits::default(),
-        &[],
-        None,
-    )
-    .unwrap();
-    let backup = pubky_dispatch_core::records::SignerBackup::seal(&world.key, &records).unwrap();
-    serde_json::to_vec(&backup).unwrap()
+    backup_of(world, doc, world.backup().account_created(), &[])
 }
 
 /// `doc` at `version` and `generation`, naming `install`, signed by the identity key.
@@ -1486,6 +1486,70 @@ async fn test_key_provider_loss_takes_revocations_every_service_shows() {
     );
     let later = signer.set_record_max_age(Some(60)).await.unwrap();
     assert_eq!(third.identity_doc().unwrap().signed(), later.signed());
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_gives_no_right_back_that_a_former_service_shows_taken() {
+    // An app's time was shortened at the former service, and the identity moved from copies
+    // older than that. Only the former service, still answering, shows the newer certificate.
+    let world = World::new();
+    let (mut old, _) = world.enrolled().await;
+    let (app, _) = joined(&world, &mut old, 60).await;
+    let id = app.keys.app_id_bytes();
+    let files = [IDENTITY_PATH, SIGNER_BACKUP_PATH];
+    let earlier = files.map(|path| world.homeserver.file(path).unwrap());
+    world.clock.advance_ms(3_600_000);
+    let change = CertChange {
+        scopes: None,
+        expires_at: Some(START_MS + 86_400_000),
+    };
+    old.renew(id, change).await.unwrap();
+    drop(old);
+    for (path, bytes) in files.into_iter().zip(earlier) {
+        world.homeserver.set(path, bytes);
+    }
+    let (moved_to, router) = picked_service(&world);
+    let first = lost_with_key(&world, &Arc::new(MemoryStore::new()), &router, &[]).await;
+    let mut first = first.unwrap();
+    for age in [60, 61, 62] {
+        first.set_record_max_age(Some(age)).await.unwrap();
+    }
+    let first = first.identity_doc().unwrap().unwrap();
+    assert!(first.listed_cert(&id).is_some());
+    assert!(first.version() > world.dispatch.identity_doc().unwrap().version());
+
+    const THIRD: &str = "https://third.example";
+    let third =
+        ScriptedDispatch::unenrolled_at(&world.key, [0x6e; 32], Arc::clone(&world.clock), THIRD);
+    let router = Arc::new(Router::new());
+    router.add_dispatch(DISPATCH_ORIGIN, &world.dispatch);
+    router.add_dispatch(NEW_ORIGIN, &moved_to);
+    router.add_dispatch(THIRD, &third);
+    // The copy in the backup from before the move names the former service.
+    let store = Arc::new(MemoryStore::new());
+    let backup = backup_holding(
+        &world,
+        &appless(&world, &world.dispatch.identity_doc().unwrap()),
+    );
+    world.homeserver.set(SIGNER_BACKUP_PATH, backup);
+    let env = || env_on(&world, &store, &router);
+    let shown = Signer::survey_provider_loss_with_key(env(), world.keyring(), THIRD).await;
+    let shown = shown.unwrap();
+    assert_eq!(shown.generation, 2);
+    assert!(shown.apps.contains(&(id, AppFate::CertificateNotFound)));
+    let shown = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+    let declared = Signer::declare_provider_loss_with_key(env(), world.keyring(), shown).await;
+    let doc = declared.unwrap().identity_doc().unwrap().unwrap();
+    assert!(doc.listed_cert(&id).is_none());
+    assert_eq!(third.identity_doc().unwrap().hash(), doc.hash());
+}
+
+/// `doc` as it would be without its apps.
+fn appless(world: &World, doc: &IdentityDoc) -> IdentityDoc {
+    let mut body = doc.body().clone();
+    body.apps.clear();
+    body.renewed.clear();
+    IdentityDoc::sign(&world.key, body).unwrap()
 }
 
 #[tokio::test]
@@ -2391,4 +2455,186 @@ async fn test_key_provider_loss_keeps_a_revocation_alert_until_its_removal_is_de
 #[tokio::test]
 async fn test_key_provider_loss_keeps_a_revocation_alert_when_its_enrollment_fails() {
     key_provider_loss_over_an_undelivered_removal("/enroll").await;
+}
+
+/// The service at the account's own origin started empty: the same key, another store.
+fn emptied(world: &World, store_id: u8) -> Arc<ScriptedDispatch> {
+    world.clock.advance_ms(1_000);
+    ScriptedDispatch::unenrolled_at_in_store(
+        &world.key,
+        SERVICE_SECRET,
+        Arc::clone(&world.clock),
+        DISPATCH_ORIGIN,
+        [store_id; 16],
+    )
+}
+
+/// The install of `store` declares the loss with the key at the account's own origin, where
+/// `service` answers.
+async fn lost_at_its_origin(
+    world: &World,
+    store: &Arc<MemoryStore>,
+    service: &Arc<ScriptedDispatch>,
+) -> Result<Signer, SignerError> {
+    let env = || {
+        let mut env = world.env(store.clone());
+        env.transport = service.transport();
+        env
+    };
+    let shown = Signer::survey_provider_loss_with_key(env(), world.keyring(), DISPATCH_ORIGIN);
+    let shown = KeyRecoveryConfirmed::shown_and_confirmed(&shown.await?, &[]);
+    Signer::declare_provider_loss_with_key(env(), world.keyring(), shown).await
+}
+
+/// An earlier account that came back at its service after the install of `starter` had started
+/// the account again there, generations below that start.
+struct CameBack {
+    world: World,
+    /// The version the account serves, whose install's store is `old`.
+    held: IdentityDoc,
+    old: Arc<MemoryStore>,
+    /// The start the emptied service took.
+    start: IdentityDoc,
+    starter: Arc<MemoryStore>,
+    /// The newest generation and version signed.
+    newest: (u64, u64),
+}
+
+/// The service starts empty and an install starts the account again there; of that start only
+/// `written` reached the Homeserver, the signer backup or `identity.json`. A `second` start at
+/// a service emptied once more stops at its delivery. Then the operator brings the first
+/// account back with its mark.
+async fn earlier_account_came_back(written: &str, second: bool) -> CameBack {
+    let world = World::new();
+    let (mut signer, old) = world.enrolled().await;
+    joined(&world, &mut signer, 7).await;
+    drop(signer);
+    let held = world.dispatch.identity_doc().unwrap();
+    let unwritten = match written {
+        SIGNER_BACKUP_PATH => IDENTITY_PATH,
+        _ => SIGNER_BACKUP_PATH,
+    };
+    let before = world.homeserver.file(unwritten).unwrap();
+    let starter = Arc::new(MemoryStore::new());
+    let signer = lost_at_its_origin(&world, &starter, &emptied(&world, 0xe1)).await;
+    let start = signer.unwrap().identity_doc().unwrap().unwrap();
+    assert_eq!(start.generation(), held.generation() + 1);
+    world.homeserver.set(unwritten, before);
+    let mut newest = (start.generation(), start.version());
+    if second {
+        let again = emptied(&world, 0xe2);
+        again.fail_next(unreachable("/identity"));
+        let backup = world.homeserver.file(SIGNER_BACKUP_PATH);
+        let cut_off = lost_at_its_origin(&world, &starter, &again).await;
+        cut_off.unwrap_err();
+        // Only its own records show it: the backup waits for a delivery that is taken.
+        let flow = stored(&world, &starter).1.unwrap();
+        let flow: serde_json::Value = serde_json::from_slice(&flow).unwrap();
+        let signed = serde_json::from_value(flow["Deliver"]["doc"].clone()).unwrap();
+        let signed = IdentityDoc::verify(&signed, &world.key.public()).unwrap();
+        assert!(signed.version() > start.version());
+        assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH), backup);
+        newest = (signed.generation(), signed.version());
+    }
+    world.clock.advance_ms(1_000);
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), held.hash());
+    CameBack {
+        world,
+        held,
+        old,
+        start,
+        starter,
+        newest,
+    }
+}
+
+/// The install of `store` declares the loss at the account that came back: the service takes
+/// the generation after the newest one, readers of the start take the version as a later one,
+/// and the install signs on (Dispatch wire 3.3; Dispatch spec 12.8).
+async fn declares_where_it_came_back(back: &CameBack, store: &Arc<MemoryStore>, case: &str) {
+    let declared = lost_at_its_origin(&back.world, store, &back.world.dispatch).await;
+    let mut signer = declared.unwrap_or_else(|error| panic!("{case}: {error:?}"));
+    signs_past_the_start(back, &mut signer, case).await;
+}
+
+async fn signs_past_the_start(back: &CameBack, signer: &mut Signer, case: &str) {
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert!(doc.generation() > back.newest.0, "{case}");
+    assert!(doc.version() > back.newest.1, "{case}");
+    back.start.check_successor(&doc).unwrap();
+    let lost = doc.generation() - 1;
+    signs_at_origin(
+        &back.world,
+        &back.world.dispatch,
+        signer,
+        lost,
+        DISPATCH_ORIGIN,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_above_a_start_only_its_install_knows() {
+    for second in [false, true] {
+        let back = earlier_account_came_back(SIGNER_BACKUP_PATH, second).await;
+        let case = format!("second start: {second}");
+        declares_where_it_came_back(&back, &back.starter, &case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_above_a_start_the_homeserver_shows() {
+    for case in ["the old install", "the starter", "a new one"] {
+        let back = earlier_account_came_back(IDENTITY_PATH, false).await;
+        let store = match case {
+            "the old install" => Arc::clone(&back.old),
+            "the starter" => Arc::clone(&back.starter),
+            _ => Arc::new(MemoryStore::new()),
+        };
+        declares_where_it_came_back(&back, &store, case).await;
+    }
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_goes_on_with_a_start_generations_above_the_service() {
+    // The start two generations above the account that came back stops at its delivery. The
+    // service still serves the earlier generation, whose copy counts as none until it takes
+    // the version: the declaring install goes on with it. The backup is still the one from
+    // before (Dispatch spec 12.8), so a new install declares the loss once more.
+    for on in ["a new install", "the declaring install"] {
+        let back = earlier_account_came_back(SIGNER_BACKUP_PATH, false).await;
+        let world = &back.world;
+        world.dispatch.fail_next(unreachable("/identity"));
+        let backup = world.homeserver.file(SIGNER_BACKUP_PATH);
+        let cut_off = lost_at_its_origin(world, &back.starter, &world.dispatch).await;
+        cut_off.unwrap_err();
+        assert_eq!(world.homeserver.file(SIGNER_BACKUP_PATH), backup, "{on}");
+        let served = world.dispatch.identity_doc().unwrap();
+        assert_eq!(served.hash(), back.held.hash(), "{on}");
+
+        let store = match on {
+            "a new install" => Arc::new(MemoryStore::new()),
+            _ => Arc::clone(&back.starter),
+        };
+        let env = world.env(store.clone());
+        let taken = Signer::take_over_signing(env, world.keyring(), UserAction::started()).await;
+        if on == "a new install" {
+            let behind = |error: &SignerError| {
+                matches!(
+                    error,
+                    SignerError::Refused(Refusal::KeyRecovery(
+                        KeyRecoveryStop::ServiceBehind { .. }
+                    ))
+                )
+            };
+            assert!(taken.as_ref().is_err_and(behind), "{on}: {taken:?}");
+            declares_where_it_came_back(&back, &store, on).await;
+            continue;
+        }
+        let taken = taken.unwrap_or_else(|error| panic!("{on}: {error:?}"));
+        let mut signer = taken.signer;
+        let doc = signer.identity_doc().unwrap().unwrap();
+        assert_eq!(doc.generation(), back.held.generation() + 2, "{on}");
+        signs_past_the_start(&back, &mut signer, on).await;
+    }
 }

@@ -29,6 +29,11 @@ pub struct AppSummaryView {
     /// The listed certificate, if this install holds it: `None` for a removed app, and for a
     /// listed one in a version adopted from another install (Dispatch spec 3.2).
     pub cert: Option<AppCertView>,
+    /// The client ID of the newest auth request the app was approved with (Dispatch wire 3.12).
+    /// The apps of one client are all those with the same one. `None` for a removed app, and for
+    /// a listed one whose client ID this install doesn't hold, as after a recovery with nothing
+    /// but the identity key: not known, never another client's.
+    pub client_id: Option<String>,
     /// Whether a renewal of the app is open: an earlier certificate of it is in `renewed`
     /// with no `until` yet, and still counts. Once `until` is set, the earlier certificate
     /// counts only for messages accepted more than 5 minutes before it (Dispatch wire 3.3,
@@ -57,6 +62,7 @@ impl From<AppSummary> for AppSummaryView {
             standing: app.standing.into(),
             listed_cert: app.listed_cert.map(Vec::from),
             cert: app.cert.map(Into::into),
+            client_id: app.client_id,
             renewal_open: app.renewal_open,
             protocols: app.protocols,
             unowned_scopes: app.unowned_scopes,
@@ -513,70 +519,19 @@ mod tests {
     #[cfg(feature = "test-fixtures")]
     mod scripted {
         use super::*;
-        use crate::{
-            FixtureService, HomeserverFailure, HostHomeserver, HostVault, VaultAddOutcome,
-            VaultFailure, protocol, test_host::MemoryHost,
-        };
+        use crate::test_host::MemoryHost;
+        use crate::test_host::scripted::{Home, ReadOnlyVault, bounded};
+        use crate::{FixtureService, protocol};
         use pubky_dispatch_signer::Alert;
-        use std::{
-            collections::BTreeMap,
-            sync::{Arc, Mutex},
-        };
-
-        // The first identity in the key vectors, also used by the host programs.
-        const SEED: [u8; 32] = [
-            0xf6, 0x98, 0x6c, 0xa5, 0x7b, 0xe7, 0x38, 0xd6, 0x81, 0x45, 0xe3, 0xc0, 0x6e, 0xf2,
-            0xd1, 0xdc, 0x30, 0x25, 0x95, 0x2f, 0xc2, 0xbe, 0x9d, 0x62, 0x46, 0xc6, 0x49, 0x74,
-            0x10, 0x51, 0x91, 0x42,
-        ];
-
-        struct Vault;
-
-        impl HostVault for Vault {
-            fn load(&self) -> Result<Option<Vec<u8>>, VaultFailure> {
-                Ok(Some(SEED.to_vec()))
-            }
-            fn add(&self, _: Vec<u8>) -> Result<VaultAddOutcome, VaultFailure> {
-                Err(VaultFailure::Locked)
-            }
-            fn delete(&self, _: Vec<u8>) -> Result<(), VaultFailure> {
-                Err(VaultFailure::Locked)
-            }
-        }
-
-        #[derive(Default)]
-        struct Home(Mutex<BTreeMap<String, Vec<u8>>>);
-
-        #[async_trait::async_trait]
-        impl HostHomeserver for Home {
-            async fn get(
-                &self,
-                path: String,
-                limit: u64,
-            ) -> Result<Option<Vec<u8>>, HomeserverFailure> {
-                let files = self.0.lock().unwrap();
-                let bytes = files.get(&path);
-                if bytes.is_some_and(|bytes| bytes.len() as u64 > limit) {
-                    return Err(HomeserverFailure::TooLarge { limit });
-                }
-                Ok(bytes.cloned())
-            }
-            async fn put(&self, path: String, bytes: Vec<u8>) -> Result<(), HomeserverFailure> {
-                self.0.lock().unwrap().insert(path, bytes);
-                Ok(())
-            }
-            async fn delete(&self, path: String) -> Result<(), HomeserverFailure> {
-                self.0.lock().unwrap().remove(&path);
-                Ok(())
-            }
-        }
+        use std::sync::Arc;
 
         async fn create() -> Arc<Signer> {
             protocol::sample().unwrap();
-            let service = FixtureService::new(SEED.to_vec(), Box::<Home>::default()).unwrap();
+            let service =
+                FixtureService::new(ReadOnlyVault::SEED.to_vec(), Box::<Home>::default()).unwrap();
             service
                 .create_signer(
-                    Box::new(Vault),
+                    Box::new(ReadOnlyVault),
                     MemoryHost::default().boxed(),
                     ORIGIN.into(),
                 )
@@ -588,16 +543,6 @@ mod tests {
             let signer = create().await;
             signer.resume().await.unwrap();
             signer
-        }
-
-        /// The longest a scripted test may take: each runs against in-memory hosts and a
-        /// scripted service, so one that takes longer is stuck.
-        const TEST_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
-
-        async fn bounded(test: impl std::future::Future<Output = ()>) {
-            tokio::time::timeout(TEST_BOUND, test)
-                .await
-                .expect("the test ended within its bound");
         }
 
         #[tokio::test]
@@ -781,6 +726,7 @@ mod tests {
                 ];
                 let view = AppSummaryView::from(app.clone());
                 assert_eq!(view.app_id, app_id);
+                assert_eq!(view.client_id.as_deref(), Some("app.example"));
                 assert_eq!(
                     view.standing,
                     AppStandingView::Revoking { at_dispatch: true }
@@ -813,12 +759,14 @@ mod tests {
 
                 app.standing = AppStanding::Listed;
                 app.cert = None;
+                app.client_id = None;
                 app.protocols = None;
                 app.unowned_scopes = None;
                 let missing = AppSummaryView::from(app.clone());
                 assert_eq!(missing.standing, AppStandingView::Listed);
                 assert_eq!(missing.listed_cert, Some(hash));
                 assert!(missing.cert.is_none());
+                assert_eq!(missing.client_id, None);
                 assert!(missing.protocols.is_none());
                 assert!(missing.unowned_scopes.is_none());
 

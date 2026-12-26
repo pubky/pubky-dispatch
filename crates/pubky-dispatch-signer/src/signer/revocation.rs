@@ -270,8 +270,9 @@ impl Signer {
     /// any other removal due. A `renewed` entry naming an unheld certificate goes.
     /// No backup of a version naming such a certificate can be
     /// sealed, so this comes before every other version, closings included. Where a given-up
-    /// rotation sent keys of the next epoch, the removed apps may hold them: the version
-    /// removes them at that epoch, and one more rotation follows.
+    /// rotation sent keys of a later epoch, or a copy shows one, the removed apps may hold
+    /// them: the version removes them at the next epoch, and rotations follow until it is
+    /// above that one.
     pub(super) async fn remove_unheld(&mut self) -> Result<()> {
         let failures = self.revoke_at_dispatch().await?;
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
@@ -292,20 +293,14 @@ impl Signer {
                 ),
             ));
         }
-        let completing = !found.apps.is_empty() && self.state.epoch_through > newest.data_epoch();
+        if !found.apps.is_empty() && self.state.epoch_through > newest.data_epoch() {
+            let mut state = self.state.clone();
+            state.rotates_to = state.epoch_through.saturating_add(1);
+            self.commit(state, None).await?;
+        }
         self.removal_version(&newest, &statuses, answered_at, found)
             .await?;
-        if completing {
-            let (statuses, answered_at) = self.dispatch_apps_at().await?;
-            let next = self
-                .state
-                .newest_doc()?
-                .ok_or(Refusal::NotSetUp)?
-                .data_epoch();
-            self.rotate_through(&statuses, answered_at, next.saturating_add(1))
-                .await?;
-        }
-        Ok(())
+        self.rotate_up_to(self.state.rotates_to).await
     }
 
     /// Sign, commit and deliver the version on `newest` that removes the apps of `found`,

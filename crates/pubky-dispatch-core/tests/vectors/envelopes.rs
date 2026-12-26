@@ -11,7 +11,7 @@ use pubky_dispatch_core::labels;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, VerifiedSender, message_hash};
 use pubky_dispatch_core::ops::KeyBundlePut;
 use pubky_dispatch_core::records::{
-    self, AppRequest, BundlePart, IdentityDoc, KeyBundle, KeyBundleContents, PartReader,
+    self, AppClient, AppRequest, BundlePart, IdentityDoc, KeyBundle, KeyBundleContents, PartReader,
     RestoreStart, SignerBackup, SignerHandover, SignerRecords, SkipReason, StoredPart,
 };
 use pubky_dispatch_core::{Error, ident};
@@ -98,10 +98,11 @@ fn descriptions(file: &Value) {
          plaintext u32_be(len) | part | zeros; alice's identity key signs lp(\"{}\", identity, the phone's App ID, \
          u32_be(2), envelope 1 bytes, envelope 2 bytes) (signatures.json). The parts, concatenated in order, are plaintext_json: alice's \
          identity key, her identity.json version 3 (documents.json), the App ID she revoked, the certificates that \
-         document references (its listed apps'), the Dispatch's limits and the key bundle part stored for the \
-         executor (bundle_parts: the key_bundle above, data epoch 2, made for the executor's certificate). It opens \
-         only with the one-time key's secret, never with the phone's bundle secret. The signer stores it at the \
-         Dispatch for the phone (http.json).",
+         document references (its listed apps'), the Dispatch's limits, the key bundle part stored for the \
+         executor (bundle_parts: the key_bundle above, data epoch 2, made for the executor's certificate) and the \
+         client ID of the wallet's auth request (clients; documents.json auth_request). It opens only with the one-time \
+         key's secret, never with the phone's bundle secret. The signer stores it at the Dispatch for the phone \
+         (http.json).",
         labels::sig::SIGNER_HANDOVER,
     );
     emit("/signer_handover", &[("note", json!(text))]);
@@ -914,6 +915,14 @@ fn check_reduction_bundle(
     assert_eq!(before.skipped[0].reason, SkipReason::UnknownCert);
 }
 
+/// The client ID alice's signer keeps: that of the wallet's auth request, `documents.json`'s.
+fn wallet_client(keys: &Keys) -> AppClient {
+    AppClient {
+        app_id: app_id_decode(&keys.app("wallet").app_id).unwrap(),
+        client_id: st(&load("documents.json")["auth_request"], "client_id").into(),
+    }
+}
+
 /// Assemble the signer's records from the issued documents, stored part and account limits.
 fn alice_records(
     keys: &Keys,
@@ -947,6 +956,7 @@ fn alice_records(
         prev,
     )
     .unwrap()
+    .with_clients(&[wallet_client(keys)])
 }
 
 /// Seal the two halves of the hand-over and sign their order and count.
@@ -1119,6 +1129,7 @@ fn check_signer_handover(keys: &Keys, docs: &IssuedDocuments, h: &Value, rejecti
     assert_eq!(records.key().public(), alice);
     assert_eq!(*records.limits(), super::http::enrollment_limits());
     assert_eq!(records.revoked_apps(), [keys.removed_app]);
+    assert_eq!(records.clients(), [wallet_client(keys)]);
     let executor = keys.app("executor");
     let executor_cert = &docs.certs["executor"];
     assert_eq!(

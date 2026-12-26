@@ -21,9 +21,8 @@ use pubky_dispatch::{
 use pubky_dispatch_core::{
     chain::ChainTip,
     claims::{ClaimFields, ClaimType},
-    enc::pubky_key,
     http::header,
-    ops::{Condition, OpKind, OpsRequest, Position, SignedOp, sign_batch},
+    ops::{OpKind, OpsRequest, Position, SignedOp},
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
@@ -33,18 +32,6 @@ use support::*;
 // The outer bound of a wait on an event: generous, so a loaded machine doesn't trip it, and
 // finite, so a wait that never ends fails the test.
 const LONG_WAIT: Duration = Duration::from_secs(60);
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-/// The service time of `chain.json`'s revoke at seq 9, which the reads below are sent at.
-fn revoke_time() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
 
 /// `app`'s feed read with `query`, at `at`.
 async fn read(replay: &Replay, app_name: &str, query: &str, at: &str) -> DispatchResponse {
@@ -56,11 +43,6 @@ async fn read(replay: &Replay, app_name: &str, query: &str, at: &str) -> Dispatc
         app_request(app(&keys, app_name), "GET", &path, Vec::new(), ms(at))
     };
     replay.service.handle(request).await
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
 }
 
 fn seqs(page: &Value) -> Vec<u64> {
@@ -378,31 +360,7 @@ async fn test_feed_cursor_is_the_one_held_for_the_caller() {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
-    let record: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "executor app record",
-        )["signed"]
-            .clone(),
-    )
-    .expect("record");
-    let registered = post(
-        &replay,
-        "executor",
-        &app_batch(
-            "executor",
-            80,
-            vec![(Vec::new(), OpKind::AppPut { record })],
-        ),
-        ms(&at),
-    )
-    .await;
-    assert_eq!(
-        registered.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&registered.body)
-    );
+    register_executor_record(&replay, 80, ms(&at)).await;
     assert_eq!(held_cursor(&replay, "wallet", "1:10", &at).await, json!(0));
     assert_eq!(
         held_cursor(&replay, "executor", "1:10", &at).await,
@@ -550,83 +508,27 @@ async fn test_feed_long_poll_answers_when_the_wait_ends() {
     replay.db.drop_database().await.expect("drop");
 }
 
-fn app_batch(name: &str, id: u8, kinds: Vec<(Vec<Condition>, OpKind)>) -> Vec<SignedOp> {
-    let keys = vectors("keys.json");
-    let entry = app(&keys, name);
-    let key = ed25519_dalek::SigningKey::from_bytes(&hex32(&entry["signing_secret_hex"]));
-    let app_id: [u8; 16] = hex::decode(entry["app_id_bytes_hex"].as_str().expect("hex"))
-        .expect("hex")
-        .try_into()
-        .expect("16");
-    sign_batch(
-        &key,
-        &pubky_key(&alice_id()).expect("key"),
-        Some(app_id),
-        1,
-        [id; 16],
-        kinds,
-    )
-    .expect("batch")
-}
-
-async fn post(replay: &Replay, name: &str, ops: &[SignedOp], at_ms: u64) -> DispatchResponse {
-    let keys = vectors("keys.json");
-    let body = OpsRequest::new(ops, None).to_json();
-    let path = format!("/v1/{}/ops", alice_id());
-    replay
-        .service
-        .handle(app_request(app(&keys, name), "POST", &path, body, at_ms))
-        .await
-}
-
-fn attempt(key: u8) -> (Vec<Condition>, OpKind) {
-    (
-        Vec::new(),
-        OpKind::Claim(ClaimFields {
-            claim_key: vec![key; 32],
-            kind: ClaimType::Attempt,
-            expected_step: 0,
-            attempt_id: vec![8; 16],
-            orphan_after: Some(60),
-            deadline: None,
-            basis: None,
-            evidence_ref: None,
-        }),
-    )
+fn attempt(key: u8) -> OpKind {
+    OpKind::Claim(ClaimFields {
+        claim_key: vec![key; 32],
+        kind: ClaimType::Attempt,
+        expected_step: 0,
+        attempt_id: vec![8; 16],
+        orphan_after: Some(60),
+        deadline: None,
+        basis: None,
+        evidence_ref: None,
+    })
 }
 
 #[tokio::test]
 async fn test_feed_long_poll_of_an_app_revoked_meanwhile_is_refused() {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
-    let record: SignedDoc = serde_json::from_value(
-        named(
-            &vectors("documents.json")["documents"],
-            "executor app record",
-        )["signed"]
-            .clone(),
-    )
-    .expect("record");
     let at = "2026-01-01T00:00:10.000Z";
     set_time(&replay.clock, at);
     // The executor registers: seq 10.
-    let answer = post(
-        &replay,
-        "executor",
-        &app_batch(
-            "executor",
-            40,
-            vec![(Vec::new(), OpKind::AppPut { record })],
-        ),
-        ms(at),
-    )
-    .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    register_executor_record(&replay, 40, ms(at)).await;
     let (stop, task) = listen(&replay).await;
     let keys = vectors("keys.json");
     let wallet = app(&keys, "wallet")["app_id"]
@@ -644,19 +546,8 @@ async fn test_feed_long_poll_of_an_app_revoked_meanwhile_is_refused() {
             .await;
         assert_eq!(revoked.status, 200, "revoked");
         tokio::time::sleep(Duration::from_millis(300)).await;
-        let written = post(
-            &replay,
-            "executor",
-            &app_batch("executor", 41, vec![attempt(9)]),
-            ms(at),
-        )
-        .await;
-        assert_eq!(
-            written.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&written.body)
-        );
+        let written = app_batch(&replay, "executor", 41, vec![attempt(9)], ms(at)).await;
+        assert_ok(&written);
     });
     // Refused as a fresh request is, with the head.
     assert_eq!(

@@ -16,7 +16,7 @@ use pubky_dispatch_core::{
     keys::IdentityKey,
     records::{
         AccountAssociation, AccountObservationBody, CarriedAccountObservation, Enrollment,
-        EnrollmentBody, EnrollmentIntent, IdentityPolicy,
+        EnrollmentBody, EnrollmentIntent, IdentityBody, IdentityDoc, IdentityPolicy, Inbox,
     },
     time::{parse_rfc3339, rfc3339, rfc3339_seconds},
 };
@@ -30,6 +30,22 @@ struct Account {
     dispatch: Arc<ScriptedDispatch>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct AccountSnapshot {
+    mark: Option<(u64, u64, [u8; 32])>,
+    seq: u64,
+    stored_creation: Option<u64>,
+    erasure_record: Option<u64>,
+}
+
+fn delivery_without_prev(doc: &IdentityDoc) -> Vec<u8> {
+    http::IdentityDelivery {
+        identity: doc.signed().clone(),
+        prev: None,
+    }
+    .to_json()
+}
+
 impl Account {
     fn new() -> Self {
         let key = IdentityKey::from_secret([1; 32]);
@@ -40,6 +56,24 @@ impl Account {
             clock,
             dispatch,
         }
+    }
+
+    fn snapshot(&self) -> AccountSnapshot {
+        AccountSnapshot {
+            mark: self.dispatch.mark(),
+            seq: self.dispatch.seq(),
+            stored_creation: self.dispatch.stored_creation(),
+            erasure_record: self.dispatch.erasure_record(),
+        }
+    }
+
+    fn first_identity_body(&self, signer: [u8; 16]) -> IdentityBody {
+        IdentityBody::first(
+            self.key.public(),
+            signer,
+            Inbox::new(DISPATCH_ORIGIN, self.dispatch.service_key()),
+            IdentityPolicy::default(),
+        )
     }
 
     fn path(&self, suffix: &str) -> String {
@@ -335,24 +369,10 @@ async fn test_account_binding_scripted_corrupt_mark_needs_readable_account() {
 
 #[tokio::test]
 async fn test_account_binding_scripted_saved_delivery_cannot_activate_recreated_account() {
-    use pubky_dispatch_core::records::{IdentityBody, IdentityDoc, Inbox};
     let account = Account::new();
     let (_, first) = account.create(NOW, 41).await;
-    let doc = IdentityDoc::sign(
-        &account.key,
-        IdentityBody::first(
-            account.key.public(),
-            [3; 16],
-            Inbox::new(DISPATCH_ORIGIN, account.dispatch.service_key()),
-            IdentityPolicy::default(),
-        ),
-    )
-    .unwrap();
-    let body = http::IdentityDelivery {
-        identity: doc.signed().clone(),
-        prev: None,
-    }
-    .to_json();
+    let doc = IdentityDoc::sign(&account.key, account.first_identity_body([3; 16])).unwrap();
+    let body = delivery_without_prev(&doc);
     let saved = account.request(
         "PUT",
         &account.path("identity"),
@@ -442,25 +462,11 @@ async fn test_account_binding_scripted_pending_erasure_matches_body() {
 }
 
 async fn scripted_mark_only_conflict(activate: bool) {
-    use pubky_dispatch_core::records::{IdentityBody, IdentityDoc, Inbox};
     let account = Account::new();
     let (_, created) = account.create(NOW, 91).await;
     if activate {
-        let doc = IdentityDoc::sign(
-            &account.key,
-            IdentityBody::first(
-                account.key.public(),
-                [4; 16],
-                Inbox::new(DISPATCH_ORIGIN, account.dispatch.service_key()),
-                IdentityPolicy::default(),
-            ),
-        )
-        .unwrap();
-        let body = http::IdentityDelivery {
-            identity: doc.signed().clone(),
-            prev: None,
-        }
-        .to_json();
+        let doc = IdentityDoc::sign(&account.key, account.first_identity_body([4; 16])).unwrap();
+        let body = delivery_without_prev(&doc);
         status(
             &account
                 .send(account.request("PUT", &account.path("identity"), body, Some(created), NOW))
@@ -515,24 +521,10 @@ async fn test_account_binding_scripted_lost_mark_compares_creation() {
 }
 
 async fn failed_account_signature_precedence(unreadable: bool) {
-    use pubky_dispatch_core::records::{IdentityBody, IdentityDoc, Inbox};
     let account = Account::new();
     let (_, created) = account.create(NOW, 101).await;
-    let doc = IdentityDoc::sign(
-        &account.key,
-        IdentityBody::first(
-            account.key.public(),
-            [8; 16],
-            Inbox::new(DISPATCH_ORIGIN, account.dispatch.service_key()),
-            IdentityPolicy::default(),
-        ),
-    )
-    .unwrap();
-    let body = http::IdentityDelivery {
-        identity: doc.signed().clone(),
-        prev: None,
-    }
-    .to_json();
+    let doc = IdentityDoc::sign(&account.key, account.first_identity_body([8; 16])).unwrap();
+    let body = delivery_without_prev(&doc);
     status(
         &account
             .send(account.request("PUT", &account.path("identity"), body, Some(created), NOW))
@@ -595,12 +587,7 @@ async fn observe_directional_account(sql_created: u64, expected: AccountAssociat
     let account = Account::new();
     let (_, mark_created) = account.create(NOW, 71).await;
     account.dispatch.restore_account_creation(sql_created);
-    let before = (
-        account.dispatch.mark(),
-        account.dispatch.seq(),
-        account.dispatch.stored_creation(),
-        account.dispatch.erasure_record(),
-    );
+    let before = account.snapshot();
     let observation = account.observe(NOW + 2000).await;
     let checked = observation
         .verify(&account.key.public(), DISPATCH_ORIGIN)
@@ -609,15 +596,7 @@ async fn observe_directional_account(sql_created: u64, expected: AccountAssociat
         (checked.body().association, checked.body().created),
         (expected, Some(sql_created.max(mark_created)))
     );
-    assert_eq!(
-        (
-            account.dispatch.mark(),
-            account.dispatch.seq(),
-            account.dispatch.stored_creation(),
-            account.dispatch.erasure_record()
-        ),
-        before
-    );
+    assert_eq!(account.snapshot(), before);
     let selected = checked.enrollment_intent().unwrap();
     assert!(matches!(
         (expected, selected),
@@ -646,27 +625,14 @@ async fn test_account_discovery_scripted_covered_older_sql_refuses_without_clean
     let (_, current) = account.create(NOW + 2000, 73).await;
     assert!(current > first);
     account.dispatch.restore_account_creation(first);
-    let before = (
-        account.dispatch.mark(),
-        account.dispatch.seq(),
-        account.dispatch.stored_creation(),
-        account.dispatch.erasure_record(),
-    );
+    let before = account.snapshot();
     let answer = account
         .send(account.request("GET", &account.path("account"), vec![], None, NOW + 2000))
         .await;
     status(&answer, 503);
     assert_eq!(value(&answer)["code"], "unavailable");
     assert!(answer.header(header::HEAD).is_none());
-    assert_eq!(
-        (
-            account.dispatch.mark(),
-            account.dispatch.seq(),
-            account.dispatch.stored_creation(),
-            account.dispatch.erasure_record()
-        ),
-        before
-    );
+    assert_eq!(account.snapshot(), before);
 }
 
 #[tokio::test]
@@ -674,25 +640,14 @@ async fn test_account_association_scripted_existing_refuses_superseded_sql() {
     let account = Account::new();
     let (_, created) = account.create(NOW, 81).await;
     account.dispatch.restore_account_creation(NOW - 1000);
-    let before = (
-        account.dispatch.mark(),
-        account.dispatch.seq(),
-        account.dispatch.stored_creation(),
-    );
+    let before = account.snapshot();
     let enrollment = account.enrollment(EnrollmentIntent::Existing { created }, 82);
     let answer = account
         .send(account.enrollment_request(&enrollment, NOW))
         .await;
     status(&answer, 404);
     assert!(answer.header(header::HEAD).is_none());
-    assert_eq!(
-        (
-            account.dispatch.mark(),
-            account.dispatch.seq(),
-            account.dispatch.stored_creation()
-        ),
-        before
-    );
+    assert_eq!(account.snapshot(), before);
 }
 
 #[tokio::test]
@@ -702,11 +657,7 @@ async fn test_account_association_scripted_newer_sql_binds_ordinary_requests() {
     let created = NOW + 1000;
     account.dispatch.restore_account_creation(created);
     account.clock.set_ms(NOW + 2000);
-    let before = (
-        account.dispatch.mark(),
-        account.dispatch.seq(),
-        account.dispatch.stored_creation(),
-    );
+    let before = account.snapshot();
     let answer = account
         .send(account.request(
             "GET",
@@ -719,27 +670,14 @@ async fn test_account_association_scripted_newer_sql_binds_ordinary_requests() {
     status(&answer, 503);
     assert_eq!(value(&answer)["current"]["reason"], "mark_lost");
     assert!(answer.header(header::HEAD).is_none());
-    assert_eq!(
-        (
-            account.dispatch.mark(),
-            account.dispatch.seq(),
-            account.dispatch.stored_creation()
-        ),
-        before
-    );
+    assert_eq!(account.snapshot(), before);
 }
 
 #[tokio::test]
 async fn test_account_activation_scripted_replacement_keeps_baseline_until_recovery() {
-    use pubky_dispatch_core::records::{IdentityBody, IdentityDoc, Inbox};
     let account = Account::new();
     let observation = account.observe(NOW).await;
-    let mut body = IdentityBody::first(
-        account.key.public(),
-        [12; 16],
-        Inbox::new(DISPATCH_ORIGIN, account.dispatch.service_key()),
-        IdentityPolicy::default(),
-    );
+    let mut body = account.first_identity_body([12; 16]);
     body.version = 8;
     body.generation = 8;
     body.recovery_from = Some(7);
@@ -794,18 +732,11 @@ async fn test_account_activation_scripted_replacement_keeps_baseline_until_recov
         .await;
     status(&ordinary, 503);
     assert_eq!(value(&ordinary)["code"], "recovery_required");
-    let delivery = |doc: &IdentityDoc| {
-        http::IdentityDelivery {
-            identity: doc.signed().clone(),
-            prev: None,
-        }
-        .to_json()
-    };
     let retry = account
         .send(account.request(
             "PUT",
             &account.path("identity"),
-            delivery(&doc),
+            delivery_without_prev(&doc),
             Some(created),
             NOW + 1000,
         ))
@@ -820,7 +751,7 @@ async fn test_account_activation_scripted_replacement_keeps_baseline_until_recov
         .send(account.request(
             "PUT",
             &account.path("identity"),
-            delivery(&higher),
+            delivery_without_prev(&higher),
             Some(created),
             NOW + 1000,
         ))
@@ -844,15 +775,10 @@ async fn test_account_activation_scripted_replacement_keeps_baseline_until_recov
 
 #[tokio::test]
 async fn test_account_scripted_removed_app_stays_excluded_after_recovery() {
-    use pubky_dispatch_core::records::{IdentityBody, IdentityDoc, Inbox, ListedApp, RemovedApp};
+    use pubky_dispatch_core::records::{ListedApp, RemovedApp};
     let account = Account::new();
     let observation = account.observe(NOW).await;
-    let mut body = IdentityBody::first(
-        account.key.public(),
-        [12; 16],
-        Inbox::new(DISPATCH_ORIGIN, account.dispatch.service_key()),
-        IdentityPolicy::default(),
-    );
+    let mut body = account.first_identity_body([12; 16]);
     body.removed.push(RemovedApp {
         app_id: [44; 16],
         distrust_from: NOW - 1000,

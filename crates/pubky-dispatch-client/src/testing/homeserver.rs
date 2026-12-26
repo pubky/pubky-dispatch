@@ -152,6 +152,7 @@ impl HomeserverReader for TestHomeserver {
         &self,
         identity: [u8; 32],
         path: String,
+        _: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         {
             let mut reads = lock(&self.reads);

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
-use super::messaging::joined_as;
+use super::messaging::{joined_as, joined_with_records};
 use super::records::{look, shown};
 use super::{ORIGIN, STEP_MS};
 use crate::parties::{Asking, NOTES, NOTES_LISTS, notes_collection, notes_protocol_with_records};
@@ -104,14 +104,7 @@ pub async fn renewal_drops_scope(world: &World) -> FlowResult {
         notes_protocol_with_records(),
     )
     .await?;
-    let (mut phone, _) = joined_as(
-        world,
-        &alice,
-        &mut signer,
-        Asking::new(world.app_keys(&alice, "phone")?)?,
-        notes_protocol_with_records(),
-    )
-    .await?;
+    let (mut phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
     look(world, &mut wallet, "the wallet before the record").await?;
     look(world, &mut phone, "the phone before the record").await?;
 
@@ -179,14 +172,7 @@ pub async fn renewal_drops_scope(world: &World) -> FlowResult {
     record_at(world, "the phone, after the renewal,", &mut phone, &target).await?;
 
     // A reader that joins afterwards.
-    let (mut tablet, _) = joined_as(
-        world,
-        &alice,
-        &mut signer,
-        Asking::new(world.app_keys(&alice, "tablet")?)?,
-        notes_protocol_with_records(),
-    )
-    .await?;
+    let (mut tablet, _) = joined_with_records(world, &alice, &mut signer, "tablet").await?;
     let listed = tablet.records_of(&notes_collection().name).await?;
     world.outcome(
         "the tablet joined after the renewal and listed the collection",

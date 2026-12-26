@@ -460,12 +460,12 @@ impl Service {
         self.chain_delivery(txn, &current, delivered, time_ms).await
     }
 
-    /// A provider loss at this service (Dispatch wire 3.3, 3.7, 7.4.2): `doc`, at the next
-    /// generation, names the service's current key and `recovery_from` the generation that
-    /// ends. The account starts afresh ([`AccountTxn::start_afresh`]), the App IDs held for
-    /// the next generation joining its tombstones, its chain begins with the `recovery`
-    /// transition, and `doc` is taken as its first document. The answer is the key's `doc`
-    /// names.
+    /// A provider loss at this service (Dispatch wire 3.3, 3.7, 7.4.2): `doc`, at a generation
+    /// above the account's, names the service's current key, and `recovery_from` its own
+    /// generation less one. The account starts afresh ([`AccountTxn::start_afresh`]), the App
+    /// IDs held for the next generation joining its tombstones, its chain begins with the
+    /// `recovery` transition, and `doc` is taken as its first document. The answer is the key's
+    /// `doc` names.
     async fn recover_in_place(
         &self,
         txn: &mut AccountTxn,
@@ -474,12 +474,10 @@ impl Service {
         time_ms: u64,
     ) -> Result<AppliedIdentity, ApiError> {
         let temporary = || ApiError::unavailable("7.6: a temporary failure");
-        let generation = txn.head().generation;
-        // The generation after the one it ends, the account's (wire 3.3): checked by the
-        // delivery's rules, and again here, where the account's generation changes.
-        if doc.body().recovery_from != Some(generation)
-            || generation.checked_add(1) != Some(doc.generation())
-        {
+        // Checked by the delivery's rules, and again here, where the account's generation
+        // changes (wire 3.3).
+        let ends = txn.head().generation;
+        if !verdict::recovery_starts_above(ends, doc.generation(), doc.body().recovery_from) {
             return Err(temporary());
         }
         let new_signer = self

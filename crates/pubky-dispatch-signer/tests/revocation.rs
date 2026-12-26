@@ -89,6 +89,20 @@ async fn two_joined(world: &World, signer: &mut Signer) -> (App, App) {
     (a, b)
 }
 
+async fn signer_with_two_apps(world: &World) -> (Signer, App, [u8; 16]) {
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_joined(world, &mut signer).await;
+    let id = a.keys.app_id_bytes();
+    (signer, a, id)
+}
+
+fn fail_record_deletion(world: &World, id: [u8; 16]) {
+    world
+        .homeserver
+        .set(&app_record_path(&id), b"a's record".to_vec());
+    *world.homeserver.failing_path.lock().unwrap() = Some(app_record_path(&id));
+}
+
 /// Change only the certificate lifetime. A shorter expiry closes its renewal at delivery
 /// and a later expiry leaves it open until the app updates its record (Dispatch wire 3.8).
 async fn renew_for_days(signer: &mut Signer, id: [u8; 16], days: u64) {
@@ -225,9 +239,7 @@ async fn test_revocation_earlier_retry_after_signing_goes_into_the_next_version(
     // fails. The user then picks an earlier time: the version in flow goes out as signed, and
     // the next one distrusts the app from the earlier time (Dispatch spec 12.2).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.clock.advance_ms(DAY_MS);
     let (first, earlier) = (START_MS + DAY_MS - 3_600_000, START_MS + DAY_MS / 2);
     world.dispatch.fail_next(DispatchFault::Unreachable {
@@ -273,31 +285,14 @@ async fn test_revocation_earlier_retry_goes_into_a_settings_version() {
     // As above, but a setting changes before the next run: the version it signs distrusts the
     // app from the earlier time already, and so does its backup (Dispatch spec 12.2).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
-    world.clock.advance_ms(DAY_MS);
-    let (first, earlier) = (START_MS + DAY_MS - 3_600_000, START_MS + DAY_MS / 2);
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/identity".into(),
-        after: 0,
-    });
-    signer
-        .revoke(id, Some(first), confirmed())
-        .await
-        .unwrap_err();
-    signer
-        .revoke(id, Some(earlier), confirmed())
-        .await
-        .unwrap_err();
-    signer.resume().await.unwrap();
+    let (mut signer, _, id, _) = owing_an_earlier_time(&world, false).await;
     signer.set_record_max_age(Some(60)).await.unwrap();
     let doc = signer.identity_doc().unwrap().unwrap();
     assert_eq!(
         doc.body().removed,
         [RemovedApp {
             app_id: id,
-            distrust_from: earlier,
+            distrust_from: EARLIER,
         }]
     );
     assert_eq!(
@@ -313,27 +308,10 @@ async fn test_revocation_correction_interrupted_restores_over_unusable_records()
     // stops right after it is stored, before its delivery. Records that lost their account
     // binding are restored over: the restore checks that version against its predecessor
     // and delivers it (Dispatch spec 12.2, 12.8).
-    let (earlier, first) = (START_MS + DAY_MS / 2, START_MS + DAY_MS - 3_600_000);
     let mut stopped_in_flow = false;
     for n in 1..=8 {
         let world = World::new();
-        let (mut signer, memory) = world.enrolled().await;
-        let (a, _) = two_joined(&world, &mut signer).await;
-        let id = a.keys.app_id_bytes();
-        world.clock.advance_ms(DAY_MS);
-        world.dispatch.fail_next(DispatchFault::Unreachable {
-            path: "/identity".into(),
-            after: 0,
-        });
-        signer
-            .revoke(id, Some(first), confirmed())
-            .await
-            .unwrap_err();
-        signer
-            .revoke(id, Some(earlier), confirmed())
-            .await
-            .unwrap_err();
-        signer.resume().await.unwrap();
+        let (signer, memory, id, _) = owing_an_earlier_time(&world, false).await;
         drop(signer);
         let kept = memory.clone();
         let store = Arc::new(FaultStore::new(memory, Fault::StopAfter(n)));
@@ -367,7 +345,7 @@ async fn test_revocation_correction_interrupted_restores_over_unusable_records()
             doc.body().removed,
             [RemovedApp {
                 app_id: id,
-                distrust_from: earlier,
+                distrust_from: EARLIER,
             }]
         );
         assert_eq!(
@@ -542,9 +520,7 @@ async fn test_revocation_keeps_the_app_id_before_the_dispatch_answers() {
     // The Dispatch can't be reached: the revocation is kept, so the App ID is refused already,
     // and the next run sends it.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, a, id) = signer_with_two_apps(&world).await;
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/revoke".into(),
         after: 0,
@@ -563,9 +539,7 @@ async fn test_revocation_reaches_the_dispatch_while_an_alarm_holds_signing_back(
     // The Dispatch went back: an alarm. The revocation still cuts the app off at the Dispatch,
     // which signs nothing new; the version that removes it waits for the alarm to be cleared.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, a, id) = signer_with_two_apps(&world).await;
     let before = signer.identity_doc().unwrap().unwrap();
     signer.set_record_max_age(Some(86_400)).await.unwrap();
     world.dispatch.deliver_identity(&before).unwrap();
@@ -625,9 +599,7 @@ async fn test_revocation_without_a_time_is_an_error_with_an_alert() {
     // A faulty Dispatch: the app is revoked already, so the answer carries no proof, and
     // `GET /apps` shows no time. The revocation isn't reported done, and the user is told.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, a, id) = signer_with_two_apps(&world).await;
     world.dispatch.revoke(id).unwrap();
     world.dispatch.forget_removal_time(id);
     let error = signer.revoke(id, None, confirmed()).await.unwrap_err();
@@ -648,9 +620,7 @@ async fn test_revocation_without_a_time_is_sent_again_when_the_dispatch_forgets_
     // its database is set back. The next run revokes again, and removes the app at the new
     // proof's time.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.dispatch.revoke(id).unwrap();
     world.dispatch.forget_removal_time(id);
     signer.revoke(id, None, confirmed()).await.unwrap_err();
@@ -669,9 +639,7 @@ async fn test_revocation_goes_out_when_the_backup_cant_be_read() {
     // The Homeserver is down, and the Dispatch's copy is this install's mark: no other install
     // took over there, so the revocation goes out. The removal waits for the Homeserver.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     *world.homeserver.down.lock().unwrap() = true;
     signer.revoke(id, None, confirmed()).await.unwrap_err();
     assert!(world.dispatch.app(&id).departed);
@@ -771,9 +739,7 @@ async fn test_revocation_isnt_sent_for_another_installs_document_at_the_in_flow_
     // document at that same version: it isn't the flow's own, so it took over, and no
     // revocation goes out.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     let newest = signer.identity_doc().unwrap().unwrap();
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/identity".into(),
@@ -832,9 +798,7 @@ async fn test_revocation_while_a_delivery_answer_is_lost_goes_out_and_the_flow_r
     // version, this install's own in its flow: the revocation goes out, the records aren't
     // taken as behind, and the next run finishes the flow and removes the app.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
         path: "/identity".into(),
     });
@@ -858,9 +822,7 @@ async fn test_pending_revocation_on_the_error_path_with_a_lost_answer_goes_out()
     // re-delivery can't connect: the run's error path still revokes at the Dispatch, the
     // records aren't taken as behind, and the next run recovers.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/revoke".into(),
         after: 0,
@@ -891,9 +853,7 @@ async fn test_revocation_pending_isnt_at_the_dispatch_when_nothing_was_sent() {
     // The Dispatch can't be reached for the revocation, so it doesn't take it: the alert says
     // the Dispatch still serves the app.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/revoke".into(),
         after: 0,
@@ -912,9 +872,7 @@ async fn test_cooperative_closing_skips_a_cut_off_app() {
     // revocation is kept but not yet at the Dispatch. Its renewal isn't closed: it goes with
     // the app when the app is removed.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, a, id) = signer_with_two_apps(&world).await;
     let change = CertChange {
         scopes: None,
         expires_at: Some(START_MS + 400 * DAY_MS),
@@ -949,13 +907,8 @@ async fn test_failing_record_delete_still_raises_the_grant_reminder() {
     // The record's deletion keeps failing: the grant reminder is raised all the same, the
     // run goes on, and the deletion stays owed until it succeeds.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
-    world
-        .homeserver
-        .set(&app_record_path(&id), b"a's record".to_vec());
-    *world.homeserver.failing_path.lock().unwrap() = Some(app_record_path(&id));
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
+    fail_record_deletion(&world, id);
     signer.revoke(id, None, confirmed()).await.unwrap();
     assert!(
         signer
@@ -984,9 +937,7 @@ async fn test_revocation_keeps_the_time_of_its_proof() {
     // was kept from the revocation's proof: it stands even if the Dispatch's list later shows
     // none.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/identity".into(),
         after: 0,
@@ -1006,9 +957,7 @@ async fn test_revocation_reaches_a_dispatch_that_still_shows_a_rollback() {
     // The Dispatch went back a version and still shows it when the revocation is asked: the
     // alarm doesn't stop the revocation, which signs nothing new.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     let before = signer.identity_doc().unwrap().unwrap();
     signer.set_record_max_age(Some(86_400)).await.unwrap();
     world.dispatch.deliver_identity(&before).unwrap();
@@ -1022,9 +971,7 @@ async fn test_revocation_isnt_sent_once_another_install_signs() {
     // The Dispatch holds a newer version another install signed: the old signer sends no
     // revocation, and stops as an install that isn't named.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     let newest = signer.identity_doc().unwrap().unwrap();
     world
         .dispatch
@@ -1045,9 +992,7 @@ async fn test_revocation_pending_goes_to_the_dispatch_when_an_alarm_stops_the_ru
     // on the Homeserver: an alarm, which stops the run. The pending revocation still goes to
     // the Dispatch, which cuts the app off.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/revoke".into(),
         after: 0,
@@ -1074,13 +1019,8 @@ async fn test_purge_doesnt_strand_the_record_cleanup() {
     // The removed app's record couldn't be deleted yet when its `removed` entry is purged: the
     // deletion still happens at a later run, and the grant reminder with it.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
-    world
-        .homeserver
-        .set(&app_record_path(&id), b"a's record".to_vec());
-    *world.homeserver.failing_path.lock().unwrap() = Some(app_record_path(&id));
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
+    fail_record_deletion(&world, id);
     signer.revoke(id, None, confirmed()).await.unwrap();
     let _ = signer.purge_removed(id).await;
     assert!(
@@ -1106,9 +1046,7 @@ async fn test_purge_doesnt_strand_the_record_cleanup() {
 #[tokio::test]
 async fn test_revocation_during_a_flow_is_kept_and_completed_after_it() {
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, a, id) = signer_with_two_apps(&world).await;
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/identity".into(),
         after: 0,
@@ -1162,9 +1100,7 @@ async fn test_removal_the_dispatch_reports_raises_an_alert_for_a_departure() {
     // The app left: the removal takes its departure time, and the user is told an app went
     // that this signer didn't revoke.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.clock.advance_ms(DAY_MS);
     world.dispatch.leave(id).unwrap();
     world.clock.advance_ms(DAY_MS);
@@ -1183,9 +1119,7 @@ async fn test_departure_keeps_its_time_after_a_later_delivery() {
     // Dispatch allows while the departure awaits its rotation (Dispatch wire 3.3). The removal is
     // distrusted from day 1, with no alert.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.clock.advance_ms(DAY_MS);
     world.dispatch.leave(id).unwrap();
     world.clock.advance_ms(DAY_MS);
@@ -1228,9 +1162,7 @@ async fn test_removal_time_in_the_future_is_lowered_to_the_answers_time() {
     // A faulty Dispatch reports a departure later than the answer that reports it: the removal
     // counts from the answer's time, so the app's later messages don't keep counting.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.clock.set_ms(START_MS + 5 * DAY_MS);
     world.dispatch.leave(id).unwrap();
     world.clock.set_ms(START_MS + DAY_MS);
@@ -1249,9 +1181,7 @@ async fn test_renewal_of_a_cut_off_app_is_refused() {
     // The revocation is kept but hasn't reached the Dispatch: the app gets no new certificate
     // or key from a renewal either.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.dispatch.fail_next(DispatchFault::Unreachable {
         path: "/revoke".into(),
         after: 0,
@@ -1608,9 +1538,7 @@ async fn test_revocation_the_signer_didnt_ask_for_is_completed_at_the_next_run()
     // The Dispatch shows a revocation the records don't: the next run removes the app too,
     // and keeps its App ID.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, a, id) = signer_with_two_apps(&world).await;
     world.clock.advance_ms(DAY_MS);
     world.dispatch.revoke(id).unwrap();
     signer.run_due().await.unwrap();
@@ -1697,13 +1625,8 @@ async fn test_revocation_record_cleanup_waits_for_the_homeserver() {
     // The record deletion fails: the removal stands, and the deletion is done at the next
     // run.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
-    world
-        .homeserver
-        .set(&app_record_path(&id), b"a's record".to_vec());
-    *world.homeserver.failing_path.lock().unwrap() = Some(app_record_path(&id));
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
+    fail_record_deletion(&world, id);
     // The removal is done; only the record's deletion waits.
     signer.revoke(id, None, confirmed()).await.unwrap();
     assert!(
@@ -1727,9 +1650,7 @@ async fn test_revocation_record_cleanup_waits_for_the_homeserver() {
 #[tokio::test]
 async fn test_purge_removed_drops_the_entry_and_keeps_the_app_id() {
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, a, id) = signer_with_two_apps(&world).await;
     let closed = closed_then_open(&mut signer, id).await;
     let removed = signer.revoke(id, None, confirmed()).await.unwrap();
     assert_eq!(removed.body().renewed, [closed]);
@@ -1970,9 +1891,7 @@ async fn test_full_bundle_request_after_the_approval_stores_every_epoch() {
     // The approval's bundle came in its claim, not as stored parts, so the signer can't tell
     // what the app holds: it stores every epoch, once (Dispatch wire 3.5).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, a, id) = signer_with_two_apps(&world).await;
     assert!(world.dispatch.bundle_parts_of(&id).is_empty());
     world.dispatch.request_full_bundle(id);
     assert_eq!(signer.serve_full_bundles().await.unwrap(), [id]);
@@ -1987,9 +1906,7 @@ async fn test_revocation_of_an_app_whose_certificate_lapsed_isnt_unconfirmed() {
     // still current in spec 3.4's sense, so this isn't a Dispatch showing no time for a removal.
     // The revocation stays pending, with no `RevocationUnconfirmed`, and the next run sends it.
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.clock.advance_ms(800 * DAY_MS);
     world.dispatch.fail_next(DispatchFault::Error {
         path: "/revoke".into(),
@@ -2109,13 +2026,8 @@ async fn test_owed_record_cleanup_waits_for_a_fresh_check() {
     // back. The next run checks the copies before deleting: it finds the other install
     // signing, and leaves the deletion to it (Dispatch spec 4.3, 12.2 step 4).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
-    world
-        .homeserver
-        .set(&app_record_path(&id), b"a's record".to_vec());
-    *world.homeserver.failing_path.lock().unwrap() = Some(app_record_path(&id));
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
+    fail_record_deletion(&world, id);
     signer.revoke(id, None, confirmed()).await.unwrap();
     *world.homeserver.failing_path.lock().unwrap() = None;
     let other = world.other_install_version(&signer.identity_doc().unwrap().unwrap(), [9; 16]);
@@ -2204,9 +2116,7 @@ async fn test_full_bundle_request_is_answered_though_the_stored_parts_cover_ever
     // epoch for its listed certificate. `a` asks all the same, as an app that lost its copy
     // does: the signer stores every epoch again, which clears the request (Dispatch wire 3.5).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, a, id) = signer_with_two_apps(&world).await;
     signer
         .renew(
             id,
@@ -2292,9 +2202,7 @@ async fn test_full_bundle_second_request_replaces_the_first() {
     // Two requests, each answered with a full bundle: the second's parts replace the first's,
     // one range, the request cleared (Dispatch wire 3.5, 6.2).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, a, id) = signer_with_two_apps(&world).await;
     world.dispatch.request_full_bundle(id);
     assert_eq!(signer.serve_full_bundles().await.unwrap(), [id]);
     let first = world.dispatch.bundle_parts_of(&id);
@@ -2313,9 +2221,7 @@ async fn test_full_bundle_lost_answer_is_resumed_with_the_same_parts() {
     // The batch lands and its answer is lost: the flow keeps the signed parts, and the next
     // run sends the same bytes, which the Dispatch takes as stored once (Dispatch wire 3.5).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.dispatch.request_full_bundle(id);
     let before = key_bundle_puts(&world, &id);
     world.dispatch.fail_next(DispatchFault::LoseAnswer {
@@ -2451,9 +2357,7 @@ async fn test_revocation_cleared_open_attempts_warning_stays_cleared_while_a_tim
     // run that signs the earlier time doesn't raise that warning again: the app is removed
     // (Dispatch spec 12.2).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     world.dispatch.open_attempt([1; 32], [1; 16], id).unwrap();
     world.clock.advance_ms(DAY_MS);
     let (first, earlier) = (START_MS + DAY_MS - 3_600_000, START_MS + DAY_MS / 2);
@@ -2686,9 +2590,7 @@ async fn test_revocation_sent_without_a_read_waits_for_one_to_remove_the_app() {
     // without a read of the Dispatch's copy. The revocation shows pending at the Dispatch, and
     // the next run removes the app (Dispatch spec 12.2, 4.3).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     let before = signer.identity_doc().unwrap().unwrap();
     world.dispatch.fail_next(DispatchFault::Error {
         path: "/apps".into(),
@@ -2765,9 +2667,7 @@ async fn test_revocation_goes_on_past_a_copy_that_doesnt_verify() {
     // that removes the app follows the next read, which gives the Dispatch's own copy (Dispatch
     // spec 12.2).
     let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_joined(&world, &mut signer).await;
-    let id = a.keys.app_id_bytes();
+    let (mut signer, _, id) = signer_with_two_apps(&world).await;
     let newest = signer.identity_doc().unwrap().unwrap();
     let mut forged = world
         .other_install_version(&newest, [7; 16])

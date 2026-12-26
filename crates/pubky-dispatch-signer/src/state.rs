@@ -17,9 +17,9 @@ use pubky_dispatch_client::store::{OwnedStoreHandle, WriteBatch};
 use pubky_dispatch_core::enc::zbase32_encode;
 use pubky_dispatch_core::ops::SignedOp;
 use pubky_dispatch_core::records::{
-    AccountAssociation, AccountObservation, AppCert, CarriedAccountObservation,
+    AccountAssociation, AccountObservation, AppCert, AppClient, CarriedAccountObservation,
     DEFAULT_CERT_LIFETIME_MS, Enrollment, EnrollmentAnswer, EnrollmentIntent, IdentityDoc,
-    IdentityPolicy, Limits, RemovedApp, SignerBackup, SignerHandover, StoredPart,
+    IdentityPolicy, Limits, RemovedApp, RenewedCert, SignerBackup, SignerHandover, StoredPart,
 };
 use pubky_dispatch_core::scopes;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -315,6 +315,17 @@ impl BackedUp {
     }
 }
 
+/// What a provider loss declared with the key alone keeps of the survey the user confirmed, until
+/// this install's own backup is written (Dispatch spec 12.8).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct KeyLoss {
+    /// The hash of the bytes of the signer backup it read, for one that opened: the one other
+    /// backup this install's own is written over, whatever account or install it names.
+    pub(crate) backup: Option<[u8; 32]>,
+    /// The ends the copies it read show for earlier certificates.
+    pub(crate) ends: Vec<RenewedCert>,
+}
+
 /// The signer's records.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SignerState {
@@ -344,6 +355,9 @@ pub(crate) struct SignerState {
     pub(crate) certs: Vec<SignedDoc>,
     /// The key bundle parts stored for each listed app (Dispatch wire 3.5).
     pub(crate) bundle_parts: Vec<StoredPart>,
+    /// The client ID of the newest auth request each listed app was approved with; an app
+    /// without an entry is one whose client ID isn't known here (Dispatch wire 3.12 `clients`).
+    pub(crate) clients: Vec<AppClient>,
     /// Another install that the newest document or the backup names as the signer. Beside
     /// `taking_over`, the one that signs after a take-over ended without winning
     /// ([`SignerState::ended_take_over`]).
@@ -450,6 +464,9 @@ pub(crate) struct SignerState {
     /// it receives and of `keys_through` and `bundle_ranges` in `GET /apps` (Dispatch wire 3.5,
     /// 3.12, 7.4.12), never below the newest `data_epoch`.
     pub(crate) epoch_through: u64,
+    /// The data epoch the versions after a removal go on to, one rotation each: the app removed
+    /// may hold the keys of every epoch below it (Dispatch spec 12.8).
+    pub(crate) rotates_to: u64,
     /// The version that was delivered again for its service time, because a closing delivery
     /// is owed and the delivery's answer was lost: its retry's answer must carry that time
     /// (Dispatch wire 7.4.2). It concerns only that version.
@@ -476,6 +493,9 @@ pub(crate) struct SignerState {
     /// declared, and the records explained it, or the user confirmed them anyway (Dispatch spec
     /// 12.6 step 1): a backup missing or unreadable is then written over without that copy.
     pub(crate) homeserver_copy_waived: bool,
+    /// A provider loss declared with the key alone, from its declaration until this install's
+    /// backup is written.
+    pub(crate) key_loss: Option<KeyLoss>,
     /// For apps the newest version removes, earlier times to distrust them from than its
     /// `removed` entries, picked and found by a recovery with the key alone, a provider loss
     /// declared with the key, or a restore: every version built from then on takes them
@@ -795,13 +815,31 @@ impl SignerState {
             .collect();
     }
 
+    /// Keep the client ID of the auth request that `app_id` is approved with, in place of an
+    /// earlier request's (Dispatch wire 3.12 `clients`).
+    pub(crate) fn note_client(&mut self, app_id: [u8; 16], client_id: &str) {
+        self.clients.retain(|client| client.app_id != app_id);
+        self.clients.push(AppClient {
+            app_id,
+            client_id: client_id.to_owned(),
+        });
+    }
+
+    /// The client ID kept for `app_id`, if one is known.
+    pub(crate) fn client_id(&self, app_id: &[u8; 16]) -> Option<&str> {
+        self.clients
+            .iter()
+            .find(|client| client.app_id == *app_id)
+            .map(|client| client.client_id.as_str())
+    }
+
     /// Keep only the certificates the newest version references, of its apps and its
-    /// `renewed` entries, the claims of certificates it lists, and the untaken renewals of
-    /// certificates it references: a version that wasn't delivered leaves none of its own
-    /// behind, nor counts as a renewal the app left untaken. A declared recovery's base
-    /// counts as the newest version too, since the recovery's version is built on it. The
-    /// claims of records another install manages, or that are behind, are dropped at every
-    /// write whatever the versions list ([`SignerState::holds`]).
+    /// `renewed` entries, the client IDs of its apps, the claims of certificates it lists, and
+    /// the untaken renewals of certificates it references: a version that wasn't delivered
+    /// leaves none of its own behind, nor counts as a renewal the app left untaken. A declared
+    /// recovery's base counts as the newest version too, since the recovery's version is built
+    /// on it. The claims of records another install manages, or that are behind, are dropped at
+    /// every write whatever the versions list ([`SignerState::holds`]).
     pub(crate) fn prune_unreferenced(&mut self) -> Result<()> {
         let identity = self.identity;
         let docs: Vec<IdentityDoc> = self
@@ -826,6 +864,10 @@ impl SignerState {
             .filter(|cert| referenced(&cert.hash()))
             .map(|cert| cert.signed().clone())
             .collect();
+        self.clients.retain(|client| {
+            docs.iter()
+                .any(|doc| doc.listed_cert(&client.app_id).is_some())
+        });
         self.untaken_renewals.retain(|(_, cert)| referenced(cert));
         self.claims.retain(|claim| {
             docs.iter()
@@ -886,6 +928,7 @@ impl SignerState {
             tombstones: Vec::new(),
             certs: Vec::new(),
             bundle_parts: Vec::new(),
+            clients: Vec::new(),
             managed_by: None,
             records_behind: None,
             homeserver_other: None,
@@ -913,12 +956,14 @@ impl SignerState {
             approvals: Vec::new(),
             dispatch_unconfirmed: false,
             epoch_through: 0,
+            rotates_to: 0,
             time_asked: None,
             erased: false,
             recovering: false,
             recovery_base: None,
             lost_generation: None,
             homeserver_copy_waived: false,
+            key_loss: None,
             earlier_distrust: Vec::new(),
             generation_seen: 0,
             user_renewals: Vec::new(),
@@ -1482,6 +1527,25 @@ impl Flow {
             Self::Renew { doc, .. } | Self::Deliver { doc, .. } => Some(doc),
             Self::TakingOver { delivery, .. } => delivery.as_ref().map(|d| &d.doc),
             _ => None,
+        }
+    }
+
+    /// The App IDs the enrollment of a provider loss names revoked for good, where it verifies
+    /// for `identity` (Dispatch spec 12.6 step 1). They count as the records' own, whose state
+    /// may be the part that no longer reads.
+    pub(crate) fn enrolled_revoked(&self, identity: &[u8; 32]) -> Vec<[u8; 16]> {
+        match self {
+            Self::Recover {
+                origin,
+                enrollment: RecoveryEnrollment::Ready { enrollment, .. },
+            } => Enrollment::verify(enrollment, identity, origin)
+                .map(|signed| signed.revoked_apps().to_vec())
+                .unwrap_or_default(),
+            Self::Recover {
+                enrollment: RecoveryEnrollment::Preparing { revoked_apps, .. },
+                ..
+            } => revoked_apps.clone(),
+            _ => Vec::new(),
         }
     }
 

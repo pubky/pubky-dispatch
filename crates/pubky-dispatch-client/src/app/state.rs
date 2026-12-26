@@ -608,6 +608,14 @@ pub(crate) struct SourceReads {
 }
 
 impl SourceReads {
+    /// A read of the Homeserver at `at_ms` alone.
+    pub(crate) fn of_homeserver(at_ms: u64) -> Self {
+        Self {
+            homeserver_ms: Some(at_ms),
+            dispatch_ms: None,
+        }
+    }
+
     pub(crate) fn latest(self) -> Option<u64> {
         self.homeserver_ms.max(self.dispatch_ms)
     }
@@ -619,7 +627,8 @@ impl SourceReads {
     }
 }
 
-/// `ident/<identity>/floor`: the highest version and generation seen (Dispatch spec 4.3).
+/// `ident/<identity>/floor`: the highest version and generation seen of the own document
+/// (Dispatch spec 4.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Floor {
     pub(crate) version: u64,

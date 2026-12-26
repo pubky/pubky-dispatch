@@ -23,33 +23,7 @@ use pubky_dispatch_core::{
     sig::SignedDoc,
 };
 use serde_json::{Value, json};
-use sqlx::Connection;
-use support::*;
-
-fn alice_id() -> String {
-    alice(&vectors("keys.json"))["pubky_id"]
-        .as_str()
-        .expect("id")
-        .to_string()
-}
-
-fn at() -> String {
-    item_time(chain_item(&vectors("chain.json"), 9))
-}
-
-fn body(answer: &DispatchResponse) -> Value {
-    serde_json::from_slice(&answer.body)
-        .unwrap_or_else(|_| panic!("json: {}", String::from_utf8_lossy(&answer.body)))
-}
-
-fn code_of(answer: &DispatchResponse) -> (u16, Value) {
-    (answer.status, body(answer)["code"].clone())
-}
-
-fn doc(name: &str) -> SignedDoc {
-    serde_json::from_value(named(&vectors("documents.json")["documents"], name)["signed"].clone())
-        .expect("document")
-}
+use support::{revoke_time as at, *};
 
 fn receive_public(name: &str) -> [u8; 32] {
     let keys = vectors("keys.json");
@@ -61,15 +35,6 @@ fn receive_public(name: &str) -> [u8; 32] {
     .expect("b64")
     .try_into()
     .expect("32")
-}
-
-fn app_id_of(name: &str) -> [u8; 16] {
-    pubky_dispatch_core::enc::app_id_decode(
-        app(&vectors("keys.json"), name)["app_id"]
-            .as_str()
-            .expect("id"),
-    )
-    .expect("app id")
 }
 
 fn sealed_to(publics: &[[u8; 32]], byte: u8) -> Vec<u8> {
@@ -85,9 +50,7 @@ fn sealed_to(publics: &[[u8; 32]], byte: u8) -> Vec<u8> {
 }
 
 async fn sql_value(replay: &Replay, query: &str) -> i64 {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query_scalar(query)
         .bind(alice_id())
         .fetch_one(&mut conn)
@@ -126,60 +89,8 @@ async fn from_wallet(replay: &Replay, envelope: Vec<u8>, apps_version: i64) -> D
         .await
 }
 
-async fn wallet_op(replay: &Replay, op: OpKind, batch: u8) {
-    let keys = vectors("keys.json");
-    let wallet = app(&keys, "wallet");
-    let ops = sign_batch(
-        &AppKeys::from_secrets(
-            hex32(&wallet["signing_secret_hex"]),
-            hex32(&wallet["bundle_secret_hex"]),
-        ),
-        &hex32(&alice(&keys)["public_hex"]),
-        Some(app_id_of("wallet")),
-        1,
-        [batch; 16],
-        vec![(Vec::new(), op)],
-    )
-    .expect("batch");
-    let path = format!("/v1/{}/ops", alice_id());
-    let answer = replay
-        .service
-        .handle(app_request(
-            wallet,
-            "POST",
-            &path,
-            OpsRequest::new(&ops, None).to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-}
-
 async fn move_cursor(replay: &Replay, name: &str, seq: u64) {
-    let keys = vectors("keys.json");
-    let path = format!("/v1/{}/ops", alice_id());
-    let cursor = OpsRequest::new(&[], Some(Position { generation: 1, seq })).to_json();
-    let answer = replay
-        .service
-        .handle(app_request(
-            app(&keys, name),
-            "POST",
-            &path,
-            cursor,
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    move_cursor_at(replay, name, seq, &at()).await;
 }
 
 fn bob() -> Value {
@@ -197,12 +108,7 @@ async fn deliver_bob(replay: &Replay) {
     let body = serde_json::to_vec(&doc("bob identity.json")).expect("body");
     let request = other_request("shop", ORIGIN, "PUT", &path, body, None, ms(&at()));
     let answer = replay.service.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 async fn with_bob(replay: &Replay) {
@@ -219,84 +125,26 @@ async fn with_bob(replay: &Replay) {
     deliver_bob(replay).await;
 }
 
-/// The executor registers its app record and receive key, so it can be a target.
-async fn register_executor(replay: &Replay) {
-    let keys = vectors("keys.json");
-    let executor = app(&keys, "executor");
-    let ops = sign_batch(
-        &ed25519_dalek::SigningKey::from_bytes(&hex32(&executor["signing_secret_hex"])),
-        &hex32(&alice(&keys)["public_hex"]),
-        Some(app_id_of("executor")),
-        1,
-        [92; 16],
-        vec![
-            (
-                Vec::new(),
-                OpKind::AppPut {
-                    record: doc("executor app record"),
-                },
-            ),
-            (
-                Vec::new(),
-                OpKind::ReceiveKeyPut {
-                    record: doc("executor receive key record"),
-                },
-            ),
-        ],
-    )
-    .expect("batch");
-    let path = format!("/v1/{}/ops", alice_id());
-    let answer = replay
-        .service
-        .handle(app_request(
-            executor,
-            "POST",
-            &path,
-            OpsRequest::new(&ops, None).to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+/// Register both records needed to target this app.
+async fn register_target(replay: &Replay, name: &str, batch: u8) {
+    let ops = vec![
+        OpKind::AppPut {
+            record: doc(&format!("{name} app record")),
+        },
+        OpKind::ReceiveKeyPut {
+            record: doc(&format!("{name} receive key record")),
+        },
+    ];
+    let answer = app_batch(replay, name, batch, ops, ms(&at())).await;
+    assert_ok(&answer);
 }
 
-/// alice's signer delivers v4, v3 with `change`.
-async fn deliver_alice_v4(
-    replay: &Replay,
-    change: impl FnOnce(&mut pubky_dispatch_core::records::IdentityBody),
-) {
-    let v3 = doc("alice identity.json");
-    let mut body: pubky_dispatch_core::records::IdentityBody =
-        serde_json::from_slice(&v3.body_bytes().expect("body")).expect("body");
-    body.version = 4;
-    change(&mut body);
-    let key = pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(
-        &alice(&vectors("keys.json"))["secret_hex"],
-    ));
-    let v4 = pubky_dispatch_core::records::IdentityDoc::sign(&key, body)
-        .expect("sign")
-        .signed()
-        .clone();
-    let delivery = pubky_dispatch_core::http::IdentityDelivery {
-        identity: v4,
-        prev: Some(v3.doc_hash().expect("hash")),
-    }
-    .to_json();
-    let path = format!("/v1/{}/identity", alice_id());
-    let answer = replay
-        .service
-        .handle(signer_request("PUT", &path, delivery, ms(&at())))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+async fn register_executor(replay: &Replay) {
+    register_target(replay, "executor", 92).await;
+}
+
+async fn register_phone(replay: &Replay) {
+    register_target(replay, "phone", 93).await;
 }
 
 async fn entries(replay: &Replay) -> i64 {
@@ -340,7 +188,7 @@ fn status_of<'a>(status: &'a Value, name: &str) -> &'a Value {
 /// The executor dropped from `apps` into `removed` by alice's version 4, never revoked.
 async fn drop_executor(replay: &Replay) {
     let executor = app_id_of("executor");
-    deliver_alice_v4(replay, |body| {
+    deliver_next(replay, &doc("alice identity.json"), ms(&at()), |body| {
         body.apps.retain(|listed| listed.app_id != executor);
         body.removed.push(pubky_dispatch_core::records::RemovedApp {
             app_id: executor,
@@ -359,12 +207,7 @@ async fn test_inbox_entries_released_when_a_target_is_dropped_by_delivery() {
     let both = [receive_public("wallet"), receive_public("executor")];
     // Entry A, which the wallet reads past: the executor holds it, its only unread target.
     let answer = from_shop(&replay, sealed_to(&both, 1), Some(version), None).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let a = entry_seq(&replay).await;
     move_cursor(&replay, "wallet", a).await;
     assert_eq!(entries(&replay).await, 1);
@@ -373,12 +216,7 @@ async fn test_inbox_entries_released_when_a_target_is_dropped_by_delivery() {
     assert_eq!(status_of(&status, "executor")["sole_target_unread"], 0);
     // Entry B, which neither has read.
     let answer = from_shop(&replay, sealed_to(&both, 2), Some(version), None).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let b = entry_seq(&replay).await;
     // The signer drops the executor, with no revocation: it stops being current at once
     // (Dispatch wire 7.4.2), and A, which every current target has passed, goes at the
@@ -412,51 +250,13 @@ async fn test_inbox_revocation_releases_entries() {
         None,
     )
     .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let seq = entry_seq(&replay).await;
     move_cursor(&replay, "wallet", seq).await;
     assert_eq!(entries(&replay).await, 1, "the executor hasn't read it");
-    let executor = app(&vectors("keys.json"), "executor")["app_id"]
-        .as_str()
-        .expect("id")
-        .to_string();
-    let path = format!("/v1/{}/apps/{executor}/revoke", alice_id());
-    let answer = replay
-        .service
-        .handle(signer_request("POST", &path, Vec::new(), ms(&at())))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    revoke_at(&replay.service, "executor").await;
     assert_eq!(entries(&replay).await, 0);
     replay.db.drop_database().await.expect("drop");
-}
-
-/// The wallet's feed after `after`.
-async fn wallet_feed(replay: &Replay, after: u64) -> Value {
-    let request = app_request(
-        app(&vectors("keys.json"), "wallet"),
-        "GET",
-        &format!("/v1/{}/feed?after=1:{after}", alice_id()),
-        Vec::new(),
-        ms(&at()),
-    );
-    let answer = replay.service.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-    body(&answer)
 }
 
 #[tokio::test]
@@ -472,12 +272,7 @@ async fn test_inbox_an_entry_with_no_current_target_becomes_unreadable() {
         None,
     )
     .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let entry_id = body(&answer)["entry_id"].clone();
     let entry = entry_seq(&replay).await;
     // Its only target stops being current through a delivery: in that request, after its
@@ -496,7 +291,7 @@ async fn test_inbox_an_entry_with_no_current_target_becomes_unreadable() {
         1
     );
     // Shown to every current app: the wallet, which it never targeted.
-    let feed = wallet_feed(&replay, entry).await;
+    let feed = feed_of(&replay, "wallet", entry).await;
     let item = feed["items"]
         .as_array()
         .expect("items")
@@ -523,12 +318,7 @@ async fn test_inbox_retry_comes_before_the_query() {
     let version = apps_version(&replay).await;
     let envelope = sealed_to(&[receive_public("wallet")], 9);
     let first = from_shop(&replay, envelope.clone(), Some(version), None).await;
-    assert_eq!(
-        first.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&first.body)
-    );
+    assert_ok(&first);
     // The same envelope without apps_version: the stored answer, not 400.
     let retry = from_shop(&replay, envelope, None, None).await;
     assert_eq!(retry.status, 200);
@@ -568,15 +358,10 @@ async fn test_inbox_dedupe_is_per_sender_identity() {
     let version = apps_version(&replay).await;
     let envelope = sealed_to(&[receive_public("wallet")], 4);
     let own = from_wallet(&replay, envelope.clone(), version).await;
-    assert_eq!(own.status, 200, "{}", String::from_utf8_lossy(&own.body));
+    assert_ok(&own);
     // The same bytes from bob: a new entry, with bob's own answer.
     let other = from_shop(&replay, envelope, Some(version), None).await;
-    assert_eq!(
-        other.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&other.body)
-    );
+    assert_ok(&other);
     assert_eq!(body(&other)["known_version"], 1);
     assert_ne!(body(&other)["entry_id"], body(&own)["entry_id"]);
     assert_eq!(entries(&replay).await, 2);
@@ -629,9 +414,7 @@ async fn test_inbox_no_flag_or_rate_before_admission() {
 
 /// A flag row for `pubky`, with `hits` and `last_hit_ms`.
 async fn insert_flag(replay: &Replay, pubky: [u8; 32], hits: i64, last_hit_ms: i64) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query(
         "INSERT INTO sender_flags (account_id, pubky, hits, last_hit_ms) VALUES ($1, $2, $3, $4)",
     )
@@ -645,9 +428,7 @@ async fn insert_flag(replay: &Replay, pubky: [u8; 32], hits: i64, last_hit_ms: i
 }
 
 async fn flag_hits(replay: &Replay, pubky: [u8; 32]) -> i64 {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query_scalar(
         "SELECT coalesce(max(hits), 0)::BIGINT FROM sender_flags \
          WHERE account_id = $1 AND pubky = $2",
@@ -690,9 +471,7 @@ async fn test_inbox_flags_keep_the_most_frequent() {
     assert_eq!(flag_hits(&replay, [2; 32]).await, 0);
     // Two senders more frequent than bob: his next hit is his second, and he drops
     // himself, the least frequent.
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
+    let mut conn = replay.fresh_connection().await;
     sqlx::query("DELETE FROM sender_flags WHERE account_id = $1")
         .bind(alice_id())
         .execute(&mut conn)
@@ -718,51 +497,6 @@ async fn test_inbox_flags_keep_the_most_frequent() {
         2
     );
     replay.db.drop_database().await.expect("drop");
-}
-
-/// The phone registers its app record and receive key, so it can be a target.
-async fn register_phone(replay: &Replay, at_ms: u64) {
-    let keys = vectors("keys.json");
-    let phone = app(&keys, "phone");
-    let ops = sign_batch(
-        &ed25519_dalek::SigningKey::from_bytes(&hex32(&phone["signing_secret_hex"])),
-        &hex32(&alice(&keys)["public_hex"]),
-        Some(app_id_of("phone")),
-        1,
-        [93; 16],
-        vec![
-            (
-                Vec::new(),
-                OpKind::AppPut {
-                    record: doc("phone app record"),
-                },
-            ),
-            (
-                Vec::new(),
-                OpKind::ReceiveKeyPut {
-                    record: doc("phone receive key record"),
-                },
-            ),
-        ],
-    )
-    .expect("batch");
-    let path = format!("/v1/{}/ops", alice_id());
-    let answer = replay
-        .service
-        .handle(app_request(
-            phone,
-            "POST",
-            &path,
-            OpsRequest::new(&ops, None).to_json(),
-            at_ms,
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
 }
 
 /// The signer renews the wallet's certificate, as a lapsed one is renewed (Dispatch spec 3.2):
@@ -834,12 +568,7 @@ async fn renew_wallet(replay: &Replay, at: &str) {
             ms(at),
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let wallet_id = app_id_of("wallet");
     let new_hash = renewed.hash();
     let old_hash = old.hash();
@@ -878,12 +607,7 @@ async fn renew_wallet(replay: &Replay, at: &str) {
             ms(at),
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 #[tokio::test]
@@ -896,7 +620,7 @@ async fn test_inbox_entry_waits_for_a_target_whose_certificate_lapsed() {
     replay_batch(&replay, &chain, &[6]).await;
     replay_batch(&replay, &chain, &[7, 8]).await;
     set_time(&replay.clock, &at());
-    register_phone(&replay, ms(&at())).await;
+    register_phone(&replay).await;
     wallet_op(
         &replay,
         OpKind::AllowPut {
@@ -915,12 +639,7 @@ async fn test_inbox_entry_waits_for_a_target_whose_certificate_lapsed() {
         None,
     )
     .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let seq = entry_seq(&replay).await;
     // The wallet's certificate lapses (2026-12-01); the phone's runs to 2027-01-01.
     let later = "2026-12-01T00:00:10.000Z";
@@ -945,29 +664,12 @@ async fn test_inbox_entry_waits_for_a_target_whose_certificate_lapsed() {
     );
     assert_eq!(status_of(&status, "wallet")["unread_entries"], 1);
     // The phone reads past the entry: it stays, waiting for the wallet.
-    let keys = vectors("keys.json");
-    let path = format!("/v1/{}/ops", alice_id());
-    let cursor = OpsRequest::new(&[], Some(Position { generation: 1, seq })).to_json();
-    let answer = replay
-        .service
-        .handle(app_request(
-            app(&keys, "phone"),
-            "POST",
-            &path,
-            cursor,
-            ms(later),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    move_cursor_at(&replay, "phone", seq, later).await;
     assert_eq!(entries(&replay).await, 1);
     // Still current, the wallet is a target: the phone's append wrapped to it is taken and
     // held for it too, and one that leaves it out, sealed before it was reachable, is stale
     // with the wallet among added_apps. Its expiry is the sender's own check.
+    let keys = vectors("keys.json");
     let from_phone = |envelope: Vec<u8>, apps_version: i64| {
         app_request(
             app(&keys, "phone"),
@@ -993,12 +695,7 @@ async fn test_inbox_entry_waits_for_a_target_whose_certificate_lapsed() {
             version,
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let second = entry_seq(&replay).await;
     move_cursor_at(&replay, "phone", second, later).await;
     assert_eq!(entries(&replay).await, 2);
@@ -1037,134 +734,7 @@ async fn move_cursor_at(replay: &Replay, name: &str, seq: u64, at: &str) {
         .service
         .handle(app_request(app(&keys, name), "POST", &path, cursor, ms(at)))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-}
-
-/// A renewal of the wallet's certificate by alice, issued at `issued_ms`.
-fn wallet_renewal(issued_ms: u64) -> pubky_dispatch_core::records::AppCert {
-    let keys = vectors("keys.json");
-    let wallet = app(&keys, "wallet");
-    let app_keys = AppKeys::from_secrets(
-        hex32(&wallet["signing_secret_hex"]),
-        hex32(&wallet["bundle_secret_hex"]),
-    );
-    let identity =
-        pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(&alice(&keys)["secret_hex"]));
-    let old = pubky_dispatch_core::records::AppCert::verify(
-        &doc("wallet certificate"),
-        &identity.public(),
-    )
-    .expect("old");
-    pubky_dispatch_core::records::AppCert::issue(
-        &identity,
-        pubky_dispatch_core::records::AppCertBody::new(
-            identity.public(),
-            app_keys.signing_public(),
-            app_keys.bundle_public(),
-            old.scopes().to_vec(),
-            old.permissions(),
-            issued_ms,
-            issued_ms + 180 * 86_400_000,
-        ),
-    )
-    .expect("cert")
-}
-
-/// The signer stores `cert` as its app's renewed certificate, with a key bundle part made
-/// for it (`cert.put`, Dispatch wire 7.4.12).
-async fn store_renewal(replay: &Replay, cert: &pubky_dispatch_core::records::AppCert, batch: u8) {
-    let identity = pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(
-        &alice(&vectors("keys.json"))["secret_hex"],
-    ));
-    let part = pubky_dispatch_core::records::seal_bundle_parts(&identity, cert, 1, 1, &|_| true)
-        .expect("bundle")
-        .remove(0);
-    let ops = sign_batch(
-        &identity,
-        &identity.public(),
-        None,
-        1,
-        [batch; 16],
-        vec![
-            (
-                Vec::new(),
-                OpKind::CertPut {
-                    target_app_id: cert.app_id(),
-                    cert: cert.signed().clone(),
-                },
-            ),
-            (
-                Vec::new(),
-                OpKind::KeyBundlePut(pubky_dispatch_core::ops::KeyBundlePut {
-                    target_app_id: cert.app_id(),
-                    bundle: part.bundle,
-                    first_epoch: part.first_epoch,
-                    last_epoch: part.last_epoch,
-                }),
-            ),
-        ],
-    )
-    .expect("batch");
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "POST",
-            &format!("/v1/{}/ops", alice_id()),
-            OpsRequest::new(&ops, None).to_json(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-}
-
-/// alice's signer delivers the version after `prev`, with `change`.
-async fn deliver_after(
-    replay: &Replay,
-    prev: &SignedDoc,
-    change: impl FnOnce(&mut pubky_dispatch_core::records::IdentityBody),
-) -> SignedDoc {
-    let mut body: pubky_dispatch_core::records::IdentityBody =
-        serde_json::from_slice(&prev.body_bytes().expect("body")).expect("body");
-    body.version += 1;
-    change(&mut body);
-    let key = pubky_dispatch_core::keys::IdentityKey::from_secret(hex32(
-        &alice(&vectors("keys.json"))["secret_hex"],
-    ));
-    let next = pubky_dispatch_core::records::IdentityDoc::sign(&key, body)
-        .expect("sign")
-        .signed()
-        .clone();
-    let delivery = pubky_dispatch_core::http::IdentityDelivery {
-        identity: next.clone(),
-        prev: Some(prev.doc_hash().expect("hash")),
-    }
-    .to_json();
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "PUT",
-            &format!("/v1/{}/identity", alice_id()),
-            delivery,
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-    next
+    assert_ok(&answer);
 }
 
 #[tokio::test]
@@ -1177,7 +747,7 @@ async fn test_inbox_an_entry_waits_while_a_cert_put_leaves_its_target_not_curren
     replay_batch(&replay, &chain, &[6]).await;
     replay_batch(&replay, &chain, &[7, 8]).await;
     set_time(&replay.clock, &at());
-    register_phone(&replay, ms(&at())).await;
+    register_phone(&replay).await;
     wallet_op(
         &replay,
         OpKind::AllowPut {
@@ -1196,13 +766,13 @@ async fn test_inbox_an_entry_waits_while_a_cert_put_leaves_its_target_not_curren
         &identity.public(),
     )
     .expect("old");
-    let b = wallet_renewal(old.issued_at() + 60_000);
-    let c = wallet_renewal(old.issued_at() + 120_000);
+    let b = renewal_of("wallet", old.issued_at() + 60_000);
+    let c = renewal_of("wallet", old.issued_at() + 120_000);
     let wallet = app_id_of("wallet");
     // The signer stores renewal B, then lists it and closes the certificate the wallet's
     // record carries: the wallet is current through B alone.
-    store_renewal(&replay, &b, 95).await;
-    let listed_b = deliver_after(&replay, &doc("alice identity.json"), |body| {
+    cert_put(&replay, &b, 95, &at()).await;
+    let listed_b = deliver_next(&replay, &doc("alice identity.json"), ms(&at()), |body| {
         if let Some(listed) = body.apps.iter_mut().find(|listed| listed.app_id == wallet) {
             listed.cert = b.hash();
         }
@@ -1226,17 +796,12 @@ async fn test_inbox_an_entry_waits_while_a_cert_put_leaves_its_target_not_curren
         None,
     )
     .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let seq = entry_seq(&replay).await;
     // The signer stores renewal C, which no document lists: the wallet stops being current
     // with no departure, and the entry, wrapped to it alone, waits as an entry (Dispatch wire
     // 7.4.4 "Unreadable items").
-    store_renewal(&replay, &c, 96).await;
+    cert_put(&replay, &c, 96, &at()).await;
     assert_eq!(
         status_of(&apps_status(&replay).await, "wallet")["current"],
         json!(false)
@@ -1259,7 +824,7 @@ async fn test_inbox_an_entry_waits_while_a_cert_put_leaves_its_target_not_curren
     );
     // A version listing C makes the wallet current again: it reads the entry, and its
     // cursor past it lets it go.
-    deliver_after(&replay, &listed_b, |body| {
+    deliver_next(&replay, &listed_b, ms(&at()), |body| {
         if let Some(listed) = body.apps.iter_mut().find(|listed| listed.app_id == wallet) {
             listed.cert = c.hash();
         }
@@ -1275,7 +840,7 @@ async fn test_inbox_an_entry_waits_while_a_cert_put_leaves_its_target_not_curren
         status_of(&apps_status(&replay).await, "wallet")["current"],
         json!(true)
     );
-    let feed = wallet_feed(&replay, seq - 1).await;
+    let feed = feed_of(&replay, "wallet", seq - 1).await;
     assert!(
         feed["items"]
             .as_array()
@@ -1319,12 +884,7 @@ async fn append_to(replay: &Replay, names: &[&str], byte: u8) {
     let publics: Vec<[u8; 32]> = names.iter().map(|name| receive_public(name)).collect();
     let version = apps_version(replay).await;
     let answer = from_shop(replay, sealed_to(&publics, byte), Some(version), None).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 async fn lagging(replay: &Replay, name: &str) -> bool {
@@ -1351,12 +911,7 @@ async fn feed_of(replay: &Replay, name: &str, after: u64) -> Value {
         ms(&at()),
     );
     let answer = replay.service.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     body(&answer)
 }
 
@@ -1391,20 +946,10 @@ async fn test_inbox_a_page_with_no_items_doesnt_end_a_lagging_mark() {
         )
     };
     let answer = replay.service.handle(read("limit=0")).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert!(lagging(&replay, "executor").await, "still marked");
     let answer = replay.service.handle(read("limit=1")).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert!(!lagging(&replay, "executor").await, "a page ends the mark");
     replay.db.drop_database().await.expect("drop");
 }
@@ -1591,25 +1136,7 @@ async fn test_inbox_a_revocation_turns_entries_unread_by_others_unreadable() {
         pubky_dispatch_core::enc::b64(&code_hash)
     );
     let entry = entry_seq(&replay).await;
-    let executor = app(&vectors("keys.json"), "executor")["app_id"]
-        .as_str()
-        .expect("id")
-        .to_string();
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "POST",
-            &format!("/v1/{}/apps/{executor}/revoke", alice_id()),
-            Vec::new(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    revoke_at(&replay.service, "executor").await;
     // After the revocation's chain item, in its request.
     let revoke = chain_seq(&replay).await;
     let unreadable = entry_seq(&replay).await;
@@ -1644,12 +1171,7 @@ async fn test_inbox_a_leave_turns_entries_unread_by_others_unreadable() {
         .service
         .handle(app_request(executor, "POST", &path, Vec::new(), ms(&at())))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let leave = chain_seq(&replay).await;
     let unreadable = entry_seq(&replay).await;
     assert!(
@@ -1675,52 +1197,12 @@ async fn test_inbox_unreadable_items_count_for_no_senders_share() {
     with_bob(&replay).await;
     register_executor(&replay).await;
     append_to(&replay, &["executor"], 1).await;
-    let executor = app(&vectors("keys.json"), "executor")["app_id"]
-        .as_str()
-        .expect("id")
-        .to_string();
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "POST",
-            &format!("/v1/{}/apps/{executor}/revoke", alice_id()),
-            Vec::new(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    revoke_at(&replay.service, "executor").await;
     assert_eq!(count(&replay, "unreadable").await, 1);
     // bob's unreadable item counts against the inbox quota but not his share: his next
     // entry still fits it.
     append_to(&replay, &["wallet"], 2).await;
     replay.db.drop_database().await.expect("drop");
-}
-
-async fn revoke(replay: &Replay, name: &str) {
-    let id = app(&vectors("keys.json"), name)["app_id"]
-        .as_str()
-        .expect("id")
-        .to_string();
-    let answer = replay
-        .service
-        .handle(signer_request(
-            "POST",
-            &format!("/v1/{}/apps/{id}/revoke", alice_id()),
-            Vec::new(),
-            ms(&at()),
-        ))
-        .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
 }
 
 /// bob's shop appends an envelope wrapped to `names`; the answer as it is.
@@ -1751,7 +1233,7 @@ async fn test_inbox_a_lone_current_app_is_never_lagging() {
     )
     .await;
     // The wallet is revoked: the executor is the only current app.
-    revoke(&replay, "wallet").await;
+    revoke_at(&replay.service, "wallet").await;
     let missed_after = sql_value(
         &replay,
         "SELECT coalesce(sum(missed_entries), 0)::BIGINT FROM inbox_entries \
@@ -1827,7 +1309,7 @@ async fn test_inbox_a_delivery_that_changes_no_current_app_sets_no_mark() {
     move_cursor(&replay, "wallet", newest).await;
     assert_eq!(count(&replay, "entry").await, 3);
     // The signer delivers version 4, its apps unchanged.
-    deliver_alice_v4(&replay, |_| {}).await;
+    deliver_next(&replay, &doc("alice identity.json"), ms(&at()), |_| {}).await;
     assert_eq!(
         (
             lagging(&replay, "executor").await,
@@ -1936,7 +1418,7 @@ async fn test_inbox_a_departed_apps_mark_ends() {
         append_to(&replay, &["executor"], byte).await;
     }
     assert!(lagging(&replay, "executor").await);
-    revoke(&replay, "executor").await;
+    revoke_at(&replay.service, "executor").await;
     let status = apps_status(&replay).await;
     let executor = status_of(&status, "executor");
     assert_eq!(executor["current"], false);
@@ -1956,7 +1438,7 @@ async fn test_inbox_a_departed_apps_missed_item_goes() {
         append_to(&replay, &["executor"], byte).await;
     }
     assert_eq!(count(&replay, "missed").await, 1);
-    revoke(&replay, "executor").await;
+    revoke_at(&replay.service, "executor").await;
     assert_eq!(count(&replay, "missed").await, 0);
     replay.db.drop_database().await.expect("drop");
 }
@@ -2050,12 +1532,7 @@ async fn test_inbox_a_merged_miss_spans_both_times() {
         later,
     );
     let answer = replay.service.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     let row = |column: &str| {
         format!("SELECT {column} FROM inbox_entries WHERE account_id = $1 AND kind = 'missed'")
     };
@@ -2091,12 +1568,7 @@ async fn append_at(
         ms(&at()),
     );
     let answer = service.handle(request).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 /// The signer revokes `name` at `service`.
@@ -2113,12 +1585,7 @@ async fn revoke_at(service: &pubky_dispatch::service::Service, name: &str) {
             ms(&at()),
         ))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
 }
 
 /// alice's account with the wallet, the phone and the executor current, at
@@ -2135,7 +1602,7 @@ async fn three_current_apps() -> Option<Replay> {
     replay_batch(&replay, &chain, &[6]).await;
     replay_batch(&replay, &chain, &[7, 8]).await;
     set_time(&replay.clock, &at());
-    register_phone(&replay, ms(&at())).await;
+    register_phone(&replay).await;
     register_executor(&replay).await;
     wallet_op(
         &replay,
@@ -2226,12 +1693,7 @@ async fn test_inbox_a_refused_append_keeps_nothing_of_its_judgement() {
     // unmarked; the wallet is within its own, reading.
     for byte in 3..=4 {
         let answer = own_append_at(&replay, &quiet, "wallet", &["executor"], byte).await;
-        assert_eq!(
-            answer.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&answer.body)
-        );
+        assert_ok(&answer);
     }
     assert!(!lagging(&replay, "executor").await);
     assert_eq!(count(&replay, "entry").await, 4);
@@ -2256,12 +1718,7 @@ async fn test_inbox_a_refused_append_keeps_nothing_of_its_judgement() {
     // executor's missed item. The judgement after the add finds the wallet past its share
     // with the executor marked, so no app reads and the mark ends in the same request.
     let answer = own_append_at(&replay, &replay.service, "executor", &["wallet"], 6).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     assert_eq!(count(&replay, "missed").await, 1);
     assert_eq!(count(&replay, "entry").await, 3);
     assert!(!lagging(&replay, "executor").await);
@@ -2295,12 +1752,7 @@ async fn deliver_alice_at(
     let answer = service
         .handle(signer_request("PUT", &path, delivery, ms(&at())))
         .await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
+    assert_ok(&answer);
     next
 }
 

@@ -409,15 +409,7 @@ async fn test_hold_message_restore_rejects_conflicting_outbox_identities() {
         for conflict in ["overlap", "carried_twice", "omitted_twice"] {
             let p = Pair::new();
             let protocol = ApiProtocol::new(Mode::Plain);
-            let store = Arc::new(MemoryStore::new());
-            let mut wallet = p
-                .join_on(
-                    &p.alice,
-                    "wallet",
-                    protocol.clone(),
-                    Arc::clone(&store) as Arc<dyn StateStore>,
-                )
-                .await;
+            let (store, mut wallet) = p.wallet_with_store(&protocol).await;
             let signed = wallet.sign_message(Pair::note(&p.bob, "held")).unwrap();
             wallet.queue_signed(signed.clone()).await.unwrap();
             let backup = wallet.backup().await.unwrap();
@@ -621,15 +613,7 @@ pub(super) async fn orphaned_kind() {
 async fn test_hold_message_load_rejects_routing_metadata_mismatch() {
     let p = Pair::new();
     let protocol = ApiProtocol::new(Mode::Plain);
-    let store = Arc::new(MemoryStore::new());
-    let mut wallet = p
-        .join_on(
-            &p.alice,
-            "wallet",
-            protocol.clone(),
-            Arc::clone(&store) as Arc<dyn StateStore>,
-        )
-        .await;
+    let (store, mut wallet) = p.wallet_with_store(&protocol).await;
     let signed = wallet.sign_message(Pair::note(&p.bob, "held")).unwrap();
     wallet.queue_signed(signed.clone()).await.unwrap();
     let app_id = wallet.app_id();
@@ -860,15 +844,7 @@ async fn test_hold_message_rejects_a_substituted_cached_envelope() {
     Box::pin(async {
         let p = Pair::new();
         let protocol = ApiProtocol::new(Mode::Plain);
-        let store = Arc::new(MemoryStore::new());
-        let mut wallet = p
-            .join_on(
-                &p.alice,
-                "wallet",
-                protocol.clone(),
-                Arc::clone(&store) as Arc<dyn StateStore>,
-            )
-            .await;
+        let (store, mut wallet) = p.wallet_with_store(&protocol).await;
         let mut shop = p.join(&p.bob, "shop", &protocol).await;
         shop.invite(&p.alice.identity().public()).await.unwrap();
         let held = wallet.sign_message(Pair::note(&p.bob, "held")).unwrap();
@@ -1283,15 +1259,7 @@ async fn test_hold_message_cached_restore_preserves_exact_retry_bytes() {
         for in_place in [false, true] {
             let p = Pair::new();
             let protocol = ApiProtocol::new(Mode::Plain);
-            let store = Arc::new(MemoryStore::new());
-            let mut wallet = p
-                .join_on(
-                    &p.alice,
-                    "wallet",
-                    protocol.clone(),
-                    Arc::clone(&store) as Arc<dyn StateStore>,
-                )
-                .await;
+            let (store, mut wallet) = p.wallet_with_store(&protocol).await;
             let mut shop = p.join(&p.bob, "shop", &protocol).await;
             shop.invite(&p.alice.identity().public()).await.unwrap();
             let signed = wallet
@@ -1365,15 +1333,7 @@ async fn test_hold_message_cached_identity_is_checked_at_live_and_load_boundarie
         for path in ["load", "reload", "flush", "resend", "backup", "hold"] {
             let p = Pair::new();
             let protocol = ApiProtocol::new(Mode::Plain);
-            let store = Arc::new(MemoryStore::new());
-            let mut wallet = p
-                .join_on(
-                    &p.alice,
-                    "wallet",
-                    protocol.clone(),
-                    Arc::clone(&store) as Arc<dyn StateStore>,
-                )
-                .await;
+            let (store, mut wallet) = p.wallet_with_store(&protocol).await;
             let mut shop = p.join(&p.bob, "shop", &protocol).await;
             shop.invite(&p.alice.identity().public()).await.unwrap();
             let held = wallet.sign_message(Pair::note(&p.bob, "held")).unwrap();

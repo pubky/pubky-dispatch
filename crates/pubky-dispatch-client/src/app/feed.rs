@@ -692,6 +692,7 @@ impl App {
         if let Some(waiting) = waiting {
             self.events.push(waiting);
         }
+        self.note_waited().await?;
         // The record's delivery goes before the feed. A record the Dispatch accepts here is
         // published here too: accepting the `app.put` shows the app current, as the feed
         // would (Dispatch spec 4.2, `own_record.rs`). That is the read's one publication: a
@@ -4758,9 +4759,7 @@ impl App {
             return Err(self.raise(alarm).await);
         }
         let reader = self.reader();
-        let taken =
-            identity::take_copy(&reader, &mut read.tx, &doc, Some(&held), Default::default())
-                .await?;
+        let taken = identity::take_copy(&reader, &mut read.tx, &doc, Some(&held)).await?;
         let doc = match taken {
             Err(equivocation) => {
                 return Err(self
@@ -4933,6 +4932,10 @@ impl App {
                 tx.put(key::CURSOR, &self.state.cursor)?;
                 self.commit(tx).await?;
             }
+            return Ok(());
+        }
+        // It stays deferred: the next read fetches the key bundle parts, then sends it.
+        if self.key_parts_owed() {
             return Ok(());
         }
         let batch = Batch::cursor_only(Position {
