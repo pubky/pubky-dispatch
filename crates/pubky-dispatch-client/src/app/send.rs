@@ -3952,9 +3952,9 @@ impl App {
             return Ok(None);
         }
         // Nothing is sent to an identity seen equivocating, so nothing is granted for it
-        // either (Dispatch spec 4.3).
-        if let Err(error) = self.refuse_equivocated(&item.to).await {
-            return queued_or(error).map(Some);
+        // either (Dispatch spec 4.3). The try only looks for a newer document of theirs.
+        if self.has_equivocated(&item.to).await? {
+            return Ok(None);
         }
         if let Some(stopped) = self.judge_deadline(item, by_deadline).await? {
             return Ok(Some(stopped));

@@ -310,8 +310,8 @@ async fn test_peer_lookups_newer_document_has_its_own_dispatch_ask() {
     assert_eq!(late.dispatch_copy, DispatchCopy::Read);
 }
 
-/// A Homeserver's answer taken after a newer copy came replaces nothing, and one taken after
-/// the identity was seen equivocating counts for nothing.
+/// A Homeserver's answer taken after a newer copy came replaces nothing, and one with no newer
+/// document, taken after the identity was seen equivocating, counts for nothing.
 #[tokio::test]
 async fn test_peer_lookups_late_homeserver_answer_takes_nothing_back() {
     let (l, mut app) = Lookups::new().await;
@@ -337,6 +337,39 @@ async fn test_peer_lookups_late_homeserver_answer_takes_nothing_back() {
     assert!(app.identity_of(&l.bob, true).await.is_err());
     assert!(app.continue_identity_lookup(same).await.is_err());
     assert!(app.begin_identity_lookup(&l.bob, false).await.is_err());
+}
+
+/// A newer document ends an equivocation wherever the app gets it (Dispatch spec 11): from the
+/// Homeserver, and from the Dispatch's copy or the directory that was asked for before.
+#[tokio::test]
+async fn test_peer_lookups_newer_document_ends_an_equivocation() {
+    for source in ["homeserver", "dispatch", "directory"] {
+        let (l, mut app) = Lookups::new().await;
+        let half = homeserver_half(&mut app, &l.bob, false).await;
+        let directory = app.ask_peer_directory(&l.bob).await.unwrap();
+        l.equivocate(&mut app).await;
+        app.identity_of(&l.bob, false).await.unwrap_err();
+        let next = l.publish_next();
+        let bob = &l.pair().bob;
+        bob.dispatch().deliver_identity(&next).unwrap();
+        match source {
+            "homeserver" => {}
+            "dispatch" => {
+                let found = take_answer(&mut app, ask(&half).await).await;
+                assert_eq!(found.doc.version(), next.version());
+            }
+            _ => {
+                let answer = directory.ask().await;
+                app.take_peer_directory(answer).await.unwrap();
+            }
+        }
+        let ended = !app.has_equivocated(&l.bob).await.unwrap();
+        assert_eq!(ended, source != "homeserver", "{source}");
+        let found = app.identity_of(&l.bob, true).await.unwrap();
+        assert_eq!(found.doc.version(), next.version(), "{source}");
+        assert_eq!(found.dispatch_copy, DispatchCopy::Read, "{source}");
+        assert!(app.ask_peer_directory(&l.bob).await.is_ok(), "{source}");
+    }
 }
 
 /// An answer the app got before it was closed, or restored from an older store, has a number

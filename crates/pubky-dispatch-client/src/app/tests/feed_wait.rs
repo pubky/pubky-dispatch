@@ -2694,7 +2694,7 @@ async fn test_flush_outbox_refused_recipient_copies_hold_up_no_other() {
             |e| matches!(e, AppEvent::PeerEquivocation { identity, .. } if *identity == carol)
         )
     );
-    // One known to equivocate isn't read again.
+    // One known to equivocate isn't read again right after.
     let reads = s.reads_of(&carol);
     app.flush_outbox().await.unwrap();
     assert_eq!(s.reads_of(&carol), reads);

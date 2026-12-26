@@ -2,14 +2,14 @@
 //! senders'.
 //!
 //! For every identity the app keeps the newest copy it took, from any source (the
-//! approval, its Dispatch's feed and directory, the Homeserver), the version and generation
-//! floor, and the hash of every body it saw by version:
+//! approval, its Dispatch's feed and directory, the Homeserver), and for its own the version
+//! and generation floor and the hash of every body it saw by version:
 //!
-//! - a copy below the floor is ignored: readers use the higher version;
-//! - another body at a version seen is equivocation. For the own identity it is an alarm
-//!   that stops the app; for a sender it is an alert, and the app takes nothing more from
-//!   that identity;
-//! - an own copy that lists again an App ID an earlier version removed is an alarm too.
+//! - an older copy is ignored: readers use the higher version;
+//! - another body at a version seen of the own document is an alarm that stops the app;
+//! - an own copy that lists again an App ID an earlier version removed is an alarm too;
+//! - another body at the version held of a sender's is an alert, and the app takes nothing more
+//!   from that identity until it takes a later version of its document.
 //!
 //! [`App::refresh_identity`] reads the own copy from the Homeserver and says whether the read
 //! confirmed the copy held, which an attempt needs within the last 60 seconds (Dispatch spec
@@ -290,9 +290,8 @@ pub(crate) struct Equivocation {
     pub(crate) version: u64,
 }
 
-/// Take a verified copy of `doc`'s identity against what the store holds for it, and add
-/// the records it changes to `tx`. `held` is the newest copy held, if any; a newer copy is
-/// kept with its source observations, if any.
+/// Take a verified copy of the own `identity.json` against what the store holds of it, and add
+/// the records it changes to `tx`. `held` is the newest copy held, if any.
 ///
 /// # Errors
 ///
@@ -303,7 +302,6 @@ pub(crate) async fn take_copy(
     tx: &mut Tx,
     doc: &IdentityDoc,
     held: Option<&IdentityDoc>,
-    reads: SourceReads,
 ) -> Result<Result<Taken, Equivocation>, AppError> {
     let identity = doc.identity();
     let version = doc.version();
@@ -348,53 +346,75 @@ pub(crate) async fn take_copy(
         &key::ident_doc(&identity),
         &CachedDoc {
             doc: doc.signed().clone(),
-            reads,
+            reads: SourceReads::default(),
         },
     )?;
     Ok(Ok(Taken::Newer))
 }
 
-/// Keep source times with the version that supplied them (Dispatch spec 4.3). Directory
-/// answers carry empty observations. An older version only caps the held times if the
-/// device clock moved back.
-pub(crate) async fn take_peer_read(
-    reader: &Reader,
+/// Take a verified copy of another identity's document against the newest one held, and return
+/// the newest then, with when it was read. Source times stay with the version that supplied them
+/// (Dispatch spec 4.3), whichever of its bodies is held. Directory answers carry empty
+/// observations. An older version only caps the held times if the device clock moved back,
+/// whatever its body.
+///
+/// Also returned is whether the identity is seen equivocating (Dispatch spec 11): by another body
+/// at the version held, and from then on (`equivocated`) until a newer copy, which ends it. The
+/// copy held then only says when to look again, so the other body counts as a read of it.
+pub(crate) fn take_peer_read(
     tx: &mut Tx,
     doc: IdentityDoc,
     held: Option<(IdentityDoc, SourceReads)>,
+    equivocated: bool,
     observed: SourceReads,
     now: u64,
-) -> Result<Result<(IdentityDoc, SourceReads), Equivocation>, AppError> {
-    let held_doc = held.as_ref().map(|(held, _)| held);
-    let taken = match take_copy(reader, tx, &doc, held_doc, observed).await? {
-        Ok(taken) => taken,
-        Err(equivocation) => return Ok(Err(equivocation)),
+) -> Result<(IdentityDoc, SourceReads, bool), AppError> {
+    let order = held
+        .as_ref()
+        .map_or(VersionOrder::Newer, |(held, _)| held.compare(&doc));
+    // Of two bodies at one version the higher generation is held, whichever came first: no later
+    // document of a lower one counts (Dispatch spec 4.3).
+    let is_higher = |(held, _): &(IdentityDoc, _)| doc.generation() > held.generation();
+    let replaces = match order {
+        VersionOrder::Newer => true,
+        VersionOrder::Equivocation => held.as_ref().is_some_and(is_higher),
+        _ => false,
     };
-    let (Some((held, previous)), Taken::Same | Taken::Older) = (held, &taken) else {
-        return Ok(Ok((doc, observed)));
+    let (newest, previous) = match held {
+        Some((held, previous)) if !replaces => (held, previous),
+        Some((_, previous)) if order == VersionOrder::Equivocation => (doc, previous),
+        _ => (doc, SourceReads::default()),
     };
-    let update = |prior: Option<u64>, read: Option<u64>| {
-        let latest = if taken == Taken::Same {
-            prior.max(read)
-        } else {
-            prior
-        };
-        latest.map(|at| at.min(now))
+    let latest = |prior: Option<u64>, read: Option<u64>| {
+        let read = read.filter(|_| order != VersionOrder::Older);
+        prior.max(read).map(|at| at.min(now))
     };
     let reads = SourceReads {
-        homeserver_ms: update(previous.homeserver_ms, observed.homeserver_ms),
-        dispatch_ms: update(previous.dispatch_ms, observed.dispatch_ms),
+        homeserver_ms: latest(previous.homeserver_ms, observed.homeserver_ms),
+        dispatch_ms: latest(previous.dispatch_ms, observed.dispatch_ms),
     };
-    if previous != reads {
+    if replaces || previous != reads {
         tx.put(
-            &key::ident_doc(&held.identity()),
+            &key::ident_doc(&newest.identity()),
             &CachedDoc {
-                doc: held.signed().clone(),
+                doc: newest.signed().clone(),
                 reads,
             },
         )?;
     }
-    Ok(Ok((held, reads)))
+    let mark = key::ident_equivocated(&newest.identity());
+    let equivocates = match order {
+        VersionOrder::Equivocation => {
+            tx.put(&mark, &newest.version())?;
+            true
+        }
+        VersionOrder::Newer if equivocated => {
+            tx.delete(&mark)?;
+            false
+        }
+        _ => equivocated,
+    };
+    Ok((newest, reads, equivocates))
 }
 
 /// The newest copy held for `identity`, verified, with when it was read.
@@ -475,9 +495,7 @@ mod tests {
             .unwrap()
             .map(|(d, _)| d);
         let mut tx = Tx::new("client/a");
-        let taken = take_copy(reader, &mut tx, d, held.as_ref(), SourceReads::default())
-            .await
-            .unwrap();
+        let taken = take_copy(reader, &mut tx, d, held.as_ref()).await.unwrap();
         tx.commit(store).await.unwrap();
         taken
     }
@@ -519,6 +537,80 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    /// Another body at the version held of another identity's document is equivocation, and
+    /// only a higher version at no lower generation ends it (Dispatch spec 11). Another body at
+    /// an earlier version is an older copy, whichever came first.
+    #[tokio::test]
+    async fn test_take_peer_read_goes_by_the_version_held() {
+        let (reader, store) = reader();
+        let of = |version, generation, max_age| {
+            doc(version, move |b| {
+                (b.generation, b.record_max_age) = (generation, max_age);
+            })
+        };
+        let mark = key::ident_equivocated(&of(1, 1, None).identity());
+        let take = async |d: IdentityDoc, at: u64| {
+            let held = held_copy(&reader, &d.identity()).await.unwrap();
+            let mut tx = Tx::new("client/a");
+            let read = SourceReads {
+                homeserver_ms: Some(at),
+                dispatch_ms: None,
+            };
+            let marked = reader.exists(&mark).await.unwrap();
+            let (newest, reads, equivocates) =
+                take_peer_read(&mut tx, d, held, marked, read, at).unwrap();
+            tx.commit(&store).await.unwrap();
+            assert_eq!(reader.exists(&mark).await.unwrap(), equivocates);
+            (newest.version(), reads.homeserver_ms.unwrap(), equivocates)
+        };
+        let other = |version| of(version, 2, Some(86_400));
+        assert_eq!(take(of(1, 2, None), 1).await, (1, 1, false));
+        assert_eq!(take(of(4, 2, None), 2).await, (4, 2, false));
+        assert_eq!(take(other(1), 3).await, (4, 2, false));
+
+        assert_eq!(take(other(4), 4).await, (4, 4, true));
+        for (at, not_later, read) in [
+            (5, of(2, 2, None), 4),
+            (6, of(3, 3, None), 4),
+            (7, of(4, 2, None), 7),
+            (8, of(5, 1, None), 7),
+            (9, other(4), 9),
+        ] {
+            assert_eq!(take(not_later, at).await, (4, read, true));
+        }
+        assert_eq!(take(of(5, 2, None), 10).await, (5, 10, false));
+        assert_eq!(take(other(4), 11).await, (5, 10, false));
+        assert_eq!(take(other(5), 12).await, (5, 12, true));
+        assert_eq!(take(of(6, 3, None), 13).await, (6, 13, false));
+    }
+
+    /// Two bodies at one version may be of different generations. Whichever came first, only a
+    /// higher version at no lower generation than either ends the equivocation (Dispatch spec
+    /// 11).
+    #[tokio::test]
+    async fn test_take_peer_read_ends_at_no_lower_generation_than_either_body() {
+        for [first, second] in [[2, 3], [3, 2]] {
+            let (reader, store) = reader();
+            let take = async |version, generation| {
+                let doc = doc(version, move |b| b.generation = generation);
+                let mark = key::ident_equivocated(&doc.identity());
+                let held = held_copy(&reader, &doc.identity()).await.unwrap();
+                let marked = reader.exists(&mark).await.unwrap();
+                let mut tx = Tx::new("client/a");
+                let read = SourceReads::default();
+                let (newest, _, equivocates) =
+                    take_peer_read(&mut tx, doc, held, marked, read, 1).unwrap();
+                tx.commit(&store).await.unwrap();
+                (newest.version(), newest.generation(), equivocates)
+            };
+            assert_eq!(take(4, first).await, (4, first, false));
+            for (version, generation) in [(4, second), (5, 2), (4, first), (4, second), (6, 2)] {
+                assert_eq!(take(version, generation).await, (4, 3, true), "{first}");
+            }
+            assert_eq!(take(5, 3).await, (5, 3, false), "{first}");
+        }
     }
 
     #[test]
