@@ -18759,6 +18759,29 @@ async fn test_records_write_served_with_an_earlier_cert_names_no_app() {
 /// the directory for the renewed certificate, which counts, and takes the write. With
 /// `fail_first`, that directory read fails to connect first.
 async fn earlier_cert_view_read_with_the_directory(fail_first: bool) -> (Setup, App, [u8; 32]) {
+    let (s, mut phone, target, key) = earlier_cert_view().await;
+    if fail_first {
+        s.w.dispatch.fail_next(Fault::Unreachable {
+            path: "/directory".into(),
+            after: 0,
+        });
+        phone.read_record(&target).await.unwrap();
+        assert!(phone.shared_record(&key).await.unwrap().is_none());
+        s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
+    }
+    phone.read_record(&target).await.unwrap();
+    (s, phone, key)
+}
+
+/// [`earlier_cert_view`] for the tests beside this module.
+pub(super) async fn phone_with_an_earlier_cert_view()
+-> (World, Arc<Router>, App, RecordTarget, [u8; 32]) {
+    let (s, phone, target, key) = earlier_cert_view().await;
+    (s.w, s.router, phone, target, key)
+}
+
+/// What [`earlier_cert_view_read_with_the_directory`] reads, not read yet.
+async fn earlier_cert_view() -> (Setup, App, RecordTarget, [u8; 32]) {
     let s = Setup::new();
     let mut phone = s.join("phone").await;
     let (mut wallet, _, _, earlier) = own_write_under_a_closed_renewal(&s).await;
@@ -18776,17 +18799,7 @@ async fn earlier_cert_view_read_with_the_directory(fail_first: bool) -> (Setup, 
         .unwrap()
         .cert = Some(earlier.signed().clone());
     phone.refresh_identity().await.unwrap();
-    if fail_first {
-        s.w.dispatch.fail_next(Fault::Unreachable {
-            path: "/directory".into(),
-            after: 0,
-        });
-        phone.read_record(&target).await.unwrap();
-        assert!(phone.shared_record(&key).await.unwrap().is_none());
-        s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
-    }
-    phone.read_record(&target).await.unwrap();
-    (s, phone, key)
+    (s, phone, target, key)
 }
 
 /// A healthy directory: the phone takes the wallet's write at its first read.

@@ -7,6 +7,10 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::Poll;
+
+use futures_util::future::poll_fn;
+use futures_util::task::AtomicWaker;
 
 use super::{App, AppError, ReceiveReport};
 
@@ -31,13 +35,20 @@ use super::{App, AppError, ReceiveReport};
 /// A host with a queue puts the [`WaitingCall`] into the queue with the call, and drops it as
 /// it takes the call out. The read itself isn't counted: it would end itself after one item.
 #[derive(Clone, Debug, Default)]
-pub struct WaitingCalls(Arc<AtomicUsize>);
+pub struct WaitingCalls(Arc<Waiting>);
+
+#[derive(Debug, Default)]
+struct Waiting {
+    calls: AtomicUsize,
+    /// Whoever has the app, while it waits for a call to come ([`WaitingCalls::called`]).
+    waker: AtomicWaker,
+}
 
 impl WaitingCalls {
     /// Count a call that waits from now on, until what this returns is dropped.
     pub fn add(&self) -> WaitingCall {
-        // Only the number counts: nothing else in memory is read by it.
-        self.0.fetch_add(1, Ordering::Relaxed);
+        self.0.calls.fetch_add(1, Ordering::Release);
+        self.0.waker.wake();
         WaitingCall(Arc::clone(&self.0))
     }
 
@@ -45,18 +56,32 @@ impl WaitingCalls {
     /// another, asks between two of them, as the read does between two items.
     #[must_use]
     pub fn any(&self) -> bool {
-        self.0.load(Ordering::Relaxed) > 0
+        self.0.calls.load(Ordering::Acquire) > 0
+    }
+
+    /// Ends once a call waits. Only one of these waits at a time: that of the app's one call.
+    pub(crate) async fn called(&self) {
+        poll_fn(|cx| {
+            // Registered first, so a call added after the look wakes this.
+            self.0.waker.register(cx.waker());
+            if self.any() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 }
 
 /// One call that waits for the app ([`WaitingCalls::add`]), for as long as this isn't dropped.
 #[must_use = "the call counts as waiting only while this is held"]
 #[derive(Debug)]
-pub struct WaitingCall(Arc<AtomicUsize>);
+pub struct WaitingCall(Arc<Waiting>);
 
 impl Drop for WaitingCall {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.calls.fetch_sub(1, Ordering::Release);
     }
 }
 
