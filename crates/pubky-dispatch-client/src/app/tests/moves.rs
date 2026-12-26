@@ -5425,7 +5425,7 @@ async fn unreachable_read(app: &mut App) {
 }
 
 /// Tries spaced as the erasure wait counts them, up to the last one before it concludes.
-async fn erasure_tries_but_the_last(w: &World, app: &mut App) {
+pub(super) async fn erasure_tries_but_the_last(w: &World, app: &mut App) {
     unreachable_read(app).await;
     for _ in 2..crate::app::provider::ERASURE_TRIES {
         w.clock
@@ -8597,9 +8597,12 @@ async fn test_unsigned_404_with_a_newer_own_document_is_followed_not_erased() {
     w.dispatch.lock().not_hosted_unpinned = true;
     w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
     let over = app
-        .take_over(Err(AppError::Dispatch(ClientError::BadServiceSignature {
-            status: 404,
-        })))
+        .take_over(
+            Err(AppError::Dispatch(ClientError::BadServiceSignature {
+                status: 404,
+            })),
+            None,
+        )
         .await;
     assert!(matches!(over, crate::app::provider::TakeOver::ReadAgain));
     assert_eq!(

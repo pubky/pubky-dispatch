@@ -71,8 +71,10 @@ pub(crate) use owed::{Owed, OwedCall, owed_place};
 
 use super::list_settlement::{ListKey, ListPlacement};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::pin::pin;
 use std::sync::Arc;
 
+use futures_util::future::{Either, maybe_done, select};
 use pubky_dispatch_core::chain::{
     ChainEnvelope, ItemType, ServiceTransition, SignedHead, Verifier,
 };
@@ -103,7 +105,7 @@ use super::protocol::{
     ResendReason, StoreFailure, local_writes_bytes,
 };
 use super::protocols::Rules;
-use super::provider::TakeOver;
+use super::provider::{Looked, TakeOver};
 use super::records::{Collection, LISTING_PAGES_PER_READ, Listing, pending_name_key};
 use super::rotation::RegistrationStep;
 use super::state::{
@@ -328,6 +330,8 @@ struct Read {
     blocked: Option<u64>,
     /// The own data epoch rose: fetch the key bundle after the page.
     epoch_rose: bool,
+    /// The service doesn't answer: an own copy read has nothing asked of it.
+    silent: bool,
     /// The (sender, `msg_id`) pairs processed in this read and not yet committed, with
     /// their message hashes (Dispatch spec 11).
     pairs: HashMap<([u8; 32], String), [u8; 32]>,
@@ -379,6 +383,7 @@ impl Read {
             admission_declined: BTreeSet::new(),
             blocked,
             epoch_rose: false,
+            silent: false,
             pairs: HashMap::new(),
             list_first: false,
             held_after: false,
@@ -477,6 +482,12 @@ impl App {
     /// because their resend failed. So a read's own write may reach the Dispatch before a
     /// host's write kept from an earlier call.
     ///
+    /// **A service that doesn't answer.** While calls to the own service get no answer, a read
+    /// has the Homeserver asked for the own `identity.json` at the same time, at most every
+    /// [`super::DOC_CACHE_MS`], whether it answers or not. If the read fails and that document
+    /// names a later generation, the app follows it and the read goes on there: the account
+    /// started again elsewhere (Dispatch spec 12.6).
+    ///
     /// # Errors
     ///
     /// [`Refusal::Stopped`], [`Refusal::Left`] or [`Refusal::Paused`] for a stopped, departed
@@ -512,12 +523,12 @@ impl App {
             let mut budget = self.begin_budget();
             budget.calls = calls.cloned();
             let mut admission_declined = BTreeSet::new();
-            let result = self
-                .receive_once(wait, &budget, &mut admission_declined)
+            let (result, looked) = self
+                .receive_and_look(wait, &budget, &mut admission_declined)
                 .await;
             // A move, a provider change, a revocation or an erasure met during the read is
             // followed (`provider.rs`), and the read goes on once at the service followed.
-            let result = match self.take_over(result).await {
+            let result = match self.take_over(result, looked).await {
                 TakeOver::Done(result) => result,
                 TakeOver::ReadAgain => {
                     self.receive_once(None, &budget, &mut admission_declined)
@@ -562,6 +573,49 @@ impl App {
             held_cursor: self.held_cursor_read.take(),
             ..self.stopped_report()
         }
+    }
+
+    /// [`App::receive_once`], and beside it, when due ([`App::own_look_due`]), a look for the
+    /// own `identity.json` at the Homeserver. What that came to is returned only if the read
+    /// failed without the service's answer. The two go at the same time, so a device without
+    /// network waits for one time-out, not for two. A call that waits ends a look still under way.
+    async fn receive_and_look(
+        &mut self,
+        wait: Option<u32>,
+        budget: &super::CallBudget,
+        admission_declined: &mut BTreeSet<u64>,
+    ) -> (Result<ReceiveReport, AppError>, Option<Looked>) {
+        if !self.own_look_due() {
+            let result = self.receive_once(wait, budget, admission_declined).await;
+            return (result, None);
+        }
+        let mut look = Box::pin(maybe_done(self.read_own_doc()));
+        let read = Box::pin(self.receive_once(wait, budget, admission_declined));
+        let result = match select(read, look.as_mut()).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), read)) => read.await,
+        };
+        let unanswered = |error: &AppError| {
+            matches!(
+                error.unkept(),
+                AppError::Dispatch(_) | AppError::Transport(_)
+            )
+        };
+        if !(self.state.health.unanswered() && result.as_ref().is_err_and(unanswered)) {
+            return (result, None);
+        }
+        match &budget.calls {
+            Some(calls) => {
+                select(look.as_mut(), pin!(calls.called())).await;
+            }
+            None => look.as_mut().await,
+        }
+        let looked = match look.as_mut().take_output() {
+            Some(Ok(Some(doc))) => Looked::Found(Box::new(doc)),
+            Some(Ok(None)) => Looked::Nothing,
+            Some(Err(_)) | None => Looked::NoAnswer,
+        };
+        (result, Some(looked))
     }
 
     /// A failed read discards wait observations made on that pass. The next read asks
@@ -4813,13 +4867,14 @@ impl App {
             });
             return Ok(Step::Stop);
         }
-        // A stopped app takes it where it goes on: that asks the service.
-        let stopped = self.state.alarm.is_some();
+        // A stopped app takes it where it goes on, and one whose service is silent at the next
+        // read that has an answer: that asks the service.
+        let later = self.state.alarm.is_some() || read.silent;
         if let Some(renewal) = self
             .state
             .renewal
             .as_mut()
-            .filter(|renewal| !stopped && doc.listed_cert(&me) == Some(renewal.cert.hash()))
+            .filter(|renewal| !later && doc.listed_cert(&me) == Some(renewal.cert.hash()))
         {
             // If taking the certificate fails after the document is committed, a
             // reopened app owes the widened listing at the same position.
@@ -4870,18 +4925,8 @@ impl App {
         serving_generation: Option<u64>,
         also: impl FnOnce(&mut Tx) -> Result<(), AppError>,
     ) -> Result<bool, AppError> {
-        // A published `identity.json`: the erasure wait starts over (Dispatch spec 12.7).
-        self.clear_erasing().await?;
         let version = self.state.own_doc.version();
-        let mut read = Read::outside(self.tx()?);
-        let guard = self.guard_step();
-        let result = self
-            .own_identity_copy(doc, at, &mut read)
-            .await
-            .and_then(|_| also(&mut read.tx));
-        guard.finish(self, result)?;
-        let epoch_rose = read.epoch_rose;
-        self.commit(read.tx).await?;
+        let epoch_rose = self.commit_own_copy(doc, at, false, also).await?;
         // Only a verified answer from a later generation precludes the ordinary key read.
         // A published identity can change before the service followed has changed. A stopped
         // app reads the keys where it goes on (Dispatch spec 10.1).
@@ -4892,6 +4937,41 @@ impl App {
             self.fetch_key_bundle().await?;
         }
         Ok(self.state.own_doc.version() > version)
+    }
+
+    /// [`App::take_own_copy`] while the service doesn't answer. The keys of a later data epoch
+    /// and a listed renewal are left to the next read that has an answer, which asks for what
+    /// is missing ([`App::ensure_scope_keys`], [`App::adopt_renewal`]).
+    pub(crate) async fn take_own_copy_in_silence(
+        &mut self,
+        doc: IdentityDoc,
+    ) -> Result<(), AppError> {
+        self.commit_own_copy(doc, None, true, |_| Ok(())).await?;
+        Ok(())
+    }
+
+    /// Take an own copy outside the feed, commit what it changed, with `also`, and say whether
+    /// the data epoch rose.
+    async fn commit_own_copy(
+        &mut self,
+        doc: IdentityDoc,
+        at: Option<(u64, u64)>,
+        silent: bool,
+        also: impl FnOnce(&mut Tx) -> Result<(), AppError>,
+    ) -> Result<bool, AppError> {
+        // A published `identity.json`: the erasure wait starts over (Dispatch spec 12.7).
+        self.clear_erasing().await?;
+        let mut read = Read::outside(self.tx()?);
+        read.silent = silent;
+        let guard = self.guard_step();
+        let result = self
+            .own_identity_copy(doc, at, &mut read)
+            .await
+            .and_then(|_| also(&mut read.tx));
+        guard.finish(self, result)?;
+        let epoch_rose = read.epoch_rose;
+        self.commit(read.tx).await?;
+        Ok(epoch_rose)
     }
 
     // ---------------------------------------------------------------------------------

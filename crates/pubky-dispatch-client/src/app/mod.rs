@@ -984,6 +984,9 @@ pub struct App {
     unreachable_after_ms: u64,
     /// The last Homeserver read that confirmed the own `identity.json`; kept in memory only.
     identity_confirmed: Option<identity::Confirmed>,
+    /// When a read of the own `identity.json` from the Homeserver was last tried, answered or
+    /// not ([`App::own_look_due`]). In memory only.
+    own_doc_tried: Option<crate::clock::ClockSample>,
     /// The listed certificates the own directory answered a read for, to judge a record
     /// write: each is read for once while the app runs. Kept in memory only.
     directory_asked: Vec<[u8; 32]>,
@@ -1469,6 +1472,7 @@ impl App {
                 pending_health: None,
                 unreachable_after_ms: health::DEFAULT_UNREACHABLE_MS,
                 identity_confirmed: None,
+                own_doc_tried: None,
                 directory_asked: Vec::new(),
                 directory_failed_ms: None,
                 events: Vec::new(),
@@ -1694,6 +1698,7 @@ impl App {
                 pending_health: None,
                 unreachable_after_ms: health::DEFAULT_UNREACHABLE_MS,
                 identity_confirmed: None,
+                own_doc_tried: None,
                 directory_asked: Vec::new(),
                 directory_failed_ms: None,
                 events: Vec::new(),
@@ -3736,6 +3741,7 @@ impl App {
                 pending_health: None,
                 unreachable_after_ms: health::DEFAULT_UNREACHABLE_MS,
                 identity_confirmed: None,
+                own_doc_tried: None,
                 directory_asked: Vec::new(),
                 directory_failed_ms: None,
                 events: Vec::new(),
