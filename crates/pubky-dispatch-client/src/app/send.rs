@@ -78,7 +78,7 @@ use pubky_dispatch_core::http::{ErrorCode, Retry};
 use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc, Inbox};
+use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc};
 use pubky_dispatch_core::scopes::Permission;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -89,7 +89,7 @@ use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
 use super::identity;
 use super::lane::{Came, Corrected, Lane, LaneRequest, Step, no_answer};
-use super::peer::Part;
+use super::peer::{Asked, Part};
 use super::state::key;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use crate::client::answers::AppendAnswer;
@@ -1530,7 +1530,7 @@ pub(super) struct Trying {
     resealed: usize,
     /// What waits for the recipient's `identity.json` to be read again.
     reread: Option<Reread>,
-    /// That read, begun after what the try came to, showed no change.
+    /// That read, begun after what the try came to, brought the same document again.
     confirmed: bool,
     /// [`OutboxDelivery::unreached`].
     pub(super) unreached: bool,
@@ -1550,11 +1550,16 @@ enum OwnIdentity {
 
 /// Why a try has the recipient's `identity.json` read again, whatever the age of the copy held.
 enum Reread {
-    /// What this service answered at this generation, to an app that acted by this authority
-    /// ([`App::authority`]), puts it in doubt. If the newest copy names another service or
-    /// generation, or the app acts by another authority since, the message goes by what stands
-    /// now, otherwise this is what the try came to.
-    Address(Inbox, u64, [[u8; 32]; 2], Box<Tried>),
+    /// What the service it names answered puts it in doubt.
+    Refused {
+        /// The hash of that copy, and what the app acted by ([`App::authority`]). If the app holds
+        /// a newer one now, or acts by another, the message goes by what stands now.
+        by: ([u8; 32], [[u8; 32]; 2]),
+        /// No read was under way, so the one asked for began after the answer.
+        after: bool,
+        /// What the try came to otherwise.
+        tried: Box<Tried>,
+    },
     /// `409 stale_key` names an app the copy held doesn't list: its `current`.
     NewApp(Value),
 }
@@ -3439,9 +3444,10 @@ impl App {
             Tried::Withdraw => ends = true,
             Tried::Accepted(answer) => return self.accepted(trying, item, &answer).await,
             Tried::Queued(why) | Tried::Untimed(why) => item.last_error = Some(why),
-            // Only a read of the recipient's `identity.json` after it shows that the recipient
-            // isn't at another Dispatch: until then the message stays queued as it was. The
-            // app follows its own by itself, so one to the own identity never counts.
+            // Only a read of the recipient's `identity.json` begun after it that brings the same
+            // again shows that the recipient isn't at another Dispatch: until then the message
+            // stays queued as it was. The app follows its own by itself, so one to the own
+            // identity never counts.
             Tried::Undeliverable(why, UndeliverableReason::NotHosted) if !trying.confirmed => {
                 item.last_error = Some(why);
             }
@@ -3753,7 +3759,7 @@ impl App {
         // A fresh copy that another read brought meanwhile stands for the one the lane couldn't
         // read.
         trying.unreached =
-            self.lanes.just_read(&to, self.now()) == Some(true) && self.read_is_due(&to).await?;
+            self.lanes.just_read(&to, self.now()) == Some(None) && self.read_is_due(&to).await?;
         let doc = match self.lane_doc(&to).await {
             Ok(Some(doc)) => doc,
             Ok(None) => return Ok(Tried::Ask(self.ask_lane_doc(&to))),
@@ -3761,13 +3767,17 @@ impl App {
         };
         match trying.reread.take() {
             None => {}
-            Some(Reread::Address(answered, generation, authority, tried)) => {
+            Some(Reread::Refused { by, after, tried }) => {
                 self.peer_rereads.insert(to, self.now());
-                if *doc.inbox() == answered
-                    && doc.generation() == generation
-                    && self.authority() == authority
-                {
-                    trying.confirmed = self.lanes.just_read(&to, self.now()) == Some(false);
+                if by == (doc.hash(), self.authority()) {
+                    let is_same = self.lanes.just_read(&to, self.now()) == Some(Some(by.0));
+                    // One that may have begun before the answer is followed by another.
+                    if is_same && !after {
+                        let after = true;
+                        trying.reread = Some(Reread::Refused { by, after, tried });
+                        return Ok(Tried::Ask(self.ask_lane_doc(&to)));
+                    }
+                    trying.confirmed = is_same;
                     return Ok(*tried);
                 }
             }
@@ -4033,8 +4043,8 @@ impl App {
     }
 
     /// Read the recipient's `identity.json` again, once a lane: the service at the address held
-    /// is no longer its own. The try goes on at the address and generation the newest copy
-    /// names, or comes to `tried` if they are the same.
+    /// is no longer its own. The try goes on by a newer copy, or comes to `tried` if there is none.
+    /// A read under way is waited for, and followed by another if it shows none.
     async fn read_again(
         &mut self,
         lane: &mut Lane,
@@ -4047,14 +4057,11 @@ impl App {
             return Ok(tried);
         };
         lane.reread = true;
-        trying.reread = Some(Reread::Address(
-            held.inbox().clone(),
-            held.generation(),
-            self.authority(),
-            Box::new(tried),
-        ));
-        // One under way may have begun before the answer.
-        self.ask_identity_anew(&item.to);
+        trying.reread = Some(Reread::Refused {
+            by: (held.hash(), self.authority()),
+            after: self.open_ask(&item.to, &Asked::Identity).is_none(),
+            tried: Box::new(tried),
+        });
         Ok(Tried::Ask(self.ask_lane_doc(&item.to)))
     }
 

@@ -601,24 +601,78 @@ async fn test_lanes_contact_no_longer_hosted_is_looked_up_again() {
     }
 }
 
+/// A look-up of `contact` by the host, whose answer from the Homeserver is there but comes only
+/// once somebody waits for it.
+async fn look_up_under_way(
+    app: &mut App,
+    contact: &Contact,
+    latent: &Latent,
+) -> BoxFuture<'static, crate::app::PeerAnswer> {
+    let begun = app.begin_identity_lookup(&contact.pubky, true).await;
+    let ask = begun.unwrap().ask.unwrap();
+    contact.silence(latent, FIRST_MESSAGE[0]);
+    let mut under_way: BoxFuture<'static, _> = Box::pin(ask.ask());
+    assert!(under_way.as_mut().now_or_never().is_none());
+    contact.answer(latent);
+    under_way
+}
+
+/// A contact whose Dispatch never hosts it again reaches the last refusal of a message: each try
+/// counts whose reads show the same document, also where a look-up is under way at every one.
+#[tokio::test]
+async fn test_lanes_not_hosted_for_good_ends_a_message_whatever_is_looked_up() {
+    for looks_up in [false, true] {
+        let s = Setup::new(false);
+        let (mut app, latent) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
+        for left in (0..crate::app::UNDELIVERABLE_TRIES).rev() {
+            app.flush_outbox_apart().await.unwrap();
+            let due = app.work_due();
+            let work = due.iter().find(|work| work.contact() == carol.pubky);
+            let work = work.expect("its lane is due").clone();
+            let gone = pubky_dispatch_core::http::not_hosted_current();
+            carol.dispatch.fail_next("peers", ErrorCode::NotFound, gone);
+            let (mut next, mut look_up) = (app.peer_step(&work, None).await.unwrap(), None);
+            while let Some(ask) = next {
+                if looks_up && look_up.is_none() {
+                    look_up = Some(look_up_under_way(&mut app, &carol, &latent).await);
+                }
+                let answer = ask.ask().await;
+                next = app.peer_step(&work, Some(answer)).await.unwrap();
+            }
+            let delivery = app.delivery(&ids[0]).await.unwrap();
+            assert_eq!(delivery.is_some(), left > 0, "{looks_up}: {delivery:?}");
+            s.w.clock
+                .advance_ms(crate::app::UNDELIVERABLE_TRY_SPACING_MS);
+        }
+        assert!(carol.dispatch.received().is_empty());
+    }
+}
+
 /// The `404` of a Dispatch that doesn't host the contact counts only with a read of the
-/// contact's `identity.json` after it that shows no change, by the app the answer was for. At
+/// contact's `identity.json` after it that brings the one it was for, to the app it was for. At
 /// what would be the last refusal of a message, the contact is there again under the next
-/// generation, also where a look-up already under way still shows the earlier one, the app takes
-/// a renewed certificate meanwhile, the read failed, or another message had it made just before:
-/// none of them ends the message.
+/// generation, also where a look-up already under way still shows the earlier one or is the only
+/// one that shows the next, the app takes a renewed certificate meanwhile, the read failed or
+/// brought an earlier document, or another message had it made just before: none of them ends the
+/// message.
 #[tokio::test]
 async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again() {
     for case in [
         "next generation",
-        "look-up under way",
+        "next generation after a look-up under way",
+        "next generation by a look-up under way",
         "certificate renewed",
         "read failed",
+        "read brought an earlier one",
         "read just before",
     ] {
         let s = Setup::new(false);
         let (mut app, latent) = latent_app(&s).await;
         let carol = Contact::new(&s, "carol");
+        let earlier = s.w.homeserver.file(carol.pubky, IDENTITY_PATH).unwrap();
+        carol.next_doc(|body| body.generation += 1);
         let gone = || {
             let gone = pubky_dispatch_core::http::not_hosted_current();
             carol.dispatch.fail_next("peers", ErrorCode::NotFound, gone);
@@ -641,18 +695,18 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
         let (work, mut ask) = lane_after(&mut app, &carol.pubky, answered).await;
         gone();
         let published = s.w.homeserver.file(carol.pubky, IDENTITY_PATH).unwrap();
+        let next_generation = || carol.next_doc(|body| body.generation += 1);
         let mut look_up = None;
         match case {
-            "next generation" => carol.next_doc(|body| body.generation += 1),
-            "look-up under way" => {
-                let begun = app.begin_identity_lookup(&carol.pubky, true).await;
-                let asked = begun.unwrap().ask.unwrap();
-                carol.silence(&latent, FIRST_MESSAGE[0]);
-                let mut under_way: BoxFuture<'static, _> = Box::pin(asked.ask());
-                assert!(under_way.as_mut().now_or_never().is_none());
-                carol.next_doc(|body| body.generation += 1);
-                carol.answer(&latent);
-                look_up = Some(under_way);
+            "next generation" => next_generation(),
+            "next generation after a look-up under way" => {
+                look_up = Some(look_up_under_way(&mut app, &carol, &latent).await);
+                next_generation();
+            }
+            "next generation by a look-up under way" => {
+                next_generation();
+                look_up = Some(look_up_under_way(&mut app, &carol, &latent).await);
+                s.w.homeserver.put(carol.pubky, IDENTITY_PATH, earlier);
             }
             "certificate renewed" => {
                 let refused = ask.ask().await;
@@ -661,6 +715,9 @@ async fn test_lanes_not_hosted_counts_only_once_the_contact_is_looked_up_again()
                 renew(&s, &mut app).await;
             }
             "read failed" => s.w.homeserver.remove(carol.pubky, IDENTITY_PATH),
+            "read brought an earlier one" => {
+                s.w.homeserver.put(carol.pubky, IDENTITY_PATH, earlier);
+            }
             _ => {}
         }
         finish(&mut app, &work, ask).await;
