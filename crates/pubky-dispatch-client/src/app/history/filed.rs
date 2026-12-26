@@ -22,7 +22,7 @@ use super::super::{App, AppError, ReceiveContext};
 use super::Place;
 use super::files::{Opened, Unusable};
 use super::index::{
-    FileKeys, KeptIndex, Standing, covers, is_fed, last_index, row_name, row_names, standing,
+    FileKeys, KeptIndex, Standing, covers, last_index, row_name, row_names, standing,
 };
 use super::look_up::Wanted;
 use super::run::{FilesFor, Reads, Work};
@@ -234,11 +234,10 @@ impl App {
     /// [`App::filed_records`] doesn't show of such a record hadn't happened to it when it moved
     /// last. A record that no file lists is never one of them.
     ///
-    /// Until the device has read the current index, the last one it had counts for a record of which
-    /// it holds nothing, where the feed brought the history record: of one that came back and moved
-    /// again it then has a copy or the delete. None is among them after a provider loss until the
-    /// indexes are joined, nor where the app can't go by the history record, nor where a lost part
-    /// of the index may have listed the record too, by [`Wanted::dated_ms`], nor after a failed
+    /// None is among them until the device has read the current index, since the one before can
+    /// lack a file of a record that came back and moved again. Nor is one after a provider loss
+    /// until the indexes are joined, where the app can't go by the history record, where a lost
+    /// part of the index may have listed the record too, by [`Wanted::dated_ms`], or after a failed
     /// save until the next [`App::receive`].
     ///
     /// # Errors
@@ -257,17 +256,12 @@ impl App {
             };
             let history = match histories.entry(place.key) {
                 Entry::Occupied(known) => known.into_mut(),
-                Entry::Vacant(new) => {
-                    let (standing, known) = standing(&view, &place)?;
-                    let (index, is_current) = match standing {
-                        Standing::Whole(index) => (Some(index), true),
-                        Standing::Behind(_) => (last_index(&view, &place)?, false),
-                        _ => (None, false),
-                    };
-                    new.insert(index.map(|index| (index, is_current, known)))
-                }
+                Entry::Vacant(new) => new.insert(match standing(&view, &place)? {
+                    (Standing::Whole(index), known) => Some((index, known)),
+                    _ => None,
+                }),
             };
-            let Some((index, is_current, known)) = history else {
+            let Some((index, known)) = history else {
                 continue;
             };
             let files = index.files_of(&one.key);
@@ -278,9 +272,6 @@ impl App {
             }
             if has_all
                 && !index.root.may_have_listed(one.dated_ms)
-                && (*is_current
-                    || view.held(&one.key, None)?.is_none()
-                        && is_fed(&view, &place, &one.collection)?)
                 && covers(&view, *known, &one.collection, &one.key)?
             {
                 whole.insert(one.key);

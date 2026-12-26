@@ -10,6 +10,7 @@ use super::moving::{
 use super::*;
 use crate::app::FiledCopy;
 use crate::app::records::{SeenMark, seen_key};
+use crate::testing::Retention;
 
 /// What `app` has of the record in history files, without asking anybody.
 pub(super) async fn filed(s: &Setup, app: &App, natural: &str) -> Vec<FiledCopy> {
@@ -318,22 +319,17 @@ async fn in_full(s: &Setup, app: &App, natural: &[&str], dated_ms: u64) -> Vec<b
     asked.iter().map(|one| whole.contains(&one.key)).collect()
 }
 
-/// The device has everything of a record once it has each file that lists it, and still while it
-/// follows the moves of others. Not so once the record came back and moved again, until it has that
-/// file too, nor after a provider loss until the indexes are joined.
+/// The device has everything of a record once it has each file that lists it. After each move, also
+/// of another record, it says so again once it has read the index, and after a provider loss once
+/// the indexes are joined.
 #[tokio::test]
 async fn test_history_says_what_the_device_has_in_full() {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
     let mut files = Vec::new();
-    for (natural, reads, in_between) in [
-        ("a", true, [false, false]),
-        ("b", true, [true, false]),
-        // It came back and moved again: the tablet has its copy over the delete, or the delete alone.
-        ("a", true, [false, true]),
-        ("b", false, [true, false]),
-    ] {
+    // Both come back and move again: the tablet has its copy over the delete, or the delete alone.
+    for (natural, reads) in [("a", true), ("b", true), ("a", true), ("b", false)] {
         let value = value(&["1"]);
         phone.receive(None).await.unwrap();
         let put = phone.put_record(&s.target(natural), &value, vec![]).await;
@@ -345,7 +341,7 @@ async fn test_history_says_what_the_device_has_in_full() {
         files.push(move_record_after(&s, &mut phone, natural, &["1"], earlier).await);
         tablet.receive(None).await.unwrap();
         let known = in_full(&s, &tablet, &["a", "b"], 0).await;
-        assert_eq!(known, in_between, "{natural} {reads}");
+        assert_eq!(known, [false, false], "{natural} {reads}");
         // This reads the files of that record, and lets go what the tablet kept of it.
         background(&s, &mut tablet).await;
         let known = in_full(&s, &tablet, &["a", "b", "c"], 0).await;
@@ -358,35 +354,78 @@ async fn test_history_says_what_the_device_has_in_full() {
     assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [true]);
 }
 
-/// A history record read ahead of the feed shows that something moved, and not what. A record that
-/// came back and moved again would otherwise count with what the last index lists alone.
-#[tokio::test]
-async fn test_history_says_nothing_in_full_ahead_of_the_feed() {
+/// The tablet has read the file that the phone moved "a" to.
+async fn with_a_read() -> (Setup, App, App, ListedFile) {
     let s = with_history();
     let mut phone = joined(&s, "phone").await;
     let mut tablet = joined(&s, "tablet").await;
-    let target = s.target("a");
-    phone
-        .put_record(&target, &value(&["1"]), vec![])
-        .await
-        .unwrap();
-    let first = move_record_after(&s, &mut phone, "a", &["1"], vec![]).await;
+    let (target, first) = (s.target("a"), value(&["1"]));
+    phone.put_record(&target, &first, vec![]).await.unwrap();
+    let file = move_record_after(&s, &mut phone, "a", &["1"], vec![]).await;
     tablet.receive(None).await.unwrap();
     fill(&s, &mut tablet).await;
     assert!(held(&s, &tablet, "a").await.is_none());
     assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [true]);
-    let changed = value(&["1", "2"]);
-    phone.put_record(&target, &changed, vec![]).await.unwrap();
-    move_record_after(&s, &mut phone, "a", &["1", "2"], vec![first]).await;
-    tablet.read_record_fresh(&history()).await.unwrap();
-    assert!(held(&s, &tablet, "a").await.is_none());
-    assert_eq!(filed_values(&s, &tablet, "a").await, [value(&["1"])]);
-    assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [false]);
+    (s, phone, tablet, file)
+}
+
+/// "a" comes back with more, and the phone moves it to another file than `first`.
+async fn move_again(s: &Setup, phone: &mut App, first: ListedFile) {
+    let (target, more) = (s.target("a"), value(&["1", "2"]));
+    phone.put_record(&target, &more, vec![]).await.unwrap();
+    move_record_after(s, phone, "a", &["1", "2"], vec![first]).await;
+}
+
+/// The Dispatch has forgotten that delete, and `tablet` read the feed on: it holds nothing of "a"
+/// and has the first file alone, and says so until it has the other one.
+async fn assert_lacks_the_second_file(s: &Setup, tablet: &mut App) {
+    assert!(held(s, tablet, "a").await.is_none());
+    assert_eq!(filed_values(s, tablet, "a").await, [value(&["1"])]);
+    assert_eq!(in_full(s, tablet, &["a"], 0).await, [false]);
+    fill(s, tablet).await;
+    assert_eq!(filed(s, tablet, "a").await.len(), 2);
+    assert_eq!(in_full(s, tablet, &["a"], 0).await, [true]);
+}
+
+/// A device that was away for longer than the Dispatch keeps the feed goes on from a checkpoint and
+/// a listing, which has no deleted record.
+#[tokio::test]
+async fn test_history_says_nothing_in_full_after_a_checkpoint_until_it_read_the_index() {
+    let (s, mut phone, mut tablet, first) = with_a_read().await;
+    move_again(&s, &mut phone, first).await;
+    let key = phone.record_key(&s.target("a")).unwrap();
+    s.w.dispatch.drop_record(&key).unwrap();
+    s.w.dispatch.set_retention(Some(Retention {
+        checkpoint_behind: 1,
+        at_head: true,
+        ..Retention::default()
+    }));
+    s.w.clock.advance_ms(31 * 24 * 60 * 60 * 1000);
+    phone.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    assert!(tablet.cursor().seq < s.w.dispatch.retained().1);
     tablet.receive(None).await.unwrap();
-    assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [false]);
-    fill(&s, &mut tablet).await;
-    assert_eq!(filed(&s, &tablet, "a").await.len(), 2);
-    assert_eq!(in_full(&s, &tablet, &["a"], 0).await, [true]);
+    assert!(tablet.chain_gap());
+    // It lists what is live at the next read.
+    tablet.receive(None).await.unwrap();
+    assert_lacks_the_second_file(&s, &mut tablet).await;
+}
+
+/// So does one restored in place from a backup of before the record came back: the feed says only
+/// that something was written and deleted.
+#[tokio::test]
+async fn test_history_says_nothing_in_full_after_a_restore_in_place_until_it_read_the_index() {
+    let (s, mut phone, mut tablet, first) = with_a_read().await;
+    let earlier = tablet.backup().await.unwrap();
+    move_again(&s, &mut phone, first).await;
+    tablet.receive(None).await.unwrap();
+    let key = phone.record_key(&s.target("a")).unwrap();
+    s.w.dispatch.drop_record(&key).unwrap();
+    drop(tablet);
+    let restored = App::restore(s.env(), s.protocol.clone(), World::config(), &earlier);
+    let mut tablet = Box::pin(restored).await.unwrap();
+    tablet.receive(None).await.unwrap();
+    assert_lacks_the_second_file(&s, &mut tablet).await;
 }
 
 /// A lost part of the index may have listed a record of before the loss in another file too, and a

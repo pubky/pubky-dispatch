@@ -613,23 +613,6 @@ pub(super) fn covers(
     }))
 }
 
-/// Whether the feed brought the history record of `place` as the app holds it, and with it every
-/// write of `collection` up to there. A read ahead of the feed shows a move without the writes
-/// before it.
-pub(super) fn is_fed(
-    cx: &ReceiveContext<'_>,
-    place: &Place,
-    collection: &str,
-) -> Result<bool, AppError> {
-    let Some(held) = cx.held(&place.key, None)? else {
-        return Ok(false);
-    };
-    let state = cx.state();
-    let fed = state.stubs.complete_through(state, cx.told_of(collection)?);
-    let order = cx.received_order(held.observed(), fed);
-    Ok(matches!(order, Some(Ordering::Less | Ordering::Equal)))
-}
-
 /// What the index on the device says of a record.
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct Judged {
