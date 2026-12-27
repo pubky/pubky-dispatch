@@ -40,6 +40,7 @@ mod chain;
 mod checked;
 mod deletion;
 mod display;
+mod duty_delivery;
 mod error;
 mod events;
 mod feed;
@@ -972,15 +973,7 @@ pub struct App {
     /// The read (by [`App::receive`]'s count) the own directory was read in for a deny list
     /// change's writer, and whether it answered: once a read. In memory only.
     deny_directory_read: Option<(u64, bool)>,
-    /// The highest duty event counter queued in `events` since the app was made: a kept one
-    /// above it is queued after a reload (`events` module, "Duty events").
-    duty_queued: u64,
-    /// The highest duty event counter handed to the host since the app was made: no
-    /// acknowledgement removes one above it.
-    duty_handed: u64,
-    /// The protocols each duty event reported or listed by this app value is for, by its
-    /// counter, until they acknowledge it ([`App::event_owners`]). In memory only.
-    duty_owners: BTreeMap<u64, Vec<String>>,
+    duties: duty_delivery::DutyDelivery,
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
     time_fresh_at: Option<ServiceTimeSample>,
@@ -1216,9 +1209,7 @@ impl App {
             owed_held_reads: 0,
             kept_ahead: std::collections::BTreeMap::new(),
             deny_directory_read: None,
-            duty_queued: 0,
-            duty_handed: 0,
-            duty_owners: BTreeMap::new(),
+            duties: duty_delivery::DutyDelivery::default(),
             time_fresh_at: None,
             history_run: std::sync::Weak::new(),
             absences: history::Absences::default(),
@@ -1607,7 +1598,7 @@ impl App {
             let kept = app.kept_duties_noted().await?;
             // Only an event of the cause held now counts: one of an earlier cause tells
             // nothing of this one.
-            app.queue_duties(kept);
+            app.duties.queue(&mut app.events, kept);
             app.check_stored_deletions().await?;
             // What an earlier run kept unsigned is that run's: held aside, and told.
             app.hold_earlier_record_edits().await?;
@@ -2638,11 +2629,7 @@ impl App {
     /// Take the events collected since the last call. Duty events among them stay kept
     /// until [`App::ack_events`] acknowledges them (`events` module, "Duty events").
     pub fn take_events(&mut self) -> Vec<AppEvent> {
-        let events = std::mem::take(&mut self.events);
-        for id in events.iter().filter_map(AppEvent::id) {
-            self.duty_handed = self.duty_handed.max(id.counter());
-        }
-        events
+        self.duties.take_report(&mut self.events)
     }
 
     /// Queue `event`, a stop the host acts on (`Removed`, `ProviderChanged`), unless it is
@@ -2652,28 +2639,6 @@ impl App {
         if !self.events.contains(&event) {
             self.events.push(event);
         }
-    }
-
-    /// Queue duty events for the host, in order, and keep how far they go.
-    fn queue_duties(&mut self, duties: Vec<AppEvent>) {
-        for id in duties.iter().filter_map(AppEvent::id) {
-            self.duty_queued = self.duty_queued.max(id.counter());
-        }
-        self.events.extend(duties);
-    }
-
-    /// After a reload: the kept duty events no call queued, such as those of a commit that
-    /// answered [`StoreError::Unknown`] and was applied, queued now.
-    async fn queue_unreported_duties(&mut self) -> Result<(), AppError> {
-        let queued = self.duty_queued;
-        let kept: Vec<AppEvent> = self
-            .kept_duties_noted()
-            .await?
-            .into_iter()
-            .filter(|event| event.id().is_some_and(|id| id.counter() > queued))
-            .collect();
-        self.queue_duties(kept);
-        Ok(())
     }
 
     /// How many protocol calls the protocol answered with an error and the app still owes
@@ -2726,13 +2691,7 @@ impl App {
         // A reload owed first, so what it queues is listed here, once.
         self.ready_local().await?;
         let kept = self.kept_duties_noted().await?;
-        for id in kept.iter().filter_map(AppEvent::id) {
-            self.duty_handed = self.duty_handed.max(id.counter());
-        }
-        // Handed over here, so not again by the next report.
-        let handed = self.duty_handed;
-        self.events
-            .retain(|event| event.id().is_none_or(|id| id.counter() > handed));
+        self.duties.hand_listing(&mut self.events, &kept);
         Ok(kept)
     }
 
@@ -2775,10 +2734,7 @@ impl App {
     /// The protocols a duty event this app value reported or listed is for and that
     /// haven't acknowledged it yet; `None` for an ID it doesn't know.
     pub fn event_owners(&self, id: EventId) -> Option<&[String]> {
-        if id.epoch() != self.state.duty_epoch.epoch {
-            return None;
-        }
-        self.duty_owners.get(&id.counter()).map(Vec::as_slice)
+        self.duties.owners(self.state.duty_epoch, id)
     }
 
     /// The duty events kept, by ascending ID, without handing them to the host.
@@ -2803,21 +2759,29 @@ impl App {
     ///
     /// As [`App::kept_duties`].
     async fn kept_duties_owned(&self) -> Result<Vec<PendingDuty>, AppError> {
+        Ok(self
+            .checked_duties()
+            .await?
+            .into_iter()
+            .map(|(n, kept)| PendingDuty {
+                event: kept
+                    .duty
+                    .event(EventId::new(self.state.duty_epoch.epoch, n)),
+                owners: kept.to,
+            })
+            .collect())
+    }
+
+    /// Validate the entire listing before changing any routing information.
+    async fn checked_duties(&self) -> Result<BTreeMap<u64, events::KeptDuty>, AppError> {
         let kept = self
             .reader()
             .scan_numbered::<events::KeptDuty>(key::DUTY_PREFIX)
             .await?;
-        kept.into_iter()
-            .map(|(n, kept)| {
-                self.kept_duty_owned(&kept)?;
-                Ok(PendingDuty {
-                    event: kept
-                        .duty
-                        .event(EventId::new(self.state.duty_epoch.epoch, n)),
-                    owners: kept.to,
-                })
-            })
-            .collect()
+        for duty in kept.values() {
+            self.kept_duty_owned(duty)?;
+        }
+        Ok(kept)
     }
 
     /// Every writer names a duty event's protocols, each registered, as the load checks the
@@ -2836,16 +2800,10 @@ impl App {
     /// The duty events kept, as [`App::kept_duties`] lists them, their owners noted for
     /// [`App::event_owners`].
     pub(crate) async fn kept_duties_noted(&mut self) -> Result<Vec<AppEvent>, AppError> {
-        let kept = self
-            .reader()
-            .scan_numbered::<events::KeptDuty>(key::DUTY_PREFIX)
-            .await?;
+        let kept = self.checked_duties().await?;
         let mut out = Vec::with_capacity(kept.len());
-        for kept in kept.values() {
-            self.kept_duty_owned(kept)?;
-        }
         for (n, kept) in kept {
-            self.duty_owners.insert(n, kept.to);
+            self.duties.note([(n, kept.to)]);
             out.push(
                 kept.duty
                     .event(EventId::new(self.state.duty_epoch.epoch, n)),
@@ -2883,16 +2841,15 @@ impl App {
     pub async fn ack_events(&mut self, up_to: EventId) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            self.check_event_store(up_to, "nothing acknowledged")?;
             // Only what the host was handed: a kept event it never took stays.
-            let through = up_to.counter().min(self.duty_handed);
+            let through = self.duties.ack_limit(self.state.duty_epoch, up_to)?;
             let kept = self.reader().scan_numbers(key::DUTY_PREFIX).await?;
             let mut tx = self.tx()?;
             for n in kept.range(..=through) {
                 tx.delete(&key::duty(*n))?;
             }
             self.commit(tx).await?;
-            self.duty_owners.retain(|n, _| *n > through);
+            self.duties.acknowledged_through(through);
             Ok(())
         })
         .await
@@ -2913,13 +2870,7 @@ impl App {
         Box::pin(async move {
             self.check_registered(protocol)?;
             self.ready_local().await?;
-            if up_to.epoch() != self.state.duty_epoch.epoch {
-                return Err(Refusal::Usage(
-                    "an event ID of another store: nothing acknowledged".into(),
-                )
-                .into());
-            }
-            let through = up_to.counter().min(self.duty_handed);
+            let through = self.duties.ack_limit(self.state.duty_epoch, up_to)?;
             let kept = self
                 .reader()
                 .scan_numbered::<events::KeptDuty>(key::DUTY_PREFIX)
@@ -2927,25 +2878,13 @@ impl App {
             let mut tx = self.tx()?;
             let mut left = Vec::new();
             for (n, mut kept) in kept.into_iter().filter(|(n, _)| *n <= through) {
-                let before = kept.to.len();
-                kept.to.retain(|name| name != protocol);
-                if kept.to.len() == before {
-                    continue;
+                if kept.remove_owner(protocol) {
+                    left.push((n, kept.save_remaining(&mut tx, &key::duty(n))?));
                 }
-                if kept.to.is_empty() {
-                    tx.delete(&key::duty(n))?;
-                } else {
-                    tx.put(&key::duty(n), &kept)?;
-                }
-                left.push((n, kept.to));
             }
             self.commit(tx).await?;
             for (n, to) in left {
-                if to.is_empty() {
-                    self.duty_owners.remove(&n);
-                } else {
-                    self.duty_owners.insert(n, to);
-                }
+                self.duties.acknowledged(n, to);
             }
             Ok(())
         })
@@ -2973,7 +2912,7 @@ impl App {
     ) -> Result<(), AppError> {
         self.ready_local().await?;
         self.check_registered(protocol)?;
-        self.check_event_store(id, "nothing acknowledged")?;
+        let through = self.duties.ack_limit(self.state.duty_epoch, id)?;
         let at = key::duty(id.counter());
         let mut kept: events::KeptDuty = self.reader().get(&at).await?.ok_or_else(|| {
             AppError::from(Refusal::Usage(
@@ -2981,7 +2920,7 @@ impl App {
             ))
         })?;
         self.kept_duty_owned(&kept)?;
-        if id.counter() > self.duty_handed || !kept.to.iter().any(|name| name == protocol) {
+        if id.counter() > through || !kept.remove_owner(protocol) {
             return Err(Refusal::Usage("the event is absent or was not delivered".into()).into());
         }
         if local_writes_bytes(local) > MAX_STEP_LOCAL_BYTES {
@@ -2999,27 +2938,9 @@ impl App {
         }
         let mut tx = self.tx()?;
         tx.local(&protocols::qualify(protocol, local.to_vec()))?;
-        kept.to.retain(|name| name != protocol);
-        if kept.to.is_empty() {
-            tx.delete(&at)?;
-        } else {
-            tx.put(&at, &kept)?;
-        }
+        let remaining = kept.save_remaining(&mut tx, &at)?;
         self.commit(tx).await?;
-        if kept.to.is_empty() {
-            self.duty_owners.remove(&id.counter());
-        } else {
-            self.duty_owners.insert(id.counter(), kept.to);
-        }
-        Ok(())
-    }
-
-    /// [`Refusal::Usage`] for an ID of another store, saying `what` the call then left
-    /// undone.
-    fn check_event_store(&self, id: EventId, what: &str) -> Result<(), AppError> {
-        if id.epoch() != self.state.duty_epoch.epoch {
-            return Err(Refusal::Usage(format!("an event ID of another store: {what}")).into());
-        }
+        self.duties.acknowledged(id.counter(), remaining);
         Ok(())
     }
 
@@ -3059,7 +2980,7 @@ impl App {
             renewal.duty_owners.insert(n, kept.to);
         } else {
             self.state.next_duty = next;
-            self.duty_owners.insert(n, kept.to);
+            self.duties.note([(n, kept.to)]);
         }
         tx.report(
             kept.duty
@@ -3622,13 +3543,13 @@ impl App {
                 if let Some(changes) = renewal {
                     self.state.cursor = changes.cursor;
                     self.state.next_duty = changes.next_duty;
-                    self.duty_owners.extend(changes.duty_owners);
+                    self.duties.note(changes.duty_owners);
                     self.state.deletion_receipts.extend(changes.receipts);
                     for key in changes.removed {
                         self.state.put_backs.remove(&key);
                     }
                 }
-                self.queue_duties(duties);
+                self.duties.queue(&mut self.events, duties);
                 Ok(())
             }
             Err(error) => Err(error),
@@ -3700,7 +3621,8 @@ impl App {
             self.service_time_dirty = false;
             // The reload is done only once the kept duty events it may owe the host are
             // queued: a replay that fails is made again by the next call.
-            self.queue_unreported_duties().await?;
+            let kept = self.kept_duties_noted().await?;
+            self.duties.replay(&mut self.events, kept);
             self.reload = false;
             self.interrupted.store(false, Ordering::Relaxed);
             self.save_needs_reload = false;

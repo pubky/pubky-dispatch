@@ -5362,7 +5362,7 @@ async fn test_pending_duty_events_preserve_reports_and_acknowledgement_order() {
             duties
         );
         assert_eq!(app.events, queued);
-        assert_eq!(app.duty_handed, 0);
+        assert_eq!(app.duties.handed(), 0);
     }
     let ids: Vec<_> = duties.iter().filter_map(AppEvent::id).collect();
     assert_eq!(ids.len(), 2);
@@ -5475,7 +5475,7 @@ async fn test_pending_duty_events_reload_after_each_failed_commit() {
                 continue;
             }
             failures += 1;
-            let handed = app.duty_handed;
+            let handed = app.duties.handed();
             let durable = w.load(app.app_id()).await;
             let kept = durable.kept_duties().await.unwrap();
             unreported |= !refused_events(&kept, seq).is_empty()
@@ -5488,7 +5488,7 @@ async fn test_pending_duty_events_reload_after_each_failed_commit() {
                 );
                 assert!(!app.reload, "{fault:?}: automatic reload completed");
                 assert_eq!(app.cursor(), durable.cursor(), "{fault:?}");
-                assert_eq!(app.duty_handed, handed, "{fault:?}");
+                assert_eq!(app.duties.handed(), handed, "{fault:?}");
             }
             let queued = app.events.clone();
             let report = app.receive(None).await.unwrap();
@@ -5522,12 +5522,12 @@ async fn test_pending_duty_events_read_errors_leave_delivery_intact() {
     store.fail_scan(b"duty/", 0);
     assert!(crate::app::tests::pending_events(&mut app).await.is_err());
     assert_eq!(app.events, queued);
-    assert_eq!(app.duty_handed, 0);
+    assert_eq!(app.duties.handed(), 0);
     assert_eq!(
         crate::app::tests::pending_events(&mut app).await.unwrap(),
         duties
     );
-    assert_eq!(app.duty_handed, 0);
+    assert_eq!(app.duties.handed(), 0);
     assert_eq!(app.take_events(), duties);
 }
 
@@ -5544,7 +5544,7 @@ async fn test_pending_duty_events_leave_explicit_delivery_available() {
         duties
     );
     assert_eq!(app.events.last(), Some(&AppEvent::PushRemoved));
-    assert_eq!(app.duty_handed, 0);
+    assert_eq!(app.duties.handed(), 0);
     assert_eq!(app.unacknowledged_events().await.unwrap(), duties);
     assert_eq!(app.take_events(), vec![AppEvent::PushRemoved]);
     assert_eq!(
