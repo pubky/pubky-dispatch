@@ -481,16 +481,64 @@ async fn test_silent_service_look_ends_with_a_read_that_gave_way() {
     let (mut s, net) = without_network().await;
     *net.hangs.lock().unwrap() = true;
     let calls = WaitingCalls::default();
-    let _reads = s.app.reads_give_way_to(&calls);
+    let reads = s.app.reads_give_way_to(&calls);
     let comes = async {
         while !net.seen("homeserver asked") {
             tokio::task::yield_now().await;
         }
         calls.add()
     };
-    let (read, _waiting) = ends(join(s.app.receive(None), comes)).await;
+    let (read, waiting) = ends(join(s.app.receive(None), comes)).await;
     assert_eq!(read, Err(AppError::Transport(TransportError::GaveWay)));
     assert!(!net.seen("service failed"));
+    // That look brought nothing, so the next read makes one of its own.
+    drop((reads, waiting));
+    *net.hangs.lock().unwrap() = false;
+    net.log.lock().unwrap().clear();
+    ends(s.app.receive(None)).await.unwrap_err();
+    assert!(net.seen("homeserver asked"));
+}
+
+/// A service that never answers.
+struct Never;
+
+impl Transport for Never {
+    fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+        Box::pin(std::future::pending())
+    }
+
+    fn send(&self, _: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+/// What the look had already found counts though the read beside it gave way: the next read goes
+/// on where the document names.
+#[tokio::test]
+async fn test_silent_service_look_counts_though_the_read_gave_way() {
+    let mut s = Setup::new().await;
+    s.app.receive_known(None).await.unwrap();
+    s.silence(Silence::Unreachable);
+    assert_eq!(s.unanswered().await, 0);
+    s.start_again();
+    s.router.add_transport(ORIGIN, Arc::new(Never));
+    let before = s.looks();
+    let calls = WaitingCalls::default();
+    let reads = s.app.reads_give_way_to(&calls);
+    let (homeserver, me) = (Arc::clone(&s.w.homeserver), s.w.alice.public());
+    let comes = async {
+        while homeserver.identity_reads(&me) == before {
+            tokio::task::yield_now().await;
+        }
+        calls.add()
+    };
+    let (read, waiting) = ends(join(s.app.receive(None), comes)).await;
+    assert_eq!(read.unwrap_err(), TransportError::GaveWay.into());
+    assert_eq!(s.app.own_identity().generation(), 2);
+    drop((reads, waiting));
+    let report = ends(s.app.receive_known(None)).await.unwrap();
+    assert!(followed(&report.events), "{:?}", report.events);
+    assert_eq!(s.looks(), before + 1);
 }
 
 /// A Homeserver that gave the look no answer isn't waited for a second time, though the own

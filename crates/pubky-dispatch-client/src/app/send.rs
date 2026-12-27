@@ -3265,7 +3265,9 @@ impl App {
     ///
     /// # Errors
     ///
-    /// A store failure, or an alarm. A message that can't be delivered now stays queued.
+    /// A store failure, an alarm, or [`crate::error::TransportError::GaveWay`] for a call that
+    /// ended a request to the own Dispatch ([`App::reads_give_way_to`]). A message that can't be
+    /// delivered now stays queued.
     pub async fn flush_outbox(&mut self) -> Result<OutboxReport, AppError> {
         Box::pin(async move {
             let told = self.events.len();
@@ -4688,13 +4690,14 @@ pub(super) fn diagnostic(error: &impl std::fmt::Display) -> String {
     text
 }
 
-/// Whether an error is the app's own (an alarm, the store, its pause) rather than the
-/// network's or the Dispatch's, which the outbox retries.
+/// Whether an error is the app's own (an alarm, the store, its pause, a request it ended for a
+/// call that waits) rather than the network's or the Dispatch's, which the outbox retries.
 pub(super) fn is_local(error: &AppError) -> bool {
-    matches!(
-        error.unkept(),
-        AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused)
-    )
+    error.gave_way()
+        || matches!(
+            error.unkept(),
+            AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused)
+        )
 }
 
 /// A failed try: failed for good only when the Dispatch refused it for good, the Retry column
@@ -4709,6 +4712,7 @@ pub(super) fn is_local(error: &AppError) -> bool {
 /// presented the message's invite code, the try drops the code ([`code_refused`]).
 fn queued_or(error: AppError) -> Result<Tried, AppError> {
     match &error {
+        _ if error.gave_way() => Err(error),
         AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused) => Err(error),
         AppError::Dispatch(ClientError::Dispatch {
             code: ErrorCode::NotAdmitted,
@@ -4826,6 +4830,9 @@ mod tests {
             Ok(Tried::Queued(_))
         ));
         assert!(queued_or(AppError::Store(crate::error::StoreError::Unavailable)).is_err());
+        // Ended by the app for a call that waits, which counts as no try.
+        let ended = AppError::Transport(crate::error::TransportError::GaveWay);
+        assert!(queued_or(ended).is_err());
     }
 
     /// A refusal with an unknown code keeps the message for a bounded time, with a reason of

@@ -654,6 +654,19 @@ fn is_token(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
 }
 
+/// While this is held, no request of the client gives way ([`DispatchClient::to_its_end`]).
+pub(crate) struct ToItsEnd {
+    slot: Arc<Mutex<Weak<WaitingCalls>>>,
+    calls: Weak<WaitingCalls>,
+}
+
+impl Drop for ToItsEnd {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = std::mem::take(&mut self.calls);
+    }
+}
+
 /// A client for one account at one Dispatch, acting with one set of credentials.
 pub struct DispatchClient {
     origin: String,
@@ -883,6 +896,15 @@ impl DispatchClient {
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
         self.give_way_to(calls);
+    }
+
+    /// Have no request of this client, or of the one that takes its place, give way until what
+    /// this returns is dropped. The reads give way again then.
+    pub(crate) fn to_its_end(&self) -> ToItsEnd {
+        self.give_way_to(Weak::new());
+        let slot = Arc::clone(&self.reads_give_way_to);
+        let calls = std::mem::take(&mut *slot.lock().unwrap_or_else(PoisonError::into_inner));
+        ToItsEnd { slot, calls }
     }
 
     /// Have the reads of this client, which takes the place of `before`, give way as those did.

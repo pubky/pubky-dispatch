@@ -995,7 +995,7 @@ impl App {
         let AppError::Kept { batch_id, error } = error else {
             return Ok(error);
         };
-        if super::send::is_local(&error) {
+        if super::send::is_local(&error) && !error.gave_way() {
             return Ok(AppError::Kept { batch_id, error });
         }
         let kept: Option<PendingBatch> = self.reader().get(&pending_key(&batch_id)).await?;
@@ -1196,7 +1196,8 @@ impl App {
     ///
     /// # Errors
     ///
-    /// A store failure, or an alarm.
+    /// A store failure, an alarm, or [`crate::error::TransportError::GaveWay`] for a call that
+    /// ended it ([`App::reads_give_way_to`]).
     pub async fn send_kept_batches(&mut self) -> Result<KeptBatchesLeft, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
@@ -1293,8 +1294,11 @@ impl App {
             }
             let batch = self.without_stale_cursor(Batch::from_body(pending.body.clone())?)?;
             // It is kept whatever becomes of this try, so a call that still reads needn't wait
-            // for its answer ([`App::reads_give_way_to`]).
+            // for its answer ([`App::reads_give_way_to`]), nor begin it.
             self.client.give_way_as_reads();
+            if self.client.call_waits() {
+                return Err(crate::error::TransportError::GaveWay.into());
+            }
             // Never sent, as its record shows: no answer of it can be ambiguous, so it has
             // no window, and goes out as a first send would, an attempt in it only while the
             // app may attempt (Dispatch spec 12.4).
@@ -1597,10 +1601,18 @@ impl App {
     ) -> crate::transport::BoxFuture<'a, Result<Submitted, AppError>> {
         // A provider change can resume this write from inside a read. Keep the
         // guarded submission and its service-time read off that caller's stack.
-        match &pending.first_send {
-            None => Box::pin(self.submit(batch)),
-            Some(first) => Box::pin(self.submit_guarded(id, pending, batch, first)),
-        }
+        Box::pin(async move {
+            // One with a deadline for its first send or an own `attempt` runs to its end once it
+            // is begun, whoever sends it: ended in between, it would stand as one that may have
+            // arrived, which only its answer window settles.
+            let runs_on =
+                pending.first_send.is_some() || !super::provider::attempts_in(batch).is_empty();
+            let _to_its_end = runs_on.then(|| self.client.to_its_end());
+            match &pending.first_send {
+                None => self.submit(batch).await,
+                Some(first) => self.submit_guarded(id, pending, batch, first).await,
+            }
+        })
     }
 
     async fn submit_guarded(

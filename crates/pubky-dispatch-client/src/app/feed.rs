@@ -74,7 +74,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::pin;
 use std::sync::Arc;
 
-use futures_util::future::{Either, maybe_done, select};
+use futures_util::future::{Either, FutureExt, maybe_done, select};
 use pubky_dispatch_core::chain::{
     ChainEnvelope, ItemType, ServiceTransition, SignedHead, Verifier,
 };
@@ -580,6 +580,8 @@ impl App {
     /// own `identity.json` at the Homeserver. What that came to is returned only if the read
     /// failed without the service's answer. The two go at the same time, so a device without
     /// network waits for one time-out, not for two. A call that waits ends a look still under way.
+    /// So does a read the app ended itself ([`App::reads_give_way_to`]): what the look had found by
+    /// then counts, and one without an answer yet is made again by the next read.
     async fn receive_and_look(
         &mut self,
         wait: Option<u32>,
@@ -590,25 +592,34 @@ impl App {
             let result = self.receive_once(wait, budget, admission_declined).await;
             return (result, None);
         }
+        let tried_before = self.own_doc_tried.clone();
         let mut look = Box::pin(maybe_done(self.read_own_doc()));
         let read = Box::pin(self.receive_once(wait, budget, admission_declined));
         let result = match select(read, look.as_mut()).await {
             Either::Left((result, _)) => result,
             Either::Right(((), read)) => read.await,
         };
-        // A read the app ended itself waits for no look either ([`App::reads_give_way_to`]).
-        let unanswered = |error: &AppError| match error.unkept() {
-            AppError::Transport(error) => *error != crate::error::TransportError::GaveWay,
-            error => matches!(error, AppError::Dispatch(_)),
+        let unanswered = |error: &AppError| {
+            matches!(
+                error.unkept(),
+                AppError::Transport(_) | AppError::Dispatch(_)
+            )
         };
         if !(self.state.health.unanswered() && result.as_ref().is_err_and(unanswered)) {
             return (result, None);
         }
-        match &budget.calls {
-            Some(calls) => {
-                select(look.as_mut(), pin!(calls.called())).await;
+        if result.as_ref().is_err_and(AppError::gave_way) {
+            if look.as_mut().now_or_never().is_none() {
+                self.own_doc_tried = tried_before;
+                return (result, None);
             }
-            None => look.as_mut().await,
+        } else {
+            match &budget.calls {
+                Some(calls) => {
+                    select(look.as_mut(), pin!(calls.called())).await;
+                }
+                None => look.as_mut().await,
+            }
         }
         let looked = match look.as_mut().take_output() {
             Some(Ok(Some(doc))) => Looked::Found(Box::new(doc)),

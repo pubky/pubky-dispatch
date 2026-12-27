@@ -9,19 +9,23 @@ use std::sync::{Arc, Mutex};
 use futures_util::future::{Either, select};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::records::{AppRecord, AppRecordBody};
 
 use super::feed_wait::{Setup, note_to};
+use super::moves::{self, NEXT};
+use super::own_record::{delivers, list_renewal};
 use super::protocol_reads::raise_epoch;
 use super::shared_flows::{ids, items, phone_with_an_earlier_cert_view, value};
 use super::*;
 use crate::app::health::ServiceHealth;
+use crate::app::provider::ProviderStatus;
 use crate::app::{
-    AppError, ClaimOp, KeptBatchesLeft, OpBatch, RecordTarget, Refusal, WaitingCall, WaitingCalls,
-    Woken,
+    AppError, ClaimOp, Delivery, KeptBatchesLeft, OpBatch, RecordTarget, RecoveryStep, Refusal,
+    WaitingCall, WaitingCalls, Woken,
 };
 use crate::client::Submitted;
 use crate::error::TransportError;
-use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Router};
+use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault, Router};
 use crate::transport::{BoxFuture, FirstSend, Request, Response, Transport};
 
 /// How often a held request looks whether it may go on. Past that it ends as a transport ends
@@ -45,15 +49,19 @@ impl Holding {
     }
 
     fn over(w: &World, router: &Router) -> Arc<Self> {
-        let holding = Arc::new(Self {
-            inner: w.dispatch.transport(),
+        let holding = Self::before(w.dispatch.transport());
+        router.add(ORIGIN, Arc::clone(&holding) as Arc<dyn Transport>);
+        holding
+    }
+
+    fn before(inner: Arc<dyn Transport>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
             next: Mutex::default(),
             arrives: AtomicBool::default(),
             held: AtomicBool::default(),
             go_on: AtomicBool::default(),
-        });
-        router.add(ORIGIN, Arc::clone(&holding) as Arc<dyn Transport>);
-        holding
+        })
     }
 
     fn hold(&self, path: &'static str) {
@@ -662,4 +670,338 @@ async fn test_reads_go_on_giving_way_with_another_client() {
             .await;
         assert!(read_gave_way(read), "{reloads}");
     }
+}
+
+/// Save a batch whose first try never leaves the app: with a deadline for its first send, with an
+/// own `attempt`, or with neither.
+async fn kept_unsent(s: &Setup, app: &mut App, what: &str) {
+    let (_, user) = user_write(s, app, what).await;
+    let (batch, path) = match what {
+        "a deadline" => {
+            let before = s.w.clock.now_ms() + 60_000;
+            (user.first_send_before(before), "limit=0")
+        }
+        "an attempt" => {
+            let attempt = ClaimOp::attempt([7; 32], 0, [8; 16], 3_600, None);
+            (OpBatch::new().op(attempt.kind()), "/ops")
+        }
+        _ => (user, "/ops"),
+    };
+    let (path, after) = (path.into(), 0);
+    s.w.dispatch.fail_next(Fault::Unreachable { path, after });
+    let error = app.submit_batch(batch).await.unwrap_err();
+    assert!(error.kept_batch().is_some(), "{what}: {error:?}");
+    let kept = app.kept_in_order().await.unwrap();
+    assert!(kept[0].1.kept_ms.is_none(), "{what}: never sent");
+}
+
+/// A kept batch with a deadline for its first send, or with an own `attempt`, runs to its answer
+/// also when a read sends it again, the reading of the time included: cut short, it would stand
+/// as one that may have arrived. The read goes on giving way after it.
+#[tokio::test]
+async fn test_kept_first_send_and_attempt_run_to_their_answer_in_a_read() {
+    for (what, path) in [
+        ("a deadline", "limit=0"),
+        ("a deadline", "/ops"),
+        ("an attempt", "/ops"),
+    ] {
+        let s = Setup::new(false);
+        let mut app = s.join("wallet").await;
+        kept_unsent(&s, &mut app, what).await;
+        let before = s.w.dispatch.applied().len();
+        let holding = Holding::of(&s);
+        let calls = WaitingCalls::default();
+        let _reads = app.reads_give_way_to(&calls);
+        holding.hold(path);
+        let read = holding
+            .while_a_call_waits(app.receive(None), &calls, true)
+            .await;
+        let kept = app.kept_in_order().await.unwrap();
+        let stamped = kept.first().map(|(_, batch)| batch.kept_ms.is_some());
+        let sent = s.w.dispatch.applied().len() - before;
+        assert_eq!((stamped, sent), (None, 1), "{what}, {path}: {read:?}");
+        read.unwrap();
+
+        holding.hold("/feed");
+        let read = holding
+            .while_a_call_waits(app.receive(None), &calls, false)
+            .await;
+        assert!(read_gave_way(read), "{what}, {path}");
+        // Past the deadline nothing is left that a later write would wait for.
+        s.w.clock.advance_ms(60_001);
+        let (_, batch) = user_write(&s, &mut app, "later").await;
+        app.submit_batch(batch).await.unwrap();
+    }
+}
+
+/// So does the first send of a new one while the reads give way.
+#[tokio::test]
+async fn test_time_read_of_a_new_first_send_does_not_give_way_as_a_read() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let (_, batch) = user_write(&s, &mut app, "n1").await;
+    let batch = batch.first_send_before(s.w.clock.now_ms() + 60_000);
+    let holding = Holding::of(&s);
+    let calls = WaitingCalls::default();
+    let _reads = app.reads_give_way_to(&calls);
+    holding.hold("limit=0");
+    let told = holding.submit(&mut app, batch, &calls, true).await;
+    assert!(told.is_ok(), "{told:?}");
+}
+
+/// While a call waits, a read begins to send no kept batch, whatever is in it and whether or not
+/// one try of it left: each stays as it is, and goes with the next read.
+#[tokio::test]
+async fn test_kept_batch_is_not_begun_in_a_read_while_a_call_waits() {
+    for (what, tried) in [
+        ("a deadline", false),
+        ("a deadline", true),
+        ("an attempt", false),
+        ("an attempt", true),
+        ("neither", false),
+        ("neither", true),
+    ] {
+        let s = Setup::new(false);
+        let mut app = s.join("wallet").await;
+        kept_unsent(&s, &mut app, what).await;
+        // Its transport carries a first send with a deadline.
+        Holding::of(&s);
+        if tried {
+            let path = "/ops".into();
+            s.w.dispatch.fail_next(Fault::LoseAnswer { path });
+            app.receive(None).await.unwrap();
+        }
+        let before = app.kept_in_order().await.unwrap()[0].1.kept_ms;
+        assert_eq!(before.is_some(), tried, "{what}");
+        let calls = WaitingCalls::default();
+        let _reads = app.reads_give_way_to(&calls);
+        let waiting = calls.add();
+        let requests = s.router.log().len();
+        // As a call that knows the service's time already sends them, and as one that begins.
+        assert!(read_gave_way(app.resume_batches().await), "{what}, {tried}");
+        assert!(read_gave_way(app.receive(None).await), "{what}, {tried}");
+        let sent = s.router.log().len() - requests;
+        assert_eq!(sent, 0, "{what}, {tried}: nothing is sent");
+        let kept = app.kept_in_order().await.unwrap();
+        assert_eq!(kept[0].1.kept_ms, before, "{what}, {tried}");
+        drop(waiting);
+        app.receive(None).await.unwrap();
+        let kept = app.kept_in_order().await.unwrap();
+        assert!(kept.is_empty(), "{what}, {tried}");
+    }
+}
+
+/// A batch its call decides anew at the next try isn't kept when it never left, also when the
+/// request before it was ended.
+#[tokio::test]
+async fn test_unsent_batch_of_a_request_that_gave_way_is_forgotten() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    kept_unsent(&s, &mut app, "neither").await;
+    let ended = AppError::Kept {
+        batch_id: app.kept_in_order().await.unwrap()[0].0,
+        error: Box::new(TransportError::GaveWay.into()),
+    };
+    let told = app.forget_unapplied(ended).await.unwrap();
+    assert_eq!(told, AppError::from(TransportError::GaveWay));
+    assert!(app.kept_in_order().await.unwrap().is_empty());
+}
+
+/// An ended read of a record is no answer about it, so the copy the app holds isn't given for one.
+/// A look at the feed for a push gives way like any other read.
+#[tokio::test]
+async fn test_ended_read_gives_no_kept_copy_and_no_preview() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let (_, batch) = user_write(&s, &mut app, "n1").await;
+    app.submit_batch(batch).await.unwrap();
+    let holding = Holding::of(&s);
+    let calls = WaitingCalls::default();
+    let _reads = app.reads_give_way_to(&calls);
+    holding.hold("/records/");
+    let of = target("n1");
+    let read = holding
+        .while_a_call_waits(app.read_record_fresh(&of), &calls, false)
+        .await;
+    assert!(read_gave_way(read));
+    holding.hold("/feed");
+    let read = holding.while_a_call_waits(app.peek(), &calls, false).await;
+    assert!(read_gave_way(read));
+}
+
+/// A flush whose own requests ended tells it, and takes the app's Dispatch for no silent one: the
+/// next flush sends the message.
+#[tokio::test]
+async fn test_flush_that_gave_way_leaves_the_message_to_the_next_one() {
+    for path in ["/ops", "/directory"] {
+        let s = Setup::new(false);
+        let store = Arc::new(MemoryStore::new());
+        let mut app = s
+            .join_on("wallet", Arc::clone(&store) as Arc<dyn StateStore>)
+            .await;
+        let msg_id = app.queue(note_to(s.w.bob.public(), "hello")).await.unwrap();
+        if path == "/ops" {
+            kept_unsent(&s, &mut app, "neither").await;
+        } else {
+            let id = app.app_id();
+            drop(app);
+            let env =
+                s.w.signer
+                    .env_with(store, Arc::clone(&s.router) as Arc<dyn Transport>);
+            app = App::load(env, s.protocol.clone(), World::config(), id)
+                .await
+                .unwrap();
+        }
+        let holding = Holding::of(&s);
+        let calls = WaitingCalls::default();
+        let reads = app.reads_give_way_to(&calls);
+        holding.hold(path);
+        let flushed = holding
+            .while_a_call_waits(app.flush_outbox(), &calls, false)
+            .await;
+        assert!(read_gave_way(flushed), "{path}");
+        let queued = app.delivery(&msg_id).await.unwrap().unwrap();
+        assert!(
+            matches!(queued, Delivery::Queued { tries: 0, .. }),
+            "{path}: {queued:?}"
+        );
+        drop(reads);
+        app.flush_outbox().await.unwrap();
+        assert!(s.peer.received().contains(&msg_id), "{path}");
+    }
+}
+
+/// A look at the directory for a renewal the own `identity.json` lists isn't paced as a failed one
+/// if it ended for a call: the next read takes the renewal.
+#[tokio::test]
+async fn test_look_for_a_renewal_that_gave_way_is_made_by_the_next_read() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let old = app.cert().clone();
+    s.w.clock.advance_ms(1_000);
+    let now = s.w.clock.now_ms();
+    let renewed = cert_for(&s.w.alice, &app_keys("wallet"), now, &["sample-a"]);
+    list_renewal(&s.w, app.app_id(), &old, &renewed);
+    let record = AppRecordBody::new(&renewed, app.protocols.accepts(&renewed), now);
+    let record = AppRecord::sign(&app_keys("wallet"), record).unwrap();
+    delivers(&s.w, &record);
+    app.refresh_identity().await.unwrap();
+    assert_eq!(app.cert().hash(), old.hash());
+    let holding = Holding::of(&s);
+    let calls = WaitingCalls::default();
+    let reads = app.reads_give_way_to(&calls);
+    holding.hold("/directory");
+    let read = holding
+        .while_a_call_waits(app.receive(None), &calls, false)
+        .await;
+    assert!(read_gave_way(read));
+    drop(reads);
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cert().hash(), renewed.hash());
+}
+
+/// Nor is a read of the directory for the certificate of a write's writer: the next read of the
+/// record takes the write.
+#[tokio::test]
+async fn test_writer_lookup_that_gave_way_is_made_by_the_next_read() {
+    let (w, router, mut phone, target, key) = phone_with_an_earlier_cert_view().await;
+    let holding = Holding::over(&w, &router);
+    let calls = WaitingCalls::default();
+    let reads = phone.reads_give_way_to(&calls);
+    holding.hold("/directory");
+    let read = holding
+        .while_a_call_waits(phone.read_record_fresh(&target), &calls, false)
+        .await;
+    assert!(read_gave_way(read));
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+    drop(reads);
+    phone.read_record_fresh(&target).await.unwrap();
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(ids(held.content.value()), vec!["b"]);
+}
+
+/// A check for a move that ended says nothing of the move, and asks the Homeserver for nothing
+/// on account of the service.
+#[tokio::test]
+async fn test_ended_check_for_a_move_gives_no_status() {
+    let w = World::new();
+    let router = moves::Router::of(&w);
+    let (mut app, freeze, _, _) = moves::waiting_for_the_move(&w, &router).await;
+    w.dispatch.unfreeze(&freeze).unwrap();
+    let holding = Holding::before(w.dispatch.transport());
+    router.add_transport(ORIGIN, Arc::clone(&holding) as Arc<dyn Transport>);
+    let calls = WaitingCalls::default();
+    let reads = app.reads_give_way_to(&calls);
+    holding.hold("limit=0");
+    let looks = || w.homeserver.identity_reads(&w.alice.public());
+    let before = looks();
+    let followed = holding
+        .while_a_call_waits(app.follow_provider(), &calls, false)
+        .await;
+    assert_eq!(followed, Err(AppError::from(TransportError::GaveWay)));
+    // The one before the service is asked.
+    assert_eq!(looks(), before + 1);
+    drop(reads);
+    let followed = app.follow_provider().await.unwrap();
+    assert_eq!(followed, ProviderStatus::MoveCancelled);
+}
+
+/// The same for a service that asked for its recovery: the notice held is no answer of now.
+#[tokio::test]
+async fn test_ended_check_of_a_recovery_notice_gives_no_status() {
+    use pubky_dispatch_core::http::{NoticeReason, RecoveryNotice};
+
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let notice = RecoveryNotice {
+        generation: 1,
+        reason: NoticeReason::Behind,
+        permanent: false,
+    };
+    s.w.dispatch.fail_next(Fault::Error {
+        path: "/feed".into(),
+        code: ErrorCode::RecoveryRequired,
+        current: notice.to_current(),
+    });
+    assert!(app.receive(None).await.unwrap().stopped);
+    let holding = Holding::of(&s);
+    let calls = WaitingCalls::default();
+    let reads = app.reads_give_way_to(&calls);
+    holding.hold("limit=0");
+    let followed = holding
+        .while_a_call_waits(app.follow_provider(), &calls, false)
+        .await;
+    assert_eq!(followed, Err(AppError::from(TransportError::GaveWay)));
+    assert!(app.recovery_required().is_some());
+    drop(reads);
+    let followed = app.follow_provider().await.unwrap();
+    assert_eq!(followed, ProviderStatus::Current);
+}
+
+/// A provider loss isn't dated without the document that opens the new sequence only because the
+/// read for it ended: the step runs again and dates it by the recovery record.
+#[tokio::test]
+async fn test_loss_is_not_dated_by_a_read_that_gave_way() {
+    let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+    let (lost, serving) = moves::lost_then_key_changes(Arc::clone(&store), 1).await;
+    let declared = lost.next.lock().recovery_declared_at.unwrap();
+    lost.w.clock.advance_ms(3_600_000);
+    let mut app = moves::load_loss(&lost, store).await.unwrap();
+    app.refresh_identity().await.unwrap();
+    let holding = Holding::before(serving.transport());
+    lost.router
+        .add_transport(NEXT, Arc::clone(&holding) as Arc<dyn Transport>);
+    let calls = WaitingCalls::default();
+    let reads = app.reads_give_way_to(&calls);
+    holding.hold(":1&limit=1");
+    let read = holding
+        .while_a_call_waits(app.receive(None), &calls, false)
+        .await;
+    assert!(read_gave_way(read));
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.step, RecoveryStep::Register);
+    drop(reads);
+    app.receive(None).await.unwrap();
+    let info = app.recovery_info().await.unwrap().unwrap();
+    assert_eq!(info.loss.declared_at_ms, declared);
 }
