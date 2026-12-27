@@ -474,7 +474,7 @@ impl App {
                 guard.done();
                 return Ok(status);
             }
-            guard.finish(self, result)
+            guard.finish(result)
         })
         .await
     }
@@ -863,7 +863,7 @@ impl App {
     }
 
     pub(crate) async fn reload_now(&mut self) -> Result<(), AppError> {
-        self.reload = true;
+        self.request_reload();
         self.ready_local().await
     }
 

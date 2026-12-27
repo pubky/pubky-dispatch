@@ -5486,7 +5486,7 @@ async fn test_pending_duty_events_reload_after_each_failed_commit() {
                     kept,
                     "{fault:?}"
                 );
-                assert!(!app.reload, "{fault:?}: automatic reload completed");
+                assert!(!app.needs_reload(), "{fault:?}: automatic reload completed");
                 assert_eq!(app.cursor(), durable.cursor(), "{fault:?}");
                 assert_eq!(app.duties.handed(), handed, "{fault:?}");
             }

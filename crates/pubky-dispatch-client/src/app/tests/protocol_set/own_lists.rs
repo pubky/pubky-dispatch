@@ -174,7 +174,7 @@ async fn test_own_list_read_app_reloaded_after_a_failed_save_reads_the_lists_aga
         let mut tx = c.app.tx().unwrap();
         tx.put(STUB_SEEN, &()).unwrap();
         assert_eq!(c.app.commit(tx).await.is_err(), fails);
-        assert_eq!(c.app.reload, fails);
+        assert_eq!(c.app.needs_reload(), fails);
         read(&mut c.app, 1).await;
         assert_eq!(c.lists_read(), before + 1 + usize::from(fails));
         c.assert_told(&[X]).await;

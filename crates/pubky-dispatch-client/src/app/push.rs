@@ -593,7 +593,7 @@ impl App {
             let result = self
                 .push_flow(relay, relay_url, device_token, replaces, prior)
                 .await;
-            guard.finish(self, result)
+            guard.finish(result)
         })
         .await
     }
@@ -636,7 +636,7 @@ impl App {
                     None,
                 )
                 .await;
-            guard.finish(self, result)
+            guard.finish(result)
         })
         .await
     }
@@ -675,7 +675,7 @@ impl App {
                 .push_flow(relay, &held.relay_url, &held.device_token, replaces, prior)
                 .await
                 .map(Some);
-            guard.finish(self, result)
+            guard.finish(result)
         })
         .await
     }
@@ -826,7 +826,7 @@ impl App {
                 Ok(())
             }
             .await;
-            guard.finish(self, result)
+            guard.finish(result)
         })
         .await
     }

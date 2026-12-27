@@ -5632,7 +5632,7 @@ impl App {
             })
         })
         .await;
-        guard.finish(self, result)
+        guard.finish(result)
     }
 
     async fn record_source_current(

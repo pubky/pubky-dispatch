@@ -865,7 +865,7 @@ struct RenewalChanges {
 
 /// Held while a step changes the app's memory ahead of the store. Dropped before the step
 /// ended well, by an error or because the host dropped the call, it has the next call read
-/// the store again ([`App::reload`]).
+/// the store again ([`App::ready_local`]).
 struct ReloadGuard(Option<Arc<AtomicBool>>);
 
 impl ReloadGuard {
@@ -873,9 +873,10 @@ impl ReloadGuard {
         self.0 = None;
     }
 
-    fn finish<T>(self, app: &mut App, result: Result<T, AppError>) -> Result<T, AppError> {
-        app.reload |= result.is_err();
-        self.done();
+    fn finish<T>(self, result: Result<T, AppError>) -> Result<T, AppError> {
+        if result.is_ok() {
+            self.done();
+        }
         result
     }
 }
@@ -898,10 +899,11 @@ pub struct App {
     /// On the heap: every caller that holds the app by value has its size on the stack.
     state: Box<AppState>,
     client: DispatchClient,
-    /// The next state-changing call must reload from the store.
-    reload: bool,
-    /// A [`ReloadGuard`] was dropped: a reload is owed, as with `reload`.
-    interrupted: Arc<AtomicBool>,
+    /// A step failed, was dropped or saw another session's changes. Only a reload
+    /// clears this flag, even if a later step or save succeeds.
+    step_needs_reload: Arc<AtomicBool>,
+    /// A failed or interrupted save also blocks reads until the app reloads.
+    save_needs_reload: bool,
     /// Whether this run resolved the base its next record builds on after a load (Dispatch
     /// spec 4.2, "The base after a load"; `STATE.md`, "The base after a load"): false after
     /// a load until an answer whose entry verifies, or has none, is taken, or the app went on
@@ -918,8 +920,6 @@ pub struct App {
     /// The restore that made this app went on with the store as it was
     /// ([`App::already_restored`]). In memory only.
     already_restored: bool,
-    /// A failed or interrupted save may have left memory and the store out of sync.
-    save_needs_reload: bool,
     /// The service time record changed and goes with the next commit.
     service_time_dirty: bool,
     /// The held alarm still needs a confirmed durable commit.
@@ -1163,13 +1163,12 @@ impl App {
             ns,
             state,
             client,
-            reload: false,
-            interrupted: Arc::default(),
+            step_needs_reload: Arc::default(),
+            save_needs_reload: false,
             base_read: !loaded,
             renewed_since_base: false,
             own_key_checked: !loaded,
             already_restored: false,
-            save_needs_reload: false,
             service_time_dirty: false,
             alarm_dirty: false,
             pending_health: None,
@@ -3481,7 +3480,6 @@ impl App {
     pub(crate) async fn commit(&mut self, mut tx: Tx) -> Result<(), AppError> {
         // Dropping the future can lose the store's answer. A successful save resolves
         // only this transaction, even when it runs during a reload.
-        let reload = std::mem::replace(&mut self.reload, true);
         let save_needs_reload = std::mem::replace(&mut self.save_needs_reload, true);
         let duties = tx.take_reports();
         let renewal = tx.renewal.take();
@@ -3506,7 +3504,6 @@ impl App {
         .await;
         match result {
             Ok(()) => {
-                self.reload = reload;
                 self.save_needs_reload = save_needs_reload;
                 self.service_time_dirty = false;
                 self.alarm_dirty = false;
@@ -3543,12 +3540,17 @@ impl App {
 
     /// Take before the first await or fallible call of a step that changes memory first.
     fn guard_step(&self) -> ReloadGuard {
-        ReloadGuard(Some(Arc::clone(&self.interrupted)))
+        ReloadGuard(Some(Arc::clone(&self.step_needs_reload)))
     }
 
-    /// Whether the state in memory may be ahead of the store.
+    /// Reload before the next change, as after dropping a step.
+    fn request_reload(&mut self) {
+        self.step_needs_reload.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the state in memory may differ from the store.
     fn needs_reload(&self) -> bool {
-        self.reload || self.interrupted.load(Ordering::Relaxed)
+        self.save_needs_reload || self.step_needs_reload.load(Ordering::Relaxed)
     }
 
     /// Refuse reads after a failed or interrupted save until the app reloads from the store.
@@ -3593,8 +3595,7 @@ impl App {
             // queued: a replay that fails is made again by the next call.
             let kept = self.kept_duties_noted().await?;
             self.duties.replay(&mut self.events, kept);
-            self.reload = false;
-            self.interrupted.store(false, Ordering::Relaxed);
+            self.step_needs_reload.store(false, Ordering::Relaxed);
             self.save_needs_reload = false;
         }
         self.keep_read_decisions().await?;

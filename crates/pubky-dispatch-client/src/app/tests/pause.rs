@@ -1365,7 +1365,7 @@ async fn test_pause_in_the_middle_of_a_page_keeps_what_the_read_did_before() {
         assert_eq!(report.cursor.seq, note - 1);
         assert_eq!(loaded.cursor(), report.cursor);
         // What the host reads next is what the store holds.
-        assert!(!loaded.reload);
+        assert!(!loaded.needs_reload());
         drop(loaded);
         let stored = w.load(me).await;
         assert_eq!(stored.pause().map(|pause| pause.n), Some(1));
