@@ -24,7 +24,7 @@
 use std::pin::pin;
 use std::sync::Arc;
 
-use futures_util::future::{Either, select};
+use futures_util::future::{Either, FutureExt, select};
 use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc, VersionOrder};
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -132,7 +132,7 @@ impl App {
                 return Err(Refusal::Gone.into());
             }
             let answer = self.ask_own_identity().await;
-            self.take_own_identity(answer).await
+            self.take_own_identity(answer, false).await
         })
         .await
     }
@@ -149,8 +149,11 @@ impl App {
     ///
     /// # Errors
     ///
-    /// As [`App::read_claim`]. The call then returns without waiting for the Homeserver, and
-    /// takes nothing of its answer.
+    /// As [`App::read_claim`]. The call then returns without waiting for the Homeserver. An
+    /// answer of it that is there by then is taken all the same: what it shows, such as an alarm
+    /// or an account that isn't erased (Dispatch spec 12.7), may not show again. An alarm it
+    /// raises, or a store failure while it is taken, is returned in place of the claim's error,
+    /// unless that is one of the two itself.
     pub async fn read_claim_and_identity(
         &mut self,
         claim_key: &[u8; 32],
@@ -164,11 +167,35 @@ impl App {
                 let identity = pin!(self.ask_own_identity());
                 let claim = pin!(self.read_claim(claim_key));
                 match select(claim, identity).await {
-                    Either::Left((claim, identity)) => (claim?, identity.await),
-                    Either::Right((answer, claim)) => (claim.await?, answer),
+                    Either::Left((Ok(claim), identity)) => (Ok(claim), identity.await),
+                    Either::Left((Err(error), identity)) => match identity.now_or_never() {
+                        Some(answer) => (Err(error), answer),
+                        None => return Err(error),
+                    },
+                    Either::Right((answer, claim)) => (claim.await, answer),
                 }
             };
-            Ok((claim, self.take_own_identity(answer).await))
+            let claim = match claim {
+                Ok(claim) => claim,
+                Err(error) => {
+                    // The state is as every call begins with it, also where the store failed the
+                    // claim, and the service is asked for nothing more.
+                    let taken = match self.reload_if_needed().await {
+                        Ok(()) => self.take_own_identity(answer, true).await,
+                        Err(error) => Err(error),
+                    };
+                    // An alarm or a store failure is this app's own, never hidden behind a
+                    // claim that couldn't be read.
+                    let is_own = |error: &AppError| {
+                        matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_))
+                    };
+                    return Err(match taken {
+                        Err(own) if is_own(&own) && !is_own(&error) => own,
+                        _ => error,
+                    });
+                }
+            };
+            Ok((claim, self.take_own_identity(answer, false).await))
         })
         .await
     }
@@ -189,9 +216,12 @@ impl App {
     }
 
     /// Take what [`App::ask_own_identity`] got: every check of the copy, and the confirmation.
+    /// When `silent`, the own service is asked for nothing that the copy calls for
+    /// ([`App::take_own_copy_in_silence`]).
     async fn take_own_identity(
         &mut self,
         answer: OwnIdentityAnswer,
+        silent: bool,
     ) -> Result<IdentityRefresh, AppError> {
         let OwnIdentityAnswer { start, read } = answer;
         self.own_doc_tried = Some(start.clone());
@@ -204,8 +234,14 @@ impl App {
         // The read's own time: taking the copy may commit and fetch keys first, and the
         // confirmation is only as fresh as the read (Dispatch spec 12.6).
         let served = doc.version();
-        let newer = self.take_own_copy(doc).await?;
+        let before = self.state.own_doc.version();
+        if silent {
+            self.take_own_copy_in_silence(doc).await?;
+        } else {
+            self.take_own_copy(doc).await?;
+        }
         let held = self.state.own_doc.version();
+        let newer = held > before;
         if served != held {
             return Ok(IdentityRefresh::Older { served });
         }
