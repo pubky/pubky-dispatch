@@ -581,7 +581,7 @@ impl App {
     /// failed without the service's answer. The two go at the same time, so a device without
     /// network waits for one time-out, not for two. A call that waits ends a look still under way.
     /// So does a read the app ended itself ([`App::reads_give_way_to`]): what the look had found by
-    /// then counts, and one without an answer yet is made again by the next read.
+    /// then counts. One without an answer yet counts as tried, as any other does.
     async fn receive_and_look(
         &mut self,
         wait: Option<u32>,
@@ -592,7 +592,6 @@ impl App {
             let result = self.receive_once(wait, budget, admission_declined).await;
             return (result, None);
         }
-        let tried_before = self.own_doc_tried.clone();
         let mut look = Box::pin(maybe_done(self.read_own_doc()));
         let read = Box::pin(self.receive_once(wait, budget, admission_declined));
         let result = match select(read, look.as_mut()).await {
@@ -610,7 +609,6 @@ impl App {
         }
         if result.as_ref().is_err_and(AppError::gave_way) {
             if look.as_mut().now_or_never().is_none() {
-                self.own_doc_tried = tried_before;
                 return (result, None);
             }
         } else {

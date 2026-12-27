@@ -491,12 +491,15 @@ async fn test_silent_service_look_ends_with_a_read_that_gave_way() {
     let (read, waiting) = ends(join(s.app.receive(None), comes)).await;
     assert_eq!(read, Err(AppError::Transport(TransportError::GaveWay)));
     assert!(!net.seen("service failed"));
-    // That look brought nothing, so the next read makes one of its own.
+    // That look brought nothing, and the next one is due when it would have been anyway.
     drop((reads, waiting));
     *net.hangs.lock().unwrap() = false;
-    net.log.lock().unwrap().clear();
-    ends(s.app.receive(None)).await.unwrap_err();
-    assert!(net.seen("homeserver asked"));
+    for due in [false, true] {
+        net.log.lock().unwrap().clear();
+        ends(s.app.receive(None)).await.unwrap_err();
+        assert_eq!(net.seen("homeserver asked"), due);
+        s.w.clock.advance_ms(DOC_CACHE_MS);
+    }
 }
 
 /// A service that never answers.
