@@ -574,6 +574,15 @@ impl RecordContent {
         }
     }
 
+    /// Newest generation in which this permanent record was seen live
+    /// (Dispatch spec 10.3.1). A delete keeps the last such observation.
+    fn live_in(&self, policy: &Policy, held: Option<u64>, generation: u64) -> Option<u64> {
+        if policy.permanent.is_none() || *self == RecordContent::Deleted {
+            return held;
+        }
+        Some(held.map_or(generation, |prior| prior.max(generation)))
+    }
+
     /// Whether the value isn't open for now only: its key isn't held yet.
     fn waits_for_key(&self) -> bool {
         matches!(self, Self::Unreadable(Unopened::KeyNotHeld { .. }))
@@ -1326,7 +1335,23 @@ pub(crate) struct Evidence<'a> {
     observation: ObservationSource,
 }
 
-impl Evidence<'_> {
+impl<'a> Evidence<'a> {
+    /// A reread can show a different write under the same key. Only the same
+    /// signed operation can keep its earlier proof or feed stub (Dispatch wire 6.2).
+    fn from_view(view: &'a SharedRecordView, at: CurrentAt, prior: Option<&Self>) -> Self {
+        let same = prior.filter(|e| *e.op == view.op);
+        Self {
+            op: &view.op,
+            cert: Some(&view.cert),
+            proof: view.proof.as_ref().or_else(|| same.and_then(|e| e.proof)),
+            stub: same.and_then(|e| e.stub),
+            view_version: Some(RecordVersion::new(view.generation, view.version)),
+            view_revision: Some(view.revision),
+            current_at: at,
+            observation: at.observation(view.divergent),
+        }
+    }
+
     /// Whether it is this app's own write, settled by the answer to its batch.
     fn settles_own(&self) -> bool {
         self.stub.is_none() && matches!(self.observation, ObservationSource::Applied)
@@ -2800,16 +2825,7 @@ impl App {
             return Ok(None);
         }
         let ObservedView { view, at, .. } = *observed;
-        let evidence = Evidence {
-            op: &view.op,
-            cert: Some(&view.cert),
-            proof: view.proof.as_ref(),
-            stub: None,
-            view_version: Some(RecordVersion::new(view.generation, view.version)),
-            view_revision: Some(view.revision),
-            current_at: at,
-            observation: at.observation(view.divergent),
-        };
+        let evidence = Evidence::from_view(&view, at, None);
         let tx = self.tx()?;
         match self
             .accept_write(
@@ -3877,16 +3893,7 @@ impl App {
             return Ok(WriteRead::NoWrite);
         }
         let at = at.with_upload_coverage(covers_uploads && key == view.key);
-        let evidence = Evidence {
-            op: &view.op,
-            cert: Some(&view.cert),
-            proof: view.proof.as_ref(),
-            stub: None,
-            view_version: Some(RecordVersion::new(view.generation, view.version)),
-            view_revision: Some(view.revision),
-            current_at: at,
-            observation: at.observation(view.divergent),
-        };
+        let evidence = Evidence::from_view(view, at, None);
         let read = self.read_write(&evidence, expect, key, tx).await?;
         // An earlier view can supply the signed write, while the latest upload's
         // divergence remains unknown (Dispatch wire 7.4.14).
@@ -4029,25 +4036,7 @@ impl App {
             } else {
                 WriterView::Historical
             };
-            // A re-read of the feed operation keeps its stub and proof. When the view
-            // shows another operation, both acceptance and refusal judge only that one.
-            let same = current_view.op == *evidence.op;
-            evidence = Evidence {
-                op: &current_view.op,
-                cert: Some(&current_view.cert),
-                proof: current_view
-                    .proof
-                    .as_ref()
-                    .or(evidence.proof.filter(|_| same)),
-                stub: evidence.stub.filter(|_| same),
-                view_version: Some(RecordVersion::new(
-                    current_view.generation,
-                    current_view.version,
-                )),
-                view_revision: Some(current_view.revision),
-                current_at: at,
-                observation: at.observation(current_view.divergent),
-            };
+            evidence = Evidence::from_view(&current_view, at, Some(&evidence));
             outcome = Box::pin(self.accept_write(
                 &evidence,
                 Some(ExpectedRecord {
@@ -5343,32 +5332,14 @@ impl App {
                         false
                     };
                     let mut upgraded = held.clone();
-                    upgraded.version = accepted.write.version.version;
-                    upgraded.authenticated = accepted.write.version.authenticated;
-                    upgraded.proof = accepted.write.proof.clone();
-                    if accepted.time.is_some() {
-                        upgraded.cert = accepted.cert.signed().clone();
-                        upgraded.doubtful = accepted.doubtful;
-                    }
-                    upgraded.written_at_ms = accepted.time.or(held.written_at_ms);
-                    if let Some(f) = upgraded.follow.as_mut().filter(|f| f.applied.item_hash == accepted.write.applied.item_hash) {
-                        f.retain(accepted.write.version, accepted.write.proof.as_ref());
-                        f.written_at_ms = accepted.time.or(f.written_at_ms);
-                    }
-                    if selects_base || (confirms && upgraded.upload_version.is_none()) {
-                        upgraded.upload_version = placement.upload_version;
-                    }
+                    upgraded.retain_equal_evidence(&accepted, confirms);
                     if selects_base {
-                        upgraded.live_in = self.live_in(&held.policy, &held.content, held.live_in);
-                        upgraded.observed = observed;
-                        upgraded.gone = false;
-                        upgraded.applied = accepted.write.applied;
-                        if upgraded.content == RecordContent::Unreadable(Unopened::Refused) {
-                            accepted.write.named = true;
-                            upgraded.follow = Some(accepted.write);
-                        } else {
-                            upgraded.follow = None;
-                        }
+                        upgraded.select_equal_write(
+                            accepted.write,
+                            observed,
+                            placement.upload_version,
+                            self.state.meta.generation,
+                        );
                     }
                     // A fresh proof may be the first evidence that a held delete was current.
                     if ends_mark && upgraded.content == RecordContent::Deleted && upgraded.follow.is_none() {
@@ -5560,10 +5531,10 @@ impl App {
                 None if own && !keeps_mark => tx.delete(&seen_key(&key))?,
                 None => {}
             }
-            let live_in = self.live_in(
+            let live_in = accepted.content.live_in(
                 &accepted.collection.policy,
-                &accepted.content,
                 held.as_ref().and_then(|held| held.live_in),
+                self.state.meta.generation,
             );
             let observation = accepted.observation;
             let mut record = accepted.into_held(observed, live_in);
@@ -5730,17 +5701,6 @@ impl App {
             .get::<String>(&pending_name_key(&put.key))
             .await?
             .map(|name| Collection::new(&name, put.policy.clone())))
-    }
-
-    /// The newest generation a record at `policy` was seen live in, once it is seen with
-    /// `content` in the generation the app follows: that one for a live record at a
-    /// permanent policy, else `held` (Dispatch spec 10.3.1 "Absence").
-    fn live_in(&self, policy: &Policy, content: &RecordContent, held: Option<u64>) -> Option<u64> {
-        if policy.permanent.is_none() || *content == RecordContent::Deleted {
-            return held;
-        }
-        let now = self.state.meta.generation;
-        Some(held.map_or(now, |held| held.max(now)))
     }
 
     /// Whether an answer at `at` that leaves out the record `held` says anything of it: it isn't
@@ -6854,6 +6814,64 @@ pub(crate) fn cut_reason(mut reason: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_records_reread_uses_evidence_only_for_the_same_signed_operation() {
+        let op = SignedDoc::from_parts(b"operation", &[1; 64]);
+        let proof = SignedDoc::from_parts(b"proof", &[2; 64]);
+        let stub = ChainEnvelope {
+            chain_version: 1,
+            generation: 1,
+            seq: 2,
+            prev_chain_hash: [3; 32],
+            server_time: 1,
+            item_type: pubky_dispatch_core::chain::ItemType::Op,
+            item_hash: [4; 32],
+            batch: None,
+        };
+        let version = RecordVersion::new(stub.generation, stub.seq);
+        let at = CurrentAt::Answer(version);
+        let prior = Evidence {
+            op: &op,
+            cert: None,
+            proof: Some(&proof),
+            stub: Some(&stub),
+            view_version: None,
+            view_revision: None,
+            current_at: CurrentAt::Itself,
+            observation: ObservationSource::Applied,
+        };
+        let mut view = SharedRecordView {
+            key: [5; 32],
+            collection: [6; 32],
+            read_scope: "scope-a".into(),
+            write_scopes: vec!["scope-a".into()],
+            generation: stub.generation,
+            version: stub.seq,
+            seq: stub.seq,
+            revision: applied_at(version, stub.item_hash),
+            deleted: false,
+            writer: [7; 16],
+            op: op.clone(),
+            divergent: false,
+            proof: None,
+            cert: SignedDoc::from_parts(b"certificate", &[8; 64]),
+        };
+        let same = Evidence::from_view(&view, at, Some(&prior));
+        assert_eq!(same.proof, Some(&proof));
+        assert_eq!(same.stub, Some(&stub));
+
+        view.proof = Some(SignedDoc::from_parts(b"current proof", &[9; 64]));
+        let current = Evidence::from_view(&view, at, Some(&prior));
+        assert_eq!(current.proof, view.proof.as_ref());
+        assert_eq!(current.stub, Some(&stub));
+
+        view.proof = None;
+        view.op = SignedDoc::from_parts(b"operation", &[10; 64]);
+        let other = Evidence::from_view(&view, at, Some(&prior));
+        assert!(other.proof.is_none());
+        assert!(other.stub.is_none());
+    }
 
     /// A record view is current in the generation of the head its answer carries, at the
     /// page's `seq` for a list page (Dispatch spec 10.3).

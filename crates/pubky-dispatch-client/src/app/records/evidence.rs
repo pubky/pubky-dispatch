@@ -288,6 +288,51 @@ fn is_upload_version(
 }
 
 impl HeldRecord {
+    /// A matching observation can strengthen the evidence without selecting
+    /// a different application for the next write (Dispatch spec 10.3).
+    pub(super) fn retain_equal_evidence(&mut self, accepted: &Accepted, confirms: bool) {
+        let write = &accepted.write;
+        self.version = write.version.version;
+        self.authenticated = write.version.authenticated;
+        self.proof = write.proof.clone();
+        if let Some(time) = accepted.time {
+            self.cert = accepted.cert.signed().clone();
+            self.doubtful = accepted.doubtful;
+            self.written_at_ms = Some(time);
+        }
+        if let Some(follow) = &mut self.follow
+            && follow.applied.item_hash == write.applied.item_hash
+        {
+            follow.retain(write.version, write.proof.as_ref());
+            follow.written_at_ms = accepted.time.or(follow.written_at_ms);
+        }
+        if confirms && self.upload_version.is_none() {
+            self.upload_version = accepted.placement.upload_version;
+        }
+    }
+
+    /// Only an observation that selects the base advances its position.
+    /// A refused value still follows the selected write for repair (Dispatch spec 8.2).
+    pub(super) fn select_equal_write(
+        &mut self,
+        mut write: FollowedWrite,
+        observed: FeedPosition,
+        upload_version: Option<u64>,
+        generation: u64,
+    ) {
+        self.upload_version = upload_version;
+        self.live_in = self.content.live_in(&self.policy, self.live_in, generation);
+        self.observed = observed;
+        self.gone = false;
+        self.applied = write.applied;
+        self.follow = if self.content == RecordContent::Unreadable(Unopened::Refused) {
+            write.named = true;
+            Some(write)
+        } else {
+            None
+        };
+    }
+
     /// The installed version the stored write and its observation allow.
     pub(super) fn installed_version(
         &self,
