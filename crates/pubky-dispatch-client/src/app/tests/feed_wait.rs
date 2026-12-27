@@ -1051,10 +1051,17 @@ async fn listing_waiting_for_a_key(s: &Setup, store: &Arc<MemoryStore>) -> App {
     app.commit(tx).await.unwrap();
     s.w.dispatch.push_missed(3, START, START + 1);
     s.note(app.app_id());
-    app.receive_known(None).await.unwrap();
+    // First the missing key stops the walk at the missed item. Next it prevents
+    // a walk altogether. Neither pass establishes coverage or waits on the feed.
+    let during = app.receive_known(None).await.unwrap();
     assert!(app.listing_owed().await.unwrap());
-    let report = app.receive_known(None).await.unwrap();
-    assert!(waits_for_key(&report), "{:?}", report.events);
+    assert!(during.held_cursor.is_some());
+    assert!(during.coverage.is_none());
+    assert_eq!(app.next_wait, crate::app::wait::NextWait::Later);
+    let before = app.receive_known(None).await.unwrap();
+    assert!(waits_for_key(&before), "{:?}", before.events);
+    assert_eq!(before.held_cursor, None);
+    assert!(before.coverage.is_none());
     app
 }
 

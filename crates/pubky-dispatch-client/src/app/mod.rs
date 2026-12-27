@@ -958,9 +958,6 @@ pub struct App {
     /// How many reads in a row stopped at an owed call or deny list gap the protocol didn't
     /// take ([`AppEvent::OwedCallHeld`]). In memory only.
     owed_held_reads: u32,
-    /// The read (by [`App::receive`]'s count) the own directory was read in for a deny list
-    /// change's writer, and whether it answered: once a read. In memory only.
-    deny_directory_read: Option<(u64, bool)>,
     duties: duty_delivery::DutyDelivery,
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
@@ -997,9 +994,6 @@ pub struct App {
     peer_requests: Box<peer::PeerRequests>,
     /// How many reads ([`App::receive`]) this app began since it was loaded.
     reads_begun: u64,
-    /// The worst held-cursor verdict of the read under way's pages ([`HeldCursor::worse`]),
-    /// taken into its report. In memory only.
-    held_cursor_read: Option<HeldCursor>,
     last_collection_read: Option<Arc<feed::ReadCoverage>>,
     /// The answer of the app's own list read ([`App::allow_list`]) whose gap no read has told
     /// yet ([`App::take_own_lists`]). In memory only: an app loaded again reads the lists
@@ -1184,7 +1178,6 @@ impl App {
             listing_due: records::ListDue::default(),
             pending_calls: Vec::new(),
             owed_held_reads: 0,
-            deny_directory_read: None,
             duties: duty_delivery::DutyDelivery::default(),
             time_fresh_at: None,
             histories: history::Histories::default(),
@@ -1202,7 +1195,6 @@ impl App {
             failed_reads: directory::FailedReads::default(),
             peer_requests: Box::default(),
             reads_begun: 0,
-            held_cursor_read: None,
             last_collection_read: None,
             own_lists: None,
             record_page_reader: None,
