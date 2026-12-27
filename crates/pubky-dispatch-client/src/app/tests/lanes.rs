@@ -985,6 +985,47 @@ async fn test_lanes_message_sent_by_itself_goes_next() {
     }
 }
 
+/// A message that its protocol held back in a step goes first again, before one that a call sent
+/// after it. Noted like any other, it goes after that. Of two, the one noted last goes first.
+#[tokio::test]
+async fn test_lanes_message_held_back_goes_first_again() {
+    for first in [true, false] {
+        let s = Setup::new(false);
+        let (mut app, _) = latent_app(&s).await;
+        let carol = Contact::new(&s, "carol");
+        let mut ids = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+        for id in &ids {
+            app.flush_message_apart(id).await.unwrap();
+        }
+        let work = app.work_due().remove(0);
+        s.protocol.holds_back.store(true, Ordering::SeqCst);
+        let ask = app.peer_step(&work, None).await.unwrap();
+        s.protocol.holds_back.store(false, Ordering::SeqCst);
+        assert_eq!(app.messages_to_send(), [ids[1].clone()].into());
+        if first {
+            app.flush_message_first(&ids[0]).await.unwrap();
+        } else {
+            app.flush_message_apart(&ids[0]).await.unwrap();
+        }
+        finish(&mut app, &work, ask.expect("the other is due")).await;
+        if !first {
+            ids.reverse();
+        }
+        assert_eq!(carol.dispatch.received(), ids);
+
+        let more = queue_to(&s, &mut app, &[carol.pubky; 2]).await;
+        app.flush_outbox_apart().await.unwrap();
+        s.protocol.holds_back.store(true, Ordering::SeqCst);
+        assert!(app.peer_step(&work, None).await.unwrap().is_none());
+        s.protocol.holds_back.store(false, Ordering::SeqCst);
+        for id in more.iter().rev() {
+            app.flush_message_first(id).await.unwrap();
+        }
+        drive(&mut app).await;
+        assert_eq!(carol.dispatch.received()[2..], more);
+    }
+}
+
 /// A flush sends the first deliveries before the re-sends, the oldest first.
 #[tokio::test]
 async fn test_lanes_flush_sends_first_deliveries_before_re_sends() {

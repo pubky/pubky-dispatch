@@ -657,6 +657,7 @@ impl<'a> ReceiveContext<'a> {
             &self.state.naming,
             self.protocols,
             natural,
+            &self.state.checked,
         )
     }
 

@@ -349,6 +349,7 @@ pub(super) async fn restore(
                         grants.naming,
                         protocols,
                         None,
+                        &super::checked::CheckedWrites::default(),
                     )?
                     .and_then(|r| r.delete_base())
                         == Some(deletion.delete))

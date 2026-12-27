@@ -3,7 +3,7 @@
 //! calls come in between.
 
 use super::copies::error_of;
-use super::filed::in_full;
+use super::filed::{filed_values, in_full};
 #[cfg(feature = "tokio")]
 use super::interrupted::joined_on;
 use super::interrupted::{SMALL, assert_settled, move_small, put_small, small, small_run};
@@ -12,6 +12,7 @@ use super::moving::{
     with_finished_records,
 };
 use super::*;
+use crate::app::state::PROTOCOL_PREFIX;
 #[cfg(feature = "tokio")]
 use crate::app::tests::undecided::Asked;
 
@@ -339,6 +340,54 @@ async fn test_history_lets_copies_go_one_by_one_where_one_commit_cant_take_them(
     assert_settled(&tablet, "the end").await;
 }
 
+/// The commit that takes the copies of a file can also be refused as it is made. They go one by one
+/// then too, and right after that call, with no other before, the app says what became of them.
+#[tokio::test]
+async fn test_history_lets_copies_go_one_by_one_after_a_refused_commit() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let (mut tablet, store) = join_with_faults(&s).await;
+    Box::pin(put_small(&s, &mut phone)).await;
+    tablet.receive(None).await.unwrap();
+    let writes = SMALL.map(|natural| LocalWrite::Put {
+        key: kept_beside(&tablet.record_key(&s.target(natural)).unwrap()),
+        value: b"kept".to_vec(),
+    });
+    tablet.protocol_commit("sample", &writes).await.unwrap();
+    Box::pin(move_small(&s, &mut phone)).await;
+    tablet.receive(None).await.unwrap();
+    assert_eq!(copies(&s, &tablet, &SMALL).await, 16);
+
+    let mut run = HistoryRun::reading();
+    // The root and its page.
+    for _ in 0..2 {
+        let task = tablet.next_history_task(&mut run).await.unwrap().unwrap();
+        let answer = task.run(s.w.homeserver.as_ref()).await;
+        tablet.finish_history_task(&mut run, answer).await.unwrap();
+    }
+    let task = tablet.next_history_task(&mut run).await.unwrap().unwrap();
+    let answer = task.run(s.w.homeserver.as_ref()).await;
+    // The protocol writes something for each record it lets go, so the refusal meets the commit
+    // that lets all of them go.
+    s.protocol.told_let_go.lock().unwrap().clear();
+    s.protocol.list_bytes.store(1, SeqCst);
+    let cap = crate::store::MAX_BATCH_BYTES;
+    let refused = StoreError::TooLarge { size: cap + 1, cap };
+    store.fail_put_once_with(PROTOCOL_PREFIX, refused);
+    tablet.finish_history_task(&mut run, answer).await.unwrap();
+    // Each of the 16 twice: first for the commit that was refused.
+    assert_eq!(s.protocol.told_let_go.lock().unwrap().len(), 32);
+    assert_eq!(copies(&s, &tablet, &SMALL).await, 0);
+    for natural in &SMALL[..16] {
+        let answer = moved(&s, &tablet, natural).await;
+        assert!(matches!(answer, Moved::Listed(_)), "{natural}: {answer:?}");
+    }
+    let whole = in_full(&s, &tablet, &SMALL[..16], 0).await;
+    assert_eq!(whole, [true; 16]);
+    assert!(tablet.next_history_task(&mut run).await.unwrap().is_none());
+    assert_settled(&tablet, "the end").await;
+}
+
 /// The protocol writes more for one record than it may, and nothing for the others of the file. Then
 /// none of them goes, though the others come first and would fit.
 #[tokio::test]
@@ -421,4 +470,70 @@ async fn test_history_lets_a_copy_go_once_all_its_files_are_read() {
     background(&s, &mut tablet).await;
     assert_eq!(copies(&s, &tablet, &records).await, 0);
     assert_eq!(in_full(&s, &tablet, &records, 0).await, [true, true]);
+}
+
+/// A record can be in more files than one task reads. Several tasks read them then, and the copy
+/// goes once the device has all there is of the record. Any file that accounts for the copy lets
+/// it go, also one of those read first, and those that lack it or aren't there don't hold it up.
+#[tokio::test]
+async fn test_history_lets_a_copy_go_after_more_files_than_one_task_reads() {
+    // Which of the files account for the copy, and how many files each task reads.
+    let cases = [
+        ("each", 0..20, [8, 8, 8]),
+        ("the first", 0..1, [8, 8, 5]),
+        ("the last", 19..20, [8, 8, 4]),
+        ("none", 0..0, [8, 8, 4]),
+    ];
+    for (which, accounts, reads) in cases {
+        for lost in [0, 6] {
+            let what = format!("{which} accounts for it, {lost} lost");
+            let s = with_history();
+            let mut phone = joined(&s, "phone").await;
+            let mut tablet = joined(&s, "tablet").await;
+            put_value(&s, &mut phone, "a", &value(&["1"])).await;
+            tablet.receive(None).await.unwrap();
+            let files: Vec<_> = (0..20)
+                .map(|at| {
+                    let held: &[&str] = if accounts.contains(&at) {
+                        &["1"]
+                    } else {
+                        &["0"]
+                    };
+                    put_file(&s, &phone, &[("a", held), (&format!("f{at}"), &["1"])])
+                })
+                .collect();
+            let root = put_index(&s, &phone, &files);
+            name_root(&mut phone, root).await;
+            for file in files.iter().skip(2).step_by(3).take(lost) {
+                spoil(&s, StoredKind::File, &file.name, None);
+            }
+            delete_as_moved(&s, &mut phone, "a").await;
+            tablet.receive(None).await.unwrap();
+            assert_eq!(copies(&s, &tablet, &["a"]).await, 1, "{what}");
+
+            let identity = s.w.alice.public();
+            let read = || -> u64 {
+                let paths = files.iter().map(|f| StoredKind::File.path(FOLDER, &f.name));
+                paths.map(|p| s.w.homeserver.reads(&identity, &p)).sum()
+            };
+            let mut run = HistoryRun::reading();
+            let mut tasks = Vec::new();
+            while let Some(task) = tablet.next_history_task(&mut run).await.unwrap() {
+                assert!(tasks.len() < 10, "{what}: the run doesn't end");
+                let before = read();
+                let answer = task.run(s.w.homeserver.as_ref()).await;
+                tasks.push(read() - before);
+                tablet.finish_history_task(&mut run, answer).await.unwrap();
+                if copies(&s, &tablet, &["a"]).await == 0 {
+                    let filed = filed_values(&s, &tablet, "a").await;
+                    assert_eq!(filed.len(), 20 - lost, "{what}");
+                }
+            }
+            // The root and its page come first.
+            assert_eq!(tasks, [[0, 0].as_slice(), &reads].concat(), "{what}");
+            let stays = usize::from(which == "none");
+            assert_eq!(copies(&s, &tablet, &["a"]).await, stays, "{what}");
+            assert_eq!(background(&s, &mut tablet).await, 0, "{what}");
+        }
+    }
 }
