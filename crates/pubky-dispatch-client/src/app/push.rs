@@ -525,8 +525,30 @@ pub(crate) struct PushRecord {
     pub(crate) set: bool,
     /// The handles the service keeps, once set.
     pub(crate) handles: u64,
-    /// A start in flight that names this push key in `replaces`.
-    pub(crate) replacing: Option<[u8; 32]>,
+    /// A start in flight and why it names a key in `replaces`.
+    pub(crate) replacing: Option<Replacement>,
+}
+
+/// Device sync can make a restore's takeover unnecessary between attempts. It
+/// doesn't cancel an explicit rotation or a change of relay (Dispatch spec 9).
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum Replacement {
+    Requested([u8; 32]),
+    Takeover([u8; 32]),
+}
+
+impl Replacement {
+    fn key(self) -> [u8; 32] {
+        match self {
+            Self::Requested(key) | Self::Takeover(key) => key,
+        }
+    }
+}
+
+impl PushRecord {
+    fn known_key(&self) -> Option<[u8; 32]> {
+        self.push_key.or(self.replacing.map(Replacement::key))
+    }
 }
 
 impl std::fmt::Debug for PushRecord {
@@ -535,9 +557,9 @@ impl std::fmt::Debug for PushRecord {
     }
 }
 
-/// The most starts one registration call makes: a start, one naming the key a conflict
-/// shows, and one after the handles' conflict.
-const MAX_STARTS: usize = 3;
+/// Allow a start and a replacement, then one more such pair if another
+/// device changed the key while the relay was answering (Dispatch spec 9).
+const MAX_STARTS: usize = 4;
 
 fn usage(why: &str) -> AppError {
     AppError::Refused(Refusal::Usage(why.into()))
@@ -580,7 +602,9 @@ impl App {
             let service = self.state.meta.service_key;
             let held = self.push_record().await?;
             let (replaces, prior) = match held.filter(|r| r.service_key == service) {
-                Some(r) if r.relay_url != relay_url => (r.push_key.or(r.replacing), None),
+                Some(r) if r.relay_url != relay_url => {
+                    (r.known_key().map(Replacement::Requested), None)
+                }
                 Some(r) => {
                     let replaces = r.replacing;
                     let prior = if replaces.is_none() {
@@ -626,7 +650,7 @@ impl App {
                 return Err(Refusal::NotNow("no push registration at this service".into()).into());
             };
             // A rotation in flight goes on naming the key it replaces.
-            let Some(replaces) = held.replacing.or(held.push_key) else {
+            let Some(replaces) = held.known_key() else {
                 return Err(Refusal::NotNow("no push key to replace".into()).into());
             };
             let guard = self.guard_step();
@@ -635,7 +659,7 @@ impl App {
                     relay,
                     &held.relay_url,
                     &held.device_token,
-                    Some(replaces),
+                    Some(Replacement::Requested(replaces)),
                     None,
                 )
                 .await;
@@ -720,7 +744,7 @@ impl App {
                 return Ok(());
             };
             let service = self.state.meta.service_key;
-            let known = record.push_key.or(record.replacing);
+            let known = record.known_key();
             if record.service_key == service && known.is_some() {
                 self.recheck_push_owner().await?;
             } else {
@@ -1029,7 +1053,7 @@ impl App {
         relay: &dyn PushRelay,
         relay_url: &str,
         device_token: &str,
-        mut replaces: Option<[u8; 32]>,
+        replacing: Option<Replacement>,
         prior: Option<([u8; 32], Option<String>)>,
     ) -> Result<PushRegistration, AppError> {
         if self.restore_key_open() {
@@ -1057,11 +1081,25 @@ impl App {
             handle: prior_handle,
             set: false,
             handles: 0,
-            replacing: replaces,
+            replacing,
         };
+        // A resumed start can clear every handle before it answers. Check the
+        // owner first, even for a key we already hold (Dispatch spec 3.6).
+        if let Some(replacement) = replacing {
+            self.recheck_push_owner().await?;
+            if let Replacement::Takeover(key) = replacement
+                && !self.restored_without_shared_key(key).await?
+            {
+                // Discover the registration without replacing it. If our first
+                // attempt landed, accept its new key without rotating it again.
+                record.push_key = Some(key);
+                record.replacing = None;
+            }
+        }
         self.save_push(&record).await?;
         for _ in 0..MAX_STARTS {
             // Step 1: the start.
+            let replaces = record.replacing.map(Replacement::key);
             let start = PushSetting {
                 relay_url: relay_url.to_owned(),
                 handles: Vec::new(),
@@ -1071,19 +1109,16 @@ impl App {
             let result = self.client.put_push(&start).await;
             let key = match self.take(result).await {
                 Ok(answer) if answer.relay_url == relay_url => {
-                    if record.push_key != Some(answer.push_key) {
-                        self.recheck_push_owner().await?;
-                        // Rotate on restore so an old removal already in flight conflicts
-                        // even if its first attempt cleared the handles (wire 8.1).
-                        let takeover = replaces.is_none()
-                            && record.push_key.is_none()
-                            && self.restored_without_shared_key(answer.push_key).await?;
-                        if takeover {
-                            replaces = Some(answer.push_key);
-                            record.replacing = replaces;
-                            self.save_push(&record).await?;
-                            continue;
-                        }
+                    self.recheck_push_owner().await?;
+                    // Rotate on restore so an old removal already in flight conflicts
+                    // even if its first attempt cleared the handles (Dispatch wire 8.1).
+                    if replaces.is_none()
+                        && record.push_key.is_none()
+                        && self.restored_without_shared_key(answer.push_key).await?
+                    {
+                        record.replacing = Some(Replacement::Takeover(answer.push_key));
+                        self.save_push(&record).await?;
+                        continue;
                     }
                     answer.push_key
                 }
@@ -1107,8 +1142,7 @@ impl App {
                     // A registration for another relay: replace it, naming its key.
                     (None, Some(Some(now))) => {
                         self.recheck_push_owner().await?;
-                        replaces = Some(now);
-                        record.replacing = replaces;
+                        record.replacing = Some(Replacement::Requested(now));
                         record.push_key = None;
                         record.handle = None;
                         self.save_push(&record).await?;
@@ -1116,7 +1150,6 @@ impl App {
                     }
                     // No registration held: start afresh.
                     (Some(_), Some(None)) => {
-                        replaces = None;
                         record.replacing = None;
                         record.push_key = None;
                         record.handle = None;
@@ -1136,7 +1169,6 @@ impl App {
             }
             record.push_key = Some(key);
             record.replacing = None;
-            replaces = None;
             self.save_push(&record).await?;
             // Step 2: the relay.
             let handle = relay
@@ -1150,6 +1182,9 @@ impl App {
             record.handle = Some(handle.clone());
             self.save_push(&record).await?;
             // Step 3: the handles, merged with the other devices' (Dispatch wire 8.1).
+            // Another copy can take over while the relay is answering and
+            // keep this very key through device sync (Dispatch spec 3.6).
+            self.recheck_push_owner().await?;
             let set = PushSetting {
                 relay_url: relay_url.to_owned(),
                 handles: self.merged_handles(key, handle).await?,
