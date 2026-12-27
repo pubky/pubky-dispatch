@@ -1714,7 +1714,7 @@ fn check_queued_copy(
 /// [`check_queued_copy`], for a sent copy.
 fn check_sent_copy(
     msg_id: String,
-    sent: SentStored,
+    sent: &SentStored,
     meta: &super::state::Meta,
     cert: &pubky_dispatch_core::records::AppCert,
     copies: &mut BTreeMap<String, DeliveryCopy>,
@@ -1724,8 +1724,8 @@ fn check_sent_copy(
     }
     DeliveryCopy {
         to: sent.to,
-        kind: sent.kind,
-        plaintext: sent.plaintext,
+        kind: sent.kind.clone(),
+        plaintext: sent.plaintext.clone(),
         origin: sent.origin,
     }
     .remember(msg_id, copies)
@@ -1759,7 +1759,7 @@ async fn retained_copies(
 ) -> Result<BTreeMap<String, DeliveryCopy>, AppError> {
     let mut copies = queued_copies(reader, meta, cert).await?;
     for (msg_id, sent) in reader.scan::<SentStored>(SENT_PREFIX).await? {
-        check_sent_copy(msg_id, sent, meta, cert, &mut copies)?;
+        check_sent_copy(msg_id, &sent, meta, cert, &mut copies)?;
     }
     Ok(copies)
 }
@@ -1788,7 +1788,7 @@ impl App {
                 check_queued_copy((*msg_id).to_owned(), &item, meta, cert, &mut copies)?;
             }
             if let Some(sent) = reader.get::<SentStored>(&sent_key(msg_id)).await? {
-                check_sent_copy((*msg_id).to_owned(), sent, meta, cert, &mut copies)?;
+                check_sent_copy((*msg_id).to_owned(), &sent, meta, cert, &mut copies)?;
             }
         }
         for item in kept {
@@ -1812,7 +1812,7 @@ impl App {
         let mut copies = queued_copies(&reader, meta, cert).await?;
         for msg_id in copies.keys().cloned().collect::<Vec<_>>() {
             if let Some(sent) = reader.get::<SentStored>(&sent_key(&msg_id)).await? {
-                check_sent_copy(msg_id, sent, meta, cert, &mut copies)?;
+                check_sent_copy(msg_id, &sent, meta, cert, &mut copies)?;
             }
         }
         Ok(())
@@ -1842,8 +1842,17 @@ pub(crate) async fn kept_message_owed(
 
 impl App {
     async fn read_outbox(&self, msg_id: &str) -> Result<Option<OutboxItem>, AppError> {
+        Ok(self.read_message(msg_id).await?.0)
+    }
+
+    /// The outbox record and the sent copy of `msg_id`, each read once, and both checked with
+    /// what the kept batches queue ([`App::read_copies`]).
+    async fn read_message(
+        &self,
+        msg_id: &str,
+    ) -> Result<(Option<OutboxItem>, Option<SentStored>), AppError> {
         let kept = super::batch::kept_queued(&self.reader()).await?;
-        self.read_row(msg_id, &kept).await
+        self.read_copies(msg_id, &kept).await
     }
 
     /// The outbox record of `msg_id`, checked against its sent copy and those among `kept`,
@@ -1855,32 +1864,39 @@ impl App {
         msg_id: &str,
         kept: &[OutboxItem],
     ) -> Result<Option<OutboxItem>, AppError> {
+        Ok(self.read_copies(msg_id, kept).await?.0)
+    }
+
+    /// The outbox record and the sent copy of `msg_id`, authenticated and required to agree
+    /// with each other and with those among `kept`.
+    async fn read_copies(
+        &self,
+        msg_id: &str,
+        kept: &[OutboxItem],
+    ) -> Result<(Option<OutboxItem>, Option<SentStored>), AppError> {
         let (reader, meta, cert) = (self.reader(), &self.state.meta, &self.state.cert);
         let item = reader.get::<OutboxItem>(&out_key(msg_id)).await?;
         let mut copies = BTreeMap::new();
         if let Some(item) = &item {
             check_queued_copy(msg_id.to_owned(), item, meta, cert, &mut copies)?;
         }
-        if let Some(sent) = reader.get::<SentStored>(&sent_key(msg_id)).await? {
+        let sent = reader.get::<SentStored>(&sent_key(msg_id)).await?;
+        if let Some(sent) = &sent {
             check_sent_copy(msg_id.to_owned(), sent, meta, cert, &mut copies)?;
         }
         for kept in kept.iter().filter(|kept| kept.msg_id == msg_id) {
             check_queued_copy(msg_id.to_owned(), kept, meta, cert, &mut copies)?;
         }
-        Ok(item)
+        Ok((item, sent))
     }
 
     async fn read_sent(&self, msg_id: &str) -> Result<Option<SentStored>, AppError> {
-        self.check_message(msg_id).await?;
-        self.reader().get(&sent_key(msg_id)).await
+        Ok(self.read_message(msg_id).await?.1)
     }
 
-    /// [`App::copies_of`] the message `msg_id`, for the check alone.
+    /// [`App::read_message`], for the check alone.
     async fn check_message(&self, msg_id: &str) -> Result<(), AppError> {
-        let kept = super::batch::kept_queued(&self.reader()).await?;
-        self.copies_of(&BTreeSet::from([msg_id]), &kept)
-            .await
-            .map(|_| ())
+        self.read_message(msg_id).await.map(drop)
     }
 
     /// Give a new outbox record what the copies the app already retains of its message
@@ -3144,9 +3160,8 @@ impl App {
     ///
     /// A store failure.
     pub async fn delivery(&self, msg_id: &str) -> Result<Option<Delivery>, AppError> {
-        self.check_message(msg_id).await?;
-        let reader = self.reader();
-        if let Some(item) = reader.get::<OutboxItem>(&out_key(msg_id)).await? {
+        let (item, sent) = self.read_message(msg_id).await?;
+        if let Some(item) = item {
             return Ok(Some(match item.failed {
                 Some((reason, failed_at_ms)) => Delivery::Failed {
                     reason,
@@ -3160,7 +3175,7 @@ impl App {
                 },
             }));
         }
-        if let Some(sent) = reader.get::<SentStored>(&sent_key(msg_id)).await? {
+        if let Some(sent) = sent {
             return Ok(Some(Delivery::Accepted {
                 accepted_at_ms: sent.first_ms,
             }));

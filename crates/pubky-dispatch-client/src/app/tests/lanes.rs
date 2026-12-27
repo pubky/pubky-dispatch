@@ -2029,6 +2029,37 @@ async fn test_lanes_flush_reads_the_outbox_once() {
     assert_eq!(costs, [(flush, (lane, 0, 0)), (flush, (47 * lane, 0, 0))]);
 }
 
+/// Asking where a message is reads its outbox entry and its sent copy once each, whatever the
+/// answer; one the app doesn't keep is also looked up among the kept batches.
+#[tokio::test]
+async fn test_delivery_reads_each_copy_once() {
+    let s = Setup::new(false);
+    let store = Arc::new(FaultStore::new(
+        Arc::new(MemoryStore::new()),
+        StoreFault::None,
+    ));
+    let (mut app, _) = s.join_latent(store.clone()).await;
+    let carol = Contact::new(&s, "carol");
+    let sent = queue_to(&s, &mut app, &[carol.pubky]).await;
+    app.flush_outbox().await.unwrap();
+    s.w.homeserver.set_down(true);
+    let queued = queue_to(&s, &mut app, &[identity("dave").public()]).await;
+    let mut reads = Vec::new();
+    for msg_id in [&queued[0], &sent[0], &"unknown".to_owned()] {
+        let before = (store.gets(), store.scans());
+        let delivery = app.delivery(msg_id).await.unwrap();
+        reads.push((
+            delivery.map(|delivery| matches!(delivery, Delivery::Accepted { .. })),
+            store.gets() - before.0,
+            store.scans() - before.1,
+        ));
+    }
+    assert_eq!(
+        reads,
+        [(Some(false), 2, 1), (Some(true), 2, 1), (None, 3, 1)]
+    );
+}
+
 /// Each further message that waits for a contact without an answer reads one row more than one
 /// that adds no reply grant: that of the grant the app holds.
 #[tokio::test]
