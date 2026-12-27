@@ -36,6 +36,34 @@ struct Outage {
     tries: u8,
 }
 
+/// How an own answer affects the outage, independently of notice delivery
+/// (Dispatch spec 12.6, Dispatch wire 7.1).
+#[derive(Debug, PartialEq, Eq)]
+enum OutageAction {
+    CheckGeneration(u64),
+    ConfirmService,
+    Keep,
+    Clear,
+    Count,
+}
+
+fn outage_action(answer: OwnAnswer, generation: u64) -> OutageAction {
+    match answer {
+        OwnAnswer::Notice {
+            notice: Some(notice),
+            ..
+        } if notice.generation > generation => OutageAction::CheckGeneration(notice.generation),
+        OwnAnswer::Success(Some(seen)) if seen > generation => OutageAction::CheckGeneration(seen),
+        // An older head is stale, but a recovery refusal still counts as an answer.
+        OwnAnswer::Success(Some(seen)) if seen < generation => OutageAction::Keep,
+        OwnAnswer::NotHosted => OutageAction::ConfirmService,
+        OwnAnswer::Unavailable => OutageAction::Count,
+        OwnAnswer::Notice { .. } | OwnAnswer::Success(_) | OwnAnswer::Answered => {
+            OutageAction::Clear
+        }
+    }
+}
+
 /// Kept in this installation's store, apart from backups.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ServiceHealth {
@@ -48,6 +76,14 @@ impl ServiceHealth {
     /// Whether the last call to the service got no answer that counts.
     pub(super) fn unanswered(self) -> bool {
         self.outage.is_some()
+    }
+
+    fn count_failure(&mut self, now: u64) {
+        let outage = self.outage.get_or_insert(Outage {
+            since_ms: now,
+            tries: 0,
+        });
+        outage.tries = outage.tries.saturating_add(1).min(3);
     }
 
     pub(super) async fn read(reader: &Reader, generation: u64) -> Result<Self, AppError> {
@@ -239,37 +275,20 @@ impl App {
         answer: OwnAnswer,
         now: u64,
     ) -> Result<ServiceHealth, AppError> {
-        let generation = self.state.meta.generation;
+        // A document read may change the app. The answer belongs to the original state.
         let mut next = self.state.health;
-        let named_generation = match answer {
-            OwnAnswer::Notice {
-                notice: Some(notice),
-                ..
-            } => Some(notice.generation),
-            OwnAnswer::Success(seen) => seen,
-            _ => None,
-        };
-        if named_generation.is_some_and(|seen| seen > generation) {
-            Box::pin(self.read_provider_document(named_generation)).await?;
-            return Ok(next);
-        }
-        if matches!(answer, OwnAnswer::NotHosted)
-            && !Box::pin(self.read_provider_document(None)).await?
-        {
-            return Ok(next);
-        }
-        match answer {
-            OwnAnswer::Success(Some(seen)) if seen != generation => return Ok(next),
-            OwnAnswer::Notice { .. } | OwnAnswer::Success(_) | OwnAnswer::Answered => {
-                next.outage = None
+        match outage_action(answer, self.state.meta.generation) {
+            OutageAction::CheckGeneration(seen) => {
+                Box::pin(self.read_provider_document(Some(seen))).await?;
             }
-            OwnAnswer::Unavailable | OwnAnswer::NotHosted => {
-                let outage = next.outage.get_or_insert(Outage {
-                    since_ms: now,
-                    tries: 0,
-                });
-                outage.tries = outage.tries.saturating_add(1).min(3);
+            OutageAction::ConfirmService => {
+                if Box::pin(self.read_provider_document(None)).await? {
+                    next.count_failure(now);
+                }
             }
+            OutageAction::Keep => {}
+            OutageAction::Clear => next.outage = None,
+            OutageAction::Count => next.count_failure(now),
         }
         Ok(next)
     }
@@ -315,5 +334,76 @@ impl App {
             .follow_own_reads(self.state.meta.generation, None, None);
         self.client.hold_own_writes(None);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::tests::World;
+    use pubky_dispatch_core::http::{self, NoticeReason};
+
+    #[test]
+    fn test_outage_action_distinguishes_heads_from_recovery_notices() {
+        use OutageAction::*;
+        let notice = |seen: Option<u64>| OwnAnswer::Notice {
+            notice: seen.map(|generation| http::RecoveryNotice {
+                generation,
+                reason: NoticeReason::Behind,
+                permanent: false,
+            }),
+            time_ms: 1,
+        };
+        for (answer, expected) in [
+            (OwnAnswer::Success(Some(3)), CheckGeneration(3)),
+            (notice(Some(3)), CheckGeneration(3)),
+            (OwnAnswer::Success(Some(2)), Clear),
+            (notice(Some(2)), Clear),
+            (OwnAnswer::Success(Some(1)), Keep),
+            (notice(Some(1)), Clear),
+            (OwnAnswer::Success(None), Clear),
+            (notice(None), Clear),
+            (OwnAnswer::Answered, Clear),
+            (OwnAnswer::NotHosted, ConfirmService),
+            (OwnAnswer::Unavailable, Count),
+        ] {
+            assert_eq!(outage_action(answer, 2), expected, "{answer:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_outage_counts_not_hosted_only_for_the_confirmed_service() {
+        let w = World::new();
+        let mut app = w.join("wallet").await;
+        let identity = app.identity();
+        let reads = || w.homeserver.identity_reads(&identity);
+        let now = app.now();
+        let before = reads();
+        let failed = app.health_after(OwnAnswer::Unavailable, now).await.unwrap();
+        assert_eq!(reads(), before);
+        let first = Outage {
+            since_ms: now,
+            tries: 1,
+        };
+        assert_eq!(failed.outage, Some(first));
+        app.pending_health = Some(failed);
+        app.keep_health().await.unwrap();
+
+        let second = Outage { tries: 2, ..first };
+        for (answer, down, lookups, expected) in [
+            (OwnAnswer::NotHosted, true, 1, Some(first)),
+            (OwnAnswer::NotHosted, false, 1, Some(second)),
+            (OwnAnswer::Success(Some(2)), false, 1, Some(first)),
+            (OwnAnswer::Success(Some(0)), false, 0, Some(first)),
+            (OwnAnswer::Success(Some(1)), false, 0, None),
+            (OwnAnswer::Unavailable, false, 0, Some(second)),
+        ] {
+            w.homeserver.set_down(down);
+            let before = reads();
+            let next = app.health_after(answer, now + 1).await.unwrap();
+            assert_eq!(reads() - before, lookups, "{answer:?}");
+            assert_eq!(next.outage, expected, "{answer:?}");
+            assert_eq!(app.state.health, failed);
+        }
     }
 }
