@@ -945,6 +945,8 @@ async fn test_records_followed_proof_upgrades_and_survives_a_proofless_read() {
         .put_record(&target, &value(&["a", "b"]), vec![])
         .await
         .unwrap();
+    assert!(refused.written_at_ms.is_some());
+    assert_ne!(held.written_at_ms, refused.written_at_ms);
     let proved = s.w.dispatch.record(&held.key).unwrap().proof.unwrap();
     for (with_proof, authenticated) in [(false, false), (true, true), (false, true)] {
         s.w.dispatch.lock().shared.hide_proofs = !with_proof;
@@ -990,6 +992,7 @@ async fn test_records_followed_proof_upgrades_and_survives_a_proofless_read() {
     *s.protocol.forbidden.lock().unwrap() = None;
     let promoted = phone.read_record(&target).await.unwrap().unwrap();
     assert!(promoted.authenticated && !promoted.flagged && !promoted.not_taken);
+    assert_eq!(promoted.written_at_ms, refused.written_at_ms);
     assert_eq!(ids(promoted.content.value()), ["a", "b"]);
     let stored =
         serde_json::to_value(phone.held_record(&held.key).await.unwrap().unwrap()).unwrap();
