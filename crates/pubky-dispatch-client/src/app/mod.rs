@@ -944,10 +944,6 @@ pub struct App {
     /// and as the read under way moved it (`order` module): a protocol is told nothing past
     /// the item right after its position ([`App::may_tell`]).
     told: order::Positions,
-    /// The positions as the store holds them, so a commit writes only those that moved.
-    told_kept: order::Positions,
-    /// Whether the positions were read from the store since the last reload.
-    told_loaded: bool,
     /// Where the walk of the read under way stands, inside a page ([`App::may_tell`]). In
     /// memory only.
     walk: Option<order::Walk>,
@@ -1198,9 +1194,7 @@ impl App {
             directory_asked: Vec::new(),
             directory_failed_ms: None,
             events: Vec::new(),
-            told: order::Positions::new(),
-            told_kept: order::Positions::new(),
-            told_loaded: false,
+            told: order::Positions::default(),
             walk: None,
             listing_due: records::ListDue::default(),
             pending_calls: Vec::new(),
@@ -3659,7 +3653,7 @@ impl App {
     /// [`App::ready_local`] where the state in memory, or a protocol's position in it, isn't
     /// what the store holds: a reload can fail after the state, before the positions.
     async fn reload_if_needed(&mut self) -> Result<(), AppError> {
-        if self.needs_reload() || !self.told_loaded {
+        if self.needs_reload() || self.told.needs_load() {
             Box::pin(self.ready_local()).await?;
         }
         Ok(())
@@ -3670,7 +3664,7 @@ impl App {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
         if self.needs_reload() {
-            self.told_loaded = false;
+            self.told.invalidate();
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
@@ -3693,7 +3687,7 @@ impl App {
         self.keep_read_decisions().await?;
         self.client
             .hold_own_writes(self.recovery_required().map(|n| n.generation));
-        if !self.told_loaded {
+        if self.told.needs_load() {
             self.load_told().await?;
         }
         Ok(())

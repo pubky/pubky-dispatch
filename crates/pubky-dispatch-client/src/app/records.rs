@@ -3471,7 +3471,7 @@ impl App {
                 }
             }
         }
-        self.put_told(&mut tx)?;
+        self.told.stage(&mut tx)?;
         self.commit(tx).await?;
         if listing.is_empty() {
             return Ok(Listing::NotDue { waiting });
