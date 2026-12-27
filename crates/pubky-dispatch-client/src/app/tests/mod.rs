@@ -68,6 +68,8 @@ use super::{
     App, AppConfig, AppEnv, Effect, JoinRequest, LocalWrite, MissedEntries, Outcome, Protocol,
     ReceivedMessage, ResendNeeded,
 };
+// The modules that the files under `shared_flows/` reach as `super::super`.
+use super::{deletion, put_back, records};
 use crate::clock::{Clock, TestClock};
 use crate::store::{MemoryStore, StateStore};
 use crate::testing::{
