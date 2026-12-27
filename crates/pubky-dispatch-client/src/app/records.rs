@@ -4452,69 +4452,28 @@ impl App {
         }
         // Date this operation independently of the reason for refusing its content. Only a
         // plausible write version can change what a later conditional write builds on.
-        let WriteDate {
-            mut time,
-            proven,
-            proof,
-        } = match self.date(evidence, &certs.op, item_hash) {
+        let date = match self.date(evidence, &certs.op, item_hash) {
             Ok(dated) => dated,
             Err(reason) => return Ok(Err(Refused::Misbehaviour(reason))),
         };
         let held = self.held_in(&put.key, tx).await?;
-        let version = proven
-            .or(evidence.view_version)
-            .map(|version| WriteVersion {
-                version,
-                authenticated: proven.is_some(),
-                expected_version: put.expected_version,
-            });
-        let mut checked = None;
-        if let Some(version) = version.filter(|v| v.plausible(body.generation)) {
-            let mut write = FollowedWrite {
-                version,
-                applied: evidence
-                    .view_revision
-                    .unwrap_or(applied_at(version.version, item_hash)),
-                proof: proof.cloned(),
-                written_at_ms: time,
-                deleted: put.value_sealed.looks_like_delete(),
-                named: false,
-                delete: None,
-            };
-            // A new view of the same item can change its application. It cannot take away
-            // evidence already verified for that operation, including a feed stub.
-            if let Some(h) = &held {
-                if h.item_hash == item_hash {
-                    if !write.version.authenticated && !h.authenticated {
-                        write.version = h.write_version();
-                    }
-                    write.retain(h.write_version(), h.proof.as_ref());
-                    time = time.or(h.written_at_ms);
-                }
-                if let Some(f) = h
-                    .follow
-                    .as_ref()
-                    .filter(|f| f.applied.item_hash == item_hash)
-                {
-                    if !write.version.authenticated && !f.version.authenticated {
-                        write.version = f.version;
-                    }
-                    write.retain(f.version, f.proof.as_ref());
-                    time = time.or(f.written_at_ms).or_else(|| {
-                        f.proof
-                            .as_ref()
-                            .and_then(|p| date_write(p, &certs.op, &self.state.own_doc).ok())
-                            .map(|d| d.time)
-                    });
-                }
+        let mut time = date.time;
+        let proven = date.proven;
+        let checked = if let Some(mut write) =
+            FollowedWrite::from_evidence(evidence, &date, put, body.generation, item_hash)
+        {
+            if let Some(held) = &held {
+                write.retain_held(item_hash, held, &certs.op, &self.state.own_doc);
+                time = write.written_at_ms;
             }
-            write.written_at_ms = time;
             let placement = match self.place_write(&write, writer, evidence, held.as_ref()) {
                 Ok(placement) => placement,
                 Err(reason) => return Ok(Err(Refused::Misbehaviour(reason))),
             };
-            checked = Some((write, placement));
-        }
+            Some((write, placement))
+        } else {
+            None
+        };
         let address_error = check_record_address(
             put,
             &collection,
