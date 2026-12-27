@@ -324,6 +324,33 @@ impl OwedCall {
     }
 }
 
+/// The next step for a retained deny list change (Dispatch spec 8.3).
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+enum DenyRetry {
+    Wait,
+    Refuse(&'static str),
+    GapAtCursor,
+    GapBeforeChange,
+    CopyOnly,
+    Deliver,
+}
+
+impl DenyCheck {
+    /// A restore or provider loss can put a change behind the cursor. Replaying
+    /// it there would overwrite a newer list. Check its writer before deciding
+    /// on a gap, even when a renewal has removed the reader's permission.
+    fn retry(self, behind: bool, lists_read: bool) -> DenyRetry {
+        match self {
+            Self::NotYet => DenyRetry::Wait,
+            Self::NotGenuine(reason) => DenyRetry::Refuse(reason),
+            Self::Genuine | Self::Unverifiable if behind => DenyRetry::GapAtCursor,
+            Self::Unverifiable => DenyRetry::GapBeforeChange,
+            Self::Genuine if !lists_read => DenyRetry::CopyOnly,
+            Self::Genuine => DenyRetry::Deliver,
+        }
+    }
+}
+
 /// One protocol can fail a call without stopping delivery to the others.
 #[derive(Default)]
 pub(super) struct RetryStatus {
@@ -443,7 +470,7 @@ impl App {
             deny: owed.call.is_deny(),
         }));
         kept.sort_by_key(|item| self.feed_order(item.generation, item.seq));
-        for (order, (generation, seq), rest, Owed { to, call }) in queue {
+        for (order, (generation, seq), rest, Owed { to, mut call }) in queue {
             // The positions, by what is still kept: a protocol that took a call is told
             // through to right before the next thing kept for it.
             self.order.settle_told(&self.state, &self.protocols, &kept);
@@ -464,8 +491,9 @@ impl App {
                 })
                 .cloned()
                 .collect();
-            // The cursor hasn't passed its item: once the call is gone, the read still
-            // meets the item, and passes it without handling it again.
+            let behind = order < cursor_at;
+            // Only a later item in the same sequence needs a mark to pass it
+            // without handling it again. Retiring an earlier change leaves none.
             let ahead = order > cursor_at && self.same_sequence(generation, cursor.generation);
             if call.is_deny() && ready.len() < to.len() {
                 // A deny list change goes to no protocol while one it is for can't take it:
@@ -483,143 +511,93 @@ impl App {
             // Neither dropped nor handed while the store is corrupt (fail closed).
             let kept_body = call.kept_op_body()?;
             let mut tx = self.tx()?;
-            // A deny list change behind the cursor, as a restore in place from a newer
-            // backup carries one, or one of a sequence a provider loss ended once the
-            // cursor follows the next: the feed handed the later changes before it, and
-            // won't hand them again. Handed now, or applied to the copy of the lists, it
-            // would set an older state over them, so it is a gap in the deny list's
-            // history at the cursor instead: the protocol and the copy both take the list
-            // as it stands (Dispatch spec 8.3). A change not checked yet is checked first, as
-            // at the cursor: one that isn't genuine is refused with its event, never made a
-            // gap, and one that can't be checked yet stays owed and holds the rest.
-            if order < cursor_at
-                && matches!(
-                    call,
-                    OwedCall::Deny { .. } | OwedCall::DenyUnverified { .. }
-                )
-            {
-                if let OwedCall::DenyUnverified {
-                    generation,
-                    seq,
-                    at_ms,
-                    op,
-                    ..
-                } = &call
-                {
-                    let Some(body) = &kept_body else {
-                        return Err(AppError::Store(crate::error::StoreError::Corrupt));
-                    };
-                    match self
-                        .check_deny_op(op, body, *at_ms, &tx, directory_answer)
-                        .await?
-                    {
-                        DenyCheck::NotGenuine(reason) => {
-                            self.events.push(AppEvent::DenyListChangeRefused {
-                                generation: *generation,
-                                seq: *seq,
-                                reason: reason.into(),
-                            });
-                            self.kept_gone(&at, (*generation, *seq), false, &mut kept, &mut tx)?;
-                            self.commit(tx).await?;
-                            continue;
-                        }
-                        DenyCheck::NotYet => {
-                            held = true;
-                            self.read_short = true;
-                            break;
-                        }
-                        DenyCheck::Genuine | DenyCheck::Unverifiable => {}
-                    }
-                }
-                self.note_deny_gap(cursor.generation, cursor.seq, &mut tx)
-                    .await?;
-                self.kept_gone(&at, (generation, seq), false, &mut kept, &mut tx)?;
-                self.commit(tx).await?;
-                continue;
+            // The queue key orders the call and retires a change replaced by a
+            // gap at the cursor. A copy-only update uses the key for a previously
+            // checked change and the original position for a newly checked one.
+            // A refusal always names the original position.
+            if let OwedCall::Deny {
+                generation: source,
+                seq: item,
+                pubky,
+                added,
+                at_ms,
             }
-            let call = match call {
-                OwedCall::DenyUnverified {
-                    generation,
-                    seq,
-                    pubky,
-                    added,
-                    at_ms,
-                    op,
-                } => {
+            | OwedCall::DenyUnverified {
+                generation: source,
+                seq: item,
+                pubky,
+                added,
+                at_ms,
+                ..
+            } = call
+            {
+                let (check, position) = if let OwedCall::DenyUnverified { op, .. } = &call {
                     let Some(body) = kept_body else {
                         return Err(AppError::Store(crate::error::StoreError::Corrupt));
                     };
-                    match self
-                        .check_deny_op(&op, &body, at_ms, &tx, directory_answer)
-                        .await?
-                    {
-                        DenyCheck::Genuine => {
-                            if !self.state.cert.has_permission(Permission::ListsRead) {
-                                self.apply_list_change(
-                                    ListKey::Deny(&pubky),
-                                    added,
-                                    ListPlacement::At(FeedPosition { generation, seq }),
-                                    &mut tx,
-                                )
-                                .await?;
-                                self.kept_gone(&at, (generation, seq), ahead, &mut kept, &mut tx)?;
-                                self.commit(tx).await?;
-                                continue;
-                            }
-                            OwedCall::Deny {
-                                generation,
-                                seq,
-                                pubky,
-                                added,
-                                at_ms,
-                            }
-                        }
-                        DenyCheck::NotGenuine(reason) => {
-                            self.events.push(AppEvent::DenyListChangeRefused {
-                                generation,
-                                seq,
-                                reason: reason.into(),
-                            });
-                            self.kept_gone(&at, (generation, seq), ahead, &mut kept, &mut tx)?;
-                            self.commit(tx).await?;
-                            continue;
-                        }
-                        DenyCheck::NotYet => {
-                            held = true;
-                            self.read_short = true;
-                            break;
-                        }
-                        DenyCheck::Unverifiable => {
-                            self.note_deny_gap(generation, seq.saturating_sub(1), &mut tx)
-                                .await?;
-                            self.kept_gone(&at, (generation, seq), ahead, &mut kept, &mut tx)?;
-                            self.commit(tx).await?;
-                            continue;
-                        }
+                    let check = self
+                        .check_deny_op(op, &body, at_ms, &tx, directory_answer)
+                        .await?;
+                    (check, (source, item))
+                } else {
+                    (DenyCheck::Genuine, (generation, seq))
+                };
+                let lists_read = self.state.cert.has_permission(Permission::ListsRead);
+                let retired = match check.retry(behind, lists_read) {
+                    DenyRetry::Wait => {
+                        held = true;
+                        self.read_short = true;
+                        break;
                     }
-                }
-                // A change is applied below with the last successful callback, so the
-                // shared copy never moves ahead of a protocol (Dispatch spec 8.3).
-                // An app that no longer holds `lists.read`, a renewal having removed it, is
-                // handed no deny list change (Dispatch spec 8.3): the copy still takes it, and
-                // the call is gone, as for a change checked here.
-                call @ OwedCall::Deny { pubky, added, .. } => {
-                    if !self.state.cert.has_permission(Permission::ListsRead) {
+                    DenyRetry::Refuse(reason) => {
+                        self.events.push(AppEvent::DenyListChangeRefused {
+                            generation: source,
+                            seq: item,
+                            reason: reason.into(),
+                        });
+                        Some(position)
+                    }
+                    DenyRetry::GapAtCursor => {
+                        self.note_deny_gap(cursor.generation, cursor.seq, &mut tx)
+                            .await?;
+                        Some((generation, seq))
+                    }
+                    DenyRetry::GapBeforeChange => {
+                        self.note_deny_gap(source, item.saturating_sub(1), &mut tx)
+                            .await?;
+                        Some(position)
+                    }
+                    DenyRetry::CopyOnly => {
                         self.apply_list_change(
                             ListKey::Deny(&pubky),
                             added,
-                            ListPlacement::At(FeedPosition { generation, seq }),
+                            ListPlacement::At(FeedPosition {
+                                generation: position.0,
+                                seq: position.1,
+                            }),
                             &mut tx,
                         )
                         .await?;
-                        self.kept_gone(&at, (generation, seq), ahead, &mut kept, &mut tx)?;
-                        self.commit(tx).await?;
-                        continue;
+                        Some(position)
                     }
-                    call
+                    // The last successful callback applies the change below.
+                    DenyRetry::Deliver => {
+                        call = OwedCall::Deny {
+                            generation: source,
+                            seq: item,
+                            pubky,
+                            added,
+                            at_ms,
+                        };
+                        None
+                    }
+                };
+                if let Some(place) = retired {
+                    self.kept_gone(&at, place, ahead, &mut kept, &mut tx)?;
+                    self.commit(tx).await?;
+                    continue;
                 }
-                call => call,
-            };
+            }
             let mut left = to.clone();
             for name in to {
                 if !ready.contains(&name) {
@@ -729,5 +707,32 @@ impl App {
             blocks_feed: held || every_stuck,
             ahead: kept_ahead,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DenyCheck, DenyRetry};
+
+    #[test]
+    fn test_deny_retry_checks_the_writer_before_replacing_an_old_change_with_a_gap() {
+        for lists_read in [false, true] {
+            for behind in [false, true] {
+                assert_eq!(DenyCheck::NotYet.retry(behind, lists_read), DenyRetry::Wait);
+                assert_eq!(
+                    DenyCheck::NotGenuine("wrong writer").retry(behind, lists_read),
+                    DenyRetry::Refuse("wrong writer")
+                );
+            }
+            for check in [DenyCheck::Genuine, DenyCheck::Unverifiable] {
+                assert_eq!(check.retry(true, lists_read), DenyRetry::GapAtCursor);
+            }
+            assert_eq!(
+                DenyCheck::Unverifiable.retry(false, lists_read),
+                DenyRetry::GapBeforeChange
+            );
+        }
+        assert_eq!(DenyCheck::Genuine.retry(false, false), DenyRetry::CopyOnly);
+        assert_eq!(DenyCheck::Genuine.retry(false, true), DenyRetry::Deliver);
     }
 }
