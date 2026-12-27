@@ -1,6 +1,7 @@
 //! An in-memory [`StateStore`], for tests and for hosts that keep nothing across restarts.
 
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{
@@ -98,10 +99,13 @@ impl StateStore for MemoryStore {
             return Ok(Vec::new());
         };
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+        let start = match after {
+            Some(cursor) if cursor >= prefix => Excluded(cursor),
+            Some(_) | None => Included(prefix),
+        };
         Ok(keys
-            .range(prefix.to_vec()..)
+            .range::<[u8], _>((start, Unbounded))
             .take_while(|(key, _)| key.starts_with(prefix))
-            .filter(|(key, _)| after.is_none_or(|after| key.as_slice() > after))
             .take(limit)
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect())
@@ -243,6 +247,14 @@ mod tests {
         assert_eq!(
             keys(store.scan("ns", b"p/", None, 10).unwrap()),
             vec![b"p/1".to_vec(), b"p/2".to_vec(), b"p/3".to_vec()]
+        );
+        assert_eq!(
+            keys(store.scan("ns", b"p/", Some(b"a"), 1).unwrap()),
+            vec![b"p/1".to_vec()]
+        );
+        assert_eq!(
+            keys(store.scan("ns", b"p", Some(b"p"), 1).unwrap()),
+            vec![b"p/1".to_vec()]
         );
         assert_eq!(
             keys(store.scan("ns", b"p/", Some(b"p/1"), 1).unwrap()),

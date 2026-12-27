@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use super::batch::OpBatch;
 use super::error::Refusal;
 use super::feed::DENY_GAP;
-use super::state::Tx;
+use super::state::{Reader, Tx};
 use super::{App, AppError, FeedPosition};
 use crate::client::answers::{AllowList, ConnectList, ObservedAllowList};
 use crate::error::{ClientError, StoreError};
@@ -373,14 +373,33 @@ impl App {
     /// A store failure.
     pub async fn admits(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         let reader = self.reader();
-        // A provider loss's own deny entries deny until a list read after their upload.
-        if reader.exists(&deny_key(pubky)).await?
-            || self.owed_contributed_denies().await?.contains(pubky)
-        {
-            return Ok(false);
-        }
-        Ok(observations::verified_row(&reader, true, pubky).await?
-            || observations::verified_row(&reader, false, pubky).await?)
+        Ok(!self.is_denied(&reader, pubky).await?
+            && (observations::verified_row(&reader, true, pubky).await?
+                || observations::verified_row(&reader, false, pubky).await?))
+    }
+
+    /// Whether the app knows `pubky` to be kept ([`App::keep_peer`]) and not denied, by its own
+    /// copy of the lists: it asks the Dispatch nothing.
+    ///
+    /// [`App::admits`] says whether `pubky` may write, which a reply grant allows too, and a
+    /// protocol may add one for any message it takes. So that one can stay true after
+    /// [`App::remove_kept_peer`], and this one doesn't. A kept row a restore brought back
+    /// counts only once something verifies it, as there.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn is_kept_peer(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
+        let reader = self.reader();
+        Ok(!self.is_denied(&reader, pubky).await?
+            && observations::verified_row(&reader, true, pubky).await?)
+    }
+
+    /// Whether the app's copy of the lists denies `pubky`. A provider loss's own deny entries
+    /// deny until a list read after their upload.
+    async fn is_denied(&self, reader: &Reader, pubky: &[u8; 32]) -> Result<bool, AppError> {
+        Ok(reader.exists(&deny_key(pubky)).await?
+            || self.owed_contributed_denies().await?.contains(pubky))
     }
 
     /// The signed `GET /allow` lists (`lists.read`, Dispatch wire 7.4.6). Each peer has a

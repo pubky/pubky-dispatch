@@ -1,11 +1,20 @@
 # pubky-dispatch-store-sqlite
 
 Optional encrypted SQLite implementation of `pubky_dispatch_client::store::StateStore` for native
-and mobile Pubky Dispatch hosts (both client apps and signer apps).
+and mobile Pubky Dispatch hosts with small namespaces, such as signers.
+
+## Scan cost
+
+SQLite indexes keys by a digest, which hides their byte order. A point lookup uses that
+index. Each call to `scan` with a positive limit opens every key in the namespace to select
+one page in byte order, even when the prefix has no matches. It opens values only for the
+returned rows. This exceeds the cost required by [`StateStore::scan`](../pubky-dispatch-client/src/store/mod.rs).
+For a long history, use a store that can seek to the prefix or cursor and read just the
+requested range.
 
 ## Guarantees provided
 
-This crate implements the `StateStore` contract (Dispatch spec 3.1):
+The store provides these guarantees (Dispatch spec 3.1):
 
 - **Crash-atomic and durable commits:** every `commit` and `commit_if` runs inside a single
   `BEGIN IMMEDIATE` SQLite transaction with `PRAGMA journal_mode = WAL`,

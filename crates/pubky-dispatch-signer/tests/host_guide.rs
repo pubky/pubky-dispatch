@@ -8,72 +8,12 @@ mod guide_enums;
 
 use guide_enums::{public_enums, rust_files};
 use std::path::Path;
+use std::sync::LazyLock;
 
 /// The guide.
 const GUIDE: &str = include_str!("../../../docs/signer-host-guide.md");
 
-/// Every source file of the crate but its test-only modules, by path, so that a public enum
-/// in any of them is seen.
-const SOURCES: &[(&str, &str)] = &[
-    ("lib.rs", include_str!("../src/lib.rs")),
-    ("alert.rs", include_str!("../src/alert.rs")),
-    ("error.rs", include_str!("../src/error.rs")),
-    ("homeserver.rs", include_str!("../src/homeserver.rs")),
-    ("key.rs", include_str!("../src/key.rs")),
-    ("protocol.rs", include_str!("../src/protocol.rs")),
-    ("state.rs", include_str!("../src/state.rs")),
-    ("signer.rs", include_str!("../src/signer.rs")),
-    (
-        "signer/approval.rs",
-        include_str!("../src/signer/approval.rs"),
-    ),
-    ("signer/apps.rs", include_str!("../src/signer/apps.rs")),
-    (
-        "signer/clients.rs",
-        include_str!("../src/signer/clients.rs"),
-    ),
-    (
-        "signer/erasure.rs",
-        include_str!("../src/signer/erasure.rs"),
-    ),
-    ("signer/gate.rs", include_str!("../src/signer/gate.rs")),
-    (
-        "signer/handover.rs",
-        include_str!("../src/signer/handover.rs"),
-    ),
-    (
-        "signer/key_recovery.rs",
-        include_str!("../src/signer/key_recovery.rs"),
-    ),
-    (
-        "signer/link_approval.rs",
-        include_str!("../src/signer/link_approval.rs"),
-    ),
-    (
-        "signer/recovery.rs",
-        include_str!("../src/signer/recovery.rs"),
-    ),
-    (
-        "signer/renewal.rs",
-        include_str!("../src/signer/renewal.rs"),
-    ),
-    (
-        "signer/restore.rs",
-        include_str!("../src/signer/restore.rs"),
-    ),
-    (
-        "signer/revocation.rs",
-        include_str!("../src/signer/revocation.rs"),
-    ),
-    ("signer/role.rs", include_str!("../src/signer/role.rs")),
-    (
-        "signer/takeover.rs",
-        include_str!("../src/signer/takeover.rs"),
-    ),
-];
-
-/// The source files compiled only under `cfg(test)`, by path under `src`: a public enum in one
-/// of them is never shown to a host, so `SOURCES` needn't hold them.
+/// Modules compiled only under `cfg(test)`, relative to `src`.
 const TEST_ONLY: &[&str] = &[
     // `#[cfg(test)] mod vector_cases;` in `signer.rs`.
     "signer/vector_cases.rs",
@@ -110,26 +50,41 @@ const COVERED: &[&str] = &[
 const NOT_SHOWN: &[&str] = &[];
 
 /// The declarations the signer guide requires, excluding any listed as never shown.
+static ENUMS: LazyLock<Vec<(String, Vec<String>)>> = LazyLock::new(covered_enums);
+
 fn covered_enums() -> Vec<(String, Vec<String>)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = rust_files(&root);
+    files.sort();
     let mut enums = Vec::new();
-    for (path, source) in SOURCES {
-        for (name, variants) in public_enums(source) {
+    for path in files {
+        let file = path.strip_prefix(&root).unwrap();
+        if TEST_ONLY.iter().any(|entry| Path::new(entry) == file) {
+            continue;
+        }
+        let source = std::fs::read_to_string(&path).unwrap();
+        for (name, variants) in public_enums(&source) {
             if NOT_SHOWN.contains(&name.as_str()) {
                 continue;
             }
             assert!(
                 COVERED.contains(&name.as_str()),
-                "{path} holds `pub enum {name}`, which is neither covered by the host guide \
-                 nor listed as not shown to a host"
+                "{} holds `pub enum {name}`, which is neither covered by the host guide \
+                 nor listed as not shown to a host",
+                file.display()
             );
             assert!(!variants.is_empty(), "`{name}` has no variants");
             enums.push((name, variants));
         }
     }
     for name in COVERED {
-        assert!(
-            enums.iter().any(|(declared, _)| declared == name),
-            "no source holds `pub enum {name}`"
+        assert_eq!(
+            enums
+                .iter()
+                .filter(|(declared, _)| declared == name)
+                .count(),
+            1,
+            "expected one declaration of `pub enum {name}`"
         );
     }
     enums
@@ -171,7 +126,7 @@ fn unknown_variants(guide: &str, enums: &[(String, Vec<String>)]) -> Vec<String>
 
 #[test]
 fn test_host_guide_names_every_variant() {
-    let missing = missing_variants(GUIDE, &covered_enums());
+    let missing = missing_variants(GUIDE, &ENUMS);
     assert!(
         missing.is_empty(),
         "the host guide doesn't name these variants: {missing:?}"
@@ -184,11 +139,11 @@ fn test_host_guide_status_checklist_names_every_status() {
         .split_once("### 3.12 Signer status\n")
         .expect("signer status checklist");
     let checklist = section.split("\n#").next().unwrap();
-    let status = covered_enums()
-        .into_iter()
+    let status = ENUMS
+        .iter()
         .find(|(name, _)| name == "SignerStatus")
         .expect("public SignerStatus");
-    let missing = missing_variants(checklist, &[status]);
+    let missing = missing_variants(checklist, std::slice::from_ref(status));
     assert!(
         missing.is_empty(),
         "statuses missing from checklist: {missing:?}"
@@ -196,7 +151,7 @@ fn test_host_guide_status_checklist_names_every_status() {
 }
 
 #[test]
-fn test_host_guide_sources_cover_every_module() {
+fn test_host_guide_test_only_paths_exist() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let files = rust_files(&root);
     assert!(
@@ -204,30 +159,6 @@ fn test_host_guide_sources_cover_every_module() {
         "no sources found under {}",
         root.display()
     );
-    let mut uncovered = Vec::new();
-    for path in &files {
-        let file = path.strip_prefix(&root).unwrap();
-        if TEST_ONLY.iter().any(|entry| Path::new(entry) == file)
-            || SOURCES.iter().any(|(entry, _)| Path::new(entry) == file)
-        {
-            continue;
-        }
-        let source = std::fs::read_to_string(path).unwrap();
-        if !public_enums(&source).is_empty() {
-            uncovered.push(file);
-        }
-    }
-    assert!(
-        uncovered.is_empty(),
-        "these sources hold a `pub enum` but aren't in `SOURCES`: {uncovered:?}"
-    );
-    // Every listed path is a file that exists, so a moved module isn't silently skipped.
-    for (path, _) in SOURCES {
-        assert!(
-            files.contains(&root.join(path)),
-            "`SOURCES` names {path}, which isn't under src"
-        );
-    }
     for path in TEST_ONLY {
         assert!(
             files.contains(&root.join(path)),
@@ -238,7 +169,7 @@ fn test_host_guide_sources_cover_every_module() {
 
 #[test]
 fn test_host_guide_names_no_unknown_variant() {
-    let unknown = unknown_variants(GUIDE, &covered_enums());
+    let unknown = unknown_variants(GUIDE, &ENUMS);
     assert!(
         unknown.is_empty(),
         "the host guide names variants the crate doesn't have: {unknown:?}"
@@ -247,13 +178,13 @@ fn test_host_guide_names_no_unknown_variant() {
 
 #[test]
 fn test_host_guide_missing_variant_is_reported() {
-    let enums = covered_enums();
-    assert!(missing_variants(GUIDE, &enums).is_empty());
+    let enums = ENUMS.as_slice();
+    assert!(missing_variants(GUIDE, enums).is_empty());
     let without = GUIDE.replace("`Alert::ClockOff`", "");
-    assert_eq!(missing_variants(&without, &enums), ["Alert::ClockOff"]);
+    assert_eq!(missing_variants(&without, enums), ["Alert::ClockOff"]);
     // A stale name is reported too.
     let stale = format!("{GUIDE}\n`Alert::NoSuchAlert`\n");
-    assert_eq!(unknown_variants(&stale, &enums), ["Alert::NoSuchAlert"]);
+    assert_eq!(unknown_variants(&stale, enums), ["Alert::NoSuchAlert"]);
 }
 
 #[test]

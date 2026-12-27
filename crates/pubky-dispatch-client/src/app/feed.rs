@@ -74,7 +74,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::pin::pin;
 use std::sync::Arc;
 
-use futures_util::future::{Either, maybe_done, select};
+use futures_util::future::{Either, FutureExt, maybe_done, select};
 use pubky_dispatch_core::chain::{
     ChainEnvelope, ItemType, ServiceTransition, SignedHead, Verifier,
 };
@@ -580,6 +580,8 @@ impl App {
     /// own `identity.json` at the Homeserver. What that came to is returned only if the read
     /// failed without the service's answer. The two go at the same time, so a device without
     /// network waits for one time-out, not for two. A call that waits ends a look still under way.
+    /// So does a read the app ended itself ([`App::reads_give_way_to`]): what the look had found by
+    /// then counts. One without an answer yet counts as tried, as any other does.
     async fn receive_and_look(
         &mut self,
         wait: Option<u32>,
@@ -599,17 +601,23 @@ impl App {
         let unanswered = |error: &AppError| {
             matches!(
                 error.unkept(),
-                AppError::Dispatch(_) | AppError::Transport(_)
+                AppError::Transport(_) | AppError::Dispatch(_)
             )
         };
         if !(self.state.health.unanswered() && result.as_ref().is_err_and(unanswered)) {
             return (result, None);
         }
-        match &budget.calls {
-            Some(calls) => {
-                select(look.as_mut(), pin!(calls.called())).await;
+        if result.as_ref().is_err_and(AppError::gave_way) {
+            if look.as_mut().now_or_never().is_none() {
+                return (result, None);
             }
-            None => look.as_mut().await,
+        } else {
+            match &budget.calls {
+                Some(calls) => {
+                    select(look.as_mut(), pin!(calls.called())).await;
+                }
+                None => look.as_mut().await,
+            }
         }
         let looked = match look.as_mut().take_output() {
             Some(Ok(Some(doc))) => Looked::Found(Box::new(doc)),
@@ -855,9 +863,9 @@ impl App {
         // spec 8.3).
         let mut failing = false;
         let owed_held = !waits_for_key && !unfinished && {
-            failing = self.retry_owed().await?;
-            let calls_held = self.owed_known == Some(true);
-            calls_held || self.tell_deny_gap_if_owed().await?
+            let retry = self.retry_owed().await?;
+            failing = retry.failed_any;
+            retry.blocks_feed || self.tell_deny_gap_if_owed().await?
         };
         // A call a protocol failed again holds that protocol, and counts as a read held for
         // the host's notice; a deny list change or gap, or a call every protocol is held

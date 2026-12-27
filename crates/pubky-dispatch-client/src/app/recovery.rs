@@ -1173,6 +1173,8 @@ impl App {
                         }
                     }
                 }
+                // The app ended the read: the step runs again.
+                Err(error) if error.gave_way() => return Err(error),
                 // An unavailable prefix can be requested later by recovery_roster.
                 Err(
                     AppError::Transport(_)

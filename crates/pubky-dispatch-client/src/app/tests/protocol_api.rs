@@ -5304,13 +5304,16 @@ async fn outbox_replay_deadline(app: &App, msg_id: &str) -> Option<u64> {
         .replay_until_ms()
 }
 
-/// `backup` restored for alice's wallet onto a new store.
+/// `backup` restored for alice's wallet onto a new store, its certificate known to be the one
+/// listed still, so it may send.
 async fn restored_wallet(p: &Pair, protocol: &Arc<ApiProtocol>, backup: &AppBackup) -> App {
     let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     let env = p.env(&p.alice, Arc::new(MemoryStore::new()));
-    App::restore(env, protocol.clone(), config(), &backup)
+    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
         .await
-        .unwrap()
+        .unwrap();
+    restored.refresh_identity().await.unwrap();
+    restored
 }
 
 /// Which messages each [`AppEvent::MessagesHeldAtRestore`] among `events` holds.
@@ -5325,8 +5328,10 @@ fn held_at_restore(events: &[AppEvent]) -> Vec<Vec<String>> {
 }
 
 /// Lift every restore hold `app` holds for `protocol`, as a protocol does after a
-/// restore for each its own read of the shared state still wants.
+/// restore for each its own read of the shared state still wants. The host confirmed the own
+/// `identity.json` before that, so they go with the next flush.
 async fn release_held(app: &mut App, protocol: &str) {
+    app.refresh_identity().await.unwrap();
     for msg_id in app.restore_held_messages(protocol).await.unwrap() {
         app.release_restore_hold(protocol, &msg_id, crate::app::ReplyGrantOnRelease::IfOwed)
             .await
@@ -6837,6 +6842,7 @@ async fn test_backup_replay_waits_after_a_clock_jump_and_reopens_with_a_fresh_sa
     let id = restored.app_id();
     drop(restored);
     let mut loaded = App::load(env, protocol, config(), id).await.unwrap();
+    loaded.refresh_identity().await.unwrap();
     assert!(loaded.time_fresh_at.is_none());
     let report = loaded.flush_outbox().await.unwrap();
     assert_eq!(report.done, vec![signed.msg_id().to_owned()]);
@@ -9080,9 +9086,10 @@ async fn restored_with_a_held_note(
     let backup = AppBackup::from_bytes(&backup.to_bytes().unwrap()).unwrap();
     drop(wallet);
     let env = p.env(&p.alice, Arc::clone(store) as Arc<dyn StateStore>);
-    let restored = App::restore(env, protocol.clone(), config(), &backup)
+    let mut restored = App::restore(env, protocol.clone(), config(), &backup)
         .await
         .unwrap();
+    restored.refresh_identity().await.unwrap();
     assert_eq!(
         restored.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]
@@ -9194,6 +9201,7 @@ async fn test_release_message_withheld_survives_a_reload_and_a_restore_in_place(
     // Both the store and the backup owe the delivery: the store's record goes on, under
     // the restore hold the backup carries.
     let mut again = p.restore_on(&store, &protocol, &backup).await.unwrap();
+    again.refresh_identity().await.unwrap();
     assert_eq!(
         again.restore_held_messages("sample").await.unwrap(),
         vec![msg_id.clone()]

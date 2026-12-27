@@ -2638,3 +2638,205 @@ async fn test_key_provider_loss_goes_on_with_a_start_generations_above_the_servi
         signs_past_the_start(&back, &mut signer, on).await;
     }
 }
+
+/// An install that signed at generation 1, with its backup, started the account again at its
+/// service, emptied. The service took that start, and no write reached the Homeserver: the
+/// install owes the backup of its new generation, or that of a version `signed_since` too,
+/// over the good one of the generation before.
+struct OwesItsBackup {
+    world: World,
+    store: Arc<MemoryStore>,
+    app: [u8; 16],
+    service: Arc<ScriptedDispatch>,
+    /// The version the service holds, of generation 2.
+    start: IdentityDoc,
+    /// `identity.json` and the backup, both of generation 1.
+    files: [Option<Vec<u8>>; 2],
+}
+
+fn on_homeserver(world: &World) -> [Option<Vec<u8>>; 2] {
+    [IDENTITY_PATH, SIGNER_BACKUP_PATH].map(|path| world.homeserver.file(path))
+}
+
+impl OwesItsBackup {
+    async fn new(signed_since: bool) -> Self {
+        let world = World::new();
+        let (mut signer, store) = world.enrolled().await;
+        let install = signer.install_id();
+        let (app, _) = joined(&world, &mut signer, 7).await;
+        drop(signer);
+        let files = on_homeserver(&world);
+        let service = emptied(&world, 0xe1);
+        *world.homeserver.failing_puts.lock().unwrap() = true;
+        let started = lost_at_its_origin(&world, &store, &service).await;
+        assert!(matches!(started, Err(SignerError::Homeserver(_))));
+        let case = Self {
+            app: app.keys.app_id_bytes(),
+            start: service.identity_doc().unwrap(),
+            world,
+            store,
+            service,
+            files,
+        };
+        if signed_since {
+            let mut signer = case.open_at(&case.service).await;
+            let signed = signer.set_record_max_age(Some(60)).await;
+            assert!(matches!(signed, Err(SignerError::Homeserver(_))));
+        }
+        *case.world.homeserver.failing_puts.lock().unwrap() = false;
+        let good = case.world.backup();
+        for (doc, generation) in [(good.identity_doc(), 1), (&case.start, 2)] {
+            assert_eq!(doc.generation(), generation);
+            assert_eq!(doc.body().signer, install);
+        }
+        assert!(on_homeserver(&case.world) == case.files);
+        case.world.clock.advance_ms(1_000);
+        case
+    }
+
+    /// The install's signer, opened again where `service` answers.
+    async fn open_at(&self, service: &Arc<ScriptedDispatch>) -> Signer {
+        let mut env = self.world.env(self.store.clone());
+        env.transport = service.transport();
+        Signer::open(env, self.world.keyring()).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_leaves_its_own_backup_of_the_account_that_came_back() {
+    // The operator had the earlier account back, and the install that started the account again
+    // runs before any other took over. It asks the service before it writes over its own backup
+    // of the generation before, so that one stays and the account can be signed for with the
+    // key: on a new device, or by that install once its user has it take over.
+    for signed_since in [false, true] {
+        for next in ["a new device", "the one that started"] {
+            let label = format!("signed since: {signed_since}, then {next}");
+            let case = OwesItsBackup::new(signed_since).await;
+            let world = &case.world;
+            for _ in 0..2 {
+                let mut signer = case.open_at(&world.dispatch).await;
+                for stopped in [signer.resume().await, signer.run_due().await.map(drop)] {
+                    let stopped = stopped.unwrap_err();
+                    assert!(
+                        matches!(&stopped, SignerError::Dispatch(e) if e.is_creation_conflict()),
+                        "{label}: {stopped:?}"
+                    );
+                }
+                assert!(on_homeserver(world) == case.files, "{label}");
+            }
+
+            let store = match next {
+                "a new device" => Arc::new(MemoryStore::new()),
+                _ => Arc::clone(&case.store),
+            };
+            let env = world.env(store.clone());
+            let taken = Signer::take_over_signing(env, world.keyring(), UserAction::started());
+            let taken = taken.await;
+            let mut signer = if next == "a new device" {
+                let taken = taken.unwrap_or_else(|error| panic!("{label}: {error:?}"));
+                assert_eq!(taken.cut_off, [] as [[u8; 16]; 0], "{label}");
+                taken.signer
+            } else {
+                // Its records saw a later generation than the service has.
+                assert!(
+                    matches!(
+                        taken,
+                        Err(SignerError::Refused(Refusal::KeyRecovery(
+                            KeyRecoveryStop::ServiceBehind { .. }
+                        )))
+                    ),
+                    "{label}: {taken:?}"
+                );
+                let declared = lost_at_its_origin(world, &store, &world.dispatch).await;
+                declared.unwrap_or_else(|error| panic!("{label}: {error:?}"))
+            };
+            let doc = signer.identity_doc().unwrap().unwrap();
+            assert!(doc.listed_cert(&case.app).is_some(), "{label}");
+            signs_on(world, &mut signer).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_leaves_its_own_backup_of_a_generation_that_came_back() {
+    // As above, where the service kept the account over the loss: it went back to an earlier
+    // copy of its database, so the account and its creation are the same and only the
+    // generation tells.
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    joined(&world, &mut signer, 7).await;
+    drop(signer);
+    let held = world.dispatch.identity_doc().unwrap();
+    let (files, created) = (on_homeserver(&world), world.dispatch.created());
+    *world.homeserver.failing_puts.lock().unwrap() = true;
+    let started = lost_at_its_origin(&world, &store, &world.dispatch).await;
+    assert!(matches!(started, Err(SignerError::Homeserver(_))));
+    *world.homeserver.failing_puts.lock().unwrap() = false;
+    let start = world.dispatch.identity_doc().unwrap();
+    assert_eq!(start.generation(), held.generation() + 1);
+    assert_eq!(start.body().signer, held.body().signer);
+    assert_eq!(world.dispatch.created(), created);
+
+    world.dispatch.set_back_to(&held);
+    let env = world.env(store.clone());
+    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+    for _ in 0..2 {
+        let stopped = signer.resume().await.unwrap_err();
+        assert!(
+            matches!(&stopped, SignerError::Alarm(Alert::Rollback { version, .. })
+                if *version == Some(held.version())),
+            "{stopped:?}"
+        );
+        assert!(on_homeserver(&world) == files);
+    }
+    // The backup is still the one of the version served, so a new device can go on from it.
+    let env = world.env(Arc::new(MemoryStore::new()));
+    let shown = Signer::survey_key_recovery_new(env, world.keyring()).await;
+    assert_eq!(shown.unwrap().backup, BackupFound::Matches);
+}
+
+#[tokio::test]
+async fn test_key_provider_loss_writes_its_backup_over_its_own_earlier_one() {
+    // The service still holds the start: the next run writes the backup it owes, or, where the
+    // service can't be asked then, the first run that can. From then on a version asks no more
+    // than before the loss.
+    for answers in [true, false] {
+        for signed_since in [false, true] {
+            let label = format!("answers: {answers}, signed since: {signed_since}");
+            let case = OwesItsBackup::new(signed_since).await;
+            let world = &case.world;
+            let mut signer = case.open_at(&case.service).await;
+            if !answers {
+                // A version not delivered yet stops there. For one that is, the backup waits and
+                // the publication asks once more.
+                for _ in 0..=u8::from(!signed_since) {
+                    case.service.fail_next(unreachable("/apps"));
+                }
+                signer.resume().await.unwrap_err();
+                assert!(on_homeserver(world) == case.files, "{label}");
+                let owed = signer.alerts().contains(&Alert::BackupNotWritten);
+                assert!(owed, "{label}");
+                drop(signer);
+                signer = case.open_at(&case.service).await;
+            }
+            signer.resume().await.unwrap();
+            let doc = signer.identity_doc().unwrap().unwrap();
+            let signed = case.start.version() + u64::from(signed_since);
+            assert_eq!((doc.generation(), doc.version()), (2, signed), "{label}");
+            assert_eq!(world.backup().identity_doc().hash(), doc.hash(), "{label}");
+            assert_eq!(world.published().unwrap().hash(), doc.hash(), "{label}");
+            assert!(!signer.alerts().contains(&Alert::BackupNotWritten));
+
+            // One read before it is signed, one before it is published.
+            drop(signer);
+            let mut env = world.env(case.store.clone());
+            let transport = case.service.transport();
+            env.transport = transport.clone();
+            let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+            signer.set_record_max_age(Some(3_600)).await.unwrap();
+            let asked = transport.requests();
+            let asked = asked.iter().filter(|r| r.path_and_query.ends_with("/apps"));
+            assert_eq!(asked.count(), 2, "{label}");
+        }
+    }
+}

@@ -117,6 +117,7 @@ async fn prepare_at_deadline(world: &World, elapsed: u64) {
     ))
     .await
     .unwrap();
+    Box::pin(restored.refresh_identity()).await.unwrap();
     // The protocol, after its read, still wants the message the restore holds.
     for held in restored.restore_held_messages("notes").await.unwrap() {
         restored
