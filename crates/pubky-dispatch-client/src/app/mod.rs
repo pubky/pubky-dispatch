@@ -984,17 +984,8 @@ pub struct App {
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
     time_fresh_at: Option<ServiceTimeSample>,
-    /// The run of the histories' background work under way ([`App::next_history_task`]), while
-    /// the host has it. In memory only: a run that ended anywhere loses nothing.
-    history_run: std::sync::Weak<()>,
-    /// What reads ahead of the feed didn't find. In memory only.
-    absences: history::Absences,
-    /// The histories somebody waits for. In memory only.
-    wanted_histories: history::WantedHistories,
-    /// The read scopes of the records held, for finding the histories. In memory only.
-    sub_scopes: history::SubScopes,
-    /// The indexes this app joined that no history record names yet, in memory only.
-    joined_roots: history::JoinedRoots,
+    /// Background history work and observations shared across runs on this app.
+    histories: history::Histories,
     /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
     /// wait, both device clock, and the answer's code: no read sends the kept batches again in
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
@@ -1220,11 +1211,7 @@ impl App {
             duty_handed: 0,
             duty_owners: BTreeMap::new(),
             time_fresh_at: None,
-            history_run: std::sync::Weak::new(),
-            absences: history::Absences::default(),
-            wanted_histories: history::WantedHistories::default(),
-            sub_scopes: history::SubScopes::default(),
-            joined_roots: history::JoinedRoots::default(),
+            histories: history::Histories::default(),
             kept_wait: None,
             loss_upload_wait: None,
             published_check: None,
@@ -3504,10 +3491,7 @@ impl App {
         self.state.withheld_indexes = history::WithheldIndexes::default();
         self.state.compared_copies = history::ComparedCopies::default();
         self.state.stubs = history::Stubs::default();
-        self.absences = history::Absences::default();
-        self.wanted_histories = history::WantedHistories::default();
-        self.sub_scopes = history::SubScopes::default();
-        self.joined_roots = history::JoinedRoots::default();
+        self.histories.forget_records();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
     }
@@ -3596,7 +3580,8 @@ impl App {
         let duties = tx.take_reports();
         let renewal = tx.renewal.take();
         // One of a write that fails does no harm there.
-        self.sub_scopes.note(std::mem::take(&mut tx.sub_scopes));
+        self.histories
+            .note_scopes(std::mem::take(&mut tx.sub_scopes));
         // Box the list checks and store write so a nested receive step can save on a small stack.
         let result = Box::pin(async {
             if let Err(error) = self.retain_list_positions(&mut tx).await {
