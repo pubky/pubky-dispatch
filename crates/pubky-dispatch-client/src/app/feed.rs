@@ -857,9 +857,9 @@ impl App {
         // spec 8.3).
         let mut failing = false;
         let owed_held = !waits_for_key && !unfinished && {
-            failing = self.retry_owed().await?;
-            let calls_held = self.owed_known == Some(true);
-            calls_held || self.tell_deny_gap_if_owed().await?
+            let retry = self.retry_owed().await?;
+            failing = retry.failed_any;
+            retry.blocks_feed || self.tell_deny_gap_if_owed().await?
         };
         // A call a protocol failed again holds that protocol, and counts as a read held for
         // the host's notice; a deny list change or gap, or a call every protocol is held

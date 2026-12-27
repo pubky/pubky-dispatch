@@ -940,9 +940,6 @@ pub struct App {
     /// only.
     directory_failed_ms: Option<u64>,
     events: Vec<AppEvent>,
-    /// Whether an owed call holds the read, as the last retry of `owed/` left it, and set as
-    /// calls are owed. In memory only.
-    owed_known: Option<bool>,
     /// How far each protocol has been told, (generation, `seq`), as `told/<name>` keeps it
     /// and as the read under way moved it (`order` module): a protocol is told nothing past
     /// the item right after its position ([`App::may_tell`]).
@@ -1228,7 +1225,6 @@ impl App {
             directory_asked: Vec::new(),
             directory_failed_ms: None,
             events: Vec::new(),
-            owed_known: None,
             told: order::Positions::new(),
             told_kept: order::Positions::new(),
             told_loaded: false,

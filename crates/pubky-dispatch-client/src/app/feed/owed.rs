@@ -324,6 +324,12 @@ impl OwedCall {
     }
 }
 
+/// One protocol can fail a call without stopping delivery to the others.
+pub(super) struct RetryStatus {
+    pub(super) failed_any: bool,
+    pub(super) blocks_feed: bool,
+}
+
 impl App {
     /// A call the protocols `to` couldn't answer, or weren't told through everything
     /// before: kept in the commit that passes its item, and made again at the start of
@@ -353,7 +359,6 @@ impl App {
         });
         if call.is_deny() {
             read.held_after = true;
-            self.owed_known = Some(true);
         }
         read.tx.put(
             &call.stored_at(self.state.cursor.generation, seq),
@@ -395,9 +400,7 @@ impl App {
     /// A call past the cursor, as a restore in place carries one, waits until the read
     /// reaches its item: the protocols it names are told the items before it first, and
     /// are told it at the start of the read after, whether or not the cursor got there.
-    ///
-    /// Returns whether a protocol failed a call in this pass.
-    pub(super) async fn retry_owed(&mut self) -> Result<bool, AppError> {
+    pub(super) async fn retry_owed(&mut self) -> Result<RetryStatus, AppError> {
         let owed = self.owed_calls().await?;
         let due: super::super::records::ListDue = self
             .reader()
@@ -707,7 +710,9 @@ impl App {
             .protocols
             .iter()
             .all(|registered| stuck.contains(&registered.name));
-        self.owed_known = Some(held || every_stuck);
-        Ok(failed_any)
+        Ok(RetryStatus {
+            failed_any,
+            blocks_feed: held || every_stuck,
+        })
     }
 }
