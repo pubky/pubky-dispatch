@@ -2248,6 +2248,52 @@ async fn test_admission_list_changes_in_the_feed_are_followed() {
     assert!(!phone.admits(&carol).await.unwrap());
 }
 
+/// The reply grant a message added stays when the user removes its sender from the kept peers:
+/// the sender is still admitted, and no kept peer any more. A deny overrides both.
+#[tokio::test]
+async fn test_admission_is_kept_peer_counts_no_reply_grant() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let bob = s.w.bob.public();
+    let shop = s.peer.apps()[0].cert.app_id();
+    app.keep_peer(&bob).await.unwrap();
+    s.send_shop_note(shop, app.app_id(), "hello");
+    app.receive_known(None).await.unwrap();
+    assert_eq!(s.reply_grants(&bob), 1);
+    assert!(app.is_kept_peer(&bob).await.unwrap());
+    app.remove_kept_peer(&bob).await.unwrap();
+    let asked = s.log().len();
+    assert!(app.admits(&bob).await.unwrap());
+    assert!(!app.is_kept_peer(&bob).await.unwrap());
+    assert_eq!(s.log().len(), asked, "it is a question to the own copy");
+    app.keep_peer(&bob).await.unwrap();
+    app.deny(&bob).await.unwrap();
+    assert!(!app.is_kept_peer(&bob).await.unwrap());
+    app.undeny(&bob).await.unwrap();
+    assert!(app.is_kept_peer(&bob).await.unwrap());
+}
+
+/// The user may have removed a kept peer after the backup: it counts only once a list read
+/// after the restore shows it (Dispatch spec 12.4 "Kept peers and reply grants").
+#[tokio::test]
+async fn test_admission_is_kept_peer_after_a_restore_waits_for_the_lists() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let (carol, dave) = ([21; 32], [22; 32]);
+    app.keep_peer(&carol).await.unwrap();
+    app.keep_peer(&dave).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    app.remove_kept_peer(&dave).await.unwrap();
+    drop(app);
+    let mut restored = s.restore_fresh(&backup).await.unwrap();
+    for peer in [&carol, &dave] {
+        assert!(!restored.is_kept_peer(peer).await.unwrap());
+    }
+    restored.receive_known(None).await.unwrap();
+    assert!(restored.is_kept_peer(&carol).await.unwrap());
+    assert!(!restored.is_kept_peer(&dave).await.unwrap());
+}
+
 // -------------------------------------------------------------------------------------
 // Shared records
 
