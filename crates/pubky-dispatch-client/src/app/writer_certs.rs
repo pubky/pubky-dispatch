@@ -281,7 +281,7 @@ impl App {
                         }
                     }
                 }
-                Err(AppError::Transport(_) | AppError::Dispatch(_)) => {}
+                Err(error) if error.refused_or_failed() => {}
                 Err(error) => return Err(error),
             }
         }

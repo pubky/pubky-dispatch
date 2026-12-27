@@ -1007,7 +1007,7 @@ impl App {
 /// Whether `error` says a server gave no answer at all. A request the app ended itself says
 /// nothing of the server.
 pub(super) fn no_answer(error: &AppError) -> bool {
-    matches!(error.unkept(), AppError::Transport(_)) && !error.gave_way()
+    error.unkept().failed_on_the_way()
 }
 
 #[cfg(test)]

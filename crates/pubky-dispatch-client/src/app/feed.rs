@@ -277,7 +277,7 @@ enum Sent {
 /// read; any other failure is the read's error.
 fn may_pass_unchanged(error: &AppError) -> bool {
     match error {
-        AppError::Transport(_) => true,
+        _ if error.failed_on_the_way() => true,
         AppError::Dispatch(answer) => matches!(
             answer.retry(),
             Some(
@@ -2484,7 +2484,8 @@ impl App {
                         // later.
                         None => return Ok(Needs::Wait),
                     },
-                    AppError::Transport(_) | AppError::InvalidData(_) => return Ok(Needs::Wait),
+                    AppError::InvalidData(_) => return Ok(Needs::Wait),
+                    _ if error.failed_on_the_way() => return Ok(Needs::Wait),
                     _ => return Err(error),
                 },
             };

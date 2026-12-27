@@ -799,7 +799,7 @@ impl App {
         let public = self.client.public_identity().await;
         let known = match self.take_unbound(public).await {
             Ok(public) => self.take_or_compare(&mut newest, public.identity).await?,
-            Err(AppError::Dispatch(_) | AppError::Transport(_)) => false,
+            Err(error) if error.refused_or_failed() => false,
             // An alarm or a store failure is this app's own, never hidden behind the
             // service's refusal.
             Err(other) => return Err(other),
@@ -925,11 +925,7 @@ impl App {
                 // A bounded signed read can establish service again without writing the cursor.
                 let answer = self.service_freeze().await;
                 if let Err(error) = answer
-                    && (error.gave_way()
-                        || !matches!(
-                            error.unkept(),
-                            AppError::Dispatch(_) | AppError::Transport(_)
-                        ))
+                    && !error.unkept().refused_or_failed()
                 {
                     return Err(error);
                 }
@@ -1035,14 +1031,7 @@ impl App {
             error.unkept(),
             AppError::Refused(super::Refusal::DenyListFull { .. })
         );
-        if error.gave_way()
-            || !(refused_room
-                || matches!(
-                    error.unkept(),
-                    AppError::Dispatch(_) | AppError::Transport(_)
-                ))
-            || self.needs_reload()
-        {
+        if !(refused_room || error.unkept().refused_or_failed()) || self.needs_reload() {
             return;
         }
         // An alarm the copy raises is kept; the step's own error is the one returned.

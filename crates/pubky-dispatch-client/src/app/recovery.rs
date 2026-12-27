@@ -1153,15 +1153,12 @@ impl App {
                         }
                     }
                 }
-                // The app ended the read: the step runs again.
-                Err(error) if error.gave_way() => return Err(error),
                 // An unavailable prefix can be requested later by recovery_roster.
-                Err(
-                    AppError::Transport(_)
-                    | AppError::Dispatch(
-                        ClientError::Dispatch { .. } | ClientError::UnknownCode { .. },
-                    ),
-                ) => {}
+                Err(AppError::Dispatch(
+                    ClientError::Dispatch { .. } | ClientError::UnknownCode { .. },
+                )) => {}
+                Err(error) if error.failed_on_the_way() => {}
+                // Where the app ended the read, the step runs again.
                 Err(error) => return Err(error),
             }
         }
@@ -1592,10 +1589,8 @@ impl App {
         };
         match error.unkept() {
             // The list step itself keeps the upload waiting (`App::list_upload_waits`).
-            AppError::Refused(Refusal::DenyListFull { .. })
-            | AppError::Dispatch(_)
-            | AppError::Transport(_)
-            | AppError::Refused(Refusal::NotNow(_)) => Ok(false),
+            AppError::Refused(Refusal::DenyListFull { .. } | Refusal::NotNow(_)) => Ok(false),
+            failure if failure.refused_or_failed() => Ok(false),
             _ => Err(error),
         }
     }

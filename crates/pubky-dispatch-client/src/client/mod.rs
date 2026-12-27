@@ -667,6 +667,16 @@ impl Drop for ToItsEnd {
     }
 }
 
+/// While this is held, the requests of the client give way ([`DispatchClient::give_way_to`]).
+#[must_use = "the requests give way only while this is held"]
+pub(crate) struct GivesWay(Arc<Mutex<Weak<WaitingCalls>>>);
+
+impl Drop for GivesWay {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Weak::new();
+    }
+}
+
 /// A client for one account at one Dispatch, acting with one set of credentials.
 pub struct DispatchClient {
     origin: String,
@@ -680,7 +690,7 @@ pub struct DispatchClient {
     own_hold: Option<u64>,
     pub(crate) own_reads: Option<Arc<own::OwnReads>>,
     /// The calls the requests give way to, for as long as whoever set them holds them.
-    gives_way_to: Mutex<Weak<WaitingCalls>>,
+    gives_way_to: Arc<Mutex<Weak<WaitingCalls>>>,
     /// As `gives_way_to`, for the `GET`s alone. Set on the app's own client, and shared by the one
     /// that takes its place ([`Self::keep_reads_giving_way`]).
     reads_give_way_to: Arc<Mutex<Weak<WaitingCalls>>>,
@@ -744,7 +754,7 @@ impl DispatchClient {
             call_times: Mutex::new(CallTimes::default()),
             own_hold: None,
             own_reads: None,
-            gives_way_to: Mutex::default(),
+            gives_way_to: Arc::default(),
             reads_give_way_to: Arc::default(),
             transport,
             clock,
@@ -872,12 +882,21 @@ impl DispatchClient {
     }
 
     /// Have each request give way to a call that waits in `calls`, up to a batch's answer
-    /// ([`Self::submit_before`]) or until the caller drops them.
-    pub(crate) fn give_way_to(&self, calls: Weak<WaitingCalls>) {
+    /// ([`Self::submit_before`]) or until what this returns is dropped.
+    pub(crate) fn give_way_to(&self, calls: Weak<WaitingCalls>) -> GivesWay {
         *self
             .gives_way_to
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = calls;
+        GivesWay(Arc::clone(&self.gives_way_to))
+    }
+
+    /// End what [`Self::give_way_to`] began.
+    pub(crate) fn give_way_no_more(&self) {
+        *self
+            .gives_way_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Weak::new();
     }
 
     /// Have each `GET` give way to a call that waits in `calls`, until the caller drops them.
@@ -889,19 +908,19 @@ impl DispatchClient {
     }
 
     /// Have each request give way as the reads do, for a batch kept already that is sent again.
-    pub(crate) fn give_way_as_reads(&self) {
+    pub(crate) fn give_way_as_reads(&self) -> GivesWay {
         let calls = self
             .reads_give_way_to
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        self.give_way_to(calls);
+        self.give_way_to(calls)
     }
 
     /// Have no request of this client, or of the one that takes its place, give way until what
     /// this returns is dropped. The reads give way again then.
     pub(crate) fn to_its_end(&self) -> ToItsEnd {
-        self.give_way_to(Weak::new());
+        self.give_way_no_more();
         let slot = Arc::clone(&self.reads_give_way_to);
         let calls = std::mem::take(&mut *slot.lock().unwrap_or_else(PoisonError::into_inner));
         ToItsEnd { slot, calls }
