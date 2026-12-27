@@ -1186,6 +1186,20 @@ impl SignerState {
         self.next_alert_number = next;
     }
 
+    /// End the signing alarms covered by a confirmed provider loss (Dispatch spec 12.6).
+    /// Reconcile against the alerts before removal: rebuilding the records may have
+    /// added alerts that don't have numbers yet.
+    pub(crate) fn end_signing_alarms(&mut self) {
+        let before = std::mem::take(&mut self.alerts);
+        let numbers = std::mem::take(&mut self.alert_numbers);
+        self.alerts = before
+            .iter()
+            .filter(|alert| !alert.is_signing_alarm())
+            .cloned()
+            .collect();
+        self.number_alerts_from(&before, &numbers, self.next_alert_number);
+    }
+
     /// Whether every held alert has a number of its own.
     fn alerts_numbered(&self) -> bool {
         self.alert_numbers.len() == self.alerts.len()
@@ -2014,6 +2028,28 @@ mod tests {
         let state = SignerState::new([1; 32], [2; 16]);
         let text = String::from_utf8(encode(&state).unwrap()).unwrap();
         assert!(text.contains(r#""dispatch_unconfirmed":false"#), "{text}");
+    }
+
+    #[test]
+    fn test_state_ending_signing_alarms_keeps_each_occurrence_and_numbers_new_alerts() {
+        let mut state = SignerState::new([1; 32], [2; 16]);
+        let alarm = Alert::Equivocation {
+            source: crate::alert::Source::Dispatch,
+            version: 4,
+        };
+        state.alerts = vec![Alert::ClockOff, alarm, Alert::ClockOff];
+        state.alert_numbers = vec![7, 3, 9];
+        state.next_alert_number = 12;
+        state.alert(Alert::RecordsReplaced);
+
+        state.end_signing_alarms();
+
+        assert_eq!(
+            state.alerts,
+            [Alert::ClockOff, Alert::ClockOff, Alert::RecordsReplaced]
+        );
+        assert_eq!(state.alert_numbers, [7, 9, 12]);
+        assert_eq!(state.next_alert_number, 13);
     }
 
     /// The records a write replaces number its alerts: a state rebuilt for the same install,

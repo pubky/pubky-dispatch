@@ -2454,9 +2454,7 @@ impl Signer {
         };
         // The user confirmed the loss on every copy the survey read, so an alarm held about one
         // ends here. One raised later is new to them, and stays.
-        let alarmed = state.clone();
-        state.alerts.retain(|alert| !alert.is_signing_alarm());
-        state.number_alerts(&alarmed);
+        state.end_signing_alarms();
         state.signed_through = state.signed_through.max(plan.versions);
         state.epoch_through = state
             .epoch_through
