@@ -128,38 +128,40 @@ impl App {
         Ok(true)
     }
 
-    pub(super) async fn reader_ready_without_a_page(
+    /// [`App::follow_page_reader`] for a listing that asked for no page. `None` when the
+    /// service holds the app's certificate as its reader, so the listing can end.
+    pub(super) async fn follow_reader_without_a_page(
         &mut self,
         progress: &ListProgress,
         upload: Option<FeedPosition>,
-    ) -> Result<bool, AppError> {
-        if let Some(own) = self.unconfirmed_page_reader(None, progress, upload).await? {
-            Box::pin(self.follow_page_reader(own)).await?;
-            return Ok(false);
-        }
-        Ok(true)
+    ) -> Result<Option<bool>, AppError> {
+        let Some(own) = self.unconfirmed_page_reader(None, progress, upload).await? else {
+            return Ok(None);
+        };
+        Box::pin(self.follow_page_reader(own)).await.map(Some)
     }
 
     /// Acquire only the listed account-signed certificate, even when every
     /// protocol is held before its listing. Its normal ordered feed still owes
     /// all entries, including any messages before the renewal. A restore's first read comes
     /// before any listing: it takes the base a record under that certificate builds on.
-    pub(super) async fn follow_page_reader(&mut self, own: OwnDirectory) -> Result<(), AppError> {
-        self.listing_record_unread = own.entry.record.is_unreadable();
+    /// Returns whether the app's own record in that directory doesn't verify.
+    pub(super) async fn follow_page_reader(&mut self, own: OwnDirectory) -> Result<bool, AppError> {
+        let record_unread = own.entry.record.is_unreadable();
         if self.restore_read_due() {
-            return Ok(());
+            return Ok(record_unread);
         }
         let Listed::Entry(entry) = self.take_directory_cert(own).await? else {
-            return Ok(());
+            return Ok(record_unread);
         };
         // The listing waits for this record, so its cause is kept also while nothing else
         // had the base to settle: the read then goes on over the entry
         // ([`App::go_on_from_held_record`]).
-        if self.listing_record_unread {
+        if record_unread {
             self.settle_base(&entry).await?;
         }
         self.look_for_listed_renewal().await?;
-        Ok(())
+        Ok(record_unread)
     }
 
     /// Look through one more page of the feed for the certificate the newest own

@@ -793,7 +793,12 @@ impl App {
         // The feed waits for the listing, and the listing for the app's own record, which
         // doesn't verify: that is gone on over here, since no read would reach the feed's end
         // (Dispatch spec 4.2). The listing goes on with the record accepted.
-        if listing == Listing::Unfinished && self.listing_record_unread {
+        if matches!(
+            listing,
+            Listing::Unfinished {
+                record_unread: true
+            }
+        ) {
             if !Box::pin(self.go_on_from_held_record()).await? {
                 if let Some(stop) = self.not_current_here() {
                     self.push_once(stop);
@@ -811,7 +816,7 @@ impl App {
             }
         }
         let waits_for_key = listing == Listing::WaitsForKey;
-        let unfinished = listing == Listing::Unfinished;
+        let unfinished = matches!(listing, Listing::Unfinished { .. });
         // A listing this read made for every protocol before any item covers a gap ahead
         // its first page shows.
         let (mut listed, mut listed_before) = match listing {
@@ -1045,7 +1050,7 @@ impl App {
                                 // the page shows when it is read again.
                                 listed_before = every.filter(|_| through <= after);
                             }
-                            Listing::Unfinished => {
+                            Listing::Unfinished { .. } => {
                                 self.feed_goes_on(after.max(through), blocked).await?;
                                 report.more = true;
                                 break;
