@@ -106,7 +106,7 @@ use super::protocol::{
 };
 use super::protocols::Rules;
 use super::provider::{Looked, TakeOver};
-use super::records::{Collection, LISTING_PAGES_PER_READ, Listing, pending_name_key};
+use super::records::{Collection, LISTING_PAGES_PER_READ, ListedBefore, Listing, pending_name_key};
 use super::rotation::RegistrationStep;
 use super::state::{
     HeldEntry, KeptEntry, PROTOCOL_PREFIX, ParkedEntry, ParkedRound, PendingEffect, Processed,
@@ -781,7 +781,7 @@ impl App {
         let mut listing = self
             .list_collections_if_due(&mut pages, Some(budget))
             .await?;
-        if listing == Listing::WaitsForKey || self.listing_waits {
+        if listing == Listing::WaitsForKey || listing.one_waits() {
             // A prerequisite can hold the feed even while another protocol's listing is
             // ready. Fetch the key parts once here, then try the listing again: acquiring
             // its key never depends on handing over an item past that prerequisite.
@@ -812,11 +812,13 @@ impl App {
         }
         let waits_for_key = listing == Listing::WaitsForKey;
         let unfinished = listing == Listing::Unfinished;
-        let mut listed = listing == Listing::Listed;
-        self.note_listing_due().await?;
         // A listing this read made for every protocol before any item covers a gap ahead
         // its first page shows.
-        self.listed_before_items = listed && self.listed_every;
+        let (mut listed, mut listed_before) = match listing {
+            Listing::Listed { every, .. } => (true, every),
+            _ => (false, None),
+        };
+        self.note_listing_due().await?;
         // The reopening a key taken owes, a failure's from before included, before anything
         // is handed over that may read the records it opens; only an alarm it raises fails
         // the read.
@@ -845,7 +847,7 @@ impl App {
         // One protocol's listing still waits after this read's key fetch while another
         // can proceed. Keep the full-bundle request live at a bounded interval.
         let mut waits_told = false;
-        if !waits_for_key && self.listing_waits {
+        if listing.one_waits() {
             self.ask_again_while_a_listing_waits().await?;
             self.events.push(AppEvent::ListingWaitsForKey);
             waits_told = true;
@@ -968,9 +970,15 @@ impl App {
                 let scanned = page.scanned_through;
                 let head = page.head;
                 let ended = self
-                    .process_page(&page, after, &mut blocked, Some(budget), admission_declined)
+                    .process_page(
+                        &page,
+                        after,
+                        listed_before.take(),
+                        &mut blocked,
+                        Some(budget),
+                        admission_declined,
+                    )
                     .await;
-                self.listed_before_items = false;
                 match ended? {
                     Some(PageEnd::Read { more: true }) => {
                         after = after.max(scanned).max(self.state.cursor.seq);
@@ -1025,17 +1033,17 @@ impl App {
                                 .await?;
                         }
                         self.note_listing_due().await?;
-                        if listing != Listing::WaitsForKey && self.listing_waits && !waits_told {
+                        if listing.one_waits() && !waits_told {
                             self.ask_again_while_a_listing_waits().await?;
                             self.events.push(AppEvent::ListingWaitsForKey);
                             waits_told = true;
                         }
                         match listing {
-                            Listing::Listed => {
+                            Listing::Listed { every, .. } => {
                                 listed = true;
                                 // Nothing of the page came before it: it covers a gap ahead
                                 // the page shows when it is read again.
-                                self.listed_before_items = self.listed_every && through <= after;
+                                listed_before = every.filter(|_| through <= after);
                             }
                             Listing::Unfinished => {
                                 self.feed_goes_on(after.max(through), blocked).await?;
@@ -1048,9 +1056,9 @@ impl App {
                             }
                             // No protocol's listing could be made now: the read goes on
                             // for a protocol that waits for none, and ends here otherwise.
-                            Listing::NotDue => {
+                            Listing::NotDue { waiting } => {
                                 if !self.any_in_step() {
-                                    key_wait = self.listing_waits;
+                                    key_wait = waiting;
                                     break;
                                 }
                             }
@@ -1211,24 +1219,27 @@ impl App {
         Ok(())
     }
 
-    /// One page, read after `after`, with the lowest `seq` held so far in this read: how it
-    /// ended, or `None` when the read stops on it.
+    /// One page, read after `after`, with the lowest `seq` held so far in this read, and with
+    /// the listing `listed` made just before it: how it ended, or `None` when the read stops
+    /// on it.
     fn process_page<'a>(
         &'a mut self,
         page: &'a FeedPage,
         after: u64,
+        listed: Option<ListedBefore>,
         blocked: &'a mut Option<u64>,
         budget: Option<&'a super::CallBudget>,
         admission_declined: &'a mut BTreeSet<u64>,
     ) -> crate::transport::BoxFuture<'a, Result<Option<PageEnd>, AppError>> {
         // Boxed, as `receive_inner` says.
-        Box::pin(self.process_page_body(page, after, blocked, budget, admission_declined))
+        Box::pin(self.process_page_body(page, after, listed, blocked, budget, admission_declined))
     }
 
     async fn process_page_body(
         &mut self,
         page: &FeedPage,
         after: u64,
+        listed: Option<ListedBefore>,
         blocked: &mut Option<u64>,
         budget: Option<&super::CallBudget>,
         admission_declined: &mut BTreeSet<u64>,
@@ -1287,10 +1298,9 @@ impl App {
         // list read for it, before anything of the page too (Dispatch spec 8.3, 12.4).
         let relist = checked.gap.is_some_and(|(_, checkpoint_seq)| {
             let checkpoint = self.feed_order(self.state.cursor.generation, checkpoint_seq);
-            !self.listed_before_items
-                || self
-                    .listed_since
-                    .is_none_or(|(g, seq)| self.feed_order(g, seq) < checkpoint)
+            listed
+                .and_then(|listed| listed.since)
+                .is_none_or(|(g, seq)| self.feed_order(g, seq) < checkpoint)
         });
         if let Some(gap) = checked.gap
             && self.note_chain_gap(gap, relist, &mut read.tx).await?
@@ -1344,7 +1354,7 @@ impl App {
             // protocol is handed it, and a listing is owed, made before any item of the
             // page, unless this read made one before any item, as after a restore (Dispatch
             // spec 8.3 "Ahead", 12.4 condition 4).
-            let listed = self.listed_before_items;
+            let listed = listed.is_some();
             self.hand_held_gap(held, position, page.server_time_ms, !listed, &mut read)
                 .await?;
             if !listed {

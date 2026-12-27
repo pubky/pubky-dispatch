@@ -1039,18 +1039,6 @@ pub struct App {
     /// [`AppEvent::HeldCursorAhead`], so a report isn't told again at every page; cleared by
     /// a page that isn't ahead. In memory only.
     held_ahead_told: Option<(u64, u64)>,
-    /// The read under way made a listing before handing any item, or before any of the page
-    /// it reads next: it covers a gap ahead that page shows (`feed.rs`). In memory only.
-    listed_before_items: bool,
-    /// Whether a protocol's listing waits for a scope key while the read under way goes on
-    /// for the others, as its listing step left it. In memory only.
-    listing_waits: bool,
-    /// Whether the read under way made its listing for every protocol. In memory only.
-    listed_every: bool,
-    /// The lowest position a page of that listing was read at, in this read or an earlier
-    /// one, 0 if the app held a record as it began, `None` when it asked for no page
-    /// (`records::ListProgress`). In memory only.
-    listed_since: Option<(u64, u64)>,
     /// Whether the last listing step found no own app record in the directory that verifies,
     /// but one that doesn't (`records/page_reader.rs`). In memory only.
     listing_record_unread: bool,
@@ -1262,10 +1250,6 @@ impl App {
             own_lists: None,
             record_page_reader: None,
             held_ahead_told: None,
-            listed_before_items: false,
-            listing_waits: false,
-            listed_every: false,
-            listed_since: None,
             listing_record_unread: false,
             reopen_failures: 0,
             retained_floor: None,
