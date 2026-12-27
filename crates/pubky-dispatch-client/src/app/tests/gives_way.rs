@@ -538,6 +538,28 @@ async fn test_read_gives_way_and_none_is_begun_while_a_call_waits() {
     app.receive(None).await.unwrap();
 }
 
+/// A call that waits ends the read of a claim after the own `identity.json` read beside it had
+/// come. The app takes the document, the call says that it gave way, and no outage is noted.
+#[tokio::test]
+async fn test_claim_read_that_gave_way_keeps_the_identity_that_came() {
+    let s = Setup::new(false);
+    let mut app = s.join("wallet").await;
+    let mut body = app.own_identity().body().clone();
+    body.version += 1;
+    let newer = IdentityDoc::sign(&s.w.alice, body).unwrap();
+    s.w.homeserver.publish(&newer).unwrap();
+    let holding = Holding::of(&s);
+    let calls = WaitingCalls::default();
+    let _reads = app.reads_give_way_to(&calls);
+    holding.hold("/claims/");
+    let read = holding
+        .while_a_call_waits(app.read_claim_and_identity(&moves::CLAIM), &calls, false)
+        .await;
+    assert!(read_gave_way(read));
+    assert_eq!(app.own_identity().version(), newer.version());
+    assert_eq!(app.state.health, ServiceHealth::default());
+}
+
 /// Once what [`App::reads_give_way_to`] returned is dropped, a read runs to its answer whoever
 /// waits. The wait for the feed does so all along: it doesn't hold the app.
 #[tokio::test]

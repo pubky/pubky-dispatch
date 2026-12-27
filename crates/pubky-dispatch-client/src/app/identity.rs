@@ -151,8 +151,9 @@ impl App {
     ///
     /// As [`App::read_claim`]. The call then returns without waiting for the Homeserver. An
     /// answer of it that is there by then is taken all the same: what it shows, such as an alarm
-    /// ([`App::alarm`]) or an account that isn't erased (Dispatch spec 12.7), may not show again.
-    /// The error is the claim's either way.
+    /// or an account that isn't erased (Dispatch spec 12.7), may not show again. An alarm it
+    /// raises, or a store failure while it is taken, is returned in place of the claim's error,
+    /// unless that is one of the two itself.
     pub async fn read_claim_and_identity(
         &mut self,
         claim_key: &[u8; 32],
@@ -178,12 +179,20 @@ impl App {
                 Ok(claim) => claim,
                 Err(error) => {
                     // The state is as every call begins with it, also where the store failed the
-                    // claim, and the service is asked for nothing more. What fails here is met
-                    // again by the next call.
-                    if self.reload_if_needed().await.is_ok() {
-                        let _ = self.take_own_identity(answer, true).await;
-                    }
-                    return Err(error);
+                    // claim, and the service is asked for nothing more.
+                    let taken = match self.reload_if_needed().await {
+                        Ok(()) => self.take_own_identity(answer, true).await,
+                        Err(error) => Err(error),
+                    };
+                    // An alarm or a store failure is this app's own, never hidden behind a
+                    // claim that couldn't be read.
+                    let is_own = |error: &AppError| {
+                        matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_))
+                    };
+                    return Err(match taken {
+                        Err(own) if is_own(&own) && !is_own(&error) => own,
+                        _ => error,
+                    });
                 }
             };
             Ok((claim, self.take_own_identity(answer, false).await))

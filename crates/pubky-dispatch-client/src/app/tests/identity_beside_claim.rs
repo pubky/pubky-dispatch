@@ -17,6 +17,7 @@ use crate::app::{
     Refusal,
 };
 use crate::error::TransportError;
+use crate::store::{Fault as StoreFault, FaultStore, StoreHandle};
 use crate::testing::Fault;
 use crate::transport::{BoxFuture, Request, Response, Transport};
 
@@ -373,20 +374,61 @@ fn fail_claim(w: &World) {
     });
 }
 
-/// The claim's read fails after the Homeserver showed an equivocation: the app stops on it,
-/// though the call answers with the claim's error.
+/// The claim's read fails after the Homeserver showed an equivocation: the app stops on it, and
+/// the call says so, not that the claim got no answer.
 #[tokio::test]
-async fn test_identity_beside_claim_failed_claim_keeps_an_alarm_that_came() {
+async fn test_identity_beside_claim_failed_claim_tells_an_alarm_that_came() {
     let (w, mut app, arrivals) = setup(false).await;
     publish_another_body(&w, &app);
     fail_claim(&w);
     arrivals.arm(Side::Identity);
     let error = app.read_claim_and_identity(&CLAIM).await.unwrap_err();
-    assert!(matches!(error, AppError::Transport(_)), "{error:?}");
+    assert!(
+        matches!(error, AppError::Alarm(Alarm::Equivocation { .. })),
+        "{error:?}"
+    );
     assert!(matches!(app.alarm(), Some(Alarm::Equivocation { .. })));
     assert_eq!(arrivals.asked(Side::Identity), 1);
     let error = app.read_claim_and_identity(&CLAIM).await.unwrap_err();
     assert!(matches!(error, AppError::Refused(Refusal::Stopped)));
+}
+
+/// The store fails while the answer that came is taken: the call says so, and the next read of
+/// the document takes it.
+#[tokio::test]
+async fn test_identity_beside_claim_failed_claim_tells_a_store_failure() {
+    let (w, mut app, arrivals) = setup(false).await;
+    let version = publish_newer(&w, &app);
+    let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
+    store.fail_put_once(b"ident/");
+    app.env.store = StoreHandle::inline(store);
+    fail_claim(&w);
+    arrivals.arm(Side::Identity);
+    let error = app.read_claim_and_identity(&CLAIM).await.unwrap_err();
+    assert!(matches!(error, AppError::Store(_)), "{error:?}");
+    assert_eq!(
+        app.refresh_identity().await.unwrap(),
+        IdentityRefresh::Newer {
+            version,
+            confirmed_at: START,
+        }
+    );
+}
+
+/// The store fails the claim's own read: that is the error told, and the alarm in the answer
+/// that came stops the app all the same.
+#[tokio::test]
+async fn test_identity_beside_claim_store_failure_of_the_claim_is_the_one_told() {
+    let (w, mut app, arrivals) = setup(false).await;
+    publish_another_body(&w, &app);
+    // The time of the claim's answer is new, so the read has something to save.
+    w.clock.advance_ms(1_000);
+    let store = FaultStore::new(w.store.clone(), StoreFault::FailBefore(1));
+    app.env.store = StoreHandle::inline(Arc::new(store));
+    arrivals.arm(Side::Identity);
+    let error = app.read_claim_and_identity(&CLAIM).await.unwrap_err();
+    assert!(matches!(error, AppError::Store(_)), "{error:?}");
+    assert!(matches!(app.alarm(), Some(Alarm::Equivocation { .. })));
 }
 
 /// A document published during the wait before an account counts as erased starts that wait
