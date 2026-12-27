@@ -1292,6 +1292,7 @@ async fn test_hold_message_cached_restore_preserves_exact_retry_bytes() {
             )
             .await
             .unwrap();
+            restored.refresh_identity().await.unwrap();
             restored.flush_message(signed.msg_id()).await.unwrap();
             assert_eq!(
                 p.bob.dispatch().entries_from(&p.alice.identity().public()),
