@@ -3271,7 +3271,10 @@ impl App {
         pages: &mut u32,
         budget: Option<&super::CallBudget>,
     ) -> Result<Listing, AppError> {
-        let Some(due) = self.reader().get::<ListDue>(LIST_DUE).await? else {
+        let due = self.reader().get::<ListDue>(LIST_DUE).await?;
+        // An explicit listing between reads can have cleared the last wait.
+        self.listing_waits = false;
+        let Some(due) = due else {
             return Ok(Listing::NotDue);
         };
         // Every writer names registered protocols: a listing owed to another could never
@@ -3283,7 +3286,6 @@ impl App {
         {
             return Err(AppError::Store(crate::error::StoreError::Corrupt));
         }
-        self.listing_waits = false;
         self.listed_every = false;
         self.listing_record_unread = false;
         // The protocols whose listing is made now, in registration order: one owed outside
