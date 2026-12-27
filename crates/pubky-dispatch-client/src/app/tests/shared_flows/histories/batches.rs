@@ -537,3 +537,58 @@ async fn test_history_lets_a_copy_go_after_more_files_than_one_task_reads() {
         }
     }
 }
+
+/// Two files list the same record, so the device asks for both in one task. A timeout
+/// must not lose the answer it got or the copy it still needs (Dispatch spec 10.4).
+#[tokio::test]
+async fn test_history_partial_file_read_survives_restart() {
+    for missing in [0usize, 1] {
+        let s = with_history();
+        let mut phone = joined(&s, "phone").await;
+        let mut tablet = joined(&s, "tablet").await;
+        let mut records = ["a", "b", "c"];
+        // Compare the record in both files first.
+        records.sort_by_key(|n| care_row(&s, &tablet, n));
+        let [shared, a, b] = records;
+        for n in records {
+            put_value(&s, &mut phone, n, &value(&[n])).await;
+        }
+        tablet.receive(None).await.unwrap();
+        let files = [a, b].map(|n| put_file(&s, &phone, &[(shared, &[shared]), (n, &[n])]));
+        let root = put_index(&s, &phone, &files);
+        name_root(&mut phone, root).await;
+        for n in records {
+            delete_as_moved(&s, &mut phone, n).await;
+        }
+        tablet.receive(None).await.unwrap();
+        assert_eq!(copies(&s, &tablet, &records).await, 3);
+
+        let mut homeserver = Lists::new(&s, |_, names| names);
+        homeserver.unanswered = Some(StoredKind::File.path(FOLDER, &files[missing].name));
+        finish_at(&homeserver, &mut tablet, &mut HistoryRun::reading()).await;
+        assert!(homeserver.timeouts.load(SeqCst) > 0);
+        let mut tablet = restarted(&s, tablet).await;
+        assert_eq!(copies(&s, &tablet, &records).await, 2);
+        let good = [a, b][1 - missing];
+        let pending = [a, b][missing];
+        assert_eq!(filed_values(&s, &tablet, good).await, vec![value(&[good])]);
+        assert!(filed_values(&s, &tablet, pending).await.is_empty());
+        for n in [shared, pending] {
+            let copy = held(&s, &tablet, n).await.unwrap();
+            assert_eq!(copy.content.value().unwrap(), value(&[n]).as_slice());
+        }
+
+        background(&s, &mut tablet).await;
+        assert_eq!(copies(&s, &tablet, &records).await, 0);
+        assert_eq!(in_full(&s, &tablet, &records, 0).await, [true; 3]);
+        for n in [a, b] {
+            assert_eq!(filed_values(&s, &tablet, n).await, vec![value(&[n])]);
+        }
+        assert!(
+            filed_values(&s, &tablet, shared)
+                .await
+                .contains(&value(&[shared]))
+        );
+        assert_eq!(background(&s, &mut tablet).await, 0);
+    }
+}

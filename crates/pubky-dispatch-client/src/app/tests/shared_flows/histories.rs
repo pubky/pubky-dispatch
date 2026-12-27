@@ -336,6 +336,7 @@ struct Lists<'a> {
     /// The kind of files whose listing it doesn't answer.
     unlisted: Option<StoredKind>,
     unanswered: Option<String>,
+    timeouts: AtomicU64,
 }
 
 impl<'a> Lists<'a> {
@@ -347,6 +348,7 @@ impl<'a> Lists<'a> {
             listings: AtomicU64::new(0),
             unlisted: None,
             unanswered: None,
+            timeouts: AtomicU64::new(0),
         }
     }
 }
@@ -359,6 +361,7 @@ impl HomeserverReader for Lists<'_> {
         limit_ms: Option<u64>,
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
         if self.unanswered.as_ref() == Some(&path) {
+            self.timeouts.fetch_add(1, SeqCst);
             return Box::pin(async { Err(TransportError::Timeout) });
         }
         Box::pin(async move {
