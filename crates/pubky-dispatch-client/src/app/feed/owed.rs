@@ -349,7 +349,7 @@ impl App {
             self.owed_held_reads = 1;
         }
         read.left.extend(to.iter().cloned());
-        self.note_pending_call(Kept {
+        self.order.note_pending_call(Kept {
             generation: self.state.cursor.generation,
             seq,
             names: to.clone(),
@@ -439,14 +439,15 @@ impl App {
         for (order, (generation, seq), rest, Owed { to, call }) in queue {
             // The positions, by what is still kept: a protocol that took a call is told
             // through to right before the next thing kept for it.
-            self.settle_told(&kept);
+            self.order.settle_told(&self.state, &self.protocols, &kept);
             let at = format!("{}{rest}", key::OWED_PREFIX);
             // Whose turn it is: a protocol told through everything before the call's item,
             // and owed no listing at or before it, which goes first.
             let ready: Vec<String> = to
                 .iter()
                 .filter(|name| {
-                    self.ready_at(name, order, Handover::Call)
+                    self.order
+                        .ready_at(&self.state, name, order, Handover::Call)
                         && !kept.iter().any(|earlier| {
                             earlier.call
                                 && earlier.names.contains(name)
@@ -674,8 +675,8 @@ impl App {
                 }
                 // One valid response and its progress fit independently of every other
                 // protocol's response; commit them together before taking the next.
-                self.told_through(&name, generation, seq);
-                self.told.stage(&mut tx)?;
+                self.order.told_through(&self.state, &name, generation, seq);
+                self.order.positions.stage(&mut tx)?;
                 self.commit(tx).await?;
                 tx = self.tx()?;
             }
@@ -687,7 +688,7 @@ impl App {
         }
         // What is kept past the cursor, by the `seq` of its item in the cursor's sequence:
         // the walk leaves the protocols it names right before it.
-        self.settle_told(&kept);
+        self.order.settle_told(&self.state, &self.protocols, &kept);
         self.kept_ahead.clear();
         for thing in &kept {
             if self.feed_order(thing.generation, thing.seq) > cursor_at
@@ -705,11 +706,11 @@ impl App {
         }
         // Every protocol held at something kept for it: nothing can be handed, and the read
         // stops, as with one protocol that fails a call.
-        let stuck = self.stuck_on(&kept);
-        let every_stuck = self
-            .protocols
-            .iter()
-            .all(|registered| stuck.contains(&registered.name));
+        let every_stuck = self.protocols.iter().all(|registered| {
+            self.order
+                .unblocked_at(&self.state, &registered.name, &kept)
+                .is_none()
+        });
         Ok(RetryStatus {
             failed_any,
             blocks_feed: held || every_stuck,

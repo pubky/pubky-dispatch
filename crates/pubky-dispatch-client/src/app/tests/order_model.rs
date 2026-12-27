@@ -239,6 +239,51 @@ fn test_order_model_full_batch_leaves_all_changed_positions_due() {
 }
 
 #[test]
+fn test_order_model_reload_resets_the_walk_and_calls_but_keeps_listing_prerequisites() {
+    use crate::app::order::{Handover, Kept, Walk};
+
+    on_a_thread(async {
+        let mut b = Bench::new(2, 100).await;
+        b.app.ready_local().await.unwrap();
+        let app = &mut b.app;
+        let (generation, seq) = app.told("chat");
+        let at = app.feed_order(generation, seq);
+        app.order.walk = Some(Walk(seq));
+        app.order
+            .listings
+            .owe("tasks".into(), Some((generation, seq)));
+        app.order.note_pending_call(Kept {
+            generation,
+            seq,
+            names: vec!["chat".into()],
+            call: true,
+            held_gap: None,
+            deny: false,
+        });
+        // The retained call itself can run. Neither protocol can advance past
+        // its outstanding work, including at sequence zero.
+        assert!(app.order.ready_at(&app.state, "chat", at, Handover::Call));
+        assert!(
+            !app.order
+                .ready_at(&app.state, "chat", at, Handover::Through)
+        );
+        assert!(!app.order.ready_at(&app.state, "tasks", at, Handover::Gap));
+
+        app.load_told().await.unwrap();
+        assert!(app.order.walk.is_none());
+        assert!(
+            app.order
+                .ready_at(&app.state, "chat", at, Handover::Through)
+        );
+        assert!(!app.order.ready_at(&app.state, "tasks", at, Handover::Gap));
+        assert!(
+            app.order
+                .ready_at(&app.state, "tasks", at, Handover::Listing)
+        );
+    });
+}
+
+#[test]
 fn test_order_model_interrupted_step_discards_staged_progress_on_reload() {
     on_a_thread(async {
         let mut b = Bench::new(2, 100).await;
@@ -247,9 +292,9 @@ fn test_order_model_interrupted_step_discards_staged_progress_on_reload() {
         let next = (original.0, original.1 + 1);
         {
             let _step = b.app.guard_step();
-            b.app.told.set("chat".into(), next);
+            b.app.order.positions.set("chat".into(), next);
             let mut tx = b.app.tx().unwrap();
-            b.app.told.stage(&mut tx).unwrap();
+            b.app.order.positions.stage(&mut tx).unwrap();
             assert_eq!(tx.pending_put_keys("told/"), ["chat"]);
             // The step ends without committing or disarming its guard.
         }
@@ -257,10 +302,10 @@ fn test_order_model_interrupted_step_discards_staged_progress_on_reload() {
         b.app.reload_if_needed().await.unwrap();
         assert_eq!(b.app.told("chat"), original);
         let mut retry = b.app.tx().unwrap();
-        b.app.told.stage(&mut retry).unwrap();
+        b.app.order.positions.stage(&mut retry).unwrap();
         assert!(retry.pending_put_keys("told/").is_empty());
-        b.app.told.set("chat".into(), next);
-        b.app.told.stage(&mut retry).unwrap();
+        b.app.order.positions.set("chat".into(), next);
+        b.app.order.positions.stage(&mut retry).unwrap();
         assert_eq!(retry.pending_put_keys("told/"), ["chat"]);
     });
 }

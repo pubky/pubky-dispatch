@@ -3334,9 +3334,12 @@ impl App {
             .filter_map(|name| due.at(&name).map(|at| (name, at)))
             .filter(|(name, at)| match at {
                 None => true,
-                Some((generation, seq)) => {
-                    self.ready_at(name, self.feed_order(*generation, *seq), Handover::Listing)
-                }
+                Some((generation, seq)) => self.order.ready_at(
+                    &self.state,
+                    name,
+                    self.feed_order(*generation, *seq),
+                    Handover::Listing,
+                ),
             })
             .collect();
         if ready.is_empty() {
@@ -3466,11 +3469,11 @@ impl App {
                             == self.feed_order(generation, seq)
                 });
                 if !called {
-                    self.told_through(name, generation, seq);
+                    self.order.told_through(&self.state, name, generation, seq);
                 }
             }
         }
-        self.told.stage(&mut tx)?;
+        self.order.positions.stage(&mut tx)?;
         self.commit(tx).await?;
         if listing.is_empty() {
             return Ok(Listing::NotDue { waiting });
@@ -3485,7 +3488,7 @@ impl App {
     /// it is a prerequisite even at sequence zero ([`App::may_tell`]).
     pub(crate) async fn note_listing_due(&mut self) -> Result<(), AppError> {
         let due: ListDue = self.reader().get(LIST_DUE).await?.unwrap_or_default();
-        self.listing_due = due;
+        self.order.listings = due;
         Ok(())
     }
 
@@ -5365,7 +5368,7 @@ impl App {
             // observation is owed. Foreign handovers still follow the owner's feed order.
             let owner = self.protocols.of_collection(&accepted.collection.name);
             let at = self.feed_order(accepted.write.applied.generation, accepted.write.applied.seq);
-            if !settling_own && self.owed_deletions().any(|d| {
+            if !settling_own && self.state.owed_deletions().any(|d| {
                 (d.key == key || owner.is_some_and(|owner| owner.name == d.owner))
                     && self.feed_order(d.generation, d.seq) < at
             }) {
