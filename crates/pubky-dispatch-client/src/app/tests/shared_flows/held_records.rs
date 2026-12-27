@@ -1255,6 +1255,75 @@ async fn test_records_failing_reopening_is_tried_twice_a_read() {
     );
 }
 
+#[tokio::test]
+async fn test_records_standalone_fetch_retries_after_the_store_recovers() {
+    use crate::app::records::{REOPEN_DUE, REOPEN_TRIES_PER_READ};
+
+    let s = Setup::new();
+    let (mut wallet, store, protocol, seq) = waiting_on_shared(&s).await;
+    store_parts_for(&s, &wallet.cert().clone());
+    *store.failing.lock().unwrap() = REOPEN_TRIES_PER_READ;
+    for _ in 0..REOPEN_TRIES_PER_READ {
+        wallet.fetch_key_bundle().await.unwrap();
+        assert!(wallet.reader().exists(REOPEN_DUE).await.unwrap());
+    }
+    assert_eq!(*store.failing.lock().unwrap(), 0);
+
+    // The fetch opens the record. Only the next read delivers the message.
+    wallet.fetch_key_bundle().await.unwrap();
+    assert!(!wallet.reader().exists(REOPEN_DUE).await.unwrap());
+    assert_eq!(*protocol.runs.lock().unwrap(), 1);
+    wallet.receive_known(None).await.unwrap();
+    assert!(wallet.stored_at(seq).is_none());
+    assert_eq!(*protocol.runs.lock().unwrap(), 2);
+}
+
+#[tokio::test]
+async fn test_records_cancelled_read_leaves_the_next_fetch_free_to_reopen() {
+    use crate::app::records::{REOPEN_DUE, REOPEN_TRIES_PER_READ};
+    use crate::transport::{BoxFuture, Request, Response};
+    use futures_util::FutureExt;
+
+    // Hold the first request after the last failed commit.
+    struct AfterFailures(Arc<ScriptedDispatch>, Arc<FailingReopen>);
+
+    impl Transport for AfterFailures {
+        fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+            Box::pin(async move {
+                if *self.1.failing.lock().unwrap() == 0 {
+                    std::future::pending::<()>().await;
+                }
+                self.0.handle(&request)
+            })
+        }
+    }
+
+    let s = Setup::new();
+    let (mut wallet, store, _, _) = waiting_on_shared(&s).await;
+    store_parts_for(&s, &wallet.cert().clone());
+    *store.failing.lock().unwrap() = REOPEN_TRIES_PER_READ;
+    wallet.config.page_size = 1;
+    let shop = s.peer.apps()[0].cert.app_id();
+    for n in 0..=REOPEN_TRIES_PER_READ {
+        s.send_shop_note(shop, wallet.app_id(), &format!("note {n}"));
+    }
+    s.router.add(
+        ORIGIN,
+        Arc::new(AfterFailures(s.w.dispatch.clone(), store.clone())),
+    );
+    assert!(wallet.receive(None).now_or_never().is_none());
+    assert_eq!(*store.failing.lock().unwrap(), 0);
+    assert!(wallet.reader().exists(REOPEN_DUE).await.unwrap());
+
+    s.router.add_dispatch(ORIGIN, &s.w.dispatch);
+    wallet.fetch_key_bundle().await.unwrap();
+    assert!(!wallet.reader().exists(REOPEN_DUE).await.unwrap());
+}
+
 /// A record write sealed at an epoch whose key a later item of the same page brings: the
 /// write is taken unreadable in the page's open writes, the key's fetch reopens what the
 /// store holds, and the record must still open once the key is held.

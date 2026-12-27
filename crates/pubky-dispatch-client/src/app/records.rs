@@ -3754,7 +3754,9 @@ impl App {
     }
 
     async fn reopen_if_due_body(&mut self) -> Result<(), AppError> {
-        if self.reopen_failures >= REOPEN_TRIES_PER_READ
+        if self
+            .reopen_failures
+            .is_some_and(|n| n >= REOPEN_TRIES_PER_READ)
             || !self.reader().exists(REOPEN_DUE).await?
         {
             return Ok(());
@@ -3764,7 +3766,9 @@ impl App {
             {
                 return Err(error);
             }
-            self.reopen_failures = self.reopen_failures.saturating_add(1);
+            if let Some(failures) = &mut self.reopen_failures {
+                *failures += 1;
+            }
             self.events.push(AppEvent::ReopeningOwed {
                 error: error.to_string(),
             });
