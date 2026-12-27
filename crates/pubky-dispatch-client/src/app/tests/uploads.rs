@@ -54,7 +54,7 @@ fn divergent(events: &[AppEvent], key: [u8; 32]) -> usize {
 }
 
 /// The app after the provider loss, out of reconcile mode.
-async fn followed(store: &Arc<MemoryStore>, record: bool) -> (Lost, App) {
+pub(super) async fn followed(store: &Arc<MemoryStore>, record: bool) -> (Lost, App) {
     let lost = lost_world_with(
         Arc::clone(store) as Arc<dyn StateStore>,
         &Permission::ALL,
@@ -76,7 +76,7 @@ async fn followed(store: &Arc<MemoryStore>, record: bool) -> (Lost, App) {
 
 /// A record of the lost generation the app doesn't hold, uploaded to the next Dispatch with
 /// no proof, as another device's app would (Dispatch wire 7.4.14): taken there. Its key.
-async fn upload_unheld_record(lost: &Lost, app: &mut App) -> [u8; 32] {
+pub(super) async fn upload_unheld_record(lost: &Lost, app: &mut App) -> [u8; 32] {
     upload_named_record(lost, app, b"uploaded", [98; 16]).await
 }
 

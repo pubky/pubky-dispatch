@@ -474,6 +474,19 @@ impl AppError {
         matches!(self.unkept(), Self::Transport(TransportError::GaveWay))
     }
 
+    /// Whether the request failed on its way, so that it may pass later unchanged. One the app
+    /// ended itself ([`AppError::gave_way`]) didn't fail. A step that goes on without an answer it
+    /// can't get now asks this, so an ended request is the call's error there.
+    pub(super) fn failed_on_the_way(&self) -> bool {
+        matches!(self, Self::Transport(error) if *error != TransportError::GaveWay)
+    }
+
+    /// Whether the Dispatch refused the request, or it failed on its way
+    /// ([`AppError::failed_on_the_way`]).
+    pub(super) fn refused_or_failed(&self) -> bool {
+        matches!(self, Self::Dispatch(_)) || self.failed_on_the_way()
+    }
+
     /// The ID of the call's own batch, when the call kept it ([`AppError::Kept`]).
     pub fn kept_batch(&self) -> Option<[u8; 16]> {
         match self {

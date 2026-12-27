@@ -258,7 +258,7 @@ impl DispatchClient {
             )
             .await;
         // Taking the answer, a refusal's too, can need a request of its own.
-        self.give_way_to(std::sync::Weak::new());
+        self.give_way_no_more();
         let checked = checked?;
         self.batch_answer(batch, proof_key, &checked)
             .map_err(CallError::from)

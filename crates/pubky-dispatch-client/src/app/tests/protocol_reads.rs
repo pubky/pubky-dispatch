@@ -33,7 +33,7 @@ const OBLIGATION: &[u8] = b"sample obligation";
 
 /// What [`ReadsProtocol`]'s receive step does with a note.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode {
+pub(super) enum Mode {
     /// Store the note until a later read.
     Defer,
     /// Read the obligation's claim from the Dispatch, then settle its open attempt with the
@@ -57,7 +57,7 @@ struct Seen {
 
 /// [`ItemsProtocol`], with a receive step that reads claims from the Dispatch, and a sending
 /// rule that reads the protocol's local state.
-struct ReadsProtocol {
+pub(super) struct ReadsProtocol {
     items: ItemsProtocol,
     mode: Mutex<Mode>,
     seen: Mutex<Vec<Seen>>,
@@ -66,7 +66,7 @@ struct ReadsProtocol {
 }
 
 impl ReadsProtocol {
-    fn new(mode: Mode) -> Arc<Self> {
+    pub(super) fn new(mode: Mode) -> Arc<Self> {
         Arc::new(Self {
             items: ItemsProtocol::default(),
             mode: Mutex::new(mode),
@@ -214,7 +214,7 @@ async fn join_on(
         .unwrap()
 }
 
-async fn join(w: &World, protocol: Arc<dyn Protocol>, name: &str) -> App {
+pub(super) async fn join(w: &World, protocol: Arc<dyn Protocol>, name: &str) -> App {
     join_on(w, protocol, name, Arc::new(MemoryStore::new())).await
 }
 
@@ -280,7 +280,7 @@ async fn test_blind_differs_by_input_and_by_identity() {
 // Claims read from the Dispatch in a receive step (Dispatch spec 10.2; Dispatch wire 7.4.8)
 
 /// Another own app opens an attempt on the obligation's claim; returns the claim key.
-async fn attempt_elsewhere(phone: &mut App) -> [u8; 32] {
+pub(super) async fn attempt_elsewhere(phone: &mut App) -> [u8; 32] {
     let claim_key = phone.blind(OBLIGATION);
     let attempt = ClaimOp::attempt(claim_key, 0, ATTEMPT, 3600, None);
     phone
