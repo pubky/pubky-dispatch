@@ -938,18 +938,35 @@ impl Tx {
             }
             .into());
         }
-        for write in other.batch.into_writes() {
+        // A renewal installs its cursor and duties only after its own commit.
+        // Account for every part of a staged transaction before moving any writes.
+        let Self {
+            ns: _,
+            renewal: None,
+            batch,
+            duties,
+            local,
+            list_positions,
+            advanced_list_cursor,
+            sub_scopes,
+        } = other
+        else {
+            return Err(AppError::Store(StoreError::Other(
+                "cannot append a certificate renewal to another transaction".into(),
+            )));
+        };
+        for write in batch.into_writes() {
             match write {
                 Write::Put { ns, key, value } => self.batch.put(&ns, key, value)?,
                 Write::Delete { ns, key } => self.batch.delete(&ns, key)?,
                 Write::DeletePrefix { ns, prefix } => self.batch.delete_prefix(&ns, prefix)?,
             };
         }
-        self.duties.extend(other.duties);
-        self.local.extend(other.local);
-        self.list_positions.extend(other.list_positions);
-        self.advanced_list_cursor |= other.advanced_list_cursor;
-        self.sub_scopes.extend(other.sub_scopes);
+        self.duties.extend(duties);
+        self.local.extend(local);
+        self.list_positions.extend(list_positions);
+        self.advanced_list_cursor |= advanced_list_cursor;
+        self.sub_scopes.extend(sub_scopes);
         Ok(())
     }
 
@@ -1322,6 +1339,26 @@ mod tests {
             service_key: [2; 32],
             read_at_ms: 3,
         }
+    }
+
+    #[test]
+    fn test_state_append_rejects_a_renewal_before_moving_any_writes() {
+        let mut tx = Tx::new("app");
+        tx.put("prior", &1_u64).unwrap();
+        let before = tx.pending_writes().to_vec();
+
+        let mut renewal = Tx::new("app");
+        renewal.delete(key::CERT_RENEWAL).unwrap();
+        renewal.renewal = Some(Box::default());
+        renewal.advanced_list_cursor = true;
+
+        assert!(matches!(
+            tx.append(renewal),
+            Err(AppError::Store(StoreError::Other(_)))
+        ));
+        assert_eq!(tx.pending_writes(), before);
+        assert!(!tx.advanced_list_cursor);
+        assert!(tx.renewal.is_none());
     }
 
     /// What a commit notes of the records it writes goes along.
