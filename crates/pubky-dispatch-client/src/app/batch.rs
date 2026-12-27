@@ -959,12 +959,14 @@ impl App {
                 Err(crate::error::TransportError::GaveWay.into())
             }
             Ok(()) => {
-                if let Some(calls) = &gives_way {
-                    self.client.give_way_to(std::sync::Arc::downgrade(calls));
-                }
-                let told = self.run_pending(&id, &pending, &signed, false).await;
-                self.client.give_way_to(std::sync::Weak::new());
-                told
+                // A new write runs to its end, with the requests that go before its own, unless
+                // its caller lets its first try give way.
+                let client = &self.client;
+                let _to_its_end = gives_way.is_none().then(|| client.to_its_end());
+                let _gives_way = gives_way
+                    .as_ref()
+                    .map(|calls| client.give_way_to(std::sync::Arc::downgrade(calls)));
+                self.run_pending(&id, &pending, &signed, false).await
             }
             Err(error) => Err(error),
         };
@@ -1052,10 +1054,13 @@ impl App {
         } else {
             None
         };
+        // The refused try has begun the write, so these reads belong to it.
+        let to_its_end = self.client.to_its_end();
         let refreshed = match self.refresh_identity().await {
             Ok(_) => self.fetch_key_bundle().await,
             Err(error) => Err(error),
         };
+        drop(to_its_end);
         match refreshed {
             Ok(()) => {}
             Err(error @ AppError::Alarm(_)) => return Err(error),
@@ -1269,9 +1274,7 @@ impl App {
         limit: usize,
         budget: Option<&super::CallBudget>,
     ) -> Result<bool, AppError> {
-        let left = Box::pin(self.resume_kept_body(limit, budget)).await;
-        self.client.give_way_to(std::sync::Weak::new());
-        left
+        Box::pin(self.resume_kept_body(limit, budget)).await
     }
 
     async fn resume_kept_body(
@@ -1295,7 +1298,7 @@ impl App {
             let batch = self.without_stale_cursor(Batch::from_body(pending.body.clone())?)?;
             // It is kept whatever becomes of this try, so a call that still reads needn't wait
             // for its answer ([`App::reads_give_way_to`]), nor begin it.
-            self.client.give_way_as_reads();
+            let _gives_way = self.client.give_way_as_reads();
             if self.client.call_waits() {
                 return Err(crate::error::TransportError::GaveWay.into());
             }
@@ -1448,7 +1451,7 @@ impl App {
         }
         match self.resume_kept(KEPT_RESENDS_PER_READ, budget).await {
             Ok(left) => Ok((None, left)),
-            Err(error @ (AppError::Transport(_) | AppError::Dispatch(_))) => {
+            Err(error) if error.refused_or_failed() => {
                 let kept = self.reader().scan_raw(PENDING_PREFIX).await?.len();
                 Ok((Some(waiting(kept, error.waited_code())), false))
             }

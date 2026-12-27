@@ -22,7 +22,7 @@ use super::*;
 use crate::app::{AppBackup, AppEvent, ClaimOp, Evidence, KeptOp, LossInventoryDetails, OpBatch};
 use crate::testing::Fault;
 
-fn phone() -> [u8; 16] {
+pub(super) fn phone() -> [u8; 16] {
     app_keys("phone").app_id_bytes()
 }
 
@@ -34,7 +34,7 @@ fn mark_of(store: &MemoryStore, app_id: &[u8; 16]) -> Option<u64> {
         .map(|bytes| crate::app::state::decode::<u64>(&bytes).unwrap())
 }
 
-fn holds_cert_of(store: &MemoryStore, app_id: &[u8; 16]) -> bool {
+pub(super) fn holds_cert_of(store: &MemoryStore, app_id: &[u8; 16]) -> bool {
     let ns = crate::store::client_namespace(&app_keys("wallet").app_id_bytes());
     let prefix = format!(
         "ocert/{}/",
@@ -85,7 +85,7 @@ async fn joined_with_entry(
 
 /// The phone, registered before the wallet joins, so the wallet never sees its `app.put`;
 /// then the wallet; then the phone's attempt on [`CLAIM`].
-async fn joined_after_the_writer(store: &Arc<MemoryStore>) -> (World, App) {
+pub(super) async fn joined_after_the_writer(store: &Arc<MemoryStore>) -> (World, App) {
     let (w, _, app) = joined_with_entry(store, Some("phone"), "phone").await;
     (w, app)
 }

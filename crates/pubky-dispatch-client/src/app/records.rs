@@ -2571,13 +2571,12 @@ impl App {
                 Ok((Fetched::NotHosted(error), _)) => {
                     KeptReason::Unreachable(AppError::Dispatch(*error).to_string())
                 }
-                Err(error) if error.gave_way() => return Err(error),
                 Err(AppError::Dispatch(ClientError::Dispatch { code, .. }))
                     if code.retry() == pubky_dispatch_core::http::Retry::No =>
                 {
                     KeptReason::DispatchRefused { code }
                 }
-                Err(error @ (AppError::Dispatch(_) | AppError::Transport(_))) => {
+                Err(error) if error.refused_or_failed() => {
                     let why = error.to_string();
                     failed = Some(error);
                     KeptReason::Unreachable(why)
@@ -3722,7 +3721,8 @@ impl App {
             return Ok(());
         }
         if let Err(error) = self.reopen_unreadable().await {
-            if matches!(error, AppError::Alarm(_)) || self.state.alarm.is_some() {
+            if matches!(error, AppError::Alarm(_)) || self.state.alarm.is_some() || error.gave_way()
+            {
                 return Err(error);
             }
             self.reopen_failures = self.reopen_failures.saturating_add(1);
@@ -4551,16 +4551,21 @@ impl App {
             return Ok(Err(Refused::Ignored));
         };
         let mut standing = self.state.own_doc.standing(&writer, &cert.hash());
-        if !uniform_own
-            && standing == Standing::None
-            && matches!(
-                self.refresh_identity().await,
+        if !uniform_own && standing == Standing::None {
+            let refreshed = self.refresh_identity().await;
+            if let Err(error) = &refreshed
+                && error.gave_way()
+            {
+                return Err(error.clone());
+            }
+            if matches!(
+                refreshed,
                 Ok(IdentityRefresh::Newer { .. } | IdentityRefresh::ClockMovedBack { newer: true })
-            )
-            && let Some(again) = self.write_cert(&certs, time, put, own)
-        {
-            cert = again;
-            standing = self.state.own_doc.standing(&writer, &cert.hash());
+            ) && let Some(again) = self.write_cert(&certs, time, put, own)
+            {
+                cert = again;
+                standing = self.state.own_doc.standing(&writer, &cert.hash());
+            }
         }
         let mut counts =
             in_force(&self.state.own_doc, &cert, time) && holds_write_role(&cert, put, time);

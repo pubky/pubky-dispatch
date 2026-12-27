@@ -108,13 +108,14 @@ impl App {
     ///   read sends those before the feed. It stays kept in its place and goes again, the same
     ///   bytes, as after a request that got no answer.
     ///
-    /// Every other request runs to its end: one with a new batch or another write, one to the
-    /// Homeserver, and one to another identity's Dispatch. So does a kept batch once its sending
-    /// has begun, the reading of the time for it included, if it has a deadline for its first send
-    /// ([`super::OpBatch::first_send_before`]) or an own `attempt`. The wait for the feed
-    /// ([`super::FeedWait`]) doesn't hold the app, and gives way to nobody. An ended request tells
-    /// nothing of the service, so it counts as no outage and as no answer: neither is a copy the
-    /// app keeps given for it. A second call of this takes the place of the first.
+    /// Every other request runs to its end: one with a new batch, those the batch needs right
+    /// before it, one with another write, one to the Homeserver, and one to another identity's
+    /// Dispatch. So does a kept batch once its sending has begun, the reading of the time for it
+    /// included, if it has a deadline for its first send ([`super::OpBatch::first_send_before`]) or
+    /// an own `attempt`. The wait for the feed ([`super::FeedWait`]) doesn't hold the app, and
+    /// gives way to nobody. An ended request tells nothing of the service, so it counts as no
+    /// outage and as no answer: neither is a copy the app keeps given for it. A second call of this
+    /// takes the place of the first.
     ///
     /// [`TransportError::GaveWay`]: crate::error::TransportError::GaveWay
     pub fn reads_give_way_to(&self, calls: &WaitingCalls) -> ReadsGiveWay {

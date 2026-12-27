@@ -343,7 +343,7 @@ impl App {
                     code: ErrorCode::PermissionMissing,
                     ..
                 })) => None,
-                Err(AppError::Transport(_) | AppError::Dispatch(_)) => return Ok(false),
+                Err(error) if error.refused_or_failed() => return Ok(false),
                 Err(error) => return Err(error),
             };
             // A held record supplies its registered collection. For a new key the

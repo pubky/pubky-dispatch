@@ -2895,7 +2895,7 @@ async fn test_loss_list_removal_seen_in_the_feed_is_left_out_of_the_upload() {
 /// a new service whose deny list has room for one more entry only, its admission staged:
 /// the list upload doesn't fit until one entry is removed. Returns the app, the new
 /// service, and a peer its deny list holds that the app's copy lacks.
-async fn deny_room_short() -> (World, Router, Arc<ScriptedDispatch>, App, [u8; 32]) {
+pub(super) async fn deny_room_short() -> (World, Router, Arc<ScriptedDispatch>, App, [u8; 32]) {
     let w = World::new();
     let router = Router::of(&w);
     let mut app = lists_app(&w, &router).await;
