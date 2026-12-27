@@ -293,6 +293,9 @@ pub(super) enum FilesFor {
     Unlisted,
 }
 
+/// The files to examine, in request order. A missing file has no bytes.
+type FileContents = Vec<([u8; 32], Option<Vec<u8>>)>;
+
 impl Reads {
     fn kind(self) -> StoredKind {
         match self {
@@ -300,6 +303,33 @@ impl Reads {
             Self::Pages => StoredKind::Page,
             Self::Files(_) => StoredKind::File,
         }
+    }
+
+    /// Keep the usable answers even when another read fails (Dispatch spec 10.4).
+    /// A reader can count a refused history file as missing. An app moving
+    /// records must keep the distinction, as must any app reading an index.
+    fn classify(
+        self,
+        files: Vec<([u8; 32], FileRead)>,
+        reading: bool,
+    ) -> (FileContents, Option<TransportError>) {
+        let reading_files = reading && matches!(self, Self::Files(_));
+        let mut opened = Vec::with_capacity(files.len());
+        let mut failed = None;
+        for (name, bytes) in files {
+            match bytes {
+                Ok(bytes) => opened.push((name, bytes)),
+                // No app writes one this large: it isn't the file of its name.
+                Err(TransportError::TooLarge(most)) if most >= MAX_STORED_LEN as u64 => {
+                    opened.push((name, None));
+                }
+                Err(error) if reading_files && is_refusal(&error) => opened.push((name, None)),
+                // The first failure that may pass takes precedence over any refusal.
+                Err(error) if failed.as_ref().is_none_or(is_refusal) => failed = Some(error),
+                Err(_) => {}
+            }
+        }
+        (opened, failed)
     }
 }
 
@@ -977,32 +1007,7 @@ impl App {
             },
             Outcome::Read(reads, files) => {
                 let reading = run.finished.is_none() || run.at.only_reads == Some(true);
-                let mut opened = Vec::with_capacity(files.len());
-                let mut failed = None;
-                for (name, bytes) in files {
-                    match bytes {
-                        Ok(bytes) => opened.push((name, bytes)),
-                        // No app writes one this large: it isn't the file of its name.
-                        Err(TransportError::TooLarge(most)) if most >= MAX_STORED_LEN as u64 => {
-                            opened.push((name, None));
-                        }
-                        // A history file the app can't have accounts for no copy. An app that
-                        // moves records can't take it for one that isn't there.
-                        Err(error)
-                            if reading
-                                && matches!(reads, Reads::Files(_))
-                                && is_refusal(&error) =>
-                        {
-                            opened.push((name, None));
-                        }
-                        // One that passes says that the others may come yet, too.
-                        Err(error) => {
-                            if failed.as_ref().is_none_or(is_refusal) {
-                                failed = Some(error);
-                            }
-                        }
-                    }
-                }
+                let (opened, failed) = reads.classify(files, reading);
                 let unread = if let Reads::Files(wanted) = reads {
                     let (certificate, moving) = (asked.certificate, &mut run.at.moving);
                     let mut files = BTreeMap::new();
@@ -1092,7 +1097,7 @@ impl App {
         &mut self,
         place: &Place,
         kind: StoredKind,
-        files: Vec<([u8; 32], Option<Vec<u8>>)>,
+        files: FileContents,
         at: &mut At,
     ) -> Result<Unread, AppError> {
         let mut unread = Unread::default();
@@ -1185,4 +1190,42 @@ pub(super) fn read_missing<'a>(
         .copied()
         .collect();
     (!names.is_empty()).then_some(Work::Read(reads, names))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_history_read_refusals_depend_on_the_work_and_the_file_kind() {
+        let refused = TransportError::Refused("folder".into());
+        let files = || vec![([1; 32], Err(refused.clone()))];
+        let read = Reads::Files(FilesFor::Listed);
+        assert_eq!(read.classify(files(), true), (vec![([1; 32], None)], None));
+        for (reads, reading) in [(read, false), (Reads::Pages, true), (Reads::Roots, true)] {
+            let (opened, failed) = reads.classify(files(), reading);
+            assert!(opened.is_empty());
+            assert_eq!(failed.as_ref(), Some(&refused));
+        }
+    }
+
+    #[test]
+    fn test_history_mixed_answers_keep_file_order_and_the_first_temporary_failure() {
+        let limit = MAX_STORED_LEN as u64;
+        let files = vec![
+            ([1; 32], Err(TransportError::TooLarge(limit - 1))),
+            ([2; 32], Ok(Some(vec![7]))),
+            ([3; 32], Err(TransportError::Timeout)),
+            ([4; 32], Err(TransportError::TooLarge(limit))),
+            ([5; 32], Err(TransportError::Refused("folder".into()))),
+            ([6; 32], Err(TransportError::GaveWay)),
+            ([7; 32], Ok(None)),
+        ];
+        let (opened, failed) = Reads::Files(FilesFor::Noted).classify(files, false);
+        assert_eq!(
+            opened,
+            [([2; 32], Some(vec![7])), ([4; 32], None), ([7; 32], None)]
+        );
+        assert_eq!(failed, Some(TransportError::Timeout));
+    }
 }
