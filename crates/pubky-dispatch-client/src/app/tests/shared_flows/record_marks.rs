@@ -1054,6 +1054,18 @@ async fn test_records_regression_check_runs_on_a_first_read() {
     let id = phone.app_id();
     drop(phone);
     let mut phone = s.load(id).await.unwrap();
+    // Check local state before a service read could restore any lost evidence.
+    assert_eq!(
+        phone.shared_record(&key).await.unwrap().as_ref(),
+        Some(&held)
+    );
+    assert_eq!(
+        phone.record_condition(&key).await.unwrap(),
+        Condition::RecordVersion {
+            key,
+            version: refused
+        }
+    );
     assert_eq!(
         phone.read_record_fresh(&target).await.unwrap(),
         RecordRead::Kept {
@@ -1067,6 +1079,11 @@ async fn test_records_regression_check_runs_on_a_first_read() {
         .await
         .unwrap();
     assert!(!repaired.flagged);
+    assert_eq!(ids(repaired.content.value()), ["a"]);
+    assert_eq!(
+        phone.shared_record(&key).await.unwrap().as_ref(),
+        Some(&repaired)
+    );
     assert!(repaired.version > refused);
     let op = SignedOp::peek(&s.w.dispatch.record(&key).unwrap().op).unwrap();
     let OpKind::RecordPut(put) = &op.body().kind else {

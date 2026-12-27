@@ -1542,6 +1542,43 @@ impl Accepted {
         self.write.applied
     }
 
+    /// The verified write as a new local record, before retaining an earlier base
+    /// or following a refused write (Dispatch spec 8.2, 10.3).
+    fn into_held(self, observed: FeedPosition, live_in: Option<u64>) -> HeldRecord {
+        HeldRecord {
+            blinded_key: self.blinded_key,
+            collection: self.collection.name,
+            policy: self.collection.policy,
+            op: self.op,
+            cert: self.cert.signed().clone(),
+            proof: self.write.proof,
+            version: self.write.version.version,
+            authenticated: self.write.version.authenticated,
+            expected: self.write.version.expected_version,
+            written_at_ms: self.time,
+            writer: self.writer,
+            item_hash: self.write.applied.item_hash,
+            content: self.content,
+            doubtful: self.doubtful,
+            applied: self.write.applied,
+            follow: None,
+            upload_version: self.placement.upload_version,
+            observed,
+            gone: false,
+            live_in,
+        }
+    }
+
+    /// With no earlier content the app keeps a refused write for its version only.
+    /// A repair builds on that write even after a reload (Dispatch spec 8.2, 10.3).
+    fn into_first_refusal(mut self, observed: FeedPosition) -> HeldRecord {
+        self.content = RecordContent::Unreadable(Unopened::Refused);
+        let follow = self.write.clone();
+        let mut record = self.into_held(observed, None);
+        record.follow = Some(follow);
+        record
+    }
+
     fn current_for_publication(&self) -> bool {
         self.write.version.authenticated
             && self.placement.at.is_some()
@@ -5256,10 +5293,11 @@ impl App {
                 };
                 owner?.protocol.qualify_record_mark(&input, prior_mark, value)
             });
-            let proved_followed = accepted.time.is_some()
-                && held.as_ref().is_some_and(|h| !h.gone && h.follow.as_ref().is_some_and(|f|
-                    !f.named && f.applied.item_hash == accepted.write.applied.item_hash));
-            let reopened = proved_followed || held.as_ref().is_some_and(|held| {
+            let proved_followed = held.as_ref()
+                .filter(|h| accepted.time.is_some() && !h.gone)
+                .and_then(|h| h.follow.as_ref())
+                .filter(|f| !f.named && f.applied.item_hash == accepted.write.applied.item_hash);
+            let reopened = proved_followed.is_some() || held.as_ref().is_some_and(|held| {
                 held.item_hash == accepted.write.applied.item_hash
                     && (held.content.waits_for_key()
                         || (held.content == RecordContent::Unreadable(Unopened::Refused)
@@ -5499,40 +5537,15 @@ impl App {
                     write: accepted.write.applied.item_hash,
                 };
                 accepted.write.named = name_writer;
-                // With nothing held, there is no version to follow the refused write from:
-                // it is held for its version only, its value not trusted
-                // ([`Unopened::Refused`]), and followed as itself, a delete included, so the
-                // record reads as flagged and the next write builds on it, or creates the
-                // record once the service forgot that delete (Dispatch spec 8.2, 10.3).
+                let writer = accepted.writer;
                 if held.is_none() {
-                    let refused = HeldRecord {
-                        blinded_key: accepted.blinded_key,
-                        collection: accepted.collection.name.clone(),
-                        policy: accepted.collection.policy.clone(),
-                        op: accepted.op.clone(),
-                        cert: accepted.cert.signed().clone(),
-                        proof: accepted.write.proof.clone(),
-                        version: accepted.write.version.version,
-                        authenticated: accepted.write.version.authenticated,
-                        expected: accepted.write.version.expected_version,
-                        written_at_ms: accepted.time,
-                        writer: accepted.writer,
-                        item_hash: accepted.write.applied.item_hash,
-                        content: RecordContent::Unreadable(Unopened::Refused),
-                        doubtful: accepted.doubtful,
-                        applied: accepted.write.applied,
-                        follow: Some(accepted.write.clone()),
-                        upload_version: placement.upload_version,
-                        observed,
-                        gone: false,
-                        live_in: None,
-                    };
+                    let refused = accepted.into_first_refusal(observed);
                     self.put_held(tx, &key, &refused).await?;
                 } else {
                     self.follow_write(&key, accepted.write, placement, tx).await?;
                 }
                 if name_writer {
-                    self.flag_write(shown, accepted.writer, reason, tx).await?;
+                    self.flag_write(shown, writer, reason, tx).await?;
                 } else {
                     self.events.push(AppEvent::RecordChanged { key });
                 }
@@ -5593,33 +5606,25 @@ impl App {
                 &accepted.content,
                 held.as_ref().and_then(|held| held.live_in),
             );
-            let previous_base = held.as_ref().filter(|_| !selects_base);
-            let followed_application = previous_base.filter(|_| proved_followed)
-                .and_then(|h| h.follow.as_ref()).map(|f| f.applied);
-            let record = HeldRecord {
-                blinded_key: accepted.blinded_key,
-                live_in,
-                collection: accepted.collection.name.clone(),
-                policy: accepted.collection.policy.clone(),
-                op: accepted.op,
-                cert: accepted.cert.signed().clone(),
-                proof: accepted.write.proof,
-                version: accepted.write.version.version,
-                authenticated: accepted.write.version.authenticated,
-                expected: accepted.write.version.expected_version,
-                written_at_ms: accepted.time,
-                writer: accepted.writer,
-                item_hash: accepted.write.applied.item_hash,
-                content: accepted.content,
-                doubtful: accepted.doubtful,
-                applied: followed_application.unwrap_or_else(|| previous_base.filter(|_| reopened).map_or(accepted.write.applied, |h| h.applied)),
-                follow: previous_base.filter(|_| !proved_followed).and_then(|h| h.follow.clone()),
-                upload_version: previous_base.map_or(placement.upload_version, |h| h.upload_version),
-                observed: previous_base.map_or(observed, |h| h.observed),
-                gone: previous_base.is_some_and(|h| h.gone),
-            };
+            let observation = accepted.observation;
+            let mut record = accepted.into_held(observed, live_in);
+            if let Some(previous) = held.as_ref().filter(|_| !selects_base) {
+                // Reopening content does not select a new application. When the
+                // followed write is now proved, it becomes the content itself.
+                record.upload_version = previous.upload_version;
+                record.observed = previous.observed;
+                record.gone = previous.gone;
+                if let Some(followed) = proved_followed {
+                    record.applied = followed.applied;
+                } else {
+                    if reopened {
+                        record.applied = previous.applied;
+                    }
+                    record.follow = previous.follow.clone();
+                }
+            }
             if placement.historical.is_none() {
-                self.observe_readable_record(&key, &record, held.as_ref(), accepted.observation, !reopened, tx).await?;
+                self.observe_readable_record(&key, &record, held.as_ref(), observation, !reopened, tx).await?;
             }
             self.put_held(tx, &key, &record).await?;
             self.events.push(AppEvent::RecordChanged { key });
