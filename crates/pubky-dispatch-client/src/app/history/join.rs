@@ -25,7 +25,7 @@ use crate::error::TransportError;
 /// the write of the history record that it was to replace. In memory only: after a restart the app
 /// joins them again.
 #[derive(Clone, Debug, Default)]
-pub(in crate::app) struct JoinedRoots(BTreeMap<[u8; 32], (Option<ApplicationRef>, [u8; 32])>);
+pub(super) struct JoinedRoots(BTreeMap<[u8; 32], (Option<ApplicationRef>, [u8; 32])>);
 
 impl JoinedRoots {
     pub(super) fn note(&mut self, place: &Place, base: &HistoryBase, root: [u8; 32]) {
@@ -287,7 +287,7 @@ impl App {
             .flat_map(IndexPage::files)
             .chain(&found)
             .collect();
-        let own = self.joined_roots.get(place, &over);
+        let own = self.histories.joined_roots.get(place, &over);
         let is_there = |name: &[u8; 32]| !at.lost.parts.contains(name);
         for name in own.iter().chain(&current) {
             let Some(root) = named(name)
