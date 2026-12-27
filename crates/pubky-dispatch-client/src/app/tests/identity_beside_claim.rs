@@ -1,16 +1,20 @@
 //! The own `identity.json` read from the Homeserver beside the claim of an attempt
 //! ([`App::read_claim_and_identity`], Dispatch spec 4.3, 10.2, 12.6): the claim's answer is
-//! taken first in either order of arrival, and each failure alone and with the other.
+//! taken first in either order of arrival, and each failure alone and with the other. An answer
+//! that is there when the claim fails is taken too, and one still under way isn't waited for.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use pubky_dispatch_core::claims::{Basis, ClaimStatus};
 use pubky_dispatch_core::records::{DAY_MS, IDENTITY_PATH};
 
-use super::moves::{ATTEMPT, CLAIM};
+use super::moves::{ATTEMPT, CLAIM, erasure_tries_but_the_last};
 use super::*;
+use crate::app::provider::ERASURE_TRY_SPACING_MS;
 use crate::app::{
-    Alarm, AppError, ClaimOp, HomeserverReader, IdentityRefresh, REVALIDATION_MS, Refusal,
+    Alarm, AppError, ClaimOp, DOC_CACHE_MS, HomeserverReader, IdentityRefresh, REVALIDATION_MS,
+    Refusal,
 };
 use crate::error::TransportError;
 use crate::testing::Fault;
@@ -34,6 +38,8 @@ struct Arrivals {
     /// The Homeserver never answers.
     silent: Mutex<bool>,
     asked: Mutex<BTreeMap<Side, u32>>,
+    /// Requests to the own service for anything but the claim.
+    others: Mutex<u32>,
     answered: Mutex<BTreeSet<Side>>,
 }
 
@@ -41,6 +47,7 @@ impl Arrivals {
     fn arm(&self, first: Side) {
         *self.first.lock().unwrap() = Some(first);
         self.asked.lock().unwrap().clear();
+        *self.others.lock().unwrap() = 0;
         self.answered.lock().unwrap().clear();
     }
 
@@ -82,6 +89,7 @@ impl Transport for Own {
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         if !request.path_and_query.contains("/claims/") {
+            *self.arrivals.others.lock().unwrap() += 1;
             return self.inner.send(request);
         }
         Box::pin(self.arrivals.pass(Side::Claim, self.inner.send(request)))
@@ -325,7 +333,7 @@ fn test_identity_beside_claim_stopped_app_with_a_slow_store_asks_nothing() {
 }
 
 /// The claim's alarm is the one raised, also where the own document, first to arrive, holds
-/// one too: its answer isn't taken.
+/// one too. A newer document is taken all the same: the app stays stopped.
 #[tokio::test]
 async fn test_identity_beside_claim_claim_alarm_wins() {
     for first in BOTH {
@@ -349,9 +357,99 @@ async fn test_identity_beside_claim_claim_alarm_wins() {
                 matches!(app.alarm(), Some(Alarm::Rollback { .. })),
                 "{case}"
             );
-            assert_eq!(app.own_identity().version(), version, "{case}");
-            assert_eq!(app.identity_confirmed_at(), None, "{case}");
+            let taken = if both { version } else { version + 1 };
+            assert_eq!(app.own_identity().version(), taken, "{case}");
+            let confirmed = (!both).then_some(START);
+            assert_eq!(app.identity_confirmed_at(), confirmed, "{case}");
         }
+    }
+}
+
+/// The next read of the claim gets no answer.
+fn fail_claim(w: &World) {
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/claims/".into(),
+        after: 0,
+    });
+}
+
+/// The claim's read fails after the Homeserver showed an equivocation: the app stops on it,
+/// though the call answers with the claim's error.
+#[tokio::test]
+async fn test_identity_beside_claim_failed_claim_keeps_an_alarm_that_came() {
+    let (w, mut app, arrivals) = setup(false).await;
+    publish_another_body(&w, &app);
+    fail_claim(&w);
+    arrivals.arm(Side::Identity);
+    let error = app.read_claim_and_identity(&CLAIM).await.unwrap_err();
+    assert!(matches!(error, AppError::Transport(_)), "{error:?}");
+    assert!(matches!(app.alarm(), Some(Alarm::Equivocation { .. })));
+    assert_eq!(arrivals.asked(Side::Identity), 1);
+    let error = app.read_claim_and_identity(&CLAIM).await.unwrap_err();
+    assert!(matches!(error, AppError::Refused(Refusal::Stopped)));
+}
+
+/// A document published during the wait before an account counts as erased starts that wait
+/// over, also when it came beside a claim that couldn't be read (Dispatch spec 12.7).
+#[tokio::test]
+async fn test_identity_beside_claim_failed_claim_ends_the_erasure_wait() {
+    let (w, mut app, arrivals) = setup(false).await;
+    w.dispatch.lock().not_hosted_unpinned = true;
+    w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
+    erasure_tries_but_the_last(&w, &mut app).await;
+    w.homeserver.publish(app.own_identity()).unwrap();
+    arrivals.arm(Side::Identity);
+    let error = app.read_claim_and_identity(&CLAIM).await.unwrap_err();
+    assert!(matches!(error, AppError::Dispatch(_)), "{error:?}");
+    // This would have been the last try.
+    w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
+    w.clock.advance_ms(ERASURE_TRY_SPACING_MS);
+    let since_ms = w.clock.now_ms();
+    let read = app.receive(None).await;
+    assert_eq!(read, Err(AppError::NotAnsweringAsAccount { since_ms }));
+}
+
+/// An answer still under way when the claim fails isn't waited for, and shows nothing.
+#[tokio::test]
+async fn test_identity_beside_claim_failed_claim_leaves_an_answer_under_way() {
+    let (w, mut app, arrivals) = setup(false).await;
+    publish_another_body(&w, &app);
+    *arrivals.silent.lock().unwrap() = true;
+    fail_claim(&w);
+    arrivals.arm(Side::Claim);
+    let read = app.read_claim_and_identity(&CLAIM);
+    let read = tokio::time::timeout(Duration::from_secs(60), read).await;
+    let error = read.expect("no wait for the Homeserver").unwrap_err();
+    assert!(matches!(error, AppError::Transport(_)), "{error:?}");
+    assert_eq!(arrivals.asked(Side::Identity), 1);
+    assert_eq!(app.alarm(), None);
+}
+
+/// The answer taken beside a failed claim counts as the look a silent service gives reason
+/// for: the next one is due ten minutes later (Dispatch spec 12.6). The service that failed the
+/// claim isn't asked for the keys of the new data epoch either.
+#[tokio::test]
+async fn test_identity_beside_claim_failed_claim_asks_nothing_again() {
+    let (w, mut app, arrivals) = setup(false).await;
+    let mut body = app.own_identity().body().clone();
+    body.version += 1;
+    body.data_epoch += 1;
+    let newer = IdentityDoc::sign(&w.alice, body).unwrap();
+    w.homeserver.publish(&newer).unwrap();
+    fail_claim(&w);
+    arrivals.arm(Side::Identity);
+    assert!(app.read_claim_and_identity(&CLAIM).await.is_err());
+    assert_eq!(app.own_identity().version(), newer.version());
+    assert_eq!(app.identity_confirmed_at(), Some(START));
+    assert_eq!(*arrivals.others.lock().unwrap(), 0);
+    for (later_ms, looks) in [(DOC_CACHE_MS - 1, 1), (1, 2)] {
+        w.clock.advance_ms(later_ms);
+        w.dispatch.fail_next(Fault::Unreachable {
+            path: "/feed".into(),
+            after: 0,
+        });
+        assert!(app.receive(None).await.is_err());
+        assert_eq!(arrivals.asked(Side::Identity), looks, "{later_ms}");
     }
 }
 
