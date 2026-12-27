@@ -57,6 +57,31 @@ pub(super) struct Unusable {
     pub(super) closed: Option<Closed>,
 }
 
+/// The current authority to read one history (Dispatch spec 10.4).
+pub(super) struct FileAccess<'a> {
+    pub(super) certificate: [u8; 32],
+    pub(super) keys: &'a ScopeKeys,
+    pub(super) scope: &'a str,
+}
+
+impl<'a> FileAccess<'a> {
+    pub(super) fn new(state: &'a AppState, place: &'a Place) -> Self {
+        Self {
+            certificate: state.cert.hash(),
+            keys: &state.scope_keys,
+            scope: place.read_scope(),
+        }
+    }
+
+    /// Whether the earlier read would still give the same answer.
+    pub(super) fn still_unusable(&self, answer: &Unusable) -> bool {
+        answer.certificate == self.certificate
+            && answer
+                .closed
+                .is_none_or(|why| why.lasts(self.keys, self.scope))
+    }
+}
+
 impl Unusable {
     /// What this app got under `certificate`.
     pub(super) fn new(certificate: [u8; 32], closed: Option<Closed>) -> Self {
@@ -68,10 +93,7 @@ impl Unusable {
 
     /// Whether it still is what the app would get at `place`.
     pub(super) fn lasts(&self, state: &AppState, place: &Place) -> bool {
-        self.certificate == state.cert.hash()
-            && self
-                .closed
-                .is_none_or(|why| why.lasts(&state.scope_keys, place.read_scope()))
+        FileAccess::new(state, place).still_unusable(self)
     }
 }
 

@@ -9,11 +9,11 @@ use pubky_dispatch_core::ops::RecordVersion;
 
 use super::super::records::{Collection, record_mark};
 use super::super::{
-    App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, WriteBase,
+    App, AppError, FeedPosition, ReceiveContext, RecordContent, SharedRecord, WriteBase,
 };
 use super::Place;
 use super::filed::kept_files;
-use super::files::{Opened, READS_AT_ONCE, Unusable};
+use super::files::{FileAccess, Opened, READS_AT_ONCE, Unusable};
 use super::index::{KeptIndex, Standing, covers, standing};
 use super::run::{FilesFor, Reads, Step, Work};
 
@@ -37,17 +37,31 @@ pub(in crate::app) struct ComparedCopies {
 pub(super) struct Compared(BTreeMap<([u8; 32], [u8; 32], RecordVersion), Option<Unusable>>);
 
 impl Compared {
-    /// Whether reading `file` of `place` for the copy of this key and version would say what it did
-    /// before.
-    pub(super) fn has(
+    /// Only the current root can account for a copy. Check each candidate again when
+    /// the copy changes or a previously unreadable file may now be readable.
+    pub(super) fn remaining(
         &self,
-        state: &AppState,
-        place: &Place,
-        file: &[u8; 32],
+        index: &KeptIndex,
         (key, version): ([u8; 32], RecordVersion),
+        access: FileAccess<'_>,
+    ) -> impl Iterator<Item = [u8; 32]> {
+        index
+            .listed_in(key)
+            .filter(move |file| self.needs_read(*file, key, version, &access))
+    }
+
+    fn needs_read(
+        &self,
+        file: [u8; 32],
+        key: [u8; 32],
+        version: RecordVersion,
+        access: &FileAccess<'_>,
     ) -> bool {
-        let compared = self.0.get(&(*file, key, version));
-        compared.is_some_and(|unread| unread.is_none_or(|unread| unread.lasts(state, place)))
+        match self.0.get(&(file, key, version)) {
+            None => true,
+            Some(None) => false,
+            Some(Some(answer)) => !access.still_unusable(answer),
+        }
     }
 
     /// Note that `file` lacks `copy`, or, `unread`, that the app hasn't got it.
@@ -70,7 +84,9 @@ impl App {
         known: Option<FeedPosition>,
     ) -> Result<Step, AppError> {
         let kept = self.kept_deleted(place, index, known).await?;
-        let mut files = kept.iter().map(|copy| self.uncompared(place, index, copy));
+        let mut files = kept
+            .iter()
+            .map(|copy| self.uncompared(place, index, copy).collect::<Vec<_>>());
         let Some(mut files) = files.find(|files| !files.is_empty()) else {
             return Ok(Step::Done);
         };
@@ -84,11 +100,17 @@ impl App {
     }
 
     /// The files `index` lists the record of `copy` in that it is still to be compared with.
-    fn uncompared(&self, place: &Place, index: &KeptIndex, copy: &SharedRecord) -> Vec<[u8; 32]> {
-        let compared = &self.state.compared_copies.kept;
-        let mut files = index.listed_in(&copy.key);
-        files.retain(|file| !compared.has(&self.state, place, file, (copy.key, copy.version)));
-        files
+    fn uncompared<'a>(
+        &'a self,
+        place: &'a Place,
+        index: &KeptIndex,
+        copy: &SharedRecord,
+    ) -> impl Iterator<Item = [u8; 32]> {
+        self.state.compared_copies.kept.remaining(
+            index,
+            (copy.key, copy.version),
+            FileAccess::new(&self.state, place),
+        )
     }
 
     /// The names of the registered collections that can have records of the history `place`, each
@@ -142,7 +164,7 @@ impl App {
                 };
                 if !is_kept
                     || record.divergent
-                    || index.listed_in(&record.key).is_empty()
+                    || index.listed_in(record.key).next().is_none()
                     || !self.belongs_to(place, &record.collection, &record.policy)
                 {
                     continue;
@@ -173,9 +195,10 @@ impl App {
         let on_device = kept_files(&self.history_view(), place)?;
         let mut accounted = Vec::new();
         for record in self.kept_deleted(place, &index, known).await? {
-            let mut left = self.uncompared(place, &index, &record).into_iter();
-            let has_each = left.all(|name| files.contains_key(&name) || on_device.contains(&name));
-            for name in index.listed_in(&record.key) {
+            let has_each = self
+                .uncompared(place, &index, &record)
+                .all(|name| files.contains_key(&name) || on_device.contains(&name));
+            for name in index.listed_in(record.key) {
                 let unread = match files.get(&name) {
                     // It wasn't read this time.
                     None => continue,
@@ -281,5 +304,67 @@ impl App {
                 .record_regression(name, Some(seen), value, base);
             back.is_none()
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::files::Closed;
+    use super::{Compared, FileAccess, RecordVersion, Unusable};
+    use pubky_dispatch_core::keys::{ScopeKey, ScopeKeys};
+
+    #[test]
+    fn test_history_rechecks_a_file_when_the_copy_or_read_access_changes() {
+        let file = [1; 32];
+        let key = [2; 32];
+        let held = RecordVersion {
+            generation: 1,
+            version: 3,
+        };
+        let keys = ScopeKeys {
+            keys: vec![ScopeKey {
+                data_epoch: 4,
+                scope: "tasks".into(),
+                key: [5; 32],
+            }],
+        };
+        let access = FileAccess {
+            certificate: [6; 32],
+            keys: &keys,
+            scope: "tasks",
+        };
+        let mut compared = Compared::default();
+        assert!(compared.needs_read(file, key, held, &access));
+
+        // This exact copy was absent from an immutable file.
+        compared.0.insert((file, key, held), None);
+        assert!(!compared.needs_read(file, key, held, &access));
+        let renewed = FileAccess {
+            certificate: [7; 32],
+            ..access
+        };
+        assert!(!compared.needs_read(file, key, held, &renewed));
+        let newer = RecordVersion { version: 4, ..held };
+        assert!(compared.needs_read(file, key, newer, &access));
+        assert!(compared.needs_read(file, [3; 32], held, &access));
+
+        // A missing key only prevents a retry until the matching scope and epoch arrive.
+        let closed = Unusable::new(access.certificate, Some(Closed::Key(4)));
+        compared.0.insert((file, key, held), Some(closed));
+        let other = FileAccess {
+            scope: "other",
+            ..access
+        };
+        assert!(!compared.needs_read(file, key, held, &other));
+        assert!(compared.needs_read(file, key, held, &access));
+
+        let later = Unusable::new(access.certificate, Some(Closed::Key(5)));
+        compared.0.insert((file, key, held), Some(later));
+        assert!(!compared.needs_read(file, key, held, &access));
+
+        let gone = Unusable::new(access.certificate, None);
+        compared.0.insert((file, key, held), Some(gone));
+        assert!(!compared.needs_read(file, key, held, &access));
+        assert!(compared.needs_read(file, key, held, &renewed));
     }
 }

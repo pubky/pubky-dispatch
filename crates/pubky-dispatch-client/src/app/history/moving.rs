@@ -24,7 +24,7 @@ use super::super::{
     server_time_in,
 };
 use super::Place;
-use super::files::{Opened, READS_AT_ONCE, Unusable};
+use super::files::{FileAccess, Opened, READS_AT_ONCE, Unusable};
 use super::index::{FileKeys, KeptIndex, Rests, Standing, is_trusted, pointer, standing};
 use super::join::{NewIndex, Plan};
 use super::run::{At, FilesFor, Reads, Step, Work};
@@ -477,8 +477,10 @@ impl App {
             }
             if let (Standing::Whole(index), _) = standing(&self.history_view(), &place)? {
                 for of in &mut left {
-                    let files = self.files_with(&place, &index, &of.key, of.version);
-                    of.is_filed = !files.is_empty();
+                    of.is_filed = self
+                        .files_with(&place, &index, of.key, of.version)
+                        .next()
+                        .is_some();
                 }
             }
             if HistoryFile::has_room_for(len) || self.is_refused_folder(&place) {
@@ -727,17 +729,18 @@ impl App {
 
     /// The files the history record's `index` lists the record at `key` in, but for those that lack
     /// the value it has at `version`.
-    fn files_with(
-        &self,
-        place: &Place,
+    fn files_with<'a>(
+        &'a self,
+        place: &'a Place,
         index: &KeptIndex,
-        key: &[u8; 32],
+        key: [u8; 32],
         version: RecordVersion,
-    ) -> Vec<[u8; 32]> {
-        let compared = &self.state.compared_copies.finished;
-        let mut listed = index.listed_in(key);
-        listed.retain(|file| !compared.has(&self.state, place, file, (*key, version)));
-        listed
+    ) -> impl Iterator<Item = [u8; 32]> {
+        self.state.compared_copies.finished.remaining(
+            index,
+            (key, version),
+            FileAccess::new(&self.state, place),
+        )
     }
 
     /// Delete the due records a file of `index` has already, reading those files first; `None`
@@ -750,12 +753,11 @@ impl App {
     ) -> Result<Option<Step>, AppError> {
         let mut files = BTreeSet::new();
         for due in at.moving.due.iter().flatten() {
-            if !index.listed_in(&due.key).is_empty()
+            if index.listed_in(due.key).next().is_some()
                 && let Some(held) = self.still_due(due).await?
             {
-                let mut listed = self.files_with(place, index, &held.key, held.version);
-                listed.retain(|file| !at.moving.filed.contains(&(due.key, *file)));
-                files.extend(listed);
+                let listed = self.files_with(place, index, held.key, held.version);
+                files.extend(listed.filter(|file| !at.moving.filed.contains(&(due.key, *file))));
             }
         }
         if !files.is_empty() {
