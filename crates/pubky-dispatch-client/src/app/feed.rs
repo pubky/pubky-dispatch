@@ -513,6 +513,14 @@ impl App {
         calls: Option<&WaitingCalls>,
     ) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
+            // Both attempts share the limit. Dropping the read ends it too.
+            struct Reading<'a>(&'a mut App);
+            impl Drop for Reading<'_> {
+                fn drop(&mut self) {
+                    self.0.reopen_failures = None;
+                }
+            }
+
             let last_read = self.last_collection_read.take();
             self.ready_local().await?;
             let guard = self.guard_step();
@@ -520,24 +528,25 @@ impl App {
             let paused = self.state.pause.is_some();
             // Local age selection runs even when an alarm forbids intake or callbacks.
             self.bound_unverified().await?;
-            self.reopen_failures = 0;
             let mut budget = self.begin_budget();
             budget.calls = calls.cloned();
             let mut admission_declined = BTreeSet::new();
-            let (result, looked) = self
+            self.reopen_failures = Some(0);
+            let reading = Reading(self);
+            let app = &mut *reading.0;
+            let (result, looked) = app
                 .receive_and_look(wait, &budget, &mut admission_declined)
                 .await;
             // A move, a provider change, a revocation or an erasure met during the read is
             // followed (`provider.rs`), and the read goes on once at the service followed.
-            let result = match self.take_over(result, looked).await {
+            let result = match app.take_over(result, looked).await {
                 TakeOver::Done(result) => result,
                 TakeOver::ReadAgain => {
-                    self.receive_once(None, &budget, &mut admission_declined)
+                    app.receive_once(None, &budget, &mut admission_declined)
                         .await
                 }
             };
-            // A reopening outside a read is tried whenever it is asked for.
-            self.reopen_failures = 0;
+            drop(reading);
             let result = guard.finish(self, result);
             self.forget_unawaited();
             let mut report = match result {

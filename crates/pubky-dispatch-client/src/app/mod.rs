@@ -1041,8 +1041,8 @@ pub struct App {
     held_ahead_told: Option<(u64, u64)>,
     /// How many times an owed reopening failed in the read under way ([`App::receive`]):
     /// after [`records::REOPEN_TRIES_PER_READ`], it is left for the next read. In memory
-    /// only.
-    reopen_failures: u32,
+    /// only. Outside a read every fetch can try again.
+    reopen_failures: Option<u32>,
     /// The earliest list position kept ahead of the cursor, once known; `Some(None)` when
     /// none is kept. A commit that only advances the cursor scans the kept positions once the
     /// cursor reaches it (Dispatch spec 7, 8.3).
@@ -1244,7 +1244,7 @@ impl App {
             own_lists: None,
             record_page_reader: None,
             held_ahead_told: None,
-            reopen_failures: 0,
+            reopen_failures: None,
             retained_floor: None,
             read_short: false,
         }
