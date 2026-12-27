@@ -339,10 +339,17 @@ fn test_account_origin_domain_and_total_bounds() {
 
 #[test]
 fn test_account_origin_label_bound() {
+    use pubky_dispatch_core::net::{UrlUse, check_url};
+
+    let policy = UrlUse::DispatchOrigin {
+        extra_ports: Vec::new(),
+    };
     let maximum = format!("https://{}.example", "a".repeat(63));
     assert!(is_origin(&maximum));
+    assert!(check_url(&maximum, &policy).is_ok());
     let excess = format!("https://{}.example", "a".repeat(64));
     assert!(!is_origin(&excess));
+    assert!(check_url(&excess, &policy).is_err());
     let mut value = body(None);
     value.origin = excess;
     assert!(value.to_json().is_err());

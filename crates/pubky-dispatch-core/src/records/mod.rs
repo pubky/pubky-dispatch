@@ -153,18 +153,7 @@ pub fn is_origin(url: &str) -> bool {
         Some((host, port)) => (host, Some(port)),
         None => (rest, None),
     };
-    // Every label of the host is non-empty and neither starts nor ends with `-`.
-    let host_ok = !host.is_empty()
-        && host.len() <= crate::net::MAX_DOMAIN_LEN
-        && host.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= crate::net::MAX_DOMAIN_LABEL_LEN
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        });
+    let host_ok = crate::net::valid_host_labels(host);
     // A port of 1 to 65535 written without leading zeros, as the connecting side reads it
     // (Dispatch wire 7.1).
     let port_ok = port.is_none_or(|p| {
