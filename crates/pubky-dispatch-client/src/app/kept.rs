@@ -414,17 +414,8 @@ impl App {
         let cutoff = retention_cutoff(self.now());
         let reader = self.reader();
         let mut tx = self.tx()?;
-        for (rest, ()) in reader.scan::<()>(END_TIME_PREFIX).await? {
-            let Some((at, id)) = rest.split_once('/') else {
-                continue;
-            };
-            let Ok(at_ms) = super::state::parse_num(at) else {
-                continue;
-            };
-            if at_ms > cutoff {
-                break;
-            }
-            let Ok(batch_id) = pubky_dispatch_core::enc::unb64_array::<16>(id) else {
+        for (at_ms, id) in reader.scan_until(END_TIME_PREFIX, cutoff).await? {
+            let Ok(batch_id) = pubky_dispatch_core::enc::unb64_array::<16>(&id) else {
                 continue;
             };
             if let Some(end) = reader.get::<KeptBatchEnd>(&end_key(&batch_id)).await? {

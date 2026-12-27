@@ -24,8 +24,8 @@ use super::state::{
 use super::{
     App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, AppParts, AppState, BeyondCursor,
     FIRST_DUTY, FIRST_STORED_ID, ListsLeftOut, LocalView, LocalWrite, MadeBy, ProtocolLayer,
-    ProtocolSet, Refusal, RestoreContext, context, corrupt, deletion, display, events, feed,
-    health, held_cursor, history, identity, next_stored_id, own_record, parked, protocols,
+    ProtocolSet, Refusal, RestoreContext, checked, context, corrupt, deletion, display, events,
+    feed, health, held_cursor, history, identity, next_stored_id, own_record, parked, protocols,
     provider, put_back, record_members, records, recovery, seen_marks, send, state, unverified,
     writer_certs,
 };
@@ -2186,6 +2186,7 @@ async fn restored_state(
         held: backup.waiting.held.iter().copied().collect(),
         deletions: parts.deletions,
         deletion_receipts: parts.receipts,
+        checked: checked::CheckedWrites::default(),
         open_indexes: history::OpenIndexes::default(),
         withheld_indexes: history::WithheldIndexes::default(),
         compared_copies: history::ComparedCopies::default(),
