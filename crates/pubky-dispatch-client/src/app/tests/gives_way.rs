@@ -1089,7 +1089,6 @@ async fn ended_at<T: std::fmt::Debug>(
         after: Mutex::default(),
     });
     app.take_events();
-    let health = app.state.health;
     app.env.transport = Arc::clone(&ending) as Arc<dyn Transport>;
     app.rebuild_client().unwrap();
     let reads = app.reads_give_way_to(&calls);
@@ -1111,11 +1110,12 @@ async fn ended_at<T: std::fmt::Debug>(
         )
     });
     assert_eq!(outage, None, "{path}");
-    assert_eq!(app.state.health, health, "{path}");
 }
 
 async fn read_ended_at(app: &mut App, path: &'static str) {
+    let health = app.state.health;
     ended_at(app, path, async |app: &mut App| app.receive(None).await).await;
+    assert_eq!(app.state.health, health, "{path}");
 }
 
 /// A read whose resend of a kept batch ended doesn't go on to the feed. The next one sends the
@@ -1190,6 +1190,30 @@ async fn test_read_ends_with_an_ended_list_step() {
     let step = async |app: &App| app.recovery_info().await.unwrap().unwrap().step;
     assert_eq!(step(&app).await, RecoveryStep::Lists);
     read_ended_at(&mut app, "/directory").await;
+    assert_eq!(step(&app).await, RecoveryStep::Lists);
+    app.receive(None).await.unwrap();
+    assert_eq!(step(&app).await, RecoveryStep::Done);
+}
+
+/// Nor one whose list step got no answer and looked for a newer own `identity.json`, if the read
+/// for the keys of that document's data epoch ended: the look's end is what it tells, not the
+/// failure before it.
+#[tokio::test]
+async fn test_read_ends_with_an_ended_look_after_a_failed_list_step() {
+    let (w, _router, next, mut app, room) = moves::deny_room_short().await;
+    app.receive(None).await.unwrap();
+    app.undeny(&room).await.unwrap();
+    w.signer.sign_next(|body| body.data_epoch = 2).unwrap();
+    next.fail_next(Fault::Unreachable {
+        path: "/recovery/upload".into(),
+        after: 0,
+    });
+    ended_at(&mut app, "/keys", async |app: &mut App| {
+        app.receive(None).await
+    })
+    .await;
+    assert_eq!(app.data_epoch(), 2);
+    let step = async |app: &App| app.recovery_info().await.unwrap().unwrap().step;
     assert_eq!(step(&app).await, RecoveryStep::Lists);
     app.receive(None).await.unwrap();
     assert_eq!(step(&app).await, RecoveryStep::Done);

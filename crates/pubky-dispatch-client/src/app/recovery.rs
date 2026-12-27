@@ -748,7 +748,7 @@ impl App {
                 return Ok(false);
             }
             if let Err(error) = self.loss_step(&mut loss, &mut evidence).await {
-                self.look_for_newer_doc(&error).await;
+                self.look_for_newer_doc(&error).await?;
                 if !self.provider_superseded() {
                     return Err(error);
                 }

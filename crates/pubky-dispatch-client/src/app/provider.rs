@@ -1024,7 +1024,11 @@ impl App {
     /// to a provider loss declared because that service is gone (Dispatch spec 12.5 "Abort").
     /// Only a failed call is looked into, not one the app ended itself; a failed read changes
     /// nothing.
-    pub(crate) async fn look_for_newer_doc(&mut self, error: &AppError) {
+    ///
+    /// # Errors
+    ///
+    /// The look ended by the app itself, which is the call's error instead of the step's own.
+    pub(crate) async fn look_for_newer_doc(&mut self, error: &AppError) -> Result<(), AppError> {
         // A list upload refused for deny room may be waiting on a loss a newer declaration
         // ends, so it looks too (Dispatch spec 12.6).
         let refused_room = matches!(
@@ -1032,10 +1036,13 @@ impl App {
             AppError::Refused(super::Refusal::DenyListFull { .. })
         );
         if !(refused_room || error.unkept().refused_or_failed()) || self.needs_reload() {
-            return;
+            return Ok(());
         }
-        // An alarm the copy raises is kept; the step's own error is the one returned.
-        let _ = self.read_provider_document(None).await;
+        match self.read_provider_document(None).await {
+            Err(ended) if ended.gave_way() => Err(ended),
+            // An alarm the copy raises is kept; the step's own error is the one returned.
+            _ => Ok(()),
+        }
     }
 
     pub(super) async fn read_provider_document(
@@ -1174,7 +1181,7 @@ impl App {
                 Ok(None) => {}
                 Ok(Some(status)) => return Ok(Some(status)),
                 Err(error) => {
-                    self.look_for_newer_doc(&error).await;
+                    self.look_for_newer_doc(&error).await?;
                     if !self.move_superseded(&mv, freeze.as_ref()) {
                         return Err(error);
                     }
