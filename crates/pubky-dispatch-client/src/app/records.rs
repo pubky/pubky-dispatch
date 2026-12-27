@@ -4525,62 +4525,6 @@ impl App {
                 "Dispatch spec 10.3.1: a create over a permanent record seen live".into(),
             )));
         }
-        // Only the signed record at this collection's key and policy can establish a
-        // first next-write base. A refusal keeps its checked version and signed
-        // evidence, never its value or a seen mark (Dispatch spec 8.2, 10.3).
-        let refused_version = |cert: &AppCert, why: Unopened, doubtful| {
-            let (write, placement) = checked.as_ref()?;
-            let write = write.clone();
-            let Some(observed) = placement
-                .at
-                .filter(|_| placement.historical.is_none() && held.is_none())
-            else {
-                return Some(RefusedVersion::follow(
-                    (write, *placement),
-                    !own || why == Unopened::DoesNotOpen,
-                ));
-            };
-            let mut followed = write.clone();
-            followed.named = true;
-            Some(RefusedVersion::First(Box::new(HeldRecord {
-                blinded_key: put.id_inputs.blinded_key,
-                collection: collection.name.clone(),
-                policy: put.policy.clone(),
-                op: evidence.op.clone(),
-                cert: cert.signed().clone(),
-                proof: write.proof.clone(),
-                version: write.version.version,
-                authenticated: write.version.authenticated,
-                expected: write.version.expected_version,
-                written_at_ms: time,
-                writer,
-                item_hash,
-                content: RecordContent::Unreadable(why),
-                doubtful,
-                applied: write.applied,
-                follow: Some(followed),
-                upload_version: placement.upload_version,
-                observed,
-                gone: false,
-                live_in: None,
-            })))
-        };
-        let invalid =
-            |reason: &str, cert: &AppCert| -> Result<Result<Accepted, Refused>, AppError> {
-                let retires_provisional =
-                    time.is_some() && held.as_ref().is_some_and(|h| h.item_hash == item_hash);
-                Ok(Err(if own && !retires_provisional {
-                    Refused::Ignored
-                } else {
-                    Refused::invalid(
-                        writer,
-                        item_hash,
-                        reason,
-                        FailedCheck::Grant,
-                        refused_version(cert, Unopened::Refused, false),
-                    )
-                }))
-            };
         let collection = Collection::new(&collection.name, put.policy.clone());
         let is_delete = put.value_sealed.looks_like_delete();
         let has_history = self.protocols.has_history(&collection.name, &put.policy);
@@ -4657,26 +4601,6 @@ impl App {
             Some(RecordContent::Unreadable(_)) if is_delete => Some(DeleteState::Unopened),
             _ => None,
         };
-        let followed = |cert: &AppCert, delete: Option<DeleteState>| {
-            let mut checked = checked.clone()?;
-            checked.0.delete = delete.filter(|_| has_history).map(|state| SignedDelete {
-                op: evidence.op.clone(),
-                cert: cert.signed().clone(),
-                state,
-            });
-            Some(RefusedVersion::follow(checked, false))
-        };
-        // Every reader can seal an empty value, so a delete that fails step 4, or step 5 for a
-        // certificate the app doesn't hold, is kept only with one that grants it, and never as
-        // taken.
-        let unnamed = |cert: &AppCert| -> Result<Result<Accepted, Refused>, AppError> {
-            let delete = read
-                .filter(|_| holds_write_role(cert, put, time))
-                .map(|read| read.min(DeleteState::NotTaken));
-            Ok(Err(
-                followed(cert, delete).map_or(Refused::Ignored, Refused::Unnamed)
-            ))
-        };
         let delete_forbidden =
             is_delete && !has_history && self.protocols.delete_forbidden(&collection.name);
         // On a delete-forbidden collection, or one whose records belong to a history, a proved
@@ -4703,9 +4627,9 @@ impl App {
         // history (Dispatch spec 8.2). An app with a copy keeps it and names nobody. One without
         // takes the delete if it opened it and `identity.json` still names the certificate or its
         // removed app. It stays doubtful, so nothing final follows: the next write builds on it.
-        let granted = has_history
-            && holds_write_role(&cert, put, time)
-            && !time.is_some_and(|t| cert.expired_at(t));
+        let has_role = holds_write_role(&cert, put, time);
+        let expired = time.is_some_and(|t| cert.expired_at(t));
+        let granted = has_history && has_role && !expired;
         let has_copy = held.as_ref().is_some_and(HeldRecord::holds_copy);
         let history_delete = match read {
             Some(_) if granted && has_copy => HistoryDelete::KeepCopy {
@@ -4715,47 +4639,100 @@ impl App {
             Some(DeleteState::Taken) if granted => HistoryDelete::Take,
             _ => HistoryDelete::None,
         };
-        let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
-            if unheld {
-                return unnamed(&cert);
-            }
-            invalid(reason, &cert)
+        // Only the signed record at this collection's key and policy can establish a
+        // first next-write base. A refusal keeps its checked version and signed
+        // evidence, never its value or a seen mark (Dispatch spec 8.2, 10.3).
+        let refused_version =
+            |(mut write, placement): (FollowedWrite, Placement), why: Unopened, doubtful| {
+                let Some(observed) = placement
+                    .at
+                    .filter(|_| placement.historical.is_none() && held.is_none())
+                else {
+                    return RefusedVersion::follow(
+                        (write, placement),
+                        !own || why == Unopened::DoesNotOpen,
+                    );
+                };
+                write.named = true;
+                RefusedVersion::First(Box::new(HeldRecord {
+                    blinded_key: put.id_inputs.blinded_key,
+                    collection: collection.name.clone(),
+                    policy: put.policy.clone(),
+                    op: evidence.op.clone(),
+                    cert: cert.signed().clone(),
+                    proof: write.proof.clone(),
+                    version: write.version.version,
+                    authenticated: write.version.authenticated,
+                    expected: write.version.expected_version,
+                    written_at_ms: time,
+                    writer,
+                    item_hash,
+                    content: RecordContent::Unreadable(why),
+                    doubtful,
+                    applied: write.applied,
+                    follow: Some(write),
+                    upload_version: placement.upload_version,
+                    observed,
+                    gone: false,
+                    live_in: None,
+                }))
+            };
+        let followed = |mut checked: (FollowedWrite, Placement), delete: Option<DeleteState>| {
+            checked.0.delete = delete.map(|state| SignedDelete {
+                op: evidence.op.clone(),
+                cert: cert.signed().clone(),
+                state,
+            });
+            RefusedVersion::follow(checked, false)
         };
-        let doubtful = match judge_standing(
+        let decision = judge_standing(
             standing,
             time,
             own && (uniform_own || time.is_none()),
             history_delete,
-        ) {
+        )
+        .check_role(uniform_own, expired, has_role);
+        // Step 6: an implausible version can never establish the next-write base.
+        // It does not excuse an earlier failure of the writer's standing or scopes.
+        let decision = match decision {
+            // The service obeyed Dispatch spec 10.3 (or the delete is unproved). Refuse
+            // the delete under the protocol's rule without raising a rollback alarm.
+            StandingDecision::Accept | StandingDecision::Doubtful
+                if checked.is_some() && delete_forbidden =>
+            {
+                StandingDecision::Invalid(
+                    "Dispatch spec 10.3: protocol forbids deleting records in this collection",
+                )
+            }
+            other => other,
+        };
+        let doubtful = match decision {
             StandingDecision::Accept => false,
             StandingDecision::Doubtful => true,
-            StandingDecision::Unnamed => return unnamed(&cert),
-            StandingDecision::Invalid(reason) => return invalid(reason),
+            StandingDecision::Invalid(reason) if !unheld => {
+                let retires_provisional =
+                    time.is_some() && held.as_ref().is_some_and(|h| h.item_hash == item_hash);
+                if own && !retires_provisional {
+                    return Ok(Err(Refused::Ignored));
+                }
+                return Ok(Err(Refused::invalid(
+                    writer,
+                    item_hash,
+                    reason,
+                    FailedCheck::Grant,
+                    checked.map(|write| refused_version(write, Unopened::Refused, false)),
+                )));
+            }
+            StandingDecision::Unnamed | StandingDecision::Invalid(_) => {
+                let delete = grants::unnamed_delete(read, has_history, has_role);
+                return Ok(Err(checked.map_or(Refused::Ignored, |write| {
+                    Refused::Unnamed(followed(write, delete))
+                })));
+            }
         };
-        if !uniform_own && time.is_some_and(|t| cert.expired_at(t)) {
-            return invalid("Dispatch wire 6.2 step 4: the certificate had expired at the write");
-        }
-        // Step 5: the scopes the write needs, the read scope among them.
-        if !uniform_own && !holds_write_role(&cert, put, time) {
-            return invalid(
-                "Dispatch wire 6.2 step 5: the writer lacks a scope the write needs, at the write",
-            );
-        }
-        // Step 6: the version. It is the service's word, not the writer's: a write whose
-        // version is missing or not plausible is ignored, naming no app and followed by
-        // nothing. A client loses nothing by it that a service withholding the write couldn't
-        // take.
-        if checked.is_none() {
+        let Some(checked) = checked else {
             return Ok(Err(Refused::Ignored));
-        }
-        // The service obeyed Dispatch spec 10.3 (or the delete is unproved), so refuse the
-        // delete under the protocol's rule without raising the rollback alarm, keeping the
-        // held copy and following the refused write's version (Dispatch spec 8.2, 10.3).
-        if delete_forbidden {
-            return invalid(
-                "Dispatch spec 10.3: protocol forbids deleting records in this collection",
-            );
-        }
+        };
         // Step 7: the content.
         let Some(content) = content else {
             return Ok(Err(Refused::invalid(
@@ -4763,30 +4740,22 @@ impl App {
                 item_hash,
                 "Dispatch wire 6.2 step 7: the value doesn't open",
                 FailedCheck::Opening,
-                refused_version(&cert, Unopened::DoesNotOpen, doubtful),
+                Some(refused_version(checked, Unopened::DoesNotOpen, doubtful)),
             )));
         };
         // The delete of a record that belongs to a history leaves the app its copy, which goes
         // once a history file shows everything in it. An own delete the app settles was made
         // on such a file (Dispatch spec 8.2, 10.4). Without its key the app can't tell a delete
         // from a value that doesn't open. The copy stays either way.
-        if is_delete
-            && has_history
-            && !evidence.settles_own()
-            && held.as_ref().is_some_and(HeldRecord::holds_copy)
-        {
-            let Some(followed) = followed(&cert, read) else {
-                return Ok(Err(Refused::Ignored));
-            };
+        if is_delete && has_history && !evidence.settles_own() && has_copy {
+            let followed = followed(checked, read);
             return Ok(Err(if content == RecordContent::Deleted {
                 Refused::KeptCopy(followed)
             } else {
                 Refused::Unnamed(followed)
             }));
         }
-        let Some((write, placement)) = checked else {
-            return Ok(Err(Refused::Ignored));
-        };
+        let (write, placement) = checked;
         // A signed successor can be learned at an earlier position, but only an
         // observation covering the upload can release its deletion's service cursor
         // (Dispatch spec 10.3, Dispatch wire 7.4.14).
