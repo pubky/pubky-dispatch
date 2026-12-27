@@ -2773,7 +2773,7 @@ async fn finish_restored(mut app: App, marks: seen_marks::Installed) -> Result<A
     // Committed: a failure here leaves the rest to the next read.
     let _ = app.retell_restored().await;
     let kept = app.kept_duties_noted().await?;
-    app.queue_duties(kept);
+    app.duties.queue(&mut app.events, kept);
     // Marks left out: each protocol is told once (Dispatch spec 12.4).
     if marks.incomplete {
         for protocol in app.protocols.names() {

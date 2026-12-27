@@ -400,11 +400,11 @@ async fn test_history_absence_keeps_the_later_position() {
     };
     for (ahead, latest) in [(2, 2), (1, 2), (3, 3)] {
         app.note_absence(key, at(ahead));
-        assert_eq!(app.absences.of_key(&key), Some(at(latest)));
+        assert_eq!(app.history_view().key_found_absent(&key), Some(at(latest)));
     }
     for (ahead, latest) in [(5, 5), (4, 5), (6, 6)] {
         app.note_listing("sample.items", at(ahead));
-        let found = app.absences.of(&app.state, "sample.items", &key);
+        let found = app.history_view().found_absent("sample.items", &key);
         assert_eq!(found, Some(at(latest)));
     }
 }
@@ -443,7 +443,7 @@ async fn test_history_goes_by_the_position_on_the_device() {
             tablet = restarted(&s, tablet).await;
         } else {
             tablet.state.cursor.seq = seq;
-            tablet.told.insert("sample".into(), (generation, seq));
+            tablet.told.set("sample".into(), (generation, seq));
         }
         assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER, "{restarts}");
         assert_eq!(look_up(&s, &tablet, &["a"]).await, [FOUND_LATER]);

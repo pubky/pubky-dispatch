@@ -980,6 +980,30 @@ async fn test_history_has_one_run_at_a_time() {
     assert_eq!(kept(&phone).await.0, Some(b64(&root)));
 }
 
+/// A task held by the host cannot keep a dropped run alive. Its late answer
+/// cannot take the place of the replacement run's answer for the same root.
+#[tokio::test]
+async fn test_history_late_answer_after_dropping_a_run() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let (_, root) = name_index_with_a(&s, &mut phone).await;
+    let mut first = HistoryRun::reading();
+    let stale = phone.next_history_task(&mut first).await.unwrap().unwrap();
+    drop(first);
+
+    let mut next = HistoryRun::reading();
+    let task = phone.next_history_task(&mut next).await.unwrap().unwrap();
+    let late = stale.run(s.w.homeserver.as_ref()).await;
+    phone.finish_history_task(&mut next, late).await.unwrap();
+    assert!(phone.next_history_task(&mut next).await.unwrap().is_none());
+    assert_eq!(background(&s, &mut phone).await, 0);
+
+    let answer = task.run(s.w.homeserver.as_ref()).await;
+    phone.finish_history_task(&mut next, answer).await.unwrap();
+    assert_eq!(finish(&s, &mut phone, &mut next).await, 1);
+    assert_eq!(kept(&phone).await.0, Some(b64(&root)));
+}
+
 /// An answer goes to the run and the app it was asked for, and changes nothing elsewhere.
 #[tokio::test]
 async fn test_history_answer_to_another_run_changes_nothing() {
@@ -1137,6 +1161,35 @@ async fn test_history_index_on_the_device_says_that_records_moved() {
         assert_eq!(moved(&s, &phone, "b").await, Moved::NotListed);
         assert!(s.w.dispatch.record(&key).is_some());
     }
+}
+
+/// Leaving forgets what this instance learned ahead of the feed. A task
+/// already answered still belongs to its run and meets the refusal for an
+/// app that left (Dispatch spec 12.3).
+#[tokio::test]
+async fn test_history_leave_with_an_answer_outstanding() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    name_index_with_a(&s, &mut phone).await;
+    let mut run = HistoryRun::reading();
+    let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+    let answer = task.run(s.w.homeserver.as_ref()).await;
+    let absent = s.target("b");
+    let key = phone.record_key(&absent).unwrap();
+    assert!(phone.read_record(&absent).await.unwrap().is_none());
+    assert!(phone.history_view().key_found_absent(&key).is_some());
+
+    phone
+        .leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    assert_eq!(phone.history_view().key_found_absent(&key), None);
+    assert_eq!(
+        phone.finish_history_task(&mut run, answer).await,
+        Err(AppError::Refused(Refusal::Left))
+    );
+    assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
+    assert_eq!(kept(&phone).await, (None, vec![]));
 }
 
 #[tokio::test]

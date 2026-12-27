@@ -605,7 +605,26 @@ impl App {
         wait: Option<u32>,
         calls: Option<&WaitingCalls>,
     ) -> Result<ReceiveReport, AppError> {
+        let mut report = self.read_into_queue(wait, calls).await?;
+        report.events = self.take_events();
+        Ok(report)
+    }
+
+    /// Leave events queued until the host can receive the whole report.
+    pub(super) async fn read_into_queue(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
+            // Both attempts share the limit. Dropping the read ends it too.
+            struct Reading<'a>(&'a mut App);
+            impl Drop for Reading<'_> {
+                fn drop(&mut self) {
+                    self.0.reopen_failures = None;
+                }
+            }
+
             let last_read = self.last_collection_read.take();
             self.ready_local().await?;
             let guard = self.guard_step();
@@ -613,22 +632,23 @@ impl App {
             let paused = self.state.pause.is_some();
             // Local age selection runs even when an alarm forbids intake or callbacks.
             self.bound_unverified().await?;
-            self.reopen_failures = 0;
             let mut budget = self.begin_budget();
             budget.calls = calls.cloned();
             let mut attempt = FeedAttempt::default();
-            let (result, looked) = self.receive_and_look(wait, &budget, &mut attempt).await;
+            self.reopen_failures = Some(0);
+            let reading = Reading(self);
+            let app = &mut *reading.0;
+            let (result, looked) = app.receive_and_look(wait, &budget, &mut attempt).await;
             // A move, a provider change, a revocation or an erasure met during the read is
             // followed (`provider.rs`), and the read goes on once at the service followed.
-            let result = match self.take_over(result, looked).await {
+            let result = match app.take_over(result, looked).await {
                 TakeOver::Done(result) => result,
                 TakeOver::ReadAgain => {
                     attempt = attempt.retry();
-                    self.receive_once(None, &budget, &mut attempt).await
+                    app.receive_once(None, &budget, &mut attempt).await
                 }
             };
-            // A reopening outside a read is tried whenever it is asked for.
-            self.reopen_failures = 0;
+            drop(reading);
             let result = guard.finish(self, result);
             self.forget_unawaited();
             let mut report = match result {
@@ -653,7 +673,6 @@ impl App {
             self.read_done_ms = Some(self.now());
             self.forget_told_absences();
             report.senders_awaited = self.senders_awaited();
-            report.events = self.take_events();
             Ok(report)
         })
         .await
@@ -1288,7 +1307,7 @@ impl App {
         };
         let mut tx = self.tx()?;
         tx.put(FEED_AT, &at)?;
-        self.put_told(&mut tx)?;
+        self.told.stage(&mut tx)?;
         self.commit(tx).await
     }
 
@@ -1833,7 +1852,7 @@ impl App {
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut read.tx)?;
         }
-        self.put_told(&mut read.tx)?;
+        self.told.stage(&mut read.tx)?;
         self.commit(read.tx).await?;
         self.end_stubs();
         if read.restore_paged {
@@ -3594,7 +3613,7 @@ impl App {
             return Ok(());
         }
         read.tx.put(key::CURSOR, &self.state.cursor)?;
-        self.put_told(&mut read.tx)?;
+        self.told.stage(&mut read.tx)?;
         let tx = std::mem::replace(&mut read.tx, self.tx()?);
         self.commit(tx).await
     }
@@ -3987,7 +4006,7 @@ impl App {
             if !read.left.contains(&registered.name) {
                 self.told_through(&registered.name, generation, seq);
             }
-            self.put_told(&mut tx)?;
+            self.told.stage(&mut tx)?;
             self.commit(tx).await?;
         }
         if owed_to.is_empty() {
@@ -4993,7 +5012,7 @@ impl App {
             }
             // Everything read so far first, so the delivery is in the store.
             read.tx.put(key::CURSOR, &self.state.cursor)?;
-            self.put_told(&mut read.tx)?;
+            self.told.stage(&mut read.tx)?;
             let tx = std::mem::replace(&mut read.tx, self.tx()?);
             self.commit(tx).await?;
             self.adopt_renewal(at).await?;

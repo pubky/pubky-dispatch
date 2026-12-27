@@ -186,6 +186,86 @@ fn test_order_model_failed_call_wakes_a_read_without_a_new_item() {
 }
 
 #[test]
+fn test_order_model_full_batch_leaves_all_changed_positions_due() {
+    use crate::app::order::{Positions, Told};
+    use crate::app::state::Tx;
+    use crate::store::{MAX_BATCH_BYTES, MAX_VALUE_BYTES};
+
+    let mut positions = Positions::default();
+    positions.set("tasks".into(), (1, 0));
+    positions.set("chat".into(), (1, 4));
+    // Leave just enough room for chat, the first position by name.
+    let mut first = Tx::new("a");
+    first
+        .put(
+            "told/chat",
+            &Told {
+                generation: 1,
+                seq: 4,
+            },
+        )
+        .unwrap();
+    let mut full = Tx::new("a");
+    full.put_raw("x", vec![0; usize::try_from(MAX_VALUE_BYTES).unwrap()])
+        .unwrap();
+    // The namespace and key of the second filler write take one byte each.
+    let room = MAX_BATCH_BYTES - full.size() - first.size() - 2;
+    full.put_raw("y", vec![0; usize::try_from(room).unwrap()])
+        .unwrap();
+    assert!(positions.stage(&mut full).is_err());
+    assert_eq!(full.size(), MAX_BATCH_BYTES);
+    assert_eq!(full.pending_state("told/chat"), Some(true));
+    assert_eq!(full.pending_state("told/tasks"), None);
+    drop(full);
+
+    let mut retry = Tx::new("a");
+    positions.stage(&mut retry).unwrap();
+    assert_eq!(retry.pending_put_keys("told/"), ["chat", "tasks"]);
+    let zero = Told {
+        generation: 1,
+        seq: 0,
+    };
+    assert_eq!(
+        retry.pending_get::<Told>("told/tasks").unwrap(),
+        Some(Some(zero))
+    );
+    // An unchanged position, even one that moved and went back, needs no write.
+    positions.set("tasks".into(), (1, 2));
+    positions.set("tasks".into(), (1, 0));
+    positions.set("chat".into(), (1, 3));
+    let mut next = Tx::new("a");
+    positions.stage(&mut next).unwrap();
+    assert_eq!(next.pending_put_keys("told/"), ["chat"]);
+}
+
+#[test]
+fn test_order_model_interrupted_step_discards_staged_progress_on_reload() {
+    on_a_thread(async {
+        let mut b = Bench::new(2, 100).await;
+        b.app.ready_local().await.unwrap();
+        let original = b.app.told("chat");
+        let next = (original.0, original.1 + 1);
+        {
+            let _step = b.app.guard_step();
+            b.app.told.set("chat".into(), next);
+            let mut tx = b.app.tx().unwrap();
+            b.app.told.stage(&mut tx).unwrap();
+            assert_eq!(tx.pending_put_keys("told/"), ["chat"]);
+            // The step ends without committing or disarming its guard.
+        }
+        assert!(b.app.needs_reload());
+        b.app.reload_if_needed().await.unwrap();
+        assert_eq!(b.app.told("chat"), original);
+        let mut retry = b.app.tx().unwrap();
+        b.app.told.stage(&mut retry).unwrap();
+        assert!(retry.pending_put_keys("told/").is_empty());
+        b.app.told.set("chat".into(), next);
+        b.app.told.stage(&mut retry).unwrap();
+        assert_eq!(retry.pending_put_keys("told/"), ["chat"]);
+    });
+}
+
+#[test]
 fn test_order_model_reload_bounds_positions_after_a_trailing_unreadable_item() {
     on_a_thread(async {
         let mut b = Bench::new(2, 100).await;

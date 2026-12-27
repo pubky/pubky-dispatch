@@ -35,13 +35,14 @@
 
 mod collection;
 mod evidence;
+mod grants;
 mod inventory;
 mod page_reader;
 use evidence::{DeleteState, FollowedWrite, Historical, Placement, SignedDelete, position};
+use grants::{HistoryDelete, StandingDecision, judge_standing};
 pub(super) use page_reader::PageReader;
 pub(super) mod previous;
 
-use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 pub(crate) use collection::CollectionPolicies;
@@ -3470,7 +3471,7 @@ impl App {
                 }
             }
         }
-        self.put_told(&mut tx)?;
+        self.told.stage(&mut tx)?;
         self.commit(tx).await?;
         if listing.is_empty() {
             return Ok(Listing::NotDue { waiting });
@@ -3754,7 +3755,9 @@ impl App {
     }
 
     async fn reopen_if_due_body(&mut self) -> Result<(), AppError> {
-        if self.reopen_failures >= REOPEN_TRIES_PER_READ
+        if self
+            .reopen_failures
+            .is_some_and(|n| n >= REOPEN_TRIES_PER_READ)
             || !self.reader().exists(REOPEN_DUE).await?
         {
             return Ok(());
@@ -3764,7 +3767,9 @@ impl App {
             {
                 return Err(error);
             }
-            self.reopen_failures = self.reopen_failures.saturating_add(1);
+            if let Some(failures) = &mut self.reopen_failures {
+                *failures += 1;
+            }
             self.events.push(AppEvent::ReopeningOwed {
                 error: error.to_string(),
             });
@@ -4585,8 +4590,7 @@ impl App {
         let has_history = self.protocols.has_history(&collection.name, &put.policy);
         // Step 4: standing at the write's time, of a certificate of the writer that counts
         // for it (`write_cert`).
-        let mut doubtful = false;
-        let Some(mut cert) = self.write_cert(&certs, time, put, own) else {
+        let Some(mut cert) = certs.write_cert(&self.state.own_doc, &writer, time, put, own) else {
             return Ok(Err(Refused::Ignored));
         };
         let mut standing = self.state.own_doc.standing(&writer, &cert.hash());
@@ -4600,7 +4604,7 @@ impl App {
             if matches!(
                 refreshed,
                 Ok(IdentityRefresh::Newer { .. } | IdentityRefresh::ClockMovedBack { newer: true })
-            ) && let Some(again) = self.write_cert(&certs, time, put, own)
+            ) && let Some(again) = certs.write_cert(&self.state.own_doc, &writer, time, put, own)
             {
                 cert = again;
                 standing = self.state.own_doc.standing(&writer, &cert.hash());
@@ -4617,7 +4621,8 @@ impl App {
         // failure of steps 4 and 5 is the service's word, and the write is ignored, naming no
         // app. A failed directory read marks nothing. A later write can trigger another
         // lookup once `SENDER_REREAD_MS` has passed.
-        let mut unheld = !uniform_own && !counts && self.unheld_in_force(&writer, &certs, time);
+        let mut unheld =
+            !uniform_own && !counts && certs.unheld_in_force(&self.state.own_doc, &writer, time);
         let now = self.now();
         let paced = self
             .directory_failed_ms
@@ -4635,14 +4640,14 @@ impl App {
             }
             if answered
                 && let Some(again) = self.writer_certs(evidence, &writer, tx).await?
-                && let Some(found) = self.write_cert(&again, time, put, own)
+                && let Some(found) = again.write_cert(&self.state.own_doc, &writer, time, put, own)
             {
                 certs = again;
                 cert = found;
                 standing = self.state.own_doc.standing(&writer, &cert.hash());
                 counts = in_force(&self.state.own_doc, &cert, time)
                     && holds_write_role(&cert, put, time);
-                unheld = !counts && self.unheld_in_force(&writer, &certs, time);
+                unheld = !counts && certs.unheld_in_force(&self.state.own_doc, &writer, time);
             }
         }
         if unheld && evidence.cert.is_none() && time.is_some() {
@@ -4687,29 +4692,12 @@ impl App {
         // `identity.json` out of this alarm.
         let listed = self.state.own_doc.listed_cert(&writer);
         let listed = listed.and_then(|listed| certs.known.iter().find(|k| k.hash() == listed));
-        let excused_by_standing = |c: &AppCert| {
-            if !holds_write_role(c, put, time) || time.is_some_and(|t| c.expired_at(t)) {
-                return false;
-            }
-            match self.state.own_doc.standing(&writer, &c.hash()) {
-                Standing::Removed {
-                    distrust_from,
-                    until,
-                } => time.is_some_and(|t| t > distrust_from && until.is_none_or(|end| t < end)),
-                Standing::None => listed.is_none_or(|listed| c.issued_at() > listed.issued_at()),
-                Standing::Listed | Standing::RenewedOpen | Standing::RenewedClosed { .. } => false,
-            }
-        };
         if (delete_forbidden || (is_delete && has_history))
             && !unheld
             && proven.is_some()
             && !uniform_own
             && !counts
-            && !certs
-                .view
-                .iter()
-                .chain(&certs.known)
-                .any(excused_by_standing)
+            && !certs.excuses_delete(&self.state.own_doc, &writer, put, time, listed)
         {
             return Ok(Err(Refused::Misbehaviour(
                 "Dispatch spec 10.3: proved delete without the required scopes".into(),
@@ -4723,66 +4711,31 @@ impl App {
             && holds_write_role(&cert, put, time)
             && !time.is_some_and(|t| cert.expired_at(t));
         let has_copy = held.as_ref().is_some_and(HeldRecord::holds_copy);
-        let keeps = granted && has_copy && read.is_some();
-        let takes = granted && !has_copy && read == Some(DeleteState::Taken);
+        let history_delete = match read {
+            Some(_) if granted && has_copy => HistoryDelete::KeepCopy {
+                newer_than_listed: listed
+                    .is_some_and(|listed| cert.issued_at() > listed.issued_at()),
+            },
+            Some(DeleteState::Taken) if granted => HistoryDelete::Take,
+            _ => HistoryDelete::None,
+        };
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
             if unheld {
                 return unnamed(&cert);
             }
             invalid(reason, &cert)
         };
-        match standing {
-            Standing::Listed | Standing::RenewedOpen => {}
-            // An undated own write keeps its earlier local standing check. Removal
-            // still has its own cutoff and doubtful disposition (Dispatch spec 10.3).
-            Standing::RenewedClosed { .. } | Standing::None
-                if own && (uniform_own || time.is_none()) => {}
-            Standing::RenewedClosed { .. } => match time {
-                Some(t) if !standing.counts_for_write_at(t) => {
-                    return invalid(
-                        "Dispatch wire 6.2 step 4: an earlier certificate's write dated after its \
-                         renewal closed",
-                    );
-                }
-                Some(_) => {}
-                // Nothing dates it: the service keeps the proof of every current write (Dispatch
-                // wire 7.4.9), so a missing one is the service's word. The write isn't taken
-                // and names no app; its version is followed.
-                None if takes => doubtful = true,
-                None => return unnamed(&cert),
-            },
-            Standing::Removed {
-                distrust_from,
-                until,
-            } => match time {
-                Some(t)
-                    if (keeps || takes) && t > distrust_from && until.is_none_or(|end| t < end) =>
-                {
-                    if keeps {
-                        return unnamed(&cert);
-                    }
-                    doubtful = true;
-                }
-                Some(t) if !standing.counts_for_write_at(t) => {
-                    return invalid(if t > distrust_from {
-                        "Dispatch wire 6.2 step 4: a removed app's write after distrust_from"
-                    } else {
-                        "Dispatch wire 6.2 step 4: a removed app's write at or after its renewal cutoff"
-                    });
-                }
-                Some(_) => {}
-                None => doubtful = true,
-            },
-            // By a certificate newer than the one the held `identity.json` lists.
-            Standing::None
-                if keeps && listed.is_some_and(|listed| cert.issued_at() > listed.issued_at()) =>
-            {
-                return unnamed(&cert);
-            }
-            Standing::None => {
-                return invalid("Dispatch wire 6.2 step 4: the writer has no standing");
-            }
-        }
+        let doubtful = match judge_standing(
+            standing,
+            time,
+            own && (uniform_own || time.is_none()),
+            history_delete,
+        ) {
+            StandingDecision::Accept => false,
+            StandingDecision::Doubtful => true,
+            StandingDecision::Unnamed => return unnamed(&cert),
+            StandingDecision::Invalid(reason) => return invalid(reason),
+        };
         if !uniform_own && time.is_some_and(|t| cert.expired_at(t)) {
             return invalid("Dispatch wire 6.2 step 4: the certificate had expired at the write");
         }
@@ -4962,87 +4915,6 @@ impl App {
         let answered = read.is_ok();
         self.directory_failed_ms = (!answered).then(|| self.now());
         Ok(answered)
-    }
-
-    /// The certificate a write is judged with (Dispatch wire 6.2 "Accepting a write" steps 1,
-    /// 4 and 5, 7.4.9). A write names no certificate: every certificate of its writer has
-    /// the signing key that verifies it. So it is judged with one of the writer's
-    /// certificates that counts for it, in force at its time and holding the scopes it needs:
-    /// the record view's `cert`, the one the service checked the write against, when it
-    /// counts, so a renewal later doesn't change what an earlier write is judged with;
-    /// else a known certificate, of those the one in the best standing now, which still
-    /// authorizes the write when nothing dates it, as after an upload. When none counts,
-    /// the view's `cert`, or a known certificate in force, or the one in the best standing now,
-    /// whose failure the checks give: the newest of those that hold the scopes, if any does.
-    fn write_cert(
-        &self,
-        certs: &WriterCerts,
-        time: Option<u64>,
-        put: &RecordPut,
-        own: bool,
-    ) -> Option<AppCert> {
-        let doc = &self.state.own_doc;
-        // An own write under a uniform policy already passed its local scope check.
-        // Its certificate still has to meet the removal cutoffs (Dispatch wire 6.2 step 4).
-        let own_removed =
-            own && !put.policy.has_operation_scopes() && doc.lists_removed(&self.app_id());
-        let counts = |cert: &AppCert| {
-            if own_removed {
-                return counts_at(doc.standing(&cert.app_id(), &cert.hash()), time);
-            }
-            (own && time.is_none() && put.policy.has_operation_scopes())
-                || in_force(doc, cert, time)
-        };
-        let grants = |cert: &AppCert| own_removed || holds_write_role(cert, put, time);
-        if let Some(cert) = certs
-            .view
-            .as_ref()
-            .filter(|cert| counts(cert) && grants(cert))
-        {
-            return Some(cert.clone());
-        }
-        let rank = |cert: &&AppCert| match doc.standing(&cert.app_id(), &cert.hash()) {
-            Standing::Listed => 0,
-            Standing::RenewedOpen => 1,
-            Standing::RenewedClosed { .. } => 2,
-            Standing::Removed { .. } => 3,
-            Standing::None => 4,
-        };
-        let mut counting: Vec<&AppCert> = certs.known.iter().filter(|cert| counts(cert)).collect();
-        counting.sort_by_key(|cert| (rank(cert), cert.issued_at()));
-        if let Some(cert) = counting.iter().find(|cert| grants(cert)) {
-            return Some((*cert).clone());
-        }
-        if let Some(cert) = &certs.view {
-            return Some(cert.clone());
-        }
-        counting.first().map(|cert| (*cert).clone()).or_else(|| {
-            let order = |c: &&AppCert| (rank(c), !grants(c), Reverse(c.issued_at()));
-            certs.known.iter().min_by_key(order).cloned()
-        })
-    }
-
-    /// Whether the newest own `identity.json` names a certificate of `writer` in force at
-    /// `time` that the app doesn't hold (Dispatch wire 6.2 "Accepting a write" step 1); when
-    /// nothing dates the write, one that counts without a date.
-    fn unheld_in_force(&self, writer: &[u8; 16], certs: &WriterCerts, time: Option<u64>) -> bool {
-        let doc = &self.state.own_doc;
-        let held: Vec<[u8; 32]> = certs
-            .known
-            .iter()
-            .chain(certs.view.as_ref())
-            .map(AppCert::hash)
-            .collect();
-        doc.listed_cert(writer)
-            .into_iter()
-            .chain(
-                doc.body()
-                    .renewed
-                    .iter()
-                    .filter(|entry| &entry.app_id == writer)
-                    .map(|entry| entry.cert),
-            )
-            .any(|hash| counts_at(doc.standing(writer, &hash), time) && !held.contains(&hash))
     }
 
     /// The certificates of `app_id` that `tx` keeps, not committed yet: those of the writes

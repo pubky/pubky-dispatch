@@ -787,7 +787,7 @@ impl App {
         };
         let indexes = &mut self.state.withheld_indexes.indexes;
         indexes.insert(place.key, withheld);
-        self.wanted_histories.answered(place);
+        self.histories.wanted.answered(place);
     }
 
     /// The runs that have nothing to do at `place`, where asking for what it wants would bring the
@@ -826,11 +826,11 @@ impl App {
     /// Note that the app has what says where the records of `place` are.
     pub(super) fn note_given(&mut self, place: &Place) {
         self.state.withheld_indexes.indexes.remove(&place.key);
-        self.wanted_histories.remove(place);
+        self.histories.wanted.remove(place);
     }
 
     /// The app's committed state, to read a history from, with what it read ahead of the feed.
-    pub(super) fn history_view(&self) -> ReceiveContext<'_> {
+    pub(in crate::app) fn history_view(&self) -> ReceiveContext<'_> {
         ReceiveContext::new(
             &self.state,
             &self.protocols,
@@ -842,7 +842,7 @@ impl App {
             &[],
             &[],
         )
-        .with_absences(&self.absences)
+        .with_absences(&self.histories.absences)
     }
 
     /// The newest root whose every page the device has, with its name.

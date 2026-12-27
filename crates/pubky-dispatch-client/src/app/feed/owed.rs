@@ -688,7 +688,7 @@ impl App {
                 // One valid response and its progress fit independently of every other
                 // protocol's response; commit them together before taking the next.
                 self.told_through(&name, generation, seq);
-                self.put_told(&mut tx)?;
+                self.told.stage(&mut tx)?;
                 self.commit(tx).await?;
                 tx = self.tx()?;
             }

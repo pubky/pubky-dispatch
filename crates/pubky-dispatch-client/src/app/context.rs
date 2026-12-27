@@ -750,8 +750,7 @@ impl<'a> ReceiveContext<'a> {
     pub(super) fn told_of(&self, collection: &str) -> Result<FeedPosition, AppError> {
         let owner = self.protocols.of_collection(collection);
         let (generation, seq) = if let Some(told) = self.told {
-            let told = owner.and_then(|owner| told.get(&owner.name).copied());
-            told.unwrap_or((self.state.cursor.generation, self.state.cursor.seq))
+            told.at(owner.map(|owner| owner.name.as_str()), &self.state.cursor)
         } else {
             let told = match owner {
                 Some(owner) => self.committed::<Told>(&told_key(&owner.name))?,
