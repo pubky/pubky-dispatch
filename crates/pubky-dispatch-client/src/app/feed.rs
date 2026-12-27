@@ -512,6 +512,17 @@ impl App {
         wait: Option<u32>,
         calls: Option<&WaitingCalls>,
     ) -> Result<ReceiveReport, AppError> {
+        let mut report = self.read_into_queue(wait, calls).await?;
+        report.events = self.take_events();
+        Ok(report)
+    }
+
+    /// Leave events queued until the host can receive the whole report.
+    pub(super) async fn read_into_queue(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
             // Both attempts share the limit. Dropping the read ends it too.
             struct Reading<'a>(&'a mut App);
@@ -571,7 +582,6 @@ impl App {
             self.read_done_ms = Some(self.now());
             self.forget_told_absences();
             report.senders_awaited = self.senders_awaited();
-            report.events = self.take_events();
             Ok(report)
         })
         .await
