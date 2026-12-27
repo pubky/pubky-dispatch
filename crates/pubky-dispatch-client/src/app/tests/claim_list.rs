@@ -46,7 +46,7 @@ fn leave(w: &World, at: &ScriptedDispatch, phone: &AppKeys, key: u8, wrote: Wrot
 }
 
 /// A wallet with every permission, on `store`, and the keys of the phone.
-async fn wallet_and_phone(store: Arc<dyn StateStore>) -> (World, Router, App, AppKeys) {
+pub(super) async fn wallet_and_phone(store: Arc<dyn StateStore>) -> (World, Router, App, AppKeys) {
     let w = World::new();
     let router = Router::of(&w);
     let app = join_on(&w, &router, store, w.protocol.clone(), &Permission::ALL).await;
@@ -785,7 +785,12 @@ async fn test_claim_list_page_without_next_is_refused() {
 
 /// The phone leaves the claims of `keys` failed, and the app follows its feed, which shows it
 /// every entry.
-async fn follow_failed(w: &World, app: &mut App, phone: &AppKeys, keys: std::ops::Range<u8>) {
+pub(super) async fn follow_failed(
+    w: &World,
+    app: &mut App,
+    phone: &AppKeys,
+    keys: std::ops::Range<u8>,
+) {
     for key in keys {
         leave(w, &w.dispatch, phone, key, Wrote::Failed, DEADLINE);
     }

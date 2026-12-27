@@ -413,12 +413,11 @@ pub(super) async fn restore(
 }
 
 fn waits(error: &AppError) -> bool {
-    matches!(
-        error,
-        AppError::Transport(_) | AppError::Refused(Refusal::NotNow(_))
-    ) || error
-        .code()
-        .is_some_and(|code| code == ErrorCode::TooLarge || code.retry() != Retry::No)
+    error.failed_on_the_way()
+        || matches!(error, AppError::Refused(Refusal::NotNow(_)))
+        || error
+            .code()
+            .is_some_and(|code| code == ErrorCode::TooLarge || code.retry() != Retry::No)
         // An unknown code whose status asks to try again later (Dispatch wire 7.6).
         || matches!(
             error.unkept(),
