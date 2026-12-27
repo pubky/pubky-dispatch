@@ -272,6 +272,20 @@ pub const MAX_DOMAIN_LABEL_LEN: usize = 63;
 /// bytes, longer than any IP literal, and a port of five digits (Dispatch wire 7.1).
 pub const MAX_ORIGIN_LEN: usize = "https://".len() + MAX_DOMAIN_LEN + ":65535".len();
 
+/// Label syntax shared by signed origins and connection destinations
+/// (Dispatch wire 3.3, 7.1). A numeric last label is allowed here.
+pub(crate) fn valid_host_labels(host: &str) -> bool {
+    host.len() <= MAX_DOMAIN_LEN
+        && host.split('.').all(|label| {
+            (1..=MAX_DOMAIN_LABEL_LEN).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// Whether `host` is a domain name in the one spelling every URL parser reads alike: labels
 /// of ASCII letters, digits and hyphens, 1 to 63 bytes each, not starting or ending with a
 /// hyphen, at most 253 bytes in all, no empty label (so no trailing dot), and a last label
@@ -283,16 +297,7 @@ pub const MAX_ORIGIN_LEN: usize = "https://".len() + MAX_DOMAIN_LEN + ":65535".l
 /// other characters and non-ASCII names, which a URL parser maps to other hosts, are
 /// refused for the same reason.
 fn is_domain_name(host: &str) -> bool {
-    let label_ok = |label: &str| {
-        (1..=MAX_DOMAIN_LABEL_LEN).contains(&label.len())
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-    };
-    host.len() <= MAX_DOMAIN_LEN
-        && host.split('.').all(label_ok)
+    valid_host_labels(host)
         && host
             .rsplit('.')
             .next()
