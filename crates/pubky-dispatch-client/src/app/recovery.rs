@@ -247,9 +247,25 @@ pub(crate) struct LossRecord {
     pub(crate) answered: usize,
 }
 
+/// When a loss's list step may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ListUpload {
+    /// As the loss gets to it: at the host's own call, and after a read's feed.
+    Now,
+    /// Left to the read, which runs it after its feed ([`App::list_step_after_read`]), so
+    /// that a removal the feed shows is left out (Dispatch spec 12.6 step 3), or to the
+    /// host's call.
+    AfterFeed,
+}
+
 impl LossRecord {
     pub(crate) fn done(&self) -> bool {
         self.step == RecoveryStep::Done
+    }
+
+    /// Whether the loss is unfinished and may take its next step now.
+    pub(crate) fn runs_now(&self, lists: ListUpload) -> bool {
+        !self.done() && !(lists == ListUpload::AfterFeed && self.step == RecoveryStep::Lists)
     }
 
     /// Add one protocol's counterparties to those the loss adds back: all of them sorted and
@@ -723,17 +739,21 @@ impl App {
     }
 
     /// Run the steps of a loss from where they stand, each committed as done. Returns
-    /// `false` when a newer own `identity.json` names a later generation than the app
-    /// follows: the loss is left where it stands, a stuck step included, and the newer
-    /// document is followed instead (Dispatch spec 12.5 "Abort", 12.6). A loss superseded by
-    /// another loss is replaced by it; one superseded by a move or a key change goes on at
-    /// the generation followed once the app switched there.
-    pub(crate) async fn run_loss(&mut self, mut loss: LossRecord) -> Result<bool, AppError> {
+    /// `false` when the loss isn't done: at the list step, where `lists` leaves it to the read,
+    /// or when a newer own `identity.json` names a later generation than the app follows. The
+    /// loss is then left where it stands, a stuck step included, and the newer document is
+    /// followed instead (Dispatch spec 12.5 "Abort", 12.6). A loss superseded by another loss
+    /// is replaced by it; one superseded by a move or a key change goes on at the generation
+    /// followed once the app switched there.
+    pub(crate) async fn run_loss(
+        &mut self,
+        mut loss: LossRecord,
+        lists: ListUpload,
+    ) -> Result<bool, AppError> {
         // The evidence is read once for all its pages.
         let mut evidence = None;
         while !loss.done() {
-            // A read runs the list step after its feed (`App::list_step_after_read`).
-            if self.defer_list_step && loss.step == RecoveryStep::Lists {
+            if !loss.runs_now(lists) {
                 return Ok(false);
             }
             if self.provider_superseded() {
@@ -1584,7 +1604,7 @@ impl App {
         {
             return Ok(false);
         }
-        let error = match self.run_loss(loss).await {
+        let error = match self.run_loss(loss, ListUpload::Now).await {
             Ok(ended) => return Ok(ended),
             Err(error) => error,
         };

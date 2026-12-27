@@ -46,6 +46,7 @@ use super::error::AppError;
 use super::events::{AppEvent, Duty};
 use super::feed::ReceiveReport;
 use super::kept::{Ended, KeptBatchDrop};
+use super::recovery::ListUpload;
 use super::state::{Tx, key};
 use super::{App, OpBatch, push};
 use crate::client::answers::{FeedQuery, OwnEntry, RecoveryUpload};
@@ -447,28 +448,26 @@ impl App {
     /// no later generation; [`super::Refusal::Left`]; an alarm a step raised; a
     /// failed call or commit, after which the next call resumes at the step it stopped in.
     pub async fn follow_provider(&mut self) -> Result<ProviderStatus, AppError> {
-        // A read stopped part-way may have left the list step deferred: the host's call
-        // runs it, whatever a waiting upload's mark says.
-        self.defer_list_step = false;
-        self.follow_provider_now().await
+        // The host's call runs a loss's list step, whatever a waiting upload's mark says.
+        self.follow_provider_with(ListUpload::Now).await
     }
 
     /// [`App::follow_provider`] for a call of the app's own, such as a check for a move: a
     /// provider loss's list step is left to a read or the host's call, so a waiting upload is
     /// neither sent before the feed is read nor sent again past its wait.
     async fn follow_provider_but_lists(&mut self) -> Result<ProviderStatus, AppError> {
-        self.defer_list_step = true;
-        let followed = self.follow_provider_now().await;
-        self.defer_list_step = false;
-        followed
+        self.follow_provider_with(ListUpload::AfterFeed).await
     }
 
-    async fn follow_provider_now(&mut self) -> Result<ProviderStatus, AppError> {
+    async fn follow_provider_with(
+        &mut self,
+        lists: ListUpload,
+    ) -> Result<ProviderStatus, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_to_follow()?;
             let guard = self.guard_step();
-            let result = self.provider_step().await;
+            let result = self.provider_step(lists).await;
             if let Err(error) = &result
                 && let Some(status) = self.recovery_refusal_status(error)
             {
@@ -606,7 +605,8 @@ impl App {
     // ---------------------------------------------------------------------------------
     // Hooks of the read
 
-    /// Run before a read: `Some` stops the read with that report.
+    /// Run before a read: `Some` stops the read with that report. A provider loss's list step
+    /// waits for the read's feed.
     pub(crate) fn follow_provider_change(
         &mut self,
     ) -> crate::transport::BoxFuture<'_, Result<Option<ReceiveReport>, AppError>> {
@@ -615,7 +615,7 @@ impl App {
     }
 
     async fn follow_provider_change_body(&mut self) -> Result<Option<ReceiveReport>, AppError> {
-        match self.provider_step().await? {
+        match self.provider_step(ListUpload::AfterFeed).await? {
             ProviderStatus::RecoveryRequired { .. }
             | ProviderStatus::AwaitingMove { .. }
             | ProviderStatus::Gone => Ok(Some(ReceiveReport {
@@ -892,7 +892,7 @@ impl App {
     /// One pass of following the own identity's service. A move or a loss that a newer own
     /// `identity.json` supersedes is given up, and the newer document followed instead
     /// (Dispatch spec 12.5 "Abort", 12.6), at most [`FOLLOW_PASSES`] times in a row.
-    async fn provider_step(&mut self) -> Result<ProviderStatus, AppError> {
+    async fn provider_step(&mut self, lists: ListUpload) -> Result<ProviderStatus, AppError> {
         let reader = self.reader();
         if let Some(gone) = reader.get::<GoneRecord>(keys::GONE).await?
             && !(gone.reason == GoneReason::Erased && self.revive_erased().await?)
@@ -953,14 +953,15 @@ impl App {
             if !switched
                 && let Some(loss) = self.loss_record().await?
                 && !loss.done()
-                && self.run_loss(loss).await?
+                && self.run_loss(loss, lists).await?
             {
                 followed = Some(self.state.meta.generation);
             }
             if let Some(mv) = reader.get::<MoveRecord>(keys::MOVE).await?
                 && let Some(status) = self.run_move(mv).await?
             {
-                if matches!(status, ProviderStatus::Followed { .. }) && self.loss_runs_now().await?
+                if matches!(status, ProviderStatus::Followed { .. })
+                    && self.loss_runs_now(lists).await?
                 {
                     followed = Some(self.state.meta.generation);
                     continue;
@@ -975,7 +976,7 @@ impl App {
                 passes_ran_out = false;
                 break;
             }
-            let status = self.follow_generation().await?;
+            let status = self.follow_generation(lists).await?;
             if Self::own_unlisted_in(&self.state.own_doc, &me) {
                 self.mark_gone(GoneReason::NotCurrent).await?;
                 return Ok(ProviderStatus::Gone);
@@ -984,7 +985,8 @@ impl App {
                 // A loss that a key change in place interrupted goes on at the generation
                 // followed before anything reads its feed: its registration and upload come
                 // first (Dispatch spec 12.5; wire 7.4.14). The next pass runs it.
-                if matches!(status, ProviderStatus::Followed { .. }) && self.loss_runs_now().await?
+                if matches!(status, ProviderStatus::Followed { .. })
+                    && self.loss_runs_now(lists).await?
                 {
                     followed = Some(self.state.meta.generation);
                     continue;
@@ -996,9 +998,9 @@ impl App {
         // The passes ran out right after a follow: the loss still runs before the step ends.
         if passes_ran_out
             && !self.provider_superseded()
-            && self.loss_runs_now().await?
+            && self.loss_runs_now(lists).await?
             && let Some(loss) = self.loss_record().await?
-            && self.run_loss(loss).await?
+            && self.run_loss(loss, lists).await?
         {
             followed = Some(self.state.meta.generation);
         }
@@ -1008,13 +1010,10 @@ impl App {
         })
     }
 
-    /// Whether a provider loss is unfinished and can take its next step now: not when the
-    /// step left is the list step a read defers to after its feed.
-    async fn loss_runs_now(&self) -> Result<bool, AppError> {
-        Ok(self.loss_record().await?.is_some_and(|loss| {
-            !loss.done()
-                && !(self.defer_list_step && loss.step == super::recovery::RecoveryStep::Lists)
-        }))
+    /// Whether a provider loss can take its next step now ([`LossRecord::runs_now`]).
+    async fn loss_runs_now(&self, lists: ListUpload) -> Result<bool, AppError> {
+        let loss = self.loss_record().await?;
+        Ok(loss.is_some_and(|loss| loss.runs_now(lists)))
     }
 
     /// Whether the newest own `identity.json` names a later generation than the app follows.
@@ -1063,7 +1062,7 @@ impl App {
 
     /// The newest own `identity.json` names a later generation and no move is in progress:
     /// a provider loss, or a move or key change the app follows from the switch on.
-    async fn follow_generation(&mut self) -> Result<ProviderStatus, AppError> {
+    async fn follow_generation(&mut self, lists: ListUpload) -> Result<ProviderStatus, AppError> {
         let doc = self.state.own_doc.clone();
         let generation = self.state.meta.generation;
         if doc
@@ -1074,7 +1073,7 @@ impl App {
             // Dispatch spec 8.1, 12.6: the document records a loss of the generation followed.
             self.start_loss(&doc).await?;
             if let Some(loss) = self.loss_record().await? {
-                self.run_loss(loss).await?;
+                self.run_loss(loss, lists).await?;
             }
             return Ok(ProviderStatus::Followed {
                 generation: self.state.meta.generation,

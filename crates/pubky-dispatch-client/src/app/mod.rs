@@ -1065,9 +1065,6 @@ pub struct App {
     /// none is kept. A commit that only advances the cursor scans the kept positions once the
     /// cursor reaches it (Dispatch spec 7, 8.3).
     retained_floor: Option<Option<FeedPosition>>,
-    /// Set while a read follows a provider change: a loss's list step then waits until the
-    /// read's feed is read (`App::list_step_after_read`).
-    defer_list_step: bool,
     /// Set by a read that stops short of its feed for what the next read ends, not a
     /// protocol: a deny gap's list read or a deny change's check that failed for now, a gap
     /// in the feed's history, a deny change that can't be checked or an upload that added to
@@ -1273,7 +1270,6 @@ impl App {
             listing_record_unread: false,
             reopen_failures: 0,
             retained_floor: None,
-            defer_list_step: false,
             read_short: false,
         }
     }
