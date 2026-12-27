@@ -941,20 +941,8 @@ pub struct App {
     /// only.
     directory_failed_ms: Option<u64>,
     events: Vec<AppEvent>,
-    /// How far each protocol has been told, (generation, `seq`), as `told/<name>` keeps it
-    /// and as the read under way moved it (`order` module): a protocol is told nothing past
-    /// the item right after its position ([`App::may_tell`]).
-    told: order::Positions,
-    /// Where the walk of the read under way stands, inside a page ([`App::may_tell`]). In
-    /// memory only.
-    walk: Option<order::Walk>,
-    /// The collection prerequisites (`list_due`), as the read's last listing step left
-    /// them: each protocol waits at its listing's position, including sequence zero
-    /// ([`App::may_tell`]). In memory only.
-    listing_due: records::ListDue,
-    /// Calls still owed to each protocol, derived from the retained queue and updated as
-    /// the read keeps a call. They remain prerequisites even at zero (`order` module).
-    pending_calls: Vec<order::Kept>,
+    /// Progress and outstanding prerequisites for ordered handovers (Dispatch spec 8.3).
+    order: order::ProtocolOrder,
     /// How many reads in a row stopped at an owed call or deny list gap the protocol didn't
     /// take ([`AppEvent::OwedCallHeld`]). In memory only.
     owed_held_reads: u32,
@@ -1173,10 +1161,7 @@ impl App {
             directory_asked: Vec::new(),
             directory_failed_ms: None,
             events: Vec::new(),
-            told: order::Positions::default(),
-            walk: None,
-            listing_due: records::ListDue::default(),
-            pending_calls: Vec::new(),
+            order: order::ProtocolOrder::default(),
             owed_held_reads: 0,
             duties: duty_delivery::DutyDelivery::default(),
             time_fresh_at: None,
@@ -3557,7 +3542,7 @@ impl App {
     /// [`App::ready_local`] where the state in memory, or a protocol's position in it, isn't
     /// what the store holds: a reload can fail after the state, before the positions.
     async fn reload_if_needed(&mut self) -> Result<(), AppError> {
-        if self.needs_reload() || self.told.needs_load() {
+        if self.needs_reload() || self.order.positions.needs_load() {
             Box::pin(self.ready_local()).await?;
         }
         Ok(())
@@ -3568,7 +3553,7 @@ impl App {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
         if self.needs_reload() {
-            self.told.invalidate();
+            self.order.positions.invalidate();
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
@@ -3592,7 +3577,7 @@ impl App {
         self.keep_read_decisions().await?;
         self.client
             .hold_own_writes(self.recovery_required().map(|n| n.generation));
-        if self.told.needs_load() {
+        if self.order.positions.needs_load() {
             self.load_told().await?;
         }
         Ok(())

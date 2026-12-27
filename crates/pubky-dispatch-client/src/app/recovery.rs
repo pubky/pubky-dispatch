@@ -965,7 +965,7 @@ impl App {
         }
         self.commit(tx).await?;
         if let Some(due) = listing {
-            self.listing_due = due;
+            self.order.listings = due;
         }
         Ok(())
     }

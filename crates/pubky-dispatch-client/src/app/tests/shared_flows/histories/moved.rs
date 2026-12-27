@@ -443,7 +443,10 @@ async fn test_history_goes_by_the_position_on_the_device() {
             tablet = restarted(&s, tablet).await;
         } else {
             tablet.state.cursor.seq = seq;
-            tablet.told.set("sample".into(), (generation, seq));
+            tablet
+                .order
+                .positions
+                .set("sample".into(), (generation, seq));
         }
         assert_eq!(moved(&s, &tablet, "a").await, MOVED_LATER, "{restarts}");
         assert_eq!(look_up(&s, &tablet, &["a"]).await, [FOUND_LATER]);

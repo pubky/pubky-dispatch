@@ -974,7 +974,8 @@ impl App {
                 .await;
         }
         if hold.protects
-            && !self.ready_at(
+            && !self.order.ready_at(
+                &self.state,
                 &hold.observation.owner,
                 self.feed_order(hold.observation.generation, hold.observation.seq),
                 Handover::Through,

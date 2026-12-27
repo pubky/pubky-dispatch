@@ -70,6 +70,17 @@ pub(super) struct Observation {
     pub(super) time_proved: bool,
 }
 
+impl super::AppState {
+    pub(super) fn owed_deletions(&self) -> impl Iterator<Item = &Observation> {
+        let restored = self
+            .put_backs
+            .values()
+            .filter(|h| h.observing)
+            .map(|h| &h.observation);
+        self.deletions.values().chain(restored)
+    }
+}
+
 impl std::fmt::Debug for Observation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Observation")
@@ -801,18 +812,8 @@ impl App {
         consult(owner.protocol.as_ref(), &input, &cx).map_err(AppError::Protocol)
     }
 
-    pub(super) fn owed_deletions(&self) -> impl Iterator<Item = &Observation> {
-        let restored = self
-            .state
-            .put_backs
-            .values()
-            .filter(|h| h.observing)
-            .map(|h| &h.observation);
-        self.state.deletions.values().chain(restored)
-    }
-
     pub(super) fn deletion_positions(&self) -> impl Iterator<Item = Kept> + '_ {
-        self.owed_deletions().map(|d| Kept {
+        self.state.owed_deletions().map(|d| Kept {
             generation: d.generation,
             seq: d.seq,
             names: vec![d.owner.clone()],
@@ -1046,6 +1047,7 @@ impl App {
         budget: &super::CallBudget,
     ) -> Result<(), AppError> {
         let mut due: Vec<_> = self
+            .state
             .owed_deletions()
             .map(|d| (self.feed_order(d.generation, d.seq), d.id()))
             .collect();
@@ -1062,7 +1064,10 @@ impl App {
             else {
                 continue;
             };
-            if self.ready_at(&observed.owner, order, Handover::Call) {
+            if self
+                .order
+                .ready_at(&self.state, &observed.owner, order, Handover::Call)
+            {
                 let hold = hold
                     .cloned()
                     .unwrap_or_else(|| self.deletion_hold(observed.clone()));
