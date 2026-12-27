@@ -29,13 +29,14 @@ pub(super) use copies::ComparedCopies;
 pub(super) use filed::FileRow;
 pub use filed::FiledCopy;
 pub(super) use index::{KEPT_IN_PLACE, OpenIndexes, WithheldIndexes, clear_on_leave, judge};
-pub(super) use join::JoinedRoots;
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
 pub use moving::{FileFill, Finished, Movable, ToJudge};
 pub(super) use repair::unreadable_rows;
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
-pub(super) use run::{SubScopes, WantedHistories};
 pub(super) use stubs::Stubs;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Weak;
 
 use pubky_dispatch_core::history::Binding;
 use pubky_dispatch_core::ident::Policy;
@@ -47,6 +48,42 @@ use super::{
 };
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
+
+/// History work shared by runs on this app instance (Dispatch spec 10.4).
+/// These observations survive a reload after an interrupted call. A newly
+/// loaded app starts without them.
+#[derive(Default)]
+pub(super) struct Histories {
+    /// The background run, while the host still has it. Index reads may run beside it.
+    background: Weak<()>,
+    /// What reads ahead of the feed didn't find.
+    absences: Absences,
+    wanted: run::WantedHistories,
+    /// Read scopes of the collections already scanned for histories.
+    sub_scopes: BTreeMap<String, BTreeSet<String>>,
+    joined_roots: join::JoinedRoots,
+}
+
+impl Histories {
+    /// Destroying the app's keys forgets every observation. It doesn't release
+    /// the host's run: outstanding answers still belong to that run alone.
+    pub(super) fn forget_records(&mut self) {
+        *self = Self {
+            background: std::mem::take(&mut self.background),
+            ..Self::default()
+        };
+    }
+
+    /// Add writes only to collections already scanned. An extra scope from a
+    /// failed commit is harmless, but a partial set must never replace a scan.
+    pub(super) fn note_scopes(&mut self, written: Vec<(String, String)>) {
+        for (collection, scope) in written {
+            if let Some(scopes) = self.sub_scopes.get_mut(&collection) {
+                scopes.insert(scope);
+            }
+        }
+    }
+}
 
 /// One history of a protocol ([`super::Protocol::history_of`]).
 #[derive(Clone, Debug)]

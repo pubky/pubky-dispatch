@@ -52,21 +52,20 @@ impl App {
     /// Note that the Dispatch had no record at `key` at `at`. An answer from before one the app
     /// has taken says nothing new.
     pub(in crate::app) fn note_absence(&mut self, key: [u8; 32], at: FeedPosition) {
-        let kept = self.absences.records.entry(key).or_insert(at);
+        let kept = self.histories.absences.records.entry(key).or_insert(at);
         *kept = later(&self.state, at, *kept);
     }
 
     /// Note that a page of a listing of `collection` is current at `at`, as
     /// [`App::note_absence`].
     pub(in crate::app) fn note_listing(&mut self, collection: &str, at: FeedPosition) {
-        let listings = &mut self.absences.listings;
+        let listings = &mut self.histories.absences.listings;
         let kept = listings.entry(collection.to_owned()).or_insert(at);
         *kept = later(&self.state, at, *kept);
     }
 
     /// Forget what the feed has told every protocol by now.
     pub(in crate::app) fn forget_told_absences(&mut self) {
-        let mut absences = std::mem::take(&mut self.absences);
         let names = self.protocols.names();
         let told: Vec<_> = names.iter().map(|name| self.told(name)).collect();
         let ahead = |at: &FeedPosition| {
@@ -78,8 +77,8 @@ impl App {
                 )
             })
         };
+        let absences = &mut self.histories.absences;
         absences.records.retain(|_, at| ahead(at));
         absences.listings.retain(|_, at| ahead(at));
-        self.absences = absences;
     }
 }

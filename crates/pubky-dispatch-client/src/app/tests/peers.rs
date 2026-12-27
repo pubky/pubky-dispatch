@@ -1112,6 +1112,73 @@ async fn test_peers_receive_and_look_up_tries_a_failed_call_once() {
     assert_eq!(reader.senders_awaited(), 0);
 }
 
+/// Neither cancelling the sender lookup nor failing its second read delivers
+/// the first read's duties. Inspecting their IDs cannot authorize a write.
+#[tokio::test]
+async fn test_peers_unfinished_lookup_keeps_duties_until_handled() {
+    for cancel in [true, false] {
+        let s = Setup::new(false);
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()),
+            StoreFault::None,
+        ));
+        let (mut app, latent) = s.join_latent(Arc::clone(&store) as _).await;
+        let carol = Sender::new(&s.w, "carol");
+        let seq = carol.note(&s.w, app.app_id());
+        let mut tx = app.tx().unwrap();
+        app.keep_duty(
+            &mut tx,
+            crate::app::events::Duty::KeptBatchDropped { batch_id: [9; 16] },
+        )
+        .unwrap();
+        app.commit(tx).await.unwrap();
+
+        if cancel {
+            *latent.hangs.lock().unwrap() = Some(carol.pubky());
+            let mut lookup = Box::pin(app.receive_and_look_up(None));
+            poll_pending(&mut lookup);
+            assert_eq!(latent.under_way.lock().unwrap().0, 1);
+        } else {
+            store.fail_put_once(b"pending/effect");
+            assert!(app.receive_and_look_up(None).await.is_err());
+        }
+
+        let pending = app.pending_duty_events().await.unwrap();
+        let [duty] = pending.as_slice() else {
+            panic!("{pending:?}")
+        };
+        let id = duty.event.id().unwrap();
+        let owner = duty.owners.first().unwrap();
+        let writes = [crate::app::LocalWrite::Put {
+            key: b"handled".to_vec(),
+            value: vec![1],
+        }];
+        assert!(matches!(
+            app.ack_event_with(owner, id, &writes).await,
+            Err(crate::app::AppError::Refused(crate::app::Refusal::Usage(_)))
+        ));
+        assert_eq!(app.protocol_get(owner, b"handled").await.unwrap(), None);
+        app.ack_events(id).await.unwrap();
+        assert_eq!(app.pending_duty_events().await.unwrap(), pending);
+
+        let delivered = app.take_events();
+        assert!(held(&delivered).contains(&seq));
+        assert_eq!(
+            delivered
+                .iter()
+                .filter_map(AppEvent::id)
+                .collect::<Vec<_>>(),
+            [id]
+        );
+        app.ack_event_with(owner, id, &writes).await.unwrap();
+        assert_eq!(
+            app.protocol_get(owner, b"handled").await.unwrap(),
+            Some(vec![1])
+        );
+        assert!(app.pending_duty_events().await.unwrap().is_empty());
+    }
+}
+
 /// The second read of such a call fails: what the first told, the held messages among it, stays
 /// queued. One that goes well tells a message still held once.
 #[tokio::test]

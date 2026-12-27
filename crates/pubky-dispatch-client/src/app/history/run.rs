@@ -17,13 +17,14 @@ use pubky_dispatch_core::shared::ApplicationRef;
 
 use super::super::records::{Collection, Fetched, PolicyFamily, WriteRead};
 use super::super::send::is_local;
+use super::super::state::Meta;
 use super::super::{App, AppError, FeedPosition, SharedRecord};
 use super::files::{Closed, FileRead, Opened, READS_AT_ONCE, Unusable, current, read_all};
 use super::index::{Judge, Rests, Standing, Wants, standing};
 use super::join::{NewIndex, list, remove, write};
 use super::lost::Lost;
 use super::moving::{Finished, Moving};
-use super::{HistoryHomeserver, Place, Wanted};
+use super::{Histories, HistoryHomeserver, Place, Wanted};
 use crate::error::TransportError;
 
 /// One run of the background work, for one time the host is idle ([`App::next_history_task`]).
@@ -32,7 +33,7 @@ use crate::error::TransportError;
 /// the same app finds nothing to do. Only a run of [`HistoryRun::index_of`] goes beside one.
 #[derive(Default)]
 pub struct HistoryRun {
-    /// Held by the run while it exists ([`App::begins`]).
+    /// Held only by the run. Tasks and the app keep weak references.
     alive: Arc<()>,
     /// The identity and app it began for.
     app: Option<([u8; 32], [u8; 16])>,
@@ -40,10 +41,7 @@ pub struct HistoryRun {
     index_of: Option<Vec<Wanted>>,
     /// The records it moves ([`HistoryRun::moving`]).
     finished: Option<Vec<Finished>>,
-    /// Whether a task is out whose answer isn't in.
-    out: bool,
-    /// Whether the run is over: the Homeserver or the Dispatch failed, or nothing is left.
-    ended: bool,
+    state: RunState,
     /// The provider's generation when the run began.
     generation: u64,
     /// The histories still to go through, found when the run began.
@@ -52,6 +50,14 @@ pub struct HistoryRun {
     at: At,
     /// What the first history that failed failed with, which the run ends with.
     failed: Option<AppError>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum RunState {
+    #[default]
+    Ready,
+    AwaitingAnswer,
+    Ended,
 }
 
 /// What a run knows of the history it is at.
@@ -189,6 +195,13 @@ impl HistoryRun {
         }
     }
 
+    /// A root from before a provider loss cannot stand for those the old
+    /// service alone knew of (Dispatch spec 10.4). An interrupted discovery
+    /// that never filled `places` starts again in the current generation.
+    fn outlived_provider(&self, meta: &Meta) -> bool {
+        self.places.is_some() && self.generation != meta.generation
+    }
+
     /// Leave the history the run is at, for the next one.
     fn leave(&mut self) {
         self.at = At::default();
@@ -203,7 +216,7 @@ impl HistoryRun {
 /// background work is still to ask the Homeserver for it, whatever that answered before. In memory
 /// only.
 #[derive(Clone, Debug, Default)]
-pub(in crate::app) struct WantedHistories(BTreeMap<[u8; 32], (Place, bool)>);
+pub(super) struct WantedHistories(BTreeMap<[u8; 32], (Place, bool)>);
 
 impl WantedHistories {
     fn want(&mut self, place: &Place) {
@@ -223,23 +236,6 @@ impl WantedHistories {
 
     pub(super) fn remove(&mut self, place: &Place) {
         self.0.remove(&place.key);
-    }
-}
-
-/// The read scopes of the records the app holds, by collection, for each collection whose records
-/// were gone through. A write adds its own ([`App::commit`]), so no run goes through them again. One
-/// that no record has any more may stay: its history has nothing to do. In memory only.
-#[derive(Clone, Debug, Default)]
-pub(in crate::app) struct SubScopes(BTreeMap<String, BTreeSet<String>>);
-
-impl SubScopes {
-    /// Take the collection and read scope of each record of a commit.
-    pub(in crate::app) fn note(&mut self, written: Vec<(String, String)>) {
-        for (collection, scope) in written {
-            if let Some(scopes) = self.0.get_mut(&collection) {
-                scopes.insert(scope);
-            }
-        }
     }
 }
 
@@ -417,6 +413,51 @@ impl Step {
     }
 }
 
+impl Histories {
+    /// An index lookup can run beside the background work. A dropped run
+    /// leaves no strong reference, even if its task is still at the host.
+    fn begin(&mut self, run: &HistoryRun, meta: &Meta) -> bool {
+        if run.app != Some((meta.identity, meta.app_id)) {
+            return false;
+        }
+        if run.index_of.is_none() {
+            match self.background.upgrade() {
+                Some(current) if !Arc::ptr_eq(&current, &run.alive) => return false,
+                Some(_) => {}
+                None => self.background = Arc::downgrade(&run.alive),
+            }
+        }
+        !run.outlived_provider(meta)
+    }
+
+    /// A foreign answer must leave the task outstanding. A matching answer
+    /// from a former provider ends the run without applying it.
+    fn accept_answer(&mut self, run: &mut HistoryRun, asked: &AskedBy, meta: &Meta) -> bool {
+        if run.state != RunState::AwaitingAnswer
+            || !Weak::ptr_eq(&asked.run, &Arc::downgrade(&run.alive))
+            || run.app != Some((meta.identity, meta.app_id))
+            || (run.index_of.is_none() && !Weak::ptr_eq(&self.background, &asked.run))
+        {
+            return false;
+        }
+        if run.outlived_provider(meta) {
+            self.end(run);
+            return false;
+        }
+        // Consume the answer before awaiting any work on it. If that call is
+        // dropped, the host can ask for the next task on this same run.
+        run.state = RunState::Ready;
+        true
+    }
+
+    fn end(&mut self, run: &mut HistoryRun) {
+        run.state = RunState::Ended;
+        if Weak::ptr_eq(&self.background, &Arc::downgrade(&run.alive)) {
+            self.background = Weak::new();
+        }
+    }
+}
+
 impl App {
     /// The next thing to do at the Homeserver in this run, `None` when nothing is left. The host
     /// runs it when idle, in a loop, and other calls of the app may go in between. After each batch
@@ -446,18 +487,15 @@ impl App {
         run: &mut HistoryRun,
     ) -> Result<Option<HistoryTask>, AppError> {
         Box::pin(async move {
-            if run.out {
-                return Ok(None);
-            }
-            let next = if run.ended {
-                Ok(None)
-            } else {
-                self.next_task(run).await
+            let next = match run.state {
+                RunState::AwaitingAnswer => return Ok(None),
+                RunState::Ended => Ok(None),
+                RunState::Ready => self.next_task(run).await,
             };
             if matches!(next, Ok(Some(_))) {
-                run.out = true;
+                run.state = RunState::AwaitingAnswer;
             } else {
-                self.end(run);
+                self.histories.end(run);
             }
             match next {
                 Ok(None) => run.failed.take().map_or(Ok(None), Err),
@@ -470,8 +508,8 @@ impl App {
     async fn next_task(&mut self, run: &mut HistoryRun) -> Result<Option<HistoryTask>, AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
-        run.app.get_or_insert(self.identity_and_app());
-        if self.not_current_here().is_some() || !self.begins(run) || self.outlived_provider(run) {
+        run.app.get_or_insert((self.identity(), self.app_id()));
+        if self.not_current_here().is_some() || !self.histories.begin(run, &self.state.meta) {
             return Ok(None);
         }
         if run.places.is_none() {
@@ -536,13 +574,10 @@ impl App {
         answer: HistoryAnswer,
     ) -> Result<(), AppError> {
         Box::pin(async move {
-            let is_asked = Weak::ptr_eq(&answer.asked.run, &Arc::downgrade(&run.alive));
-            if !run.out || !is_asked || !self.is_under_way(run) {
-                return Ok(());
-            }
-            run.out = false;
-            if self.outlived_provider(run) {
-                self.end(run);
+            if !self
+                .histories
+                .accept_answer(run, &answer.asked, &self.state.meta)
+            {
                 return Ok(());
             }
             let mut taken = self.take_history_answer(run, answer).await;
@@ -550,64 +585,12 @@ impl App {
                 taken = self.set_aside(&mut run.failed, error);
                 run.leave();
             }
-            if taken.is_err() || run.ended {
-                self.end(run);
+            if taken.is_err() || run.state == RunState::Ended {
+                self.histories.end(run);
             }
             taken
         })
         .await
-    }
-
-    /// End `run`, so that the next one may begin.
-    fn end(&mut self, run: &mut HistoryRun) {
-        run.ended = true;
-        if self.is_the_one_run(run) {
-            self.history_run = Weak::new();
-        }
-    }
-
-    /// Whether the provider changed since `run` began. After a loss a root the run listed, joined
-    /// or wrote doesn't stand for those the lost service alone knew of (Dispatch spec 10.4 "After
-    /// a provider loss"), so the next run begins anew.
-    fn outlived_provider(&self, run: &HistoryRun) -> bool {
-        run.places.is_some() && run.generation != self.state.meta.generation
-    }
-
-    fn is_the_one_run(&self, run: &HistoryRun) -> bool {
-        Weak::ptr_eq(&self.history_run, &Arc::downgrade(&run.alive))
-    }
-
-    fn identity_and_app(&self) -> ([u8; 32], [u8; 16]) {
-        (self.state.meta.identity, self.app_id())
-    }
-
-    fn is_of_this_app(&self, run: &HistoryRun) -> bool {
-        run.app == Some(self.identity_and_app())
-    }
-
-    /// Whether `run` began here ([`App::begins`]) and hasn't ended.
-    fn is_under_way(&self, run: &HistoryRun) -> bool {
-        let began = run.index_of.is_some() || self.is_the_one_run(run);
-        !run.ended && began && self.is_of_this_app(run)
-    }
-
-    /// Whether `run` may go on: it is this app's one run now, since it began or no other that did
-    /// is under way, or it only reads an index. Reading one twice does no harm: what the app
-    /// keeps of it is the same.
-    fn begins(&mut self, run: &HistoryRun) -> bool {
-        if !self.is_of_this_app(run) {
-            return false;
-        }
-        if run.index_of.is_some() {
-            return true;
-        }
-        match self.history_run.upgrade() {
-            Some(current) => Arc::ptr_eq(&current, &run.alive),
-            None => {
-                self.history_run = Arc::downgrade(&run.alive);
-                true
-            }
-        }
     }
 
     /// The scopes that the certificates of the own apps name.
@@ -641,12 +624,14 @@ impl App {
             if collection.family == PolicyFamily::SubScopes
                 && (lost || histories.contains(&collection.name))
             {
-                let held = match self.sub_scopes.0.get(&collection.name) {
+                let held = match self.histories.sub_scopes.get(&collection.name) {
                     Some(held) => held.clone(),
                     None => self.read_scopes_of(&collection.name).await?,
                 };
                 scopes.extend(held.iter().cloned());
-                self.sub_scopes.0.insert(collection.name.clone(), held);
+                self.histories
+                    .sub_scopes
+                    .insert(collection.name.clone(), held);
             }
         }
         let mut members = Vec::new();
@@ -665,7 +650,7 @@ impl App {
                 Err(error) => self.set_aside(failed, error)?,
             }
         }
-        for (key, (place, _)) in &self.wanted_histories.0 {
+        for (key, (place, _)) in &self.histories.wanted.0 {
             places.entry(*key).or_insert_with(|| place.clone());
         }
         places.retain(|_, place| self.state.cert.holds_scope(place.read_scope()));
@@ -755,12 +740,12 @@ impl App {
         let (standing, known) = standing(&self.history_view(), place)?;
         match standing {
             Standing::Whole(_) => self.note_given(place),
-            Standing::None => self.wanted_histories.remove(place),
+            Standing::None => self.histories.wanted.remove(place),
             _ => {}
         }
         at.asked = standing.wants();
         if !index_only
-            && !self.wanted_histories.is_asked(place)
+            && !self.histories.wanted.is_asked(place)
             && let Some(rests) = self.withheld(place, at.asked.as_ref())
         {
             let goes_on = match rests {
@@ -788,7 +773,7 @@ impl App {
             }
             _ if index_only => {
                 if at.asked.is_some() {
-                    self.wanted_histories.want(place);
+                    self.histories.wanted.want(place);
                 }
                 return Ok(Step::Done);
             }
@@ -956,7 +941,7 @@ impl App {
         self.refuse_when_stopped()?;
         // Nothing goes to a service the identity has left.
         if self.not_current_here().is_some() {
-            run.ended = true;
+            run.state = RunState::Ended;
             return Ok(());
         }
         let HistoryAnswer {
@@ -1061,7 +1046,7 @@ impl App {
                     } = *new;
                     let pages = pages.into_iter().map(|(stored, page)| (stored.name, page));
                     self.keep_pages(&place, pages.collect()).await?;
-                    self.joined_roots.note(&place, &base, root.0.name);
+                    self.histories.joined_roots.note(&place, &base, root.0.name);
                     let asked = run.at.asked.as_ref();
                     let step = self.name_index(&place, base, root.0.name, &root.1, asked);
                     let step = step.await?;
@@ -1139,7 +1124,7 @@ impl App {
         } else if run.at.moving.is_over {
             run.leave();
         } else {
-            run.ended = true;
+            run.state = RunState::Ended;
         }
     }
 }

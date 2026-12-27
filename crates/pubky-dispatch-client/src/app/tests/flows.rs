@@ -5362,7 +5362,7 @@ async fn test_pending_duty_events_preserve_reports_and_acknowledgement_order() {
             duties
         );
         assert_eq!(app.events, queued);
-        assert_eq!(app.duty_handed, 0);
+        assert_eq!(app.duties.handed(), 0);
     }
     let ids: Vec<_> = duties.iter().filter_map(AppEvent::id).collect();
     assert_eq!(ids.len(), 2);
@@ -5475,7 +5475,7 @@ async fn test_pending_duty_events_reload_after_each_failed_commit() {
                 continue;
             }
             failures += 1;
-            let handed = app.duty_handed;
+            let handed = app.duties.handed();
             let durable = w.load(app.app_id()).await;
             let kept = durable.kept_duties().await.unwrap();
             unreported |= !refused_events(&kept, seq).is_empty()
@@ -5488,7 +5488,7 @@ async fn test_pending_duty_events_reload_after_each_failed_commit() {
                 );
                 assert!(!app.reload, "{fault:?}: automatic reload completed");
                 assert_eq!(app.cursor(), durable.cursor(), "{fault:?}");
-                assert_eq!(app.duty_handed, handed, "{fault:?}");
+                assert_eq!(app.duties.handed(), handed, "{fault:?}");
             }
             let queued = app.events.clone();
             let report = app.receive(None).await.unwrap();
@@ -5522,12 +5522,12 @@ async fn test_pending_duty_events_read_errors_leave_delivery_intact() {
     store.fail_scan(b"duty/", 0);
     assert!(crate::app::tests::pending_events(&mut app).await.is_err());
     assert_eq!(app.events, queued);
-    assert_eq!(app.duty_handed, 0);
+    assert_eq!(app.duties.handed(), 0);
     assert_eq!(
         crate::app::tests::pending_events(&mut app).await.unwrap(),
         duties
     );
-    assert_eq!(app.duty_handed, 0);
+    assert_eq!(app.duties.handed(), 0);
     assert_eq!(app.take_events(), duties);
 }
 
@@ -5544,7 +5544,7 @@ async fn test_pending_duty_events_leave_explicit_delivery_available() {
         duties
     );
     assert_eq!(app.events.last(), Some(&AppEvent::PushRemoved));
-    assert_eq!(app.duty_handed, 0);
+    assert_eq!(app.duties.handed(), 0);
     assert_eq!(app.unacknowledged_events().await.unwrap(), duties);
     assert_eq!(app.take_events(), vec![AppEvent::PushRemoved]);
     assert_eq!(
@@ -7227,6 +7227,37 @@ async fn test_deny_list_carried_change_keeps_the_copy_of_the_lists_right_for_a_d
         restored.receive(None).await.unwrap();
     }
     assert_carried_deny_change_taken(&restored, &kinds, x, seq, true).await;
+}
+
+/// The walk hands over a deny before it reaches a retained undeny on a later
+/// page. It stops there, and the reader loaded again takes that call once.
+#[tokio::test]
+async fn test_deny_list_carried_change_on_a_later_page_survives_a_reload() {
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let kinds = Arc::new(KindsProtocol::default());
+    let x = [7; 32];
+    let (mut restored, seq) =
+        restored_with_a_carried_deny_change(&w, &store, &kinds, x, false).await;
+    kinds.log.lock().unwrap().clear();
+    kinds.sample.denies.lock().unwrap().clear();
+    restored.config.page_size = 1;
+    let before = w.dispatch.lock().feed_reads;
+    let report = restored.receive(None).await.unwrap();
+    assert!(w.dispatch.lock().feed_reads >= before + 2);
+    assert!(report.stopped, "{report:?}");
+    assert_eq!(report.cursor.seq, seq);
+    assert_eq!(restored.owed_protocol_calls().await.unwrap(), 1);
+    assert_eq!(denies(&kinds.sample), [(x, true)]);
+
+    let id = restored.app_id();
+    drop(restored);
+    let mut loaded = App::load(w.env_on(store), kinds.clone(), World::config(), id)
+        .await
+        .unwrap();
+    carried_deny_change_reads(&mut loaded).await.unwrap();
+    assert_carried_deny_change_taken(&loaded, &kinds, x, seq, false).await;
+    assert_eq!(denies(&kinds.sample), [(x, true), (x, false)]);
 }
 
 /// The restored reader's reads after a restore in place.

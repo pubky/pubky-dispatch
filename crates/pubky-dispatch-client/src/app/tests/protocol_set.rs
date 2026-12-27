@@ -1484,6 +1484,50 @@ async fn test_protocol_set_pending_duty_names_its_owners() {
     assert_eq!(duty.owners, ["tasks"]);
 }
 
+#[tokio::test]
+async fn test_protocol_set_duty_inspection_does_not_authorize_either_ack() {
+    let p = Pair::new();
+    let mut app = p.join().await;
+    let mut tx = app.tx().unwrap();
+    app.keep_duty(
+        &mut tx,
+        crate::app::events::Duty::KeptBatchDropped { batch_id: [9; 16] },
+    )
+    .unwrap();
+    app.commit(tx).await.unwrap();
+    let pending = app.pending_duty_events().await.unwrap();
+    let [duty] = pending.as_slice() else {
+        panic!("{pending:?}");
+    };
+    let id = duty.event.id().unwrap();
+    let writes = [LocalWrite::Put {
+        key: b"handled".to_vec(),
+        value: vec![1],
+    }];
+    app.ack_events_for("tasks", id).await.unwrap();
+    usage(
+        app.ack_event_with("chat", id, &writes).await,
+        "not delivered",
+    );
+    assert_eq!(app.protocol_get("chat", b"handled").await.unwrap(), None);
+    assert_eq!(app.pending_duty_events().await.unwrap(), pending);
+    assert_eq!(app.event_owners(id).unwrap(), ["tasks", "chat"]);
+
+    assert_eq!(
+        app.unacknowledged_events().await.unwrap(),
+        std::slice::from_ref(&duty.event)
+    );
+    app.ack_events_for("tasks", id).await.unwrap();
+    assert_eq!(app.event_owners(id).unwrap(), ["chat"]);
+    app.ack_event_with("chat", id, &writes).await.unwrap();
+    assert_eq!(
+        app.protocol_get("chat", b"handled").await.unwrap(),
+        Some(vec![1])
+    );
+    assert_eq!(app.event_owners(id), None);
+    assert!(app.pending_duty_events().await.unwrap().is_empty());
+}
+
 /// A duty for both protocols names both until one acknowledges it, then the other alone.
 #[tokio::test]
 async fn test_protocol_set_pending_duty_owners_shrink_as_each_acknowledges() {
