@@ -151,7 +151,9 @@ jobs:
   test-store-sqlite:
     name: Tests (sqlite store)
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # Also build the default client tests here, in parallel with the full suite.
+    # A cold cache needs time for both builds.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
@@ -159,6 +161,12 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo test -p pubky-dispatch-store-sqlite --all-features --locked
+      - name: Check the default client store mode
+        run: |
+          case_name=store::handle::tests::test_store_handle_new_is_inline_without_tokio
+          cargo test -p pubky-dispatch-client --locked --lib "$case_name" -- --exact | tee "$RUNNER_TEMP/default-store.log"
+          grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/default-store.log"
+        shell: bash
 
   test-client-core:
     name: Tests (client and core)
@@ -193,12 +201,6 @@ jobs:
             done < <(git ls-files --others --exclude-standard -z -- spec/vectors)
             exit 1
           fi
-        shell: bash
-      - name: Check the default client store mode
-        run: |
-          case_name=store::handle::tests::test_store_handle_new_is_inline_without_tokio
-          cargo test -p pubky-dispatch-client --locked --lib "$case_name" -- --exact | tee "$RUNNER_TEMP/default-store.log"
-          grep -Fx "test $case_name ... ok" "$RUNNER_TEMP/default-store.log"
         shell: bash
 
   # The signer's Kotlin and Swift bindings: the crate's tests, then each host program
