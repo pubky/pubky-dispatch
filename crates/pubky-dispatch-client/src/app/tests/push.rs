@@ -145,6 +145,59 @@ async fn test_push_starts_registers_with_the_relay_and_sets_the_handle() {
 }
 
 #[tokio::test]
+async fn test_push_unregister_on_the_old_device_preserves_the_restored_devices_handle() {
+    let w = World::new();
+    let mut old = w.join("wallet").await;
+    old.receive(None).await.unwrap();
+    let relay = FakeRelay::default();
+    let first = old.register_push(&relay, RELAY, "old").await.unwrap();
+    let backup = old.backup().await.unwrap();
+    let mut new = super::pause::restore_elsewhere(&w, &backup).await;
+    new.receive(None).await.unwrap();
+    new.register_push(&relay, RELAY, "new").await.unwrap();
+    let (_, _, key, handle) = relay.last();
+
+    // A removal that was already on the wire when the new copy registered.
+    let (code, _) = put_raw(&old, RELAY, &[], Some(first.push_key), None)
+        .await
+        .unwrap_err();
+    assert_eq!(code, ErrorCode::Conflict);
+
+    // The old copy hasn't read its feed since the restore.
+    assert!(old.pause().is_none());
+    let result = old.unregister_push().await;
+    let (_, current, handles) = w.dispatch.push_of(&new.app_id()).unwrap();
+    assert_eq!(handles, vec![handle]);
+    assert_eq!(current, key);
+    assert!(matches!(result, Err(AppError::Refused(Refusal::Paused))));
+}
+
+#[tokio::test]
+async fn test_push_interrupted_start_cannot_replace_the_restored_devices_registration() {
+    let w = World::new();
+    let mut old = w.join("wallet").await;
+    old.receive(None).await.unwrap();
+    let backup = old.backup().await.unwrap();
+    let relay = FakeRelay::default();
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "push".into(),
+    });
+    assert!(old.register_push(&relay, RELAY, "old").await.is_err());
+    let previous = w.dispatch.push_of(&old.app_id()).unwrap().1;
+    let mut new = super::pause::restore_elsewhere(&w, &backup).await;
+    new.receive(None).await.unwrap();
+    new.register_push(&relay, RELAY, "new").await.unwrap();
+    let active = w.dispatch.push_of(&new.app_id()).unwrap();
+    assert_ne!(active.1, previous);
+
+    assert!(matches!(
+        old.reregister_push(&relay).await,
+        Err(AppError::Refused(Refusal::Paused))
+    ));
+    assert_eq!(w.dispatch.push_of(&new.app_id()).unwrap(), active);
+}
+
+#[tokio::test]
 async fn test_push_sets_the_handles_merged_with_the_other_devices() {
     let (w, _router, mut app) = join_with_world_store().await;
     let me = app.app_id();
@@ -1518,4 +1571,62 @@ async fn test_push_unregister_after_bad_request_start_deletes_unregistered_but_k
         handles.is_empty(),
         "live handle must be cleared: {handles:?}"
     );
+}
+
+#[tokio::test]
+async fn test_push_old_retry_while_restored_phone_is_registering() {
+    use futures_util::FutureExt;
+    let w = World::new();
+    let mut old = w.join("wallet").await;
+    old.receive(None).await.unwrap();
+    let backup = old.backup().await.unwrap();
+    let relay = FakeRelay::default();
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "push".into(),
+    });
+    assert!(old.register_push(&relay, RELAY, "old").await.is_err());
+    let previous = w.dispatch.push_of(&old.app_id()).unwrap().1;
+    let mut new = super::pause::restore_elsewhere(&w, &backup).await;
+    new.receive(None).await.unwrap();
+    let waiting = FakeRelay {
+        wait: true,
+        ..FakeRelay::default()
+    };
+    assert!(
+        new.register_push(&waiting, RELAY, "new")
+            .now_or_never()
+            .is_none()
+    );
+    let active = w.dispatch.push_of(&new.app_id()).unwrap();
+    assert_ne!(active.1, previous);
+    assert!(active.2.is_empty());
+    let retry = old.reregister_push(&relay).await;
+    assert!(
+        matches!(retry, Err(AppError::Refused(Refusal::Paused))),
+        "old phone was not paused"
+    );
+    assert!(relay.taken.lock().unwrap().is_empty());
+    assert_eq!(w.dispatch.push_of(&new.app_id()).unwrap(), active);
+}
+
+#[tokio::test]
+async fn test_push_waits_for_the_restored_receive_key() {
+    let w = World::new();
+    let mut old = w.join("wallet").await;
+    old.receive(None).await.unwrap();
+    let relay = FakeRelay::default();
+    old.register_push(&relay, RELAY, "old").await.unwrap();
+    let active = w.dispatch.push_of(&old.app_id()).unwrap();
+    let backup = old.backup().await.unwrap();
+    let mut new = super::pause::restore_elsewhere(&w, &backup).await;
+    assert!(new.restore_key_open());
+    assert!(matches!(
+        new.register_push(&relay, RELAY, "new").await,
+        Err(AppError::Refused(Refusal::NotNow(_)))
+    ));
+    assert_eq!(w.dispatch.push_of(&old.app_id()).unwrap(), active);
+    assert_eq!(relay.taken.lock().unwrap().len(), 1);
+    new.receive(None).await.unwrap();
+    new.register_push(&relay, RELAY, "new").await.unwrap();
+    assert_ne!(w.dispatch.push_of(&new.app_id()).unwrap().1, active.1);
 }

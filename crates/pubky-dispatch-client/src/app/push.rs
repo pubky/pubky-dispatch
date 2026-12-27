@@ -555,14 +555,16 @@ fn conflict_key(current: &serde_json::Value) -> Option<Option<[u8; 32]>> {
 
 impl App {
     /// Register this device for pushes at the app's current service, through `relay`
-    /// (Dispatch spec 9 steps 1 to 3). Registering again with the same relay changes nothing at
-    /// the service; another relay replaces the app's registration, naming its push key.
+    /// (Dispatch spec 9 steps 1 to 3). The same relay keeps the push key unless a
+    /// restored single-device copy takes over a registration it doesn't hold. Another
+    /// relay replaces the registration.
     ///
     /// # Errors
     ///
     /// [`Refusal::Usage`] for a relay URL that isn't `https://` on port 443 without user
     /// info, an empty device token, or a handle the app doesn't keep; a failed call or
-    /// commit, after which the same call resumes.
+    /// commit, after which the same call resumes. [`Refusal::NotNow`] until a restored app
+    /// registers its receive key.
     pub async fn register_push(
         &mut self,
         relay: &dyn PushRelay,
@@ -707,6 +709,7 @@ impl App {
     /// [`Refusal::Stopped`], [`Refusal::Left`], [`Refusal::Gone`] or
     /// [`Refusal::RecoveryRequired`] when the app can't write to its service; a network,
     /// Dispatch or store failure, after which the setting stays and the call may be retried.
+    /// [`Refusal::Paused`] if another copy took over. Its registration stays in place.
     pub async fn unregister_push(&mut self) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
@@ -715,8 +718,13 @@ impl App {
             let Some(record) = self.push_record().await? else {
                 return Ok(());
             };
-            self.check_own_key().await?;
             let service = self.state.meta.service_key;
+            let known = record.push_key.or(record.replacing);
+            if record.service_key == service && known.is_some() {
+                self.recheck_push_owner().await?;
+            } else {
+                self.check_own_key().await?;
+            }
             let guard = self.guard_step();
             let result = async {
                 if record.service_key != service {
@@ -727,7 +735,7 @@ impl App {
                     }
                     return Ok(());
                 }
-                let key = match record.push_key.or(record.replacing) {
+                let key = match known {
                     Some(key) => Some(key),
                     None => {
                         // A same-relay re-registration saves `push_key: None` before step 1
@@ -742,6 +750,7 @@ impl App {
                         let answer = self.client.put_push(&start).await;
                         match self.take(answer).await {
                             Ok(answer) if answer.relay_url == record.relay_url => {
+                                self.recheck_push_owner().await?;
                                 Some(answer.push_key)
                             }
                             Ok(_) => {
@@ -755,6 +764,7 @@ impl App {
                                 ..
                             })) => match conflict_key(&current) {
                                 Some(Some(now)) => {
+                                    self.recheck_push_owner().await?;
                                     self.replace_push_empty(&record.relay_url, now).await?;
                                     None
                                 }
@@ -974,6 +984,28 @@ impl App {
         Ok(handles)
     }
 
+    // An old copy may still be running. Check after learning the key and before
+    // changing its handles, even if we checked at load (Dispatch spec 3.6).
+    async fn recheck_push_owner(&mut self) -> Result<(), AppError> {
+        self.uncheck_own_key();
+        self.check_own_key().await?;
+        Ok(())
+    }
+
+    async fn restored_without_shared_key(&self, key: [u8; 32]) -> Result<bool, AppError> {
+        Ok(!self.state.device.multi_device
+            && self
+                .reader()
+                .get::<String>(super::state::key::RESTORED_FROM)
+                .await?
+                .is_some()
+            && self
+                .reader()
+                .get::<PushHandles>(DEVICES_KEY)
+                .await?
+                .is_none_or(|others| others.push_key != key))
+    }
+
     pub(crate) async fn push_record(&self) -> Result<Option<PushRecord>, AppError> {
         self.reader().get(KEY).await
     }
@@ -999,6 +1031,12 @@ impl App {
         mut replaces: Option<[u8; 32]>,
         prior: Option<([u8; 32], Option<String>)>,
     ) -> Result<PushRegistration, AppError> {
+        if self.restore_key_open() {
+            return Err(Refusal::NotNow(
+                "read the feed after restoring before registering for pushes".into(),
+            )
+            .into());
+        }
         // Dispatch wire 8.1: https on port 443, no user info; the service checks the host's
         // addresses.
         check_url(relay_url, &UrlUse::Relay)
@@ -1031,7 +1069,23 @@ impl App {
             };
             let result = self.client.put_push(&start).await;
             let key = match self.take(result).await {
-                Ok(answer) if answer.relay_url == relay_url => answer.push_key,
+                Ok(answer) if answer.relay_url == relay_url => {
+                    if record.push_key != Some(answer.push_key) {
+                        self.recheck_push_owner().await?;
+                        // Rotate on restore so an old removal already in flight conflicts
+                        // even if its first attempt cleared the handles (wire 8.1).
+                        let takeover = replaces.is_none()
+                            && record.push_key.is_none()
+                            && self.restored_without_shared_key(answer.push_key).await?;
+                        if takeover {
+                            replaces = Some(answer.push_key);
+                            record.replacing = replaces;
+                            self.save_push(&record).await?;
+                            continue;
+                        }
+                    }
+                    answer.push_key
+                }
                 Ok(_) => {
                     return Err(AppError::InvalidData(
                         "Dispatch wire 8.1: the answer names another relay".into(),
@@ -1045,9 +1099,13 @@ impl App {
                     // The key replaced is no longer current: this rotation took, its answer
                     // lost, or another device's did; either way the registration is the
                     // app's.
-                    (Some(old), Some(Some(now))) if now != old => now,
+                    (Some(old), Some(Some(now))) if now != old => {
+                        self.recheck_push_owner().await?;
+                        now
+                    }
                     // A registration for another relay: replace it, naming its key.
                     (None, Some(Some(now))) => {
+                        self.recheck_push_owner().await?;
                         replaces = Some(now);
                         record.replacing = replaces;
                         record.push_key = None;
