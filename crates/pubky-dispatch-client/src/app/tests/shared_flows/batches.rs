@@ -21,7 +21,7 @@ async fn test_receive_feed_outage_allows_read_only_calls() {
             app.receive(None).await,
             Err(AppError::Transport(TransportError::Connect(_)))
         ));
-        assert!(app.reload);
+        assert!(app.needs_reload());
         let requests = s.log();
         app.sign_message(s.note("draft")).unwrap();
         assert!(matches!(
@@ -1022,7 +1022,9 @@ async fn test_backup_of_an_app_whose_position_does_not_read() {
     drop((app, store));
     for interrupted in [false, true] {
         let mut app = s.load(id).await.unwrap();
-        app.interrupted.store(interrupted, SeqCst);
+        if interrupted {
+            drop(app.guard_step());
+        }
         app.backup().await.unwrap();
         assert!(!app.needs_reload());
         assert_eq!(

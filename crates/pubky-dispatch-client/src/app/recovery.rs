@@ -1082,7 +1082,7 @@ impl App {
         // we take the page, a gap may change the chain before the save.
         let guard = self.guard_step();
         let result = self.date_recovery(loss, tx, &page, registered).await;
-        guard.finish(self, result)
+        guard.finish(result)
     }
 
     async fn date_recovery(

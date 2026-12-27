@@ -3291,6 +3291,57 @@ async fn hold_listed_renewal(w: &World, app: &mut App) -> AppCert {
 }
 
 #[tokio::test]
+async fn test_reload_after_a_nested_step_fails_or_is_dropped() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    for cancelled in [false, true] {
+        let outer = app.guard_step();
+        let inner = app.guard_step();
+        if cancelled {
+            drop(inner);
+        } else {
+            let error = AppError::Store(StoreError::Unavailable);
+            assert_eq!(inner.finish::<()>(Err(error.clone())), Err(error));
+        }
+        assert!(app.needs_reload());
+        outer.finish(Ok(())).unwrap();
+        let next = app.guard_step();
+        assert!(app.needs_reload());
+        next.done();
+        let tx = app.tx().unwrap();
+        app.commit(tx).await.unwrap();
+        assert!(app.needs_reload());
+        app.require_loaded().unwrap();
+        app.ready_local().await.unwrap();
+        assert!(!app.needs_reload());
+    }
+}
+
+#[tokio::test]
+async fn test_reload_after_an_unknown_save_and_a_later_successful_save() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::FailAfter(1)));
+    app.env.store = crate::store::StoreHandle::inline(store);
+
+    for expected in [Err(AppError::Store(StoreError::Unknown)), Ok(())] {
+        let mut tx = app.tx().unwrap();
+        tx.put(crate::app::state::key::DEVICE, &app.state.device)
+            .unwrap();
+        assert_eq!(app.commit(tx).await, expected);
+        assert!(app.needs_reload());
+        assert!(matches!(
+            app.require_loaded(),
+            Err(AppError::Refused(Refusal::NotNow(_)))
+        ));
+    }
+
+    app.ready_local().await.unwrap();
+    assert!(!app.needs_reload());
+    app.require_loaded().unwrap();
+}
+
+#[tokio::test]
 async fn test_certificate_adoption_failed_save_keeps_old_credentials() {
     let w = World::new();
     let mut app = w.join("wallet").await;
@@ -3345,7 +3396,7 @@ async fn test_certificate_adoption_unknown_save_reloads_exact_record() {
         Err(AppError::Store(StoreError::Unknown))
     ));
     assert_eq!(app.cert(), &old);
-    assert!(app.reload);
+    assert!(app.needs_reload());
     let saved = w.load(id).await;
     assert_eq!(saved.cert(), &renewed);
     let signed = saved.record().clone();
@@ -3460,7 +3511,7 @@ async fn cut_off_mid_restore(w: &World) -> (App, Arc<MemoryStore>, [u8; 16]) {
         }),
         Some(4)
     );
-    assert!(restored.reload);
+    assert!(restored.needs_reload());
     (restored, inner, me)
 }
 

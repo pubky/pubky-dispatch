@@ -220,7 +220,7 @@ async fn test_checked_writes_are_dropped_with_the_state() {
     let mut phone = phone_with_records(&s).await;
     let held = list(&phone).await;
     assert_ne!(remembered(&phone), NOTHING);
-    phone.reload = true;
+    phone.request_reload();
     phone.ready_local().await.unwrap();
     assert_eq!(remembered(&phone), NOTHING);
     assert_eq!(list(&phone).await, held);

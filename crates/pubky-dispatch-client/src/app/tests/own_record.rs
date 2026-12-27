@@ -3535,7 +3535,7 @@ async fn test_own_record_lifetime_caps_after_reloading_a_shorter_identity_limit(
     w.next_doc(|body| body.record_max_age = Some(86_400));
     other.refresh_identity().await.unwrap();
     assert!(app.own_identity().record_max_age_ms() > day);
-    app.reload = true;
+    app.request_reload();
     app.set_protocol_member_with_lifetime(PROTO, member(json!({"a": 1})), Some(30 * day))
         .await
         .unwrap();

@@ -692,7 +692,7 @@ async fn test_reads_go_on_giving_way_with_another_client() {
         let calls = WaitingCalls::default();
         let _reads = app.reads_give_way_to(&calls);
         if reloads {
-            app.reload = true;
+            app.request_reload();
         } else {
             app.rebuild_client().unwrap();
         }

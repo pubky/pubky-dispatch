@@ -411,7 +411,10 @@ async fn test_service_time_higher_headless_refusal_survives_error_reload() {
     );
     assert!(Box::pin(app.receive(None)).await.is_err());
     assert_eq!(app.highest_service_time(), Some(high));
-    assert!(app.reload, "the failed receive reloads before the next one");
+    assert!(
+        app.needs_reload(),
+        "the failed receive reloads before the next one"
+    );
     assert_time_alarm(Box::pin(app.receive(None)).await.unwrap_err(), high, low);
     assert_eq!(transport.requests().len(), 2);
 }

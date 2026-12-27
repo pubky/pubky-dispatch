@@ -649,7 +649,7 @@ impl App {
                 }
             };
             drop(reading);
-            let result = guard.finish(self, result);
+            let result = guard.finish(result);
             self.forget_unawaited();
             let mut report = match result {
                 // A write of this read found the app left behind: the read stopped there,
@@ -5097,7 +5097,7 @@ impl App {
             .own_identity_copy(doc, at, &mut read)
             .await
             .and_then(|_| also(&mut read.tx));
-        guard.finish(self, result)?;
+        guard.finish(result)?;
         let epoch_rose = read.epoch_rose;
         self.commit(read.tx).await?;
         Ok(epoch_rose)

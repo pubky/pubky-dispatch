@@ -24,7 +24,7 @@ async fn apply_renewal_with_unknown_save(s: &Setup, app: &mut App, spec: AppSpec
         Err(AppError::Store(crate::error::StoreError::Unknown))
     ));
     assert_eq!(app.cert(), &old);
-    assert!(app.reload);
+    assert!(app.needs_reload());
     renewed
 }
 
@@ -56,7 +56,7 @@ async fn test_renewal_reload_removed_permission_refuses_without_submission() {
         app.keep_peer(&peer).await,
         Err(AppError::Store(crate::error::StoreError::Unavailable))
     ));
-    assert!(app.reload);
+    assert!(app.needs_reload());
     assert!(matches!(
         app.keep_peer(&peer).await,
         Err(AppError::Refused(Refusal::Usage(reason))) if reason.contains("lists.manage")

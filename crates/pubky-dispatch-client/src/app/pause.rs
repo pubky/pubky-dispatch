@@ -106,7 +106,7 @@ impl App {
         tx: &mut Tx,
     ) -> Result<Pause, AppError> {
         if self.reader().exists(&key::kid(kid)).await? {
-            self.reload = true;
+            self.request_reload();
             return Err(Refusal::NotNow(
                 "another session of this app's store registered a receive key: call again".into(),
             )
