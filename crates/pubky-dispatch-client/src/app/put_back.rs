@@ -674,7 +674,6 @@ impl App {
         if self.can_only_end(&hold) {
             return Ok(Publication::Observed);
         }
-        let hold_id = hold.observation.id();
         let original = &hold.observation;
         if revision.generation == original.generation
             && revision.seq == original.seq
@@ -695,26 +694,7 @@ impl App {
                     }
                 }
                 hold.observation.page_time_ms = Some(time);
-                let doc = &self.state.own_doc;
-                let writer = hold.check(
-                    &self.protocols,
-                    &doc.identity(),
-                    &self.state.naming,
-                    &self.state.cert,
-                )?;
-                if !hold.observation.role_counts(&writer, Some(doc))? {
-                    self.displace_publication(&mut hold, None, tx).await?;
-                    self.forget_put_back(&hold_id, tx)?;
-                    if !self.state.deletions.contains_key(&hold_id) {
-                        self.keep_duty(
-                            tx,
-                            Duty::RestoreLeftBehind {
-                                duty_events: 0,
-                                owed_calls: 1,
-                                record_edits: 0,
-                            },
-                        )?;
-                    }
+                if self.drop_invalid_put_back(&mut hold, None, tx).await? {
                     return Ok(Publication::Observed);
                 }
                 self.take_put_back_observation(hold, tx)?;
@@ -724,9 +704,12 @@ impl App {
             && self.feed_order(revision.generation, revision.seq)
                 > self.feed_order(original.generation, original.seq)
         {
-            if self
-                .drop_invalid_put_back(&hold_id, Some(write.revision()), tx)
-                .await?
+            // The successor supplies no new evidence about the original deletion.
+            // Check the retained hold, if still present (Dispatch spec 10.3 check 2).
+            if let Some(mut stored) = self.state.put_backs.get(&original.id()).cloned()
+                && self
+                    .drop_invalid_put_back(&mut stored, Some(write.revision()), tx)
+                    .await?
             {
                 return Ok(Publication::Observed);
             }
@@ -782,6 +765,41 @@ impl App {
             }
         }
         Ok(Publication::Observed)
+    }
+
+    /// Check the original writer against the evidence just read, including any
+    /// newly proved deletion time (Dispatch spec 10.3 check 2). If the writer
+    /// no longer qualifies, settle any sent replacement before removing the hold.
+    async fn drop_invalid_put_back(
+        &mut self,
+        hold: &mut RecordHold,
+        current: Option<ApplicationRef>,
+        tx: &mut Tx,
+    ) -> Result<bool, AppError> {
+        let doc = &self.state.own_doc;
+        let writer = hold.check(
+            &self.protocols,
+            &doc.identity(),
+            &self.state.naming,
+            &self.state.cert,
+        )?;
+        if hold.observation.role_counts(&writer, Some(doc))? {
+            return Ok(false);
+        }
+        let id = hold.observation.id();
+        self.displace_publication(hold, current, tx).await?;
+        self.forget_put_back(&id, tx)?;
+        if !self.state.deletions.contains_key(&id) {
+            self.keep_duty(
+                tx,
+                Duty::RestoreLeftBehind {
+                    duty_events: 0,
+                    owed_calls: 1,
+                    record_edits: 0,
+                },
+            )?;
+        }
+        Ok(true)
     }
 
     /// Preserve the exact first submission when a different publication may satisfy the
@@ -997,27 +1015,10 @@ impl App {
         let mut selected = false;
         if deleted {
             let changed = write.confirm_deletion(&mut hold.observation);
-            let doc = &self.state.own_doc;
-            let writer = hold.check(
-                &self.protocols,
-                &doc.identity(),
-                &self.state.naming,
-                &self.state.cert,
-            )?;
-            if !hold.observation.role_counts(&writer, Some(doc))? {
-                self.displace_publication(&mut hold, Some(current), &mut tx)
-                    .await?;
-                self.forget_put_back(&id, &mut tx)?;
-                if !self.state.deletions.contains_key(&id) {
-                    self.keep_duty(
-                        &mut tx,
-                        Duty::RestoreLeftBehind {
-                            duty_events: 0,
-                            owed_calls: 1,
-                            record_edits: 0,
-                        },
-                    )?;
-                }
+            if self
+                .drop_invalid_put_back(&mut hold, Some(current), &mut tx)
+                .await?
+            {
                 return self.commit(tx).await;
             }
             let signed =
