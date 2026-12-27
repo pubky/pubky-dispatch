@@ -9,7 +9,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 use super::super::FeedPosition;
 use super::super::events::{AppEvent, Duty, KeptRefusal, RefusedCall};
 use super::super::list_settlement::{ListKey, ListPlacement};
-use super::super::order::{Handover, Kept};
+use super::super::order::{Handover, Kept, KeptAhead};
 use super::super::protocol::{
     DenyListChange, LocalWrite, MAX_STEP_LOCAL_BYTES, MissedEntries, Protocol, ResendNeeded,
     ResendReason, StoreFailure, local_writes_bytes,
@@ -325,9 +325,13 @@ impl OwedCall {
 }
 
 /// One protocol can fail a call without stopping delivery to the others.
+#[derive(Default)]
 pub(super) struct RetryStatus {
     pub(super) failed_any: bool,
     pub(super) blocks_feed: bool,
+    /// Calls and listings kept past the cursor in its sequence, which a move or
+    /// key change in place continues under the next generation (Dispatch spec 8.3).
+    pub(super) ahead: BTreeMap<u64, KeptAhead>,
 }
 
 impl App {
@@ -688,12 +692,12 @@ impl App {
         // What is kept past the cursor, by the `seq` of its item in the cursor's sequence:
         // the walk leaves the protocols it names right before it.
         self.settle_told(&kept);
-        self.kept_ahead.clear();
+        let mut kept_ahead = BTreeMap::<u64, KeptAhead>::new();
         for thing in &kept {
             if self.feed_order(thing.generation, thing.seq) > cursor_at
                 && self.same_sequence(thing.generation, cursor.generation)
             {
-                let ahead = self.kept_ahead.entry(thing.seq).or_default();
+                let ahead = kept_ahead.entry(thing.seq).or_default();
                 for name in &thing.names {
                     if !ahead.names.contains(name) {
                         ahead.names.push(name.clone());
@@ -713,6 +717,7 @@ impl App {
         Ok(RetryStatus {
             failed_any,
             blocks_feed: held || every_stuck,
+            ahead: kept_ahead,
         })
     }
 }
