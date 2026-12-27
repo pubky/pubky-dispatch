@@ -615,42 +615,6 @@ impl App {
         Ok(())
     }
 
-    /// Drop a put-back hold inside `tx` if its original delete's writer no longer qualifies
-    /// under `self.state.own_doc` (Dispatch spec 10.3 check 2). Returns `true` if dropped.
-    pub(super) async fn drop_invalid_put_back(
-        &mut self,
-        id: &Id,
-        current: Option<pubky_dispatch_core::shared::ApplicationRef>,
-        tx: &mut Tx,
-    ) -> Result<bool, AppError> {
-        let Some(mut hold) = self.state.put_backs.get(id).cloned() else {
-            return Ok(false);
-        };
-        let doc = &self.state.own_doc;
-        let writer = hold.check(
-            &self.protocols,
-            &doc.identity(),
-            &self.state.naming,
-            &self.state.cert,
-        )?;
-        if hold.observation.role_counts(&writer, Some(doc))? {
-            return Ok(false);
-        }
-        self.displace_publication(&mut hold, current, tx).await?;
-        self.forget_put_back(id, tx)?;
-        if !self.state.deletions.contains_key(id) {
-            self.keep_duty(
-                tx,
-                Duty::RestoreLeftBehind {
-                    duty_events: 0,
-                    owed_calls: 1,
-                    record_edits: 0,
-                },
-            )?;
-        }
-        Ok(true)
-    }
-
     /// Date any retained deletion observation or put-back hold whose original operation matches
     /// a verified feed stub, dropping any whose writer no longer qualifies (Dispatch spec 10.3).
     pub(super) async fn date_retained_deletions_from_stub(

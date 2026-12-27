@@ -807,6 +807,15 @@ async fn test_deletion_listed_app_closed_until_applies_to_uniform_policy() {
     }
 }
 
+fn assert_dropped_deletion(events: &[AppEvent], dropped: bool) {
+    let mut notices = events.iter().filter_map(|event| match event {
+        AppEvent::RestoreLeftBehind { owed_calls, .. } => Some(*owed_calls),
+        _ => None,
+    });
+    assert_eq!(notices.next(), dropped.then_some(1));
+    assert_eq!(notices.next(), None);
+}
+
 #[tokio::test]
 async fn test_put_back_rechecks_original_delete_before_notifying_successor() {
     for revoked in [false, true] {
@@ -839,14 +848,7 @@ async fn test_put_back_rechecks_original_delete_before_notifying_successor() {
             usize::from(!revoked),
             "key={key:?}"
         );
-        if revoked {
-            assert!(
-                reader
-                    .take_events()
-                    .iter()
-                    .any(|e| matches!(e, AppEvent::RestoreLeftBehind { owed_calls: 1, .. }))
-            );
-        }
+        assert_dropped_deletion(&reader.take_events(), revoked);
     }
 }
 
@@ -901,13 +903,8 @@ async fn test_bare_feed_stub_dates_retained_deletion_and_rechecks_grant() {
             assert!(!reader.state.put_backs.contains_key(&id));
             assert_eq!(*s.protocol.put_back_time.lock().unwrap(), None);
             assert_eq!(s.protocol.successor_calls.load(SeqCst), successor_before);
-            assert!(
-                report
-                    .events
-                    .iter()
-                    .any(|e| matches!(e, AppEvent::RestoreLeftBehind { owed_calls: 1, .. }))
-            );
         }
+        assert_dropped_deletion(&report.events, !counts);
     }
 }
 
