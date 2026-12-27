@@ -112,7 +112,8 @@ use super::state::{
     HeldEntry, KeptEntry, PROTOCOL_PREFIX, ParkedEntry, ParkedRound, PendingEffect, Processed,
     RetryEntry, Tx, encode, key,
 };
-use super::{App, AppError, AppState, PROCESSED_RETENTION_MS, WaitingCalls};
+use super::wait::{NextWait, WaitFrom};
+use super::{App, AppError, AppState, HeldCursor, PROCESSED_RETENTION_MS, WaitingCalls};
 use crate::client::Batch;
 use crate::client::answers::{ChainItem, EntryItem, FeedItem, FeedPage, FeedQuery};
 use crate::error::ClientError;
@@ -319,6 +320,81 @@ struct Entry {
     sender: [u8; 32],
     cert: SignedDoc,
     accepted_at_ms: u64,
+}
+
+/// One pass at a service, including the owed calls before its first page.
+#[derive(Default)]
+struct FeedAttempt {
+    admission_declined: BTreeSet<u64>,
+    /// Did the directory answer the first lookup of an unknown deny-list writer?
+    deny_directory_answer: Option<bool>,
+    held_cursor: Option<HeldCursor>,
+}
+
+impl FeedAttempt {
+    /// A provider retry shares the admission limit, but the previous service's
+    /// directory answer and cursor observations say nothing about this one.
+    fn retry(self) -> Self {
+        Self {
+            admission_declined: self.admission_declined,
+            ..Self::default()
+        }
+    }
+
+    fn note_cursor(&mut self, verdict: HeldCursor) {
+        self.held_cursor = Some(
+            self.held_cursor
+                .map_or(verdict, |earlier| earlier.worse(verdict)),
+        );
+    }
+}
+
+/// Where a wait may start, and what the final page can establish (Dispatch spec 8.3).
+/// Upkeep may still change the generation, stop the read or leave more work.
+enum FeedEnd {
+    Incomplete,
+    WaitsForKey,
+    Reached {
+        through: Position,
+        /// A kept page gives a position to wait from, but no new coverage.
+        head: Option<SignedHead>,
+    },
+}
+
+impl FeedEnd {
+    fn next_wait(&self, cursor_generation: u64, again: bool) -> NextWait {
+        match self {
+            Self::WaitsForKey => NextWait::Later,
+            Self::Reached { through, .. } if through.generation == cursor_generation => {
+                NextWait::From(WaitFrom {
+                    position: *through,
+                    again,
+                })
+            }
+            Self::Incomplete | Self::Reached { .. } => NextWait::Cursor,
+        }
+    }
+
+    fn covering_page(
+        self,
+        generation: u64,
+        report: &ReceiveReport,
+    ) -> Option<(Position, SignedHead)> {
+        let Self::Reached {
+            through,
+            head: Some(head),
+        } = self
+        else {
+            return None;
+        };
+        (!report.stopped
+            && !report.more
+            && through.generation == generation
+            && head.generation == through.generation
+            && through.seq >= head.seq
+            && matches!(report.held_cursor, Some(HeldCursor::Clean)))
+        .then_some((through, head))
+    }
 }
 
 /// Holds carried from page to page in one walk of the feed (Dispatch spec 8.3).
@@ -540,17 +616,15 @@ impl App {
             self.reopen_failures = 0;
             let mut budget = self.begin_budget();
             budget.calls = calls.cloned();
-            let mut admission_declined = BTreeSet::new();
-            let (result, looked) = self
-                .receive_and_look(wait, &budget, &mut admission_declined)
-                .await;
+            let mut attempt = FeedAttempt::default();
+            let (result, looked) = self.receive_and_look(wait, &budget, &mut attempt).await;
             // A move, a provider change, a revocation or an erasure met during the read is
             // followed (`provider.rs`), and the read goes on once at the service followed.
             let result = match self.take_over(result, looked).await {
                 TakeOver::Done(result) => result,
                 TakeOver::ReadAgain => {
-                    self.receive_once(None, &budget, &mut admission_declined)
-                        .await
+                    attempt = attempt.retry();
+                    self.receive_once(None, &budget, &mut attempt).await
                 }
             };
             // A reopening outside a read is tried whenever it is asked for.
@@ -564,7 +638,7 @@ impl App {
                     if !paused && matches!(error.unkept(), AppError::Refused(Refusal::Paused)) =>
                 {
                     self.ready_local().await?;
-                    self.paused_report()
+                    self.paused_report(&mut attempt)
                 }
                 result => result?,
             };
@@ -574,7 +648,7 @@ impl App {
             // A read that stopped stops at the same place until something no wait on the
             // feed shows changes ([`super::Woken::ReadLater`]).
             if report.stopped {
-                self.next_wait = super::wait::NextWait::Later;
+                self.next_wait = NextWait::Later;
             }
             self.read_done_ms = Some(self.now());
             self.forget_told_absences();
@@ -586,9 +660,9 @@ impl App {
     }
 
     /// The report of the read that paused the app.
-    fn paused_report(&mut self) -> ReceiveReport {
+    fn paused_report(&self, attempt: &mut FeedAttempt) -> ReceiveReport {
         ReceiveReport {
-            held_cursor: self.held_cursor_read.take(),
+            held_cursor: attempt.held_cursor.take(),
             ..self.stopped_report()
         }
     }
@@ -603,14 +677,14 @@ impl App {
         &mut self,
         wait: Option<u32>,
         budget: &super::CallBudget,
-        admission_declined: &mut BTreeSet<u64>,
+        attempt: &mut FeedAttempt,
     ) -> (Result<ReceiveReport, AppError>, Option<Looked>) {
         if !self.own_look_due() {
-            let result = self.receive_once(wait, budget, admission_declined).await;
+            let result = self.receive_once(wait, budget, attempt).await;
             return (result, None);
         }
         let mut look = Box::pin(maybe_done(self.read_own_doc()));
-        let read = Box::pin(self.receive_once(wait, budget, admission_declined));
+        let read = Box::pin(self.receive_once(wait, budget, attempt));
         let result = match select(read, look.as_mut()).await {
             Either::Left((result, _)) => result,
             Either::Right(((), read)) => read.await,
@@ -650,10 +724,10 @@ impl App {
         &mut self,
         wait: Option<u32>,
         budget: &super::CallBudget,
-        admission_declined: &mut BTreeSet<u64>,
+        attempt: &mut FeedAttempt,
     ) -> Result<ReceiveReport, AppError> {
         let raised = self.events.len();
-        let result = self.receive_inner(wait, budget, admission_declined).await;
+        let result = self.receive_inner(wait, budget, attempt).await;
         if result.is_err() {
             let mut index = 0;
             self.events.retain(|event| {
@@ -672,26 +746,25 @@ impl App {
         &'a mut self,
         wait: Option<u32>,
         budget: &'a super::CallBudget,
-        admission_declined: &'a mut BTreeSet<u64>,
+        attempt: &'a mut FeedAttempt,
     ) -> crate::transport::BoxFuture<'a, Result<ReceiveReport, AppError>> {
         // A read's large steps are boxed one by one, so that no poll frame holds the state
         // of the step under it. In a debug build, the paths
         // `test_receive_runs_on_a_one_mebibyte_stack` runs fit in a 1 MiB thread.
-        Box::pin(self.receive_inner_body(wait, budget, admission_declined))
+        Box::pin(self.receive_inner_body(wait, budget, attempt))
     }
 
     async fn receive_inner_body(
         &mut self,
         wait: Option<u32>,
         budget: &super::CallBudget,
-        admission_declined: &mut BTreeSet<u64>,
+        attempt: &mut FeedAttempt,
     ) -> Result<ReceiveReport, AppError> {
         self.reads_begun = self.reads_begun.wrapping_add(1);
-        self.held_cursor_read = None;
         self.read_short = false;
         // Where a wait for the feed starts once this read is done ([`App::feed_wait`]): set
         // again by a read that gets that far.
-        self.next_wait = super::wait::NextWait::Cursor;
+        self.next_wait = NextWait::Cursor;
         self.refuse_to_follow()?;
         // Retained obligations constrain every callback and shared view used below.
         // Refuse a corrupt owner set before any upkeep can change those views.
@@ -865,12 +938,6 @@ impl App {
             more: unfinished,
             ..ReceiveReport::default()
         };
-        // Where a wait for the feed starts once this read is done ([`App::feed_wait`]).
-        let mut reached = None;
-        let mut end_head = None;
-        // The read's listing waits for a scope key: no wait on the feed shows the key
-        // arrive, so the host reads again after a pause ([`super::Woken::ReadLater`]).
-        let mut key_wait = waits_for_key;
         // One protocol's listing still waits after this read's key fetch while another
         // can proceed. Keep the full-bundle request live at a bounded interval.
         let mut waits_told = false;
@@ -887,7 +954,7 @@ impl App {
         // spec 8.3).
         let mut retry = owed::RetryStatus::default();
         let owed_held = !waits_for_key && !unfinished && {
-            retry = self.retry_owed().await?;
+            retry = self.retry_owed(&mut attempt.deny_directory_answer).await?;
             retry.blocks_feed || self.tell_deny_gap_if_owed().await?
         };
         // A call a protocol failed again holds that protocol, and counts as a read held for
@@ -906,14 +973,17 @@ impl App {
         if owed_held {
             report.stopped = true;
         }
-        if waits_for_key {
+        let end = if waits_for_key {
             // Receiving waits for the key, and the read says so. The feed item that would
             // answer the full-bundle request isn't read meanwhile, so the request is made
             // again at a bounded interval: the signer's answer may have lacked the key.
             // The read's upkeep below goes on.
             self.ask_again_while_a_listing_waits().await?;
             self.events.push(AppEvent::ListingWaitsForKey);
-        } else if !unfinished && !owed_held {
+            FeedEnd::WaitsForKey
+        } else if unfinished || owed_held {
+            FeedEnd::Incomplete
+        } else {
             // The stored entries' retries and the feed to its end.
             // None while a reopening is owed: the retries here skip them then.
             if !self.reader().exists(super::records::REOPEN_DUE).await? {
@@ -923,7 +993,8 @@ impl App {
             if resumed.is_none() {
                 self.peer_requests.walk_begins();
             }
-            self.retry_parked(Some(budget), admission_declined).await?;
+            self.retry_parked(Some(budget), &mut attempt.admission_declined)
+                .await?;
             let mut wait = wait.map(|seconds| self.long_poll_seconds(seconds).0);
             // The read position moves on page by page, past a held entry, while the cursor
             // stays before it (Dispatch spec 8.2); the held `seq` carries over to later pages.
@@ -974,7 +1045,7 @@ impl App {
                 if feed_pages >= FEED_PAGES_PER_READ || (feed_pages > 0 && self.spent(budget)) {
                     self.feed_goes_on(after, holds.blocked).await?;
                     report.more = true;
-                    break;
+                    break FeedEnd::Incomplete;
                 }
                 feed_pages += 1;
                 let generation = self.state.cursor.generation;
@@ -997,7 +1068,6 @@ impl App {
                     }
                 };
                 let scanned = page.scanned_through;
-                let head = page.head;
                 let ended = self
                     .process_page(
                         &page,
@@ -1005,7 +1075,7 @@ impl App {
                         listed_before.take(),
                         &mut holds,
                         Some(budget),
-                        admission_declined,
+                        attempt,
                     )
                     .await;
                 match ended? {
@@ -1016,26 +1086,27 @@ impl App {
                         // Read to the end: a wait goes on past everything shown, the entries
                         // held behind the cursor included. The next read starts at the
                         // cursor again, and meets them.
-                        let seq = after.max(scanned);
-                        reached = Some(Position { generation, seq });
+                        let end = FeedEnd::Reached {
+                            through: Position {
+                                generation,
+                                seq: after.max(scanned),
+                            },
+                            head: (!report.page_kept && scanned >= after).then_some(page.head),
+                        };
                         self.peer_requests.walk_ends();
-                        if report.page_kept {
-                            break;
+                        if !report.page_kept {
+                            self.feed_read_to_end().await?;
+                            if first {
+                                self.keep_page(page);
+                            }
                         }
-                        if scanned >= after {
-                            end_head = Some(head);
-                        }
-                        self.feed_read_to_end().await?;
-                        if first {
-                            self.keep_page(page);
-                        }
-                        break;
+                        break end;
                     }
                     Some(PageEnd::Budget(through)) => {
                         after = after.max(through).max(self.state.cursor.seq);
                         self.feed_goes_on(after, holds.blocked).await?;
                         report.more = true;
-                        break;
+                        break FeedEnd::Incomplete;
                     }
                     // The listing a `missed` item owes, before any later item: ending the page's
                     // processing at the item and committing it keeps the cursor rules as they
@@ -1050,7 +1121,7 @@ impl App {
                         if listed {
                             self.feed_goes_on(after.max(through), holds.blocked).await?;
                             report.more = true;
-                            break;
+                            break FeedEnd::Incomplete;
                         }
                         let mut listing = self
                             .list_collections_if_due(&mut pages, Some(budget))
@@ -1077,30 +1148,24 @@ impl App {
                             Listing::Unfinished { .. } => {
                                 self.feed_goes_on(after.max(through), holds.blocked).await?;
                                 report.more = true;
-                                break;
+                                break FeedEnd::Incomplete;
                             }
-                            Listing::WaitsForKey => {
-                                key_wait = true;
-                                break;
+                            // Continue for any protocol that needs no listing.
+                            Listing::NotDue { .. } if self.any_in_step() => {}
+                            Listing::WaitsForKey | Listing::NotDue { waiting: true } => {
+                                break FeedEnd::WaitsForKey;
                             }
-                            // No protocol's listing could be made now: the read goes on
-                            // for a protocol that waits for none, and ends here otherwise.
-                            Listing::NotDue { waiting } => {
-                                if !self.any_in_step() {
-                                    key_wait = waiting;
-                                    break;
-                                }
-                            }
+                            Listing::NotDue { waiting: false } => break FeedEnd::Incomplete,
                         }
                         after = after.max(through);
                     }
                     None => {
                         report.stopped = true;
-                        break;
+                        break FeedEnd::Incomplete;
                     }
                 }
             }
-        }
+        };
         // The walk is over: what isn't in feed order reaches only a protocol told through
         // everything the reads covered (`order` module).
         self.walk = None;
@@ -1109,12 +1174,13 @@ impl App {
         report.more |= kept_left;
         // A registration of the feed paused the app: the read ends there (Dispatch spec 3.6).
         if self.state.pause.is_some() {
-            return Ok(self.paused_report());
+            return Ok(self.paused_report(attempt));
         }
         // An own entry that didn't verify is read a second time once the feed's end is
         // reached, and gone on over; the record signed for it goes now, and is published
         // below (Dispatch spec 4.2, 12.4).
-        if reached.is_some() && !report.page_kept && self.state.alarm.is_none() {
+        if matches!(end, FeedEnd::Reached { .. }) && !report.page_kept && self.state.alarm.is_none()
+        {
             if Box::pin(self.go_on_from_held_record()).await? {
                 self.deliver_pending_record().await?;
             } else {
@@ -1135,12 +1201,10 @@ impl App {
             // What a fetch between pages owes, such as at a `missed` item's listing, before
             // the entries a key brought are tried again.
             self.reopen_if_due().await?;
-            // A stopped read leaves the claims and records it marked for the next one, and so
-            // do one that waits for a key and one whose listing goes on at the next read. A
-            // read that read its feed publishes once the feed shows the app current. One that
-            // waits for a key, or whose listing goes on, read no feed, so it publishes as a
-            // call outside a read does: what is owed goes, and an app whose devices share its
-            // keys writes no missing copy back (Dispatch spec 4.2).
+            // An initial listing that cannot finish prevents the walk. Publish as outside
+            // a read: what is owed goes, and an app whose devices share its keys writes no
+            // missing copy back (Dispatch spec 4.2). Only the initial listing determines
+            // this branch. A later wait for a key affects the next feed wait.
             if waits_for_key || unfinished {
                 if !published {
                     self.publish_owed(false, false).await?;
@@ -1148,8 +1212,12 @@ impl App {
             } else if !report.stopped {
                 // Nothing is handed over while a listing is owed (Dispatch spec 8.2).
                 if !self.reader().exists(super::records::LIST_DUE).await? {
-                    self.retry_awaited(&due_at_start, Some(budget), admission_declined)
-                        .await?;
+                    self.retry_awaited(
+                        &due_at_start,
+                        Some(budget),
+                        &mut attempt.admission_declined,
+                    )
+                    .await?;
                 }
                 let claims_left = self.reread_claims(Some(budget)).await?;
                 let records_left = self.reread_records(Some(budget)).await?;
@@ -1171,27 +1239,13 @@ impl App {
             || !self.state.held.is_empty()
             || !self.state.retries.is_empty()
             || self.owed_held_reads != 0;
-        self.next_wait = if key_wait {
-            super::wait::NextWait::Later
-        } else {
-            reached
-                .filter(|position: &Position| position.generation == self.state.cursor.generation)
-                .map_or(super::wait::NextWait::Cursor, |position| {
-                    super::wait::NextWait::From(super::wait::WaitFrom { position, again })
-                })
-        };
+        self.next_wait = end.next_wait(self.state.cursor.generation, again);
         report.cursor = self.cursor();
-        report.held_cursor = self.held_cursor_read.take();
+        report.held_cursor = attempt.held_cursor.take();
         if report.page_kept {
             // The last completed read is still the one that got the page.
             report.coverage = self.last_collection_read.clone();
-        } else if !report.stopped
-            && !report.more
-            && let Some((through, head)) = reached.zip(end_head)
-            && through.generation == self.state.meta.generation
-            && head.generation == through.generation
-            && through.seq >= head.seq
-            && matches!(report.held_cursor, Some(super::HeldCursor::Clean))
+        } else if let Some((through, head)) = end.covering_page(self.state.meta.generation, &report)
         {
             let coverage = Arc::new(ReadCoverage {
                 identity: self.identity(),
@@ -1258,10 +1312,10 @@ impl App {
         listed: Option<ListedBefore>,
         holds: &'a mut PageHolds,
         budget: Option<&'a super::CallBudget>,
-        admission_declined: &'a mut BTreeSet<u64>,
+        attempt: &'a mut FeedAttempt,
     ) -> crate::transport::BoxFuture<'a, Result<Option<PageEnd>, AppError>> {
         // Boxed, as `receive_inner` says.
-        Box::pin(self.process_page_body(page, after, listed, holds, budget, admission_declined))
+        Box::pin(self.process_page_body(page, after, listed, holds, budget, attempt))
     }
 
     async fn process_page_body(
@@ -1271,7 +1325,7 @@ impl App {
         listed: Option<ListedBefore>,
         holds: &mut PageHolds,
         budget: Option<&super::CallBudget>,
-        admission_declined: &mut BTreeSet<u64>,
+        attempt: &mut FeedAttempt,
     ) -> Result<Option<PageEnd>, AppError> {
         let multi = self.state.device.multi_device;
         let Some(chain) = self.state.chain.as_mut() else {
@@ -1358,6 +1412,7 @@ impl App {
         // The cursor the service holds, before anything of the page is processed, and not
         // a frozen service's (Dispatch spec 8.3, 12.4).
         let compared = self.compare_held_cursor(page.cursor).await?;
+        attempt.note_cursor(compared.verdict);
         read.held_cursor = Some(page.cursor);
         if self.state.restore_cursor.is_some() || self.state.device.multi_device {
             self.note_put_backs_passed(page.cursor).await?;
@@ -1527,8 +1582,14 @@ impl App {
                     let Some(envelope) = checked.envelopes.get(&seq).copied() else {
                         continue;
                     };
-                    self.handle_chain(chain_item, &envelope, page.server_time_ms, &mut read)
-                        .await?
+                    self.handle_chain(
+                        chain_item,
+                        &envelope,
+                        page.server_time_ms,
+                        &mut read,
+                        &mut attempt.deny_directory_answer,
+                    )
+                    .await?
                 }
                 FeedItem::Stub { .. } => {
                     if !stub_noted
@@ -1613,7 +1674,9 @@ impl App {
                         .map(|d| d.owner.clone()),
                 );
             }
-            admission_declined.append(&mut read.admission_declined);
+            attempt
+                .admission_declined
+                .append(&mut read.admission_declined);
             let limit = self.put_back_limit(None);
             if seq > limit {
                 read.block(limit + 1);
@@ -4292,6 +4355,7 @@ impl App {
         body: &pubky_dispatch_core::ops::OpBody,
         at_ms: u64,
         tx: &Tx,
+        directory_answer: &mut Option<bool>,
     ) -> Result<DenyCheck, AppError> {
         let identity = self.state.meta.identity;
         if body.identity != identity {
@@ -4305,9 +4369,9 @@ impl App {
         let mut certs = self.writer_certs_held(&writer).await?;
         certs.extend(self.pending_certs(tx, &writer));
         if certs.is_empty() {
-            let answered = match self.deny_directory_read {
-                Some((read, answered)) if read == self.reads_begun => answered,
-                _ => {
+            let answered = match *directory_answer {
+                Some(answered) => answered,
+                None => {
                     // Only what may pass later unchanged leaves the change to be checked
                     // again; anything else is the read's error, so a revocation, a key
                     // change, an erasure or a move is followed (`App::take_over`).
@@ -4316,7 +4380,7 @@ impl App {
                         Err(error) if may_pass_unchanged(&error) => false,
                         Err(error) => return Err(error),
                     };
-                    self.deny_directory_read = Some((self.reads_begun, answered));
+                    *directory_answer = Some(answered);
                     answered
                 }
             };
@@ -4368,6 +4432,7 @@ impl App {
         body: &pubky_dispatch_core::ops::OpBody,
         change: DenyListChange,
         read: &mut Read,
+        directory_answer: &mut Option<bool>,
     ) -> Result<(), AppError> {
         // A change past a held entry, handed at an earlier read: the cursor stays before
         // the entry, so the feed shows it again (Dispatch spec 8.2).
@@ -4375,7 +4440,7 @@ impl App {
             return Ok(());
         }
         match self
-            .check_deny_op(doc, body, change.at_ms, &read.tx)
+            .check_deny_op(doc, body, change.at_ms, &read.tx, directory_answer)
             .await?
         {
             DenyCheck::Genuine => {
@@ -4586,6 +4651,7 @@ impl App {
         envelope: &ChainEnvelope,
         page_time_ms: u64,
         read: &mut Read,
+        directory_answer: &mut Option<bool>,
     ) -> Result<Step, AppError> {
         let bytes = item.item.doc_bytes()?;
         if let Err(error) = Verifier::check_item(envelope, item.item_type, &bytes) {
@@ -4629,7 +4695,8 @@ impl App {
                         return Ok(Step::Pass);
                     }
                     let body = body.clone();
-                    self.take_deny_op(&item.item, &body, change, read).await?;
+                    self.take_deny_op(&item.item, &body, change, read, directory_answer)
+                        .await?;
                     return Ok(Step::Pass);
                 }
                 self.note_list_op(
@@ -5297,6 +5364,25 @@ mod tests {
     use crate::testing::Fault;
     use pubky_dispatch_core::records::DAY_MS;
 
+    #[test]
+    fn test_provider_retry_keeps_declines_but_starts_with_fresh_service_observations() {
+        let mut attempt = FeedAttempt {
+            admission_declined: BTreeSet::from([7, 9]),
+            deny_directory_answer: Some(false),
+            ..FeedAttempt::default()
+        };
+        attempt.note_cursor(HeldCursor::Unknown);
+        attempt.note_cursor(HeldCursor::Clean);
+        assert_eq!(attempt.held_cursor, Some(HeldCursor::Unknown));
+
+        let mut retry = attempt.retry();
+        assert_eq!(retry.admission_declined, BTreeSet::from([7, 9]));
+        assert_eq!(retry.deny_directory_answer, None);
+        assert_eq!(retry.held_cursor, None);
+        retry.note_cursor(HeldCursor::Clean);
+        assert_eq!(retry.held_cursor, Some(HeldCursor::Clean));
+    }
+
     /// The stub still binds the item when the app skips its contents (Dispatch spec
     /// 13.6, Dispatch wire 6.3).
     #[tokio::test]
@@ -5366,7 +5452,9 @@ mod tests {
             if item_type == ItemType::Op {
                 assert!(SignedOp::peek(&item.item).is_err());
             }
-            let step = app.handle_chain(&item, &envelope, START, &mut read).await;
+            let step = app
+                .handle_chain(&item, &envelope, START, &mut read, &mut None)
+                .await;
             assert_eq!(step.unwrap(), Step::Pass);
             assert!(read.tx.is_empty());
         }

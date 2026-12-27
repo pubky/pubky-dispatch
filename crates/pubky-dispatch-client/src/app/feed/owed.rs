@@ -404,7 +404,10 @@ impl App {
     /// A call past the cursor, as a restore in place carries one, waits until the read
     /// reaches its item: the protocols it names are told the items before it first, and
     /// are told it at the start of the read after, whether or not the cursor got there.
-    pub(super) async fn retry_owed(&mut self) -> Result<RetryStatus, AppError> {
+    pub(super) async fn retry_owed(
+        &mut self,
+        directory_answer: &mut Option<bool>,
+    ) -> Result<RetryStatus, AppError> {
         let owed = self.owed_calls().await?;
         let due: super::super::records::ListDue = self
             .reader()
@@ -505,7 +508,10 @@ impl App {
                     let Some(body) = &kept_body else {
                         return Err(AppError::Store(crate::error::StoreError::Corrupt));
                     };
-                    match self.check_deny_op(op, body, *at_ms, &tx).await? {
+                    match self
+                        .check_deny_op(op, body, *at_ms, &tx, directory_answer)
+                        .await?
+                    {
                         DenyCheck::NotGenuine(reason) => {
                             self.events.push(AppEvent::DenyListChangeRefused {
                                 generation: *generation,
@@ -542,7 +548,10 @@ impl App {
                     let Some(body) = kept_body else {
                         return Err(AppError::Store(crate::error::StoreError::Corrupt));
                     };
-                    match self.check_deny_op(&op, &body, at_ms, &tx).await? {
+                    match self
+                        .check_deny_op(&op, &body, at_ms, &tx, directory_answer)
+                        .await?
+                    {
                         DenyCheck::Genuine => {
                             if !self.state.cert.has_permission(Permission::ListsRead) {
                                 self.apply_list_change(

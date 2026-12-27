@@ -88,6 +88,8 @@ pub(super) const GAP_HANDED: &str = "hgap";
 
 /// What comparing a page's `cursor` came to ([`App::compare_held_cursor`]).
 pub(crate) struct Compared {
+    /// This page's contribution to [`super::ReceiveReport::held_cursor`].
+    pub(crate) verdict: HeldCursor,
     /// A gap ahead to hand to the protocol as a `missed` item, not handed before: the
     /// `seq` reported and the position compared, which the event names. Handing it, in the page's transaction,
     /// owes a listing before the page's items (Dispatch spec 8.3 "Ahead").
@@ -190,9 +192,8 @@ impl App {
             .is_none_or(|lost| generation > lost)
     }
 
-    /// Compare a page's `cursor` with the app's position: the page's verdict, folded into
-    /// the read's ([`super::ReceiveReport::held_cursor`]), a gap ahead to hand over, and
-    /// the restore's check as the page settles it.
+    /// Compare a page's `cursor` with the app's position: the page's verdict,
+    /// a gap ahead to hand over, and the restore's check as the page settles it.
     pub(crate) async fn compare_held_cursor(
         &mut self,
         reported: u64,
@@ -213,10 +214,6 @@ impl App {
             .restore_cursor
             .is_some_and(|check| check.verdict.is_none());
         let verdict = judge(reported, self.furthest_sent().await?, current);
-        self.held_cursor_read = Some(
-            self.held_cursor_read
-                .map_or(verdict, |earlier| earlier.worse(verdict)),
-        );
         // The restore's check: settled at the first page read once the newest own
         // `identity.json` was confirmed after the restore; a later ahead ends a clean one.
         let mut restore = None;
@@ -249,7 +246,11 @@ impl App {
         }
         let HeldCursor::Ahead { held, position } = verdict else {
             self.held_ahead_told = None;
-            return Ok(Compared { gap: None, restore });
+            return Ok(Compared {
+                verdict,
+                gap: None,
+                restore,
+            });
         };
         // Told once for each higher report in a sequence while the app runs. A cooperative
         // move or a key change in place continues the sequence, so only a provider loss
@@ -273,7 +274,11 @@ impl App {
         let gap = handed
             .is_none_or(|(s, last)| s != sequence || held > last)
             .then_some((held, position));
-        Ok(Compared { gap, restore })
+        Ok(Compared {
+            verdict,
+            gap,
+            restore,
+        })
     }
 
     /// The current sequence, as the generation the newest own `identity.json`'s
