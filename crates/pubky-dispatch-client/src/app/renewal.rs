@@ -54,6 +54,24 @@ impl KeptRenewal<AppCert> {
     }
 }
 
+impl super::AppState {
+    /// A different listed certificate makes record work wait (Dispatch spec 4.2).
+    /// An absent listing is not a renewal. A different hash alone does not prove one.
+    pub(super) fn other_listed_cert(&self) -> Option<[u8; 32]> {
+        self.own_doc
+            .listed_cert(&self.meta.app_id)
+            .filter(|listed| *listed != self.cert.hash())
+    }
+
+    /// A record from another device must renew the certificate presented here
+    /// and match the keys this installation actually holds (Dispatch wire 3.8).
+    fn renews_own_cert(&self, cert: &AppCert) -> bool {
+        cert.signing_key() == self.keys.signing_public()
+            && cert.bundle_key() == self.keys.bundle_public()
+            && is_renewal(&self.cert, cert)
+    }
+}
+
 impl App {
     pub(super) fn kept_renewal(&self) -> Option<&AppCert> {
         self.state.renewal.as_ref().map(|kept| &kept.cert)
@@ -867,12 +885,7 @@ impl App {
         // app presents, which a kept record carries too, since a renewal taken signs it
         // anew: the Dispatch refuses it, and the renewal builds it anew (Dispatch spec 4.2,
         // "A kept record waits for its certificate").
-        if self
-            .state
-            .own_doc
-            .listed_cert(&self.state.meta.app_id)
-            .is_some_and(|listed| listed != self.state.cert.hash())
-        {
+        if self.state.other_listed_cert().is_some() {
             return Ok(false);
         }
         Box::pin(self.prepare_pending_members()).await?;
@@ -1009,9 +1022,7 @@ impl App {
         let cert = later.cert();
         if cert.hash() != self.state.cert.hash()
             && listed == Some(cert.hash())
-            && cert.signing_key() == self.state.keys.signing_public()
-            && cert.bundle_key() == self.state.keys.bundle_public()
-            && is_renewal(&self.state.cert, cert)
+            && self.state.renews_own_cert(cert)
         {
             if !self.record_members().await?.is_empty() {
                 // Unsigned edits still belong to the certificate they were given for.
@@ -1069,13 +1080,11 @@ impl App {
     pub(crate) async fn take_renewal_listed_elsewhere(
         &mut self,
     ) -> Result<Option<Listed>, AppError> {
-        let me = self.state.meta.app_id;
-        let doc = &self.state.own_doc;
-        let Some(listed) = doc.listed_cert(&me) else {
+        let Some(listed) = self.state.other_listed_cert() else {
             return Ok(None);
         };
         let held = self.kept_renewal().is_some_and(|r| r.hash() == listed);
-        if listed == self.state.cert.hash() || held || doc.lists_removed(&me) {
+        if held || self.state.own_doc.lists_removed(&self.state.meta.app_id) {
             return Ok(None);
         }
         let now = self.now();
@@ -1104,9 +1113,8 @@ impl App {
             }
             Err(error) => return Err(error),
         };
-        let listed_now = self.state.own_doc.listed_cert(&me);
-        self.renewal_looked_ms =
-            (listed_now.is_some_and(|l| l != self.state.cert.hash())).then_some(now);
+        // Taking the directory can change both the listing and the certificate.
+        self.renewal_looked_ms = self.state.other_listed_cert().map(|_| now);
         Ok(Some(found))
     }
 
@@ -1360,17 +1368,11 @@ impl App {
         at: Option<(u64, u64)>,
         accepted: bool,
     ) -> Result<(), AppError> {
-        let Some(listed) = self.state.own_doc.listed_cert(&self.state.meta.app_id) else {
+        let Some(listed) = self.state.other_listed_cert() else {
             return Ok(());
         };
-        if listed == self.state.cert.hash() {
-            return Ok(());
-        }
-        let cert = shown.cert().clone();
-        let shown_carries_it = cert.signing_key() == self.state.keys.signing_public()
-            && cert.bundle_key() == self.state.keys.bundle_public()
-            && is_renewal(&self.state.cert, &cert)
-            && cert.hash() == listed;
+        let cert = shown.cert();
+        let shown_carries_it = self.state.renews_own_cert(cert) && cert.hash() == listed;
         // A kept renewal not taken, as on a base left unread, may still be the one the
         // Dispatch's record carries; that record, when the answer shows it, goes first.
         if !shown_carries_it
@@ -1387,7 +1389,7 @@ impl App {
             // refused for its certificate, and read as the app not current.
             // One the protocols can't run with is refused, and the app goes on with the
             // certificate it presents.
-            Box::pin(self.take_later(cert, shown.clone(), at, accepted)).await?;
+            Box::pin(self.take_later(cert.clone(), shown.clone(), at, accepted)).await?;
         }
         Ok(())
     }
