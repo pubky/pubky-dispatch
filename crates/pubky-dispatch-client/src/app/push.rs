@@ -5,8 +5,9 @@
 //! 1. **Start** (`PUT /push` without handles): the service mints a push key, or answers the
 //!    registration it holds for the same relay, unchanged. A start replaces a registration
 //!    only when it names that registration's push key (`replaces`): that is how the app
-//!    rotates its push key or moves to another relay. A start for another relay without
-//!    `replaces` is `409 conflict` naming the current key, which the app then names.
+//!    rotates its push key, takes over after a restore or moves to another relay.
+//!    A start for another relay without `replaces` gets `409 conflict` with the current
+//!    key, which the app then names.
 //! 2. **Relay**: the device registers its token with the vendor's relay, bound to that push
 //!    key, through [`HttpPushRelay`] (for the reference relay's `POST /v1/register`) or the
 //!    host's own [`PushRelay`]; the relay answers an opaque handle.

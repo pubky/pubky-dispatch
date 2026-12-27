@@ -145,6 +145,37 @@ async fn test_push_starts_registers_with_the_relay_and_sets_the_handle() {
 }
 
 #[tokio::test]
+async fn test_push_restore_keeps_a_shared_registration() {
+    for synced in [false, true] {
+        let w = World::new();
+        let mut old = w.join("wallet").await;
+        old.receive(None).await.unwrap();
+        let relay = FakeRelay::default();
+        old.register_push(&relay, RELAY, "old").await.unwrap();
+        let shared = old.push_handles().await.unwrap().unwrap();
+        let key = shared.push_key;
+        let backup = old.backup().await.unwrap();
+        let mut new = super::pause::restore_elsewhere(&w, &backup).await;
+        new.receive(None).await.unwrap();
+        if synced {
+            new.take_device_push_handles(shared).await.unwrap();
+        } else {
+            new.set_multi_device(true).await.unwrap();
+        }
+
+        new.register_push(&relay, RELAY, "new").await.unwrap();
+        let (_, current, handles) = w.dispatch.push_of(&new.app_id()).unwrap();
+        assert_eq!(current, key);
+        assert_eq!(relay.last().2, key);
+        assert!(handles.contains(&relay.last().3));
+        if synced {
+            assert_eq!(handles.len(), 2);
+            assert!(handles.contains(&relay.taken.lock().unwrap()[0].3));
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_push_unregister_on_the_old_device_preserves_the_restored_devices_handle() {
     let w = World::new();
     let mut old = w.join("wallet").await;
