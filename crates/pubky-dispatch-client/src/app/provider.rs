@@ -925,10 +925,11 @@ impl App {
                 // A bounded signed read can establish service again without writing the cursor.
                 let answer = self.service_freeze().await;
                 if let Err(error) = answer
-                    && !matches!(
-                        error.unkept(),
-                        AppError::Dispatch(_) | AppError::Transport(_)
-                    )
+                    && (error.gave_way()
+                        || !matches!(
+                            error.unkept(),
+                            AppError::Dispatch(_) | AppError::Transport(_)
+                        ))
                 {
                     return Err(error);
                 }
@@ -1025,7 +1026,8 @@ impl App {
     /// After a step of a move or a loss failed at a service: read the own `identity.json`
     /// from the Homeserver, since the identity may have gone elsewhere meanwhile, for example
     /// to a provider loss declared because that service is gone (Dispatch spec 12.5 "Abort").
-    /// Only a failed call is looked into; a failed read changes nothing.
+    /// Only a failed call is looked into, not one the app ended itself; a failed read changes
+    /// nothing.
     pub(crate) async fn look_for_newer_doc(&mut self, error: &AppError) {
         // A list upload refused for deny room may be waiting on a loss a newer declaration
         // ends, so it looks too (Dispatch spec 12.6).
@@ -1033,11 +1035,12 @@ impl App {
             error.unkept(),
             AppError::Refused(super::Refusal::DenyListFull { .. })
         );
-        if !(refused_room
-            || matches!(
-                error.unkept(),
-                AppError::Dispatch(_) | AppError::Transport(_)
-            ))
+        if error.gave_way()
+            || !(refused_room
+                || matches!(
+                    error.unkept(),
+                    AppError::Dispatch(_) | AppError::Transport(_)
+                ))
             || self.needs_reload()
         {
             return;
@@ -1494,8 +1497,10 @@ impl App {
     /// any more, by its signed word now ([`App::service_freeze`]; Dispatch spec 12.5 "Abort").
     /// The move record goes; another freeze it holds the account under replaces it.
     async fn move_cancelled(&mut self, freeze: &Freeze) -> Result<bool, AppError> {
-        let Ok(now) = self.service_freeze().await else {
-            return Ok(false);
+        let now = match self.service_freeze().await {
+            Ok(now) => now,
+            Err(error) if error.gave_way() => return Err(error),
+            Err(_) => return Ok(false),
         };
         match now {
             Some(shown) if shown.hash() == freeze.hash() => Ok(false),

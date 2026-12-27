@@ -37,6 +37,7 @@
 //! stack holds only a pointer to the call's state, debug builds included.
 
 mod chain;
+mod checked;
 mod deletion;
 mod display;
 mod error;
@@ -89,7 +90,7 @@ mod send;
 #[cfg(test)]
 mod tests;
 
-pub use calls::{WaitingCall, WaitingCalls};
+pub use calls::{ReadsGiveWay, WaitingCall, WaitingCalls};
 pub use chain::{HELD_MARKS, STUBS_KEPT_FOR_MS};
 pub use display::{DisplayRead, DisplayReceipt};
 pub use error::{Alarm, AppError, KeptAhead, Refusal, WontDeliver};
@@ -777,6 +778,8 @@ pub(crate) struct AppState {
     pub(crate) held: BTreeMap<u64, HeldEntry>,
     deletions: deletion::Observations,
     deletion_receipts: deletion::Receipts,
+    /// The certificates and stored writes whose signatures verified. In memory only.
+    checked: checked::CheckedWrites,
     /// The indexes of histories opened from the store. In memory only.
     open_indexes: history::OpenIndexes,
     /// The indexes the Homeserver answered for and didn't give. In memory only.
@@ -937,9 +940,6 @@ pub struct App {
     /// only.
     directory_failed_ms: Option<u64>,
     events: Vec<AppEvent>,
-    /// Whether an owed call holds the read, as the last retry of `owed/` left it, and set as
-    /// calls are owed. In memory only.
-    owed_known: Option<bool>,
     /// How far each protocol has been told, (generation, `seq`), as `told/<name>` keeps it
     /// and as the read under way moved it (`order` module): a protocol is told nothing past
     /// the item right after its position ([`App::may_tell`]).
@@ -1225,7 +1225,6 @@ impl App {
             directory_asked: Vec::new(),
             directory_failed_ms: None,
             events: Vec::new(),
-            owed_known: None,
             told: order::Positions::new(),
             told_kept: order::Positions::new(),
             told_loaded: false,
@@ -1411,6 +1410,7 @@ impl App {
                 held: BTreeMap::new(),
                 deletions: BTreeMap::new(),
                 deletion_receipts: BTreeMap::new(),
+                checked: checked::CheckedWrites::default(),
                 open_indexes: history::OpenIndexes::default(),
                 withheld_indexes: history::WithheldIndexes::default(),
                 compared_copies: history::ComparedCopies::default(),
@@ -1731,6 +1731,7 @@ impl App {
             held: reader.scan_numbered("held/").await?,
             deletions: deletion::load(reader).await?,
             deletion_receipts: deletion::load_receipts(reader).await?,
+            checked: checked::CheckedWrites::default(),
             open_indexes: history::OpenIndexes::default(),
             withheld_indexes: history::WithheldIndexes::default(),
             compared_copies: history::ComparedCopies::default(),
@@ -3523,6 +3524,7 @@ impl App {
         self.forget_unawaited();
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
+        self.state.checked = checked::CheckedWrites::default();
         self.state.open_indexes.clear();
         self.state.withheld_indexes = history::WithheldIndexes::default();
         self.state.compared_copies = history::ComparedCopies::default();
@@ -3716,7 +3718,9 @@ impl App {
             self.own_lists = None;
             self.validate_waiting_state()?;
             self.check_saved_records()?;
-            self.client = self.own_read_client()?;
+            let mut client = self.own_read_client()?;
+            client.keep_reads_giving_way(&self.client);
+            self.client = client;
             display::restore(&self.client, &self.state)?;
             self.service_time_dirty = false;
             // The reload is done only once the kept duty events it may owe the host are
@@ -4056,7 +4060,8 @@ impl App {
         Ok(())
     }
 
-    fn install_client(&mut self, client: DispatchClient) {
+    fn install_client(&mut self, mut client: DispatchClient) {
+        client.keep_reads_giving_way(&self.client);
         self.client = client;
         self.client
             .hold_own_writes(self.recovery_required().map(|n| n.generation));

@@ -1166,6 +1166,39 @@ impl Reader {
             .collect()
     }
 
+    /// The entries of the time index `prefix` up to `cutoff`, oldest first: the time and the name
+    /// of each key, `<prefix><time>/<name>`, whose time is a [`key::num`] and so sorts as one.
+    /// While the oldest entry is a later one, it is the only one read.
+    pub(crate) async fn scan_until(
+        &self,
+        prefix: &str,
+        cutoff: u64,
+    ) -> Result<Vec<(u64, String)>, AppError> {
+        // No time is later than the last one there is.
+        let later = cutoff.checked_add(1).map(key::num);
+        let end = later
+            .as_ref()
+            .map(|later| format!("{prefix}{later}").into_bytes());
+        let oldest = self
+            .store
+            .scan(&self.ns, prefix.as_bytes(), None, 1)
+            .await?;
+        let is_later = |key: &Vec<u8>| end.as_ref().is_some_and(|end| key > end);
+        if oldest.first().is_none_or(|(key, _)| is_later(key)) {
+            return Ok(Vec::new());
+        }
+        let entries = self
+            .scan_after::<()>(prefix, None, later.as_deref())
+            .await?;
+        Ok(entries
+            .into_iter()
+            .filter_map(|(rest, ())| {
+                let (at, name) = rest.split_once('/')?;
+                Some((parse_num(at).ok()?, name.to_owned()))
+            })
+            .collect())
+    }
+
     /// Every record under `prefix` keyed by a zero-padded number.
     pub(crate) async fn scan_numbered<T: DeserializeOwned>(
         &self,
@@ -1561,6 +1594,31 @@ mod tests {
         // Another namespace never reads the app's records.
         assert!(store.scan("client/b", b"", None, 10).unwrap().is_empty());
     }
+
+    /// A time index is read up to its cutoff and no further, and to its end at the last number
+    /// there is.
+    #[tokio::test]
+    async fn test_scan_until_reads_through_its_cutoff() {
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let times = [4, 5, 6, u64::MAX - 1, u64::MAX];
+        let mut tx = Tx::new("client/a");
+        for at in times {
+            tx.put(&format!("time/{}/a", key::num(at)), &()).unwrap();
+        }
+        tx.commit(&store).await.unwrap();
+        let ns = "client/a".into();
+        let reader = Reader { ns, store };
+        for (cutoff, through) in [(3, 0), (4, 1), (5, 2), (u64::MAX - 1, 4), (u64::MAX, 5)] {
+            let read = reader.scan_until("time/", cutoff).await.unwrap();
+            let expected: Vec<_> = times
+                .iter()
+                .take(through)
+                .map(|at| (*at, "a".to_owned()))
+                .collect();
+            assert_eq!(read, expected, "{cutoff}");
+        }
+    }
+
     /// Every key goes but those under a kept prefix: a kept prefix's stems, their other
     /// branches, keys that aren't text and the kept prefixes without their end included.
     #[test]

@@ -545,6 +545,22 @@ impl Recorder {
     }
 }
 
+/// A request held back, counted until it goes or its caller gives it up.
+struct Waiting<'a>(&'a Mutex<usize>);
+
+impl<'a> Waiting<'a> {
+    fn count(waiting: &'a Mutex<usize>) -> Self {
+        *lock(waiting) += 1;
+        Self(waiting)
+    }
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        *lock(self.0) -= 1;
+    }
+}
+
 impl Recorder {
     fn carry<'a>(
         &'a self,
@@ -555,11 +571,10 @@ impl Recorder {
             // Held back, the request isn't on its way yet: it takes its place in the trace
             // when it goes.
             if self.holds_back(&request) {
-                *lock(&self.waiting) += 1;
+                let _waiting = Waiting::count(&self.waiting);
                 while lock(&self.held_back).is_some() {
                     tokio::task::yield_now().await;
                 }
-                *lock(&self.waiting) -= 1;
             }
             if let Some(first) = first {
                 first.check()?;
@@ -1298,6 +1313,19 @@ mod tests {
         assert_eq!(first.map(|answer| answer.status), Ok(200));
         assert_eq!(recorder.held_back_now(), 0);
         assert_eq!(inner.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_held_back_request_its_caller_gives_up_is_not_counted() {
+        use futures_util::FutureExt as _;
+        let (recorder, inner) = recorder();
+        recorder.hold_back("POST", "/ops");
+        let mut held = recorder.send(post("/v1/abc/ops"));
+        assert!(held.as_mut().now_or_never().is_none());
+        assert_eq!(recorder.held_back_now(), 1);
+        drop(held);
+        assert_eq!(recorder.held_back_now(), 0);
+        assert!(inner.requests().is_empty());
     }
 
     #[test]

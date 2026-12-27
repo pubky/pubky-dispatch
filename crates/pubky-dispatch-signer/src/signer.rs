@@ -2422,15 +2422,16 @@ impl Signer {
     /// ([`Signer::judge_backup`]). Another install's backup that builds on what the mark built
     /// on and isn't the mark itself is a losing delivery's, whatever its version, and is
     /// written over.
-    /// Another install's that passes, one that doesn't open, or none where this signer has
-    /// written one, is written over only while the Dispatch still holds the newest version this
-    /// signer delivered: then no other install has taken over, since one that takes over
-    /// delivers before it writes its backup, and no earlier account or version is back at the
-    /// service, where another install may sign. Only a hand-over's take-over writes over the
-    /// backup of the version handed over without asking. Returns the alert the write raises, if
-    /// any, and the proof the write takes: a backup there that opens and passes is a verified
-    /// copy, and its removals, its revoked App IDs and picked times included, are kept in the
-    /// records first (Dispatch spec 12.8).
+    /// Another install's that passes, this install's own of a generation before the mark's, one
+    /// that doesn't open, or none where this signer has written one, is written over only while
+    /// the Dispatch still holds the newest version this signer delivered: then no other install
+    /// has taken over, since one that takes over delivers before it writes its backup, and no
+    /// earlier account or version is back at the service, where another install may sign and
+    /// a backup above the service's copy stops a recovery with the key alone. Only a
+    /// hand-over's take-over writes over the backup of the version handed over without asking.
+    /// Returns the alert the write raises, if any, and the proof the write takes: a backup there
+    /// that opens and passes is a verified copy, and its removals, its revoked App IDs and
+    /// picked times included, are kept in the records first (Dispatch spec 12.8).
     ///
     /// The Homeserver has no conditional write, so a backup written between this read and
     /// the write can't be told apart: the check narrows the race to that window.
@@ -2475,10 +2476,16 @@ impl Signer {
                     // handed over isn't of an install that signs: its signer writes none until
                     // an abort or a take-back, whose backups are judged above, and it keeps its
                     // key until it sees this one (Dispatch wire 3.12).
+                    // This install's own may be of a generation it declared lost since, which
+                    // the service may have back: a recovery with the key there needs that
+                    // backup, or none. The generation tells it, not the account, which the
+                    // service can keep over such a loss.
                     let newest = self.state.newest.as_ref();
                     let handed_over = self.state.handover_outcome
                         && newest.and_then(|n| n.prev) == Some(found.identity_doc.hash());
-                    if found.identity_doc.body().signer != self.state.install
+                    let lost_generation = (self.state.newest_doc()?)
+                        .is_some_and(|mark| found.identity_doc.generation() < mark.generation());
+                    if (found.identity_doc.body().signer != self.state.install || lost_generation)
                         && !self.state.recovering
                         && !handed_over
                     {

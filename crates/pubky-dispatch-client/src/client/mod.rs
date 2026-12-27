@@ -654,6 +654,19 @@ fn is_token(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
 }
 
+/// While this is held, no request of the client gives way ([`DispatchClient::to_its_end`]).
+pub(crate) struct ToItsEnd {
+    slot: Arc<Mutex<Weak<WaitingCalls>>>,
+    calls: Weak<WaitingCalls>,
+}
+
+impl Drop for ToItsEnd {
+    fn drop(&mut self) {
+        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
+        *slot = std::mem::take(&mut self.calls);
+    }
+}
+
 /// A client for one account at one Dispatch, acting with one set of credentials.
 pub struct DispatchClient {
     origin: String,
@@ -668,6 +681,9 @@ pub struct DispatchClient {
     pub(crate) own_reads: Option<Arc<own::OwnReads>>,
     /// The calls the requests give way to, for as long as whoever set them holds them.
     gives_way_to: Mutex<Weak<WaitingCalls>>,
+    /// As `gives_way_to`, for the `GET`s alone. Set on the app's own client, and shared by the one
+    /// that takes its place ([`Self::keep_reads_giving_way`]).
+    reads_give_way_to: Arc<Mutex<Weak<WaitingCalls>>>,
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,
 }
@@ -729,6 +745,7 @@ impl DispatchClient {
             own_hold: None,
             own_reads: None,
             gives_way_to: Mutex::default(),
+            reads_give_way_to: Arc::default(),
             transport,
             clock,
         })
@@ -861,6 +878,49 @@ impl DispatchClient {
             .gives_way_to
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = calls;
+    }
+
+    /// Have each `GET` give way to a call that waits in `calls`, until the caller drops them.
+    pub(crate) fn reads_give_way_to(&self, calls: Weak<WaitingCalls>) {
+        *self
+            .reads_give_way_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = calls;
+    }
+
+    /// Have each request give way as the reads do, for a batch kept already that is sent again.
+    pub(crate) fn give_way_as_reads(&self) {
+        let calls = self
+            .reads_give_way_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        self.give_way_to(calls);
+    }
+
+    /// Have no request of this client, or of the one that takes its place, give way until what
+    /// this returns is dropped. The reads give way again then.
+    pub(crate) fn to_its_end(&self) -> ToItsEnd {
+        self.give_way_to(Weak::new());
+        let slot = Arc::clone(&self.reads_give_way_to);
+        let calls = std::mem::take(&mut *slot.lock().unwrap_or_else(PoisonError::into_inner));
+        ToItsEnd { slot, calls }
+    }
+
+    /// Have the reads of this client, which takes the place of `before`, give way as those did.
+    pub(crate) fn keep_reads_giving_way(&mut self, before: &Self) {
+        self.reads_give_way_to = Arc::clone(&before.reads_give_way_to);
+    }
+
+    /// The calls that a request with this method gives way to as a read.
+    fn read_gives_way_to(&self, method: &str) -> Option<Arc<WaitingCalls>> {
+        if method != "GET" {
+            return None;
+        }
+        self.reads_give_way_to
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
     }
 
     /// Whether a call waits now that the requests give way to.
@@ -1306,12 +1366,17 @@ impl DispatchClient {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .upgrade();
+                let read = self.read_gives_way_to(&request.method);
+                // A read that nobody waits for any more isn't begun.
+                if read.as_ref().is_some_and(|calls| calls.any()) {
+                    return Err(TransportError::GaveWay.into());
+                }
                 let sent = if self.account == self.credentials.identity() {
                     self.transport.send(request)
                 } else {
                     self.transport.send_to_another(request)
                 };
-                match calls {
+                match calls.or(read) {
                     // The request is looked at first: an answer that came isn't given up.
                     Some(calls) => match select(sent, pin!(calls.called())).await {
                         Either::Left((answer, _)) => answer,

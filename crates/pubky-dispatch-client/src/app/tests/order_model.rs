@@ -1831,7 +1831,7 @@ fn test_order_model_listing_waiting_for_one_protocols_key_lets_the_other_go_on()
     // listing of `tasks` waits for it, the full key bundle is asked for again, and the
     // read says so; `chat` is listed and goes on. Once the key is back, `tasks` is listed
     // and gets its later entry.
-    on_a_thread(async {
+    let check = |list_explicitly: bool| async move {
         let mut b = Bench::new(2, 100).await;
         let held = b.app.state.scope_keys.keys.clone();
         b.app
@@ -1878,11 +1878,26 @@ fn test_order_model_listing_waiting_for_one_protocols_key_lets_the_other_go_on()
         }
         b.app.commit(tx).await.unwrap();
         b.app.state.scope_keys.keys = held;
+        if list_explicitly {
+            assert!(!b.app.list_collections().await.unwrap());
+            assert!(!b.app.listing_owed().await.unwrap());
+            b.w.clock.advance_ms(crate::app::keys::KEY_REQUEST_RETRY_MS);
+            let events = b.read().await.events;
+            assert!(
+                !events.iter().any(|event| matches!(
+                    event,
+                    AppEvent::ListingWaitsForKey | AppEvent::FullBundleRequested
+                )),
+                "{events:?}"
+            );
+        }
         b.quiet(false).await;
         assert!(!b.app.listing_owed().await.unwrap());
         assert_eq!(b.taken("tasks").0, [missed, tasks_later]);
         b.finish().await;
-    });
+    };
+    on_a_thread(check(false));
+    on_a_thread(check(true));
 }
 
 #[test]

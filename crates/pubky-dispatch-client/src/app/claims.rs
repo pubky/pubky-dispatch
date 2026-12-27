@@ -1784,7 +1784,7 @@ impl App {
             .scan::<SignedDoc>(&prefix)
             .await?
             .into_iter()
-            .filter_map(|(_, signed)| AppCert::verify(&signed, &identity).ok())
+            .filter_map(|(_, signed)| self.state.checked.cert(&signed, &identity).ok())
             .collect())
     }
 

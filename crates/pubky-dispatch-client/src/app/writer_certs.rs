@@ -160,7 +160,8 @@ impl App {
         if let Some(cert) = cache.by_hash.get(&hash) {
             return cert.clone();
         }
-        let cert = AppCert::verify(signed, &self.state.meta.identity).ok();
+        let identity = &self.state.meta.identity;
+        let cert = self.state.checked.cert(signed, identity).ok();
         cache.by_hash.insert(hash, cert.clone());
         cert
     }

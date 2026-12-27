@@ -10,6 +10,7 @@ use super::{
     Collection, HeldRecord, HeldRow, RecordContent, SharedRecord, collection_prefix, record_key_of,
     store_corrupt,
 };
+use crate::app::checked::CheckedWrites;
 use crate::app::state::{SCAN_PAGE, decode, key};
 use crate::app::{AppError, ProtocolSet, uploaded};
 use crate::store::StateStore;
@@ -31,6 +32,7 @@ pub(in crate::app) fn records<'a>(
     let mut after = None;
     let mut last_page = false;
     let mut installed = None;
+    let checked = CheckedWrites::default();
     let mut done = false;
     std::iter::from_fn(move || {
         while let (false, Some(index)) = (done, &index) {
@@ -72,7 +74,7 @@ pub(in crate::app) fn records<'a>(
                     &key,
                     &decode(&value)?,
                     (installed, selected),
-                    (naming, protocols),
+                    (naming, protocols, &checked),
                     &members,
                 )
             });
@@ -127,7 +129,11 @@ fn read(
     key: &[u8; 32],
     row: &HeldRow,
     (installed, selected): (&AppCert, &AppCert),
-    (naming, protocols): (&pubky_dispatch_core::ident::NamingKey, &ProtocolSet),
+    (naming, protocols, checked): (
+        &pubky_dispatch_core::ident::NamingKey,
+        &ProtocolSet,
+        &CheckedWrites,
+    ),
     members: &[Collection],
 ) -> Result<Option<SharedRecord>, AppError> {
     let bytes = store
@@ -148,12 +154,12 @@ fn read(
         return Ok(None);
     }
     let identity = installed.identity();
-    let signed = held.signed_write(&identity)?;
+    let signed = held.signed_write(&identity, checked)?;
     let OpKind::RecordPut(put) = &signed.body().kind else {
         return Err(store_corrupt());
     };
     held.check_put(put, key, collection, &identity, naming, None)?;
-    held.check_delete(key, collection, &identity, naming, None)?;
+    held.check_delete(key, collection, &identity, naming, None, checked)?;
     let epoch = put.value_sealed.data_epoch;
     let mut keys = ScopeKeys::default();
     for name in std::iter::once(scope.as_str()).chain(pubky_dispatch_core::scopes::parent(scope)) {

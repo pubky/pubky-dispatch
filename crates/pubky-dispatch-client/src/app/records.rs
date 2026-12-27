@@ -64,6 +64,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 
 use super::batch::OpBatch;
+use super::checked::CheckedWrites;
 use super::error::{Alarm, Refusal};
 use super::events::{AppEvent, Duty};
 use super::order::{Handover, Kept};
@@ -903,6 +904,7 @@ impl HeldRecord {
         naming: &NamingKey,
         protocols: &super::ProtocolSet,
         natural: Option<&[u8]>,
+        checked: &CheckedWrites,
     ) -> Result<Option<Self>, AppError> {
         let Some(held) = held else { return Ok(None) };
         let Some(collection) = protocols
@@ -912,12 +914,12 @@ impl HeldRecord {
         else {
             return Ok(None);
         };
-        let op = held.signed_write(identity)?;
+        let op = held.signed_write(identity, checked)?;
         let OpKind::RecordPut(put) = &op.body().kind else {
             return Err(store_corrupt());
         };
         held.check_put(put, key, &collection, identity, naming, natural)?;
-        held.check_delete(key, &collection, identity, naming, natural)?;
+        held.check_delete(key, &collection, identity, naming, natural, checked)?;
         Ok(Some(held))
     }
 
@@ -930,6 +932,7 @@ impl HeldRecord {
         identity: &[u8; 32],
         naming: &NamingKey,
         natural: Option<&[u8]>,
+        checked: &CheckedWrites,
     ) -> Result<(), AppError> {
         let Some(follow) = &self.follow else {
             return Ok(());
@@ -937,7 +940,7 @@ impl HeldRecord {
         let Some(SignedDelete { op, cert, .. }) = &follow.delete else {
             return Ok(());
         };
-        let (_, op) = stored_write(op, cert, &follow.applied.item_hash, identity)?;
+        let (_, op) = checked.stored_write(op, cert, &follow.applied.item_hash, identity)?;
         let OpKind::RecordPut(put) = &op.body().kind else {
             return Err(store_corrupt());
         };
@@ -948,8 +951,12 @@ impl HeldRecord {
     }
 
     /// Verify the cached writer, certificate and item hash (Dispatch wire 6.2).
-    pub(super) fn signed_write(&self, identity: &[u8; 32]) -> Result<SignedOp, AppError> {
-        let (writer, op) = stored_write(&self.op, &self.cert, &self.item_hash, identity)?;
+    pub(super) fn signed_write(
+        &self,
+        identity: &[u8; 32],
+        checked: &CheckedWrites,
+    ) -> Result<SignedOp, AppError> {
+        let (writer, op) = checked.stored_write(&self.op, &self.cert, &self.item_hash, identity)?;
         if writer != self.writer {
             return Err(store_corrupt());
         }
@@ -1249,24 +1256,6 @@ impl HeldRecord {
             divergent,
         }
     }
-}
-
-/// A stored write and its writer, verified with the certificate and the item hash stored with it
-/// (Dispatch wire 6.2).
-fn stored_write(
-    op: &SignedDoc,
-    cert: &SignedDoc,
-    item_hash: &[u8; 32],
-    identity: &[u8; 32],
-) -> Result<([u8; 16], SignedOp), AppError> {
-    let cert = AppCert::verify(cert, identity).map_err(|_| store_corrupt())?;
-    let writer = cert.app_id();
-    let op = SignedOp::verify(op, &cert.signing_key(), identity, Some(&writer))
-        .map_err(|_| store_corrupt())?;
-    if op.item_hash()? != *item_hash {
-        return Err(store_corrupt());
-    }
-    Ok((writer, op))
 }
 
 /// The data epoch a kept `record.put` seals its value at.
@@ -1894,6 +1883,7 @@ impl App {
             &self.state.naming,
             &self.protocols,
             natural,
+            &self.state.checked,
         )
     }
 
@@ -2493,7 +2483,8 @@ impl App {
     ///
     /// A rollback for signed evidence of misbehaviour, an alarm, a refusal of the app's
     /// rules, or a failed commit. A failed call isn't one: it reads as
-    /// [`KeptReason::DispatchRefused`] or [`KeptReason::Unreachable`].
+    /// [`KeptReason::DispatchRefused`] or [`KeptReason::Unreachable`]. A call the app ended itself
+    /// is ([`App::reads_give_way_to`]): [`crate::error::TransportError::GaveWay`].
     pub async fn read_record_fresh(
         &mut self,
         target: &RecordTarget,
@@ -2580,6 +2571,7 @@ impl App {
                 Ok((Fetched::NotHosted(error), _)) => {
                     KeptReason::Unreachable(AppError::Dispatch(*error).to_string())
                 }
+                Err(error) if error.gave_way() => return Err(error),
                 Err(AppError::Dispatch(ClientError::Dispatch { code, .. }))
                     if code.retry() == pubky_dispatch_core::http::Retry::No =>
                 {
@@ -3279,7 +3271,10 @@ impl App {
         pages: &mut u32,
         budget: Option<&super::CallBudget>,
     ) -> Result<Listing, AppError> {
-        let Some(due) = self.reader().get::<ListDue>(LIST_DUE).await? else {
+        let due = self.reader().get::<ListDue>(LIST_DUE).await?;
+        // An explicit listing between reads can have cleared the last wait.
+        self.listing_waits = false;
+        let Some(due) = due else {
             return Ok(Listing::NotDue);
         };
         // Every writer names registered protocols: a listing owed to another could never
@@ -3291,7 +3286,6 @@ impl App {
         {
             return Err(AppError::Store(crate::error::StoreError::Corrupt));
         }
-        self.listing_waits = false;
         self.listed_every = false;
         self.listing_record_unread = false;
         // The protocols whose listing is made now, in registration order: one owed outside
@@ -4591,7 +4585,7 @@ impl App {
             && !certs.known.iter().any(|cert| cert.hash() == listed)
             && !self.directory_asked.contains(&listed)
         {
-            let answered = self.reads_directory().await;
+            let answered = self.reads_directory().await?;
             if answered {
                 self.directory_asked.push(listed);
             }
@@ -4879,7 +4873,7 @@ impl App {
         };
         let view = evidence
             .cert
-            .and_then(|signed| AppCert::verify(signed, &identity).ok())
+            .and_then(|signed| self.state.checked.cert(signed, &identity).ok())
             .and_then(verify);
         let mut candidates: Vec<AppCert> = vec![self.state.cert.clone()];
         candidates.extend(self.kept_renewal().cloned());
@@ -4888,7 +4882,7 @@ impl App {
         let mut known: Vec<(AppCert, SignedOp)> =
             candidates.into_iter().filter_map(verify).collect();
         if view.is_none() && known.is_empty() {
-            if !self.reads_directory().await {
+            if !self.reads_directory().await? {
                 return Ok(None);
             }
             known = self
@@ -4910,10 +4904,20 @@ impl App {
 
     /// Read the own directory for the certificate of a write's writer, and note whether it
     /// answered: a write that isn't taken without an answer may be with the next one.
-    async fn reads_directory(&mut self) -> bool {
-        let answered = self.refresh_own_apps().await.is_ok();
+    ///
+    /// # Errors
+    ///
+    /// A read the app ended itself, which says neither.
+    async fn reads_directory(&mut self) -> Result<bool, AppError> {
+        let read = self.refresh_own_apps().await;
+        if let Err(error) = &read
+            && error.gave_way()
+        {
+            return read.map(|()| false);
+        }
+        let answered = read.is_ok();
         self.directory_failed_ms = (!answered).then(|| self.now());
-        answered
+        Ok(answered)
     }
 
     /// The certificate a write is judged with (Dispatch wire 6.2 "Accepting a write" steps 1,
@@ -5015,7 +5019,7 @@ impl App {
             {
                 seen.push(key);
                 if let Ok(signed) = super::state::decode::<SignedDoc>(value)
-                    && let Ok(cert) = AppCert::verify(&signed, &identity)
+                    && let Ok(cert) = self.state.checked.cert(&signed, &identity)
                 {
                     certs.push(cert);
                 }
@@ -5044,7 +5048,7 @@ impl App {
             .scan::<SignedDoc>(prefix)
             .await?
             .into_iter()
-            .filter_map(|(_, signed)| AppCert::verify(&signed, &identity).ok())
+            .filter_map(|(_, signed)| self.state.checked.cert(&signed, &identity).ok())
             .collect())
     }
 
@@ -5197,7 +5201,7 @@ impl App {
             return Ok(None);
         }
         let identity = &self.state.meta.identity;
-        let previous = held.signed_write(identity)?;
+        let previous = held.signed_write(identity, &self.state.checked)?;
         let OpKind::RecordPut(put) = &previous.body().kind else {
             return Err(store_corrupt());
         };
