@@ -248,21 +248,55 @@ const UPDATE_TRIES: usize = 4;
 /// ([`App::list_collections_if_due`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Listing {
-    /// None is owed.
-    NotDue,
+    /// None is owed, or none of those owed can be made now.
+    NotDue {
+        /// A protocol's listing waits for a scope key.
+        waiting: bool,
+    },
     /// Made to its end.
-    Listed,
+    Listed {
+        /// Another protocol's listing waits for a scope key.
+        waiting: bool,
+        /// Set when it was made for every protocol.
+        every: Option<ListedBefore>,
+    },
     /// Owed, and waiting for a scope key the certificate lacks.
     WaitsForKey,
-    /// Begun or carried on, and stopped on the read's page budget: the next read goes on.
-    Unfinished,
+    /// Begun or carried on, and stopped: on the read's page budget, before an upload a page
+    /// doesn't cover, or for the reader certificate the service holds. The next read goes on.
+    Unfinished {
+        /// It stopped for the reader certificate, and the app's own record in the directory
+        /// doesn't verify (`records/page_reader.rs`).
+        record_unread: bool,
+    },
 }
 
-/// How one collection's listing ended: listed to its end, or stopped on the page budget,
-/// with the records listed either way.
+impl Listing {
+    /// Whether a protocol's listing waits for a scope key while the read goes on for the
+    /// others.
+    pub(crate) fn one_waits(self) -> bool {
+        matches!(
+            self,
+            Self::NotDue { waiting: true } | Self::Listed { waiting: true, .. }
+        )
+    }
+}
+
+/// A listing a read made for every protocol before it hands any item, or any of the page it
+/// reads next: it covers a gap ahead that page shows (`feed.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ListedBefore {
+    /// The lowest position, (generation, `seq`), a page of it was read at, in this read or
+    /// an earlier one ([`ListProgress::since`]). `None` when it asked for no page: it then
+    /// covers nothing before a checkpoint.
+    pub(crate) since: Option<(u64, u64)>,
+}
+
+/// How one collection's listing ended: listed to its end, or stopped
+/// ([`Listing::Unfinished`]), with the records listed either way.
 enum Listed {
     Done(u64),
-    Paused(u64),
+    Paused { records: u64, record_unread: bool },
 }
 
 /// `list_at`: how far an owed listing got, kept with each page it takes.
@@ -3002,7 +3036,7 @@ impl App {
                 )
                 .await?;
             Ok(match listed {
-                Listed::Paused(records) => CollectionListed {
+                Listed::Paused { records, .. } => CollectionListed {
                     records,
                     more: true,
                 },
@@ -3042,7 +3076,10 @@ impl App {
             let spent =
                 budget.is_some_and(|budget| *pages < LISTING_PAGES_PER_READ && self.spent(budget));
             if *pages == 0 || spent {
-                return Ok(Listed::Paused(listed));
+                return Ok(Listed::Paused {
+                    records: listed,
+                    record_unread: false,
+                });
             }
             *pages -= 1;
             let result = self
@@ -3057,7 +3094,10 @@ impl App {
             // positions in this generation must have reached the applicable upload.
             let upload_at = position(page.head.generation, page.seq.min(page.head.seq));
             if upload.is_some_and(|upload| !self.covers_upload(upload_at, upload)) {
-                return Ok(Listed::Paused(listed));
+                return Ok(Listed::Paused {
+                    records: listed,
+                    record_unread: false,
+                });
             }
             let mut tx = self.tx()?;
             // A page's last inbox position can exceed its signed chain tip. Keep
@@ -3138,8 +3178,11 @@ impl App {
                 if !tx.is_empty() {
                     self.commit(tx).await?;
                 }
-                Box::pin(self.follow_page_reader(directory)).await?;
-                return Ok(Listed::Paused(listed));
+                let record_unread = Box::pin(self.follow_page_reader(directory)).await?;
+                return Ok(Listed::Paused {
+                    records: listed,
+                    record_unread,
+                });
             }
             let shown: Vec<[u8; 32]> = page.records.iter().map(|view| view.key).collect();
             Box::pin(self.note_unlisted(
@@ -3270,11 +3313,8 @@ impl App {
         pages: &mut u32,
         budget: Option<&super::CallBudget>,
     ) -> Result<Listing, AppError> {
-        let due = self.reader().get::<ListDue>(LIST_DUE).await?;
-        // An explicit listing between reads can have cleared the last wait.
-        self.listing_waits = false;
-        let Some(due) = due else {
-            return Ok(Listing::NotDue);
+        let Some(due) = self.reader().get::<ListDue>(LIST_DUE).await? else {
+            return Ok(Listing::NotDue { waiting: false });
         };
         // Every writer names registered protocols: a listing owed to another could never
         // be made, and would stay owed for ever.
@@ -3285,8 +3325,6 @@ impl App {
         {
             return Err(AppError::Store(crate::error::StoreError::Corrupt));
         }
-        self.listed_every = false;
-        self.listing_record_unread = false;
         // The protocols whose listing is made now, in registration order: one owed outside
         // the feed, or one told through everything before the item that owes it.
         let ready: Vec<(String, Option<(u64, u64)>)> = self
@@ -3302,7 +3340,7 @@ impl App {
             })
             .collect();
         if ready.is_empty() {
-            return Ok(Listing::NotDue);
+            return Ok(Listing::NotDue { waiting: false });
         }
         // A listing waits for a scope key, protocol by protocol.
         let mut waiting: Vec<(String, Option<(u64, u64)>)> = Vec::new();
@@ -3334,7 +3372,7 @@ impl App {
                     continue;
                 }
                 let after = progress.after(&scope)?;
-                if let Listed::Paused(_) = self
+                if let Listed::Paused { record_unread, .. } = self
                     .list_from(
                         collection,
                         Some(&collections),
@@ -3345,7 +3383,7 @@ impl App {
                     )
                     .await?
                 {
-                    return Ok(Listing::Unfinished);
+                    return Ok(Listing::Unfinished { record_unread });
                 }
             }
         }
@@ -3357,11 +3395,11 @@ impl App {
                     .get(name)
                     .is_some_and(|p| !p.collections().is_empty())
             })
-            && !self
-                .reader_ready_without_a_page(&progress, due.upload)
+            && let Some(record_unread) = self
+                .follow_reader_without_a_page(&progress, due.upload)
                 .await?
         {
-            return Ok(Listing::Unfinished);
+            return Ok(Listing::Unfinished { record_unread });
         }
         // Settled for those listed, in one commit with their positions: each is told
         // through the item that owed its listing, unless a call about that item is still
@@ -3410,9 +3448,9 @@ impl App {
                 }
             }
         }
-        self.listing_waits = !waiting.is_empty();
+        let waiting = !waiting.is_empty();
         if left == due {
-            return Ok(Listing::NotDue);
+            return Ok(Listing::NotDue { waiting });
         }
         if left.to.is_empty() {
             tx.delete(LIST_DUE)?;
@@ -3434,13 +3472,13 @@ impl App {
         }
         self.put_told(&mut tx)?;
         self.commit(tx).await?;
-        self.listed_every = listing.len() == self.protocols.names().len();
-        self.listed_since = progress.since.map(|seq| (progress.generation, seq));
-        Ok(if listing.is_empty() {
-            Listing::NotDue
-        } else {
-            Listing::Listed
-        })
+        if listing.is_empty() {
+            return Ok(Listing::NotDue { waiting });
+        }
+        let every = (listing.len() == self.protocols.names().len()).then(|| ListedBefore {
+            since: progress.since.map(|seq| (progress.generation, seq)),
+        });
+        Ok(Listing::Listed { waiting, every })
     }
 
     /// Keep each outstanding listing and its position after a read's listing step:
@@ -3533,7 +3571,7 @@ impl App {
                 continue;
             }
             let after = progress.after(&scope)?;
-            if let Listed::Paused(_) = self
+            if let Listed::Paused { .. } = self
                 .list_from(
                     collection,
                     Some(&collections),
@@ -3549,9 +3587,10 @@ impl App {
         }
         if has_collections && *pages == before {
             let due = self.reader().get::<ListDue>(LIST_DUE).await?;
-            if !self
-                .reader_ready_without_a_page(&progress, due.and_then(|due| due.upload))
+            if self
+                .follow_reader_without_a_page(&progress, due.and_then(|due| due.upload))
                 .await?
+                .is_some()
             {
                 return Ok(false);
             }
