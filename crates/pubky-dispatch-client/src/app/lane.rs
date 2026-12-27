@@ -694,8 +694,17 @@ impl App {
     /// or a provider loss ([`App::check_own_key`]): once for all lanes, since a call last asked
     /// to send. When the own Dispatch gives no answer, `Err` says why, and nobody else is asked
     /// anything: every message due stays queued, untried, and the next flush begins with the
-    /// own entry again.
+    /// own entry again. So it is while a restored app may hold an earlier certificate than the
+    /// one listed ([`App::restored_cert_in_doubt`]): the first flush after its first read sends
+    /// them.
     pub(super) async fn may_ask_others(&mut self) -> Result<Result<(), String>, AppError> {
+        if self.restored_cert_in_doubt() {
+            return Ok(Err(
+                "Dispatch spec 12.4: after a restore the app first reads \
+                           (receive) which certificate is listed for it, then sends"
+                    .into(),
+            ));
+        }
         let generation = self.state.own_doc.generation();
         let looked = self.lanes.own_entry.clone();
         let failed = match looked.filter(|(under, _)| *under == generation) {
