@@ -3255,6 +3255,11 @@ impl App {
     ///   written only once no batch is kept ahead of it, and the holds are read after the kept
     ///   batch its write sends: a settlement that holds the message holds its entry too.
     ///
+    /// After a restore nothing goes to anyone until the app knows that the certificate it presents
+    /// is the one listed (Dispatch spec 12.4 "Certificate"): from its first [`App::receive`], or
+    /// from an [`App::refresh_identity`] that confirms it. Until then the messages stay queued,
+    /// untried, and [`Delivery::Queued`] says so.
+    ///
     /// A message whose try failed stays queued for the host's next flush, on the triggers of
     /// Dispatch spec 11: on start, on returning to the foreground, when the network comes back,
     /// or on a timer of the host's own. A send or a read doesn't flush what is queued for

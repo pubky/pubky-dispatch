@@ -1413,6 +1413,19 @@ impl App {
         self.state.base_unread.is_none() && self.restore_base_unsettled()
     }
 
+    /// Whether the backup of a restore may hold an earlier certificate than the own
+    /// `identity.json` lists. The app presents none to a counterparty until it knows (Dispatch
+    /// spec 12.4 "Certificate"): from the restore's first read, which takes the listed one, or
+    /// from the Homeserver, where the newest document lists the one held
+    /// ([`App::refresh_identity`]). So an own Dispatch that gives no answer holds up nothing
+    /// that is sent to others under a certificate still listed.
+    pub(super) fn restored_cert_in_doubt(&self) -> bool {
+        let confirmed = |read: &super::identity::Confirmed| {
+            read.version == self.state.own_doc.version() && self.holds_listed_cert()
+        };
+        self.restore_read_due() && !self.identity_confirmed.as_ref().is_some_and(confirmed)
+    }
+
     /// Whether the base after a load is still to be read: no directory answer this run took
     /// the app's entry, and no restore's own first read is due, whose rule holds instead
     /// ([`App::record_base_known`]).

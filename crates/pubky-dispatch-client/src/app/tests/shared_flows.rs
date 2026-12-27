@@ -38,6 +38,7 @@ pub(super) mod collection_index;
 mod full_limits;
 mod histories;
 mod kept_copies;
+mod restored_sends;
 mod seen_marks;
 
 const HOUR: u64 = 3_600_000;
