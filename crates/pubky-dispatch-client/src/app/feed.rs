@@ -1215,7 +1215,7 @@ impl App {
         };
         let mut tx = self.tx()?;
         tx.put(FEED_AT, &at)?;
-        self.put_told(&mut tx)?;
+        self.told.stage(&mut tx)?;
         self.commit(tx).await
     }
 
@@ -1759,7 +1759,7 @@ impl App {
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut read.tx)?;
         }
-        self.put_told(&mut read.tx)?;
+        self.told.stage(&mut read.tx)?;
         self.commit(read.tx).await?;
         self.end_stubs();
         if read.restore_paged {
@@ -3520,7 +3520,7 @@ impl App {
             return Ok(());
         }
         read.tx.put(key::CURSOR, &self.state.cursor)?;
-        self.put_told(&mut read.tx)?;
+        self.told.stage(&mut read.tx)?;
         let tx = std::mem::replace(&mut read.tx, self.tx()?);
         self.commit(tx).await
     }
@@ -3913,7 +3913,7 @@ impl App {
             if !read.left.contains(&registered.name) {
                 self.told_through(&registered.name, generation, seq);
             }
-            self.put_told(&mut tx)?;
+            self.told.stage(&mut tx)?;
             self.commit(tx).await?;
         }
         if owed_to.is_empty() {
@@ -4915,7 +4915,7 @@ impl App {
             }
             // Everything read so far first, so the delivery is in the store.
             read.tx.put(key::CURSOR, &self.state.cursor)?;
-            self.put_told(&mut read.tx)?;
+            self.told.stage(&mut read.tx)?;
             let tx = std::mem::replace(&mut read.tx, self.tx()?);
             self.commit(tx).await?;
             self.adopt_renewal(at).await?;

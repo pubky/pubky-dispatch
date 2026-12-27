@@ -48,8 +48,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::state::{Tx, key};
-use super::{App, AppError};
+use super::feed::feed_place;
+use super::state::{Cursor, Tx, key};
+use super::{App, AppError, AppState, ProtocolSet, corrupt};
 
 /// Where an item stands in feed order, as [`App::feed_order`] gives it.
 pub(crate) type FeedOrder = (u8, u64, u64);
@@ -124,10 +125,7 @@ pub(crate) enum Handover {
 impl App {
     /// How far protocol `name` has been told, (generation, `seq`).
     pub(crate) fn told(&self, name: &str) -> (u64, u64) {
-        self.told
-            .get(name)
-            .copied()
-            .unwrap_or((self.state.cursor.generation, self.state.cursor.seq))
+        self.told.at(Some(name), &self.state.cursor)
     }
 
     fn told_order(&self, name: &str) -> FeedOrder {
@@ -251,9 +249,9 @@ impl App {
                 continue;
             }
             if left.contains(&name) {
-                self.told.insert(name, (generation, seq.saturating_sub(1)));
+                self.told.set(name, (generation, seq.saturating_sub(1)));
             } else if self.told_order(&name) < at {
-                self.told.insert(name, (generation, seq));
+                self.told.set(name, (generation, seq));
             }
         }
         if self.walk.is_some() && self.walked() < at {
@@ -264,55 +262,17 @@ impl App {
     /// Protocol `name` took the kept thing at (`generation`, `seq`): it is told through it.
     pub(crate) fn told_through(&mut self, name: &str, generation: u64, seq: u64) {
         if self.told_order(name) < self.feed_order(generation, seq) {
-            self.told.insert(name.to_owned(), (generation, seq));
+            self.told.set(name.to_owned(), (generation, seq));
         }
     }
 
-    /// Write, in `tx`, the positions that moved since they were last written (`told/`).
-    pub(crate) fn put_told(&mut self, tx: &mut Tx) -> Result<(), AppError> {
-        for (name, at) in &self.told {
-            if self.told_kept.get(name) == Some(at) {
-                continue;
-            }
-            let told = Told {
-                generation: at.0,
-                seq: at.1,
-            };
-            tx.put(&told_key(name), &told)?;
-        }
-        self.told_kept = self.told.clone();
-        Ok(())
-    }
-
-    /// Read the positions from the store (`told/`), as a call that follows a reload does.
-    /// One of a protocol that isn't registered, or of a generation past the newest own
-    /// `identity.json` the app holds, or beyond every authenticated feed page read and the
-    /// cursor, which no read writes, is a corrupt store: taken as
-    /// it is, it would stand as the read's front, and no other protocol would ever be
-    /// level with it.
+    /// Replace the working positions and reset the walk only after checking
+    /// every stored position (Dispatch spec 8.3).
     pub(crate) async fn load_told(&mut self) -> Result<(), AppError> {
         let stored = self.reader().scan::<Told>(TOLD_PREFIX).await?;
-        let mut read = self.feed_order(self.state.cursor.generation, self.state.cursor.seq);
-        if let Some(chain) = &self.state.chain {
-            let scanned = self.feed_order(chain.read_through.0, chain.read_through.1);
-            if scanned.0 == 2 {
-                return Err(AppError::Store(crate::error::StoreError::Corrupt));
-            }
-            read = read.max(scanned);
-        }
-        let mut told = Positions::new();
-        for (name, at) in stored {
-            let order = self.feed_order(at.generation, at.seq);
-            if !self.protocols.contains(&name) || order.0 == 2 || order > read {
-                return Err(AppError::Store(crate::error::StoreError::Corrupt));
-            }
-            told.insert(name, (at.generation, at.seq));
-        }
-        self.told = told;
-        self.told_kept = self.told.clone();
+        self.told = Positions::from_stored(stored, &self.state, &self.protocols)?;
         self.walk = None;
         self.pending_calls.clear();
-        self.told_loaded = true;
         self.end_stubs();
         Ok(())
     }
@@ -349,7 +309,7 @@ impl App {
                 }
                 _ => at_least,
             };
-            self.told.insert(name, settled);
+            self.told.set(name, settled);
         }
     }
 
@@ -394,5 +354,99 @@ impl App {
     }
 }
 
-/// The in-memory positions, by protocol name.
-pub(crate) type Positions = BTreeMap<String, (u64, u64)>;
+/// Progress through the feed for each protocol (Dispatch spec 8.3).
+/// A failed or interrupted commit requires a reload before the next step.
+#[derive(Default)]
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
+pub(super) struct Positions {
+    by_name: BTreeMap<String, Progress>,
+    loaded: bool,
+}
+
+#[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
+struct Progress {
+    working: Told,
+    /// Last read or successfully staged in a transaction. A new protocol
+    /// can need a write even when its first position is zero.
+    staged: Option<Told>,
+}
+
+impl Positions {
+    /// A position beyond both the cursor and authenticated pages could hold up
+    /// all other protocols. Reject unknown protocols and future generations too.
+    fn from_stored(
+        stored: Vec<(String, Told)>,
+        state: &AppState,
+        protocols: &ProtocolSet,
+    ) -> Result<Self, AppError> {
+        let mut read = feed_place(state, state.cursor.generation, state.cursor.seq);
+        if let Some(chain) = &state.chain {
+            let scanned = feed_place(state, chain.read_through.0, chain.read_through.1);
+            if scanned.0 == 2 {
+                return Err(corrupt());
+            }
+            read = read.max(scanned);
+        }
+        let mut by_name = BTreeMap::new();
+        for (name, at) in stored {
+            let order = feed_place(state, at.generation, at.seq);
+            if !protocols.contains(&name) || order.0 == 2 || order > read {
+                return Err(corrupt());
+            }
+            by_name.insert(
+                name,
+                Progress {
+                    working: at,
+                    staged: Some(at),
+                },
+            );
+        }
+        Ok(Self {
+            by_name,
+            loaded: true,
+        })
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.loaded = false;
+    }
+
+    pub(super) fn needs_load(&self) -> bool {
+        !self.loaded
+    }
+
+    /// A protocol without its own position follows the cursor.
+    pub(super) fn at(&self, name: Option<&str>, cursor: &Cursor) -> (u64, u64) {
+        match name.and_then(|name| self.by_name.get(name)) {
+            Some(at) => (at.working.generation, at.working.seq),
+            None => (cursor.generation, cursor.seq),
+        }
+    }
+
+    /// Settling against a retained prerequisite can move the working position
+    /// backwards. Compare with the last staged position only when saving.
+    pub(super) fn set(&mut self, name: String, (generation, seq): (u64, u64)) {
+        let working = Told { generation, seq };
+        self.by_name
+            .entry(name)
+            .and_modify(|at| at.working = working)
+            .or_insert(Progress {
+                working,
+                staged: None,
+            });
+    }
+
+    /// Write only changed positions in protocol name order. If even the last
+    /// write fails, every changed position must still go in the next attempt.
+    pub(super) fn stage(&mut self, tx: &mut Tx) -> Result<(), AppError> {
+        for (name, at) in &self.by_name {
+            if at.staged != Some(at.working) {
+                tx.put(&told_key(name), &at.working)?;
+            }
+        }
+        for at in self.by_name.values_mut() {
+            at.staged = Some(at.working);
+        }
+        Ok(())
+    }
+}
