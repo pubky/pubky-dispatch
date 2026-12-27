@@ -799,7 +799,7 @@ impl App {
         let public = self.client.public_identity().await;
         let known = match self.take_unbound(public).await {
             Ok(public) => self.take_or_compare(&mut newest, public.identity).await?,
-            Err(AppError::Dispatch(_) | AppError::Transport(_)) => false,
+            Err(error) if error.refused_or_failed() => false,
             // An alarm or a store failure is this app's own, never hidden behind the
             // service's refusal.
             Err(other) => return Err(other),
@@ -925,11 +925,7 @@ impl App {
                 // A bounded signed read can establish service again without writing the cursor.
                 let answer = self.service_freeze().await;
                 if let Err(error) = answer
-                    && (error.gave_way()
-                        || !matches!(
-                            error.unkept(),
-                            AppError::Dispatch(_) | AppError::Transport(_)
-                        ))
+                    && !error.unkept().refused_or_failed()
                 {
                     return Err(error);
                 }
@@ -1027,25 +1023,25 @@ impl App {
     /// to a provider loss declared because that service is gone (Dispatch spec 12.5 "Abort").
     /// Only a failed call is looked into, not one the app ended itself; a failed read changes
     /// nothing.
-    pub(crate) async fn look_for_newer_doc(&mut self, error: &AppError) {
+    ///
+    /// # Errors
+    ///
+    /// The look ended by the app itself, which is the call's error instead of the step's own.
+    pub(crate) async fn look_for_newer_doc(&mut self, error: &AppError) -> Result<(), AppError> {
         // A list upload refused for deny room may be waiting on a loss a newer declaration
         // ends, so it looks too (Dispatch spec 12.6).
         let refused_room = matches!(
             error.unkept(),
             AppError::Refused(super::Refusal::DenyListFull { .. })
         );
-        if error.gave_way()
-            || !(refused_room
-                || matches!(
-                    error.unkept(),
-                    AppError::Dispatch(_) | AppError::Transport(_)
-                ))
-            || self.needs_reload()
-        {
-            return;
+        if !(refused_room || error.unkept().refused_or_failed()) || self.needs_reload() {
+            return Ok(());
         }
-        // An alarm the copy raises is kept; the step's own error is the one returned.
-        let _ = self.read_provider_document(None).await;
+        match self.read_provider_document(None).await {
+            Err(ended) if ended.gave_way() => Err(ended),
+            // An alarm the copy raises is kept; the step's own error is the one returned.
+            _ => Ok(()),
+        }
     }
 
     pub(super) async fn read_provider_document(
@@ -1184,7 +1180,7 @@ impl App {
                 Ok(None) => {}
                 Ok(Some(status)) => return Ok(Some(status)),
                 Err(error) => {
-                    self.look_for_newer_doc(&error).await;
+                    self.look_for_newer_doc(&error).await?;
                     if !self.move_superseded(&mv, freeze.as_ref()) {
                         return Err(error);
                     }

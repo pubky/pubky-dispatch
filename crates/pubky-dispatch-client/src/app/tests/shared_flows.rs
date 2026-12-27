@@ -18881,6 +18881,18 @@ async fn delete_for_put_back(s: &Setup) -> (App, App, RecordTarget, u64) {
     (writer, reader, target, deleted.version.version)
 }
 
+/// A phone that held a delete, and puts the record back at its next read, for the tests beside
+/// this module.
+pub(super) async fn phone_owing_a_put_back() -> (World, App, RecordTarget) {
+    let s = Setup::new();
+    let (_writer, mut phone, target, _) = delete_for_put_back(&s).await;
+    read_on(&mut phone).await;
+    assert_eq!(phone.state.put_backs.len(), 1);
+    s.protocol.hold_deletes.store(false, SeqCst);
+    s.protocol.publish_records.store(true, SeqCst);
+    (s.w, phone, target)
+}
+
 #[tokio::test]
 async fn test_record_put_back_release_from_prior_wait_notice_respects_its_delete() {
     let s = Setup::new();

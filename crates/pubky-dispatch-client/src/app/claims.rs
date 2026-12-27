@@ -1570,7 +1570,8 @@ impl App {
         let mut marks = self.reader().scan::<u64>(REREAD_PREFIX).await?;
         if marks.len() >= CLAIMS_PER_LISTED_PAGE && !budget.is_some_and(|b| self.spent(b)) {
             match self.reread_from_list(&marks, budget).await {
-                Ok(()) | Err(AppError::Transport(_) | AppError::Dispatch(_)) => {}
+                Ok(()) => {}
+                Err(error) if error.refused_or_failed() => {}
                 Err(error) => return Err(error),
             }
             marks = self.reader().scan::<u64>(REREAD_PREFIX).await?;
@@ -1595,7 +1596,7 @@ impl App {
             }
             match self.read_claim_inner(&claim_key).await {
                 Ok(_) => {}
-                Err(AppError::Transport(_) | AppError::Dispatch(_)) => return Ok(false),
+                Err(error) if error.refused_or_failed() => return Ok(false),
                 Err(error) => return Err(error),
             }
             if held(self.kept_claim(&claim_key).await?) != before {

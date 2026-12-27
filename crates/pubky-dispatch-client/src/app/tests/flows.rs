@@ -7787,7 +7787,7 @@ async fn test_deny_list_change_whose_writer_lookup_fails_is_not_lost() {
 
 /// A reader owing a deny list change for `x` not checked yet: it holds no certificate of
 /// the manager, and the directory read for it failed. With its protocol.
-async fn reader_owing_an_unchecked_deny_change(
+pub(super) async fn reader_owing_an_unchecked_deny_change(
     w: &World,
     x: [u8; 32],
 ) -> (App, Arc<SampleProtocol>) {
@@ -8426,7 +8426,7 @@ async fn test_deny_list_owed_call_past_a_held_entry_keeps_the_entry() {
 
 /// An app restored behind a checkpoint, with its protocol, the deny list gap that leaves
 /// noted and its list not yet read.
-async fn restored_before_a_deny_list_gap() -> (World, App, Arc<SampleProtocol>) {
+pub(super) async fn restored_before_a_deny_list_gap() -> (World, App, Arc<SampleProtocol>) {
     let w = World::new();
     w.dispatch.set_retention(Some(crate::testing::Retention {
         checkpoint_behind: 3,
@@ -9121,7 +9121,7 @@ async fn test_deny_list_backup_after_a_loss_with_a_lost_change_owed_tells_a_gap(
 
 /// The reader's owed deny list change not checked yet, moved to the position before its
 /// own, so it is behind the cursor, its operation edited by `edit`.
-async fn unchecked_deny_change_behind_the_cursor(
+pub(super) async fn unchecked_deny_change_behind_the_cursor(
     reader: &mut App,
     edit: impl FnOnce(&mut pubky_dispatch_core::sig::SignedDoc),
 ) -> u64 {

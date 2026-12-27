@@ -17,7 +17,7 @@ use crate::store::StateStore;
 use crate::testing::Fault;
 use crate::transport::BoxFuture;
 
-const RELAY: &str = "https://push.example/v1/hook";
+pub(super) const RELAY: &str = "https://push.example/v1/hook";
 const OTHER_RELAY: &str = "https://push.other.example/hook";
 
 /// A registration a relay took: relay URL, device token, push key, handle.
@@ -25,7 +25,7 @@ type Taken = (String, String, [u8; 32], String);
 
 /// A relay that binds a fresh handle to each registration it takes; `before` runs first.
 #[derive(Default)]
-struct FakeRelay {
+pub(super) struct FakeRelay {
     /// The registrations taken, in order.
     taken: Mutex<Vec<Taken>>,
     before: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,

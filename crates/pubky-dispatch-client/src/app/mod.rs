@@ -3356,8 +3356,7 @@ impl App {
             .is_some_and(|gone| gone.reason == provider::GoneReason::Erased);
         match error.unkept() {
             AppError::Dispatch(answer) => erased || answer.is_not_hosted(),
-            AppError::Transport(_) => erased,
-            _ => false,
+            failure => erased && failure.failed_on_the_way(),
         }
     }
 
