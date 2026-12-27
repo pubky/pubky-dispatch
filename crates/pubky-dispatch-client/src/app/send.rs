@@ -1497,6 +1497,9 @@ enum Tried {
     Withdraw,
     Accepted(AppendAnswer),
     Queued(String),
+    /// The service says it doesn't host the recipient. This alone never counts
+    /// toward giving up the message (Dispatch spec 11).
+    UnconfirmedNotHosted(String),
     /// Queued without a verified service time to judge its replay deadline by, which is no try.
     Untimed(String),
     /// Queued for a bounded time after a refusal that may lift.
@@ -1538,8 +1541,6 @@ pub(super) struct Trying {
     resealed: usize,
     /// What waits for the recipient's `identity.json` to be read again.
     reread: Option<Reread>,
-    /// That read, begun after what the try came to, brought the same document again.
-    confirmed: bool,
     /// [`OutboxDelivery::unreached`].
     pub(super) unreached: bool,
 }
@@ -1594,18 +1595,53 @@ enum Reread {
     /// another of either the message goes there, otherwise it stays queued with this text.
     Address(Inbox, u64, String),
     /// The service it names says that it doesn't host the recipient.
-    NotHosted {
-        /// The hash of that copy, and what the app acted by ([`App::authority`]). If the app holds
-        /// a newer one now, or acts by another, the message goes by what stands now.
-        by: ([u8; 32], [[u8; 32]; 2]),
-        /// The number of the last read asked for when the answer came
-        /// ([`super::peer::ReadBegan::number`]): only one with a higher number began after it.
-        reads: u64,
-        /// What the answer said, as a text.
-        why: String,
-    },
+    NotHosted(HostingRefusal),
     /// `409 stale_key` names an app the copy held doesn't list: its `current`.
     NewApp(Value),
+}
+
+/// The recipient document and sender authority in use when the service
+/// said it didn't host the recipient (Dispatch spec 4.3, 11).
+struct HostingRefusal {
+    document: [u8; 32],
+    authority: [[u8; 32]; 2],
+    /// The last read begun before the refusal ([`super::peer::ReadBegan::number`]).
+    reads: u64,
+    why: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum HostingCheck {
+    /// The document or the sender changed. Try again with the current information.
+    Changed,
+    ReadAgain,
+    Unconfirmed,
+    Confirmed,
+}
+
+impl HostingRefusal {
+    /// Only a read begun after the refusal that brings the same document
+    /// confirms it, and only while the sender still acts by the same authority.
+    fn check(
+        &self,
+        document: [u8; 32],
+        authority: [[u8; 32]; 2],
+        read: Option<Brought>,
+    ) -> HostingCheck {
+        if self.document != document || self.authority != authority {
+            return HostingCheck::Changed;
+        }
+        match read {
+            Some(Brought::Copy(number, copy)) if copy == document => {
+                if number > self.reads {
+                    HostingCheck::Confirmed
+                } else {
+                    HostingCheck::ReadAgain
+                }
+            }
+            _ => HostingCheck::Unconfirmed,
+        }
+    }
 }
 
 impl Trying {
@@ -1621,7 +1657,6 @@ impl Trying {
             directory: DirectoryForSeal::Empty,
             resealed: 0,
             reread: None,
-            confirmed: false,
             unreached: false,
         }
     }
@@ -3641,12 +3676,7 @@ impl App {
             Tried::Held => {}
             Tried::Withdraw => ends = true,
             Tried::Accepted(answer) => return self.accepted(trying, item, &answer).await,
-            Tried::Queued(why) | Tried::Untimed(why) => item.last_error = Some(why),
-            // Only a read of the recipient's `identity.json` begun after it that brings the same
-            // again shows that the recipient isn't at another Dispatch: until then the message
-            // stays queued as it was. The app follows its own by itself, so one to the own
-            // identity never counts.
-            Tried::Undeliverable(why, UndeliverableReason::NotHosted) if !trying.confirmed => {
+            Tried::Queued(why) | Tried::Untimed(why) | Tried::UnconfirmedNotHosted(why) => {
                 item.last_error = Some(why);
             }
             Tried::Undeliverable(why, reason) => {
@@ -3960,20 +3990,21 @@ impl App {
                     return Ok(Tried::Queued(why));
                 }
             }
-            Some(Reread::NotHosted { by, reads, why }) => {
+            Some(Reread::NotHosted(refusal)) => {
                 self.peer_rereads.insert(to, self.now());
-                if by == (doc.hash(), self.authority()) {
-                    let same = match read {
-                        Some(Brought::Copy(number, copy)) if copy == by.0 => Some(number),
-                        _ => None,
-                    };
-                    // One that began before the answer is followed by another.
-                    if same.is_some_and(|number| number <= reads) {
-                        trying.reread = Some(Reread::NotHosted { by, reads, why });
+                match refusal.check(doc.hash(), self.authority(), read) {
+                    HostingCheck::Changed => {}
+                    HostingCheck::ReadAgain => {
+                        trying.reread = Some(Reread::NotHosted(refusal));
                         return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask));
                     }
-                    trying.confirmed = same.is_some();
-                    return Ok(Tried::Undeliverable(why, UndeliverableReason::NotHosted));
+                    HostingCheck::Unconfirmed => return Ok(Tried::Queued(refusal.why)),
+                    HostingCheck::Confirmed => {
+                        return Ok(Tried::Undeliverable(
+                            refusal.why,
+                            UndeliverableReason::NotHosted,
+                        ));
+                    }
                 }
             }
             Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
@@ -4216,7 +4247,8 @@ impl App {
         trying.unreached |= no_answer(&error);
         let unverified = is_unverified(&error);
         let (why, gone) = match queued_or(error)? {
-            Tried::Undeliverable(why, UndeliverableReason::NotHosted) if !own => (why, true),
+            // The app tracks its own document separately. A refusal alone never counts.
+            Tried::UnconfirmedNotHosted(why) if !own => (why, true),
             Tried::Queued(why) if !own && unverified => (why, false),
             tried => return Ok(tried),
         };
@@ -4255,11 +4287,12 @@ impl App {
             return Ok(Tried::Queued(why));
         };
         trying.reread = Some(if gone {
-            Reread::NotHosted {
-                by: (held.hash(), self.authority()),
+            Reread::NotHosted(HostingRefusal {
+                document: held.hash(),
+                authority: self.authority(),
                 reads: self.peer_requests.reads,
                 why,
-            }
+            })
         } else {
             Reread::Address(held.inbox().clone(), held.generation(), why)
         });
@@ -4764,10 +4797,9 @@ fn queued_or(error: AppError) -> Result<Tried, AppError> {
             diagnostic(&error),
             UndeliverableReason::NotCurrent,
         )),
-        AppError::Dispatch(answer) if answer.is_not_hosted() => Ok(Tried::Undeliverable(
-            diagnostic(&error),
-            UndeliverableReason::NotHosted,
-        )),
+        AppError::Dispatch(answer) if answer.is_not_hosted() => {
+            Ok(Tried::UnconfirmedNotHosted(diagnostic(&error)))
+        }
         AppError::Dispatch(ClientError::Dispatch { code, .. }) if code.retry() == Retry::No => {
             Ok(Tried::Failed(diagnostic(&error)))
         }
@@ -4800,6 +4832,43 @@ fn code_refused(presented: bool, error: &AppError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_send_not_hosted_needs_a_later_matching_read() {
+        let document = [1; 32];
+        let authority = [[2; 32], [3; 32]];
+        let refusal = HostingRefusal {
+            document,
+            authority,
+            reads: 7,
+            why: String::new(),
+        };
+        let check = |read| refusal.check(document, authority, read);
+        for number in [6, 7] {
+            assert_eq!(
+                check(Some(Brought::Copy(number, document))),
+                HostingCheck::ReadAgain
+            );
+        }
+        for read in [
+            None,
+            Some(Brought::Cut),
+            Some(Brought::Nothing),
+            Some(Brought::Copy(8, [4; 32])),
+        ] {
+            assert_eq!(check(read), HostingCheck::Unconfirmed);
+        }
+        let fresh = Some(Brought::Copy(8, document));
+        assert_eq!(check(fresh), HostingCheck::Confirmed);
+        assert_eq!(
+            refusal.check([4; 32], authority, fresh),
+            HostingCheck::Changed
+        );
+        assert_eq!(
+            refusal.check(document, [[2; 32], [5; 32]], fresh),
+            HostingCheck::Changed
+        );
+    }
 
     #[test]
     fn test_send_superseded_directory_spares_the_reread_even_when_the_document_changed() {
@@ -4883,7 +4952,7 @@ mod tests {
         };
         assert!(matches!(
             not_found(pubky_dispatch_core::http::not_hosted_current()),
-            Ok(Tried::Undeliverable(_, UndeliverableReason::NotHosted))
+            Ok(Tried::UnconfirmedNotHosted(_))
         ));
         assert!(matches!(not_found(Value::Null), Ok(Tried::Failed(_))));
         assert!(matches!(
