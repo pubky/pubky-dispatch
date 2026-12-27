@@ -46,7 +46,7 @@ fn record_of(app: &App) -> AppRecord {
 }
 
 #[track_caller]
-fn delivers(w: &World, record: &AppRecord) {
+pub(super) fn delivers(w: &World, record: &AppRecord) {
     w.dispatch
         .app_op(
             &app_keys("wallet"),
@@ -2419,7 +2419,7 @@ fn renew_without_listing(w: &World, id: [u8; 16], scopes: &[&str]) -> AppCert {
 }
 
 /// The signer lists `renewed`, the renewal of `old`.
-fn list_renewal(
+pub(super) fn list_renewal(
     w: &World,
     me: [u8; 16],
     old: &pubky_dispatch_core::records::AppCert,

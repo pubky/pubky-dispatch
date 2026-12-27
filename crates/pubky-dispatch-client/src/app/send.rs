@@ -3255,6 +3255,11 @@ impl App {
     ///   written only once no batch is kept ahead of it, and the holds are read after the kept
     ///   batch its write sends: a settlement that holds the message holds its entry too.
     ///
+    /// After a restore nothing goes to anyone until the app knows that the certificate it presents
+    /// is the one listed (Dispatch spec 12.4 "Certificate"): from its first [`App::receive`], or
+    /// from an [`App::refresh_identity`] that confirms it. Until then the messages stay queued,
+    /// untried, and [`Delivery::Queued`] says so.
+    ///
     /// A message whose try failed stays queued for the host's next flush, on the triggers of
     /// Dispatch spec 11: on start, on returning to the foreground, when the network comes back,
     /// or on a timer of the host's own. A send or a read doesn't flush what is queued for
@@ -3265,7 +3270,9 @@ impl App {
     ///
     /// # Errors
     ///
-    /// A store failure, or an alarm. A message that can't be delivered now stays queued.
+    /// A store failure, an alarm, or [`crate::error::TransportError::GaveWay`] for a call that
+    /// ended a request to the own Dispatch ([`App::reads_give_way_to`]). A message that can't be
+    /// delivered now stays queued.
     pub async fn flush_outbox(&mut self) -> Result<OutboxReport, AppError> {
         Box::pin(async move {
             let told = self.events.len();
@@ -4688,13 +4695,14 @@ pub(super) fn diagnostic(error: &impl std::fmt::Display) -> String {
     text
 }
 
-/// Whether an error is the app's own (an alarm, the store, its pause) rather than the
-/// network's or the Dispatch's, which the outbox retries.
+/// Whether an error is the app's own (an alarm, the store, its pause, a request it ended for a
+/// call that waits) rather than the network's or the Dispatch's, which the outbox retries.
 pub(super) fn is_local(error: &AppError) -> bool {
-    matches!(
-        error.unkept(),
-        AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused)
-    )
+    error.gave_way()
+        || matches!(
+            error.unkept(),
+            AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused)
+        )
 }
 
 /// A failed try: failed for good only when the Dispatch refused it for good, the Retry column
@@ -4709,6 +4717,7 @@ pub(super) fn is_local(error: &AppError) -> bool {
 /// presented the message's invite code, the try drops the code ([`code_refused`]).
 fn queued_or(error: AppError) -> Result<Tried, AppError> {
     match &error {
+        _ if error.gave_way() => Err(error),
         AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused) => Err(error),
         AppError::Dispatch(ClientError::Dispatch {
             code: ErrorCode::NotAdmitted,
@@ -4826,6 +4835,9 @@ mod tests {
             Ok(Tried::Queued(_))
         ));
         assert!(queued_or(AppError::Store(crate::error::StoreError::Unavailable)).is_err());
+        // Ended by the app for a call that waits, which counts as no try.
+        let ended = AppError::Transport(crate::error::TransportError::GaveWay);
+        assert!(queued_or(ended).is_err());
     }
 
     /// A refusal with an unknown code keeps the message for a bounded time, with a reason of

@@ -132,7 +132,8 @@ impl App {
             let Some(mut chain) = chain else {
                 return Err(Refusal::NotNow("the app isn't registered".into()).into());
             };
-            let client = self.own_read_client()?;
+            let mut client = self.own_read_client()?;
+            client.keep_reads_giving_way(&self.client);
             let multi = self.state.device.multi_device;
             let budget = self.begin_budget();
             let mut report = PeekReport {

@@ -12,6 +12,12 @@
 //! `PRAGMA secure_delete = ON`, and `PRAGMA temp_store = MEMORY`. Exclusive namespace ownership
 //! uses OS file locks in `<dir>/locks/` without ever replacing live lock inodes.
 //!
+//! # Scan cost
+//!
+//! Use this store for small namespaces. The index holds digests, so each page of a prefix scan
+//! must open all keys in the namespace. This exceeds the cost required by [`StateStore::scan`].
+//! Point lookups use the index directly.
+//!
 //! # Host responsibilities
 //!
 //! - Keep the 32-byte [`StoreKey`] in device-bound, non-backed-up secure storage (for example

@@ -694,8 +694,17 @@ impl App {
     /// or a provider loss ([`App::check_own_key`]): once for all lanes, since a call last asked
     /// to send. When the own Dispatch gives no answer, `Err` says why, and nobody else is asked
     /// anything: every message due stays queued, untried, and the next flush begins with the
-    /// own entry again.
+    /// own entry again. So it is while a restored app may hold an earlier certificate than the
+    /// one listed ([`App::restored_cert_in_doubt`]): the first flush after its first read sends
+    /// them.
     pub(super) async fn may_ask_others(&mut self) -> Result<Result<(), String>, AppError> {
+        if self.restored_cert_in_doubt() {
+            return Ok(Err(
+                "Dispatch spec 12.4: after a restore the app first reads \
+                           (receive) which certificate is listed for it, then sends"
+                    .into(),
+            ));
+        }
         let generation = self.state.own_doc.generation();
         let looked = self.lanes.own_entry.clone();
         let failed = match looked.filter(|(under, _)| *under == generation) {
@@ -995,14 +1004,33 @@ impl App {
     }
 }
 
-/// Whether `error` says a server gave no answer at all.
+/// Whether `error` says a server gave no answer at all. A request the app ended itself says
+/// nothing of the server.
 pub(super) fn no_answer(error: &AppError) -> bool {
-    matches!(error.unkept(), AppError::Transport(_))
+    matches!(error.unkept(), AppError::Transport(_)) && !error.gave_way()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that gave no answer is silent. One whose request the app ended itself isn't, also
+    /// when that request was for a kept batch.
+    #[test]
+    fn test_lanes_request_that_gave_way_shows_no_silence() {
+        use crate::error::TransportError;
+        for (error, silent) in [
+            (TransportError::Timeout, true),
+            (TransportError::GaveWay, false),
+        ] {
+            let kept = AppError::Kept {
+                batch_id: [1; 16],
+                error: Box::new(error.clone().into()),
+            };
+            assert_eq!(no_answer(&error.into()), silent);
+            assert_eq!(no_answer(&kept), silent);
+        }
+    }
 
     /// Each turn that ended no try makes the next one twice as long and puts the counterparty
     /// behind the others, until a turn is longer than two requests take. One cut short does

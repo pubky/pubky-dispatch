@@ -1090,6 +1090,8 @@ impl App {
         // under the earlier certificate, and the next look may find it.
         let found = match Box::pin(self.take_listed_cert()).await {
             Ok(found) => found,
+            // The app ended it: the next read looks.
+            Err(error) if error.gave_way() => return Err(error),
             Err(AppError::Transport(_) | AppError::Dispatch(_) | AppError::InvalidData(_)) => {
                 self.renewal_looked_ms = Some(now);
                 // The look may have failed after it took a newer own document, such as at
@@ -1411,6 +1413,19 @@ impl App {
     /// verify is over, though it compares the receive key only once that verifies.
     pub(super) fn restore_read_due(&self) -> bool {
         self.state.base_unread.is_none() && self.restore_base_unsettled()
+    }
+
+    /// Whether the backup of a restore may hold an earlier certificate than the own
+    /// `identity.json` lists. The app presents none to a counterparty until it knows (Dispatch
+    /// spec 12.4 "Certificate"): from the restore's first read, which takes the listed one, or
+    /// from the Homeserver, where the newest document lists the one held
+    /// ([`App::refresh_identity`]). So an own Dispatch that gives no answer holds up nothing
+    /// that is sent to others under a certificate still listed.
+    pub(super) fn restored_cert_in_doubt(&self) -> bool {
+        let confirmed = |read: &super::identity::Confirmed| {
+            read.version == self.state.own_doc.version() && self.holds_listed_cert()
+        };
+        self.restore_read_due() && !self.identity_confirmed.as_ref().is_some_and(confirmed)
     }
 
     /// Whether the base after a load is still to be read: no directory answer this run took

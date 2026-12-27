@@ -2517,7 +2517,8 @@ impl App {
     ///
     /// A rollback for signed evidence of misbehaviour, an alarm, a refusal of the app's
     /// rules, or a failed commit. A failed call isn't one: it reads as
-    /// [`KeptReason::DispatchRefused`] or [`KeptReason::Unreachable`].
+    /// [`KeptReason::DispatchRefused`] or [`KeptReason::Unreachable`]. A call the app ended itself
+    /// is ([`App::reads_give_way_to`]): [`crate::error::TransportError::GaveWay`].
     pub async fn read_record_fresh(
         &mut self,
         target: &RecordTarget,
@@ -2604,6 +2605,7 @@ impl App {
                 Ok((Fetched::NotHosted(error), _)) => {
                     KeptReason::Unreachable(AppError::Dispatch(*error).to_string())
                 }
+                Err(error) if error.gave_way() => return Err(error),
                 Err(AppError::Dispatch(ClientError::Dispatch { code, .. }))
                     if code.retry() == pubky_dispatch_core::http::Retry::No =>
                 {
@@ -4622,7 +4624,7 @@ impl App {
             && !certs.known.iter().any(|cert| cert.hash() == listed)
             && !self.directory_asked.contains(&listed)
         {
-            let answered = self.reads_directory().await;
+            let answered = self.reads_directory().await?;
             if answered {
                 self.directory_asked.push(listed);
             }
@@ -4919,7 +4921,7 @@ impl App {
         let mut known: Vec<(AppCert, SignedOp)> =
             candidates.into_iter().filter_map(verify).collect();
         if view.is_none() && known.is_empty() {
-            if !self.reads_directory().await {
+            if !self.reads_directory().await? {
                 return Ok(None);
             }
             known = self
@@ -4941,10 +4943,20 @@ impl App {
 
     /// Read the own directory for the certificate of a write's writer, and note whether it
     /// answered: a write that isn't taken without an answer may be with the next one.
-    async fn reads_directory(&mut self) -> bool {
-        let answered = self.refresh_own_apps().await.is_ok();
+    ///
+    /// # Errors
+    ///
+    /// A read the app ended itself, which says neither.
+    async fn reads_directory(&mut self) -> Result<bool, AppError> {
+        let read = self.refresh_own_apps().await;
+        if let Err(error) = &read
+            && error.gave_way()
+        {
+            return read.map(|()| false);
+        }
+        let answered = read.is_ok();
         self.directory_failed_ms = (!answered).then(|| self.now());
-        answered
+        Ok(answered)
     }
 
     /// The certificate a write is judged with (Dispatch wire 6.2 "Accepting a write" steps 1,

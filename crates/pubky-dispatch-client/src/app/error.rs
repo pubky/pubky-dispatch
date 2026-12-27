@@ -467,6 +467,13 @@ impl AppError {
         }
     }
 
+    /// Whether the app ended the request itself for a call that waits
+    /// ([`super::App::reads_give_way_to`]). That is the app's own doing: it tells nothing of any
+    /// server, and is no answer that a step could go on with.
+    pub(super) fn gave_way(&self) -> bool {
+        matches!(self.unkept(), Self::Transport(TransportError::GaveWay))
+    }
+
     /// The ID of the call's own batch, when the call kept it ([`AppError::Kept`]).
     pub fn kept_batch(&self) -> Option<[u8; 16]> {
         match self {
