@@ -305,6 +305,71 @@ impl HeldRecord {
 }
 
 impl FollowedWrite {
+    /// Only a plausible version can become a base for the next write (Dispatch wire 6.2
+    /// step 6). A verified stub or proof takes precedence over the service's version.
+    pub(super) fn from_evidence(
+        evidence: &Evidence<'_>,
+        date: &WriteDate<'_>,
+        put: &RecordPut,
+        generation: u64,
+        item_hash: [u8; 32],
+    ) -> Option<Self> {
+        let version = WriteVersion {
+            version: date.proven.or(evidence.view_version)?,
+            authenticated: date.proven.is_some(),
+            expected_version: put.expected_version,
+        };
+        if !version.plausible(generation) {
+            return None;
+        }
+        Some(Self {
+            version,
+            applied: evidence
+                .view_revision
+                .unwrap_or(applied_at(version.version, item_hash)),
+            proof: date.proof.cloned(),
+            written_at_ms: date.time,
+            deleted: put.value_sealed.looks_like_delete(),
+            named: false,
+            delete: None,
+        })
+    }
+
+    /// Keep earlier evidence for the same verified operation, including a feed stub.
+    /// Consult the content before the version followed alongside it (Dispatch spec 10.3).
+    pub(super) fn retain_held(
+        &mut self,
+        item: [u8; 32],
+        held: &HeldRecord,
+        op: &SignedOp,
+        doc: &IdentityDoc,
+    ) {
+        let mut keep = |version: WriteVersion, proof: Option<&SignedDoc>, time| {
+            // Between two service claims, keep the version already held.
+            if !self.version.authenticated && !version.authenticated {
+                self.version = version;
+            }
+            self.retain(version, proof);
+            self.written_at_ms = self.written_at_ms.or(time);
+        };
+        if held.item_hash == item {
+            keep(
+                held.write_version(),
+                held.proof.as_ref(),
+                held.written_at_ms,
+            );
+        }
+        if let Some(f) = held.follow.as_ref().filter(|f| f.applied.item_hash == item) {
+            keep(f.version, f.proof.as_ref(), f.written_at_ms);
+            self.written_at_ms = self.written_at_ms.or_else(|| {
+                f.proof
+                    .as_ref()
+                    .and_then(|p| date_write(p, op, doc).ok())
+                    .map(|d| d.time)
+            });
+        }
+    }
+
     /// Retain the strongest evidence for this same operation across another observation.
     pub(super) fn retain(&mut self, version: WriteVersion, proof: Option<&SignedDoc>) {
         if version.authenticated && !self.version.authenticated {

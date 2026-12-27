@@ -57,7 +57,7 @@ async fn load_through(w: &World, app: [u8; 16], transport: Arc<MockTransport>) -
 }
 
 /// `backup` restored on a store of its own, as on another device.
-async fn restore_elsewhere(w: &World, backup: &AppBackup) -> App {
+pub(super) async fn restore_elsewhere(w: &World, backup: &AppBackup) -> App {
     App::restore(
         w.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
         w.protocol.clone(),

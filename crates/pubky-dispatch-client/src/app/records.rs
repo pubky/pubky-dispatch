@@ -35,13 +35,14 @@
 
 mod collection;
 mod evidence;
+mod grants;
 mod inventory;
 mod page_reader;
 use evidence::{DeleteState, FollowedWrite, Historical, Placement, SignedDelete, position};
+use grants::{HistoryDelete, StandingDecision, judge_standing};
 pub(super) use page_reader::PageReader;
 pub(super) mod previous;
 
-use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
 pub(crate) use collection::CollectionPolicies;
@@ -1539,6 +1540,43 @@ pub(super) struct Accepted {
 impl Accepted {
     pub(super) fn revision(&self) -> ApplicationRef {
         self.write.applied
+    }
+
+    /// The verified write as a new local record, before retaining an earlier base
+    /// or following a refused write (Dispatch spec 8.2, 10.3).
+    fn into_held(self, observed: FeedPosition, live_in: Option<u64>) -> HeldRecord {
+        HeldRecord {
+            blinded_key: self.blinded_key,
+            collection: self.collection.name,
+            policy: self.collection.policy,
+            op: self.op,
+            cert: self.cert.signed().clone(),
+            proof: self.write.proof,
+            version: self.write.version.version,
+            authenticated: self.write.version.authenticated,
+            expected: self.write.version.expected_version,
+            written_at_ms: self.time,
+            writer: self.writer,
+            item_hash: self.write.applied.item_hash,
+            content: self.content,
+            doubtful: self.doubtful,
+            applied: self.write.applied,
+            follow: None,
+            upload_version: self.placement.upload_version,
+            observed,
+            gone: false,
+            live_in,
+        }
+    }
+
+    /// With no earlier content the app keeps a refused write for its version only.
+    /// A repair builds on that write even after a reload (Dispatch spec 8.2, 10.3).
+    fn into_first_refusal(mut self, observed: FeedPosition) -> HeldRecord {
+        self.content = RecordContent::Unreadable(Unopened::Refused);
+        let follow = self.write.clone();
+        let mut record = self.into_held(observed, None);
+        record.follow = Some(follow);
+        record
     }
 
     fn current_for_publication(&self) -> bool {
@@ -3334,9 +3372,12 @@ impl App {
             .filter_map(|name| due.at(&name).map(|at| (name, at)))
             .filter(|(name, at)| match at {
                 None => true,
-                Some((generation, seq)) => {
-                    self.ready_at(name, self.feed_order(*generation, *seq), Handover::Listing)
-                }
+                Some((generation, seq)) => self.order.ready_at(
+                    &self.state,
+                    name,
+                    self.feed_order(*generation, *seq),
+                    Handover::Listing,
+                ),
             })
             .collect();
         if ready.is_empty() {
@@ -3466,11 +3507,11 @@ impl App {
                             == self.feed_order(generation, seq)
                 });
                 if !called {
-                    self.told_through(name, generation, seq);
+                    self.order.told_through(&self.state, name, generation, seq);
                 }
             }
         }
-        self.put_told(&mut tx)?;
+        self.order.positions.stage(&mut tx)?;
         self.commit(tx).await?;
         if listing.is_empty() {
             return Ok(Listing::NotDue { waiting });
@@ -3485,7 +3526,7 @@ impl App {
     /// it is a prerequisite even at sequence zero ([`App::may_tell`]).
     pub(crate) async fn note_listing_due(&mut self) -> Result<(), AppError> {
         let due: ListDue = self.reader().get(LIST_DUE).await?.unwrap_or_default();
-        self.listing_due = due;
+        self.order.listings = due;
         Ok(())
     }
 
@@ -3754,7 +3795,9 @@ impl App {
     }
 
     async fn reopen_if_due_body(&mut self) -> Result<(), AppError> {
-        if self.reopen_failures >= REOPEN_TRIES_PER_READ
+        if self
+            .reopen_failures
+            .is_some_and(|n| n >= REOPEN_TRIES_PER_READ)
             || !self.reader().exists(REOPEN_DUE).await?
         {
             return Ok(());
@@ -3764,7 +3807,9 @@ impl App {
             {
                 return Err(error);
             }
-            self.reopen_failures = self.reopen_failures.saturating_add(1);
+            if let Some(failures) = &mut self.reopen_failures {
+                *failures += 1;
+            }
             self.events.push(AppEvent::ReopeningOwed {
                 error: error.to_string(),
             });
@@ -4410,69 +4455,28 @@ impl App {
         }
         // Date this operation independently of the reason for refusing its content. Only a
         // plausible write version can change what a later conditional write builds on.
-        let WriteDate {
-            mut time,
-            proven,
-            proof,
-        } = match self.date(evidence, &certs.op, item_hash) {
+        let date = match self.date(evidence, &certs.op, item_hash) {
             Ok(dated) => dated,
             Err(reason) => return Ok(Err(Refused::Misbehaviour(reason))),
         };
         let held = self.held_in(&put.key, tx).await?;
-        let version = proven
-            .or(evidence.view_version)
-            .map(|version| WriteVersion {
-                version,
-                authenticated: proven.is_some(),
-                expected_version: put.expected_version,
-            });
-        let mut checked = None;
-        if let Some(version) = version.filter(|v| v.plausible(body.generation)) {
-            let mut write = FollowedWrite {
-                version,
-                applied: evidence
-                    .view_revision
-                    .unwrap_or(applied_at(version.version, item_hash)),
-                proof: proof.cloned(),
-                written_at_ms: time,
-                deleted: put.value_sealed.looks_like_delete(),
-                named: false,
-                delete: None,
-            };
-            // A new view of the same item can change its application. It cannot take away
-            // evidence already verified for that operation, including a feed stub.
-            if let Some(h) = &held {
-                if h.item_hash == item_hash {
-                    if !write.version.authenticated && !h.authenticated {
-                        write.version = h.write_version();
-                    }
-                    write.retain(h.write_version(), h.proof.as_ref());
-                    time = time.or(h.written_at_ms);
-                }
-                if let Some(f) = h
-                    .follow
-                    .as_ref()
-                    .filter(|f| f.applied.item_hash == item_hash)
-                {
-                    if !write.version.authenticated && !f.version.authenticated {
-                        write.version = f.version;
-                    }
-                    write.retain(f.version, f.proof.as_ref());
-                    time = time.or(f.written_at_ms).or_else(|| {
-                        f.proof
-                            .as_ref()
-                            .and_then(|p| date_write(p, &certs.op, &self.state.own_doc).ok())
-                            .map(|d| d.time)
-                    });
-                }
+        let mut time = date.time;
+        let proven = date.proven;
+        let checked = if let Some(mut write) =
+            FollowedWrite::from_evidence(evidence, &date, put, body.generation, item_hash)
+        {
+            if let Some(held) = &held {
+                write.retain_held(item_hash, held, &certs.op, &self.state.own_doc);
+                time = write.written_at_ms;
             }
-            write.written_at_ms = time;
             let placement = match self.place_write(&write, writer, evidence, held.as_ref()) {
                 Ok(placement) => placement,
                 Err(reason) => return Ok(Err(Refused::Misbehaviour(reason))),
             };
-            checked = Some((write, placement));
-        }
+            Some((write, placement))
+        } else {
+            None
+        };
         let address_error = check_record_address(
             put,
             &collection,
@@ -4585,8 +4589,7 @@ impl App {
         let has_history = self.protocols.has_history(&collection.name, &put.policy);
         // Step 4: standing at the write's time, of a certificate of the writer that counts
         // for it (`write_cert`).
-        let mut doubtful = false;
-        let Some(mut cert) = self.write_cert(&certs, time, put, own) else {
+        let Some(mut cert) = certs.write_cert(&self.state.own_doc, &writer, time, put, own) else {
             return Ok(Err(Refused::Ignored));
         };
         let mut standing = self.state.own_doc.standing(&writer, &cert.hash());
@@ -4600,7 +4603,7 @@ impl App {
             if matches!(
                 refreshed,
                 Ok(IdentityRefresh::Newer { .. } | IdentityRefresh::ClockMovedBack { newer: true })
-            ) && let Some(again) = self.write_cert(&certs, time, put, own)
+            ) && let Some(again) = certs.write_cert(&self.state.own_doc, &writer, time, put, own)
             {
                 cert = again;
                 standing = self.state.own_doc.standing(&writer, &cert.hash());
@@ -4617,7 +4620,8 @@ impl App {
         // failure of steps 4 and 5 is the service's word, and the write is ignored, naming no
         // app. A failed directory read marks nothing. A later write can trigger another
         // lookup once `SENDER_REREAD_MS` has passed.
-        let mut unheld = !uniform_own && !counts && self.unheld_in_force(&writer, &certs, time);
+        let mut unheld =
+            !uniform_own && !counts && certs.unheld_in_force(&self.state.own_doc, &writer, time);
         let now = self.now();
         let paced = self
             .directory_failed_ms
@@ -4635,14 +4639,14 @@ impl App {
             }
             if answered
                 && let Some(again) = self.writer_certs(evidence, &writer, tx).await?
-                && let Some(found) = self.write_cert(&again, time, put, own)
+                && let Some(found) = again.write_cert(&self.state.own_doc, &writer, time, put, own)
             {
                 certs = again;
                 cert = found;
                 standing = self.state.own_doc.standing(&writer, &cert.hash());
                 counts = in_force(&self.state.own_doc, &cert, time)
                     && holds_write_role(&cert, put, time);
-                unheld = !counts && self.unheld_in_force(&writer, &certs, time);
+                unheld = !counts && certs.unheld_in_force(&self.state.own_doc, &writer, time);
             }
         }
         if unheld && evidence.cert.is_none() && time.is_some() {
@@ -4687,29 +4691,12 @@ impl App {
         // `identity.json` out of this alarm.
         let listed = self.state.own_doc.listed_cert(&writer);
         let listed = listed.and_then(|listed| certs.known.iter().find(|k| k.hash() == listed));
-        let excused_by_standing = |c: &AppCert| {
-            if !holds_write_role(c, put, time) || time.is_some_and(|t| c.expired_at(t)) {
-                return false;
-            }
-            match self.state.own_doc.standing(&writer, &c.hash()) {
-                Standing::Removed {
-                    distrust_from,
-                    until,
-                } => time.is_some_and(|t| t > distrust_from && until.is_none_or(|end| t < end)),
-                Standing::None => listed.is_none_or(|listed| c.issued_at() > listed.issued_at()),
-                Standing::Listed | Standing::RenewedOpen | Standing::RenewedClosed { .. } => false,
-            }
-        };
         if (delete_forbidden || (is_delete && has_history))
             && !unheld
             && proven.is_some()
             && !uniform_own
             && !counts
-            && !certs
-                .view
-                .iter()
-                .chain(&certs.known)
-                .any(excused_by_standing)
+            && !certs.excuses_delete(&self.state.own_doc, &writer, put, time, listed)
         {
             return Ok(Err(Refused::Misbehaviour(
                 "Dispatch spec 10.3: proved delete without the required scopes".into(),
@@ -4723,66 +4710,31 @@ impl App {
             && holds_write_role(&cert, put, time)
             && !time.is_some_and(|t| cert.expired_at(t));
         let has_copy = held.as_ref().is_some_and(HeldRecord::holds_copy);
-        let keeps = granted && has_copy && read.is_some();
-        let takes = granted && !has_copy && read == Some(DeleteState::Taken);
+        let history_delete = match read {
+            Some(_) if granted && has_copy => HistoryDelete::KeepCopy {
+                newer_than_listed: listed
+                    .is_some_and(|listed| cert.issued_at() > listed.issued_at()),
+            },
+            Some(DeleteState::Taken) if granted => HistoryDelete::Take,
+            _ => HistoryDelete::None,
+        };
         let invalid = |reason: &str| -> Result<Result<Accepted, Refused>, AppError> {
             if unheld {
                 return unnamed(&cert);
             }
             invalid(reason, &cert)
         };
-        match standing {
-            Standing::Listed | Standing::RenewedOpen => {}
-            // An undated own write keeps its earlier local standing check. Removal
-            // still has its own cutoff and doubtful disposition (Dispatch spec 10.3).
-            Standing::RenewedClosed { .. } | Standing::None
-                if own && (uniform_own || time.is_none()) => {}
-            Standing::RenewedClosed { .. } => match time {
-                Some(t) if !standing.counts_for_write_at(t) => {
-                    return invalid(
-                        "Dispatch wire 6.2 step 4: an earlier certificate's write dated after its \
-                         renewal closed",
-                    );
-                }
-                Some(_) => {}
-                // Nothing dates it: the service keeps the proof of every current write (Dispatch
-                // wire 7.4.9), so a missing one is the service's word. The write isn't taken
-                // and names no app; its version is followed.
-                None if takes => doubtful = true,
-                None => return unnamed(&cert),
-            },
-            Standing::Removed {
-                distrust_from,
-                until,
-            } => match time {
-                Some(t)
-                    if (keeps || takes) && t > distrust_from && until.is_none_or(|end| t < end) =>
-                {
-                    if keeps {
-                        return unnamed(&cert);
-                    }
-                    doubtful = true;
-                }
-                Some(t) if !standing.counts_for_write_at(t) => {
-                    return invalid(if t > distrust_from {
-                        "Dispatch wire 6.2 step 4: a removed app's write after distrust_from"
-                    } else {
-                        "Dispatch wire 6.2 step 4: a removed app's write at or after its renewal cutoff"
-                    });
-                }
-                Some(_) => {}
-                None => doubtful = true,
-            },
-            // By a certificate newer than the one the held `identity.json` lists.
-            Standing::None
-                if keeps && listed.is_some_and(|listed| cert.issued_at() > listed.issued_at()) =>
-            {
-                return unnamed(&cert);
-            }
-            Standing::None => {
-                return invalid("Dispatch wire 6.2 step 4: the writer has no standing");
-            }
-        }
+        let doubtful = match judge_standing(
+            standing,
+            time,
+            own && (uniform_own || time.is_none()),
+            history_delete,
+        ) {
+            StandingDecision::Accept => false,
+            StandingDecision::Doubtful => true,
+            StandingDecision::Unnamed => return unnamed(&cert),
+            StandingDecision::Invalid(reason) => return invalid(reason),
+        };
         if !uniform_own && time.is_some_and(|t| cert.expired_at(t)) {
             return invalid("Dispatch wire 6.2 step 4: the certificate had expired at the write");
         }
@@ -4962,87 +4914,6 @@ impl App {
         let answered = read.is_ok();
         self.directory_failed_ms = (!answered).then(|| self.now());
         Ok(answered)
-    }
-
-    /// The certificate a write is judged with (Dispatch wire 6.2 "Accepting a write" steps 1,
-    /// 4 and 5, 7.4.9). A write names no certificate: every certificate of its writer has
-    /// the signing key that verifies it. So it is judged with one of the writer's
-    /// certificates that counts for it, in force at its time and holding the scopes it needs:
-    /// the record view's `cert`, the one the service checked the write against, when it
-    /// counts, so a renewal later doesn't change what an earlier write is judged with;
-    /// else a known certificate, of those the one in the best standing now, which still
-    /// authorizes the write when nothing dates it, as after an upload. When none counts,
-    /// the view's `cert`, or a known certificate in force, or the one in the best standing now,
-    /// whose failure the checks give: the newest of those that hold the scopes, if any does.
-    fn write_cert(
-        &self,
-        certs: &WriterCerts,
-        time: Option<u64>,
-        put: &RecordPut,
-        own: bool,
-    ) -> Option<AppCert> {
-        let doc = &self.state.own_doc;
-        // An own write under a uniform policy already passed its local scope check.
-        // Its certificate still has to meet the removal cutoffs (Dispatch wire 6.2 step 4).
-        let own_removed =
-            own && !put.policy.has_operation_scopes() && doc.lists_removed(&self.app_id());
-        let counts = |cert: &AppCert| {
-            if own_removed {
-                return counts_at(doc.standing(&cert.app_id(), &cert.hash()), time);
-            }
-            (own && time.is_none() && put.policy.has_operation_scopes())
-                || in_force(doc, cert, time)
-        };
-        let grants = |cert: &AppCert| own_removed || holds_write_role(cert, put, time);
-        if let Some(cert) = certs
-            .view
-            .as_ref()
-            .filter(|cert| counts(cert) && grants(cert))
-        {
-            return Some(cert.clone());
-        }
-        let rank = |cert: &&AppCert| match doc.standing(&cert.app_id(), &cert.hash()) {
-            Standing::Listed => 0,
-            Standing::RenewedOpen => 1,
-            Standing::RenewedClosed { .. } => 2,
-            Standing::Removed { .. } => 3,
-            Standing::None => 4,
-        };
-        let mut counting: Vec<&AppCert> = certs.known.iter().filter(|cert| counts(cert)).collect();
-        counting.sort_by_key(|cert| (rank(cert), cert.issued_at()));
-        if let Some(cert) = counting.iter().find(|cert| grants(cert)) {
-            return Some((*cert).clone());
-        }
-        if let Some(cert) = &certs.view {
-            return Some(cert.clone());
-        }
-        counting.first().map(|cert| (*cert).clone()).or_else(|| {
-            let order = |c: &&AppCert| (rank(c), !grants(c), Reverse(c.issued_at()));
-            certs.known.iter().min_by_key(order).cloned()
-        })
-    }
-
-    /// Whether the newest own `identity.json` names a certificate of `writer` in force at
-    /// `time` that the app doesn't hold (Dispatch wire 6.2 "Accepting a write" step 1); when
-    /// nothing dates the write, one that counts without a date.
-    fn unheld_in_force(&self, writer: &[u8; 16], certs: &WriterCerts, time: Option<u64>) -> bool {
-        let doc = &self.state.own_doc;
-        let held: Vec<[u8; 32]> = certs
-            .known
-            .iter()
-            .chain(certs.view.as_ref())
-            .map(AppCert::hash)
-            .collect();
-        doc.listed_cert(writer)
-            .into_iter()
-            .chain(
-                doc.body()
-                    .renewed
-                    .iter()
-                    .filter(|entry| &entry.app_id == writer)
-                    .map(|entry| entry.cert),
-            )
-            .any(|hash| counts_at(doc.standing(writer, &hash), time) && !held.contains(&hash))
     }
 
     /// The certificates of `app_id` that `tx` keeps, not committed yet: those of the writes
@@ -5365,7 +5236,7 @@ impl App {
             // observation is owed. Foreign handovers still follow the owner's feed order.
             let owner = self.protocols.of_collection(&accepted.collection.name);
             let at = self.feed_order(accepted.write.applied.generation, accepted.write.applied.seq);
-            if !settling_own && self.owed_deletions().any(|d| {
+            if !settling_own && self.state.owed_deletions().any(|d| {
                 (d.key == key || owner.is_some_and(|owner| owner.name == d.owner))
                     && self.feed_order(d.generation, d.seq) < at
             }) {
@@ -5384,10 +5255,11 @@ impl App {
                 };
                 owner?.protocol.qualify_record_mark(&input, prior_mark, value)
             });
-            let proved_followed = accepted.time.is_some()
-                && held.as_ref().is_some_and(|h| !h.gone && h.follow.as_ref().is_some_and(|f|
-                    !f.named && f.applied.item_hash == accepted.write.applied.item_hash));
-            let reopened = proved_followed || held.as_ref().is_some_and(|held| {
+            let proved_followed = held.as_ref()
+                .filter(|h| accepted.time.is_some() && !h.gone)
+                .and_then(|h| h.follow.as_ref())
+                .filter(|f| !f.named && f.applied.item_hash == accepted.write.applied.item_hash);
+            let reopened = proved_followed.is_some() || held.as_ref().is_some_and(|held| {
                 held.item_hash == accepted.write.applied.item_hash
                     && (held.content.waits_for_key()
                         || (held.content == RecordContent::Unreadable(Unopened::Refused)
@@ -5627,40 +5499,15 @@ impl App {
                     write: accepted.write.applied.item_hash,
                 };
                 accepted.write.named = name_writer;
-                // With nothing held, there is no version to follow the refused write from:
-                // it is held for its version only, its value not trusted
-                // ([`Unopened::Refused`]), and followed as itself, a delete included, so the
-                // record reads as flagged and the next write builds on it, or creates the
-                // record once the service forgot that delete (Dispatch spec 8.2, 10.3).
+                let writer = accepted.writer;
                 if held.is_none() {
-                    let refused = HeldRecord {
-                        blinded_key: accepted.blinded_key,
-                        collection: accepted.collection.name.clone(),
-                        policy: accepted.collection.policy.clone(),
-                        op: accepted.op.clone(),
-                        cert: accepted.cert.signed().clone(),
-                        proof: accepted.write.proof.clone(),
-                        version: accepted.write.version.version,
-                        authenticated: accepted.write.version.authenticated,
-                        expected: accepted.write.version.expected_version,
-                        written_at_ms: accepted.time,
-                        writer: accepted.writer,
-                        item_hash: accepted.write.applied.item_hash,
-                        content: RecordContent::Unreadable(Unopened::Refused),
-                        doubtful: accepted.doubtful,
-                        applied: accepted.write.applied,
-                        follow: Some(accepted.write.clone()),
-                        upload_version: placement.upload_version,
-                        observed,
-                        gone: false,
-                        live_in: None,
-                    };
+                    let refused = accepted.into_first_refusal(observed);
                     self.put_held(tx, &key, &refused).await?;
                 } else {
                     self.follow_write(&key, accepted.write, placement, tx).await?;
                 }
                 if name_writer {
-                    self.flag_write(shown, accepted.writer, reason, tx).await?;
+                    self.flag_write(shown, writer, reason, tx).await?;
                 } else {
                     self.events.push(AppEvent::RecordChanged { key });
                 }
@@ -5721,33 +5568,25 @@ impl App {
                 &accepted.content,
                 held.as_ref().and_then(|held| held.live_in),
             );
-            let previous_base = held.as_ref().filter(|_| !selects_base);
-            let followed_application = previous_base.filter(|_| proved_followed)
-                .and_then(|h| h.follow.as_ref()).map(|f| f.applied);
-            let record = HeldRecord {
-                blinded_key: accepted.blinded_key,
-                live_in,
-                collection: accepted.collection.name.clone(),
-                policy: accepted.collection.policy.clone(),
-                op: accepted.op,
-                cert: accepted.cert.signed().clone(),
-                proof: accepted.write.proof,
-                version: accepted.write.version.version,
-                authenticated: accepted.write.version.authenticated,
-                expected: accepted.write.version.expected_version,
-                written_at_ms: accepted.time,
-                writer: accepted.writer,
-                item_hash: accepted.write.applied.item_hash,
-                content: accepted.content,
-                doubtful: accepted.doubtful,
-                applied: followed_application.unwrap_or_else(|| previous_base.filter(|_| reopened).map_or(accepted.write.applied, |h| h.applied)),
-                follow: previous_base.filter(|_| !proved_followed).and_then(|h| h.follow.clone()),
-                upload_version: previous_base.map_or(placement.upload_version, |h| h.upload_version),
-                observed: previous_base.map_or(observed, |h| h.observed),
-                gone: previous_base.is_some_and(|h| h.gone),
-            };
+            let observation = accepted.observation;
+            let mut record = accepted.into_held(observed, live_in);
+            if let Some(previous) = held.as_ref().filter(|_| !selects_base) {
+                // Reopening content does not select a new application. When the
+                // followed write is now proved, it becomes the content itself.
+                record.upload_version = previous.upload_version;
+                record.observed = previous.observed;
+                record.gone = previous.gone;
+                if let Some(followed) = proved_followed {
+                    record.applied = followed.applied;
+                } else {
+                    if reopened {
+                        record.applied = previous.applied;
+                    }
+                    record.follow = previous.follow.clone();
+                }
+            }
             if placement.historical.is_none() {
-                self.observe_readable_record(&key, &record, held.as_ref(), accepted.observation, !reopened, tx).await?;
+                self.observe_readable_record(&key, &record, held.as_ref(), observation, !reopened, tx).await?;
             }
             self.put_held(tx, &key, &record).await?;
             self.events.push(AppEvent::RecordChanged { key });

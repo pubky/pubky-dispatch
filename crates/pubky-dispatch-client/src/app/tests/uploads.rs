@@ -1784,14 +1784,14 @@ async fn test_pending_duty_events_keep_divergence_after_reload_and_cleared_flag(
                     crate::app::tests::pending_events(&mut app).await.is_err(),
                     "{fault:?}, scan {failing_scan}"
                 );
-                assert_eq!(app.duty_handed, 0);
+                assert_eq!(app.duties.handed(), 0);
                 for _ in 0..2 {
                     assert_eq!(
                         crate::app::tests::pending_events(&mut app).await.unwrap(),
                         kept
                     );
                     assert!(!app.reload);
-                    assert_eq!(app.duty_handed, 0);
+                    assert_eq!(app.duties.handed(), 0);
                 }
                 assert!(!app.shared_record(&key).await.unwrap().unwrap().divergent);
                 faulty.fail_put_once(b"p/");
@@ -1807,7 +1807,7 @@ async fn test_pending_duty_events_keep_divergence_after_reload_and_cleared_flag(
                 assert!(!app.reload);
                 assert_eq!(app.protocol_get("sample", b"pause").await.unwrap(), None);
                 assert!(!app.shared_record(&key).await.unwrap().unwrap().divergent);
-                assert_eq!(app.duty_handed, 0);
+                assert_eq!(app.duties.handed(), 0);
                 let ids = divergent_ids(&kept, key);
                 if let Some(id) = ids.first() {
                     app.ack_events(*id).await.unwrap();

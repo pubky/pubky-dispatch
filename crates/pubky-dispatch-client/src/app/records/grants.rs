@@ -1,0 +1,248 @@
+//! The writer's certificates and their standing (Dispatch wire 6.2, steps 1, 4 and 5).
+
+use std::cmp::Reverse;
+
+use super::{
+    AppCert, IdentityDoc, RecordPut, Standing, WriterCerts, counts_at, holds_write_role, in_force,
+};
+
+impl WriterCerts {
+    /// The certificate a write is judged with (Dispatch wire 6.2 "Accepting a write" steps 1,
+    /// 4 and 5, 7.4.9). A write names no certificate: every certificate of its writer has
+    /// the signing key that verifies it. So it is judged with one of the writer's
+    /// certificates that counts for it, in force at its time and holding the scopes it needs:
+    /// the record view's `cert`, the one the service checked the write against, when it
+    /// counts, so a renewal later doesn't change what an earlier write is judged with;
+    /// else a known certificate, of those the one in the best standing now, which still
+    /// authorizes the write when nothing dates it, as after an upload. When none counts,
+    /// the view's `cert`, or a known certificate in force, or the one in the best standing now,
+    /// whose failure the checks give: the newest of those that hold the scopes, if any does.
+    pub(super) fn write_cert(
+        &self,
+        doc: &IdentityDoc,
+        writer: &[u8; 16],
+        time: Option<u64>,
+        put: &RecordPut,
+        own: bool,
+    ) -> Option<AppCert> {
+        // An own write under a uniform policy already passed its local scope check.
+        // Its certificate still has to meet the removal cutoffs (Dispatch wire 6.2 step 4).
+        let own_removed = own && !put.policy.has_operation_scopes() && doc.lists_removed(writer);
+        let counts = |cert: &AppCert| {
+            if own_removed {
+                return counts_at(doc.standing(&cert.app_id(), &cert.hash()), time);
+            }
+            (own && time.is_none() && put.policy.has_operation_scopes())
+                || in_force(doc, cert, time)
+        };
+        let grants = |cert: &AppCert| own_removed || holds_write_role(cert, put, time);
+        if let Some(cert) = self
+            .view
+            .as_ref()
+            .filter(|cert| counts(cert) && grants(cert))
+        {
+            return Some(cert.clone());
+        }
+        let rank = |cert: &&AppCert| match doc.standing(&cert.app_id(), &cert.hash()) {
+            Standing::Listed => 0,
+            Standing::RenewedOpen => 1,
+            Standing::RenewedClosed { .. } => 2,
+            Standing::Removed { .. } => 3,
+            Standing::None => 4,
+        };
+        let mut counting: Vec<&AppCert> = self.known.iter().filter(|cert| counts(cert)).collect();
+        counting.sort_by_key(|cert| (rank(cert), cert.issued_at()));
+        if let Some(cert) = counting.iter().find(|cert| grants(cert)) {
+            return Some((*cert).clone());
+        }
+        if let Some(cert) = &self.view {
+            return Some(cert.clone());
+        }
+        counting.first().map(|cert| (*cert).clone()).or_else(|| {
+            let order = |c: &&AppCert| (rank(c), !grants(c), Reverse(c.issued_at()));
+            self.known.iter().min_by_key(order).cloned()
+        })
+    }
+
+    /// Whether the newest own `identity.json` names a certificate of `writer` in force at
+    /// `time` that the app doesn't hold (Dispatch wire 6.2 "Accepting a write" step 1); when
+    /// nothing dates the write, one that counts without a date.
+    pub(super) fn unheld_in_force(
+        &self,
+        doc: &IdentityDoc,
+        writer: &[u8; 16],
+        time: Option<u64>,
+    ) -> bool {
+        let held: Vec<[u8; 32]> = self
+            .known
+            .iter()
+            .chain(self.view.as_ref())
+            .map(AppCert::hash)
+            .collect();
+        doc.listed_cert(writer)
+            .into_iter()
+            .chain(
+                doc.body()
+                    .renewed
+                    .iter()
+                    .filter(|entry| &entry.app_id == writer)
+                    .map(|entry| entry.cert),
+            )
+            .any(|hash| counts_at(doc.standing(writer, &hash), time) && !held.contains(&hash))
+    }
+
+    /// A grant can excuse a proved delete even when a backdated removal or a
+    /// missing renewal prevents the reader from taking it (Dispatch spec 10.3).
+    pub(super) fn excuses_delete(
+        &self,
+        doc: &IdentityDoc,
+        writer: &[u8; 16],
+        put: &RecordPut,
+        time: Option<u64>,
+        listed: Option<&AppCert>,
+    ) -> bool {
+        let excused_by_standing = |c: &AppCert| {
+            if !holds_write_role(c, put, time) || time.is_some_and(|t| c.expired_at(t)) {
+                return false;
+            }
+            match doc.standing(writer, &c.hash()) {
+                Standing::Removed {
+                    distrust_from,
+                    until,
+                } => time.is_some_and(|t| t > distrust_from && until.is_none_or(|end| t < end)),
+                Standing::None => listed.is_none_or(|listed| c.issued_at() > listed.issued_at()),
+                Standing::Listed | Standing::RenewedOpen | Standing::RenewedClosed { .. } => false,
+            }
+        };
+        self.view.iter().chain(&self.known).any(excused_by_standing)
+    }
+}
+
+/// A delete granted by a history's policy, subject to the writer's standing
+/// (Dispatch spec 8.2). Only an opened delete can be taken without a copy.
+#[derive(Clone, Copy)]
+pub(super) enum HistoryDelete {
+    None,
+    KeepCopy { newer_than_listed: bool },
+    Take,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum StandingDecision {
+    Accept,
+    Doubtful,
+    Unnamed,
+    Invalid(&'static str),
+}
+
+/// Step 4 of Dispatch wire 6.2. A local standing check never overrides removal.
+/// The caller decides what to retain or report using the evidence it holds.
+pub(super) fn judge_standing(
+    standing: Standing,
+    time: Option<u64>,
+    own_checked: bool,
+    delete: HistoryDelete,
+) -> StandingDecision {
+    use StandingDecision::{Accept, Doubtful, Invalid, Unnamed};
+
+    match standing {
+        Standing::Listed | Standing::RenewedOpen => Accept,
+        Standing::RenewedClosed { .. } | Standing::None if own_checked => Accept,
+        Standing::RenewedClosed { .. } => match time {
+            Some(t) if !standing.counts_for_write_at(t) => Invalid(
+                "Dispatch wire 6.2 step 4: an earlier certificate's write dated after its renewal closed",
+            ),
+            Some(_) => Accept,
+            // Without a date the service's word alone cannot justify naming an app
+            // (Dispatch wire 7.4.9). Keep an opened delete doubtful.
+            None if matches!(delete, HistoryDelete::Take) => Doubtful,
+            None => Unnamed,
+        },
+        Standing::Removed {
+            distrust_from,
+            until,
+        } => match time {
+            Some(t)
+                if !matches!(delete, HistoryDelete::None)
+                    && t > distrust_from
+                    && until.is_none_or(|end| t < end) =>
+            {
+                if matches!(delete, HistoryDelete::KeepCopy { .. }) {
+                    Unnamed
+                } else {
+                    Doubtful
+                }
+            }
+            Some(t) if !standing.counts_for_write_at(t) => Invalid(if t > distrust_from {
+                "Dispatch wire 6.2 step 4: a removed app's write after distrust_from"
+            } else {
+                "Dispatch wire 6.2 step 4: a removed app's write at or after its renewal cutoff"
+            }),
+            Some(_) => Accept,
+            None => Doubtful,
+        },
+        Standing::None => match delete {
+            HistoryDelete::KeepCopy {
+                newer_than_listed: true,
+            } => Unnamed,
+            _ => Invalid("Dispatch wire 6.2 step 4: the writer has no standing"),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StandingDecision::{Accept, Doubtful, Invalid, Unnamed};
+    use super::{HistoryDelete, Standing, judge_standing};
+
+    const KEEP: HistoryDelete = HistoryDelete::KeepCopy {
+        newer_than_listed: false,
+    };
+
+    #[test]
+    fn test_removed_writer_history_delete_respects_both_cutoffs() {
+        let removed = Standing::Removed {
+            distrust_from: 10,
+            until: Some(20),
+        };
+        for own_checked in [false, true] {
+            let judge = |at, delete| judge_standing(removed, at, own_checked, delete);
+            for delete in [HistoryDelete::None, KEEP, HistoryDelete::Take] {
+                assert_eq!(judge(Some(10), delete), Accept);
+                assert!(matches!(judge(Some(20), delete), Invalid(_)));
+                assert_eq!(judge(None, delete), Doubtful);
+            }
+            assert!(matches!(judge(Some(11), HistoryDelete::None), Invalid(_)));
+            assert_eq!(judge(Some(11), KEEP), Unnamed);
+            assert_eq!(judge(Some(11), HistoryDelete::Take), Doubtful);
+        }
+    }
+
+    #[test]
+    fn test_closed_renewal_needs_a_date_unless_checked_locally() {
+        let closed = Standing::RenewedClosed { until: 20 };
+        let judge = |at, delete| judge_standing(closed, at, false, delete);
+        assert_eq!(judge(None, HistoryDelete::None), Unnamed);
+        assert_eq!(judge(None, KEEP), Unnamed);
+        assert_eq!(judge(None, HistoryDelete::Take), Doubtful);
+        assert_eq!(judge(Some(19), HistoryDelete::Take), Accept);
+        assert!(matches!(judge(Some(20), HistoryDelete::Take), Invalid(_)));
+        assert_eq!(
+            judge_standing(closed, None, true, HistoryDelete::None),
+            Accept
+        );
+    }
+
+    #[test]
+    fn test_unlisted_certificate_excuses_only_a_newer_delete_with_a_copy() {
+        let judge = |delete| judge_standing(Standing::None, Some(10), false, delete);
+        assert!(matches!(judge(KEEP), Invalid(_)));
+        assert!(matches!(judge(HistoryDelete::Take), Invalid(_)));
+        assert_eq!(
+            judge(HistoryDelete::KeepCopy {
+                newer_than_listed: true
+            }),
+            Unnamed
+        );
+    }
+}

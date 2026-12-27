@@ -1457,6 +1457,27 @@ impl KeptDuty {
         }
         Ok(())
     }
+    /// Test ownership against the durable duty, preserving the other owners' order.
+    pub(super) fn remove_owner(&mut self, protocol: &str) -> bool {
+        let before = self.to.len();
+        self.to.retain(|name| name != protocol);
+        self.to.len() != before
+    }
+
+    /// Remove the duty with its last recipient. Apply the returned recipients to
+    /// the routing cache only after the caller commits this transaction.
+    pub(super) fn save_remaining(
+        self,
+        tx: &mut super::Tx,
+        at: &str,
+    ) -> Result<Vec<String>, super::AppError> {
+        if self.to.is_empty() {
+            tx.delete(at)?;
+        } else {
+            tx.put(at, &self)?;
+        }
+        Ok(self.to)
+    }
 }
 
 /// What a backup left out of its lists because they didn't fit beside the rest (Dispatch

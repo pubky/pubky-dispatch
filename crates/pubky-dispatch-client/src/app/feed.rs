@@ -677,7 +677,26 @@ impl App {
         wait: Option<u32>,
         calls: Option<&WaitingCalls>,
     ) -> Result<ReceiveReport, AppError> {
+        let mut report = self.read_into_queue(wait, calls).await?;
+        report.events = self.take_events();
+        Ok(report)
+    }
+
+    /// Leave events queued until the host can receive the whole report.
+    pub(super) async fn read_into_queue(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
+            // Both attempts share the limit. Dropping the read ends it too.
+            struct Reading<'a>(&'a mut App);
+            impl Drop for Reading<'_> {
+                fn drop(&mut self) {
+                    self.0.reopen_failures = None;
+                }
+            }
+
             let last_read = self.last_collection_read.take();
             self.ready_local().await?;
             let guard = self.guard_step();
@@ -685,22 +704,23 @@ impl App {
             let paused = self.state.pause.is_some();
             // Local age selection runs even when an alarm forbids intake or callbacks.
             self.bound_unverified().await?;
-            self.reopen_failures = 0;
             let mut budget = self.begin_budget();
             budget.calls = calls.cloned();
             let mut attempt = FeedAttempt::default();
-            let (result, looked) = self.receive_and_look(wait, &budget, &mut attempt).await;
+            self.reopen_failures = Some(0);
+            let reading = Reading(self);
+            let app = &mut *reading.0;
+            let (result, looked) = app.receive_and_look(wait, &budget, &mut attempt).await;
             // A move, a provider change, a revocation or an erasure met during the read is
             // followed (`provider.rs`), and the read goes on once at the service followed.
-            let result = match self.take_over(result, looked).await {
+            let result = match app.take_over(result, looked).await {
                 TakeOver::Done(result) => result,
                 TakeOver::ReadAgain => {
                     attempt = attempt.retry();
-                    self.receive_once(None, &budget, &mut attempt).await
+                    app.receive_once(None, &budget, &mut attempt).await
                 }
             };
-            // A reopening outside a read is tried whenever it is asked for.
-            self.reopen_failures = 0;
+            drop(reading);
             let result = guard.finish(self, result);
             self.forget_unawaited();
             let mut report = match result {
@@ -725,7 +745,6 @@ impl App {
             self.read_done_ms = Some(self.now());
             self.forget_told_absences();
             report.senders_awaited = self.senders_awaited();
-            report.events = self.take_events();
             Ok(report)
         })
         .await
@@ -931,9 +950,9 @@ impl App {
         self.bound_unverified().await?;
         // Each protocol's position, by what is kept for it (`order` module): right before
         // the first call or listing kept for it, at the cursor or further otherwise.
-        self.walk = None;
+        self.order.walk = None;
         let kept = self.kept_things().await?;
-        self.settle_told(&kept);
+        self.order.settle_told(&self.state, &self.protocols, &kept);
         // A listing owed comes before any entry is handed to the protocol, one stored
         // locally or an owed call included (Dispatch spec 8.2, wire 7.4.4); one a feed item
         // owes is made for the protocols told through everything before that item, and
@@ -1082,9 +1101,11 @@ impl App {
             let mut progress = PageProgress::resume(from, blocked, resumed, retry.ahead);
             // Only a protocol that can move brings the walk back (Dispatch spec 8.3).
             let kept = self.kept_things().await?;
-            let stuck = self.stuck_on(&kept);
-            progress.rewind(self.walk_start(progress.after, &stuck));
-            self.walk = Some(Walk(progress.after));
+            let start = self
+                .order
+                .walk_start(&self.state, &self.protocols, progress.after, &kept);
+            progress.rewind(start);
+            self.order.walk = Some(Walk(progress.after));
             let mut feed_pages = 0u32;
             loop {
                 // At most FEED_PAGES_PER_READ pages, and none past the call's time budget
@@ -1216,7 +1237,7 @@ impl App {
         };
         // The walk is over: what isn't in feed order reaches only a protocol told through
         // everything the reads covered (`order` module).
-        self.walk = None;
+        self.order.walk = None;
         // Until here `more` is set only for a feed left before its end.
         let feed_left = report.more;
         report.more |= kept_left;
@@ -1335,7 +1356,7 @@ impl App {
         };
         let mut tx = self.tx()?;
         tx.put(FEED_AT, &at)?;
-        self.put_told(&mut tx)?;
+        self.order.positions.stage(&mut tx)?;
         self.commit(tx).await
     }
 
@@ -1849,7 +1870,7 @@ impl App {
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut read.tx)?;
         }
-        self.put_told(&mut read.tx)?;
+        self.order.positions.stage(&mut read.tx)?;
         self.commit(read.tx).await?;
         self.end_stubs();
         if read.restore_paged {
@@ -2311,7 +2332,7 @@ impl App {
                     read.tx.pending_writes(),
                 )
                 .on_page(read.held_cursor)
-                .told(&self.told);
+                .told(&self.order.positions);
                 let outcome = protocol.receive(&message, &mut cx);
                 (outcome, cx.into_writes())
             };
@@ -3610,7 +3631,7 @@ impl App {
             return Ok(());
         }
         read.tx.put(key::CURSOR, &self.state.cursor)?;
-        self.put_told(&mut read.tx)?;
+        self.order.positions.stage(&mut read.tx)?;
         let tx = std::mem::replace(&mut read.tx, self.tx()?);
         self.commit(tx).await
     }
@@ -4001,9 +4022,10 @@ impl App {
             }
             // A listing at this item still holds the position, even when its notice took.
             if !read.left.contains(&registered.name) {
-                self.told_through(&registered.name, generation, seq);
+                self.order
+                    .told_through(&self.state, &registered.name, generation, seq);
             }
-            self.put_told(&mut tx)?;
+            self.order.positions.stage(&mut tx)?;
             self.commit(tx).await?;
         }
         if owed_to.is_empty() {
@@ -4219,11 +4241,10 @@ impl App {
         // less, with nothing kept, isn't waited for: only the feed would take it further, and
         // that is read once the gap is told (Dispatch spec 8.3).
         let through = self.feed_order(owed.generation, owed.seq);
-        if !owed
-            .to
-            .iter()
-            .all(|name| self.ready_at(name, through, Handover::Gap))
-        {
+        if !owed.to.iter().all(|name| {
+            self.order
+                .ready_at(&self.state, name, through, Handover::Gap)
+        }) {
             return Ok(true);
         }
         let (generation, seq) = (owed.generation, owed.seq);
@@ -5009,7 +5030,7 @@ impl App {
             }
             // Everything read so far first, so the delivery is in the store.
             read.tx.put(key::CURSOR, &self.state.cursor)?;
-            self.put_told(&mut read.tx)?;
+            self.order.positions.stage(&mut read.tx)?;
             let tx = std::mem::replace(&mut read.tx, self.tx()?);
             self.commit(tx).await?;
             self.adopt_renewal(at).await?;

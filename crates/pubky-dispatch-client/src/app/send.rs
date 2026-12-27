@@ -90,7 +90,7 @@ use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
 use super::identity;
 use super::lane::{Brought, Came, Corrected, Lane, LaneRequest, Step, no_answer};
-use super::peer::WorkKind;
+use super::peer::{PeerRequests, WorkKind};
 use super::state::key;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use crate::client::answers::AppendAnswer;
@@ -1533,11 +1533,7 @@ pub(super) struct Trying {
     at: Option<(Address, u64)>,
     /// Whether that version went there.
     own_identity: OwnIdentity,
-    /// The directory read for the next seal, until it is used, and its mark
-    /// ([`super::peer::PeerRequests::directory_read`]).
-    directory: Option<(Box<CachedDirectory>, Arc<()>)>,
-    /// The directory was read, but it was out of date when it came, and no other is held.
-    unkept: bool,
+    directory: DirectoryForSeal,
     /// The times the message was sealed again after `409 stale_key`.
     resealed: usize,
     /// What waits for the recipient's `identity.json` to be read again.
@@ -1546,6 +1542,38 @@ pub(super) struct Trying {
     confirmed: bool,
     /// [`OutboxDelivery::unreached`].
     pub(super) unreached: bool,
+}
+
+/// What the last directory read can contribute to this try's next seal (Dispatch spec 8.1).
+enum DirectoryForSeal {
+    Empty,
+    /// The answer was already out of date when it came.
+    Unkept,
+    /// A directory and its mark from [`PeerRequests::directory_read`].
+    Held(Box<CachedDirectory>, Arc<()>),
+}
+
+impl DirectoryForSeal {
+    /// Drop stale answers before routing. Learning of a newer directory while
+    /// waiting for a turn invalidates the old answer without spending the
+    /// lane's one reread, even if the recipient's document also changed.
+    fn needs_reread(&mut self, requests: &PeerRequests, doc: &IdentityDoc) -> bool {
+        let reread = match self {
+            Self::Empty => return false,
+            Self::Held(read, mark) if !requests.shows_newest(mark, read.directory_version) => false,
+            Self::Held(read, _) if read.is_under(doc) => return false,
+            Self::Held(..) | Self::Unkept => true,
+        };
+        *self = Self::Empty;
+        reread
+    }
+
+    fn held(&self) -> Option<&CachedDirectory> {
+        match self {
+            Self::Held(read, _) => Some(read),
+            Self::Empty | Self::Unkept => None,
+        }
+    }
 }
 
 /// Whether a try delivers the own `identity.json` to the recipient's Dispatch: once if the last
@@ -1590,8 +1618,7 @@ impl Trying {
             maybe_accepted: false,
             at: None,
             own_identity: OwnIdentity::IfOlder,
-            directory: None,
-            unkept: false,
+            directory: DirectoryForSeal::Empty,
             resealed: 0,
             reread: None,
             confirmed: false,
@@ -1618,8 +1645,10 @@ impl Trying {
     /// The recipient's directory was read. `directory` is the one to send by, `None` when it is to
     /// be read again ([`App::take_directory_read`]), and `mark` its mark from then on.
     pub(super) fn directory_came(&mut self, directory: Option<CachedDirectory>, mark: Arc<()>) {
-        self.unkept = directory.is_none();
-        self.directory = directory.map(|directory| (Box::new(directory), mark));
+        self.directory = match directory {
+            Some(read) => DirectoryForSeal::Held(Box::new(read), mark),
+            None => DirectoryForSeal::Unkept,
+        };
     }
 
     /// The recipient's Dispatch answered to the own `identity.json`.
@@ -3949,28 +3978,15 @@ impl App {
             }
             Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
         }
-        // Whatever the app learnt of that directory while the lane waited for a place counts, and
-        // not the one the try keeps.
-        let requests = &self.peer_requests;
-        trying.directory = trying
-            .directory
-            .take()
-            .filter(|(read, mark)| requests.shows_newest(mark, read.directory_version));
-        // The directory just read isn't of the copy held now, which it may have brought itself, or
-        // it was out of date already when it came: it is read again, once a lane. A recipient that
-        // names a newer document at each read would keep the app reading, so its messages wait for
-        // the next flush.
-        let read = trying.directory.as_ref();
-        if std::mem::take(&mut trying.unkept) || read.is_some_and(|(read, _)| !read.is_under(&doc))
+        // A recipient that continually changes its document waits for the next flush.
+        if trying.directory.needs_reread(&self.peer_requests, &doc)
+            && std::mem::replace(&mut lane.reread, true)
         {
-            trying.directory = None;
-            if std::mem::replace(&mut lane.reread, true) {
-                let why = "Dispatch spec 8.1: each read of the recipient's directory was out of \
-                           date when it came";
-                lane.silent = Some(why.to_owned());
-                trying.unreached = true;
-                return Ok(Tried::Queued(why.to_owned()));
-            }
+            let why = "Dispatch spec 8.1: each read of the recipient's directory was out of \
+                       date when it came";
+            lane.silent = Some(why.to_owned());
+            trying.unreached = true;
+            return Ok(Tried::Queued(why.to_owned()));
         }
         // What an earlier address was given says nothing about this one, nor does the delivery of
         // an earlier own document: the certificate presented now may only be in the newer one.
@@ -4022,7 +4038,7 @@ impl App {
             } else {
                 // A cached directory that leaves no app is read again once before the
                 // recipient counts as unreachable (Dispatch spec 8.1).
-                let read = trying.directory.as_ref().map(|(read, _)| read.as_ref());
+                let read = trying.directory.held();
                 let cached = match read {
                     Some(_) => None,
                     None => self.usable_directory(&to, &doc).await?,
@@ -4047,7 +4063,7 @@ impl App {
         if !own && item.invite_code.is_some() && !self.lane_may_stay(lane) {
             return Ok(Tried::GivesBack);
         }
-        trying.directory = None;
+        trying.directory = DirectoryForSeal::Empty;
         let sealed = match routed {
             Some((routes, apps_version)) => match seal(item, &doc, &routes, apps_version) {
                 Ok(sealed) => Some(sealed),
@@ -4784,6 +4800,43 @@ fn code_refused(presented: bool, error: &AppError) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_send_superseded_directory_spares_the_reread_even_when_the_document_changed() {
+        let world = crate::app::tests::World::new();
+        let doc = world.next_doc(|_| {});
+        let newer = world.next_doc(|_| {});
+        let to = doc.identity();
+        let mut requests = PeerRequests::default();
+        let mut trying = Trying::of("note");
+        let read = CachedDirectory {
+            origin: doc.inbox().url.clone(),
+            service_key: doc.inbox().service_key,
+            generation: doc.generation(),
+            identity_version: doc.version(),
+            directory_version: 3,
+            apps_version: 1,
+            apps: Vec::new(),
+            stale: false,
+            read_ms: 0,
+        };
+        trying.directory_came(Some(read.clone()), requests.directory_read(&to));
+        assert!(!trying.directory.needs_reread(&requests, &doc));
+        assert_eq!(trying.directory.held(), Some(&read));
+
+        requests.directory_shown(&to, 4);
+        assert!(!trying.directory.needs_reread(&requests, &newer));
+        assert!(trying.directory.held().is_none());
+
+        // With only the document changed the old answer costs one reread,
+        // just like an answer that could not be kept in the first place.
+        for answer in [Some(read), None] {
+            trying.directory_came(answer, requests.directory_read(&to));
+            assert!(trying.directory.needs_reread(&requests, &newer));
+            assert!(trying.directory.held().is_none());
+            assert!(!trying.directory.needs_reread(&requests, &newer));
+        }
+    }
 
     #[test]
     fn test_send_failures_split_into_retry_and_refusal() {
