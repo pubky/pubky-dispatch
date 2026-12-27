@@ -3471,12 +3471,12 @@ async fn test_loss_list_upload_waits_on_after_a_dropped_read() {
         let (w, router, next, mut app, _room) = deny_room_short().await;
         app.receive(None).await.unwrap();
         assert!(list_upload_waits(&app).await);
+        let requests = upload_requests(&router);
         let service = Unanswering::before(&next, &router);
         service.drop_at("/feed", app.receive(None)).await;
         if again {
             app = reopened(&w, &router, app).await;
         }
-        let requests = upload_requests(&router);
         app.receive(None).await.unwrap();
         let _ = app.check_for_move().await;
         assert_eq!(upload_requests(&router), requests, "reopened: {again}");
