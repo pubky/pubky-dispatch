@@ -84,9 +84,8 @@ impl ServerConfig {
     }
 }
 
-/// Check a Dispatch origin: `https://` and a host with an optional port, and nothing else
-/// (no user info, path, query or fragment), so it is compared byte for byte with the
-/// origin `identity.json` names (Dispatch wire 7.1).
+/// Check the service's lower-case origin. An HTTPS origin must be a valid
+/// `inbox.url` (Dispatch wire 3.3). Requests sign it byte for byte (Dispatch wire 7.1).
 pub fn check_origin(origin: &str, allow_insecure: bool) -> Result<(), &'static str> {
     let authority = match origin.strip_prefix("https://") {
         Some(rest) => rest,
@@ -119,6 +118,9 @@ pub fn check_origin(origin: &str, allow_insecure: bool) -> Result<(), &'static s
     }
     if host.chars().any(|c| c.is_ascii_uppercase()) {
         return Err("must be lower case");
+    }
+    if origin.starts_with("https://") && !pubky_dispatch_core::records::is_origin(origin) {
+        return Err("must be a valid inbox.url in identity.json");
     }
     Ok(())
 }
@@ -648,8 +650,8 @@ mod tests {
         for good in [
             "https://dispatch.example",
             "https://dispatch.example:8443",
-            "https://[2001:db8::1]",
-            "https://[2001:db8::1]:8443",
+            "https://dispatch-1.example:65535",
+            "https://dispatch.example:443",
         ] {
             assert_eq!(check_origin(good, false), Ok(()), "{good}");
         }
@@ -665,11 +667,33 @@ mod tests {
             "https://user@dispatch.example",
             "https://dispatch.example:0",
             "https://dispatch.example:99999",
+            "https://dispatch.example:0443",
+            "https://dispatch.example:+443",
+            "https://dispatch..example",
+            "https://-dispatch.example",
+            "https://[2001:db8::1]",
+            "https://[2001:db8::1]:8443",
             "https://Dispatch.example",
             "https://:443",
         ] {
             assert!(check_origin(bad, false).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn test_server_origin_with_ipv6_listener() {
+        let mut config = ServerConfig {
+            listen: "[::1]:8080".parse().expect("IPv6 listener"),
+            origin: Some("https://dispatch.example".into()),
+            ..ServerConfig::default()
+        };
+        assert_eq!(config.validate(), Ok(()));
+        config.origin = Some("https://[::1]".into());
+        assert_eq!(config.validate().expect_err("IPv6 literal").name, "origin");
+        config.allow_insecure_origin = true;
+        assert!(config.validate().is_err());
+        config.origin = Some("http://[::1]:8080".into());
+        assert_eq!(config.validate(), Ok(()));
     }
 
     #[test]

@@ -53,11 +53,15 @@ The API listener.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `origin` | none | the Dispatch origin, exactly as `identity.json` names it in `inbox.url`: `https://` and the host, with an optional port, no path or trailing slash. Requests sign it (Dispatch wire 7.1). Without it the API listener stays off |
+| `origin` | none | the Dispatch origin, exactly as `identity.json` names it in `inbox.url`: `https://` and a lower-case host, with an optional port, no path or trailing slash. Requests sign it (Dispatch wire 3.3 and 7.1). Without it the API listener stays off |
 | `listen` | `127.0.0.1:8080` | address of the API listener; terminate TLS in front of it |
 | `allow_insecure_origin` | `false` | allow an `http://` origin, for development only |
 | `proxy.trusted` | `[]` | reverse proxies whose `proxy.header` the service believes, as addresses, each taken as that one host, or networks, such as `10.1.2.3`, `::1` or `10.0.0.0/8`; an entry that is neither refuses the configuration |
 | `proxy.header` | `x-forwarded-for` | the header those proxies append the client's address to |
+
+The service checks `origin` at startup. Write the port without leading zeros.
+For IPv6, use a DNS name in `origin`, such as `https://dispatch.example`.
+The listener can still bind to an IPv6 address.
 
 A request's network source, which the limits on failed authentications, public reads and new accounts count by, is an IPv4 address or an IPv6 /64 (Dispatch wire 7.2). Behind a trusted proxy it is the nearest address in the header that isn't a trusted proxy; otherwise it is the connection's peer.
 
