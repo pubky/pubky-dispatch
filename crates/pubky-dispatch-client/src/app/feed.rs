@@ -681,10 +681,7 @@ impl App {
         self.owed_calls().await?;
         // A provider loss's list step waits for this read's feed: a removal the feed shows is
         // left out of the upload before it goes (Dispatch spec 12.6 step 3).
-        self.defer_list_step = true;
-        let followed = self.follow_provider_change().await;
-        self.defer_list_step = false;
-        if let Some(report) = followed? {
+        if let Some(report) = self.follow_provider_change().await? {
             return Ok(report);
         }
         // Only now, at the generation followed: a later one ends the registration kept at

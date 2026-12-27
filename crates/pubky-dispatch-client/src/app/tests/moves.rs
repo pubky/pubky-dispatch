@@ -3290,6 +3290,205 @@ async fn test_loss_list_step_waiting_is_left_by_a_check_for_a_move() {
     );
 }
 
+/// A service that leaves the requests to one route unanswered while one is set.
+struct Unanswering {
+    inner: Arc<dyn crate::transport::Transport>,
+    route: Mutex<Option<&'static str>>,
+    /// How many it left unanswered.
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl Unanswering {
+    /// Put in front of `next` in `router`.
+    fn before(next: &Arc<ScriptedDispatch>, router: &Router) -> Arc<Self> {
+        let service = Arc::new(Self {
+            inner: next.transport(),
+            route: Mutex::default(),
+            left: std::sync::atomic::AtomicUsize::default(),
+        });
+        router.add_transport(NEXT, Arc::clone(&service) as _);
+        service
+    }
+
+    /// Run `call` until its request to `route` waits for an answer, and drop it there.
+    async fn drop_at<T: std::fmt::Debug>(
+        &self,
+        route: &'static str,
+        call: impl Future<Output = T>,
+    ) {
+        use std::sync::atomic::Ordering::SeqCst;
+        *self.route.lock().unwrap() = Some(route);
+        let before = self.left.load(SeqCst);
+        tokio::select! {
+            biased;
+            result = call => panic!("the call ended before {route}: {result:?}"),
+            () = async {
+                while self.left.load(SeqCst) == before {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        *self.route.lock().unwrap() = None;
+    }
+}
+
+impl crate::transport::Transport for Unanswering {
+    fn sleep(&self, ms: u64) -> crate::transport::BoxFuture<'static, ()> {
+        self.inner.sleep(ms)
+    }
+
+    fn send(
+        &self,
+        request: crate::transport::Request,
+    ) -> crate::transport::BoxFuture<
+        '_,
+        Result<crate::transport::Response, crate::error::TransportError>,
+    > {
+        let route = *self.route.lock().unwrap();
+        if route.is_some_and(|route| request.path_and_query.contains(route)) {
+            self.left.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            return Box::pin(std::future::pending());
+        }
+        self.inner.send(request)
+    }
+}
+
+/// The calls that follow a provider loss.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Follows {
+    Read,
+    CheckForMove,
+    Host,
+}
+
+impl Follows {
+    async fn call(self, app: &mut App) -> Result<(), AppError> {
+        match self {
+            Self::Read => app.receive(None).await.map(drop),
+            Self::CheckForMove => app.check_for_move().await.map(drop),
+            Self::Host => app.follow_provider().await.map(drop),
+        }
+    }
+}
+
+/// The same app loaded again from its store.
+async fn reopened(w: &World, router: &Router, app: App) -> App {
+    let me = app.app_id();
+    drop(app);
+    let env = router.env(w, Arc::clone(&w.store) as Arc<dyn StateStore>);
+    App::load(env, w.protocol.clone(), World::config(), me)
+        .await
+        .unwrap()
+}
+
+/// Whichever call follows a loss, one the app knew already or one it only now learned of, and
+/// also after a call dropped part-way, on the same app or one loaded again: only the host's
+/// own call sends the list upload at once. A read sends it after its feed, which shows that
+/// another app removed carol, and a check for a move leaves it to a read. It goes once
+/// (Dispatch spec 12.6 step 3).
+#[tokio::test]
+async fn test_loss_list_upload_keeps_its_time_after_a_dropped_call() {
+    use crate::app::RecoveryStep;
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    let dropped = [None, Some(Follows::Read), Some(Follows::CheckForMove)];
+    let calls = [Follows::Read, Follows::CheckForMove, Follows::Host];
+    for (known, dropped, call, again) in [false, true].into_iter().flat_map(|known| {
+        dropped.into_iter().flat_map(move |dropped| {
+            calls
+                .into_iter()
+                .flat_map(move |call| [false, true].map(|again| (known, dropped, call, again)))
+        })
+    }) {
+        let case = format!("known: {known}, dropped: {dropped:?}, {call:?}, reopened: {again}");
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join_with_permissions(
+            &w,
+            &router,
+            &[Permission::ListsRead, Permission::ListsManage],
+        )
+        .await;
+        app.keep_peer(&carol).await.unwrap();
+        app.keep_evidence(vec![Evidence::Proof(first_proof(&w.dispatch))])
+            .await
+            .unwrap();
+        let next = declare_loss(&w, &router);
+        let service = Unanswering::before(&next, &router);
+        let phone = other_app_at(&w, &next, "phone", &[Permission::ListsManage]);
+        next.app_op(
+            &phone,
+            OpKind::AllowDelete {
+                pubky: carol,
+                reason: PeerReason::Kept,
+            },
+        )
+        .unwrap();
+        app.refresh_identity().await.unwrap();
+        if known {
+            next.fail_next(Fault::Unanswered {
+                path: "recovery/upload".into(),
+                after: 0,
+            });
+            assert!(app.follow_provider().await.is_err(), "{case}");
+            assert_eq!(recovery_step(&app).await, RecoveryStep::Upload, "{case}");
+        } else {
+            assert!(app.recovery_info().await.unwrap().is_none(), "{case}");
+        }
+        if let Some(dropped) = dropped {
+            service
+                .drop_at("recovery/upload", dropped.call(&mut app))
+                .await;
+            assert_eq!(list_uploads(&next), 0, "{case}");
+        }
+        if again {
+            app = reopened(&w, &router, app).await;
+        }
+        call.call(&mut app).await.unwrap();
+        let waits = call == Follows::CheckForMove;
+        assert_eq!(list_uploads(&next), usize::from(!waits), "{case}");
+        assert_eq!(
+            recovery_step(&app).await == RecoveryStep::Lists,
+            waits,
+            "{case}"
+        );
+        for _ in 0..3 {
+            app.receive(None).await.unwrap();
+        }
+        assert_eq!(recovery_step(&app).await, RecoveryStep::Done, "{case}");
+        assert_eq!(list_uploads(&next), 1, "{case}");
+        // The host's call comes before any read showed the removal.
+        let kept = next.lock().shared.kept.contains(&carol);
+        assert_eq!(kept, call == Follows::Host, "{case}");
+    }
+}
+
+/// A read dropped while the list upload waits for deny room changes nothing about the wait: a
+/// read and a check for a move don't send the upload again, and the host's call does
+/// (Dispatch wire 7.4.14 "Lists").
+#[tokio::test]
+async fn test_loss_list_upload_waits_on_after_a_dropped_read() {
+    for again in [false, true] {
+        let (w, router, next, mut app, _room) = deny_room_short().await;
+        app.receive(None).await.unwrap();
+        assert!(list_upload_waits(&app).await);
+        let requests = upload_requests(&router);
+        let service = Unanswering::before(&next, &router);
+        service.drop_at("/feed", app.receive(None)).await;
+        if again {
+            app = reopened(&w, &router, app).await;
+        }
+        app.receive(None).await.unwrap();
+        let _ = app.check_for_move().await;
+        assert_eq!(upload_requests(&router), requests, "reopened: {again}");
+        assert!(list_upload_waits(&app).await);
+        assert_eq!(
+            app.follow_provider().await.unwrap_err(),
+            AppError::Refused(Refusal::DenyListFull { over: 1 })
+        );
+        assert!(upload_requests(&router) > requests, "reopened: {again}");
+    }
+}
+
 #[tokio::test]
 async fn test_loss_refused_kept_removal_leaves_the_upload_keeping() {
     // A removal of a kept peer refused by a local check writes nothing: the owed upload
