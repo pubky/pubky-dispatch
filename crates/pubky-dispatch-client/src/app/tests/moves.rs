@@ -644,7 +644,7 @@ fn replay_public_read(w: &World, router: &Router, kept: crate::transport::Respon
 /// The app frozen at its service with a move to [`NEXT`] under way, waiting for it to be
 /// published (`MoveStep::Uploaded`); with the freeze, and the public read's answers from
 /// before the freeze and while frozen.
-async fn waiting_for_the_move(
+pub(super) async fn waiting_for_the_move(
     w: &World,
     router: &Router,
 ) -> (
@@ -10639,7 +10639,7 @@ async fn test_move_over_an_entry_that_does_not_verify_registers_no_second_fresh_
 /// [`lost_world`], then `changes` service key changes in place at the recovering service
 /// before the app returns: each a generation above the last, its document keeping
 /// `recovery_from: 1`. Returns the world and the service now serving.
-async fn lost_then_key_changes(
+pub(super) async fn lost_then_key_changes(
     store: Arc<dyn StateStore>,
     changes: u64,
 ) -> (Lost, Arc<ScriptedDispatch>) {

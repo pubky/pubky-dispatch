@@ -1090,6 +1090,8 @@ impl App {
         // under the earlier certificate, and the next look may find it.
         let found = match Box::pin(self.take_listed_cert()).await {
             Ok(found) => found,
+            // The app ended it: the next read looks.
+            Err(error) if error.gave_way() => return Err(error),
             Err(AppError::Transport(_) | AppError::Dispatch(_) | AppError::InvalidData(_)) => {
                 self.renewal_looked_ms = Some(now);
                 // The look may have failed after it took a newer own document, such as at

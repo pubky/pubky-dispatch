@@ -85,7 +85,44 @@ impl Drop for WaitingCall {
     }
 }
 
+/// While this is held, the app's reads give way ([`App::reads_give_way_to`]).
+#[must_use = "the reads give way only while this is held"]
+#[derive(Debug)]
+pub struct ReadsGiveWay {
+    /// The client has them only for as long as this holds them.
+    _calls: Arc<WaitingCalls>,
+}
+
 impl App {
+    /// Have the app's reads give way to a call that waits in `calls`, from now on until what
+    /// this returns is dropped. It is for a call that reads for long before it writes: while the
+    /// Dispatch doesn't answer, the host can end it by counting in `calls`. The call then fails
+    /// with [`TransportError::GaveWay`], as for a read that got no answer, and has written
+    /// nothing of its own, if the protocol drops the value right before the call saves or
+    /// submits anything. From then on the call runs to its end.
+    ///
+    /// While a call waits:
+    ///
+    /// - a `GET` to the own Dispatch ends, and no further one is begun;
+    /// - a batch kept from an earlier call isn't sent again, and one just being sent ends too: a
+    ///   read sends those before the feed. It stays kept in its place and goes again, the same
+    ///   bytes, as after a request that got no answer.
+    ///
+    /// Every other request runs to its end: one with a new batch or another write, one to the
+    /// Homeserver, and one to another identity's Dispatch. So does a kept batch once its sending
+    /// has begun, the reading of the time for it included, if it has a deadline for its first send
+    /// ([`super::OpBatch::first_send_before`]) or an own `attempt`. The wait for the feed
+    /// ([`super::FeedWait`]) doesn't hold the app, and gives way to nobody. An ended request tells
+    /// nothing of the service, so it counts as no outage and as no answer: neither is a copy the
+    /// app keeps given for it. A second call of this takes the place of the first.
+    ///
+    /// [`TransportError::GaveWay`]: crate::error::TransportError::GaveWay
+    pub fn reads_give_way_to(&self, calls: &WaitingCalls) -> ReadsGiveWay {
+        let calls = Arc::new(calls.clone());
+        self.client.reads_give_way_to(Arc::downgrade(&calls));
+        ReadsGiveWay { _calls: calls }
+    }
+
     /// [`App::receive`] with no wait, which ends early while a call waits in `calls`: that call
     /// waits for the item in hand and what the read does at its end, not for everything that
     /// came while the app was away.
