@@ -7229,6 +7229,37 @@ async fn test_deny_list_carried_change_keeps_the_copy_of_the_lists_right_for_a_d
     assert_carried_deny_change_taken(&restored, &kinds, x, seq, true).await;
 }
 
+/// The walk hands over a deny before it reaches a retained undeny on a later
+/// page. It stops there, and the reader loaded again takes that call once.
+#[tokio::test]
+async fn test_deny_list_carried_change_on_a_later_page_survives_a_reload() {
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let kinds = Arc::new(KindsProtocol::default());
+    let x = [7; 32];
+    let (mut restored, seq) =
+        restored_with_a_carried_deny_change(&w, &store, &kinds, x, false).await;
+    kinds.log.lock().unwrap().clear();
+    kinds.sample.denies.lock().unwrap().clear();
+    restored.config.page_size = 1;
+    let before = w.dispatch.lock().feed_reads;
+    let report = restored.receive(None).await.unwrap();
+    assert!(w.dispatch.lock().feed_reads >= before + 2);
+    assert!(report.stopped, "{report:?}");
+    assert_eq!(report.cursor.seq, seq);
+    assert_eq!(restored.owed_protocol_calls().await.unwrap(), 1);
+    assert_eq!(denies(&kinds.sample), [(x, true)]);
+
+    let id = restored.app_id();
+    drop(restored);
+    let mut loaded = App::load(w.env_on(store), kinds.clone(), World::config(), id)
+        .await
+        .unwrap();
+    carried_deny_change_reads(&mut loaded).await.unwrap();
+    assert_carried_deny_change_taken(&loaded, &kinds, x, seq, false).await;
+    assert_eq!(denies(&kinds.sample), [(x, true), (x, false)]);
+}
+
 /// The restored reader's reads after a restore in place.
 async fn carried_deny_change_reads(app: &mut App) -> Result<(), AppError> {
     for _ in 0..4 {

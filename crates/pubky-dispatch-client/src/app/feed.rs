@@ -96,7 +96,7 @@ use super::context::{ClaimFetch, ContextWrites, ReceiveContext};
 use super::error::{Alarm, Refusal, RefusalPlace, refused_at, refused_for_good};
 use super::events::{AppEvent, DropReason, Duty, KeptRefusal, ParkReason};
 use super::identity::{self, Taken};
-use super::order::{Handover, Kept, Walk};
+use super::order::{Handover, Kept, KeptAhead, Walk};
 use super::peer::StoredTurn;
 use super::protocol::{
     DeferCustody, DenyListChange, Effect, EntryReceipt, FeedPosition, LocalWrite, MAX_CLAIM_READS,
@@ -319,6 +319,23 @@ struct Entry {
     sender: [u8; 32],
     cert: SignedDoc,
     accepted_at_ms: u64,
+}
+
+/// Holds carried from page to page in one walk of the feed (Dispatch spec 8.3).
+struct PageHolds {
+    /// The first item holding the shared cursor. A budget stop saves it in `feed_at`.
+    blocked: Option<u64>,
+    /// Items still ahead that hold their owners back. Each read rebuilds these
+    /// from the retained calls and listings, including those carried by a restore.
+    ahead: BTreeMap<u64, KeptAhead>,
+}
+
+impl PageHolds {
+    /// Take the retained items the walk reaches in feed order. Stopping at a deny
+    /// change leaves the rest untouched.
+    fn reached(&mut self, through: u64) -> impl Iterator<Item = (u64, KeptAhead)> {
+        self.ahead.extract_if(..=through, |_, _| true)
+    }
 }
 
 /// The read in progress: the writes since the last commit and where the cursor is held.
@@ -868,16 +885,15 @@ impl App {
         // The kept calls first, in feed order: a deny list change or gap the protocols must
         // take before anything later stops the read while it fails, nothing handed (Dispatch
         // spec 8.3).
-        let mut failing = false;
+        let mut retry = owed::RetryStatus::default();
         let owed_held = !waits_for_key && !unfinished && {
-            let retry = self.retry_owed().await?;
-            failing = retry.failed_any;
+            retry = self.retry_owed().await?;
             retry.blocks_feed || self.tell_deny_gap_if_owed().await?
         };
         // A call a protocol failed again holds that protocol, and counts as a read held for
         // the host's notice; a deny list change or gap, or a call every protocol is held
         // at, stops the read.
-        if owed_held || failing {
+        if owed_held || retry.failed_any {
             self.owed_held_reads = self.owed_held_reads.saturating_add(1);
             if self.owed_held_reads >= RETRY_EVENT_READS {
                 self.events.push(AppEvent::OwedCallHeld {
@@ -915,10 +931,13 @@ impl App {
             // there, the held `seq` with it, so the entries held behind the cursor don't take
             // each read's budget again.
             let mut after = self.state.cursor.seq;
-            let mut blocked = None;
+            let mut holds = PageHolds {
+                blocked: None,
+                ahead: retry.ahead,
+            };
             let limit = self.put_back_limit(None);
             if limit != u64::MAX {
-                blocked = Some(limit + 1);
+                holds.blocked = Some(limit + 1);
                 if self
                     .state
                     .held
@@ -933,7 +952,7 @@ impl App {
                 && at.after >= after
             {
                 after = at.after;
-                blocked = at.blocked;
+                holds.blocked = at.blocked;
             }
             // Not past a protocol that is behind with a feed item next: the walk starts at
             // its position, so it is told what it missed, in order, before anything further
@@ -945,7 +964,7 @@ impl App {
             let start = self.walk_start(after, &stuck);
             if start < after {
                 after = start;
-                blocked = blocked.filter(|held| *held <= start);
+                holds.blocked = holds.blocked.filter(|held| *held <= start);
             }
             self.walk = Some(Walk(after));
             let mut feed_pages = 0u32;
@@ -953,7 +972,7 @@ impl App {
                 // At most FEED_PAGES_PER_READ pages, and none past the call's time budget
                 // once one is read: the next read goes on from here.
                 if feed_pages >= FEED_PAGES_PER_READ || (feed_pages > 0 && self.spent(budget)) {
-                    self.feed_goes_on(after, blocked).await?;
+                    self.feed_goes_on(after, holds.blocked).await?;
                     report.more = true;
                     break;
                 }
@@ -984,7 +1003,7 @@ impl App {
                         &page,
                         after,
                         listed_before.take(),
-                        &mut blocked,
+                        &mut holds,
                         Some(budget),
                         admission_declined,
                     )
@@ -1014,7 +1033,7 @@ impl App {
                     }
                     Some(PageEnd::Budget(through)) => {
                         after = after.max(through).max(self.state.cursor.seq);
-                        self.feed_goes_on(after, blocked).await?;
+                        self.feed_goes_on(after, holds.blocked).await?;
                         report.more = true;
                         break;
                     }
@@ -1029,7 +1048,7 @@ impl App {
                         // The page is committed through the `missed` item: a read that stops
                         // here for the listing keeps where it got, as a budget's stop does.
                         if listed {
-                            self.feed_goes_on(after.max(through), blocked).await?;
+                            self.feed_goes_on(after.max(through), holds.blocked).await?;
                             report.more = true;
                             break;
                         }
@@ -1056,7 +1075,7 @@ impl App {
                                 listed_before = every.filter(|_| through <= after);
                             }
                             Listing::Unfinished { .. } => {
-                                self.feed_goes_on(after.max(through), blocked).await?;
+                                self.feed_goes_on(after.max(through), holds.blocked).await?;
                                 report.more = true;
                                 break;
                             }
@@ -1237,12 +1256,12 @@ impl App {
         page: &'a FeedPage,
         after: u64,
         listed: Option<ListedBefore>,
-        blocked: &'a mut Option<u64>,
+        holds: &'a mut PageHolds,
         budget: Option<&'a super::CallBudget>,
         admission_declined: &'a mut BTreeSet<u64>,
     ) -> crate::transport::BoxFuture<'a, Result<Option<PageEnd>, AppError>> {
         // Boxed, as `receive_inner` says.
-        Box::pin(self.process_page_body(page, after, listed, blocked, budget, admission_declined))
+        Box::pin(self.process_page_body(page, after, listed, holds, budget, admission_declined))
     }
 
     async fn process_page_body(
@@ -1250,7 +1269,7 @@ impl App {
         page: &FeedPage,
         after: u64,
         listed: Option<ListedBefore>,
-        blocked: &mut Option<u64>,
+        holds: &mut PageHolds,
         budget: Option<&super::CallBudget>,
         admission_declined: &mut BTreeSet<u64>,
     ) -> Result<Option<PageEnd>, AppError> {
@@ -1286,7 +1305,7 @@ impl App {
         // Held entries lie after the cursor, so each read meets each again before any later
         // item, and blocks the cursor there if it is still held; later pages of the read
         // carry the block on.
-        let mut read = Read::new(self.tx()?, *blocked);
+        let mut read = Read::new(self.tx()?, holds.blocked);
         self.keep_list_placements(&checked, &mut read.tx).await?;
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut read.tx)?;
@@ -1331,7 +1350,7 @@ impl App {
         // The listing comes before anything the page hands over, a gap ahead of the cursor
         // included: the page is read again after it.
         if relist {
-            *blocked = read.blocked;
+            holds.blocked = read.blocked;
             self.end_page(read).await?;
             self.note_listing_due().await?;
             return Ok(Some(PageEnd::ListFirst(start)));
@@ -1424,13 +1443,9 @@ impl App {
             // it names stay right before it, and are told it when the next read begins. The
             // item of a kept call isn't handled: the call kept is its notice (Dispatch spec
             // 8.3).
-            let reached: Vec<u64> = self.kept_ahead.range(..=seq).map(|(k, _)| *k).collect();
             let mut kept_call = false;
             let mut held_before = false;
-            for k in reached {
-                let Some(kept) = self.kept_ahead.remove(&k) else {
-                    continue;
-                };
+            for (k, kept) in holds.reached(seq) {
                 // A deny list change kept for a protocol: nothing past it is handed to any
                 // protocol until that one takes it, so the cursor never passes a change a
                 // protocol wasn't handed (Dispatch spec 8.3).
@@ -1655,11 +1670,7 @@ impl App {
         // stops the read there, as at its item.
         if stopped.is_none() {
             let none = std::collections::BTreeSet::new();
-            let covered: Vec<u64> = self.kept_ahead.range(..=through).map(|(k, _)| *k).collect();
-            for k in covered {
-                let Some(kept) = self.kept_ahead.remove(&k) else {
-                    continue;
-                };
+            for (k, kept) in holds.reached(through) {
                 let names = kept.names.into_iter().collect();
                 self.step_told(k, &names, &none);
                 if kept.deny {
@@ -1704,7 +1715,7 @@ impl App {
             }
         }
         let epoch_rose = read.epoch_rose;
-        *blocked = read.blocked;
+        holds.blocked = read.blocked;
         self.end_page(read).await?;
         if self.state.pause.is_some() {
             return Ok(None);

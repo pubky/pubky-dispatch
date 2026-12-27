@@ -961,14 +961,6 @@ pub struct App {
     /// How many reads in a row stopped at an owed call or deny list gap the protocol didn't
     /// take ([`AppEvent::OwedCallHeld`]). In memory only.
     owed_held_reads: u32,
-    /// The calls and listings kept past the cursor, by their item's `seq` in the cursor's
-    /// sequence, which a move or a key change in place continues under the next generation,
-    /// each with the protocols it names, as a restore in place carries a call: the feed
-    /// passes such an item without handing it, the kept form being that item's notice, and
-    /// the protocols it names stay before it, so each takes it in feed order, once, when a
-    /// read's start finds the cursor there. It may be any distance ahead. Set at each read's
-    /// start. In memory only.
-    kept_ahead: std::collections::BTreeMap<u64, order::KeptAhead>,
     /// The read (by [`App::receive`]'s count) the own directory was read in for a deny list
     /// change's writer, and whether it answered: once a read. In memory only.
     deny_directory_read: Option<(u64, bool)>,
@@ -1214,7 +1206,6 @@ impl App {
             listing_due: records::ListDue::default(),
             pending_calls: Vec::new(),
             owed_held_reads: 0,
-            kept_ahead: std::collections::BTreeMap::new(),
             deny_directory_read: None,
             duty_queued: 0,
             duty_handed: 0,
