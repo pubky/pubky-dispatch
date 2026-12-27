@@ -512,6 +512,17 @@ impl App {
         wait: Option<u32>,
         calls: Option<&WaitingCalls>,
     ) -> Result<ReceiveReport, AppError> {
+        let mut report = self.read_into_queue(wait, calls).await?;
+        report.events = self.take_events();
+        Ok(report)
+    }
+
+    /// Leave events queued until the host can receive the whole report.
+    pub(super) async fn read_into_queue(
+        &mut self,
+        wait: Option<u32>,
+        calls: Option<&WaitingCalls>,
+    ) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
             let last_read = self.last_collection_read.take();
             self.ready_local().await?;
@@ -562,7 +573,6 @@ impl App {
             self.read_done_ms = Some(self.now());
             self.forget_told_absences();
             report.senders_awaited = self.senders_awaited();
-            report.events = self.take_events();
             Ok(report)
         })
         .await

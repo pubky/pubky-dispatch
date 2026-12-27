@@ -1179,11 +1179,12 @@ impl App {
         wait: Option<u32>,
     ) -> Result<ReceiveReport, AppError> {
         Box::pin(async move {
-            let mut report = self.receive(wait).await?;
+            let mut report = self.read_into_queue(wait, None).await?;
+            report.more |= report.page_kept;
             if report.senders_awaited == 0 || report.more {
+                report.events = self.take_events();
                 return Ok(report);
             }
-            self.events = std::mem::take(&mut report.events);
             self.drive_held(WorkKind::Sender).await?;
             // A read that stopped stops there again, whatever the senders answered. The next
             // one judges their entries, each in its place on the feed.
