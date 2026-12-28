@@ -198,6 +198,14 @@ async fn test_silent_service_newer_document_asks_it_for_nothing() {
     assert_eq!(s.app.own_identity(), &newer);
     assert_eq!(s.app.cert(), &old);
 
+    // Seeing the same document again is not a new listing. Even an ordinary
+    // copy must leave this renewal for the next read with an answer.
+    let sent = s.router.log().len();
+    assert!(!s.app.take_own_copy(newer).await.unwrap());
+    assert_eq!(s.router.log().len(), sent);
+    assert_eq!(s.app.cert(), &old);
+    assert_eq!(s.app.kept_renewal(), Some(&renewed));
+
     s.router.add(ORIGIN, &s.w.dispatch);
     let sent = s.router.log().len();
     s.app.receive(None).await.unwrap();
