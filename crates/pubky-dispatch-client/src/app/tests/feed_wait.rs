@@ -950,7 +950,7 @@ async fn test_receive_lists_within_its_page_budget_and_goes_on_at_the_next_read(
     let before = pages();
     for read in 1..=2 {
         let report = app.receive_known(None).await.unwrap();
-        assert!(report.more, "read {read}");
+        assert!(report.more && !report.stopped, "read {read}: {report:?}");
         assert_eq!(pages() - before, read * budget, "read {read}");
         assert!(received(&report.events).is_empty(), "{:?}", report.events);
         assert!(app.listing_owed().await.unwrap());
@@ -1055,13 +1055,16 @@ async fn listing_waiting_for_a_key(s: &Setup, store: &Arc<MemoryStore>) -> App {
     // a walk altogether. Neither pass establishes coverage or waits on the feed.
     let during = app.receive_known(None).await.unwrap();
     assert!(app.listing_owed().await.unwrap());
+    assert!(!during.more && !during.stopped, "{during:?}");
     assert!(during.held_cursor.is_some());
     assert!(during.coverage.is_none());
     assert_eq!(app.next_wait, crate::app::wait::NextWait::Later);
     let before = app.receive_known(None).await.unwrap();
     assert!(waits_for_key(&before), "{:?}", before.events);
+    assert!(!before.more && !before.stopped, "{before:?}");
     assert_eq!(before.held_cursor, None);
     assert!(before.coverage.is_none());
+    assert_eq!(app.next_wait, crate::app::wait::NextWait::Later);
     app
 }
 
