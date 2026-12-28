@@ -1518,6 +1518,45 @@ struct WriterCerts {
     op: SignedOp,
 }
 
+/// The signed operation and the date established before looking for a grant
+/// (Dispatch wire 6.2). These stay fixed when the identity or directory changes.
+struct WriterCheck<'a> {
+    writer: [u8; 16],
+    put: &'a RecordPut,
+    time: Option<u64>,
+    own: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum WriteGrant {
+    Granted,
+    /// No held certificate counts, but one the identity names might.
+    Unheld,
+    Denied,
+}
+
+impl WriterCheck<'_> {
+    fn uniform_own(&self) -> bool {
+        self.own && !self.put.policy.has_operation_scopes()
+    }
+
+    fn select(&self, certs: &WriterCerts, doc: &IdentityDoc) -> Option<(AppCert, Standing)> {
+        let cert = certs.write_cert(doc, &self.writer, self.time, self.put, self.own)?;
+        let standing = doc.standing(&self.writer, &cert.hash());
+        Some((cert, standing))
+    }
+
+    fn grant(&self, certs: &WriterCerts, doc: &IdentityDoc, cert: &AppCert) -> WriteGrant {
+        if in_force(doc, cert, self.time) && holds_write_role(cert, self.put, self.time) {
+            WriteGrant::Granted
+        } else if !self.uniform_own() && certs.unheld_in_force(doc, &self.writer, self.time) {
+            WriteGrant::Unheld
+        } else {
+            WriteGrant::Denied
+        }
+    }
+}
+
 struct WriteDate<'a> {
     time: Option<u64>,
     proven: Option<RecordVersion>,
@@ -4410,7 +4449,6 @@ impl App {
                 Some(&writer),
             )
             .is_ok();
-        let uniform_own = own && !put.policy.has_operation_scopes();
         let item_hash = certs.op.item_hash()?;
         // A view's revision names this signed operation, even when a recovery upload
         // changed its position (Dispatch wire 6.3). A mismatch invalidates the response,
@@ -4502,69 +4540,20 @@ impl App {
         let collection = Collection::new(&collection.name, put.policy.clone());
         let is_delete = put.value_sealed.looks_like_delete();
         let has_history = self.protocols.has_history(&collection.name, &put.policy);
-        // Step 4: standing at the write's time, of a certificate of the writer that counts
-        // for it (`write_cert`).
-        let Some(mut cert) = certs.write_cert(&self.state.own_doc, &writer, time, put, own) else {
+        let check = WriterCheck {
+            writer,
+            put,
+            time,
+            own,
+        };
+        let Some((cert, standing, grant)) = self
+            .resolve_writer(&check, &mut certs, evidence, tx)
+            .await?
+        else {
             return Ok(Err(Refused::Ignored));
         };
-        let mut standing = self.state.own_doc.standing(&writer, &cert.hash());
-        if !uniform_own && standing == Standing::None {
-            let refreshed = self.refresh_identity().await;
-            if let Err(error) = &refreshed
-                && error.gave_way()
-            {
-                return Err(error.clone());
-            }
-            if matches!(
-                refreshed,
-                Ok(IdentityRefresh::Newer { .. } | IdentityRefresh::ClockMovedBack { newer: true })
-            ) && let Some(again) = certs.write_cert(&self.state.own_doc, &writer, time, put, own)
-            {
-                cert = again;
-                standing = self.state.own_doc.standing(&writer, &cert.hash());
-            }
-        }
-        let mut counts =
-            in_force(&self.state.own_doc, &cert, time) && holds_write_role(&cert, put, time);
-        // No certificate of the writer the app holds counts for the write, while the newest
-        // own `identity.json` names one in force at its time that the app doesn't hold: the
-        // write may be the writer's under that one. Without a record view, the view decides
-        // (step 1). With one, its `cert` is only the service's pick, as the write names no
-        // certificate: the app reads its directory for the writer's listed certificate, once
-        // for each the directory answers for while it runs. If that doesn't settle it, a
-        // failure of steps 4 and 5 is the service's word, and the write is ignored, naming no
-        // app. A failed directory read marks nothing. A later write can trigger another
-        // lookup once `SENDER_REREAD_MS` has passed.
-        let mut unheld =
-            !uniform_own && !counts && certs.unheld_in_force(&self.state.own_doc, &writer, time);
-        let now = self.now();
-        let paced = self
-            .directory_failed_ms
-            .is_some_and(|at| at <= now && now - at < super::SENDER_REREAD_MS);
-        if unheld
-            && evidence.cert.is_some()
-            && !paced
-            && let Some(listed) = self.state.own_doc.listed_cert(&writer)
-            && !certs.known.iter().any(|cert| cert.hash() == listed)
-            && !self.directory_asked.contains(&listed)
-        {
-            let answered = self.reads_directory().await?;
-            if answered {
-                self.directory_asked.push(listed);
-            }
-            if answered
-                && let Some(again) = self.writer_certs(evidence, &writer, tx).await?
-                && let Some(found) = again.write_cert(&self.state.own_doc, &writer, time, put, own)
-            {
-                certs = again;
-                cert = found;
-                standing = self.state.own_doc.standing(&writer, &cert.hash());
-                counts = in_force(&self.state.own_doc, &cert, time)
-                    && holds_write_role(&cert, put, time);
-                unheld = !counts && certs.unheld_in_force(&self.state.own_doc, &writer, time);
-            }
-        }
-        if unheld && evidence.cert.is_none() && time.is_some() {
+        let uniform_own = check.uniform_own();
+        if grant == WriteGrant::Unheld && evidence.cert.is_none() && time.is_some() {
             return Ok(Err(Refused::Unheld(collection)));
         }
         // The write followed without naming its writer. In a collection with a history that
@@ -4587,10 +4576,9 @@ impl App {
         let listed = self.state.own_doc.listed_cert(&writer);
         let listed = listed.and_then(|listed| certs.known.iter().find(|k| k.hash() == listed));
         if (delete_forbidden || (is_delete && has_history))
-            && !unheld
+            && grant == WriteGrant::Denied
             && proven.is_some()
             && !uniform_own
-            && !counts
             && !certs.excuses_delete(&self.state.own_doc, &writer, put, time, listed)
         {
             return Ok(Err(Refused::Misbehaviour(
@@ -4683,7 +4671,7 @@ impl App {
         let doubtful = match decision {
             StandingDecision::Accept => false,
             StandingDecision::Doubtful => true,
-            StandingDecision::Invalid(reason) if !unheld => {
+            StandingDecision::Invalid(reason) if grant != WriteGrant::Unheld => {
                 let retires_provisional =
                     time.is_some() && held.as_ref().is_some_and(|h| h.item_hash == item_hash);
                 if own && !retires_provisional {
@@ -4786,6 +4774,62 @@ impl App {
             Ok(RecordValue::Json(json)) => Some(RecordContent::Value(json)),
             Err(_) => None,
         }
+    }
+
+    /// Resolve the writer before judging the write (Dispatch wire 6.2 steps 1, 4 and 5).
+    /// A newer identity can change which certificate counts. A view names only the
+    /// service's choice, so the directory may still supply a missing grant.
+    async fn resolve_writer(
+        &mut self,
+        check: &WriterCheck<'_>,
+        certs: &mut WriterCerts,
+        evidence: &Evidence<'_>,
+        tx: &Tx,
+    ) -> Result<Option<(AppCert, Standing, WriteGrant)>, AppError> {
+        let Some((mut cert, mut standing)) = check.select(certs, &self.state.own_doc) else {
+            return Ok(None);
+        };
+        if !check.uniform_own() && standing == Standing::None {
+            let refreshed = self.refresh_identity().await;
+            if let Err(error) = &refreshed
+                && error.gave_way()
+            {
+                return Err(error.clone());
+            }
+            if matches!(
+                refreshed,
+                Ok(IdentityRefresh::Newer { .. } | IdentityRefresh::ClockMovedBack { newer: true })
+            ) && let Some(again) = check.select(certs, &self.state.own_doc)
+            {
+                (cert, standing) = again;
+            }
+        }
+
+        // Ask once per listed certificate that the directory answered for. A failed
+        // read is paced, and one that gave way leaves the next lookup free to run.
+        let grant = check.grant(certs, &self.state.own_doc, &cert);
+        let now = self.now();
+        let paced = self
+            .directory_failed_ms
+            .is_some_and(|at| at <= now && now - at < super::SENDER_REREAD_MS);
+        if grant == WriteGrant::Unheld
+            && evidence.cert.is_some()
+            && !paced
+            && let Some(listed) = self.state.own_doc.listed_cert(&check.writer)
+            && !certs.known.iter().any(|cert| cert.hash() == listed)
+            && !self.directory_asked.contains(&listed)
+            && self.reads_directory().await?
+        {
+            self.directory_asked.push(listed);
+            if let Some(again) = self.writer_certs(evidence, &check.writer, tx).await?
+                && let Some((cert, standing)) = check.select(&again, &self.state.own_doc)
+            {
+                *certs = again;
+                let grant = check.grant(certs, &self.state.own_doc, &cert);
+                return Ok(Some((cert, standing, grant)));
+            }
+        }
+        Ok(Some((cert, standing, grant)))
     }
 
     /// The writer's certificates whose key verifies the operation: the record view's, and

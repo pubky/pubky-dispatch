@@ -1096,36 +1096,44 @@ async fn test_records_write_of_another_collection_at_the_key_read_is_flagged() {
     );
 }
 
+fn directory_reads(s: &Setup) -> usize {
+    s.log()
+        .iter()
+        .filter(|line| line.contains("/directory"))
+        .count()
+}
+
+/// An answer without the listed certificate settles the lookup for that certificate,
+/// even after the retry interval for failed reads (Dispatch wire 6.2 step 1).
+#[tokio::test]
+async fn test_records_answered_directory_lookup_is_not_repeated_for_the_same_certificate() {
+    let (s, mut phone, target, key) = earlier_cert_view().await;
+    s.w.dispatch.fail_next(Fault::Replace {
+        path: "/directory".into(),
+        member: "apps".into(),
+        value: json!([]),
+    });
+    let before = directory_reads(&s);
+    phone.read_record(&target).await.unwrap();
+    assert_eq!(directory_reads(&s) - before, 1);
+    s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
+    phone.read_record(&target).await.unwrap();
+    assert_eq!(directory_reads(&s) - before, 1);
+    assert!(phone.shared_record(&key).await.unwrap().is_none());
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+}
+
 /// A directory that keeps failing, read for a writer's listed certificate: three reads of
 /// the record within a minute send one directory request, and the write isn't taken.
 #[tokio::test]
 async fn test_records_failing_directory_is_asked_once_a_minute() {
-    let s = Setup::new();
-    let mut phone = s.join("phone").await;
-    let (mut wallet, _, _, earlier) = own_write_under_a_closed_renewal(&s).await;
-    let target = s.target("n2");
-    put_items(&mut wallet, &target, &["b"]).await;
-    let key = wallet.record_key(&target).unwrap();
-    s.w.dispatch
-        .lock()
-        .shared
-        .records
-        .get_mut(&key)
-        .unwrap()
-        .cert = Some(earlier.signed().clone());
-    phone.refresh_identity().await.unwrap();
+    let (s, mut phone, target, key) = earlier_cert_view().await;
     for _ in 0..4 {
         s.w.dispatch.fail_next(Fault::Unreachable {
             path: "/directory".into(),
             after: 0,
         });
     }
-    let directory_reads = |s: &Setup| {
-        s.log()
-            .iter()
-            .filter(|line| line.contains("/directory"))
-            .count()
-    };
     let before = directory_reads(&s);
     for _ in 0..3 {
         phone.read_record(&target).await.unwrap();
