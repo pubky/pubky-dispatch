@@ -86,8 +86,7 @@ impl Signer {
         let certs = self.certificates()?;
         let body = doc.body();
         let alerts_of = |app_id: &[u8; 16]| -> Vec<Alert> {
-            self.state
-                .alerts
+            self.alerts()
                 .iter()
                 .filter(|alert| alert.names_app(app_id))
                 .cloned()

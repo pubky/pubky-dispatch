@@ -2874,9 +2874,25 @@ async fn test_renewal_refused_again_keeps_the_alerts_place() {
     world.dispatch.fail_next(refusal("/ops"));
     signer.renew(b_id, expiring(30)).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(a_id, true), (b_id, true)]);
+    let refusal_for = |signer: &Signer, id| {
+        signer
+            .alert_occurrences()
+            .into_iter()
+            .find(
+                |held| matches!(&held.alert, Alert::RenewalRefused { app_id, .. } if *app_id == id),
+            )
+            .unwrap()
+    };
+    let first = refusal_for(&signer, a_id);
+    let other = refusal_for(&signer, b_id);
     world.dispatch.fail_next(refusal("/identity"));
     signer.renew(a_id, expiring(400)).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(a_id, false), (b_id, true)]);
+    let later = refusal_for(&signer, a_id);
+    assert_ne!(first.number, later.number);
+    assert_eq!(refusal_for(&signer, b_id), other);
+    signer.clear_alert(&first).await.unwrap();
+    assert_eq!(refusal_for(&signer, a_id), later);
 }
 
 #[tokio::test]

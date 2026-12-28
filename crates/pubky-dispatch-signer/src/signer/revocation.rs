@@ -362,7 +362,7 @@ impl Signer {
             state.warn_size(size.bytes as u64, size.limit as u64);
         }
         state.epoch_through = state.epoch_through.max(last);
-        state.alerts.retain(|a| {
+        state.retain_alerts(|a| {
             !matches!(a, Alert::RevocationUnconfirmed { app_id }
                 | Alert::RevocationPending { app_id, .. } if cut.contains(app_id))
         });
@@ -408,7 +408,7 @@ impl Signer {
     /// open or `unknown`, the alert gone at none (Dispatch spec 12.2).
     async fn note_revoked_open_attempts(&mut self, statuses: &[AppStatus]) -> Result<()> {
         let mut apps: Vec<[u8; 16]> = self.state.revoking.iter().map(|r| r.app_id).collect();
-        for alert in &self.state.alerts {
+        for alert in self.alerts() {
             if let Alert::RevokedWithOpenAttempts { app_id, .. } = alert
                 && !apps.contains(app_id)
             {
@@ -426,25 +426,19 @@ impl Signer {
         let mut state = self.state.clone();
         for app_id in apps {
             let count = open_attempts_of(statuses, &app_id);
-            let held = state.alerts.iter_mut().find_map(|alert| match alert {
+            state.update_alert(
                 Alert::RevokedWithOpenAttempts {
-                    app_id: held,
-                    open_attempts,
-                } if *held == app_id => Some(open_attempts),
-                _ => None,
-            });
-            match held {
-                Some(open_attempts) => *open_attempts = count,
-                None if count > 0 && listed(&app_id) => {
-                    state.alert(Alert::RevokedWithOpenAttempts {
-                        app_id,
-                        open_attempts: count,
-                    })
-                }
-                None => {}
-            }
+                    app_id,
+                    open_attempts: count,
+                },
+                |alert| {
+                    matches!(alert, Alert::RevokedWithOpenAttempts { app_id: held, .. }
+                        if *held == app_id)
+                },
+                || count > 0 && listed(&app_id),
+            );
         }
-        state.alerts.retain(|alert| {
+        state.retain_alerts(|alert| {
             !matches!(
                 alert,
                 Alert::RevokedWithOpenAttempts {
@@ -1141,7 +1135,7 @@ pub(super) fn owe_again_where_served(
         }
     }
     for app in owed {
-        state.alerts.retain(
+        state.retain_alerts(
             |alert| !matches!(alert, Alert::RevocationPending { app_id, .. } if *app_id == app),
         );
         if listing.iter().any(|doc| doc.listed_cert(&app).is_some()) {

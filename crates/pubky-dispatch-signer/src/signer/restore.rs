@@ -476,28 +476,6 @@ pub(super) fn is_local_damage(error: &SignerError) -> bool {
     )
 }
 
-pub(super) fn restored_alerts(state: &SignerState) -> Vec<Alert> {
-    state
-        .alerts
-        .iter()
-        .filter(|alert| {
-            !matches!(
-                alert,
-                Alert::FirstEnrollmentHeld
-                    | Alert::RecordsBehind { .. }
-                    | Alert::ManagedByOtherInstall { .. }
-                    | Alert::RenewalsStopped { .. }
-                    | Alert::LapsingWithOpenAttempts { .. }
-                    | Alert::RenewalRefused { .. }
-                    | Alert::AdmissionNotEnded
-                    | Alert::TakeOverRefused
-                    | Alert::KeyNotInstalled
-            )
-        })
-        .cloned()
-        .collect()
-}
-
 pub(super) fn check_local_restore(state: &SignerState, has_flow: bool) -> Result<()> {
     if state.erased {
         return Err(Refusal::Erased.into());
@@ -1615,11 +1593,7 @@ impl Signer {
             }
         }
         if let Some(kept) = kept {
-            for alert in restored_alerts(kept) {
-                state.alert(alert);
-            }
-            // The alerts it keeps keep their numbers, and its counter goes on.
-            state.number_alerts(kept);
+            state.merge_restored_alerts(kept);
         }
         // The first commit must also tell a restart to finish taking over (Dispatch wire 3.13).
         state.owes_own_version = true;
@@ -1652,8 +1626,8 @@ impl Signer {
                         app_id: app,
                         at_dispatch: true,
                     };
-                    if kept.alerts.contains(&at_service) {
-                        state.alerts.retain(|alert| {
+                    if kept.alerts().contains(&at_service) {
+                        state.retain_alerts(|alert| {
                             !matches!(alert, Alert::RevocationPending { app_id, at_dispatch: false }
                                 if *app_id == app)
                         });
@@ -1667,7 +1641,7 @@ impl Signer {
         // An app `view`'s version lists and the one before it doesn't is one that version adds,
         // which the Dispatch never removed: only one neither lists is done.
         if let Some(held) = held {
-            state.alerts.retain(|alert| match alert {
+            state.retain_alerts(|alert| match alert {
                 Alert::RevocationPending { app_id, .. }
                 | Alert::RevocationUnconfirmed { app_id } => {
                     held.listed_cert(app_id).is_some() || doc.listed_cert(app_id).is_some()
@@ -1766,9 +1740,7 @@ impl Signer {
         let doc = &view.identity_doc;
         let mut state = SignerState::new(self.state.identity, self.state.install);
         state.signed_through = self.state.signed_through.max(doc.version());
-        state.alerts = restored_alerts(&self.state);
-        // The records it replaces: its alerts keep their numbers, and its counter goes on.
-        state.number_alerts(&self.state);
+        state.restore_alerts(&self.state);
         state.service = Some(service);
         state.certs = view.certs.iter().map(|c| c.signed().clone()).collect();
         // The install the records came from published its versions (Dispatch wire 3.12, 3.13).
@@ -2118,7 +2090,7 @@ impl Signer {
             state.backed_up = holds;
             state.backup_owed = false;
             state.key_loss = None;
-            state.alerts.retain(|a| *a != Alert::BackupNotWritten);
+            state.retain_alerts(|a| *a != Alert::BackupNotWritten);
         } else {
             state.alert(Alert::BackupNotWritten);
         }
@@ -2506,7 +2478,7 @@ fn owe_again_where_not_taken(
     for app in owed {
         let listed = doc.listed_cert(&app).is_some()
             || held.is_some_and(|held| held.listed_cert(&app).is_some());
-        state.alerts.retain(
+        state.retain_alerts(
             |alert| !matches!(alert, Alert::RevocationPending { app_id, .. } if *app_id == app),
         );
         if listed {

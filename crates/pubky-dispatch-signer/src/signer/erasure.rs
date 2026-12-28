@@ -634,7 +634,7 @@ impl Signer {
         let mut state = self.state.clone();
         state.erased = true;
         state.backup_owed = false;
-        state.alerts.retain(|alert| {
+        state.retain_alerts(|alert| {
             !matches!(
                 alert,
                 Alert::ReductionNotClosed { .. }
@@ -728,7 +728,7 @@ pub(super) fn withdraw_reminders(
                 .is_some_and(|doc| doc.listed_cert(app).is_some())
         })
         .collect();
-    state.alerts.retain(
+    state.retain_alerts(
         |alert| !matches!(alert, Alert::GrantRevocationOwed { app_id } if listed.contains(app_id)),
     );
     state

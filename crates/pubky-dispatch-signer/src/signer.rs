@@ -347,7 +347,7 @@ impl Signer {
         let elsewhere = matches!(&records.flow,
             Ok(Some(Flow::Enroll { origin: chosen, .. })) if chosen != origin);
         let held = matches!(&records.state,
-            Ok(Some(state)) if state.alerts.contains(&Alert::FirstEnrollmentHeld));
+            Ok(Some(state)) if state.alerts().contains(&Alert::FirstEnrollmentHeld));
         // This signer's own records are new ones, which show only the version spent.
         let first = records.show_only_a_first_set_up(self.state.signed_through);
         Ok(elsewhere && !held && first)
@@ -905,7 +905,7 @@ impl Signer {
     /// The alerts the user hasn't cleared, in the order the signer keeps them: a new alert
     /// goes last, and one whose facts change keeps its place, as a new occurrence.
     pub fn alerts(&self) -> &[Alert] {
-        &self.state.alerts
+        self.state.alerts()
     }
 
     /// The alerts the user hasn't cleared, each as the occurrence it is: what a host shows,
@@ -914,11 +914,9 @@ impl Signer {
     /// place, as a new occurrence.
     pub fn alert_occurrences(&self) -> Vec<AlertOccurrence> {
         self.state
-            .alerts
-            .iter()
-            .zip(&self.state.alert_numbers)
+            .numbered_alerts()
             .map(|(alert, number)| AlertOccurrence {
-                number: *number,
+                number,
                 alert: alert.clone(),
             })
             .collect()
@@ -959,13 +957,7 @@ impl Signer {
     pub async fn clear_alert(&mut self, occurrence: &AlertOccurrence) -> Result<()> {
         self.refresh().await?;
         let alert = &occurrence.alert;
-        let Some(at) = self
-            .state
-            .alerts
-            .iter()
-            .zip(&self.state.alert_numbers)
-            .position(|(held, number)| *number == occurrence.number && held == alert)
-        else {
+        let Some(mut state) = self.state.without_alert(occurrence) else {
             return Ok(());
         };
         // Records that are behind stay so until a restore, and so does their alert.
@@ -981,11 +973,6 @@ impl Signer {
         if matches!(alert, Alert::FirstEnrollmentHeld) && self.first_enrollment_held() {
             return Ok(());
         }
-        let mut state = self.state.clone();
-        state.alerts.remove(at);
-        state.alert_numbers.remove(at);
-        // What the user asked of a refused renewal goes with its alert (Dispatch spec 3.2).
-        renewal::keep_asked_with_alerts(&mut state);
         // An erased account has no Dispatch to deliver to or read: the alert goes, nothing else
         // (Dispatch spec 12.7).
         if self.state.erased {
@@ -1708,7 +1695,7 @@ impl Signer {
     /// It is awaited in many flows: a small future keeps their stack frames small.
     async fn commit_steps(&mut self, mut state: SignerState, flow: Option<Flow>) -> Result<()> {
         if matches!(self.flow, Some(Flow::Enroll { .. })) && self.flow != flow {
-            state.alerts.retain(|a| *a != Alert::FirstEnrollmentHeld);
+            state.retain_alerts(|a| *a != Alert::FirstEnrollmentHeld);
         }
         state.settle_revocation_alerts();
         state.number_alerts(&self.state);
@@ -1925,7 +1912,7 @@ impl Signer {
     /// restore the signer (Dispatch account binding 3).
     fn first_enrollment_held(&self) -> bool {
         matches!(self.flow, Some(Flow::Enroll { .. }))
-            && self.state.alerts.contains(&Alert::FirstEnrollmentHeld)
+            && self.alerts().contains(&Alert::FirstEnrollmentHeld)
     }
 
     /// Whether the flow in progress refuses a restore in place. A first setup that found the
@@ -2404,7 +2391,7 @@ impl Signer {
         state.backup_owed = false;
         state.key_loss = None;
         state.backed_up = holds;
-        state.alerts.retain(|a| *a != Alert::BackupNotWritten);
+        state.retain_alerts(|a| *a != Alert::BackupNotWritten);
         let flow = Flow::Deliver {
             account,
             doc: doc.clone(),
@@ -2644,14 +2631,10 @@ impl Signer {
             .is_some_and(ClientError::is_creation_conflict);
         let mut state = self.state.clone();
         if signed && !conflict {
-            state
-                .alerts
-                .retain(|alert| *alert != Alert::AccountNotHosted);
+            state.retain_alerts(|alert| *alert != Alert::AccountNotHosted);
         }
         if signed && !conflict && !not_held {
-            state
-                .alerts
-                .retain(|alert| *alert != Alert::ServiceHoldsNoAccount);
+            state.retain_alerts(|alert| *alert != Alert::ServiceHoldsNoAccount);
         }
         if judged && unsigned_404 {
             state.alert(Alert::AccountNotHosted);
@@ -3196,9 +3179,7 @@ impl Signer {
             }
             if abort_won || take_back.is_some() {
                 state.handing_over = None;
-                state
-                    .alerts
-                    .retain(|a| !matches!(a, Alert::ManagedByOtherInstall { .. }));
+                state.retain_alerts(|a| !matches!(a, Alert::ManagedByOtherInstall { .. }));
             }
             if let Some(take_back) = take_back {
                 state.alert(Alert::TakenBack {
@@ -3214,7 +3195,7 @@ impl Signer {
             let before = state.newest_doc()?;
             let asked = state.asked_renewals.clone();
             let certs = self.held_certs()?;
-            state.alerts.retain(|alert| match alert {
+            state.retain_alerts(|alert| match alert {
                 Alert::RenewalRefused {
                     app_id, by_user, ..
                 } => delivered.listed_cert(app_id).is_some_and(|now| {
@@ -3238,7 +3219,7 @@ impl Signer {
                 }),
                 _ => true,
             });
-            renewal::keep_asked_with_alerts(&mut state);
+            state.keep_asked_with_alerts();
         }
         // How close the version comes to the most a delivery, or a move's enrollment, may
         // carry (Dispatch wire 3.7, 7.1).
@@ -4999,8 +4980,7 @@ mod tests {
         );
         assert!(
             signer
-                .state
-                .alerts
+                .alerts()
                 .contains(&Alert::EarlierRemovalNotPublished {
                     app_id: removed,
                     distrust_from: earlier,
@@ -5565,7 +5545,7 @@ mod tests {
             version: 2,
         });
         assert_eq!(status_of(&state), SignerStatus::Alarm);
-        state.alerts.clear();
+        state.end_signing_alarms();
         state.dispatch_unconfirmed = true;
         assert_eq!(status_of(&state), SignerStatus::Alarm);
         state.records_behind = Some(9);
