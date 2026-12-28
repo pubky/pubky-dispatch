@@ -3,7 +3,6 @@
 use std::cmp::Ordering;
 
 use super::super::chain::ChainView;
-use super::super::feed::received_order;
 use super::super::{App, AppState, FeedPosition};
 use super::absences::later;
 
@@ -45,7 +44,7 @@ impl Stubs {
         let Some(Span { from, .. }) = self.0.filter(|span| !span.is_past(state, told)) else {
             return told;
         };
-        let order = from.and_then(|from| received_order(state, told, from));
+        let order = from.and_then(|from| state.received_order(told, from));
         match (from, order) {
             (_, Some(Ordering::Less)) => told,
             (Some(from), Some(_)) => FeedPosition {
@@ -61,7 +60,7 @@ impl Span {
     /// Whether an app that was told of the feed up to `told` has had the writes in the place of
     /// the stubs.
     fn is_past(&self, state: &AppState, told: FeedPosition) -> bool {
-        let order = received_order(state, self.until, told);
+        let order = state.received_order(self.until, told);
         matches!(order, Some(Ordering::Less | Ordering::Equal))
     }
 }
@@ -76,7 +75,7 @@ impl App {
         self.state.stubs = Stubs(Some(match state.stubs.0 {
             // A page read again can show a stub earlier than the first one.
             Some(Span { from, until }) => Span {
-                from: from.map(|from| match received_order(state, at, from) {
+                from: from.map(|from| match state.received_order(at, from) {
                     Some(Ordering::Less) => at,
                     _ => from,
                 }),
@@ -126,7 +125,7 @@ mod tests {
             .flat_map(|generation| (1..=4).map(move |seq| at(generation, seq)))
             .collect();
         let up_to = |a, b| {
-            let order = received_order(state, a, b);
+            let order = state.received_order(a, b);
             matches!(order, Some(Ordering::Less | Ordering::Equal))
         };
         for told in all.iter().copied() {

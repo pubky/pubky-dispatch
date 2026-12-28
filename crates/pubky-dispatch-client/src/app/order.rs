@@ -48,13 +48,98 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::feed::feed_place;
 use super::records::ListDue;
 use super::state::{Cursor, Tx, key};
-use super::{App, AppError, AppState, ProtocolSet, corrupt};
+use super::{App, AppError, AppState, FeedPosition, ProtocolSet, corrupt};
 
-/// Where an item stands in feed order, as [`App::feed_order`] gives it.
-pub(crate) type FeedOrder = (u8, u64, u64);
+/// Delivery requires a total order even where [`App::received_order`]
+/// cannot establish the order of two received items (Dispatch spec 8.3).
+/// Derived ordering uses the field and variant order below. Lost positions come
+/// first, then current, then future. Within each class, generation precedes
+/// `seq`. All current generations share one sequence and use zero for generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FeedOrder {
+    class: SequenceClass,
+    generation: u64,
+    seq: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SequenceClass {
+    Lost,
+    Current,
+    Future,
+}
+
+impl FeedOrder {
+    fn new(known: u64, recovery_from: Option<u64>, generation: u64, seq: u64) -> Self {
+        if generation > known {
+            Self {
+                class: SequenceClass::Future,
+                generation,
+                seq,
+            }
+        } else if recovery_from.is_some_and(|lost| generation <= lost) {
+            Self {
+                class: SequenceClass::Lost,
+                generation,
+                seq,
+            }
+        } else {
+            // A move preserves the sequence. Ignore generation within it.
+            Self {
+                class: SequenceClass::Current,
+                generation: 0,
+                seq,
+            }
+        }
+    }
+
+    /// Lost and future classes can each span several sequences.
+    pub(super) fn same_class(self, other: Self) -> bool {
+        self.class == other.class
+    }
+
+    /// Only current generations are known to share a sequence across a move.
+    pub(super) fn same_sequence(self, other: Self) -> bool {
+        self.same_class(other) && self.generation == other.generation
+    }
+
+    fn received_order(self, other: Self) -> Option<std::cmp::Ordering> {
+        let by_seq = self.seq.cmp(&other.seq);
+        if self.same_sequence(other) {
+            return Some(by_seq);
+        }
+        if !self.same_class(other)
+            && (self.class == SequenceClass::Lost || other.class == SequenceClass::Lost)
+        {
+            return Some(self.class.cmp(&other.class));
+        }
+        // A loss between these generations would put them in generation order.
+        // Without one, seq decides. Only report an order when both agree.
+        (self.generation.cmp(&other.generation) == by_seq).then_some(by_seq)
+    }
+}
+
+impl AppState {
+    fn feed_order(&self, generation: u64, seq: u64) -> FeedOrder {
+        FeedOrder::new(
+            self.own_doc.generation(),
+            self.own_doc.body().recovery_from,
+            generation,
+            seq,
+        )
+    }
+
+    pub(super) fn received_order(
+        &self,
+        a: FeedPosition,
+        b: FeedPosition,
+    ) -> Option<std::cmp::Ordering> {
+        self.feed_order(a.generation, a.seq)
+            .received_order(self.feed_order(b.generation, b.seq))
+    }
+}
 
 /// `told/<name>`: how far protocol `name` has been told ([`Told`]).
 pub(crate) const TOLD_PREFIX: &str = "told/";
@@ -118,6 +203,20 @@ pub(crate) enum Handover {
 }
 
 impl App {
+    /// Where the item at (`generation`, `seq`) stands in feed order (Dispatch spec 8.3). A
+    /// cooperative move and a key change in place continue the sequence, so the positions
+    /// of the current sequence compare by `seq` alone, whatever generation names them. A
+    /// position of a sequence a provider loss ended comes before all of them, by
+    /// generation, then `seq`: the newest own `identity.json` names only the newest loss,
+    /// so two positions of one lost sequence at different generations may compare out of
+    /// feed order; the deny list gap the loss leaves, told after them, carries the full
+    /// list. One of a generation past the newest own `identity.json` the app holds, as a
+    /// restore in place may carry, is of a sequence it doesn't know yet: it comes after
+    /// everything it knows, and waits until the app follows it.
+    pub(crate) fn feed_order(&self, generation: u64, seq: u64) -> FeedOrder {
+        self.state.feed_order(generation, seq)
+    }
+
     /// How far protocol `name` has been told, (generation, `seq`).
     pub(crate) fn told(&self, name: &str) -> (u64, u64) {
         self.order.positions.at(Some(name), &self.state.cursor)
@@ -189,12 +288,12 @@ impl ProtocolOrder {
 
     fn told_order(&self, state: &AppState, name: &str) -> FeedOrder {
         let (generation, seq) = self.positions.at(Some(name), &state.cursor);
-        feed_place(state, generation, seq)
+        state.feed_order(generation, seq)
     }
 
     /// The read's front: the furthest any protocol has been told through.
     fn front(&self, state: &AppState, protocols: &ProtocolSet) -> FeedOrder {
-        let cursor = feed_place(state, state.cursor.generation, state.cursor.seq);
+        let cursor = state.feed_order(state.cursor.generation, state.cursor.seq);
         protocols
             .iter()
             .map(|registered| self.told_order(state, &registered.name))
@@ -205,18 +304,18 @@ impl ProtocolOrder {
     /// The furthest `seq` of the cursor's sequence any protocol has been told through, the
     /// cursor at least.
     pub(super) fn furthest_told(&self, state: &AppState, protocols: &ProtocolSet) -> u64 {
-        let cursor = feed_place(state, state.cursor.generation, state.cursor.seq);
+        let cursor = state.feed_order(state.cursor.generation, state.cursor.seq);
         let front = self.front(state, protocols).max(cursor);
-        if front.0 == cursor.0 {
-            front.2
+        if front.same_class(cursor) {
+            front.seq
         } else {
-            cursor.2
+            cursor.seq
         }
     }
 
     fn may_tell(&self, state: &AppState, protocols: &ProtocolSet, name: &str) -> bool {
         let through = match self.walk {
-            Some(seq) => feed_place(state, state.cursor.generation, seq),
+            Some(seq) => state.feed_order(state.cursor.generation, seq),
             None if self.listings.at(name).is_some() => return false,
             None => self.front(state, protocols),
         };
@@ -235,7 +334,7 @@ impl ProtocolOrder {
         run: &BTreeSet<String>,
     ) {
         let generation = state.cursor.generation;
-        let at = feed_place(state, generation, seq);
+        let at = state.feed_order(generation, seq);
         for registered in protocols.iter() {
             let name = &registered.name;
             if !self.may_tell(state, protocols, name) && !run.contains(name) {
@@ -267,7 +366,10 @@ impl ProtocolOrder {
         handover: Handover,
     ) -> bool {
         let through = match handover {
-            Handover::Listing | Handover::Call => Some((at.0, at.1, at.2.saturating_sub(1))),
+            Handover::Listing | Handover::Call => Some(FeedOrder {
+                seq: at.seq.saturating_sub(1),
+                ..at
+            }),
             Handover::Through => Some(at),
             Handover::Gap => None,
         };
@@ -276,7 +378,7 @@ impl ProtocolOrder {
         }
         if handover != Handover::Listing
             && self.listings.at(name).is_some_and(|listing| {
-                listing.is_none_or(|(generation, seq)| feed_place(state, generation, seq) <= at)
+                listing.is_none_or(|(generation, seq)| state.feed_order(generation, seq) <= at)
             })
         {
             return false;
@@ -284,7 +386,7 @@ impl ProtocolOrder {
         // A call or deletion can run at its own position. A gap or delivery
         // through that position waits for both to finish.
         let blocks = |generation, seq| {
-            let order = feed_place(state, generation, seq);
+            let order = state.feed_order(generation, seq);
             order < at || (order == at && matches!(handover, Handover::Through | Handover::Gap))
         };
         !state
@@ -306,7 +408,7 @@ impl ProtocolOrder {
 
     /// Protocol `name` took the kept thing at (`generation`, `seq`): it is told through it.
     pub(super) fn told_through(&mut self, state: &AppState, name: &str, generation: u64, seq: u64) {
-        if self.told_order(state, name) < feed_place(state, generation, seq) {
+        if self.told_order(state, name) < state.feed_order(generation, seq) {
             self.positions.set(name, (generation, seq));
         }
     }
@@ -322,11 +424,11 @@ impl ProtocolOrder {
     pub(super) fn settle_told(&mut self, state: &AppState, protocols: &ProtocolSet, kept: &[Kept]) {
         self.pending_calls = kept.iter().filter(|item| item.call).cloned().collect();
         let cursor = (state.cursor.generation, state.cursor.seq);
-        let cursor_at = feed_place(state, cursor.0, cursor.1);
+        let cursor_at = state.feed_order(cursor.0, cursor.1);
         for registered in protocols.iter() {
             let name = &registered.name;
             let held = self.positions.at(Some(name), &state.cursor);
-            let at_least = if feed_place(state, held.0, held.1) < cursor_at {
+            let at_least = if state.feed_order(held.0, held.1) < cursor_at {
                 cursor
             } else {
                 held
@@ -337,8 +439,8 @@ impl ProtocolOrder {
                 .map(|kept| (kept.generation, kept.seq.saturating_sub(1)));
             let settled = match first {
                 Some(before)
-                    if feed_place(state, before.0, before.1)
-                        < feed_place(state, at_least.0, at_least.1) =>
+                    if state.feed_order(before.0, before.1)
+                        < state.feed_order(at_least.0, at_least.1) =>
                 {
                     before
                 }
@@ -359,7 +461,7 @@ impl ProtocolOrder {
         let at = self.told_order(state, name);
         let blocked = kept.iter().any(|item| {
             item.names.iter().any(|owner| owner == name)
-                && feed_place(state, item.generation, item.seq.saturating_sub(1)) == at
+                && state.feed_order(item.generation, item.seq.saturating_sub(1)) == at
         });
         (!blocked).then_some(at)
     }
@@ -375,7 +477,7 @@ impl ProtocolOrder {
         kept: &[Kept],
     ) -> u64 {
         let cursor = state.cursor;
-        let cursor_at = feed_place(state, cursor.generation, cursor.seq);
+        let cursor_at = state.feed_order(cursor.generation, cursor.seq);
         let mut start = from;
         for registered in protocols.iter() {
             let Some(at) = self.unblocked_at(state, &registered.name, kept) else {
@@ -383,10 +485,10 @@ impl ProtocolOrder {
             };
             // One behind the cursor waits for what is kept for it; one of another sequence
             // has nothing to walk here.
-            if at < cursor_at || at.0 != cursor_at.0 {
+            if at < cursor_at || !at.same_class(cursor_at) {
                 continue;
             }
-            start = start.min(at.2.max(cursor.seq));
+            start = start.min(at.seq.max(cursor.seq));
         }
         self.walk = Some(start);
         start
@@ -423,18 +525,18 @@ impl Positions {
         state: &AppState,
         protocols: &ProtocolSet,
     ) -> Result<Self, AppError> {
-        let mut read = feed_place(state, state.cursor.generation, state.cursor.seq);
+        let mut read = state.feed_order(state.cursor.generation, state.cursor.seq);
         if let Some(chain) = &state.chain {
-            let scanned = feed_place(state, chain.read_through.0, chain.read_through.1);
-            if scanned.0 == 2 {
+            let scanned = state.feed_order(chain.read_through.0, chain.read_through.1);
+            if scanned.class == SequenceClass::Future {
                 return Err(corrupt());
             }
             read = read.max(scanned);
         }
         let mut by_name = BTreeMap::new();
         for (name, at) in stored {
-            let order = feed_place(state, at.generation, at.seq);
-            if !protocols.contains(&name) || order.0 == 2 || order > read {
+            let order = state.feed_order(at.generation, at.seq);
+            if !protocols.contains(&name) || order.class == SequenceClass::Future || order > read {
                 return Err(corrupt());
             }
             by_name.insert(
@@ -496,5 +598,56 @@ impl Positions {
             at.staged = Some(at.working);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+
+    use super::FeedOrder;
+
+    // Generation 2 was lost, 3 and 4 share a sequence, 5 and 6 are unknown.
+    fn at(generation: u64, seq: u64) -> FeedOrder {
+        FeedOrder::new(4, Some(2), generation, seq)
+    }
+
+    #[test]
+    fn test_feed_order_one_sequence_compares_by_seq() {
+        for (a, b) in [(1, 1), (3, 4), (5, 5)] {
+            assert!(at(a, 8).same_sequence(at(b, 5)));
+            assert!(at(a, 8) > at(b, 5));
+            assert_eq!(at(a, 8).received_order(at(b, 5)), Some(Greater));
+            assert_eq!(at(a, 5), at(b, 5));
+            assert_eq!(at(a, 5).received_order(at(b, 5)), Some(Equal));
+        }
+        assert_eq!(FeedOrder::new(4, None, 1, 7), FeedOrder::new(4, None, 4, 7));
+    }
+
+    #[test]
+    fn test_feed_order_lost_positions_precede_current_and_future() {
+        let lost = at(2, 8);
+        for later in [at(3, 5), at(3, 8), at(5, 5), at(5, 8)] {
+            assert!(!lost.same_class(later));
+            assert!(lost < later);
+            assert_eq!(lost.received_order(later), Some(Less));
+            assert_eq!(later.received_order(lost), Some(Greater));
+        }
+    }
+
+    #[test]
+    fn test_feed_order_delivery_can_be_known_when_history_is_uncertain() {
+        for (a, b, same_class) in [(1, 2, true), (4, 5, false), (5, 6, true)] {
+            let earlier = at(a, 8);
+            assert_eq!(earlier.same_class(at(b, 8)), same_class);
+            assert!(!earlier.same_sequence(at(b, 8)));
+            for later in [at(b, 5), at(b, 8)] {
+                assert!(earlier < later);
+                assert_eq!(earlier.received_order(later), None);
+                assert_eq!(later.received_order(earlier), None);
+            }
+            assert_eq!(earlier.received_order(at(b, 9)), Some(Less));
+            assert_eq!(at(b, 9).received_order(earlier), Some(Greater));
+        }
     }
 }

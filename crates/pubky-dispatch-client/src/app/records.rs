@@ -3582,7 +3582,7 @@ impl App {
                 let place = gap
                     .filter(|gap| {
                         let gap = self.feed_order(gap.0, gap.1);
-                        (gap.0 == order.0 || chain_gap) && gap < order
+                        (gap.same_class(order) || chain_gap) && gap < order
                     })
                     .or(Some(told));
                 for owed in &mut left.to {

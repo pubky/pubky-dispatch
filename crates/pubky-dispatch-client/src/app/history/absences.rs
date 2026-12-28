@@ -3,7 +3,6 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
-use super::super::feed::received_order;
 use super::super::{App, AppState, FeedPosition};
 
 /// Where the app read, ahead of the feed, that the Dispatch has no record at a key, for those it
@@ -42,7 +41,7 @@ impl Absences {
 
 /// The later of two positions, `at` where their order can't be told.
 pub(super) fn later(state: &AppState, at: FeedPosition, other: FeedPosition) -> FeedPosition {
-    match received_order(state, at, other) {
+    match state.received_order(at, other) {
         Some(Ordering::Less) => other,
         _ => at,
     }
@@ -72,7 +71,7 @@ impl App {
             told.iter().any(|&(generation, seq)| {
                 let told = FeedPosition { generation, seq };
                 !matches!(
-                    received_order(&self.state, *at, told),
+                    self.state.received_order(*at, told),
                     Some(Ordering::Less | Ordering::Equal)
                 )
             })

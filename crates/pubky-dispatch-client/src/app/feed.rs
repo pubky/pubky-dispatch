@@ -113,7 +113,7 @@ use super::state::{
     RetryEntry, Tx, encode, key,
 };
 use super::wait::{NextWait, WaitFrom};
-use super::{App, AppError, AppState, HeldCursor, PROCESSED_RETENTION_MS, WaitingCalls};
+use super::{App, AppError, HeldCursor, PROCESSED_RETENTION_MS, WaitingCalls};
 use crate::client::Batch;
 use crate::client::answers::{ChainItem, EntryItem, FeedItem, FeedPage, FeedQuery};
 use crate::error::ClientError;
@@ -4575,20 +4575,6 @@ impl App {
         Ok(())
     }
 
-    /// Where the item at (`generation`, `seq`) stands in feed order (Dispatch spec 8.3). A
-    /// cooperative move and a key change in place continue the sequence, so the positions
-    /// of the current sequence compare by `seq` alone, whatever generation names them. A
-    /// position of a sequence a provider loss ended comes before all of them, by
-    /// generation, then `seq`: the newest own `identity.json` names only the newest loss,
-    /// so two positions of one lost sequence at different generations may compare out of
-    /// feed order; the deny list gap the loss leaves, told after them, carries the full
-    /// list. One of a generation past the newest own `identity.json` the app holds, as a
-    /// restore in place may carry, is of a sequence it doesn't know yet: it comes after
-    /// everything it knows, and waits until the app follows it.
-    pub(crate) fn feed_order(&self, generation: u64, seq: u64) -> (u8, u64, u64) {
-        feed_place(&self.state, generation, seq)
-    }
-
     /// Compare two positions of the feed, such as those of two received entries
     /// ([`ReceivedMessage::position`]), in feed order (Dispatch spec 8.3): the order in
     /// which the app reads the items and hands its protocols the calls it owes them. A
@@ -4613,7 +4599,7 @@ impl App {
     /// sequence it ended no longer compare by `seq` alone: a protocol that keeps an order it
     /// took compares again after a loss ([`super::Protocol::provider_lost`]).
     pub fn received_order(&self, a: FeedPosition, b: FeedPosition) -> Option<std::cmp::Ordering> {
-        received_order(&self.state, a, b)
+        self.state.received_order(a, b)
     }
 
     /// Whether the owed call stored under `stored` (`owed/<generation>/<seq>`) is at a
@@ -4631,7 +4617,7 @@ impl App {
     /// Whether positions of the two generations are of one sequence, as far as the app
     /// knows ([`App::feed_order`]).
     fn same_sequence(&self, a: u64, b: u64) -> bool {
-        a == b || (self.feed_order(a, 0).0 == 1 && self.feed_order(b, 0).0 == 1)
+        self.feed_order(a, 0).same_sequence(self.feed_order(b, 0))
     }
 
     /// A kept call is gone, in `tx`: taken by every protocol it named, refused, or made a
@@ -5411,52 +5397,6 @@ fn local_size(ns: &str, local: &[LocalWrite]) -> u64 {
             .saturating_add(len(key))
             .saturating_add(len(value))
     })
-}
-
-/// Where the item at (`generation`, `seq`) stands in feed order, as the app `state` knows
-/// it ([`App::received_order`]).
-pub(crate) fn feed_place(state: &AppState, generation: u64, seq: u64) -> (u8, u64, u64) {
-    if generation > state.own_doc.generation() {
-        (2, generation, seq)
-    } else if state
-        .own_doc
-        .body()
-        .recovery_from
-        .is_none_or(|lost| generation > lost)
-    {
-        (1, 0, seq)
-    } else {
-        (0, generation, seq)
-    }
-}
-
-/// Compare two feed positions in feed order, as the app `state` knows it, `None` where it
-/// can't tell ([`App::received_order`]).
-pub(crate) fn received_order(
-    state: &AppState,
-    a: FeedPosition,
-    b: FeedPosition,
-) -> Option<std::cmp::Ordering> {
-    let by_seq = a.seq.cmp(&b.seq);
-    if a.generation == b.generation {
-        return Some(by_seq);
-    }
-    let (class_a, class_b) = (
-        feed_place(state, a.generation, a.seq).0,
-        feed_place(state, b.generation, b.seq).0,
-    );
-    match (class_a, class_b) {
-        // Both of the current sequence.
-        (1, 1) => Some(by_seq),
-        // A lost sequence and a later one: the current, or one past it.
-        (0, 1) | (1, 0) | (0, 2) | (2, 0) => Some(class_a.cmp(&class_b)),
-        // Whether a loss separates them is unknown: one sequence orders them by `seq`,
-        // two by generation.
-        _ => {
-            let by_generation = a.generation.cmp(&b.generation);
-            (by_generation == by_seq).then_some(by_seq)
-        }
-    }
 }
 
 #[cfg(test)]

@@ -588,7 +588,7 @@ impl<'a> ReceiveContext<'a> {
         a: super::FeedPosition,
         b: super::FeedPosition,
     ) -> Option<std::cmp::Ordering> {
-        super::feed::received_order(self.state, a, b)
+        self.state.received_order(a, b)
     }
 
     /// `blind(input)` under the identity's naming key (Dispatch wire 1.5), as
