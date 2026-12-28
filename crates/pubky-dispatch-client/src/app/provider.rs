@@ -899,7 +899,7 @@ impl App {
         {
             // An erasure's duty event stays kept until the host acknowledges it.
             if gone.reason == GoneReason::NotCurrent {
-                self.push_once(AppEvent::Removed);
+                self.events.push_once(AppEvent::Removed);
             }
             return Ok(ProviderStatus::Gone);
         }
@@ -2294,7 +2294,7 @@ impl App {
             self.events.push(AppEvent::PushRemoved);
         }
         if reason == GoneReason::NotCurrent {
-            self.push_once(AppEvent::Removed);
+            self.events.push_once(AppEvent::Removed);
         }
         Ok(())
     }

@@ -268,7 +268,11 @@ async fn test_claim_evidence_missing_after_a_loss_keeps_the_pin_alert() {
             w.clock.set_ms(at);
             let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
             assert!(matches!(lookup, ClaimLookup::DeletedAfterFinish(_)));
-            assert_eq!(app.events.contains(&alert), alerted, "{wrote:?}, {at}");
+            assert_eq!(
+                app.events.pending().contains(&alert),
+                alerted,
+                "{wrote:?}, {at}"
+            );
         }
     }
 }
@@ -421,7 +425,12 @@ async fn test_claim_evidence_settled_before_a_loss_outlives_the_next_services_cl
         assert_eq!(doubt, ClaimDoubt::default());
         // The next service's pin was an early one: told once.
         let alert = AppEvent::ClaimPinDiffers { claim_key: CLAIM };
-        let told = app.events.iter().filter(|event| **event == alert).count();
+        let told = app
+            .events
+            .pending()
+            .iter()
+            .filter(|event| **event == alert)
+            .count();
         assert_eq!(told, 1);
     }
 }
@@ -1019,7 +1028,12 @@ async fn test_claim_evidence_entry_from_before_a_deletion_changes_nothing() {
             assert_eq!(lookup, gone, "{case}");
             // The early pin is told once, at the deletion.
             let alert = AppEvent::ClaimPinDiffers { claim_key: CLAIM };
-            let told = app.events.iter().filter(|event| **event == alert).count();
+            let told = app
+                .events
+                .pending()
+                .iter()
+                .filter(|event| **event == alert)
+                .count();
             assert_eq!(told, 1, "{case}");
         }
     }

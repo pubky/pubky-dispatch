@@ -163,7 +163,7 @@ impl WaitingChange {
         }
         app.state.next_stored_id = self.next_stored_id;
         app.state.next_duty = self.next_duty;
-        app.duties.note(self.duty_owners);
+        app.events.note(self.duty_owners);
         Ok(())
     }
 }

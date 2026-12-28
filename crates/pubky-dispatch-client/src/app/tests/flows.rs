@@ -5355,14 +5355,14 @@ async fn test_pending_duty_events_preserve_reports_and_acknowledgement_order() {
     let mut app = w.join("wallet").await;
     let duties = refuse_next(&w, &mut app).await;
     let mut app = w.load(app.app_id()).await;
-    let queued = app.events.clone();
+    let queued = app.events.pending().to_vec();
     for _ in 0..2 {
         assert_eq!(
             crate::app::tests::pending_events(&mut app).await.unwrap(),
             duties
         );
-        assert_eq!(app.events, queued);
-        assert_eq!(app.duties.handed(), 0);
+        assert_eq!(app.events.pending(), queued);
+        assert_eq!(app.events.handed(), 0);
     }
     let ids: Vec<_> = duties.iter().filter_map(AppEvent::id).collect();
     assert_eq!(ids.len(), 2);
@@ -5475,11 +5475,11 @@ async fn test_pending_duty_events_reload_after_each_failed_commit() {
                 continue;
             }
             failures += 1;
-            let handed = app.duties.handed();
+            let handed = app.events.handed();
             let durable = w.load(app.app_id()).await;
             let kept = durable.kept_duties().await.unwrap();
             unreported |= !refused_events(&kept, seq).is_empty()
-                && refused_events(&app.events, seq).is_empty();
+                && refused_events(app.events.pending(), seq).is_empty();
             for _ in 0..2 {
                 assert_eq!(
                     crate::app::tests::pending_events(&mut app).await.unwrap(),
@@ -5488,9 +5488,9 @@ async fn test_pending_duty_events_reload_after_each_failed_commit() {
                 );
                 assert!(!app.needs_reload(), "{fault:?}: automatic reload completed");
                 assert_eq!(app.cursor(), durable.cursor(), "{fault:?}");
-                assert_eq!(app.duties.handed(), handed, "{fault:?}");
+                assert_eq!(app.events.handed(), handed, "{fault:?}");
             }
-            let queued = app.events.clone();
+            let queued = app.events.pending().to_vec();
             let report = app.receive(None).await.unwrap();
             for event in queued {
                 assert!(report.events.contains(&event), "{fault:?}: {event:?}");
@@ -5518,16 +5518,16 @@ async fn test_pending_duty_events_read_errors_leave_delivery_intact() {
     let mut app = w.join("wallet").await;
     let duties = refuse_next(&w, &mut app).await;
     let (mut app, store) = load_behind(&w, app, StoreFault::None).await;
-    let queued = app.events.clone();
+    let queued = app.events.pending().to_vec();
     store.fail_scan(b"duty/", 0);
     assert!(crate::app::tests::pending_events(&mut app).await.is_err());
-    assert_eq!(app.events, queued);
-    assert_eq!(app.duties.handed(), 0);
+    assert_eq!(app.events.pending(), queued);
+    assert_eq!(app.events.handed(), 0);
     assert_eq!(
         crate::app::tests::pending_events(&mut app).await.unwrap(),
         duties
     );
-    assert_eq!(app.duties.handed(), 0);
+    assert_eq!(app.events.handed(), 0);
     assert_eq!(app.take_events(), duties);
 }
 
@@ -5543,8 +5543,8 @@ async fn test_pending_duty_events_leave_explicit_delivery_available() {
         crate::app::tests::pending_events(&mut app).await.unwrap(),
         duties
     );
-    assert_eq!(app.events.last(), Some(&AppEvent::PushRemoved));
-    assert_eq!(app.duties.handed(), 0);
+    assert_eq!(app.events.pending().last(), Some(&AppEvent::PushRemoved));
+    assert_eq!(app.events.handed(), 0);
     assert_eq!(app.unacknowledged_events().await.unwrap(), duties);
     assert_eq!(app.take_events(), vec![AppEvent::PushRemoved]);
     assert_eq!(

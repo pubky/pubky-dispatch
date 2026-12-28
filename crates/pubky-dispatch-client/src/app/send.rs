@@ -3354,7 +3354,7 @@ impl App {
     /// delivered now stays queued.
     pub async fn flush_outbox(&mut self) -> Result<OutboxReport, AppError> {
         Box::pin(async move {
-            let told = self.events.len();
+            let told = self.events.pending().len();
             let msg_ids = self.note_outbox().await?;
             self.drive_held(WorkKind::Lane).await?;
             self.outbox_report(msg_ids, told).await
@@ -3473,11 +3473,16 @@ impl App {
     ) -> Result<OutboxReport, AppError> {
         let mut report = OutboxReport::default();
         for id in msg_ids {
-            let ended = self.events.iter().skip(told).find_map(|event| match event {
-                AppEvent::MessageUndelivered { msg_id, .. } if *msg_id == id => Some(false),
-                AppEvent::DeliveryUnknown { msg_id, .. } if *msg_id == id => Some(true),
-                _ => None,
-            });
+            let ended = self
+                .events
+                .pending()
+                .iter()
+                .skip(told)
+                .find_map(|event| match event {
+                    AppEvent::MessageUndelivered { msg_id, .. } if *msg_id == id => Some(false),
+                    AppEvent::DeliveryUnknown { msg_id, .. } if *msg_id == id => Some(true),
+                    _ => None,
+                });
             let list = match ended {
                 Some(false) => &mut report.undelivered,
                 Some(true) => &mut report.unknown,

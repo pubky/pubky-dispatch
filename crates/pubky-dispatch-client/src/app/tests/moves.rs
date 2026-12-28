@@ -10028,12 +10028,12 @@ async fn test_upload_refusal_keeps_unread_answers_retryable() {
             code,
             retry_after: None,
         };
-        app.events.clear();
+        let before = app.events.pending().to_vec();
         assert_eq!(
             app.uploaded(Err(error.clone())),
             Err(AppError::Dispatch(error))
         );
-        assert!(app.events.is_empty());
+        assert_eq!(app.events.pending(), before);
     }
 }
 

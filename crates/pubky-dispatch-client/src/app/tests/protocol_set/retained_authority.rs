@@ -530,13 +530,13 @@ async fn test_retained_unverified_deny_checks_owners_before_verification_or_refr
     tx.delete(crate::app::admission::LISTS_AT).unwrap();
     app.commit(tx).await.unwrap();
     let before = p.snapshot(&app.app_id());
-    let events = app.events.len();
+    let events = app.events.pending().len();
     assert!(matches!(
         app.receive(None).await,
         Err(AppError::Store(StoreError::Corrupt))
     ));
     assert_eq!(p.snapshot(&app.app_id()), before);
-    assert_eq!(app.events.len(), events);
+    assert_eq!(app.events.pending().len(), events);
     assert_eq!(notice_count(&p.tasks), 0);
     assert_eq!(notice_count(&p.chat), 0);
 }
