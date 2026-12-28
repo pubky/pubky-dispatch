@@ -31,6 +31,7 @@ zeroize.workspace = true
 [dev-dependencies]
 hex.workspace = true
 pubky-dispatch-core = { workspace = true, features = ["test-vectors"] }
+toml.workspace = true
 
 [lints]
 workspace = true
