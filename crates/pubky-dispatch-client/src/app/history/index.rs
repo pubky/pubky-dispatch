@@ -224,21 +224,21 @@ impl KeptIndex {
 
     /// Whether the index the history record names lists the record at `key` in `file`.
     pub(super) fn lists(&self, file: &[u8; 32], key: &[u8; 32]) -> bool {
-        self.listed_in(key).contains(file)
+        self.listed_in(*key).any(|name| name == *file)
     }
 
     /// The files the index the history record names lists the record at `key` in, where every app
     /// finds it.
-    pub(super) fn listed_in(&self, key: &[u8; 32]) -> Vec<[u8; 32]> {
-        let own = self.listed(key).filter(|listed| !listed.earlier);
-        let files = own.filter_map(|listed| self.files.get(listed.file));
-        files.copied().collect()
+    pub(super) fn listed_in(&self, key: [u8; 32]) -> impl Iterator<Item = [u8; 32]> {
+        self.listed(key_prefix(&key))
+            .filter(|listed| !listed.earlier)
+            .filter_map(move |listed| self.files.get(listed.file).copied())
     }
 
     /// The names of the files that may hold the record at `key`, the index's own first.
     pub(super) fn files_of(&self, key: &[u8; 32]) -> Vec<[u8; 32]> {
         let files = self
-            .listed(key)
+            .listed(key_prefix(key))
             .filter_map(|listed| self.files.get(listed.file));
         files.copied().collect()
     }
@@ -259,8 +259,7 @@ impl KeptIndex {
         others.map(|listed| listed.prefix).collect()
     }
 
-    fn listed(&self, key: &[u8; 32]) -> impl Iterator<Item = &ListedKey> {
-        let prefix = key_prefix(key);
+    fn listed(&self, prefix: [u8; KEY_PREFIX_LEN]) -> impl Iterator<Item = &ListedKey> {
         let first = self.keys.partition_point(|listed| listed.prefix < prefix);
         let listed = self.keys.iter().skip(first);
         listed.take_while(move |listed| listed.prefix == prefix)
@@ -968,5 +967,37 @@ impl App {
         let mut tx = self.tx()?;
         tx.put(&format!("{INDEX_PREFIX}{}", b64(&place.key)), &row)?;
         self.commit(tx).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Index, KeptIndex, ListedFile};
+
+    #[test]
+    fn test_history_current_files_exclude_earlier_listings_even_of_a_current_file() {
+        let key = [1; 32];
+        let other = [2; 32];
+        let first = ListedFile::new([4; 32], [&key, &key]).unwrap();
+        let second = ListedFile::new([3; 32], [&key]).unwrap();
+        let update = Index::with_files(None, [&first, &second], None)
+            .unwrap()
+            .unwrap();
+        let index = Index::new(update.root(&[[5; 32]]).unwrap(), update.pages).unwrap();
+        // The earlier root listed another key in the first file, and the same key in a third.
+        let earlier = [
+            ListedFile::new(first.name, [&key, &other]).unwrap(),
+            ListedFile::new([6; 32], [&key]).unwrap(),
+        ];
+        let kept = KeptIndex::open([7; 32], &index, &earlier, None);
+        assert_eq!(
+            kept.listed_in(key).collect::<Vec<_>>(),
+            [first.name, second.name]
+        );
+        assert!(!kept.lists(&first.name, &other));
+        assert!(!kept.lists(&[6; 32], &key));
+        // Lookup still finds those files. They cannot justify dropping a retained copy.
+        assert_eq!(kept.files_of(&other), [first.name]);
+        assert_eq!(kept.files_of(&key), [first.name, second.name, [6; 32]]);
     }
 }
