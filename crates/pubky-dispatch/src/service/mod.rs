@@ -323,14 +323,29 @@ impl Refused {
 }
 
 /// What a request's caller proved before the account's lock (Dispatch wire 7.2 Order).
-#[derive(Default)]
-struct PreLock {
-    /// The caller its headers claim, for a call that isn't the public read.
-    caller: Option<Claimed>,
-    /// An own app whose request verified.
-    verified: Option<batch::VerifiedApp>,
-    /// An app of another identity's certificate, checked.
-    other: Option<AppCert>,
+enum PreLock {
+    PublicRead,
+    Signer,
+    OwnApp(batch::VerifiedApp),
+    OtherApp(Box<AppCert>),
+}
+
+impl PreLock {
+    fn own_app(&self) -> Option<&batch::VerifiedApp> {
+        match self {
+            Self::OwnApp(app) => Some(app),
+            Self::PublicRead | Self::Signer | Self::OtherApp(_) => None,
+        }
+    }
+}
+
+/// A calling app after the checks under the account lock (Dispatch wire 7.2).
+#[derive(Clone, Copy)]
+enum CallingApp<'a> {
+    /// The account's app, with the certificate checked under the lock.
+    Own(&'a AppCert),
+    /// Another identity's app, with the certificate it sent.
+    Other(&'a AppCert),
 }
 
 /// Delivery, upload or push work prepared before taking the account lock (Dispatch wire 7.2).
@@ -919,10 +934,8 @@ impl Service {
                 }
                 (Some(_), None) => {}
                 (None, _) if *call != Call::GetIdentity => {
-                    if let Ok(pre) = self.pre_lock(&account, &request, base_ms, service_ms).await
-                        && pre
-                            .caller
-                            .is_some_and(|claimed| claimed.caller == Caller::Signer)
+                    if let Ok(PreLock::Signer) =
+                        self.pre_lock(&account, &request, base_ms, service_ms).await
                     {
                         return self
                             .signer_notice_under_lock(&account, &request, &class, asked, base_ms)
@@ -955,11 +968,7 @@ impl Service {
         };
         // Everything that needs no account state comes before the lock: the limits that
         // apply before authentication, the headers and the signature (Dispatch wire 7.2).
-        let PreLock {
-            caller,
-            verified,
-            other,
-        } = match self.pre_lock(&account, &request, base_ms, service_ms).await {
+        let caller = match self.pre_lock(&account, &request, base_ms, service_ms).await {
             Ok(pre) => pre,
             Err(error) => return refused_early(error),
         };
@@ -968,11 +977,12 @@ impl Service {
         // lock, after the caller's own checks, with the head an own app's refusal carries.
         // So is a recovery upload's from an own app, which the endpoint takes under the lock
         // only if what it was judged against is unchanged (Dispatch wire 7.4.14).
+        let verified = caller.own_app();
         let prepared = match call {
             Call::PutPeers => {
-                let other = match caller.as_ref().map(|claimed| &claimed.caller) {
-                    Some(Caller::OtherApp { identity, .. }) => Some(*identity),
-                    _ => None,
+                let other = match &caller {
+                    PreLock::OtherApp(cert) => Some(cert.identity()),
+                    PreLock::PublicRead | PreLock::Signer | PreLock::OwnApp(_) => None,
                 };
                 let account_key = pubky_dispatch_core::enc::pubky_key(&account).unwrap_or([0; 32]);
                 Some(Prepared::Delivery(Box::new(peers::verify_delivery(
@@ -981,14 +991,14 @@ impl Service {
                     other.as_ref(),
                 ))))
             }
-            Call::RecoveryUpload => match verified.as_ref() {
+            Call::RecoveryUpload => match verified {
                 Some(app) => Some(Prepared::Upload(Box::new(
                     self.prepare_upload(&account, app, &request.body, service_ms)
                         .await,
                 ))),
                 None => None,
             },
-            Call::PutPush => match verified.as_ref() {
+            Call::PutPush => match verified {
                 Some(app) => Some(Prepared::Push(Box::new(
                     self.prepare_push(&account, &app.app_id(), &request.body, service_ms)
                         .await,
@@ -1004,7 +1014,6 @@ impl Service {
             // refused under the lock without a read, and an app of another identity's was
             // refused above. Whether the app is current and may read is judged under the lock.
             let reading_app = verified
-                .as_ref()
                 .filter(|_| matches!(call, Call::GetAllow | Call::ListRecords | Call::ListClaims))
                 .map(batch::VerifiedApp::app_id);
             let begun = if let Some(app) = reading_app {
@@ -1022,10 +1031,7 @@ impl Service {
                             asked,
                             base_ms,
                             None,
-                            caller
-                                .as_ref()
-                                .is_some_and(|claimed| claimed.caller == Caller::Signer)
-                                .then_some(&request),
+                            matches!(caller, PreLock::Signer).then_some(&request),
                         )
                         .await;
                 }
@@ -1038,9 +1044,7 @@ impl Service {
                 mark_floor_ms,
                 asked,
                 &class,
-                caller.as_ref(),
-                verified.as_ref(),
-                other.as_ref(),
+                &caller,
                 prepared.as_ref(),
             )
             .await
@@ -1132,7 +1136,7 @@ impl Service {
         match &request.route.call {
             Call::GetIdentity => {
                 self.public_read_limits(account, request.source, base_ms)?;
-                Ok(PreLock::default())
+                Ok(PreLock::PublicRead)
             }
             Call::PutIdentity
             | Call::Revoke(_)
@@ -1197,14 +1201,14 @@ impl Service {
         let claimed = self
             .authenticate(&identity_key, request, base_ms)
             .inspect_err(record_failure)?;
-        let (verified, other) = match &claimed.caller {
-            Caller::Signer => (None, None),
+        match &claimed.caller {
+            Caller::Signer => Ok(PreLock::Signer),
             Caller::OwnApp(app) => {
                 let verified = self
                     .verify_own_app(account, request, &claimed, app, base_ms)
                     .await
                     .inspect_err(record_failure)?;
-                (Some(verified), None)
+                Ok(PreLock::OwnApp(verified))
             }
             Caller::OtherApp { app, .. } => {
                 let cert = self
@@ -1217,14 +1221,9 @@ impl Service {
                 if !rules::takes_other_apps(call) && !cert.expired_at(service_time_ms) {
                     return Err(rules::other_app_refusal(call));
                 }
-                (None, Some(cert))
+                Ok(PreLock::OtherApp(Box::new(cert)))
             }
-        };
-        Ok(PreLock {
-            caller: Some(claimed),
-            verified,
-            other,
-        })
+        }
     }
 
     /// Verify an app of another identity by the certificate it sends (Dispatch wire 7.2):
@@ -1311,9 +1310,7 @@ impl Service {
         mark_floor_ms: Option<u64>,
         asked: Asked<'_>,
         class: &RequestClass,
-        caller: Option<&Claimed>,
-        verified: Option<&batch::VerifiedApp>,
-        other: Option<&AppCert>,
+        caller: &PreLock,
         prepared: Option<&Prepared>,
     ) -> DispatchResponse {
         let unavailable = || ApiError::unavailable("7.6: a temporary failure");
@@ -1323,7 +1320,7 @@ impl Service {
         // (Dispatch wire 7.1 Timestamp), under the time floor of the mark read before the lock
         // (Dispatch wire 7.3, "Trusted time").
         let committed_ms = txn.head().committed_ms(self.run, mark_floor_ms);
-        let bound_signer = caller.is_some_and(|claimed| claimed.caller == Caller::Signer);
+        let bound_signer = matches!(caller, PreLock::Signer);
         let store_id = if bound_signer {
             match self.marks.identity().await {
                 Ok(id) => Some(id),
@@ -1454,7 +1451,7 @@ impl Service {
         // account's count like any other write (Dispatch wire 7.3, "The state").
         // A failing or bounded account cannot cover maintenance in the state it is
         // recovering from. Its authorized recovery or erasure makes its own changes.
-        if caller.is_some()
+        if !matches!(caller, PreLock::PublicRead)
             && !matches!(
                 judged.judgement.decision.verdict,
                 verdict::Verdict::Failing { .. } | verdict::Verdict::Bounded { .. }
@@ -1493,8 +1490,7 @@ impl Service {
                 held.as_ref(),
                 &judged,
                 &routed,
-                verified,
-                other,
+                caller,
                 prepared,
                 base_ms,
                 time_ms,
@@ -1522,7 +1518,7 @@ impl Service {
                 // (Dispatch wire 7.1), where the verdict lets the answer carry one. Not to an
                 // app of another identity, which no answer shows the head. No answer to an
                 // erasure carries one, an error included (7.4.16).
-                let own = caller.is_some_and(|c| !matches!(c.caller, Caller::OtherApp { .. }));
+                let own = matches!(caller, PreLock::Signer | PreLock::OwnApp(_));
                 let head = if own && head && carries_head && request.route.call != Call::Erase {
                     self.head(&txn, &signer).await
                 } else {
@@ -1712,8 +1708,7 @@ impl Service {
         held: Option<&IdentityDoc>,
         judged: &marking::Judged,
         routed: &verdict::Answer,
-        verified: Option<&batch::VerifiedApp>,
-        other: Option<&AppCert>,
+        caller: &PreLock,
         prepared: Option<&Prepared>,
         base_ms: u64,
         time_ms: u64,
@@ -1721,38 +1716,47 @@ impl Service {
         let call = &request.route.call;
         let serving = names_this_service(held, &self.origin, &signer.public_key_bytes());
 
-        if *call == Call::GetIdentity {
-            return self
-                .public_identity(held, serving)
-                .map(AccountOutcome::ready)
-                .map_err(Refused::with_head);
-        }
-
         // Step 5 comes before the staged gate: an own app is authenticated in full first.
         let stop = |stop: batch::Stop| match stop {
             batch::Stop::Refused(error) => Refused::with_head(error),
             // Not authenticated: no head.
             batch::Stop::Unauthenticated(error) => Refused { error, head: false },
         };
-        let writer = match self.own_app_writer(txn, held, verified, time_ms).await {
-            Ok(writer) => writer,
-            Err(error) => return Err(stop(error)),
+        let own;
+        let app = match caller {
+            PreLock::PublicRead => {
+                return self
+                    .public_identity(held, serving)
+                    .map(AccountOutcome::ready)
+                    .map_err(Refused::with_head);
+            }
+            PreLock::Signer => None,
+            PreLock::OwnApp(verified) => {
+                own = self
+                    .own_app_writer(txn, held, verified, time_ms)
+                    .await
+                    .map_err(stop)?;
+                Some(CallingApp::Own(&own))
+            }
+            PreLock::OtherApp(cert) => {
+                // Expiry at the committed time precedes an endpoint refusal (Dispatch wire
+                // 3.8, 7.2). The refusal is signed at that time.
+                if cert.expired_at(time_ms) {
+                    return Err(Refused::with_head(ApiError::new(
+                        ErrorCode::CertExpired,
+                        "3.8: the certificate has expired",
+                    )));
+                }
+                if !rules::takes_other_apps(call) {
+                    return Err(Refused::with_head(rules::other_app_refusal(call)));
+                }
+                Some(CallingApp::Other(cert))
+            }
         };
-        // Check 3 of an app of another identity, at the identity's service time (Dispatch wire
-        // 7.2): its certificate hasn't expired. The refusal commits this time and is signed
-        // at it. Then, at a call it doesn't make, the refusal it would have got before the
-        // lock (3.8: expiry first).
-        if let Some(cert) = other {
-            if cert.expired_at(time_ms) {
-                return Err(Refused::with_head(ApiError::new(
-                    ErrorCode::CertExpired,
-                    "3.8: the certificate has expired",
-                )));
-            }
-            if !rules::takes_other_apps(call) {
-                return Err(Refused::with_head(rules::other_app_refusal(call)));
-            }
-        }
+        let writer = match app {
+            Some(CallingApp::Own(cert)) => Some(cert),
+            Some(CallingApp::Other(_)) | None => None,
+        };
         // A call only the signer makes, from an own app that verified: refused with the head
         // (Dispatch wire 7.4, 7.1).
         if writer.is_some()
@@ -1781,8 +1785,8 @@ impl Service {
                         signer,
                         request,
                         held,
-                        verified,
-                        writer.as_ref(),
+                        caller.own_app(),
+                        writer,
                         base_ms,
                         time_ms,
                     )
@@ -1792,17 +1796,17 @@ impl Service {
             }
             Call::GetAllow => {
                 return self
-                    .get_allow(txn, signer, writer.as_ref(), time_ms)
+                    .get_allow(txn, signer, writer, time_ms)
                     .await
                     .map_err(Refused::with_head);
             }
-            Call::GetRecord(key) => self.get_record(txn, signer, writer.as_ref(), key).await,
+            Call::GetRecord(key) => self.get_record(txn, signer, writer, key).await,
             Call::ListRecords => {
                 let query = request.route.query.as_ref().map_err(|_| {
                     Refused::with_head(ApiError::bad_request("7.1: the query doesn't decode"))
                 })?;
                 return self
-                    .list_records(txn, signer, writer.as_ref(), query)
+                    .list_records(txn, signer, writer, query)
                     .await
                     .map_err(Refused::with_head);
             }
@@ -1811,34 +1815,22 @@ impl Service {
                     Refused::with_head(ApiError::bad_request("7.1: the query doesn't decode"))
                 })?;
                 return self
-                    .list_claims(txn, signer, held, writer.as_ref(), query, base_ms, time_ms)
+                    .list_claims(txn, signer, held, writer, query, base_ms, time_ms)
                     .await
                     .map_err(Refused::with_head);
             }
             Call::GetClaim(claim_key) => {
                 return self
-                    .get_claim(
-                        txn,
-                        signer,
-                        held,
-                        writer.as_ref(),
-                        claim_key,
-                        base_ms,
-                        time_ms,
-                    )
+                    .get_claim(txn, signer, held, writer, claim_key, base_ms, time_ms)
                     .await
                     .map_err(Refused::with_head);
             }
             Call::Append => {
-                let appender = match (writer.as_ref(), other) {
-                    (Some(cert), _) => inbox::Appender::OwnApp(cert),
-                    (None, Some(cert)) => inbox::Appender::OtherApp(cert),
-                    (None, None) => {
-                        return Err(Refused::with_head(ApiError::new(
-                            ErrorCode::PermissionMissing,
-                            "7.4.3: apps append; the signer doesn't",
-                        )));
-                    }
+                let Some(appender) = app else {
+                    return Err(Refused::with_head(ApiError::new(
+                        ErrorCode::PermissionMissing,
+                        "7.4.3: apps append; the signer doesn't",
+                    )));
                 };
                 let query = request.route.query.as_ref().map_err(|_| {
                     Refused::with_head(ApiError::bad_request("7.1: the query doesn't decode"))
@@ -1859,7 +1851,7 @@ impl Service {
             }
             Call::PostConnect => {
                 // Apps of another identity ask to connect; the account's own don't.
-                let Some(cert) = other.filter(|_| writer.is_none()) else {
+                let Some(CallingApp::Other(cert)) = app else {
                     return Err(Refused::with_head(ApiError::new(
                         ErrorCode::PermissionMissing,
                         "7.4.7: apps of another identity ask to connect",
@@ -1867,21 +1859,14 @@ impl Service {
                 };
                 self.post_connect(txn, held, cert, time_ms).await
             }
-            Call::GetConnect => self.get_connect(txn, signer, held, writer.as_ref()).await,
-            Call::DeleteConnect(pubky) => {
-                self.delete_connect(txn, signer, writer.as_ref(), pubky)
-                    .await
-            }
+            Call::GetConnect => self.get_connect(txn, signer, held, writer).await,
+            Call::DeleteConnect(pubky) => self.delete_connect(txn, signer, writer, pubky).await,
             Call::Directory => {
-                let reader = match (writer.as_ref(), other) {
-                    (Some(_), _) => directory::Reader::OwnApp,
-                    (None, Some(cert)) => directory::Reader::OtherApp(cert),
-                    (None, None) => {
-                        return Err(Refused::with_head(ApiError::new(
-                            ErrorCode::PermissionMissing,
-                            "7.4.10: apps read the directory; the signer doesn't",
-                        )));
-                    }
+                let Some(reader) = app else {
+                    return Err(Refused::with_head(ApiError::new(
+                        ErrorCode::PermissionMissing,
+                        "7.4.10: apps read the directory; the signer doesn't",
+                    )));
                 };
                 let headers = request.signed_headers();
                 let invite_code = headers.text(header::INVITE_CODE);
@@ -1889,15 +1874,11 @@ impl Service {
                     .await
             }
             Call::PutPeers => {
-                let deliverer = match (writer.as_ref(), other) {
-                    (Some(_), _) => peers::Deliverer::OwnApp,
-                    (None, Some(cert)) => peers::Deliverer::OtherApp(cert),
-                    (None, None) => {
-                        return Err(Refused::with_head(ApiError::new(
-                            ErrorCode::PermissionMissing,
-                            "7.4.5: apps deliver peers' documents",
-                        )));
-                    }
+                let Some(deliverer) = app else {
+                    return Err(Refused::with_head(ApiError::new(
+                        ErrorCode::PermissionMissing,
+                        "7.4.5: apps deliver peers' documents",
+                    )));
                 };
                 let delivered = match prepared {
                     Some(Prepared::Delivery(delivered)) => Some(&**delivered),
@@ -1929,7 +1910,7 @@ impl Service {
                         txn.head(),
                         judged.time_floor_ms(),
                         signer.public_key_bytes(),
-                        writer.as_ref(),
+                        writer,
                         &request.route.query,
                         time_ms,
                     )
@@ -1937,7 +1918,7 @@ impl Service {
                 // The reader's feed read ends its lagging mark, unless it reads no entry
                 // (`limit=0`, Dispatch wire 7.4.4).
                 if read.reads_items()
-                    && let Some(reader) = writer.as_ref()
+                    && let Some(reader) = writer
                 {
                     txn.set_lagging(&[reader.app_id()], false)
                         .await
@@ -1947,7 +1928,7 @@ impl Service {
             }
             Call::Leave(app_id) => {
                 // Only the app itself leaves (Dispatch wire 7.4.12).
-                let Some(caller) = writer.as_ref() else {
+                let Some(caller) = writer else {
                     return Err(Refused::with_head(ApiError::new(
                         ErrorCode::PermissionMissing,
                         "7.4.12: only the app itself leaves",
@@ -1959,7 +1940,7 @@ impl Service {
             Call::RecoveryUpload => {
                 // An own app uploads (Dispatch wire 7.4.14); a staged service's uploads, in a
                 // cooperative move, aren't served yet.
-                let Some(caller) = writer.as_ref() else {
+                let Some(caller) = writer else {
                     return Err(Refused::with_head(ApiError::new(
                         ErrorCode::PermissionMissing,
                         "7.4.14: an own app uploads",
@@ -1980,7 +1961,7 @@ impl Service {
             Call::GetKeys(app_id) | Call::RequestKeys(app_id) => {
                 // Only the app itself; the signer stores the parts with `key_bundle.put`
                 // (Dispatch wire 7.4.11).
-                let Some(caller) = writer.as_ref() else {
+                let Some(caller) = writer else {
                     return Err(Refused::with_head(app_keys::only_that_app()));
                 };
                 let keys_call = if matches!(call, Call::GetKeys(_)) {
@@ -2011,10 +1992,10 @@ impl Service {
             Call::GetHandover => {
                 // The signer, or the own app it is for (Dispatch wire 7.4.17). An app of another
                 // identity was refused above; refused here too, so the read fails closed.
-                let reader = match (writer.as_ref(), other) {
-                    (Some(app), _) => handover::Reader::OwnApp(app),
-                    (None, None) => handover::Reader::Signer,
-                    (None, Some(_)) => {
+                let reader = match app {
+                    Some(CallingApp::Own(cert)) => handover::Reader::OwnApp(cert),
+                    None => handover::Reader::Signer,
+                    Some(CallingApp::Other(_)) => {
                         return Err(Refused::with_head(rules::other_app_refusal(call)));
                     }
                 };
@@ -2022,7 +2003,7 @@ impl Service {
             }
             Call::PutPush => {
                 // An app can change only its own push registration (Dispatch wire 8.1).
-                let Some(caller) = writer.as_ref() else {
+                let Some(caller) = writer else {
                     return Err(Refused::with_head(rules::other_app_refusal(call)));
                 };
                 let prepared = match prepared {
