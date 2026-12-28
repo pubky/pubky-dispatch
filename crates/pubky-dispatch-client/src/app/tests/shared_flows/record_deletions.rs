@@ -1355,9 +1355,16 @@ async fn test_records_refused_reread_follows_the_delete_in_the_view() {
     // the reduction. The phone keeps its own value and follows the delete.
     s.w.dispatch.lock().shared.hide_proofs = true;
     let mut tx = phone.tx().unwrap();
+    let op = SignedOp::peek(&item.item).unwrap();
     assert_eq!(
         phone
-            .feed_record_write(item, &envelope, page.server_time_ms, &mut tx)
+            .feed_record_write(
+                &op,
+                item.proof.as_ref(),
+                &envelope,
+                page.server_time_ms,
+                &mut tx
+            )
             .await
             .unwrap(),
         crate::app::records::WriteRead::Refused

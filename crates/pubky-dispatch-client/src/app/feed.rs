@@ -4845,7 +4845,13 @@ impl App {
                     | OpKind::DenyPut { .. }
                     | OpKind::DenyDelete { .. } => {
                         let waits = self
-                            .feed_shared_item(item, envelope, page_time_ms, &mut read.tx)
+                            .feed_shared_item(
+                                &op,
+                                item.proof.as_ref(),
+                                envelope,
+                                page_time_ms,
+                                &mut read.tx,
+                            )
                             .await?;
                         if waits
                             && let OpKind::RecordPut(put) = &body.kind

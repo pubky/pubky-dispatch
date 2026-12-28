@@ -74,7 +74,7 @@ use super::put_back::Publication;
 use super::state::{ChainRecord, Tx, key};
 use super::{App, AppError, FeedPosition, FiledCopy, IdentityRefresh, ProtocolSet};
 use crate::client::Batch;
-use crate::client::answers::{ChainItem, SharedRecordView};
+use crate::client::answers::SharedRecordView;
 use crate::client::read::Obj;
 use crate::error::ClientError;
 
@@ -4000,21 +4000,21 @@ impl App {
     /// read holds it.
     pub(crate) async fn feed_record_write(
         &mut self,
-        item: &ChainItem,
+        op: &SignedOp,
+        proof: Option<&SignedDoc>,
         envelope: &ChainEnvelope,
         page_time_ms: u64,
         tx: &mut Tx,
     ) -> Result<WriteRead, AppError> {
-        let Ok(op) = SignedOp::peek(&item.item) else {
-            return Ok(WriteRead::Refused);
-        };
         let OpKind::RecordPut(put) = &op.body().kind else {
             return Ok(WriteRead::Refused);
         };
+        // The feed stub binds the operation for routing. Acceptance still checks
+        // the writer's signature, including on a reread (Dispatch wire 6.2).
         let evidence = Evidence {
-            op: &item.item,
+            op: op.signed(),
             cert: None,
-            proof: item.proof.as_ref(),
+            proof,
             stub: Some(envelope),
             view_version: None,
             view_revision: None,
@@ -4038,7 +4038,7 @@ impl App {
             Divergence::CheckUploads => {
                 if let Some(collection) = self.collection_for_write(put, tx).await? {
                     let uploads = self.record_uploads(&key, &collection).await?;
-                    if self.covers_uploads(position(envelope.generation, item.seq), uploads) {
+                    if self.covers_uploads(position(envelope.generation, envelope.seq), uploads) {
                         self.note_divergent(&key, false, tx).await?;
                     }
                 }
@@ -6322,21 +6322,19 @@ impl App {
     /// everything before it ([`WriteRead::Waits`]), which the read holds.
     pub(crate) async fn feed_shared_item(
         &mut self,
-        item: &ChainItem,
+        op: &SignedOp,
+        proof: Option<&SignedDoc>,
         envelope: &ChainEnvelope,
         page_time_ms: u64,
         tx: &mut Tx,
     ) -> Result<bool, AppError> {
-        let Ok(op) = SignedOp::peek(&item.item) else {
-            return Ok(false);
-        };
         match &op.body().kind {
             OpKind::RecordPut(_) => Ok(self
-                .feed_record_write(item, envelope, page_time_ms, tx)
+                .feed_record_write(op, proof, envelope, page_time_ms, tx)
                 .await?
                 == WriteRead::Waits),
             OpKind::Claim(_) => self
-                .feed_claim_entry(item, envelope, tx)
+                .feed_claim_entry(op, proof, envelope, tx)
                 .await
                 .map(|()| false),
             OpKind::AppPut { record } => {

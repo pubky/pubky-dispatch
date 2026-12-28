@@ -45,7 +45,7 @@ use super::records::KeptOp;
 use super::state::{Tx, key};
 use super::writer_certs::WriterCertCache;
 use super::{App, AppError};
-use crate::client::answers::{ChainItem, ClaimAnswer, ClaimEntryItem, ClaimPage};
+use crate::client::answers::{ClaimAnswer, ClaimEntryItem, ClaimPage};
 use crate::error::ClientError;
 
 const CLAIM_PREFIX: &str = "claim/";
@@ -2088,20 +2088,18 @@ impl App {
     /// proof, then kept.
     pub(crate) async fn feed_claim_entry(
         &mut self,
-        item: &ChainItem,
+        op: &SignedOp,
+        proof: Option<&SignedDoc>,
         envelope: &ChainEnvelope,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        let Ok(op) = SignedOp::peek(&item.item) else {
-            return Ok(());
-        };
         let OpKind::Claim(fields) = &op.body().kind else {
             return Ok(());
         };
         let Ok(entry) = fields.check() else {
             return Ok(());
         };
-        let Some(signed) = &item.proof else {
+        let Some(signed) = proof else {
             return Ok(());
         };
         // Checked with the service key of the item's own generation: after a move or a key
@@ -2113,7 +2111,7 @@ impl App {
         let Ok(proof) = TransitionProof::verify(signed, &service_key, &identity) else {
             return Ok(());
         };
-        if proof.check_binds(&op).is_err()
+        if proof.check_binds(op).is_err()
             || proof.envelope().seq != envelope.seq
             || proof.body().chain.chain_hash
                 != pubky_dispatch_core::chain::Stub::of(envelope).chain_hash
@@ -2124,7 +2122,7 @@ impl App {
                 })
                 .await);
         }
-        self.keep_entry(&entry, &item.item, &proof, None, tx).await
+        self.keep_entry(&entry, op.signed(), &proof, None, tx).await
     }
 
     async fn keep_entry(
