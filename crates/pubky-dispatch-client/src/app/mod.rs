@@ -202,9 +202,9 @@ use self::chain::ChainView;
 use self::restore::restore_build_error;
 use self::restore::{LayerCheck, Restorable, on_empty_store};
 use self::state::{
-    BundleState, CachedDoc, Cursor, Device, HeldEntry, HeldKey, JoinStep, KnownKid, LeaveState,
-    Meta, ParkedEntry, PendingEffect, PendingRecord, Processed, Reader, Registration,
-    RestorePending, RestoreState, RetryEntry, Rotation, ServiceTime, Tx, UnreadEntry, key,
+    BundleState, Cursor, Device, HeldEntry, HeldKey, JoinStep, KnownKid, LeaveState, Meta,
+    ParkedEntry, PendingEffect, PendingRecord, Processed, Reader, Registration, RestorePending,
+    RestoreState, RetryEntry, Rotation, ServiceTime, Tx, UnreadEntry, key,
 };
 use crate::client::{Batch, Credentials, DispatchClient, Submitted};
 use crate::clock::{AppClock, Clock, ClockSample};
@@ -2223,105 +2223,6 @@ impl App {
             }
         })
         .await
-    }
-
-    /// Every record of the state, after a full delete of the namespace in the same commit.
-    async fn write_all(&mut self, tx: &mut Tx) -> Result<(), AppError> {
-        let s = &mut self.state;
-        tx.put(key::META, &s.meta)?;
-        s.health.write(tx)?;
-        if let Some(read) = &s.display_read {
-            tx.put(display::PENDING, read)?;
-        }
-        tx.put(key::KEYS, &s.keys)?;
-        tx.put(key::CERT, s.cert.signed())?;
-        tx.put(key::RECORD, &s.record)?;
-        if let Some(accepted) = &s.accepted {
-            tx.put(key::ACCEPTED_RECORD, accepted)?;
-        }
-        tx.put(key::NAMING, &s.naming)?;
-        tx.put(key::NAMING_PART, &s.naming_part)?;
-        for scope_key in &s.scope_keys.keys {
-            tx.put(
-                &key::scope(scope_key.data_epoch, &scope_key.scope),
-                scope_key,
-            )?;
-        }
-        tx.put(key::BUNDLE, &s.bundle)?;
-        let doc = s.own_doc.clone();
-        tx.put(
-            &key::ident_doc(&s.meta.identity),
-            &CachedDoc {
-                doc: doc.signed().clone(),
-                reads: Default::default(),
-            },
-        )?;
-        tx.put(
-            &key::ident_floor(&s.meta.identity),
-            &state::Floor {
-                version: doc.version(),
-                generation: doc.generation(),
-            },
-        )?;
-        tx.put(
-            &key::ident_body(&s.meta.identity, doc.version()),
-            &pubky_dispatch_core::enc::b64(&doc.body_hash()),
-        )?;
-        for (n, held) in &s.receive_keys {
-            tx.put(&key::receive_key(*n), held)?;
-        }
-        for (kid, n) in &s.known_kids {
-            tx.put(&key::kid(kid), &KnownKid { n: *n })?;
-        }
-        tx.put(key::ROTATION, &s.rotation)?;
-        tx.put(key::DEVICE, &s.device)?;
-        tx.put(key::CURSOR, &s.cursor)?;
-        for (app, at) in &s.departed {
-            tx.put(&key::departed(app), at)?;
-        }
-        for seq in &s.asked {
-            tx.put(&key::asked(*seq), &true)?;
-        }
-        for seq in &s.seen {
-            tx.put(&key::seen(*seq), &())?;
-        }
-        for (id, parked) in &s.parked {
-            tx.put(&key::parked(*id), parked)?;
-        }
-        for observed in s.deletions.values() {
-            tx.put(&observed.store_key(), observed)?;
-        }
-        for receipt in s.deletion_receipts.values() {
-            tx.put(&receipt.store_key(), receipt)?;
-        }
-        for hold in s.put_backs.values() {
-            tx.put(&hold.store_key(), hold)?;
-        }
-        for (seq, held) in &s.held {
-            tx.put(&key::held(*seq), held)?;
-        }
-        for (seq, retry) in &s.retries {
-            tx.put(&key::retry(*seq), retry)?;
-        }
-        for (id, retry) in &s.stored_retries {
-            tx.put(&key::stored_retry(*id), retry)?;
-        }
-        tx.put(key::PARKED_NEXT, &s.parked_round)?;
-        tx.put(key::STORED_NEXT, &s.next_stored_id)?;
-        tx.put(key::JOIN, &s.join)?;
-        if let Some(check) = &s.restore_cursor {
-            tx.put(key::RESTORE_CURSOR, check)?;
-        }
-        if s.restore_page_owed {
-            tx.put(key::RESTORE_PAGE, &true)?;
-        }
-        if let Some(restore) = &s.restore {
-            tx.put(key::RESTORE, restore)?;
-        }
-        if let Some(chain) = s.chain.as_mut() {
-            chain.write_all(tx)?;
-        }
-        Ok(())
     }
 
     // ---------------------------------------------------------------------------------

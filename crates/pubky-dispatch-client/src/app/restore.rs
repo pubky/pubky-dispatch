@@ -2504,8 +2504,107 @@ async fn write_state(
         .await?;
     app.end_skipped_publications(skipped_holds, previous, tx)
         .await?;
-    app.write_all(tx).await?;
-    Ok(())
+    app.state.stage_restore(tx)
+}
+
+impl AppState {
+    /// Stage the restored state after clearing the namespace in the same commit (Dispatch spec 12.4).
+    fn stage_restore(&mut self, tx: &mut Tx) -> Result<(), AppError> {
+        tx.put(key::META, &self.meta)?;
+        self.health.write(tx)?;
+        if let Some(read) = &self.display_read {
+            tx.put(display::PENDING, read)?;
+        }
+        tx.put(key::KEYS, &self.keys)?;
+        tx.put(key::CERT, self.cert.signed())?;
+        tx.put(key::RECORD, &self.record)?;
+        if let Some(accepted) = &self.accepted {
+            tx.put(key::ACCEPTED_RECORD, accepted)?;
+        }
+        tx.put(key::NAMING, &self.naming)?;
+        tx.put(key::NAMING_PART, &self.naming_part)?;
+        for scope_key in &self.scope_keys.keys {
+            tx.put(
+                &key::scope(scope_key.data_epoch, &scope_key.scope),
+                scope_key,
+            )?;
+        }
+        tx.put(key::BUNDLE, &self.bundle)?;
+        let doc = self.own_doc.clone();
+        tx.put(
+            &key::ident_doc(&self.meta.identity),
+            &state::CachedDoc {
+                doc: doc.signed().clone(),
+                reads: Default::default(),
+            },
+        )?;
+        tx.put(
+            &key::ident_floor(&self.meta.identity),
+            &state::Floor {
+                version: doc.version(),
+                generation: doc.generation(),
+            },
+        )?;
+        tx.put(
+            &key::ident_body(&self.meta.identity, doc.version()),
+            &pubky_dispatch_core::enc::b64(&doc.body_hash()),
+        )?;
+        for (n, held) in &self.receive_keys {
+            tx.put(&key::receive_key(*n), held)?;
+        }
+        for (kid, n) in &self.known_kids {
+            tx.put(&key::kid(kid), &state::KnownKid { n: *n })?;
+        }
+        tx.put(key::ROTATION, &self.rotation)?;
+        tx.put(key::DEVICE, &self.device)?;
+        tx.put(key::CURSOR, &self.cursor)?;
+        for (app, at) in &self.departed {
+            tx.put(&key::departed(app), at)?;
+        }
+        for seq in &self.asked {
+            tx.put(&key::asked(*seq), &true)?;
+        }
+        for seq in &self.seen {
+            tx.put(&key::seen(*seq), &())?;
+        }
+        for (id, parked) in &self.parked {
+            tx.put(&key::parked(*id), parked)?;
+        }
+        for observed in self.deletions.values() {
+            tx.put(&observed.store_key(), observed)?;
+        }
+        for receipt in self.deletion_receipts.values() {
+            tx.put(&receipt.store_key(), receipt)?;
+        }
+        for hold in self.put_backs.values() {
+            tx.put(&hold.store_key(), hold)?;
+        }
+        for (seq, held) in &self.held {
+            tx.put(&key::held(*seq), held)?;
+        }
+        for (seq, retry) in &self.retries {
+            tx.put(&key::retry(*seq), retry)?;
+        }
+        for (id, retry) in &self.stored_retries {
+            tx.put(&key::stored_retry(*id), retry)?;
+        }
+        tx.put(key::PARKED_NEXT, &self.parked_round)?;
+        tx.put(key::STORED_NEXT, &self.next_stored_id)?;
+        tx.put(key::JOIN, &self.join)?;
+        if let Some(check) = &self.restore_cursor {
+            tx.put(key::RESTORE_CURSOR, check)?;
+        }
+        if self.restore_page_owed {
+            tx.put(key::RESTORE_PAGE, &true)?;
+        }
+        if let Some(restore) = &self.restore {
+            tx.put(key::RESTORE, restore)?;
+        }
+        if let Some(chain) = self.chain.as_mut() {
+            chain.write_all(tx)?;
+        }
+        Ok(())
+    }
 }
 
 /// Write the kept peers, and the notices owed that the store doesn't hold (Dispatch spec 7,
