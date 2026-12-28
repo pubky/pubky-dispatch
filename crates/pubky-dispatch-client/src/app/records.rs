@@ -6272,8 +6272,8 @@ impl App {
                 // The verified feed can establish delivery lost before a backup.
                 // A matching Homeserver copy alone does not establish acceptance.
                 if held && self.record_is_newer_than_accepted()? {
-                    self.note_accepted(record, tx)?;
-                    self.took_accepted(record.clone());
+                    let accepted = self.note_accepted(record.clone(), tx)?;
+                    accepted.apply(&mut self.state);
                     self.published_check = None;
                 }
                 // The read after a load took it out of order: its member changes are told

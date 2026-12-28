@@ -2,7 +2,6 @@
 
 use pubky_dispatch_core::chain::{ItemType, SignedHead};
 use pubky_dispatch_core::ops::{OpKind, Position, SignedOp};
-use pubky_dispatch_core::records::AppRecord;
 use serde::{Deserialize, Serialize};
 
 use super::{FeedPosition, ListProgress, position, serde_b64};
@@ -96,13 +95,13 @@ impl App {
             return Ok(Some(record.cert().hash()));
         }
         let went_on = self.state.unread_entry.is_some_and(|entry| entry.went_on);
-        match &self.state.accepted {
-            Some(accepted) if went_on && shown.record.is_unreadable() => {
-                let accepted = AppRecord::verify(accepted, &self.state.meta.identity)?;
-                Ok(Some(accepted.cert().hash()))
-            }
-            _ => Ok(None),
+        if went_on && shown.record.is_unreadable() {
+            return Ok(self
+                .state
+                .verified_accepted_record()?
+                .map(|record| record.cert().hash()));
         }
+        Ok(None)
     }
 
     /// An empty enumeration has no record page to qualify its ending. Its

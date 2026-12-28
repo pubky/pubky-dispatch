@@ -2207,14 +2207,13 @@ async fn restored_state(
         join: JoinStep::Done,
         pending_effect: None,
         pending_record: None,
-        pending_publish: None,
         // The newest record the Dispatch accepted, as the backup carries it apart from
         // the record held, which may be one whose `app.put` was refused or never
         // answered: repair of the accepted one waits for newer local intent to
         // settle, and never overwrites a later Homeserver copy (Dispatch spec 4.2).
         // The record held goes to the Dispatch again
         // only with the next change the protocol makes (`own_record.rs`).
-        accepted: backup.accepted.clone(),
+        publication: own_record::RecordPublication::restored(backup.accepted.clone()),
         alarm: None,
         pause: None,
         restore: Some(RestoreState {
@@ -2518,9 +2517,7 @@ impl AppState {
         tx.put(key::KEYS, &self.keys)?;
         tx.put(key::CERT, self.cert.signed())?;
         tx.put(key::RECORD, &self.record)?;
-        if let Some(accepted) = &self.accepted {
-            tx.put(key::ACCEPTED_RECORD, accepted)?;
-        }
+        self.publication.stage_restore(tx)?;
         tx.put(key::NAMING, &self.naming)?;
         tx.put(key::NAMING_PART, &self.naming_part)?;
         for scope_key in &self.scope_keys.keys {

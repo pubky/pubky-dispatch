@@ -608,7 +608,7 @@ async fn test_record_members_pending_withdrawal_defers_accepted_repair_until_sig
             .await
             .unwrap();
         assert_eq!(matches!(publication, Publication::Owed { .. }), owed);
-        let pending_publish = app.state.pending_publish.clone();
+        let pending_publish = app.reader().get_raw(b"pending/publish").await.unwrap();
         p.w.clock.advance_ms(2 * DAY_MS);
         usage(app.set_protocol_member("tasks", None, None).await, "chat");
         let id = app.app_id();
@@ -618,7 +618,11 @@ async fn test_record_members_pending_withdrawal_defers_accepted_repair_until_sig
             app.publish_record().await.unwrap(),
             Publication::AwaitingRecord
         );
-        assert_eq!(app.state.pending_publish, pending_publish);
+        assert_eq!(app.state.publication.owed(), owed);
+        assert_eq!(
+            app.reader().get_raw(b"pending/publish").await.unwrap(),
+            pending_publish
+        );
         assert_eq!(p.w.homeserver.writes(&p.w.alice.public(), &path), writes);
         assert_eq!(
             app.renew_record("chat", None).await.unwrap(),

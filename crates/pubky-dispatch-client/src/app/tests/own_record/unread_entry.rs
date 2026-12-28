@@ -813,12 +813,12 @@ async fn test_loss_does_not_take_the_published_copy_for_an_accepted_record() {
         w.clock.advance_ms(1_000);
         assert!(app.receive(None).await.is_err());
         assert_eq!(app.cursor().generation, 2);
-        assert_eq!(app.state.accepted, None);
-        assert_eq!(app.state.pending_publish, None);
+        assert_eq!(app.state.publication.accepted(), None);
+        assert!(!app.state.publication.owed());
     }
     w.clock.advance_ms(1_000);
     app.receive(None).await.unwrap();
-    assert_eq!(app.state.accepted.as_ref(), Some(app.record()));
+    assert_eq!(app.state.publication.accepted(), Some(app.record()));
 }
 
 #[tokio::test]
@@ -838,7 +838,7 @@ async fn test_loss_sends_the_record_and_the_key_it_goes_on_with_once() {
     assert_eq!(puts_at(&next), puts + 1);
     assert_eq!(registrations_at(&next), 1);
     assert_eq!(app.state.pending_record, None);
-    assert_eq!(app.state.accepted.as_ref(), Some(app.record()));
+    assert_eq!(app.state.publication.accepted(), Some(app.record()));
 }
 
 #[tokio::test]

@@ -665,10 +665,7 @@ impl App {
         // What the old service accepted counts for nothing at the new one: the record the
         // new service accepts at the re-registration is the one published from then on
         // (Dispatch spec 4.2).
-        self.state.accepted = None;
-        self.state.pending_publish = None;
-        tx.delete(key::ACCEPTED_RECORD)?;
-        tx.delete(key::PENDING_PUBLISH)?;
+        self.state.publication.forget(&mut tx)?;
         // Reconcile mode until the protocol's reconciliation ends it (Dispatch spec 12.6 step 5).
         let restore = self.state.restore.get_or_insert(RestoreState {
             n_floor: n,
@@ -1037,9 +1034,9 @@ impl App {
         let mut tx = self.tx()?;
         loss.declared_at_ms = Some(self.recovery_time(loss, &mut tx).await?);
         let guard = self.guard_step();
-        if let Some(record) = &accepted {
-            self.note_accepted(record, &mut tx)?;
-        }
+        let accepted = accepted
+            .map(|record| self.note_accepted(record, &mut tx))
+            .transpose()?;
         if registered {
             let at = proofs
                 .get(1)
@@ -1051,8 +1048,8 @@ impl App {
         guard.done();
         loss.batch.clear();
         self.commit(tx).await?;
-        if let Some(record) = accepted {
-            self.took_accepted(record);
+        if let Some(accepted) = accepted {
+            accepted.apply(&mut self.state);
         }
         Ok(())
     }

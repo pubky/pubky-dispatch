@@ -434,7 +434,7 @@ async fn test_own_record_restored_choice_waits_for_public_copy_clock_tolerance()
         .unwrap();
     let later = record_of(&other);
     clock.set_ms(later.updated_at() - CLOCK_TOLERANCE_MS - 1);
-    let accepted = restored.state.accepted.clone();
+    let accepted = restored.state.publication.accepted().cloned();
     let policies = restored.record_expiries().await.unwrap();
     let writes = w.record_writes(id);
     assert!(later.is_ahead(clock.now_ms()));
@@ -451,10 +451,10 @@ async fn test_own_record_restored_choice_waits_for_public_copy_clock_tolerance()
             Publication::AwaitingRecord
         );
         assert_eq!(restored.record(), &withdrawal);
-        assert_eq!(restored.state.accepted, accepted);
+        assert_eq!(restored.state.publication.accepted(), accepted.as_ref());
         assert_eq!(restored.record_expiries().await.unwrap(), policies);
         assert!(restored.state.pending_record.is_none());
-        assert!(restored.state.pending_publish.is_none());
+        assert!(!restored.state.publication.owed());
         assert_eq!(w.record_writes(id), writes);
         assert_eq!(w.published(id), Some(bytes_of(later.signed())));
     }
@@ -467,7 +467,7 @@ async fn test_own_record_restored_choice_waits_for_public_copy_clock_tolerance()
         Publication::Superseded
     );
     assert_eq!(restored.record(), later.signed());
-    assert_eq!(restored.state.accepted.as_ref(), Some(later.signed()));
+    assert_eq!(restored.state.publication.accepted(), Some(later.signed()));
     assert_eq!(w.record_writes(id), writes);
     w.homeserver.remove(w.alice.public(), &app_record_path(&id));
     assert_eq!(

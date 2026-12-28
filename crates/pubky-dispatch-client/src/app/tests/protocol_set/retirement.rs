@@ -299,6 +299,35 @@ async fn test_retire_protocol_waits_for_its_owner_and_preserves_shared_duty() {
 }
 
 #[tokio::test]
+async fn test_retire_protocol_waits_for_publication_after_delivery() {
+    use crate::app::Publication;
+
+    let p = Pair::new();
+    let id = Box::pin(compatible_pair(&p)).await.app_id();
+    let config = AppConfig {
+        publishes_record: true,
+        ..World::config()
+    };
+    let mut app = App::load(p.env(), p.set(), config.clone(), id)
+        .await
+        .unwrap();
+    p.w.homeserver.fail_writes(1, false);
+    let result = app
+        .set_protocol_member("tasks", a_member(), None)
+        .await
+        .unwrap();
+    assert!(matches!(result, Publication::Owed { .. }));
+    assert!(app.state.pending_record.is_none());
+    assert!(matches!(app.retire_protocol("chat").await,
+        Err(AppError::Refused(Refusal::NotNow(why))) if why.contains("finish publishing")));
+
+    let mut app = App::load(p.env(), p.set(), config, id).await.unwrap();
+    assert_eq!(app.publish_record().await.unwrap(), Publication::Published);
+    p.w.clock.advance_ms(1);
+    app.retire_protocol("chat").await.unwrap();
+}
+
+#[tokio::test]
 async fn test_retire_protocol_waits_for_its_held_record_edit() {
     // A protocol isn't retired over an edit held aside for it: its host submits or clears
     // it first, so nothing held ever names a protocol the app no longer runs.

@@ -276,10 +276,7 @@ impl App {
         let updated_at = self.next_record_time(previous).await?;
         let max_age = self.state.own_doc.record_max_age_ms();
         let held = NextBody::held(&self.state)?;
-        let accepted = match &self.state.accepted {
-            Some(accepted) => Some(AppRecord::verify(accepted, &self.state.meta.identity)?),
-            None => None,
-        };
+        let accepted = self.state.verified_accepted_record()?;
         let asks_before = asks.clone();
         let mut asks = asks;
         let (mut held, changed, held_edits) = match over {
@@ -467,12 +464,12 @@ impl App {
         accepted: bool,
     ) -> Result<(), AppError> {
         tx.put(key::RECORD, &later)?;
-        if accepted {
-            tx.put(key::ACCEPTED_RECORD, &later)?;
-        }
+        let publication = accepted
+            .then(|| self.state.publication.adopt(later.clone(), &mut tx))
+            .transpose()?;
         self.commit(tx).await?;
-        if accepted {
-            self.state.accepted = Some(later.clone());
+        if let Some(publication) = publication {
+            self.state.publication = publication;
         }
         self.state.record = later;
         self.published_check = None;
@@ -481,12 +478,12 @@ impl App {
 
     /// The record held was read back: when `accepted`, from the Dispatch, which so accepted it.
     async fn held_is_accepted(&mut self, accepted: bool) -> Result<(), AppError> {
-        if accepted && self.state.accepted.as_ref() != Some(&self.state.record) {
+        if accepted && self.state.publication.accepted() != Some(&self.state.record) {
             let record = self.state.record.clone();
             let mut tx = self.tx()?;
-            self.note_accepted(&record, &mut tx)?;
+            let accepted = self.note_accepted(record, &mut tx)?;
             self.commit(tx).await?;
-            self.took_accepted(record);
+            accepted.apply(&mut self.state);
         }
         Ok(())
     }
@@ -518,10 +515,7 @@ impl App {
         if published.signed() == &self.state.record {
             return self.held_is_accepted(noted).await;
         }
-        let accepted = match &self.state.accepted {
-            Some(accepted) => Some(AppRecord::verify(accepted, &identity)?),
-            None => None,
-        };
+        let accepted = self.state.verified_accepted_record()?;
         if accepted
             .as_ref()
             .is_some_and(|accepted| accepted.signed() == published.signed())
@@ -604,9 +598,9 @@ impl App {
         }
         self.took_elsewhere(tx, later).await?;
         tx.put(key::RECORD, later)?;
-        tx.put(key::ACCEPTED_RECORD, later)?;
+        let publication = self.state.publication.adopt(later.clone(), tx)?;
         self.state.record = later.clone();
-        self.state.accepted = Some(later.clone());
+        self.state.publication = publication;
         self.published_check = None;
         Ok(false)
     }
@@ -734,9 +728,9 @@ impl App {
         if !keep_renewal {
             tx.delete(key::CERT_RENEWAL)?;
         }
-        if let Some(accepted) = &accepted {
-            tx.put(key::ACCEPTED_RECORD, accepted)?;
-        }
+        let publication = accepted
+            .map(|record| self.state.publication.adopt(record, &mut tx))
+            .transpose()?;
         // A full bundle asked for under the earlier certificate: the parts made for this one
         // are fetched first (`keys.rs`).
         let mut bundle = self.state.bundle.clone();
@@ -780,8 +774,8 @@ impl App {
         if !keep_renewal {
             self.state.renewal = None;
         }
-        if let Some(accepted) = accepted {
-            self.state.accepted = Some(accepted);
+        if let Some(publication) = publication {
+            self.state.publication = publication;
             self.published_check = None;
         }
         self.events.push(AppEvent::CertificateTaken { issued_at });
@@ -944,10 +938,7 @@ impl App {
             let mut changed = Vec::new();
             let mut displaced = BTreeMap::new();
             if held.cert().hash() == self.state.cert.hash() {
-                let accepted = match &self.state.accepted {
-                    Some(accepted) => Some(AppRecord::verify(accepted, &self.state.meta.identity)?),
-                    None => None,
-                };
+                let accepted = self.state.verified_accepted_record()?;
                 let accepted = accepted.as_ref().map(AppRecord::body);
                 let built = body.over(accepted, &held, &self.protocols);
                 body = built.body;
@@ -985,9 +976,9 @@ impl App {
         let delivered = delivered_record(&batch)?;
         let mut tx = self.tx()?;
         tx.put(key::CURSOR, &self.state.cursor)?;
-        self.note_accepted(&delivered, &mut tx)?;
+        let accepted = self.note_accepted(delivered, &mut tx)?;
         self.commit(tx).await?;
-        self.took_accepted(delivered);
+        accepted.apply(&mut self.state);
         Ok(true)
     }
 
@@ -1052,16 +1043,19 @@ impl App {
         let signed = later.signed().clone();
         let mut tx = self.tx()?;
         tx.delete(key::PENDING_RECORD)?;
-        if taken {
+        let publication = if taken {
             self.took_elsewhere(&mut tx, &signed).await?;
-            tx.put(key::ACCEPTED_RECORD, &signed)?;
+            let publication = self.state.publication.adopt(signed.clone(), &mut tx)?;
             tx.put(key::RECORD, &signed)?;
-        }
+            Some(publication)
+        } else {
+            None
+        };
         self.commit(tx).await?;
         self.state.pending_record = None;
-        if taken {
-            self.state.record = signed.clone();
-            self.state.accepted = Some(signed);
+        if let Some(publication) = publication {
+            self.state.record = signed;
+            self.state.publication = publication;
             self.published_check = None;
         }
         Ok(())

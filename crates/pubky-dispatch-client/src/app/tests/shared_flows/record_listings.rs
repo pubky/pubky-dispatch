@@ -766,7 +766,7 @@ async fn test_records_listing_waiting_for_a_key_revoked_app_writes_nothing_back(
     app.set_protocol_member("sample", Some(member), None)
         .await
         .unwrap();
-    assert!(app.state.pending_publish.is_some());
+    assert!(app.state.publication.owed());
     s.w.dispatch.revoke(me).unwrap();
     s.w.homeserver.remove(s.w.alice.public(), &path);
     let outcome = app.receive(None).await;
@@ -833,7 +833,7 @@ async fn test_records_listing_that_goes_on_still_publishes_what_is_owed_once_a_r
     app.set_protocol_member("sample", Some(member), None)
         .await
         .unwrap();
-    assert!(app.state.pending_publish.is_some());
+    assert!(app.state.publication.owed());
     app.take_events();
     let accepted = app.record().clone();
     // The Homeserver down: the read tries once, and reports it once.

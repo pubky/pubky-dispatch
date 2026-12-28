@@ -1933,13 +1933,13 @@ impl App {
                 // the one a publication writes from now on (Dispatch spec 4.2).
                 let record = super::renewal::delivered_record(&batch)?;
                 let mut tx = self.tx()?;
-                self.note_accepted(&record, &mut tx)?;
+                let accepted = self.note_accepted(record, &mut tx)?;
                 // The app's first registration at any service: its feed starts here.
                 if self.state.chain.is_none() {
                     self.start_feed(submitted.proofs.first(), submitted.head, &mut tx)?;
                 }
                 self.commit(tx).await?;
-                self.took_accepted(record);
+                accepted.apply(&mut self.state);
                 submitted.proofs
             }
             // A registration the service refuses as it stands, an older own key current
