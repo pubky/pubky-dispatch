@@ -3,7 +3,8 @@
 use std::cmp::Reverse;
 
 use super::{
-    AppCert, IdentityDoc, RecordPut, Standing, WriterCerts, counts_at, holds_write_role, in_force,
+    AppCert, DeleteState, IdentityDoc, RecordPut, Standing, WriterCerts, counts_at,
+    holds_write_role, in_force,
 };
 
 impl WriterCerts {
@@ -127,12 +128,30 @@ pub(super) enum HistoryDelete {
     Take,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StandingDecision {
     Accept,
     Doubtful,
     Unnamed,
     Invalid(&'static str),
+}
+
+impl StandingDecision {
+    // Test expiry before scopes, and neither can override a refusal on standing.
+    // Own writes with a uniform policy already passed the local check (Dispatch wire 6.2).
+    pub(super) fn check_role(self, uniform_own: bool, expired: bool, has_role: bool) -> Self {
+        match self {
+            Self::Invalid(_) | Self::Unnamed => self,
+            _ if uniform_own => self,
+            _ if expired => {
+                Self::Invalid("Dispatch wire 6.2 step 4: the certificate had expired at the write")
+            }
+            _ if !has_role => Self::Invalid(
+                "Dispatch wire 6.2 step 5: the writer lacks a scope the write needs, at the write",
+            ),
+            _ => self,
+        }
+    }
 }
 
 /// Step 4 of Dispatch wire 6.2. A local standing check never overrides removal.
@@ -190,10 +209,36 @@ pub(super) fn judge_standing(
     }
 }
 
+// Every reader can seal an empty value. Keep it only with a certificate granting the
+// delete, never as taken if the writer failed standing (Dispatch wire 6.2 steps 4 and 5).
+pub(super) fn unnamed_delete(
+    read: Option<DeleteState>,
+    has_history: bool,
+    grants_delete: bool,
+) -> Option<DeleteState> {
+    read.filter(|_| has_history && grants_delete)
+        .map(|state| state.min(DeleteState::NotTaken))
+}
+
 #[cfg(test)]
 mod tests {
+    use super::DeleteState::{NotTaken, Taken, Unopened};
     use super::StandingDecision::{Accept, Doubtful, Invalid, Unnamed};
+    use super::unnamed_delete;
     use super::{HistoryDelete, Standing, judge_standing};
+
+    #[test]
+    fn test_unnamed_delete_never_erases_a_held_copy() {
+        for (read, kept) in [
+            (None, None),
+            (Some(Unopened), Some(Unopened)),
+            (Some(Taken), Some(NotTaken)),
+        ] {
+            assert!(unnamed_delete(read, true, true) == kept);
+            assert!(unnamed_delete(read, true, false).is_none());
+            assert!(unnamed_delete(read, false, true).is_none());
+        }
+    }
 
     const KEEP: HistoryDelete = HistoryDelete::KeepCopy {
         newer_than_listed: false,
@@ -215,6 +260,25 @@ mod tests {
             assert!(matches!(judge(Some(11), HistoryDelete::None), Invalid(_)));
             assert_eq!(judge(Some(11), KEEP), Unnamed);
             assert_eq!(judge(Some(11), HistoryDelete::Take), Doubtful);
+        }
+    }
+
+    #[test]
+    fn test_write_standing_precedes_expiry_and_scope_checks() {
+        for own in [false, true] {
+            assert_eq!(Unnamed.check_role(own, true, false), Unnamed);
+            let refusal = Invalid("standing");
+            assert_eq!(refusal.check_role(own, true, false), refusal);
+        }
+        for decision in [Accept, Doubtful] {
+            assert_eq!(decision.check_role(true, true, false), decision);
+            assert_eq!(decision.check_role(false, false, true), decision);
+            let expired = decision.check_role(false, true, true);
+            let missing = decision.check_role(false, false, false);
+            assert!(matches!(expired, Invalid(_)));
+            assert!(matches!(missing, Invalid(_)));
+            assert_ne!(expired, missing);
+            assert_eq!(decision.check_role(false, true, false), expired);
         }
     }
 

@@ -829,15 +829,13 @@ impl App {
     /// one it presents (`403 not_current`, Dispatch wire 6.2), and a kept one would be refused
     /// at every read before its feed.
     fn listing_refused(&self) -> bool {
-        let Some(listed) = self.state.own_doc.listed_cert(&self.state.meta.app_id) else {
+        let Some(listed) = self.state.other_listed_cert() else {
             return false;
         };
-        listed != self.state.cert.hash()
-            && self
-                .state
-                .cert_refused
-                .as_deref()
-                .is_some_and(|refused| refused == pubky_dispatch_core::enc::b64(&listed))
+        self.state
+            .cert_refused
+            .as_deref()
+            .is_some_and(|refused| refused == pubky_dispatch_core::enc::b64(&listed))
     }
 
     /// Whether the app's record waits for a renewed certificate, as last read: the record the
@@ -931,11 +929,7 @@ impl App {
     pub(super) fn own_record_work_due(&self) -> bool {
         self.state.pending_record.is_some()
             || self.kept_renewal().is_some()
-            || self
-                .state
-                .own_doc
-                .listed_cert(&self.state.meta.app_id)
-                .is_some_and(|listed| listed != self.state.cert.hash())
+            || self.state.other_listed_cert().is_some()
     }
 
     /// The step of every directory answer for the app's own entry once it is taken and

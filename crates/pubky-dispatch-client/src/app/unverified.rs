@@ -7,6 +7,7 @@
 //! admits no new input and may drop in chunks. An input-inclusive selection is indivisible.
 
 use std::collections::BTreeMap;
+use std::ops::Bound::{Excluded, Unbounded};
 
 use pubky_dispatch_core::message::{MessagePlaintext, VerifiedSender};
 use pubky_dispatch_core::records::{AppCert, DAY_MS};
@@ -163,8 +164,39 @@ impl WaitingChange {
         }
         app.state.next_stored_id = self.next_stored_id;
         app.state.next_duty = self.next_duty;
-        app.duties.note(self.duty_owners);
+        app.events.note(self.duty_owners);
         Ok(())
+    }
+}
+
+/// The inputs subject to the waiting bounds, shared by eviction and backup. A pending
+/// effect keeps its input even when its stored reason would put it in the pool
+/// (Dispatch spec 8.2, 11).
+struct WaitingPool<'a> {
+    parked: &'a BTreeMap<u64, ParkedEntry>,
+    protected: Option<u64>,
+}
+
+impl<'a> WaitingPool<'a> {
+    fn of(state: &'a super::AppState) -> Self {
+        Self {
+            parked: &state.parked,
+            protected: state
+                .pending_effect
+                .as_ref()
+                .and_then(|effect| effect.stored),
+        }
+    }
+
+    fn includes(&self, id: u64, reason: ParkReason) -> bool {
+        self.protected != Some(id) && reason.bounded()
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (u64, &ParkedEntry)> {
+        self.parked
+            .iter()
+            .filter(|(id, stored)| self.includes(**id, stored.reason))
+            .map(|(id, stored)| (*id, stored))
     }
 }
 
@@ -210,14 +242,11 @@ impl App {
     /// Whether the entry stored at `id` is in the shared waiting custody: stored for a
     /// bounded reason and not the input of a kept effect, which Dispatch spec 11 protects.
     pub(crate) fn in_custody(&self, id: u64) -> bool {
-        self.state.parked.get(&id).is_some_and(|stored| {
-            stored.reason.bounded()
-                && self
-                    .state
-                    .pending_effect
-                    .as_ref()
-                    .is_none_or(|effect| effect.stored != Some(id))
-        })
+        let pool = WaitingPool::of(&self.state);
+        self.state
+            .parked
+            .get(&id)
+            .is_some_and(|stored| pool.includes(id, stored.reason))
     }
 
     /// Drop the input stored at `id` from custody for `reason`, its durable notice in `tx`:
@@ -246,21 +275,10 @@ impl App {
         candidate: Option<(u64, &ParkedEntry)>,
         verified_ms: Option<u64>,
     ) -> Vec<(u64, DropReason)> {
-        let pending = self
-            .state
-            .pending_effect
-            .as_ref()
-            .and_then(|effect| effect.stored);
-        let mut counted: Vec<Counted> = self
-            .state
-            .parked
-            .iter()
-            .filter(|(id, stored)| {
-                stored.reason.bounded()
-                    && Some(**id) != pending
-                    && candidate.is_none_or(|(incoming, _)| incoming != **id)
-            })
-            .map(|(id, stored)| counted_entry(*id, stored))
+        let mut counted: Vec<Counted> = WaitingPool::of(&self.state)
+            .entries()
+            .filter(|(id, _)| candidate.is_none_or(|(incoming, _)| incoming != *id))
+            .map(|(id, stored)| counted_entry(id, stored))
             .collect();
         if let Some((id, stored)) = candidate {
             counted.push(counted_entry(id, stored));
@@ -287,13 +305,9 @@ impl App {
             next_duty: self.state.next_duty,
             duty_owners: Vec::new(),
         };
+        let pool = WaitingPool::of(&self.state);
         if let Some((id, stored)) = &change.candidate {
-            if !stored.reason.bounded()
-                || self
-                    .state
-                    .pending_effect
-                    .as_ref()
-                    .is_some_and(|effect| effect.stored == Some(*id))
+            if !pool.includes(*id, stored.reason)
                 || self
                     .state
                     .parked
@@ -341,12 +355,7 @@ impl App {
             }
         }
         for (id, reason) in drops {
-            if self
-                .state
-                .pending_effect
-                .as_ref()
-                .is_some_and(|effect| effect.stored == Some(*id))
-            {
+            if pool.protected == Some(*id) {
                 return Err(super::corrupt());
             }
             let stored = change
@@ -430,34 +439,26 @@ pub(super) struct WaitingOut {
 
 impl WaitingOut {
     pub(super) fn of(state: &super::AppState) -> Self {
-        let pending = state.pending_effect.as_ref();
-        let entries: Vec<_> = state
-            .parked
-            .iter()
-            .filter(|(id, stored)| {
-                stored.reason.bounded() && pending.is_none_or(|effect| effect.stored != Some(**id))
-            })
-            .map(|(id, stored)| (*id, stored.clone()))
-            .collect();
-        let held: Vec<_> = state
-            .held
-            .iter()
-            .filter(|(seq, _)| **seq > state.cursor.seq)
-            .map(|(seq, held)| (*seq, *held))
-            .collect();
+        // Look up retries in input order so both lists keep their key order.
+        let mut entries = Vec::new();
+        let mut retries = Vec::new();
+        for (id, stored) in WaitingPool::of(state).entries() {
+            entries.push((id, stored.clone()));
+            if let Some(retry) = state.stored_retries.get(&id) {
+                retries.push((id, *retry));
+            }
+        }
+        let mut held = Vec::new();
+        let mut feed_retries = Vec::new();
+        for (&seq, &entry) in state.held.range((Excluded(state.cursor.seq), Unbounded)) {
+            held.push((seq, entry));
+            if let Some(retry) = state.retries.get(&seq) {
+                feed_retries.push((seq, *retry));
+            }
+        }
         Self {
-            retries: state
-                .stored_retries
-                .iter()
-                .filter(|(id, _)| entries.iter().any(|(kept, _)| kept == *id))
-                .map(|(id, retry)| (*id, *retry))
-                .collect(),
-            feed_retries: state
-                .retries
-                .iter()
-                .filter(|(seq, _)| held.iter().any(|(kept, _)| kept == *seq))
-                .map(|(seq, retry)| (*seq, *retry))
-                .collect(),
+            retries,
+            feed_retries,
             entries,
             round: state.parked_round,
             held,

@@ -1191,7 +1191,7 @@ impl App {
             if self.peer_requests.to_judge() && !report.stopped {
                 // The second read tells again what it still holds. If it fails, the events of
                 // the first stay queued as they are.
-                let told = self.events.len();
+                let told = self.events.pending().len();
                 let mut both = self.read_feed(None, None).await?.after(&report);
                 let mut index = 0;
                 both.events.retain(|event| {

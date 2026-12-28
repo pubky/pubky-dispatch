@@ -169,12 +169,7 @@ impl App {
     /// more to look through.
     pub(in crate::app) async fn look_for_listed_renewal(&mut self) -> Result<bool, AppError> {
         let me = self.app_id();
-        let Some(cert) = self
-            .state
-            .own_doc
-            .listed_cert(&me)
-            .filter(|hash| *hash != self.state.cert.hash())
-        else {
+        let Some(cert) = self.state.other_listed_cert() else {
             return Ok(false);
         };
         let generation = self.state.meta.generation;

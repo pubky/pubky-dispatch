@@ -837,6 +837,64 @@ async fn test_unverified_bound_backup_of_a_feed_entrys_kept_effect_never_applies
 }
 
 #[tokio::test]
+async fn test_unverified_backup_keeps_only_retries_of_its_inputs_in_id_order() {
+    use crate::app::state::{HeldEntry, RetryEntry};
+    use crate::app::unverified::WaitingOut;
+
+    let w = World::new();
+    let mut app = wallet(&w, w.env()).await;
+    let h = peer(&w, "honest");
+    let now = w.clock.now_ms();
+    let stored = entry_of(&w, &h, 20, now, ParkReason::Unverifiable);
+    let held = HeldEntry {
+        since_ms: now,
+        receipt: stored.receipt,
+        accepted_at_ms: now,
+        sender: stored.sender,
+    };
+    let retry = |reads| RetryEntry {
+        reads,
+        since_ms: now,
+    };
+    app.state.cursor.seq = 20;
+    for reads in [50, 40, 30, 20, 10] {
+        let id = u64::from(reads);
+        // The last input in each map has no retry.
+        if id != 50 {
+            app.state.stored_retries.insert(id, retry(reads));
+            app.state.retries.insert(id, retry(reads));
+        }
+        app.state.held.insert(id, held);
+        let mut entry = stored.clone();
+        entry.seq = id / 10;
+        if id == 30 {
+            entry.reason = ParkReason::Uncertain;
+        }
+        app.state.parked.insert(id, entry);
+    }
+    // Orphan retries, on both sides of the cursor, are never exported.
+    for id in [15, 35] {
+        app.state.stored_retries.insert(id, retry(1));
+        app.state.retries.insert(id, retry(1));
+    }
+    let waiting = WaitingOut::of(&app.state);
+    let ids: Vec<_> = waiting.entries.iter().map(|(id, _)| *id).collect();
+    let seqs: Vec<_> = waiting.held.iter().map(|(seq, _)| *seq).collect();
+    assert_eq!(ids, [10, 20, 40, 50]);
+    assert_eq!(seqs, [30, 40, 50]);
+    assert_eq!(
+        waiting.retries,
+        vec![(10, retry(10)), (20, retry(20)), (40, retry(40))]
+    );
+    assert_eq!(waiting.feed_retries, vec![(30, retry(30)), (40, retry(40))]);
+
+    app.state.cursor.seq = u64::MAX;
+    let waiting = WaitingOut::of(&app.state);
+    assert!(waiting.held.is_empty());
+    assert!(waiting.feed_retries.is_empty());
+}
+
+#[tokio::test]
 async fn test_unverified_bound_restore_keeps_the_retry_round() {
     // A consistent late round is retained. Its next turn still reaches a newly stored
     // entry, without resetting the fair retry position at restore.
