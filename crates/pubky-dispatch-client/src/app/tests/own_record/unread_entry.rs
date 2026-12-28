@@ -7,8 +7,7 @@ use super::restore_base::{
 };
 use super::*;
 use crate::app::state::{UnreadEntry, key};
-use crate::app::tests::held_cursor::declare_loss;
-use crate::app::tests::moves::Router;
+use crate::app::tests::providers::{Router, declare_loss};
 use crate::app::{Collection, HeldCursor, RecordBaseCause, RecordTarget};
 use crate::client::answers::EntryPart;
 use crate::testing::{Retention, ScriptedDispatch};
@@ -1212,10 +1211,7 @@ async fn test_own_record_entry_is_gone_on_over_for_a_listing_of_a_running_app() 
     }
     assert!(!more);
     assert!(!app.listing_owed().await.unwrap());
-    assert!(
-        crate::app::tests::flows::received(&events, note),
-        "{events:?}"
-    );
+    assert!(crate::app::tests::received(&events, note), "{events:?}");
     assert_eq!(w.app_puts(), puts + 1);
     assert_eq!(w.held(id).as_ref(), Some(app.record()));
     // Another listing signs nothing more, and an entry that verifies ends it.

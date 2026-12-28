@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use super::providers::{Router, declare_loss};
 use super::*;
 use crate::app::{AppEvent, HeldCursor};
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -298,7 +299,7 @@ async fn test_held_cursor_restore_move_of_an_ended_sequence_is_unknown() {
     // sequence, so a move or a backup from before a provider loss settles nothing.
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = moves::join(&w, &router).await;
+    let mut app = providers::join(&w, &router).await;
     app.receive(None).await.unwrap();
     let backup = app.backup().await.unwrap();
     let seq = backup.cursor.seq;
@@ -402,8 +403,6 @@ async fn test_held_cursor_later_ahead_ends_a_clean_restore() {
 // -------------------------------------------------------------------------------------
 // Further cases: a restore against the conditions of Dispatch spec 12.4 "The held cursor".
 
-use super::moves::{self, Router};
-
 /// `backup` restored into a store of its own, reached through `router`.
 async fn restored_on(w: &World, router: &Router, backup: &crate::app::AppBackup) -> App {
     App::restore(
@@ -416,23 +415,6 @@ async fn restored_on(w: &World, router: &Router, backup: &crate::app::AppBackup)
     .unwrap()
 }
 
-/// A provider loss of generation 1, declared at a new service at `NEXT`; the old service
-/// still answers.
-pub(super) fn declare_loss(w: &World, router: &Router) -> Arc<ScriptedDispatch> {
-    let n_key = moves::next_key();
-    let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
-        .unwrap();
-    router.add(moves::NEXT, &next);
-    moves::publish_at(
-        w,
-        &next,
-        Inbox::new(moves::NEXT, n_key.verifying_key().to_bytes()),
-        2,
-        Some(1),
-    );
-    next
-}
-
 #[tokio::test]
 async fn test_held_cursor_restore_from_a_sequence_a_loss_ended_is_unknown() {
     // Dispatch spec 12.4 condition 2: no provider loss at or after the backup's generation.
@@ -440,7 +422,7 @@ async fn test_held_cursor_restore_from_a_sequence_a_loss_ended_is_unknown() {
     // restored app holds the backup's identity.json, which names it.
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = moves::join(&w, &router).await;
+    let mut app = providers::join(&w, &router).await;
     let backup = backup_after_flush(&mut app).await;
     declare_loss(&w, &router);
     let mut restored = restored_on(&w, &router, &backup).await;
@@ -469,7 +451,7 @@ async fn test_held_cursor_restore_before_following_the_newest_identity_isnt_clea
     // still answers, before it has read the Homeserver's newer document.
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = moves::join(&w, &router).await;
+    let mut app = providers::join(&w, &router).await;
     let backup = backup_after_flush(&mut app).await;
     declare_loss(&w, &router);
     let mut restored = restored_on(&w, &router, &backup).await;
@@ -483,7 +465,7 @@ async fn test_held_cursor_clean_restore_followed_by_a_loss_reads_unknown() {
     // backup's position no longer compares, and the loss's reconcile mode follows.
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = moves::join(&w, &router).await;
+    let mut app = providers::join(&w, &router).await;
     let backup = backup_after_flush(&mut app).await;
     let mut restored = restored_on(&w, &router, &backup).await;
     restored.refresh_identity().await.unwrap();
@@ -504,22 +486,22 @@ async fn test_held_cursor_clean_restore_followed_by_a_loss_reads_unknown() {
 /// moves its cursor past `position`.
 async fn move_and_read_on(w: &World, router: &Router, app: &mut App, position: u64) {
     let me = app.app_id();
-    let n_key = moves::next_key();
-    let freeze = moves::freeze_for(w, &n_key, 2);
+    let n_key = providers::next_key();
+    let freeze = providers::freeze_for(w, &n_key, 2);
     w.dispatch.freeze(&freeze).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(moves::NEXT, &next);
+    router.add(providers::NEXT, &next);
     let _ = app.receive_known(None).await;
-    moves::publish_at(
+    providers::publish_at(
         w,
         &next,
-        Inbox::new(moves::NEXT, n_key.verifying_key().to_bytes()),
+        Inbox::new(providers::NEXT, n_key.verifying_key().to_bytes()),
         2,
         None,
     );
     let _ = app.receive_known(None).await;
     assert_eq!(app.cursor().generation, 2);
-    moves::note_at(w, &next, me, "at the next service");
+    providers::note_at(w, &next, me, "at the next service");
     app.receive_known(None).await.unwrap();
     app.flush_cursor().await.unwrap();
     assert!(next.app(&me).cursor > position);
@@ -531,7 +513,7 @@ async fn test_held_cursor_restore_judged_at_a_frozen_service_waits_for_the_next(
     // has followed the newest identity.json. A frozen service isn't it.
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = moves::join(&w, &router).await;
+    let mut app = providers::join(&w, &router).await;
     let backup = backup_after_flush(&mut app).await;
     move_and_read_on(&w, &router, &mut app, backup.cursor.seq).await;
     let mut restored = restored_on(&w, &router, &backup).await;
@@ -551,7 +533,7 @@ async fn test_held_cursor_restore_of_a_shared_cursor_judged_at_a_frozen_service_
     // is unknown, never clean.
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = moves::join(&w, &router).await;
+    let mut app = providers::join(&w, &router).await;
     app.set_multi_device(true).await.unwrap();
     let backup = backup_after_flush(&mut app).await;
     move_and_read_on(&w, &router, &mut app, backup.cursor.seq).await;
@@ -898,10 +880,9 @@ async fn test_held_cursor_ahead_hands_the_gap_to_the_protocol_once() {
 async fn test_held_cursor_gap_is_handed_once_across_a_key_change() {
     // A key change in place continues the sequence: the same gap ahead, shown again by the
     // service at the next generation, isn't handed again.
-    use super::moves::{self, Router};
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = moves::join(&w, &router).await;
+    let mut app = providers::join(&w, &router).await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let position = app.cursor().seq;
@@ -920,7 +901,7 @@ async fn test_held_cursor_gap_is_handed_once_across_a_key_change() {
     let pending = ed25519_dalek::SigningKey::from_bytes(&seed("service/alice/pending"));
     let changed = w.dispatch.import_into(pending.to_bytes());
     router.add(crate::testing::DISPATCH_ORIGIN, &changed);
-    moves::publish_at(
+    providers::publish_at(
         &w,
         &changed,
         Inbox::new(

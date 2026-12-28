@@ -8,8 +8,7 @@ use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::DAY_MS;
 
-use super::flows::{received, restore_fresh};
-use super::moves::has;
+use super::flows::restore_fresh;
 use super::*;
 use crate::app::{AppError, AppEvent, ParkReason, ParkedSummary, Refusal, StoreFailure};
 use crate::error::StoreError;
@@ -1711,7 +1710,7 @@ async fn test_parked_completion_keeps_an_independently_uncertain_copy() {
 
 #[tokio::test]
 async fn test_parked_move_settlement_retires_prior_copies() {
-    use super::moves::{NEXT, Router, freeze_for, next_key, publish_at};
+    use super::providers::{NEXT, Router, freeze_for, next_key, publish_at};
 
     let w = World::new();
     let router = Router::of(&w);
@@ -1927,7 +1926,7 @@ impl StateStore for CompletionStore {
 
 struct PendingCompletion {
     world: World,
-    router: super::moves::Router,
+    router: super::providers::Router,
     protocol: Arc<ParkingProtocol>,
     app: App,
     message: Message,
@@ -1937,7 +1936,7 @@ struct PendingCompletion {
 impl PendingCompletion {
     async fn new() -> Self {
         let world = World::new();
-        let router = super::moves::Router::of(&world);
+        let router = super::providers::Router::of(&world);
         let protocol = ParkingProtocol::new(Mode::Wide);
         let store: Arc<dyn StateStore> = world.store.clone();
         let request = world.approve(&app_keys("wallet"), &["sample-a"]);
@@ -1973,7 +1972,7 @@ impl PendingCompletion {
     }
 
     fn publish_move(&self) {
-        use super::moves::{NEXT, freeze_for, next_key, publish_at};
+        use super::providers::{NEXT, freeze_for, next_key, publish_at};
         let key = next_key();
         self.world
             .dispatch
@@ -2281,7 +2280,7 @@ async fn test_provider_loss_completion_retires_prior_copies() {
     pending.reload(pending.store.clone()).await;
     assert_eq!(pending.app.state.meta.generation, 1);
     assert!(pending.app.state.pending_effect.is_some());
-    let key = super::moves::next_key();
+    let key = super::providers::next_key();
     let next = ScriptedDispatch::recovering(
         &pending.world.alice,
         key.to_bytes(),
@@ -2290,11 +2289,11 @@ async fn test_provider_loss_completion_retires_prior_copies() {
         1,
     )
     .unwrap();
-    pending.router.add(super::moves::NEXT, &next);
-    super::moves::publish_at(
+    pending.router.add(super::providers::NEXT, &next);
+    super::providers::publish_at(
         &pending.world,
         &next,
-        Inbox::new(super::moves::NEXT, key.verifying_key().to_bytes()),
+        Inbox::new(super::providers::NEXT, key.verifying_key().to_bytes()),
         3,
         Some(1),
     );

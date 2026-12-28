@@ -6,7 +6,7 @@ use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::scopes::Permission;
 
-use super::moves::{Router, approve_with, join, join_with_world_store};
+use super::providers::{Router, approve_with, join, join_with_world_store};
 use super::*;
 use crate::app::OpBatch;
 use crate::app::provider::{FRESH_SERVICE_TIME_MS, RECENT_SERVICE_TIME_MS};

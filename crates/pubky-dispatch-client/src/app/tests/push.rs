@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 
 use pubky_dispatch_core::http::{ErrorCode, sign_webhook, verify_webhook, webhook_body};
 
-use super::moves::{
-    NEXT, Router, freeze_for, has, join_on, join_with_world_store, next_key, publish_at,
+use super::providers::{
+    NEXT, Router, freeze_for, join_on, join_with_world_store, next_key, publish_at,
 };
 use super::*;
 use crate::app::{

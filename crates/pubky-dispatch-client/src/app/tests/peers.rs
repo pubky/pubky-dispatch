@@ -14,7 +14,7 @@ use pubky_dispatch_core::records::{AppCert, IDENTITY_PATH, IdentityDoc, ListedAp
 
 use super::feed_wait::{Latent, Setup, note_to_bob, poll_once, queue_to, received};
 use super::flows::{SlowStore, denies, join_holding, manager_of};
-use super::moves::{NEXT, has, next_key};
+use super::providers::{NEXT, next_key};
 use super::shared_flows::ItemsProtocol;
 use super::*;
 use crate::app::directory::CopySource;

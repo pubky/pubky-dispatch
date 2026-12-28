@@ -621,17 +621,17 @@ fn test_order_model_provider_loss_reaches_every_protocol_before_owed_calls_recov
         b.missed();
         b.entry("tasks", "item");
         b.quiet(false).await;
-        let router = super::moves::Router::of(&b.w);
-        let key = super::moves::next_key();
+        let router = super::providers::Router::of(&b.w);
+        let key = super::providers::next_key();
         let next =
             ScriptedDispatch::recovering(&b.w.alice, key.to_bytes(), b.w.clock.clone(), 2, 1)
                 .unwrap();
-        router.add(super::moves::NEXT, &next);
-        super::moves::publish_at(
+        router.add(super::providers::NEXT, &next);
+        super::providers::publish_at(
             &b.w,
             &next,
             pubky_dispatch_core::records::Inbox::new(
-                super::moves::NEXT,
+                super::providers::NEXT,
                 key.verifying_key().to_bytes(),
             ),
             2,

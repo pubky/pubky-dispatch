@@ -4,7 +4,6 @@
 
 use pubky_dispatch_core::message::MessagePlaintext;
 
-use super::moves::has;
 use super::sender_document::{note_under, publish_renewal};
 use super::unverified::peer;
 use super::*;

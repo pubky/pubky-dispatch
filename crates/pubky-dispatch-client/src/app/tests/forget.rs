@@ -6,7 +6,6 @@ use std::sync::Mutex;
 
 use pubky_dispatch_core::message::MessagePlaintext;
 
-use super::moves::has;
 use super::*;
 use crate::app::{AppError, AppEvent, ReceiveContext, Refusal};
 use crate::store::{Fault as StoreFault, FaultStore};
@@ -96,13 +95,6 @@ impl Protocol for Evicting {
     fn missed(&self, m: &MissedEntries) -> Result<Vec<LocalWrite>, crate::app::StoreFailure> {
         self.sample.missed(m)
     }
-}
-
-fn received(events: &[AppEvent], seq: u64) -> bool {
-    has(
-        events,
-        |e| matches!(e, AppEvent::MessageReceived { seq: s, .. } if *s == seq),
-    )
 }
 
 fn duplicate(events: &[AppEvent], seq: u64) -> bool {
@@ -523,7 +515,7 @@ async fn test_forget_processed_past_the_step_bound_is_refused() {
 /// with that outcome, as with any other.
 #[tokio::test]
 async fn test_forget_processed_settled_at_a_move_forgets_the_pair() {
-    use super::moves::{NEXT, Router, freeze_for, join_on, next_key, publish_at};
+    use super::providers::{NEXT, Router, freeze_for, join_on, next_key, publish_at};
     let s = Setup::new();
     let router = Router::of(&s.w);
     let mut app = join_on(

@@ -9,7 +9,6 @@ use pubky_dispatch_core::message::{MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::{KeyBundlePut, OpKind};
 use pubky_dispatch_core::records::{AppCert, seal_bundle_parts};
 
-use super::moves::has;
 use super::shared_flows::{ItemsProtocol, items, value};
 use super::*;
 use crate::app::{

@@ -31,6 +31,7 @@ mod peers;
 mod protocol_api;
 mod protocol_reads;
 mod protocol_set;
+pub(super) mod providers;
 mod push;
 mod received_position;
 mod restore_again;
@@ -65,8 +66,8 @@ use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Value, json};
 
 use super::{
-    App, AppConfig, AppEnv, Effect, JoinRequest, LocalWrite, MissedEntries, Outcome, Protocol,
-    ReceivedMessage, ResendNeeded,
+    App, AppConfig, AppEnv, AppEvent, Effect, JoinRequest, LocalWrite, MissedEntries, Outcome,
+    Protocol, ReceivedMessage, ResendNeeded,
 };
 // The modules that the files under `shared_flows/` reach as `super::super`.
 use super::{deletion, put_back, records};
@@ -80,7 +81,17 @@ use crate::testing::{
 /// 2026-01-01T00:00:00Z.
 pub(crate) const START: u64 = crate::testing::START_MS;
 
-/// A fixed secret of the test seeds.
+fn has(events: &[AppEvent], pred: impl Fn(&AppEvent) -> bool) -> bool {
+    events.iter().any(pred)
+}
+
+fn received(events: &[AppEvent], seq: u64) -> bool {
+    has(
+        events,
+        |e| matches!(e, AppEvent::MessageReceived { seq: s, .. } if *s == seq),
+    )
+}
+
 /// The duty events [`App::pending_duty_events`] inspects, without their owners.
 pub(crate) async fn pending_events(app: &mut App) -> Result<Vec<super::AppEvent>, super::AppError> {
     Ok(app
@@ -174,6 +185,7 @@ pub(crate) fn other_copy_of(
         .unwrap()
 }
 
+/// A fixed secret of the test seeds.
 pub(crate) fn seed(label: &str) -> [u8; 32] {
     Seeds::default().seed(label)
 }

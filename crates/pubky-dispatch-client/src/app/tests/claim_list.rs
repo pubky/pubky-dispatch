@@ -12,8 +12,8 @@ use pubky_dispatch_core::records::{DAY_MS, Inbox};
 use pubky_dispatch_core::scopes::Permission;
 
 use super::claim_evidence::{DEADLINE, Wrote, follow, lose};
-use super::moves::{Router, join_on, next_key, publish_at};
 use super::own_store::{entries, put_back};
+use super::providers::{Router, join_on, next_key, publish_at};
 use super::*;
 use crate::TransportError;
 use crate::app::claims::check_claim_page;

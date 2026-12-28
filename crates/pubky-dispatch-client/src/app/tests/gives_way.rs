@@ -12,9 +12,9 @@ use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{AppRecord, AppRecordBody, IDENTITY_PATH};
 
 use super::feed_wait::{Setup, note_to};
-use super::moves::{self, NEXT};
 use super::own_record::{delivers, list_renewal};
 use super::protocol_reads::{self, raise_epoch};
+use super::providers::NEXT;
 use super::shared_flows::{
     ids, items, phone_owing_a_put_back, phone_with_an_earlier_cert_view, value,
 };
@@ -957,7 +957,7 @@ async fn test_writer_lookup_that_gave_way_is_made_by_the_next_read() {
 #[tokio::test]
 async fn test_ended_check_for_a_move_gives_no_status() {
     let w = World::new();
-    let router = moves::Router::of(&w);
+    let router = providers::Router::of(&w);
     let (mut app, freeze, _, _) = moves::waiting_for_the_move(&w, &router).await;
     w.dispatch.unfreeze(&freeze).unwrap();
     let holding = Holding::before(w.dispatch.transport());
@@ -1246,8 +1246,8 @@ async fn test_read_ends_with_an_ended_look_after_a_failed_list_step() {
 #[tokio::test]
 async fn test_read_ends_with_an_ended_look_for_the_newest_document() {
     let w = World::new();
-    let router = moves::Router::of(&w);
-    let mut app = moves::join(&w, &router).await;
+    let router = providers::Router::of(&w);
+    let mut app = providers::join(&w, &router).await;
     w.dispatch.fail_next(Fault::Error {
         path: "feed".into(),
         code: ErrorCode::NotCurrent,

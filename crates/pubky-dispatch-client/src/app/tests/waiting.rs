@@ -1711,12 +1711,12 @@ async fn test_waiting_page_with_two_items_at_one_seq_is_refused() {
 /// as at the service it was read from (Dispatch wire 7.4.4).
 #[tokio::test]
 async fn test_waiting_stored_entry_observation_is_compared_after_a_move() {
-    use super::moves::{self, Router};
+    use super::providers::Router;
     let w = World::new();
     let router = Router::of(&w);
     let p = Admission::new();
     let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
-    let mut app = moves::join_on(&w, &router, store, p.clone(), &[Permission::ReplyAdd]).await;
+    let mut app = providers::join_on(&w, &router, store, p.clone(), &[Permission::ReplyAdd]).await;
     app.receive_known(None).await.unwrap();
     let me = app.app_id();
     // An entry held, before an entry the read stores past it.
@@ -1725,12 +1725,12 @@ async fn test_waiting_stored_entry_observation_is_compared_after_a_move() {
     p.hold.store(true, Ordering::SeqCst);
     app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq < held_seq && app.stored_at(stored_seq).is_some());
-    let n_key = moves::next_key();
+    let n_key = providers::next_key();
     w.dispatch
-        .freeze(&moves::freeze_for(&w, &n_key, 2))
+        .freeze(&providers::freeze_for(&w, &n_key, 2))
         .unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
-    router.add(moves::NEXT, &next);
+    router.add(providers::NEXT, &next);
     let _ = app.receive_known(None).await;
     // The observation an earlier page left, which the next service's page contradicts.
     let id = app.stored_id_at(stored_seq).unwrap();
@@ -1740,10 +1740,10 @@ async fn test_waiting_stored_entry_observation_is_compared_after_a_move() {
     tx.put(&key::parked(id), &stored).unwrap();
     app.commit(tx).await.unwrap();
     app.state.parked.insert(id, stored);
-    moves::publish_at(
+    providers::publish_at(
         &w,
         &next,
-        Inbox::new(moves::NEXT, n_key.verifying_key().to_bytes()),
+        Inbox::new(providers::NEXT, n_key.verifying_key().to_bytes()),
         2,
         None,
     );

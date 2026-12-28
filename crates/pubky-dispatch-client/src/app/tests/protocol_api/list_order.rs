@@ -399,7 +399,7 @@ async fn test_kept_peer_position_is_kept_until_the_batch_and_received_effect_end
 async fn test_imported_kept_peer_effect_respects_a_newer_answered_removal() {
     use crate::app::FeedPosition;
     use crate::app::list_settlement::order_key;
-    use crate::app::tests::moves::{NEXT, Router, join_on, next_key, publish_at};
+    use crate::app::tests::providers::{NEXT, Router, join_on, next_key, publish_at};
     use pubky_dispatch_core::admission::PeerReason;
 
     let w = World::new();

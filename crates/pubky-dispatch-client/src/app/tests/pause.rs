@@ -7,8 +7,7 @@ use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::ops::{BATCH_PROOFS_MS, KeyBundlePut};
 use pubky_dispatch_core::records::{CLOCK_TOLERANCE_MS, RenewedCert, seal_bundle_parts};
 
-use super::held_cursor::declare_loss;
-use super::moves::{self, NEXT, Router};
+use super::providers::{NEXT, Router, declare_loss};
 use super::shared_flows::{items, value};
 use super::*;
 use crate::app::{
@@ -141,8 +140,8 @@ async fn test_pause_on_a_registration_in_the_feed() {
     let pause = app.pause().unwrap();
     assert_eq!((pause.n, pause.seen_at_ms), (1, w.clock.now_ms()));
     // What came before it was processed, and nothing from it on.
-    assert!(super::flows::received(&report.events, before));
-    assert!(!super::flows::received(&report.events, after));
+    assert!(received(&report.events, before));
+    assert!(!received(&report.events, after));
     assert_eq!(app.cursor().seq, seq - 1);
     // The other copy goes on under the same App ID: no alarm, and no leave.
     assert!(app.alarm().is_none());
@@ -645,7 +644,7 @@ async fn test_pause_of_the_old_copy_that_reads_on() {
     // The new copy goes on.
     let (note, _) = w.note(new.app_id(), "three");
     let report = new.receive_known(None).await.unwrap();
-    assert!(super::flows::received(&report.events, note));
+    assert!(received(&report.events, note));
     assert_eq!(new.pause(), None);
 }
 
@@ -663,7 +662,7 @@ async fn test_pause_of_the_old_copy_that_is_loaded_and_writes() {
 
 /// The wallet of a world reached through `router`, its own key 2 registered.
 async fn rotated_twice(w: &World, router: &Router) -> App {
-    let mut app = moves::join(w, router).await;
+    let mut app = providers::join(w, router).await;
     for n in 1..=2 {
         w.clock.advance_ms(1_000);
         assert!(app.rotate().await.unwrap());
@@ -728,22 +727,22 @@ async fn test_pause_at_a_move_with_a_rotation_unanswered() {
     for load in [false, true] {
         let w = World::new();
         let router = Router::of(&w);
-        let mut app = moves::join(&w, &router).await;
+        let mut app = providers::join(&w, &router).await;
         let me = app.app_id();
         w.dispatch.fail_next(Fault::Unreachable {
             path: "ops".into(),
             after: 0,
         });
         assert!(app.rotate().await.is_err());
-        let n_key = moves::next_key();
+        let n_key = providers::next_key();
         w.dispatch
-            .freeze(&moves::freeze_for(&w, &n_key, 2))
+            .freeze(&providers::freeze_for(&w, &n_key, 2))
             .unwrap();
         let next = w.dispatch.import_into(n_key.to_bytes());
         router.add(NEXT, &next);
         app.receive(None).await.unwrap();
         let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
-        moves::publish_at(&w, &next, inbox, 2, None);
+        providers::publish_at(&w, &next, inbox, 2, None);
         // The app follows, and its first write at the next service doesn't get there.
         next.fail_next(Fault::Unreachable {
             path: "ops".into(),
@@ -771,7 +770,7 @@ async fn test_pause_not_set_by_a_move_while_a_restore_registers_its_key() {
     // behind registers under its number at the next one: the restore goes above it.
     let w = World::new();
     let router = Router::of(&w);
-    let mut old = moves::join(&w, &router).await;
+    let mut old = providers::join(&w, &router).await;
     let backup = old.backup().await.unwrap();
     assert!(old.rotate().await.unwrap());
     let mut app = restore_through_router(&w, &router, &backup).await;
@@ -782,15 +781,15 @@ async fn test_pause_not_set_by_a_move_while_a_restore_registers_its_key() {
     });
     assert!(app.receive(None).await.is_err());
     assert_eq!(app.receive_key_numbers().last(), Some(&2));
-    let n_key = moves::next_key();
+    let n_key = providers::next_key();
     w.dispatch
-        .freeze(&moves::freeze_for(&w, &n_key, 2))
+        .freeze(&providers::freeze_for(&w, &n_key, 2))
         .unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     let _ = app.receive(None).await;
     let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
-    moves::publish_at(&w, &next, inbox, 2, None);
+    providers::publish_at(&w, &next, inbox, 2, None);
     next.fail_next(Fault::Unreachable {
         path: "ops".into(),
         after: 0,
@@ -813,16 +812,16 @@ async fn test_restore_from_before_a_move_registers_its_own_key_at_the_next_servi
     // the restore's own, which still goes above it before the feed is read.
     let w = World::new();
     let router = Router::of(&w);
-    let mut old = moves::join(&w, &router).await;
+    let mut old = providers::join(&w, &router).await;
     let backup = old.backup().await.unwrap();
-    let n_key = moves::next_key();
+    let n_key = providers::next_key();
     w.dispatch
-        .freeze(&moves::freeze_for(&w, &n_key, 2))
+        .freeze(&providers::freeze_for(&w, &n_key, 2))
         .unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
-    moves::publish_at(&w, &next, inbox, 2, None);
+    providers::publish_at(&w, &next, inbox, 2, None);
     let mut app = restore_through_router(&w, &router, &backup).await;
     app.refresh_identity().await.unwrap();
     for _ in 0..4 {
@@ -842,7 +841,7 @@ async fn test_restore_after_a_loss_registers_one_key_at_the_next_service() {
     // another copy's above it pauses the app.
     let w = World::new();
     let router = Router::of(&w);
-    let mut old = moves::join(&w, &router).await;
+    let mut old = providers::join(&w, &router).await;
     let backup = old.backup().await.unwrap();
     let next = declare_loss(&w, &router);
     let mut app = restore_through_router(&w, &router, &backup).await;
@@ -863,7 +862,7 @@ async fn test_restore_after_a_loss_registers_above_the_key_another_copy_register
     // restored app would take there: the app registers above it, and the other copy pauses.
     let w = World::new();
     let router = Router::of(&w);
-    let mut old = moves::join(&w, &router).await;
+    let mut old = providers::join(&w, &router).await;
     let backup = old.backup().await.unwrap();
     let next = declare_loss(&w, &router);
     old.refresh_identity().await.unwrap();
@@ -891,7 +890,7 @@ async fn test_restore_after_a_loss_registers_its_key_before_it_uploads() {
     // its own key goes above that one before anything is uploaded, and the copy pauses.
     let w = World::new();
     let router = Router::of(&w);
-    let mut old = moves::join(&w, &router).await;
+    let mut old = providers::join(&w, &router).await;
     let backup = old.backup().await.unwrap();
     let next = declare_loss(&w, &router);
     old.refresh_identity().await.unwrap();
@@ -1058,7 +1057,7 @@ async fn test_restore_key_a_loss_registered_is_stored_after_a_failed_feed_read()
     // runs again and stores that the key is registered.
     let w = World::new();
     let router = Router::of(&w);
-    let mut old = moves::join(&w, &router).await;
+    let mut old = providers::join(&w, &router).await;
     let backup = old.backup().await.unwrap();
     let me = old.app_id();
     let next = declare_loss(&w, &router);
@@ -1101,7 +1100,7 @@ async fn test_loss_registration_another_device_was_first_with_still_delivers_the
     // a key it holds, but not the one it sent, so its record is still to deliver.
     let w = World::new();
     let router = Router::of(&w);
-    let mut device = moves::join(&w, &router).await;
+    let mut device = providers::join(&w, &router).await;
     device.set_multi_device(true).await.unwrap();
     let store = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
     let backup = device.backup().await.unwrap();
@@ -1141,7 +1140,7 @@ async fn test_restore_key_a_move_registers_is_the_restores_own() {
     // No second key follows, and another copy's above it pauses the app.
     let w = World::new();
     let router = Router::of(&w);
-    let mut old = moves::join(&w, &router).await;
+    let mut old = providers::join(&w, &router).await;
     let backup = old.backup().await.unwrap();
     let mut app = restore_through_router(&w, &router, &backup).await;
     w.dispatch.fail_next(Fault::Unreachable {
@@ -1150,14 +1149,14 @@ async fn test_restore_key_a_move_registers_is_the_restores_own() {
     });
     assert!(app.receive(None).await.is_err());
     assert_eq!(app.receive_key_numbers(), [0, 1]);
-    let n_key = moves::next_key();
+    let n_key = providers::next_key();
     w.dispatch
-        .freeze(&moves::freeze_for(&w, &n_key, 2))
+        .freeze(&providers::freeze_for(&w, &n_key, 2))
         .unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
-    moves::publish_at(&w, &next, inbox, 2, None);
+    providers::publish_at(&w, &next, inbox, 2, None);
     app.refresh_identity().await.unwrap();
     for _ in 0..4 {
         let _ = app.receive(None).await;
@@ -1191,7 +1190,7 @@ async fn test_pause_not_set_by_a_registration_a_device_went_above() {
     assert_eq!(elsewhere(&app.take_events()), vec![(1, Some(at_ms))]);
     let (note, _) = w.note(app.app_id(), "to both");
     let report = app.receive(None).await.unwrap();
-    assert!(super::flows::received(&report.events, note));
+    assert!(received(&report.events, note));
     assert_eq!(app.pause(), None);
 }
 
@@ -1295,7 +1294,7 @@ async fn test_pause_before_a_received_effect_is_kept_after_a_load() {
     let mut loaded = load_through(&w, me, Arc::clone(&transport)).await;
     let report = loaded.receive(None).await.unwrap();
     assert!(report.stopped);
-    assert!(!super::flows::received(&report.events, note));
+    assert!(!received(&report.events, note));
     assert_eq!(loaded.pause().map(|pause| pause.n), Some(1));
     assert_eq!(writes(&transport), 0);
     // The next read would stop at once: nothing to wait for.
@@ -1360,8 +1359,8 @@ async fn test_pause_in_the_middle_of_a_page_keeps_what_the_read_did_before() {
         let report = loaded.receive(None).await.unwrap();
         assert!(report.stopped);
         assert_eq!(elsewhere(&report.events).len(), 1);
-        assert!(super::flows::received(&report.events, seq));
-        assert!(!super::flows::received(&report.events, note));
+        assert!(received(&report.events, seq));
+        assert!(!received(&report.events, note));
         assert_eq!(report.cursor.seq, note - 1);
         assert_eq!(loaded.cursor(), report.cursor);
         // What the host reads next is what the store holds.
@@ -1407,7 +1406,7 @@ async fn test_pause_at_a_key_request_in_a_page_keeps_what_the_read_did_before() 
     let mut loaded = w.load(me).await;
     let report = loaded.receive(None).await.unwrap();
     assert_eq!(elsewhere(&report.events).len(), 1);
-    assert!(super::flows::received(&report.events, seq));
+    assert!(received(&report.events, seq));
     assert_eq!(report.cursor.seq, part - 1);
     drop(loaded);
     assert_eq!(w.load(me).await.cursor(), report.cursor);
@@ -1635,7 +1634,7 @@ async fn test_restore_keeps_its_unanswered_key_until_the_feed_passes_the_next_on
     // This read finds the number taken, and the next one registers above it.
     assert!(restored.receive_known(None).await.is_err());
     let events = read_to_the_end(&mut restored).await;
-    assert!(super::flows::received(&events, note), "{events:?}");
+    assert!(received(&events, note), "{events:?}");
     assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(3));
     assert_eq!(restored.receive_key_numbers(), [3]);
     assert_eq!(taken(&restored), vec![2]);
@@ -1674,7 +1673,7 @@ async fn test_restore_key_the_directory_shows_is_registered() {
             events.extend(report.events);
         }
     }
-    assert!(super::flows::received(&events, note), "{events:?}");
+    assert!(received(&events, note), "{events:?}");
     assert_eq!(restored.pause().map(|pause| pause.n), Some(2));
     assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
 }
@@ -1700,7 +1699,7 @@ async fn test_pause_keeps_the_unanswered_key_for_the_restore_that_ends_it() {
         .await
         .unwrap();
     let events = read_to_the_end(&mut app).await;
-    assert!(super::flows::received(&events, note), "{events:?}");
+    assert!(received(&events, note), "{events:?}");
     assert_eq!(app.receive_key_numbers(), [3]);
     assert_eq!(app.pause(), None);
 }
@@ -1724,7 +1723,7 @@ async fn test_device_sync_brings_the_key_registered_under_an_unanswered_number()
     let (note, _) = w.note(app.app_id(), "to the other device's key");
     device.take_device_keys(app.device_keys()).await.unwrap();
     let events = read_to_the_end(&mut device).await;
-    assert!(super::flows::received(&events, note), "{events:?}");
+    assert!(received(&events, note), "{events:?}");
     assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
     assert_eq!(device.receive_key_numbers(), [2]);
 }
@@ -1806,7 +1805,7 @@ async fn test_device_sync_keeps_the_restore_key_still_to_be_answered() {
     assert!(!device.state.receive_keys[&2].pending.is_empty());
     assert!(device.restore_key_open());
     let events = read_to_the_end(&mut device).await;
-    assert!(super::flows::received(&events, note), "{events:?}");
+    assert!(received(&events, note), "{events:?}");
     assert!(!device.restore_key_open());
     assert_eq!(device.receive_key_numbers(), [2]);
     assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
@@ -1853,7 +1852,7 @@ async fn test_device_sync_keeps_a_later_key_registered_with_the_unanswered_one()
         assert_eq!(device.state.known_kids.get(&kid), Some(&2), "{load}");
     }
     let events = read_to_the_end(&mut device).await;
-    assert!(super::flows::received(&events, note), "{events:?}");
+    assert!(received(&events, note), "{events:?}");
 }
 
 #[tokio::test]
@@ -1949,7 +1948,7 @@ async fn test_rotation_whose_number_another_device_took_waits_for_its_key() {
     assert!(report.stopped && report.cursor.seq < note, "{report:?}");
     device.take_device_keys(other.device_keys()).await.unwrap();
     let events = read_to_the_end(&mut device).await;
-    assert!(super::flows::received(&events, note), "{events:?}");
+    assert!(received(&events, note), "{events:?}");
     assert_eq!(device.receive_key_numbers(), [2]);
 }
 
@@ -2030,14 +2029,14 @@ async fn test_pause_before_evidence_goes_to_the_next_service() {
     for answers in [true, false] {
         let w = World::new();
         let router = Router::of(&w);
-        let app = moves::join(&w, &router).await;
+        let app = providers::join(&w, &router).await;
         let me = app.app_id();
         let cert = app.cert().clone();
         drop(app);
         other_copy_registers(&w.dispatch, &cert, 1);
-        let n_key = moves::next_key();
+        let n_key = providers::next_key();
         w.dispatch
-            .freeze(&moves::freeze_for(&w, &n_key, 2))
+            .freeze(&providers::freeze_for(&w, &n_key, 2))
             .unwrap();
         let next = w.dispatch.import_into(n_key.to_bytes());
         router.add(NEXT, &next);
@@ -2129,16 +2128,16 @@ async fn test_pause_at_a_move_on_a_conflict_over_a_registered_key() {
     // above it before the re-registration got there.
     let w = World::new();
     let router = Router::of(&w);
-    let mut app = moves::join(&w, &router).await;
-    let n_key = moves::next_key();
+    let mut app = providers::join(&w, &router).await;
+    let n_key = providers::next_key();
     w.dispatch
-        .freeze(&moves::freeze_for(&w, &n_key, 2))
+        .freeze(&providers::freeze_for(&w, &n_key, 2))
         .unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
     router.add(NEXT, &next);
     app.receive(None).await.unwrap();
     let inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
-    moves::publish_at(&w, &next, inbox, 2, None);
+    providers::publish_at(&w, &next, inbox, 2, None);
     next.fail_next(Fault::Error {
         path: "ops".into(),
         code: ErrorCode::Conflict,
@@ -2156,7 +2155,7 @@ async fn test_pause_not_hidden_by_a_device_sync_from_before_a_provider_loss() {
     for followed in [false, true] {
         let w = World::new();
         let router = Router::of(&w);
-        let mut app = moves::join(&w, &router).await;
+        let mut app = providers::join(&w, &router).await;
         app.set_multi_device(true).await.unwrap();
         let backup = app.backup().await.unwrap();
         let mut device = restore_through_router(&w, &router, &backup).await;

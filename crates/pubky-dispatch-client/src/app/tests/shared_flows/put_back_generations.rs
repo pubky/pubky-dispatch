@@ -397,7 +397,7 @@ async fn test_record_put_back_held_cursor_ahead_of_a_sent_move_still_tells() {
         let me = reader.app_id();
         let position = reader.cursor().seq.max(reader.state.cursor.sent);
         for n in 0..4 {
-            super::moves::note_at(&s.w, &changed, me, &format!("later {n}"));
+            super::providers::note_at(&s.w, &changed, me, &format!("later {n}"));
         }
         changed.move_cursor(me, position + 3).unwrap();
         let events = read_put_back_events(&mut reader, 2).await;
@@ -524,7 +524,7 @@ async fn test_record_put_back_loss_after_a_key_change_drops_the_staged_replaceme
     // A loss right after a key change: the replacement kept there is dropped, of unknown
     // outcome, the owner told no second time, and the cursor's sent move goes with the
     // lost sequence (Dispatch spec 12.6).
-    use super::moves::{NEXT, next_key, publish_at};
+    use super::providers::{NEXT, next_key, publish_at};
     Box::pin(async {
         let (s, mut reader, _, _, key, batch_id) = replacement_sent(vec![
             Fault::LoseAnswer { path: "ops".into() },
@@ -679,7 +679,7 @@ async fn test_record_put_back_layered_backup_in_place_after_a_loss_keeps_the_hol
     // provider loss that ends that hold's generation. The restore in place drops the
     // backup's copy for the loss, merges the store's back, and the loss ends it, told
     // (Dispatch spec 10.3).
-    use super::moves::{NEXT, next_key, publish_at};
+    use super::providers::{NEXT, next_key, publish_at};
     Box::pin(async {
         let s = Setup::new();
         s.protocol.prepare_with_receipt.store(true, SeqCst);
@@ -1110,7 +1110,7 @@ async fn test_record_put_back_key_change_settles_an_applied_replacement_by_its_p
 async fn test_record_put_back_full_kept_batches_drop_the_replacement_and_the_move_goes_on() {
     // A replacement the kept batches have no room for is dropped, of unknown outcome: the
     // move never waits on room.
-    use super::moves::{NEXT, freeze_for, next_key, publish_at};
+    use super::providers::{NEXT, freeze_for, next_key, publish_at};
     Box::pin(async {
         let (s, mut reader, _, _, key, batch_id) = replacement_sent(vec![Fault::Unanswered {
             path: "ops".into(),
@@ -1242,7 +1242,7 @@ async fn test_record_put_back_provider_loss_drops_a_sent_replacement_as_uncertai
     // After a loss the new sequence holds no batch of the lost one, so no answer can tell
     // whether the replacement applied: it is dropped, of unknown outcome, never sent again
     // (Dispatch spec 12.6).
-    use super::moves::{NEXT, next_key, publish_at};
+    use super::providers::{NEXT, next_key, publish_at};
     Box::pin(async {
         let (s, mut reader, _, _, key, batch_id) = replacement_sent(vec![Fault::Unanswered {
             path: "ops".into(),
@@ -1406,7 +1406,7 @@ async fn test_record_put_back_key_change_in_place_resends_an_unanswered_replacem
         let me = reader.app_id();
         let position = reader.cursor().seq.max(changed.app(&me).cursor);
         for n in 0..3 {
-            super::moves::note_at(&s.w, &changed, me, &format!("later {n}"));
+            super::providers::note_at(&s.w, &changed, me, &format!("later {n}"));
         }
         changed.move_cursor(me, position + 2).unwrap();
         let events = read_put_back_events(&mut reader, 2).await;

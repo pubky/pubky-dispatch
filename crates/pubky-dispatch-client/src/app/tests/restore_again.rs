@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use super::flows::received;
 use super::shared_flows::items;
 use super::*;
 use crate::StoreError;

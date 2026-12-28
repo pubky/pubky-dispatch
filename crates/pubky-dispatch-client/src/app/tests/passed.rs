@@ -5,7 +5,6 @@
 
 use std::sync::Mutex;
 
-use super::moves::has;
 use super::*;
 use crate::app::state::key;
 use crate::app::{AppEvent, ReceiveContext};
@@ -118,13 +117,6 @@ fn resend(w: &World, message: &Message, to: [u8; 16]) -> u64 {
     w.dispatch
         .send_plaintext(w.bob.public(), &w.bob_cert, &plaintext, &[to])
         .unwrap()
-}
-
-fn received(events: &[AppEvent], seq: u64) -> bool {
-    has(
-        events,
-        |e| matches!(e, AppEvent::MessageReceived { seq: s, .. } if *s == seq),
-    )
 }
 
 fn duplicate(events: &[AppEvent]) -> bool {

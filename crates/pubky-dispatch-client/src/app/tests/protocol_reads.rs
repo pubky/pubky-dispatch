@@ -315,9 +315,9 @@ async fn test_receive_context_generation_matches_the_cursor() {
 #[tokio::test]
 async fn test_receive_context_generation_of_a_parked_entry_after_a_loss() {
     let w = World::new();
-    let router = moves::Router::of(&w);
+    let router = providers::Router::of(&w);
     let protocol = ReadsProtocol::new(Mode::Defer);
-    let mut app = moves::join_on(
+    let mut app = providers::join_on(
         &w,
         &router,
         w.store.clone(),

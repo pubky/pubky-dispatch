@@ -17,7 +17,8 @@ use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::signing::Signs;
 use serde_json::Value;
 
-use super::moves::{ATTEMPT, CLAIM, join_on};
+use super::moves::{ATTEMPT, CLAIM};
+use super::providers::join_on;
 use super::*;
 use crate::app::{AppBackup, AppEvent, ClaimOp, Evidence, KeptOp, LossInventoryDetails, OpBatch};
 use crate::testing::Fault;
@@ -62,9 +63,9 @@ async fn joined_with_entry(
     store: &Arc<MemoryStore>,
     other_app: Option<&str>,
     writer: &str,
-) -> (World, super::moves::Router, App) {
+) -> (World, super::providers::Router, App) {
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     if let Some(other_app) = other_app {
         w.other_app(other_app, &Permission::ALL);
     }
@@ -90,9 +91,9 @@ pub(super) async fn joined_after_the_writer(store: &Arc<MemoryStore>) -> (World,
     (w, app)
 }
 
-async fn joined_without_entry(store: &Arc<MemoryStore>) -> (World, super::moves::Router, App) {
+async fn joined_without_entry(store: &Arc<MemoryStore>) -> (World, super::providers::Router, App) {
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let app = join_on(
         &w,
         &router,
@@ -206,19 +207,19 @@ fn inject_claim_as(w: &World, app: &App, cert: &AppCert) {
 async fn follow_loss_at_next(
     app: App,
     w: &World,
-    router: &super::moves::Router,
+    router: &super::providers::Router,
     store: &Arc<MemoryStore>,
 ) -> App {
     drop(app);
-    let n_key = super::moves::next_key();
+    let n_key = super::providers::next_key();
     let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
         .unwrap();
-    router.add(super::moves::NEXT, &next);
-    super::moves::publish_at(
+    router.add(super::providers::NEXT, &next);
+    super::providers::publish_at(
         w,
         &next,
         pubky_dispatch_core::records::Inbox::new(
-            super::moves::NEXT,
+            super::providers::NEXT,
             n_key.verifying_key().to_bytes(),
         ),
         2,
@@ -1248,15 +1249,15 @@ async fn test_writer_cert_left_out_entries_are_in_the_recovery_report() {
     hide_the_phone(&w);
     app.receive(None).await.unwrap();
     drop(app);
-    let n_key = super::moves::next_key();
+    let n_key = super::providers::next_key();
     let next = ScriptedDispatch::recovering(&w.alice, n_key.to_bytes(), Arc::clone(&w.clock), 2, 1)
         .unwrap();
-    router.add(super::moves::NEXT, &next);
-    super::moves::publish_at(
+    router.add(super::providers::NEXT, &next);
+    super::providers::publish_at(
         &w,
         &next,
         pubky_dispatch_core::records::Inbox::new(
-            super::moves::NEXT,
+            super::providers::NEXT,
             n_key.verifying_key().to_bytes(),
         ),
         2,

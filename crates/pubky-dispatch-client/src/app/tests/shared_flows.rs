@@ -1661,7 +1661,7 @@ pub(super) async fn phone_owing_a_put_back() -> (World, App, RecordTarget) {
 /// The service is lost, and the identity goes on at another one, whose feed starts again:
 /// generation 2.
 fn lose_to_another_service(s: &Setup) -> Arc<crate::testing::ScriptedDispatch> {
-    use super::moves::{NEXT, next_key, publish_at};
+    use super::providers::{NEXT, next_key, publish_at};
     s.w.clock.advance_ms(60_000);
     let signing = next_key();
     let next = crate::testing::ScriptedDispatch::recovering(
@@ -1701,7 +1701,7 @@ fn change_the_key_again(
     )));
     let changed = from.change_key_into(key.to_bytes());
     s.router.add_dispatch(ORIGIN, &changed);
-    super::moves::publish_at(
+    super::providers::publish_at(
         &s.w,
         &changed,
         pubky_dispatch_core::records::Inbox::new(ORIGIN, key.verifying_key().to_bytes()),
@@ -1735,7 +1735,7 @@ fn ended_by_generation_count(events: &[AppEvent], key: &[u8; 32]) -> usize {
 /// The account moves to the next service at generation 2, the old one frozen: the next
 /// one imports its records, cursors and chain.
 fn move_frozen(s: &Setup) -> Arc<crate::testing::ScriptedDispatch> {
-    use super::moves::{NEXT, freeze_for, next_key, publish_at};
+    use super::providers::{NEXT, freeze_for, next_key, publish_at};
     let key = next_key();
     s.w.dispatch.freeze(&freeze_for(&s.w, &key, 2)).unwrap();
     let next = s.w.dispatch.import_into(key.to_bytes());
