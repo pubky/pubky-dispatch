@@ -34,6 +34,7 @@ use crate::{
     http::{
         DispatchRequest,
         error::{ApiError, ErrorCode},
+        route::Call,
     },
     keys::ServiceSigner,
     store::{
@@ -613,7 +614,7 @@ impl Service {
     }
 
     /// An own app's request before the account's lock (Dispatch wire 7.2 Order): for a `POST
-    /// /ops` (`batch`), the body parsed; the key the request is checked with found, and the
+    /// /ops`, the body parsed; the key the request is checked with found, and the
     /// request verified with it.
     /// The key is the record's in the batch's first `app.put` naming the caller, for a
     /// first call, else the one of the record the account holds, read without the lock; an
@@ -631,14 +632,13 @@ impl Service {
         request: &DispatchRequest,
         claimed: &Claimed,
         app: &str,
-        batch: bool,
         base_ms: u64,
     ) -> Result<VerifiedApp, ApiError> {
         let app = zbase32_decode::<16>(app)
             .map_err(|_| ApiError::bad_request("7.1: Dispatch-App isn't an App ID"))?;
         // Step 2 of Dispatch wire 6.4: a batch is parsed before any signature is checked. Only
         // a batch can be an app's first call.
-        let parsed = batch
+        let parsed = (request.route.call == Call::Ops)
             .then(|| OpsRequest::parse(&request.body).map_err(refused))
             .transpose()?;
         let first_call = parsed
