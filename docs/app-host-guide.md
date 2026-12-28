@@ -225,7 +225,7 @@ For background delivery, schedule the work and run `drive_peers` in a separate t
 |---|---|---|
 | Schedule one message in the background | `flush_message_apart` | `drive_peers` sends it on the recipient's turn. |
 | Send to one person while the user waits | `flush_message_at_once` | `drive_peers` can start this message without waiting for a free place. Never use this for automatic sends. Each recipient can add concurrent work beyond the usual limit. |
-| Retry a message that `may_send` held back in the last `peer_step` | `flush_message_first` | If a read right after that step clears the hold, call this immediately. The message regains first place for this recipient. It keeps its immediate priority only while its attempt is the last one to have ended across all recipients. Of several retries, the last scheduled goes first. |
+| Retry a message that `may_send` held back in the last `peer_step` | `flush_message_first` | If a read right after that step clears the hold, call this immediately. The message regains first place for this recipient. It keeps its immediate priority while it is the last individually scheduled message to finish across all recipients. Of several retries, the last scheduled goes first. |
 | Try delivery in this call and return the status | `flush_message` | Holds the app during the attempt. The message can still be queued, including when a driver is already sending to this recipient. Returns `None` if the app no longer keeps the message. |
 
 For the whole outbox, use `flush_outbox_apart` with `drive_peers`. Use `flush_outbox`, `flush_message`, `send` or `resend` only when other calls can wait for the app. A single-message call ends with that message. Use `drive_peers` or the next flush for anything else due to the same recipient.
