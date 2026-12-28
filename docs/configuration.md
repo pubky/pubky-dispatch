@@ -493,6 +493,7 @@ It reads the configuration file as the service does (it needs `server.origin`, `
 |---|---|---|
 | `pubky_dispatch_http_requests_total{call,status}` | counter | requests handled, by call and HTTP status |
 | `pubky_dispatch_http_request_seconds{call}` | histogram | time to handle a request, in seconds |
+| `pubky_dispatch_failed_authentications_total` | counter | requests whose authentication failed, from any source; `limits.auth_failures_per_source_per_min` limits them per network source |
 | `pubky_dispatch_push_webhooks_total{result}` | counter | completed webhook attempts, by delivery or failure outcome |
 | `pubky_dispatch_build_info{version}` | gauge | always 1 |
 | `pubky_dispatch_trusted_time_available` | gauge | 1 with trusted time, 0 without |
