@@ -3871,6 +3871,52 @@ async fn test_loss_list_upload_waits_for_the_whole_feed() {
 }
 
 #[tokio::test]
+async fn test_loss_list_upload_waits_for_an_unfinished_collection_listing() {
+    // An unfinished listing leaves the feed unread. The upload must wait for the
+    // read that can check it for removals (Dispatch spec 12.6 step 3).
+    let w = World::new();
+    let protocol = w.protocol.clone();
+    let carol = IdentityKey::from_secret(seed("carol/identity")).public();
+    let pages = crate::app::LISTING_PAGES_PER_READ;
+    *protocol.collections.lock().unwrap() = (0..=pages)
+        .map(|n| {
+            Collection::new(
+                &format!("sample.list{n}"),
+                super::shared_flows::items().policy,
+            )
+        })
+        .collect();
+    let (_w, _router, next, mut app) = owed_upload_in(
+        w,
+        protocol,
+        World::config(),
+        &[Permission::ListsRead, Permission::ListsManage],
+        &[carol],
+        &[],
+    )
+    .await;
+    let mut tx = app.tx().unwrap();
+    crate::app::records::owe_listing(&mut tx, &["sample".into()]).unwrap();
+    app.commit(tx).await.unwrap();
+    app.note_listing_due().await.unwrap();
+
+    let uploads = list_uploads(&next);
+    let report = app.receive(None).await.unwrap();
+    assert!(report.more && !report.stopped, "{report:?}");
+    assert!(report.held_cursor.is_none());
+    assert!(app.listing_owed().await.unwrap());
+    assert_eq!(list_uploads(&next), uploads);
+    assert_eq!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+
+    // The last collection fits. Finishing recovery owes a fresh listing.
+    let report = app.receive(None).await.unwrap();
+    assert!(report.more && !report.stopped, "{report:?}");
+    assert_eq!(list_uploads(&next), uploads + 1);
+    assert!(next.lock().shared.kept.contains(&carol));
+    assert_ne!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+}
+
+#[tokio::test]
 async fn test_loss_list_step_runs_after_a_read_a_deny_gap_holds() {
     // A protocol that fails the loss's deny gap holds the read before the feed; only its
     // answer ends that, so the read still runs the list step (Dispatch spec 8.3, 12.6 step 3).

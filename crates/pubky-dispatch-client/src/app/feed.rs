@@ -352,7 +352,12 @@ impl FeedAttempt {
 /// Where a wait may start, and what the final page can establish (Dispatch spec 8.3).
 /// Upkeep may still change the generation, stop the read or leave more work.
 enum FeedEnd {
+    /// No listing is due and no protocol can continue the walk.
     Incomplete,
+    /// The feed or its listing has work the next read can do now.
+    More,
+    /// The read cannot go past an entry or an owed call.
+    Stopped,
     WaitsForKey,
     Reached {
         through: Position,
@@ -362,6 +367,20 @@ enum FeedEnd {
 }
 
 impl FeedEnd {
+    /// An unfinished listing also leaves the feed unread. Pending writes alone do not defer rotation.
+    fn feed_left(&self) -> bool {
+        matches!(self, Self::More)
+    }
+
+    fn report(&self, page_kept: bool, kept_left: bool) -> ReceiveReport {
+        ReceiveReport {
+            page_kept,
+            more: self.feed_left() || kept_left,
+            stopped: matches!(self, Self::Stopped),
+            ..ReceiveReport::default()
+        }
+    }
+
     fn next_wait(&self, cursor_generation: u64, again: bool) -> NextWait {
         match self {
             Self::WaitsForKey => NextWait::Later,
@@ -371,7 +390,9 @@ impl FeedEnd {
                     again,
                 })
             }
-            Self::Incomplete | Self::Reached { .. } => NextWait::Cursor,
+            Self::Incomplete | Self::More | Self::Stopped | Self::Reached { .. } => {
+                NextWait::Cursor
+            }
         }
     }
 
@@ -1015,10 +1036,7 @@ impl App {
             self.retry_put_backs(&mut attempted_put_backs, budget)
                 .await?;
         }
-        let mut report = ReceiveReport {
-            more: unfinished,
-            ..ReceiveReport::default()
-        };
+        let mut page_kept = false;
         // One protocol's listing still waits after this read's key fetch while another
         // can proceed. Keep the full-bundle request live at a bounded interval.
         let mut listing_turn = ReadListing::available(pages);
@@ -1050,9 +1068,6 @@ impl App {
         } else {
             self.owed_held_reads = 0;
         }
-        if owed_held {
-            report.stopped = true;
-        }
         let end = if waits_for_key {
             // Receiving waits for the key, and the read says so. The feed item that would
             // answer the full-bundle request isn't read meanwhile, so the request is made
@@ -1061,8 +1076,10 @@ impl App {
             self.ask_again_while_a_listing_waits().await?;
             self.events.push(AppEvent::ListingWaitsForKey);
             FeedEnd::WaitsForKey
-        } else if unfinished || owed_held {
-            FeedEnd::Incomplete
+        } else if unfinished {
+            FeedEnd::More
+        } else if owed_held {
+            FeedEnd::Stopped
         } else {
             // The stored entries' retries and the feed to its end.
             // None while a reopening is owed: the retries here skip them then.
@@ -1100,14 +1117,13 @@ impl App {
                 // once one is read: the next read goes on from here.
                 if feed_pages >= FEED_PAGES_PER_READ || (feed_pages > 0 && self.spent(budget)) {
                     self.feed_goes_on(&progress).await?;
-                    report.more = true;
-                    break FeedEnd::Incomplete;
+                    break FeedEnd::More;
                 }
                 feed_pages += 1;
                 let generation = self.state.cursor.generation;
                 let first = feed_pages == 1 && progress.after == self.state.cursor.seq;
                 let kept = if first { self.take_page() } else { None };
-                report.page_kept = kept.is_some();
+                page_kept = kept.is_some();
                 let page = match kept {
                     Some(page) => page,
                     None => {
@@ -1146,11 +1162,10 @@ impl App {
                                 generation,
                                 seq: progress.after.max(scanned),
                             },
-                            head: (!report.page_kept && scanned >= progress.after)
-                                .then_some(page.head),
+                            head: (!page_kept && scanned >= progress.after).then_some(page.head),
                         };
                         self.peer_requests.walk_ends();
-                        if !report.page_kept {
+                        if !page_kept {
                             self.feed_read_to_end().await?;
                             if first {
                                 self.keep_page(page);
@@ -1161,8 +1176,7 @@ impl App {
                     Some(PageEnd::Budget(through)) => {
                         progress.advance(through.max(self.state.cursor.seq));
                         self.feed_goes_on(&progress).await?;
-                        report.more = true;
-                        break FeedEnd::Incomplete;
+                        break FeedEnd::More;
                     }
                     // The listing a `missed` item owes, before any later item: ending the page's
                     // processing at the item and committing it keeps the cursor rules as they
@@ -1183,8 +1197,7 @@ impl App {
                             Some(Listing::Listed { .. }) => {}
                             None | Some(Listing::Unfinished { .. }) => {
                                 self.feed_goes_on(&progress).await?;
-                                report.more = true;
-                                break FeedEnd::Incomplete;
+                                break FeedEnd::More;
                             }
                             // Continue for any protocol that needs no listing.
                             Some(Listing::NotDue { .. }) if self.any_in_step() => {}
@@ -1195,8 +1208,7 @@ impl App {
                         }
                     }
                     Some(PageEnd::StoppedBefore(_)) | None => {
-                        report.stopped = true;
-                        break FeedEnd::Incomplete;
+                        break FeedEnd::Stopped;
                     }
                 }
             }
@@ -1204,9 +1216,7 @@ impl App {
         // The walk is over: what isn't in feed order reaches only a protocol told through
         // everything the reads covered (`order` module).
         self.order.end_walk();
-        // Until here `more` is set only for a feed left before its end.
-        let feed_left = report.more;
-        report.more |= kept_left;
+        let mut report = end.report(page_kept, kept_left);
         // A registration of the feed paused the app: the read ends there (Dispatch spec 3.6).
         if self.state.pause.is_some() {
             return Ok(self.paused_report(attempt));
@@ -1264,7 +1274,7 @@ impl App {
             }
             self.delete_retired_keys().await?;
             self.forget_chain_behind_cursor().await?;
-            self.maybe_rotate(feed_left).await?;
+            self.maybe_rotate(end.feed_left()).await?;
             self.flush_cursor_if_due().await?;
         }
         // Held entries and failed callbacks need another read even when another protocol
@@ -5434,6 +5444,40 @@ mod tests {
     use crate::app::tests::World;
     use crate::testing::Fault;
     use pubky_dispatch_core::records::DAY_MS;
+
+    #[test]
+    fn test_feed_end_distinguishes_feed_backlog_from_other_pending_work() {
+        let through = Position {
+            generation: 1,
+            seq: 2,
+        };
+        for (end, feed_left, stopped, wait) in [
+            (FeedEnd::More, true, false, NextWait::Cursor),
+            (FeedEnd::Stopped, false, true, NextWait::Cursor),
+            (FeedEnd::WaitsForKey, false, false, NextWait::Later),
+            (FeedEnd::Incomplete, false, false, NextWait::Cursor),
+            (
+                FeedEnd::Reached {
+                    through,
+                    head: None,
+                },
+                false,
+                false,
+                NextWait::From(WaitFrom {
+                    position: through,
+                    again: true,
+                }),
+            ),
+        ] {
+            assert_eq!(end.next_wait(through.generation, true), wait);
+            assert_eq!(end.feed_left(), feed_left);
+            for kept_left in [false, true] {
+                let report = end.report(false, kept_left);
+                assert_eq!(report.more, feed_left || kept_left);
+                assert_eq!(report.stopped, stopped);
+            }
+        }
+    }
 
     #[test]
     fn test_page_progress_resumes_a_matching_checkpoint_and_revisits_later_holds() {
