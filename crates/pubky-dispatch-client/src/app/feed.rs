@@ -397,16 +397,54 @@ impl FeedEnd {
     }
 }
 
-/// Holds carried from page to page in one walk of the feed (Dispatch spec 8.3).
-struct PageHolds {
-    /// The first item holding the shared cursor. A budget stop saves it in `feed_at`.
+/// The next page starts after the last item read, even when an earlier held
+/// entry keeps the shared cursor behind (Dispatch spec 8.2, 8.3).
+struct PageProgress {
+    /// Only the caller advances this after a page. Processing the page can change its holds.
+    after: u64,
+    /// The first item holding the shared cursor, saved alongside `after` in `feed_at`.
     blocked: Option<u64>,
     /// Items still ahead that hold their owners back. Each read rebuilds these
     /// from the retained calls and listings, including those carried by a restore.
     ahead: BTreeMap<u64, KeptAhead>,
 }
 
-impl PageHolds {
+impl PageProgress {
+    /// Resume a saved walk so held entries need not use up every read's budget.
+    /// A page cap, time limit or unfinished listing can leave a checkpoint.
+    /// A different generation or a checkpoint behind the start cannot resume this walk.
+    fn resume(
+        from: Position,
+        blocked: Option<u64>,
+        saved: Option<FeedAt>,
+        ahead: BTreeMap<u64, KeptAhead>,
+    ) -> Self {
+        let (after, blocked) = match saved {
+            Some(at) if at.generation == from.generation && at.after >= from.seq => {
+                (at.after, at.blocked)
+            }
+            _ => (from.seq, blocked),
+        };
+        Self {
+            after,
+            blocked,
+            ahead,
+        }
+    }
+
+    /// A protocol behind the walk must see its next item. Revisit any
+    /// hold past that point when the walk reaches it again.
+    fn rewind(&mut self, start: u64) {
+        if start < self.after {
+            self.after = start;
+            self.blocked = self.blocked.filter(|held| *held <= start);
+        }
+    }
+
+    fn advance(&mut self, through: u64) {
+        self.after = self.after.max(through);
+    }
+
     /// Take the retained items the walk reaches in feed order. Stopping at a deny
     /// change leaves the rest untouched.
     fn reached(&mut self, through: u64) -> impl Iterator<Item = (u64, KeptAhead)> {
@@ -456,7 +494,9 @@ struct Read {
     pause: Option<super::Pause>,
 }
 
-/// How a page of the feed ended, when the read didn't stop on it.
+/// How far the walk through a page got (Dispatch spec 8.3, wire 7.4.4).
+/// A freeze, an unresolved gap or a pause can end the read outside the walk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PageEnd {
     /// Processed to its end; whether the feed has more.
     Read { more: bool },
@@ -467,6 +507,38 @@ enum PageEnd {
     /// Processed through the item at this `seq`, and stopped there on the call's time
     /// budget, or for a call that waits: the next read goes on after it.
     Budget(u64),
+    /// No protocol can advance further on this read. The item at this position
+    /// isn't covered, even if a previous item owed a listing.
+    StoppedBefore(u64),
+}
+
+impl PageEnd {
+    /// A listing already owed takes precedence when the budget runs out.
+    fn on_budget(self, last: u64) -> Self {
+        match self {
+            Self::Read { .. } => Self::Budget(last),
+            _ => self,
+        }
+    }
+
+    /// Protocols in step can advance through the walk even if the shared cursor
+    /// is held back. On a stop each keeps its own progress.
+    fn through(self, scanned: u64) -> Option<u64> {
+        match self {
+            Self::Read { .. } => Some(scanned),
+            Self::ListFirst(seq) | Self::Budget(seq) => Some(seq),
+            Self::StoppedBefore(_) => None,
+        }
+    }
+
+    fn cursor(self, scanned: u64, blocked: Option<u64>) -> u64 {
+        let end = match self {
+            Self::Read { .. } => scanned,
+            Self::ListFirst(seq) | Self::Budget(seq) => seq,
+            Self::StoppedBefore(stop) => stop.saturating_sub(1),
+        };
+        blocked.map_or(end, |seq| end.min(seq.saturating_sub(1)))
+    }
 }
 
 impl Read {
@@ -1015,61 +1087,37 @@ impl App {
             self.retry_parked(Some(budget), &mut attempt.admission_declined)
                 .await?;
             let mut wait = wait.map(|seconds| self.long_poll_seconds(seconds).0);
-            // The read position moves on page by page, past a held entry, while the cursor
-            // stays before it (Dispatch spec 8.2); the held `seq` carries over to later pages.
-            // A read that a budget stopped left where it got: the next one goes on from
-            // there, the held `seq` with it, so the entries held behind the cursor don't take
-            // each read's budget again.
-            let mut after = self.state.cursor.seq;
-            let mut holds = PageHolds {
-                blocked: None,
-                ahead: retry.ahead,
-            };
-            let limit = self.put_back_limit(None);
-            if limit != u64::MAX {
-                holds.blocked = Some(limit + 1);
-                if self
+            let mut from = self.cursor();
+            let blocked = self.put_back_limit(None).checked_add(1);
+            if blocked.is_some()
+                && self
                     .state
                     .held
                     .keys()
                     .all(|seq| self.state.seen.contains(seq))
-                {
-                    after = self.furthest_told();
-                }
-            }
-            if let Some(at) = resumed
-                && at.generation == self.state.cursor.generation
-                && at.after >= after
             {
-                after = at.after;
-                holds.blocked = at.blocked;
+                from.seq = self.furthest_told();
             }
-            // Not past a protocol that is behind with a feed item next: the walk starts at
-            // its position, so it is told what it missed, in order, before anything further
-            // on, and the others meet again only what they took already (Dispatch spec 8.3,
-            // `order` module). One held at a kept call or listing can't move in the walk,
-            // and doesn't bring it back.
+            let mut progress = PageProgress::resume(from, blocked, resumed, retry.ahead);
+            // Only a protocol that can move brings the walk back (Dispatch spec 8.3).
             let kept = self.kept_things().await?;
             let start = self
                 .order
-                .walk_start(&self.state, &self.protocols, after, &kept);
-            if start < after {
-                after = start;
-                holds.blocked = holds.blocked.filter(|held| *held <= start);
-            }
-            self.order.walk = Some(Walk(after));
+                .walk_start(&self.state, &self.protocols, progress.after, &kept);
+            progress.rewind(start);
+            self.order.walk = Some(Walk(progress.after));
             let mut feed_pages = 0u32;
             loop {
                 // At most FEED_PAGES_PER_READ pages, and none past the call's time budget
                 // once one is read: the next read goes on from here.
                 if feed_pages >= FEED_PAGES_PER_READ || (feed_pages > 0 && self.spent(budget)) {
-                    self.feed_goes_on(after, holds.blocked).await?;
+                    self.feed_goes_on(&progress).await?;
                     report.more = true;
                     break FeedEnd::Incomplete;
                 }
                 feed_pages += 1;
                 let generation = self.state.cursor.generation;
-                let first = feed_pages == 1 && after == self.state.cursor.seq;
+                let first = feed_pages == 1 && progress.after == self.state.cursor.seq;
                 let kept = if first { self.take_page() } else { None };
                 report.page_kept = kept.is_some();
                 let page = match kept {
@@ -1078,7 +1126,7 @@ impl App {
                         let query = FeedQuery {
                             after: Some(Position {
                                 generation,
-                                seq: after,
+                                seq: progress.after,
                             }),
                             limit: Some(self.config.page()),
                             wait: wait.take(),
@@ -1091,16 +1139,15 @@ impl App {
                 let ended = self
                     .process_page(
                         &page,
-                        after,
                         listed_before.take(),
-                        &mut holds,
+                        &mut progress,
                         Some(budget),
                         attempt,
                     )
                     .await;
                 match ended? {
                     Some(PageEnd::Read { more: true }) => {
-                        after = after.max(scanned).max(self.state.cursor.seq);
+                        progress.advance(scanned.max(self.state.cursor.seq));
                     }
                     Some(PageEnd::Read { more: false }) => {
                         // Read to the end: a wait goes on past everything shown, the entries
@@ -1109,9 +1156,10 @@ impl App {
                         let end = FeedEnd::Reached {
                             through: Position {
                                 generation,
-                                seq: after.max(scanned),
+                                seq: progress.after.max(scanned),
                             },
-                            head: (!report.page_kept && scanned >= after).then_some(page.head),
+                            head: (!report.page_kept && scanned >= progress.after)
+                                .then_some(page.head),
                         };
                         self.peer_requests.walk_ends();
                         if !report.page_kept {
@@ -1123,8 +1171,8 @@ impl App {
                         break end;
                     }
                     Some(PageEnd::Budget(through)) => {
-                        after = after.max(through).max(self.state.cursor.seq);
-                        self.feed_goes_on(after, holds.blocked).await?;
+                        progress.advance(through.max(self.state.cursor.seq));
+                        self.feed_goes_on(&progress).await?;
                         report.more = true;
                         break FeedEnd::Incomplete;
                     }
@@ -1138,8 +1186,10 @@ impl App {
                     Some(PageEnd::ListFirst(through)) => {
                         // The page is committed through the `missed` item: a read that stops
                         // here for the listing keeps where it got, as a budget's stop does.
+                        let before_any_item = through <= progress.after;
+                        progress.advance(through);
                         if listed {
-                            self.feed_goes_on(after.max(through), holds.blocked).await?;
+                            self.feed_goes_on(&progress).await?;
                             report.more = true;
                             break FeedEnd::Incomplete;
                         }
@@ -1163,10 +1213,10 @@ impl App {
                                 listed = true;
                                 // Nothing of the page came before it: it covers a gap ahead
                                 // the page shows when it is read again.
-                                listed_before = every.filter(|_| through <= after);
+                                listed_before = every.filter(|_| before_any_item);
                             }
                             Listing::Unfinished { .. } => {
-                                self.feed_goes_on(after.max(through), holds.blocked).await?;
+                                self.feed_goes_on(&progress).await?;
                                 report.more = true;
                                 break FeedEnd::Incomplete;
                             }
@@ -1177,9 +1227,8 @@ impl App {
                             }
                             Listing::NotDue { waiting: false } => break FeedEnd::Incomplete,
                         }
-                        after = after.max(through);
                     }
-                    None => {
+                    Some(PageEnd::StoppedBefore(_)) | None => {
                         report.stopped = true;
                         break FeedEnd::Incomplete;
                     }
@@ -1298,13 +1347,12 @@ impl App {
         Ok(report)
     }
 
-    /// Keep where a read that stopped with more to do got to (`feed_at`): the next read goes
-    /// on from `after`, with the lowest `seq` held so far.
-    async fn feed_goes_on(&mut self, after: u64, blocked: Option<u64>) -> Result<(), AppError> {
+    /// Keep the next page's starting position and the first hold together (`feed_at`).
+    async fn feed_goes_on(&mut self, progress: &PageProgress) -> Result<(), AppError> {
         let at = FeedAt {
             generation: self.state.cursor.generation,
-            after,
-            blocked,
+            after: progress.after,
+            blocked: progress.blocked,
         };
         let mut tx = self.tx()?;
         tx.put(FEED_AT, &at)?;
@@ -1322,28 +1370,25 @@ impl App {
         Ok(())
     }
 
-    /// One page, read after `after`, with the lowest `seq` held so far in this read, and with
-    /// the listing `listed` made just before it: how it ended, or `None` when the read stops
-    /// on it.
+    /// Process a page after any preceding listing. A freeze, unresolved gap or pause
+    /// returns `None`. A walk stopped before an item reports `PageEnd::StoppedBefore`.
     fn process_page<'a>(
         &'a mut self,
         page: &'a FeedPage,
-        after: u64,
         listed: Option<ListedBefore>,
-        holds: &'a mut PageHolds,
+        progress: &'a mut PageProgress,
         budget: Option<&'a super::CallBudget>,
         attempt: &'a mut FeedAttempt,
     ) -> crate::transport::BoxFuture<'a, Result<Option<PageEnd>, AppError>> {
         // Boxed, as `receive_inner` says.
-        Box::pin(self.process_page_body(page, after, listed, holds, budget, attempt))
+        Box::pin(self.process_page_body(page, listed, progress, budget, attempt))
     }
 
     async fn process_page_body(
         &mut self,
         page: &FeedPage,
-        after: u64,
         listed: Option<ListedBefore>,
-        holds: &mut PageHolds,
+        progress: &mut PageProgress,
         budget: Option<&super::CallBudget>,
         attempt: &mut FeedAttempt,
     ) -> Result<Option<PageEnd>, AppError> {
@@ -1351,7 +1396,7 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return Err(Refusal::NotNow("the app isn't registered".into()).into());
         };
-        let checked = match chain.feed_page(page, after, multi) {
+        let checked = match chain.feed_page(page, progress.after, multi) {
             Ok(checked) => checked,
             Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
             Err(error) => return Err(error),
@@ -1370,7 +1415,7 @@ impl App {
                 })
                 .await);
         }
-        let start = after;
+        let start = progress.after;
         if page.scanned_through < start || (page.more && page.scanned_through == start) {
             return Err(AppError::InvalidData(
                 "Dispatch wire 7.4.4: a page that doesn't move past the position asked".into(),
@@ -1379,7 +1424,7 @@ impl App {
         // Held entries lie after the cursor, so each read meets each again before any later
         // item, and blocks the cursor there if it is still held; later pages of the read
         // carry the block on.
-        let mut read = Read::new(self.tx()?, holds.blocked);
+        let mut read = Read::new(self.tx()?, progress.blocked);
         self.keep_list_placements(&checked, &mut read.tx).await?;
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut read.tx)?;
@@ -1424,7 +1469,7 @@ impl App {
         // The listing comes before anything the page hands over, a gap ahead of the cursor
         // included: the page is read again after it.
         if relist {
-            holds.blocked = read.blocked;
+            progress.blocked = read.blocked;
             self.end_page(read).await?;
             self.note_listing_due().await?;
             return Ok(Some(PageEnd::ListFirst(start)));
@@ -1437,8 +1482,7 @@ impl App {
         if self.state.restore_cursor.is_some() || self.state.device.multi_device {
             self.note_put_backs_passed(page.cursor).await?;
         }
-        let mut stopped = None;
-        let mut list_through = None;
+        let mut end = PageEnd::Read { more: page.more };
         if let Some(check) = compared.restore {
             // Kept before any item of the page is handled: a move an item's effect sends
             // follows the report, so it takes nothing from the verdict (Dispatch spec 12.4
@@ -1462,19 +1506,17 @@ impl App {
             self.hand_held_gap(held, position, page.server_time_ms, !listed, &mut read)
                 .await?;
             if !listed {
-                list_through = Some(start);
+                end = PageEnd::ListFirst(start);
             }
             // A protocol that didn't take the gap's call stays before it; when none is left
             // in step, nothing of the page is handed before it.
             self.step_told(start, &read.left, &read.run);
             read.left.clear();
             if !self.any_in_step() && read.run.is_empty() {
-                stopped = Some(start.saturating_add(1));
+                end = PageEnd::StoppedBefore(start.saturating_add(1));
             }
         }
-        // The last item processed, and where the call's time budget stopped the page.
         let mut processed: Option<u64> = None;
-        let mut budget_through = None;
         let batch_of = |seq: u64| {
             checked
                 .envelopes
@@ -1494,14 +1536,14 @@ impl App {
             .map(|hold| (hold.observation.seq, hold.observation.id()))
             .collect();
         for item in &page.items {
-            if stopped.is_some() {
+            if matches!(end, PageEnd::StoppedBefore(_)) {
                 break;
             }
             let seq = item.seq();
             if seq <= start {
                 continue;
             }
-            if list_through.is_some() && !matches!(item, FeedItem::Missed { .. }) {
+            if matches!(end, PageEnd::ListFirst(_)) && !matches!(item, FeedItem::Missed { .. }) {
                 break;
             }
             // Past the call's time budget the read stops between two items, once it has
@@ -1511,7 +1553,7 @@ impl App {
                 && (batch_of(last).is_none() || batch_of(last) != batch_of(seq))
                 && self.spent(budget)
             {
-                budget_through = Some(last);
+                end = end.on_budget(last);
                 break;
             }
             // A call or listing kept past the cursor that the walk reaches: the protocols
@@ -1520,7 +1562,7 @@ impl App {
             // 8.3).
             let mut kept_call = false;
             let mut held_before = false;
-            for (k, kept) in holds.reached(seq) {
+            for (k, kept) in progress.reached(seq) {
                 // A deny list change kept for a protocol: nothing past it is handed to any
                 // protocol until that one takes it, so the cursor never passes a change a
                 // protocol wasn't handed (Dispatch spec 8.3).
@@ -1541,13 +1583,13 @@ impl App {
             // The item of a kept deny list change is gone from the feed: the read stops
             // before the item after it.
             if held_before {
-                stopped = Some(seq);
+                end = PageEnd::StoppedBefore(seq);
                 break;
             }
             // No protocol is in step with the walk: nothing is handed, and the read stops
             // before the item, as it does with one protocol that didn't take a call.
             if !kept_call && !self.any_in_step() && read.run.is_empty() {
-                stopped = Some(seq);
+                end = PageEnd::StoppedBefore(seq);
                 break;
             }
             // Room for one more item, whatever it writes: the read's writes so far are
@@ -1715,63 +1757,52 @@ impl App {
                 }
                 Step::Hold => read.block(seq),
                 Step::Stop => {
-                    stopped = Some(seq);
+                    end = PageEnd::StoppedBefore(seq);
                     break;
                 }
             }
             processed = Some(seq);
             if self.state.alarm.is_some() {
-                stopped = Some(seq);
+                end = PageEnd::StoppedBefore(seq);
                 break;
             }
             // Each protocol that took the item, or had nothing in it, moves to it; one that
             // didn't stays right before it (`order` module).
-            if step != Step::Stop {
-                self.step_told(seq, &read.left, &read.run);
-            }
+            self.step_told(seq, &read.left, &read.run);
             read.left.clear();
             // A deny list change a protocol didn't take, or a deny list gap: passed and
             // kept, and nothing after it is handed to any protocol until it is taken. So
             // when no protocol is left in step: with one protocol, a call it didn't take
             // stops the read (Dispatch spec 8.3).
             if read.held_after || (!self.any_in_step() && read.run.is_empty()) {
-                stopped = Some(seq.saturating_add(1));
+                end = PageEnd::StoppedBefore(seq.saturating_add(1));
                 break;
             }
             // Dispatch wire 7.4.4: the listing a `missed` item owes comes before any later
             // item is processed but another `missed` item, which only tells the protocol and
             // owes the same listing.
             if read.list_first {
-                list_through = Some(seq);
+                end = PageEnd::ListFirst(seq);
             }
         }
-        let through = list_through
-            .or(budget_through)
-            .unwrap_or(page.scanned_through);
         // A call or listing kept at a position the page covered without showing its item:
         // the protocols it names stay right before it, and a deny list change among it
         // stops the read there, as at its item.
-        if stopped.is_none() {
+        if let Some(through) = end.through(page.scanned_through) {
             let none = std::collections::BTreeSet::new();
-            for (k, kept) in holds.reached(through) {
+            for (k, kept) in progress.reached(through) {
                 let names = kept.names.into_iter().collect();
                 self.step_told(k, &names, &none);
                 if kept.deny {
-                    stopped = Some(k.saturating_add(1));
+                    end = PageEnd::StoppedBefore(k.saturating_add(1));
                     break;
                 }
             }
         }
-        let end = match (stopped, read.blocked) {
-            (Some(stop), _) => stop
-                .saturating_sub(1)
-                .min(read.blocked.map_or(u64::MAX, |b| b.saturating_sub(1))),
-            (None, Some(blocked)) => blocked.saturating_sub(1).min(through),
-            (None, None) => through,
-        };
-        self.advance_feed_cursor(end, None, &mut read.tx)?;
+        let cursor = end.cursor(page.scanned_through, read.blocked);
+        self.advance_feed_cursor(cursor, None, &mut read.tx)?;
         // The page is covered through its end, for the protocols in step with it.
-        if stopped.is_none() {
+        if let Some(through) = end.through(page.scanned_through) {
             let none = std::collections::BTreeSet::new();
             self.step_told(through, &none, &none);
         }
@@ -1780,12 +1811,7 @@ impl App {
         // the app's lies before the end and was met, and the chain decided the continuity
         // from the backup's position, which only a page with more to follow defers (Dispatch
         // spec 8.3, 12.4 step 2.4).
-        if self.state.restore_page_owed
-            && stopped.is_none()
-            && list_through.is_none()
-            && budget_through.is_none()
-            && !page.more
-        {
+        if self.state.restore_page_owed && matches!(end, PageEnd::Read { more: false }) {
             read.tx.delete(key::RESTORE_PAGE)?;
             read.restore_paged = true;
             // What it took as the app's own is told once, now that its feed item gave the
@@ -1798,7 +1824,7 @@ impl App {
             }
         }
         let epoch_rose = read.epoch_rose;
-        holds.blocked = read.blocked;
+        progress.blocked = read.blocked;
         self.end_page(read).await?;
         if self.state.pause.is_some() {
             return Ok(None);
@@ -1809,16 +1835,7 @@ impl App {
         // A key a fetch took on the page opens what the page's committed writes hold
         // `Unreadable` (Dispatch spec 3.5).
         self.reopen_if_due().await?;
-        if stopped.is_some() {
-            return Ok(None);
-        }
-        if let Some(through) = list_through {
-            return Ok(Some(PageEnd::ListFirst(through)));
-        }
-        if let Some(through) = budget_through {
-            return Ok(Some(PageEnd::Budget(through)));
-        }
-        Ok(Some(PageEnd::Read { more: page.more }))
+        Ok(Some(end))
     }
 
     /// Commit the page: the cursor, deferred when it moved past what the service holds,
@@ -5383,6 +5400,65 @@ mod tests {
     use crate::app::tests::World;
     use crate::testing::Fault;
     use pubky_dispatch_core::records::DAY_MS;
+
+    #[test]
+    fn test_page_progress_resumes_a_matching_checkpoint_and_revisits_later_holds() {
+        let from = Position {
+            generation: 2,
+            seq: 6,
+        };
+        let saved = FeedAt {
+            generation: 2,
+            after: 12,
+            blocked: Some(9),
+        };
+        let resume = |at| PageProgress::resume(from, Some(4), Some(at), BTreeMap::new());
+        for stale in [
+            FeedAt {
+                generation: 1,
+                ..saved
+            },
+            FeedAt { after: 5, ..saved },
+        ] {
+            let page = resume(stale);
+            assert_eq!((page.after, page.blocked), (6, Some(4)));
+        }
+        // Resuming at the same position also replaces the old hold.
+        let same = resume(FeedAt {
+            after: from.seq,
+            blocked: None,
+            ..saved
+        });
+        assert_eq!((same.after, same.blocked), (6, None));
+        let mut page = resume(saved);
+        assert_eq!((page.after, page.blocked), (12, Some(9)));
+        page.rewind(9);
+        assert_eq!((page.after, page.blocked), (9, Some(9)));
+        page.rewind(8);
+        assert_eq!((page.after, page.blocked), (8, None));
+    }
+
+    #[test]
+    fn test_page_end_separates_protocol_progress_from_the_shared_cursor() {
+        for more in [false, true] {
+            let read = PageEnd::Read { more };
+            let budget = read.on_budget(9);
+            let list = PageEnd::ListFirst(7);
+            assert_eq!(budget, PageEnd::Budget(9));
+            assert_eq!(list.on_budget(9), list);
+            for (end, covered) in [(read, 12), (budget, 9), (list, 7)] {
+                assert_eq!(end.through(12), Some(covered));
+                assert_eq!(end.cursor(12, None), covered);
+                assert_eq!(end.cursor(12, Some(4)), 3);
+                assert_eq!(end.cursor(12, Some(14)), covered);
+            }
+        }
+        let stopped = PageEnd::StoppedBefore(8);
+        assert_eq!(stopped.through(12), None);
+        assert_eq!(stopped.cursor(12, None), 7);
+        assert_eq!(stopped.cursor(12, Some(4)), 3);
+        assert_eq!(PageEnd::StoppedBefore(0).cursor(12, None), 0);
+    }
 
     #[test]
     fn test_provider_retry_keeps_declines_but_starts_with_fresh_service_observations() {
