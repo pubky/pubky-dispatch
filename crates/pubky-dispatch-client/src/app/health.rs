@@ -340,7 +340,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::World;
+    use crate::app::tests::{World, moves};
+    use crate::testing::Fault;
     use pubky_dispatch_core::http::{self, NoticeReason};
 
     #[test]
@@ -369,6 +370,105 @@ mod tests {
         ] {
             assert_eq!(outage_action(answer, 2), expected, "{answer:?}");
         }
+    }
+
+    async fn not_hosted_at_new_epoch() -> (World, moves::Router, App, u64) {
+        let w = World::new();
+        let router = moves::Router::of(&w);
+        let app = moves::join(&w, &router).await;
+        let newer = w.next_doc(|body| body.data_epoch += 1);
+        w.dispatch.fail_next(Fault::Error {
+            path: "/feed".into(),
+            code: http::ErrorCode::NotFound,
+            current: http::not_hosted_current(),
+        });
+        (w, router, app, newer.version())
+    }
+
+    #[tokio::test]
+    async fn test_outage_not_hosted_keeps_the_new_epoch_when_fetching_its_keys_fails() {
+        let (w, router, mut app, version) = not_hosted_at_new_epoch().await;
+        let me = app.app_id();
+        let before = router.log().len();
+        let reads = w.homeserver.identity_reads(&app.identity());
+        w.dispatch.fail_next(Fault::Unreachable {
+            path: "/keys".into(),
+            after: 0,
+        });
+
+        // The signed refusal prompts a document read. The caller sees the
+        // failure to fetch keys for the new epoch (Dispatch spec 3.5, 12.6).
+        let error = app.check_for_move().await.unwrap_err();
+        assert!(matches!(error, AppError::Transport(_)), "{error:?}");
+        let mut calls = router.log().split_off(before);
+        calls.retain(|call| call.contains("/feed") || call.ends_with("/keys"));
+        assert!(
+            matches!(&calls[..], [feed, keys] if feed.contains("/feed") && keys.ends_with("/keys")),
+            "{calls:?}"
+        );
+        assert_eq!(w.homeserver.identity_reads(&app.identity()), reads + 1);
+        let outage = app.state.health.outage;
+        assert_eq!(outage.map(|o| o.since_ms), Some(app.now()));
+        assert_eq!(app.own_identity().version(), version);
+        drop(app);
+
+        let loaded = w.load(me).await;
+        assert_eq!(loaded.own_identity().version(), version);
+        assert_eq!(loaded.state.health.outage, outage);
+        assert!(loaded.recovery_required().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_outage_not_hosted_keeps_the_new_epoch_when_key_fetch_is_cancelled() {
+        use crate::error::TransportError;
+        use crate::testing::{DISPATCH_ORIGIN, ScriptedDispatch};
+        use crate::transport::{BoxFuture, Request, Response, Transport};
+        use futures_util::FutureExt;
+        use std::sync::Arc;
+
+        struct HoldKeys(Arc<ScriptedDispatch>);
+
+        impl Transport for HoldKeys {
+            fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+                if request.path_and_query.ends_with("/keys") {
+                    return Box::pin(std::future::pending());
+                }
+                Box::pin(std::future::ready(self.0.handle(&request)))
+            }
+
+            fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let (w, router, mut app, version) = not_hosted_at_new_epoch().await;
+        let me = app.app_id();
+        let prior_health = app.state.health;
+        router.add_transport(DISPATCH_ORIGIN, Arc::new(HoldKeys(w.dispatch.clone())));
+        // The store commits inline and the router logs before sending. Drop
+        // the caller at the key request, when the document must be durable.
+        assert!(app.check_for_move().now_or_never().is_none());
+        assert!(
+            router
+                .log()
+                .last()
+                .is_some_and(|call| call.ends_with("/keys"))
+        );
+        assert_eq!(app.own_identity().version(), version);
+        let health = app.state.health;
+        assert_eq!(health, prior_health);
+        // Check the store before a subsequent call can repair anything.
+        let saved = App::read_state(&app.reader()).await.unwrap();
+        assert_eq!(saved.own_doc.version(), version);
+        assert_eq!(saved.health, health);
+        app.ready_local().await.unwrap();
+        assert_eq!(app.own_identity().version(), version);
+        assert_eq!(app.state.health, health);
+        drop(app);
+
+        let loaded = w.load(me).await;
+        assert_eq!(loaded.own_identity().version(), version);
+        assert_eq!(loaded.state.health, health);
     }
 
     #[tokio::test]
