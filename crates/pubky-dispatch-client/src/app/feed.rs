@@ -1104,7 +1104,7 @@ impl App {
                     .keys()
                     .all(|seq| self.state.seen.contains(seq))
             {
-                from.seq = self.furthest_told();
+                from.seq = self.order.furthest_told(&self.state, &self.protocols);
             }
             let mut progress = PageProgress::resume(from, blocked, resumed, retry.ahead);
             // Only a protocol that can move brings the walk back (Dispatch spec 8.3).
@@ -1556,7 +1556,8 @@ impl App {
             }
             // A protocol that didn't take the gap's call stays before it; when none is left
             // in step, nothing of the page is handed before it.
-            self.step_told(start, &read.left, &read.run);
+            self.order
+                .step_told(&self.state, &self.protocols, start, &read.left, &read.run);
             read.left.clear();
             if !self.any_in_step() && read.run.is_empty() {
                 end = PageEnd::StoppedBefore(start.saturating_add(1));
@@ -1623,7 +1624,8 @@ impl App {
                     kept_call = kept.call;
                 } else {
                     let names = kept.names.into_iter().collect();
-                    self.step_told(k, &names, &read.run);
+                    self.order
+                        .step_told(&self.state, &self.protocols, k, &names, &read.run);
                 }
             }
             // The item of a kept deny list change is gone from the feed: the read stops
@@ -1814,7 +1816,8 @@ impl App {
             }
             // Each protocol that took the item, or had nothing in it, moves to it; one that
             // didn't stays right before it (`order` module).
-            self.step_told(seq, &read.left, &read.run);
+            self.order
+                .step_told(&self.state, &self.protocols, seq, &read.left, &read.run);
             read.left.clear();
             // A deny list change a protocol didn't take, or a deny list gap: passed and
             // kept, and nothing after it is handed to any protocol until it is taken. So
@@ -1838,7 +1841,8 @@ impl App {
             let none = std::collections::BTreeSet::new();
             for (k, kept) in progress.reached(through) {
                 let names = kept.names.into_iter().collect();
-                self.step_told(k, &names, &none);
+                self.order
+                    .step_told(&self.state, &self.protocols, k, &names, &none);
                 if kept.deny {
                     end = PageEnd::StoppedBefore(k.saturating_add(1));
                     break;
@@ -1850,7 +1854,8 @@ impl App {
         // The page is covered through its end, for the protocols in step with it.
         if let Some(through) = end.through(page.scanned_through) {
             let none = std::collections::BTreeSet::new();
-            self.step_told(through, &none, &none);
+            self.order
+                .step_told(&self.state, &self.protocols, through, &none, &none);
         }
         // A page processed to its end that reaches the end of the feed. The restore's own key
         // was registered before the feed was read, so every registration the restore takes as
@@ -4210,7 +4215,7 @@ impl App {
             };
             super::records::put_list_due(tx, &due)?;
         }
-        let seq = verified_seq.min(self.furthest_told());
+        let seq = verified_seq.min(self.order.furthest_told(&self.state, &self.protocols));
         self.note_deny_gap(self.state.cursor.generation, seq, tx)
             .await
     }
