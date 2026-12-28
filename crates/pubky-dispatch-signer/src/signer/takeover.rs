@@ -479,7 +479,7 @@ impl Signer {
                         status: 400 | 403 | 409,
                         ..
                     } = &error
-                        && !self.state.alerts.contains(&Alert::TakeOverRefused)
+                        && !self.alerts().contains(&Alert::TakeOverRefused)
                     {
                         let mut state = self.state.clone();
                         state.alert(Alert::TakeOverRefused);
@@ -520,7 +520,7 @@ impl Signer {
     ) -> Result<()> {
         let mut state = self.state.clone();
         state.taking_over = false;
-        state.alerts.retain(|a| *a != Alert::KeyNotInstalled);
+        state.retain_alerts(|a| *a != Alert::KeyNotInstalled);
         // An identity taken over near or past its room is told at once (Dispatch spec 12.8;
         // Dispatch wire 3.3, 3.7, 7.1). Only an alert: the receiving signer always takes the
         // document so an identity is never stranded, and refuses growth until room exists.
@@ -543,7 +543,7 @@ impl Signer {
         state.backup_owed = true;
         state.publish_after_backup = true;
         state.handover_outcome = true;
-        state.alerts.retain(|a| *a != Alert::TakeOverRefused);
+        state.retain_alerts(|a| *a != Alert::TakeOverRefused);
         self.commit(state, None).await
     }
 

@@ -586,8 +586,7 @@ impl Signer {
             Some(approved) => Ok(approved),
             None => Err(Refusal::ClaimHeld {
                 alert: self
-                    .state
-                    .alerts
+                    .alerts()
                     .iter()
                     .rev()
                     .find(|alert| alert.is_signing_alarm())

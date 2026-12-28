@@ -269,7 +269,7 @@ impl Signer {
 
     fn restored(self, cut_off: Vec<[u8; 16]>) -> RestoredSigner {
         RestoredSigner {
-            records_replaced: self.state.alerts.contains(&Alert::RecordsReplaced),
+            records_replaced: self.alerts().contains(&Alert::RecordsReplaced),
             signer: self,
             cut_off,
         }

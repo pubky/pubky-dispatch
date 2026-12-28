@@ -25,7 +25,7 @@ use pubky_dispatch_core::scopes;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 
-use crate::alert::Alert;
+use crate::alert::{Alert, AlertOccurrence};
 use crate::error::{RecordsFault, Result, SignerError, SignerRecord};
 use crate::key::BackupView;
 use crate::signer::{ApprovalConsent, gate};
@@ -427,13 +427,13 @@ pub(crate) struct SignerState {
     /// that lists each app: no app left or was revoked before it (Dispatch spec 12.3).
     pub(crate) listed_at: Vec<([u8; 16], u64)>,
     /// The alerts the user hasn't cleared.
-    pub(crate) alerts: Vec<Alert>,
+    alerts: Vec<Alert>,
     /// The number of each held alert, in the order of `alerts`: the occurrence it is, kept
     /// for as long as it is held unchanged ([`SignerState::number_alerts`]).
-    pub(crate) alert_numbers: Vec<u64>,
+    alert_numbers: Vec<u64>,
     /// The number the next new occurrence of an alert takes: no earlier occurrence in these
     /// records had it.
-    pub(crate) next_alert_number: u64,
+    next_alert_number: u64,
     /// The certificate lifetime new certificates get, in milliseconds (Dispatch spec 3.2).
     pub(crate) cert_lifetime_ms: u64,
     /// The automatic renewals in a row no record of their app has taken up, each by the app
@@ -1148,6 +1148,118 @@ impl SignerState {
             }
         }
         Ok(())
+    }
+
+    /// Held alerts in display order.
+    pub(crate) fn alerts(&self) -> &[Alert] {
+        &self.alerts
+    }
+
+    /// Read only on committed state. Staged edits get their numbers at commit.
+    pub(crate) fn numbered_alerts(&self) -> impl Iterator<Item = (&Alert, u64)> {
+        self.alerts.iter().zip(self.alert_numbers.iter().copied())
+    }
+
+    /// Clear only the occurrence shown and its renewal request (Dispatch spec 3.2).
+    pub(crate) fn without_alert(&self, shown: &AlertOccurrence) -> Option<Self> {
+        let at = self
+            .numbered_alerts()
+            .position(|(alert, number)| number == shown.number && alert == &shown.alert)?;
+        let mut state = self.clone();
+        state.alerts.remove(at);
+        state.alert_numbers.remove(at);
+        state.keep_asked_with_alerts();
+        Some(state)
+    }
+
+    /// Edits are staged. The commit numbers the resulting alerts against the
+    /// previous records, so a change of facts keeps its place but gets a new number.
+    pub(crate) fn retain_alerts(&mut self, keep: impl FnMut(&Alert) -> bool) {
+        self.alerts.retain(keep);
+    }
+
+    /// A held reduction warning follows the apps still owed a closing delivery
+    /// (Dispatch wire 3.8), even when the signer can now attempt it.
+    pub(crate) fn note_open_reductions(&mut self, owed: &[[u8; 16]], stalled: bool) {
+        let mut raise = stalled && !owed.is_empty();
+        self.alerts.retain_mut(|alert| match alert {
+            Alert::ReductionNotClosed { .. } if owed.is_empty() => false,
+            Alert::ReductionNotClosed { apps } => {
+                owed.clone_into(apps);
+                raise = false;
+                true
+            }
+            _ => true,
+        });
+        if raise {
+            self.alert(Alert::ReductionNotClosed {
+                apps: owed.to_vec(),
+            });
+        }
+    }
+
+    /// Update the first matching alert in place. Some warnings may be updated
+    /// while held but must not be raised again after the user cleared them.
+    pub(crate) fn update_alert(
+        &mut self,
+        fresh: Alert,
+        matches: impl Fn(&Alert) -> bool,
+        raise_if_missing: impl FnOnce() -> bool,
+    ) {
+        if let Some(held) = self.alerts.iter_mut().find(|alert| matches(alert)) {
+            *held = fresh;
+        } else if raise_if_missing() {
+            self.alert(fresh);
+        }
+    }
+
+    /// Keep what the user asked only beside the alert it goes with: an alert cleared, by the user
+    /// or by its rule, takes it along (Dispatch spec 3.2).
+    pub(crate) fn keep_asked_with_alerts(&mut self) {
+        let alerts = &self.alerts;
+        self.asked_renewals.retain(|asked| {
+            alerts.iter().any(|alert| {
+                matches!(alert, Alert::RenewalRefused { app_id, by_user: true, .. }
+                    if *app_id == asked.app_id)
+            })
+        });
+    }
+
+    /// Leave out warnings tied to the old installation or its pending work.
+    fn restorable_alerts(&self) -> impl Iterator<Item = Alert> {
+        self.alerts
+            .iter()
+            .filter(|alert| {
+                !matches!(
+                    alert,
+                    Alert::FirstEnrollmentHeld
+                        | Alert::RecordsBehind { .. }
+                        | Alert::ManagedByOtherInstall { .. }
+                        | Alert::RenewalsStopped { .. }
+                        | Alert::LapsingWithOpenAttempts { .. }
+                        | Alert::RenewalRefused { .. }
+                        | Alert::AdmissionNotEnded
+                        | Alert::TakeOverRefused
+                        | Alert::KeyNotInstalled
+                )
+            })
+            .cloned()
+    }
+
+    /// Start rebuilt records with the alerts that survive restore, including
+    /// their occurrence numbers and the counter for later alerts.
+    pub(crate) fn restore_alerts(&mut self, kept: &Self) {
+        self.alerts = kept.restorable_alerts().collect();
+        self.number_alerts(kept);
+    }
+
+    /// Alerts raised while rebuilding the records come before any additional
+    /// alerts kept on this install.
+    pub(crate) fn merge_restored_alerts(&mut self, kept: &Self) {
+        for alert in kept.restorable_alerts() {
+            self.alert(alert);
+        }
+        self.number_alerts(kept);
     }
 
     /// Number the held alerts as occurrences, against the records `before` they replace: an
@@ -2028,6 +2140,39 @@ mod tests {
         let state = SignerState::new([1; 32], [2; 16]);
         let text = String::from_utf8(encode(&state).unwrap()).unwrap();
         assert!(text.contains(r#""dispatch_unconfirmed":false"#), "{text}");
+    }
+
+    #[test]
+    fn test_state_restore_keeps_alert_numbers_across_filtered_and_merged_alerts() {
+        let mut kept = SignerState::new([1; 32], [2; 16]);
+        kept.alerts = vec![
+            Alert::ClockOff,
+            Alert::KeyNotInstalled,
+            Alert::BackupMissing,
+        ];
+        kept.alert_numbers = vec![7, 2, 5];
+        kept.next_alert_number = 12;
+
+        let mut rebuilt = SignerState::new([1; 32], [2; 16]);
+        rebuilt.restore_alerts(&kept);
+        assert_eq!(rebuilt.alerts(), [Alert::ClockOff, Alert::BackupMissing]);
+        assert_eq!(rebuilt.alert_numbers, [7, 5]);
+        assert_eq!(rebuilt.next_alert_number, 12);
+
+        let mut merged = SignerState::new([1; 32], [2; 16]);
+        merged.alert(Alert::RecordsReplaced);
+        merged.alert(Alert::BackupMissing);
+        merged.merge_restored_alerts(&kept);
+        assert_eq!(
+            merged.alerts(),
+            [
+                Alert::RecordsReplaced,
+                Alert::BackupMissing,
+                Alert::ClockOff
+            ]
+        );
+        assert_eq!(merged.alert_numbers, [12, 5, 7]);
+        assert_eq!(merged.next_alert_number, 13);
     }
 
     #[test]

@@ -953,7 +953,7 @@ impl Signer {
         state.dispatch_unconfirmed = false;
         // What was owed at the lost service says nothing of the wait this one starts.
         state.admission_settled();
-        state.alerts.retain(|alert| match alert {
+        state.retain_alerts(|alert| match alert {
             Alert::Rollback {
                 source: Source::Dispatch,
                 ..

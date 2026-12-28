@@ -461,7 +461,7 @@ impl Signer {
             return self.handed_over(copy).await;
         }
         let alert = Alert::ManagedByOtherInstall { install };
-        if !self.state.alerts.contains(&alert) {
+        if !self.alerts().contains(&alert) {
             let mut state = self.state.clone();
             state.alert(alert);
             self.commit(state, self.flow.clone()).await?;

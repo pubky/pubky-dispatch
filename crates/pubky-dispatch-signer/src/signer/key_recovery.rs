@@ -69,7 +69,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 use super::clients::{RequestClient, Target};
 use super::restore::{
     KeptCopy, RestoreLocal, SavedTakeOver, backup_unknown, check_local_restore, local_damage,
-    no_copy, restored_alerts,
+    no_copy,
 };
 use super::revocation::UserConfirmed;
 use super::role::check_own;
@@ -2438,9 +2438,7 @@ impl Signer {
                 let kept = &found.kept;
                 // With no version to build on, there is none these records show as signed here.
                 let mut state = SignerState::new(kept.identity, random_bytes()?);
-                state.alerts = restored_alerts(kept);
-                // The records it replaces: its alerts keep their numbers, and its counter goes on.
-                state.number_alerts(kept);
+                state.restore_alerts(kept);
                 state.tombstones.clone_from(&plan.survey.revoked);
                 state.cleanup.clone_from(&kept.cleanup);
                 state.deletion_checks = state
@@ -2674,9 +2672,7 @@ fn fresh_records(mut state: SignerState, local: &RestoreLocal) -> SignerState {
     state.epoch_through = local.epoch_through.unwrap_or(0);
     if let Some(kept) = &local.state {
         state.records_behind = kept.records_behind;
-        state.alerts = restored_alerts(kept);
-        // Its alerts keep their numbers, and its counter goes on.
-        state.number_alerts(kept);
+        state.restore_alerts(kept);
         state.tombstones = kept.revoked().copied().collect();
         state.revoking.clone_from(&kept.revoking);
         state.cleanup.clone_from(&kept.cleanup);

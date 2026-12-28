@@ -745,15 +745,6 @@ impl Signer {
         // The version that drops certificates this install doesn't hold comes first: no
         // backup of a closing that still names them can be sealed (Dispatch spec 12.8).
         let stalled = super::gate::refusal(&self.state).is_some() || self.unheld_references()?;
-        let mut state = self.state.clone();
-        state
-            .alerts
-            .retain(|a| !matches!(a, Alert::ReductionNotClosed { .. }) || !owed.is_empty());
-        for alert in &mut state.alerts {
-            if let Alert::ReductionNotClosed { apps } = alert {
-                apps.clone_from(&owed);
-            }
-        }
         let mark = self.high_water()?;
         let awaiting_read = self
             .state
@@ -761,10 +752,9 @@ impl Signer {
             .as_ref()
             .is_some_and(|n| n.delivered_at.is_none())
             && mark.is_some_and(|m| self.state.time_asked == Some(m.version));
-        if (stalled || awaiting_read) && !owed.is_empty() {
-            state.alert(Alert::ReductionNotClosed { apps: owed.clone() });
-        }
-        if state.alerts != self.state.alerts {
+        let mut state = self.state.clone();
+        state.note_open_reductions(&owed, stalled || awaiting_read);
+        if state.alerts() != self.alerts() {
             self.commit(state, None).await?;
         }
         if owed.is_empty() || stalled {
@@ -1100,9 +1090,9 @@ impl Signer {
             return self.skip_renewals(vec![Alert::ClockOff]).await;
         }
         // The clocks agree again: the alert has served.
-        if self.state.alerts.contains(&Alert::ClockOff) {
+        if self.alerts().contains(&Alert::ClockOff) {
             let mut state = self.state.clone();
-            state.alerts.retain(|alert| *alert != Alert::ClockOff);
+            state.retain_alerts(|alert| *alert != Alert::ClockOff);
             self.commit(state, None).await?;
         }
         let certs = self.held_certs()?;
@@ -1221,8 +1211,7 @@ impl Signer {
         // refused, automatic or the user's own, goes behind the others, so none holds a place
         // for good.
         let refused = |app: &[u8; 16]| {
-            self.state
-                .alerts
+            self.alerts()
                 .iter()
                 .any(|alert| matches!(alert, Alert::RenewalRefused { app_id, .. } if app_id == app))
         };
@@ -1318,7 +1307,7 @@ impl Signer {
 /// the user renewed it, or it is removed (Dispatch spec 3.1).
 pub(super) fn renewals_taken_in(state: &mut SignerState, apps: &[[u8; 16]]) {
     state.untaken_renewals.retain(|(id, _)| !apps.contains(id));
-    state.alerts.retain(|alert| {
+    state.retain_alerts(|alert| {
         !matches!(alert, Alert::RenewalsStopped { app_id, .. }
             | Alert::LapsingWithOpenAttempts { app_id, .. } if apps.contains(app_id))
     });
@@ -1330,28 +1319,20 @@ pub(super) fn renewals_taken_in(state: &mut SignerState, apps: &[[u8; 16]]) {
 /// a new one goes last, and one for an app not stopped now, or with none, goes.
 fn lapsing_in(state: &mut SignerState, stopped: &[([u8; 16], u64, u64)]) {
     for (app_id, expires_at, count) in stopped {
-        let held = state.alerts.iter_mut().find_map(|alert| match alert {
+        state.update_alert(
             Alert::LapsingWithOpenAttempts {
-                app_id: held,
-                expires_at,
-                open_attempts,
-            } if held == app_id => Some((expires_at, open_attempts)),
-            _ => None,
-        });
-        match held {
-            Some((held_expiry, open_attempts)) => {
-                *held_expiry = *expires_at;
-                *open_attempts = *count;
-            }
-            None if *count > 0 => state.alert(Alert::LapsingWithOpenAttempts {
                 app_id: *app_id,
                 expires_at: *expires_at,
                 open_attempts: *count,
-            }),
-            None => {}
-        }
+            },
+            |alert| {
+                matches!(alert, Alert::LapsingWithOpenAttempts { app_id: held, .. }
+                    if held == app_id)
+            },
+            || *count > 0,
+        );
     }
-    state.alerts.retain(|alert| match alert {
+    state.retain_alerts(|alert| match alert {
         Alert::LapsingWithOpenAttempts {
             app_id,
             open_attempts,
@@ -1473,7 +1454,7 @@ pub(super) fn push_parts(
 /// leaves the user's alert and what they asked as they are, while a second renewal the user
 /// asked for adds what it asks to the first's.
 pub(super) fn refused_in(state: &mut SignerState, app_id: [u8; 16], asked: Option<AskedRenewal>) {
-    keep_asked_with_alerts(state);
+    state.keep_asked_with_alerts();
     let fresh = match asked {
         None if state.asked_renewals.iter().any(|a| a.app_id == app_id) => return,
         None => Alert::RenewalRefused {
@@ -1499,25 +1480,11 @@ pub(super) fn refused_in(state: &mut SignerState, app_id: [u8; 16], asked: Optio
             }
         }
     };
-    let held = state.alerts.iter_mut().find(
+    state.update_alert(
+        fresh,
         |alert| matches!(alert, Alert::RenewalRefused { app_id: held, .. } if *held == app_id),
+        || true,
     );
-    match held {
-        Some(held) => *held = fresh,
-        None => state.alert(fresh),
-    }
-}
-
-/// Keep what the user asked only beside the alert it goes with: an alert cleared, by the user
-/// or by its rule, takes it along (Dispatch spec 3.2).
-pub(super) fn keep_asked_with_alerts(state: &mut SignerState) {
-    let alerts = &state.alerts;
-    state.asked_renewals.retain(|asked| {
-        alerts.iter().any(|alert| {
-            matches!(alert, Alert::RenewalRefused { app_id, by_user: true, .. }
-                if *app_id == asked.app_id)
-        })
-    });
 }
 
 /// The steps of [`Signer::run_due`] after the removals, in their order: past the run's time,
