@@ -12,13 +12,13 @@ use pubky_dispatch_core::{
     enc::{b64, hash, zbase32_encode},
     envelope::check_at_inbox,
     error::SizeRefusal,
-    records::{AppCert, IdentityDoc, Standing},
+    records::{IdentityDoc, Standing},
     time::rfc3339,
 };
 use serde_json::json;
 
 use super::{
-    Answer, Service,
+    Answer, CallingApp, Service,
     admission::{Admitted, NOT_ADMITTED, admit},
     store_error,
 };
@@ -27,15 +27,6 @@ use crate::{
     keys::ServiceSigner,
     store::{AccountTxn, NewEntry},
 };
-
-/// Who appends.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Appender<'a> {
-    /// An own app, by the certificate it is checked against.
-    OwnApp(&'a AppCert),
-    /// An app of another identity, verified with the certificate it sent.
-    OtherApp(&'a AppCert),
-}
 
 #[derive(Clone, Copy)]
 struct Redemption {
@@ -102,7 +93,7 @@ impl Service {
         txn: &mut AccountTxn,
         signer: &ServiceSigner,
         held: Option<&IdentityDoc>,
-        appender: Appender<'_>,
+        appender: CallingApp<'_>,
         envelope: &[u8],
         query: &BTreeMap<String, String>,
         invite_code: Option<&str>,
@@ -110,8 +101,8 @@ impl Service {
     ) -> Result<Answer, ApiError> {
         let account = txn.head().clone();
         let (sender, cert, other) = match appender {
-            Appender::OwnApp(cert) => (account.identity_key, cert, false),
-            Appender::OtherApp(cert) => (cert.identity(), cert, true),
+            CallingApp::Own(cert) => (account.identity_key, cert, false),
+            CallingApp::Other(cert) => (cert.identity(), cert, true),
         };
         let sender_app = cert.app_id();
 

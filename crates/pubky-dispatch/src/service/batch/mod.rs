@@ -709,24 +709,20 @@ impl Service {
         Ok(verified)
     }
 
-    /// The caller under the lock (Dispatch wire 7.2, 7.3 step 5), before the staged gate:
-    /// `None` for the signer, verified before the lock, or the certificate an own app is
-    /// checked against.
+    /// Check an own app under the lock before the staged gate and record its activity
+    /// (Dispatch wire 7.2, 7.3 steps 5 and 6).
     pub(super) async fn own_app_writer(
         &self,
         txn: &mut AccountTxn,
         held: Option<&IdentityDoc>,
-        verified: Option<&VerifiedApp>,
+        verified: &VerifiedApp,
         time_ms: u64,
-    ) -> Result<Option<AppCert>, Stop> {
-        let Some(verified) = verified else {
-            return Ok(None);
-        };
+    ) -> Result<AppCert, Stop> {
         let cert = self.authenticate_app(txn, held, verified, time_ms).await?;
         // Step 6 of Dispatch wire 7.3: an authenticated own app's last-seen time, which a
         // refusal of the endpoint doesn't undo.
         txn.note_last_seen(verified.app, time_ms);
-        Ok(Some(cert))
+        Ok(cert)
     }
 
     /// `POST /v1/{id}/ops` (Dispatch wire 6.4) for an authenticated writer, under the

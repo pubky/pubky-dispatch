@@ -380,10 +380,7 @@ impl Service {
             Ok(pre) => pre,
             Err(error) => return refuse(error),
         };
-        if !pre
-            .caller
-            .is_some_and(|caller| caller.caller == super::rules::Caller::Signer)
-        {
+        if !matches!(pre, PreLock::Signer) {
             return refuse(ApiError::new(
                 ErrorCode::PermissionMissing,
                 "7.4.16: only the signer erases",
@@ -585,11 +582,11 @@ impl Service {
             let at = AnswerTime::TimeBase(base_ms, Uncompared::NotHosted);
             return self.service_error(asked, at, &marking::not_hosted());
         }
-        let PreLock { caller, .. } = match self.pre_lock(account, request, base_ms, base_ms).await {
+        let pre = match self.pre_lock(account, request, base_ms, base_ms).await {
             Ok(pre) => pre,
             Err(error) => return refuse(error),
         };
-        if !caller.is_some_and(|claimed| claimed.caller == super::rules::Caller::Signer) {
+        if !matches!(pre, PreLock::Signer) {
             return refuse(ApiError::new(
                 ErrorCode::PermissionMissing,
                 "7.4.16: only the signer erases",

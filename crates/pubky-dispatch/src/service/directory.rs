@@ -2,11 +2,11 @@
 //! its current apps, each with its app record and receive key record, for own apps and for
 //! apps of other identities that admission lets in (Dispatch spec 7).
 
-use pubky_dispatch_core::records::{AppCert, IdentityDoc};
+use pubky_dispatch_core::records::IdentityDoc;
 use serde_json::{Value, json};
 
 use super::{
-    Answer, Service,
+    Answer, CallingApp, Service,
     admission::{Admitted, NOT_ADMITTED, admit},
     store_error,
 };
@@ -15,14 +15,6 @@ use crate::{
     keys::ServiceSigner,
     store::AccountTxn,
 };
-
-/// Who reads the directory.
-pub(super) enum Reader<'a> {
-    /// An own app that verified.
-    OwnApp,
-    /// An app of another identity, verified with the certificate it sent.
-    OtherApp(&'a AppCert),
-}
 
 fn temporary() -> ApiError {
     ApiError::unavailable("7.6: a temporary failure")
@@ -43,13 +35,13 @@ impl Service {
         txn: &mut AccountTxn,
         signer: &ServiceSigner,
         held: Option<&IdentityDoc>,
-        reader: Reader<'_>,
+        reader: CallingApp<'_>,
         invite_code: Option<&str>,
         time_ms: u64,
     ) -> Result<Answer, ApiError> {
         let account = txn.head().clone();
         let mut known = None;
-        if let Reader::OtherApp(cert) = reader {
+        if let CallingApp::Other(cert) = reader {
             let sender = cert.identity();
             let removed = txn
                 .peer_lists_removed(&sender, &cert.app_id())

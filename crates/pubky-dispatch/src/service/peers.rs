@@ -4,15 +4,12 @@
 //! read these copies.
 
 use pubky_dispatch_core::{
-    ident::invite_code_hash,
-    json::parse_json,
-    records::{AppCert, IdentityDoc},
-    sig::SignedDoc,
+    ident::invite_code_hash, json::parse_json, records::IdentityDoc, sig::SignedDoc,
 };
 use serde_json::{Value, json};
 
 use super::{
-    Answer, Service,
+    Answer, CallingApp, Service,
     admission::{Admitted, Judgment, NOT_ADMITTED, Standing, admit, judge},
     store_error,
 };
@@ -28,16 +25,6 @@ fn not_admitted() -> ApiError {
 
 fn storage(error: &crate::store::StoreError) -> ApiError {
     store_error(error)
-}
-
-/// Who delivers a copy.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Deliverer<'a> {
-    /// An own app, delivering a counterparty's document.
-    OwnApp,
-    /// An app of another identity, verified with this certificate, delivering its own
-    /// identity's document.
-    OtherApp(&'a AppCert),
 }
 
 impl Service {
@@ -84,7 +71,7 @@ impl Service {
         txn: &mut AccountTxn,
         signer: &ServiceSigner,
         held: Option<&IdentityDoc>,
-        deliverer: Deliverer<'_>,
+        deliverer: CallingApp<'_>,
         delivered: &Delivered,
         invite_code: Option<&str>,
         time_ms: u64,
@@ -104,7 +91,7 @@ impl Service {
                 .map(|removed| removed.app_id)
                 .collect(),
         };
-        let Deliverer::OtherApp(cert) = deliverer else {
+        let CallingApp::Other(cert) = deliverer else {
             // An own app's delivery needs no admission and counts against no rate.
             let admitted = txn
                 .peer_admitted(&identity)
