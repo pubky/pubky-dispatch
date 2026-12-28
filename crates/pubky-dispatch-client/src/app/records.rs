@@ -1752,7 +1752,7 @@ impl Refused {
     }
 }
 
-/// What reading a write came to ([`App::read_write`]).
+/// What reading a write came to ([`App::judge_write`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WriteRead {
     /// Taken: newer than the write held.
@@ -1810,13 +1810,28 @@ impl ObservationSource {
             _ => previous,
         }
     }
+
+    /// What the judged write says of divergent uploads (Dispatch wire 7.4.14).
+    /// A view read for a missing writer certificate replaces the feed observation.
+    /// Even when it supplies a newer write, a view before an upload cannot clear it.
+    fn upload_divergence(self, read: WriteRead) -> Divergence {
+        match self {
+            Self::View {
+                at: Some(_),
+                divergent,
+            } if read.says_of_now() => Divergence::FromView(divergent),
+            Self::Applied if read == WriteRead::Taken => Divergence::CheckUploads,
+            _ => Divergence::Keep,
+        }
+    }
 }
 
-/// The view read to obtain a missing writer certificate (Dispatch wire 6.2).
-enum WriterView {
-    NotRead,
-    Historical,
-    Current { divergent: bool },
+#[derive(Debug, PartialEq, Eq)]
+enum Divergence {
+    Keep,
+    FromView(bool),
+    /// A newer feed write clears only the uploads it covers.
+    CheckUploads,
 }
 
 /// What a read of one record came to ([`App::read_record_fresh`], Dispatch wire 7.4.9).
@@ -3774,7 +3789,10 @@ impl App {
                     observation: ObservationSource::Reopened,
                 };
                 let expect = Some(ExpectedRecord::at(&put.key, &collection));
-                let read = self.read_write(&evidence, expect, put.key, &mut tx).await?;
+                // Reopening local content makes no new observation of uploads.
+                let (read, _) = self
+                    .judge_write(&evidence, expect, put.key, None, &mut tx)
+                    .await?;
                 if read == WriteRead::KeptCopy {
                     let member = inventory::Member::Absent;
                     self.observe_member(&put.collection, &key, record.observed, member, &mut tx)
@@ -3897,11 +3915,9 @@ impl App {
         }
         let at = at.with_upload_coverage(covers_uploads && key == view.key);
         let evidence = Evidence::from_view(view, at, None);
-        let read = self.read_write(&evidence, expect, key, tx).await?;
-        // An earlier view can supply the signed write, while the latest upload's
-        // divergence remains unknown (Dispatch wire 7.4.14).
-        if covers_uploads && key == view.key && read.says_of_now() {
-            self.note_view_divergence(&key, view.divergent, tx).await?;
+        let (read, divergence) = self.judge_write(&evidence, expect, key, None, tx).await?;
+        if let Divergence::FromView(divergent) = divergence {
+            self.note_view_divergence(&key, divergent, tx).await?;
         }
         Ok(read)
     }
@@ -3934,23 +3950,20 @@ impl App {
             observation: ObservationSource::Applied,
         };
         let key = put.key;
-        let mut viewed = WriterView::NotRead;
-        let read = self
-            .judge_write(&evidence, None, key, Some(page_time_ms), tx, &mut viewed)
+        let (read, divergence) = self
+            .judge_write(&evidence, None, key, Some(page_time_ms), tx)
             .await?;
         if read == WriteRead::Waits {
             return Ok(read);
         }
         self.observe_collection_write(put, envelope, read, tx)
             .await?;
-        match viewed {
-            // The record's view, read to judge the write, is the Dispatch's latest word.
-            WriterView::Current { divergent } if read.says_of_now() => {
+        match divergence {
+            Divergence::Keep => {}
+            Divergence::FromView(divergent) => {
                 self.note_view_divergence(&key, divergent, tx).await?;
             }
-            // A newer write clears the record's divergent uploads before it (Dispatch wire
-            // 7.4.14); the write held doesn't: uploads after it may conflict with it.
-            WriterView::NotRead if read == WriteRead::Taken => {
+            Divergence::CheckUploads => {
                 if let Some(collection) = self.collection_for_write(put, tx).await? {
                     let uploads = self.record_uploads(&key, &collection).await?;
                     if self.covers_uploads(position(envelope.generation, item.seq), uploads) {
@@ -3958,36 +3971,14 @@ impl App {
                     }
                 }
             }
-            _ => {}
         }
         Ok(read)
     }
 
-    /// Check a write and take it, or flag it, or raise the rollback it proves; a view
-    /// read to judge it says what the app holds of divergent uploads.
-    async fn read_write(
-        &mut self,
-        evidence: &Evidence<'_>,
-        expect: Option<ExpectedRecord<'_>>,
-        shown_key: [u8; 32],
-        tx: &mut Tx,
-    ) -> Result<WriteRead, AppError> {
-        let mut viewed = WriterView::NotRead;
-        let read = self
-            .judge_write(evidence, expect, shown_key, None, tx, &mut viewed)
-            .await?;
-        if let WriterView::Current { divergent } = viewed
-            && read.says_of_now()
-        {
-            self.note_view_divergence(&shown_key, divergent, tx).await?;
-        }
-        Ok(read)
-    }
-
-    /// [`App::read_write`], with `viewed` recording whether a view of `shown_key`
-    /// supplied its writer certificate and covered its pending uploads.
+    /// Check a write and take it, flag it or raise the rollback it proves. Return what
+    /// it establishes about divergent uploads for the caller to record in the same transaction.
     ///
-    /// A write the feed shows (`feed`) is judged at its item, for the protocol of its
+    /// A write the feed shows is judged at its item, for the protocol of its
     /// collection: one that protocol isn't told through everything before
     /// ([`App::may_tell`]) is [`WriteRead::Waits`], before anything is read or written for
     /// it, so no check, mark, flag, divergence or event reaches a protocol past an item it
@@ -4002,14 +3993,13 @@ impl App {
         shown_key: [u8; 32],
         page_time_ms: Option<u64>,
         tx: &mut Tx,
-        viewed: &mut WriterView,
-    ) -> Result<WriteRead, AppError> {
+    ) -> Result<(WriteRead, Divergence), AppError> {
         if page_time_ms.is_some() {
             let protocol = self
                 .write_protocol(evidence, expect, &shown_key, tx)
                 .await?;
             if !self.may_tell_of(protocol.as_deref()) {
-                return Ok(WriteRead::Waits);
+                return Ok((WriteRead::Waits, Divergence::Keep));
             }
         }
         // Boxed: the checks hold a deep future, which a receive on a small stack can't.
@@ -4021,7 +4011,7 @@ impl App {
         let current_view;
         if let Err(Refused::Unheld(collection)) = outcome {
             let Some(observed) = self.record_view(&shown_key, &collection).await? else {
-                return Ok(WriteRead::Refused);
+                return Ok((WriteRead::Refused, Divergence::Keep));
             };
             let at = observed.at.with_upload_coverage(observed.covers_uploads);
             current_view = observed.view;
@@ -4030,15 +4020,8 @@ impl App {
                     |op| matches!(&op.body().kind, OpKind::RecordPut(put) if put.key == shown_key),
                 )
             {
-                return Ok(WriteRead::Refused);
+                return Ok((WriteRead::Refused, Divergence::Keep));
             }
-            *viewed = if observed.covers_uploads {
-                WriterView::Current {
-                    divergent: current_view.divergent,
-                }
-            } else {
-                WriterView::Historical
-            };
             evidence = Evidence::from_view(&current_view, at, Some(&evidence));
             outcome = Box::pin(self.accept_write(
                 &evidence,
@@ -4055,28 +4038,27 @@ impl App {
         let refused = match outcome {
             Ok(accepted) => {
                 let key = accepted.key;
-                return Ok(
-                    match self
-                        .take_write(
-                            accepted,
-                            false,
-                            page_time_ms.filter(|_| evidence.stub.is_some()),
-                            None,
-                            tx,
-                        )
-                        .await?
-                    {
-                        Taken::Waits => WriteRead::Waits,
-                        Taken::New => WriteRead::Taken,
-                        Taken::Equal | Taken::Reopened => WriteRead::Equal,
-                        Taken::Older(write) => {
-                            self.events.push(AppEvent::RecordShownOlder { key, write });
-                            WriteRead::Older(write)
-                        }
-                        Taken::Historical(h) => h.read(),
-                        Taken::Flagged => WriteRead::Refused,
-                    },
-                );
+                read = match self
+                    .take_write(
+                        accepted,
+                        false,
+                        page_time_ms.filter(|_| evidence.stub.is_some()),
+                        None,
+                        tx,
+                    )
+                    .await?
+                {
+                    Taken::Waits => WriteRead::Waits,
+                    Taken::New => WriteRead::Taken,
+                    Taken::Equal | Taken::Reopened => WriteRead::Equal,
+                    Taken::Older(write) => {
+                        self.events.push(AppEvent::RecordShownOlder { key, write });
+                        WriteRead::Older(write)
+                    }
+                    Taken::Historical(h) => h.read(),
+                    Taken::Flagged => WriteRead::Refused,
+                };
+                None
             }
             Err(Refused::Misbehaviour(reason)) => {
                 return Err(self.raise(Alarm::Rollback { reason }).await);
@@ -4136,12 +4118,12 @@ impl App {
                 let (write, placement) = *checked;
                 self.follow_write(&shown_key, write, placement, tx).await?;
                 if let Some(h) = placement.historical {
-                    return Ok(h.read());
+                    read = h.read();
                 }
             }
             None => {}
         }
-        Ok(read)
+        Ok((read, evidence.observation.upload_divergence(read)))
     }
 
     /// Withdraw only the matching content when its authenticated date disqualifies
@@ -6786,6 +6768,45 @@ pub(crate) fn cut_reason(mut reason: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_records_upload_divergence_follows_the_observation_that_judged_the_write() {
+        use Divergence::{CheckUploads, FromView, Keep};
+        use WriteRead::{
+            Equal, KeptCopy, NoWrite, Older, Overtaken, Refused, Taken, Unordered, Waits,
+        };
+
+        let version = RecordVersion::new(2, 10);
+        let shown = ShownWrite {
+            version,
+            authenticated: true,
+            item_hash: [1; 32],
+            writer: [2; 16],
+        };
+        let current = [Taken, Equal, Older(shown), Refused, KeptCopy];
+        let inconclusive = [Overtaken(shown, version), Unordered, NoWrite, Waits];
+        for read in current.into_iter().chain(inconclusive) {
+            let feed = if read == Taken { CheckUploads } else { Keep };
+            assert_eq!(ObservationSource::Applied.upload_divergence(read), feed);
+            assert_eq!(ObservationSource::Reopened.upload_divergence(read), Keep);
+            for divergent in [false, true] {
+                let expected = if current.contains(&read) {
+                    FromView(divergent)
+                } else {
+                    Keep
+                };
+                for at in [
+                    CurrentAt::Answer(version),
+                    CurrentAt::Listing(version),
+                    CurrentAt::KeyAtKnownTip(version, divergent),
+                ] {
+                    let before = at.with_upload_coverage(false).observation(divergent);
+                    assert_eq!(before.upload_divergence(read), Keep);
+                    assert_eq!(at.observation(divergent).upload_divergence(read), expected);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_records_reread_uses_evidence_only_for_the_same_signed_operation() {
