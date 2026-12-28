@@ -374,10 +374,11 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   `directory_version`, which go on counting, and what a test set of its configuration (the
   feed's page limits, kept passed entries, open admission). A key change in place, without
   `recovery_from`, is answered `400`, as at the service, whose one key it can't change to.
-  Unlike the service: and a staged account's generation
-  change, a move's, is chained where the service answers `503`. The test call `deliver_identity` takes any document, without those
-  checks, for scripting what another signer or a faulty service did. `forget_delivery_proof`
-  makes a retry answer with no proof.
+  When a move changes a staged account's generation, the scripted Dispatch
+  chains the change. The service answers `503` instead. The test call
+  `deliver_identity` takes any document without those checks to simulate
+  another signer or a faulty service. `forget_delivery_proof` makes a
+  retry answer with no proof.
 - **Staged admission** (Dispatch spec 12.6 step 2, wire 7.4.14), in `dispatch/signer.rs` and
   `dispatch/inbox.rs`: as at the service, staged at a recovery whose first document lists a
   current app; while it lasts, a sender not otherwise admitted, a stranger asking to connect

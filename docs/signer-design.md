@@ -188,6 +188,8 @@ Flow = Approve     { request_hash, cert, step }
      | TakingOver  { source: HandOver | Backup | NotNamed, version, step }
 ```
 
+The block shows the flows as designed. The crate's own `Flow` (in [state.rs](../crates/pubky-dispatch-signer/src/state.rs)) is arranged differently: `Enroll`, `FirstAccountPresent`, `Recover`, `Renew`, `TakingOver`, `Erase`, `KeyRecover` and `Deliver`.
+
 Each step is one idempotent call. A revocation, for example, runs these steps:
 1. Keep the App ID as a tombstone and the revocation as asked for, in one commit.
 2. Revoke at the Dispatch.
