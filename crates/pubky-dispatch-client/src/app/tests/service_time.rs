@@ -214,6 +214,7 @@ async fn test_service_time_restored_headless_refusal_establishes_watermark() {
     assert!(app.alarm().is_none());
     assert!(
         !app.events
+            .pending()
             .iter()
             .any(|event| matches!(event, AppEvent::ClockSkew { .. }))
     );

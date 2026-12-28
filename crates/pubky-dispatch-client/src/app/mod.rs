@@ -940,13 +940,12 @@ pub struct App {
     /// then a later write's judging reads again. Cleared by a read that answers. In memory
     /// only.
     directory_failed_ms: Option<u64>,
-    events: Vec<AppEvent>,
+    events: duty_delivery::EventDelivery,
     /// Progress and outstanding prerequisites for ordered handovers (Dispatch spec 8.3).
     order: order::ProtocolOrder,
     /// How many reads in a row stopped at an owed call or deny list gap the protocol didn't
     /// take ([`AppEvent::OwedCallHeld`]). In memory only.
     owed_held_reads: u32,
-    duties: duty_delivery::DutyDelivery,
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
     time_fresh_at: Option<ServiceTimeSample>,
@@ -1159,10 +1158,9 @@ impl App {
             own_doc_tried: None,
             directory_asked: Vec::new(),
             directory_failed_ms: None,
-            events: Vec::new(),
+            events: duty_delivery::EventDelivery::default(),
             order: order::ProtocolOrder::default(),
             owed_held_reads: 0,
-            duties: duty_delivery::DutyDelivery::default(),
             time_fresh_at: None,
             histories: history::Histories::default(),
             kept_wait: None,
@@ -1375,8 +1373,8 @@ impl App {
                     client,
                 },
             );
-            app.update_keys_through();
-            app.events.clear();
+            // Joining establishes initial coverage. Only later changes are reported.
+            app.refresh_key_coverage();
             let mut tx = Tx::new(&app.ns);
             tx.put(key::META, &meta)?;
             tx.put(key::PROTOCOLS, &app.protocols.names())?;
@@ -1546,7 +1544,7 @@ impl App {
             let kept = app.kept_duties_noted().await?;
             // Only an event of the cause held now counts: one of an earlier cause tells
             // nothing of this one.
-            app.duties.queue(&mut app.events, kept);
+            app.events.queue(kept);
             app.check_stored_deletions().await?;
             // What an earlier run kept unsigned is that run's: held aside, and told.
             app.hold_earlier_record_edits().await?;
@@ -2478,16 +2476,7 @@ impl App {
     /// Take the events collected since the last call. Duty events among them stay kept
     /// until [`App::ack_events`] acknowledges them (`events` module, "Duty events").
     pub fn take_events(&mut self) -> Vec<AppEvent> {
-        self.duties.take_report(&mut self.events)
-    }
-
-    /// Queue `event`, a stop the host acts on (`Removed`, `ProviderChanged`), unless it is
-    /// already queued and not yet taken: several steps of one call may find the same stop,
-    /// and the host is told once.
-    pub(crate) fn push_once(&mut self, event: AppEvent) {
-        if !self.events.contains(&event) {
-            self.events.push(event);
-        }
+        self.events.take_report()
     }
 
     /// How many protocol calls the protocol answered with an error and the app still owes
@@ -2540,7 +2529,7 @@ impl App {
         // A reload owed first, so what it queues is listed here, once.
         self.ready_local().await?;
         let kept = self.kept_duties_noted().await?;
-        self.duties.hand_listing(&mut self.events, &kept);
+        self.events.hand_listing(&kept);
         Ok(kept)
     }
 
@@ -2583,7 +2572,7 @@ impl App {
     /// The protocols a duty event this app value reported or listed is for and that
     /// haven't acknowledged it yet; `None` for an ID it doesn't know.
     pub fn event_owners(&self, id: EventId) -> Option<&[String]> {
-        self.duties.owners(self.state.duty_epoch, id)
+        self.events.owners(self.state.duty_epoch, id)
     }
 
     /// The duty events kept, by ascending ID, without handing them to the host.
@@ -2652,7 +2641,7 @@ impl App {
         let kept = self.checked_duties().await?;
         let mut out = Vec::with_capacity(kept.len());
         for (n, kept) in kept {
-            self.duties.note([(n, kept.to)]);
+            self.events.note([(n, kept.to)]);
             out.push(
                 kept.duty
                     .event(EventId::new(self.state.duty_epoch.epoch, n)),
@@ -2691,14 +2680,14 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             // Only what the host was handed: a kept event it never took stays.
-            let through = self.duties.ack_limit(self.state.duty_epoch, up_to)?;
+            let through = self.events.ack_limit(self.state.duty_epoch, up_to)?;
             let kept = self.reader().scan_numbers(key::DUTY_PREFIX).await?;
             let mut tx = self.tx()?;
             for n in kept.range(..=through) {
                 tx.delete(&key::duty(*n))?;
             }
             self.commit(tx).await?;
-            self.duties.acknowledged_through(through);
+            self.events.acknowledged_through(through);
             Ok(())
         })
         .await
@@ -2719,7 +2708,7 @@ impl App {
         Box::pin(async move {
             self.check_registered(protocol)?;
             self.ready_local().await?;
-            let through = self.duties.ack_limit(self.state.duty_epoch, up_to)?;
+            let through = self.events.ack_limit(self.state.duty_epoch, up_to)?;
             let kept = self
                 .reader()
                 .scan_numbered::<events::KeptDuty>(key::DUTY_PREFIX)
@@ -2733,7 +2722,7 @@ impl App {
             }
             self.commit(tx).await?;
             for (n, to) in left {
-                self.duties.acknowledged(n, to);
+                self.events.acknowledged(n, to);
             }
             Ok(())
         })
@@ -2761,7 +2750,7 @@ impl App {
     ) -> Result<(), AppError> {
         self.ready_local().await?;
         self.check_registered(protocol)?;
-        let through = self.duties.ack_limit(self.state.duty_epoch, id)?;
+        let through = self.events.ack_limit(self.state.duty_epoch, id)?;
         let at = key::duty(id.counter());
         let mut kept: events::KeptDuty = self.reader().get(&at).await?.ok_or_else(|| {
             AppError::from(Refusal::Usage(
@@ -2789,7 +2778,7 @@ impl App {
         tx.local(&protocols::qualify(protocol, local.to_vec()))?;
         let remaining = kept.save_remaining(&mut tx, &at)?;
         self.commit(tx).await?;
-        self.duties.acknowledged(id.counter(), remaining);
+        self.events.acknowledged(id.counter(), remaining);
         Ok(())
     }
 
@@ -2829,7 +2818,7 @@ impl App {
             renewal.duty_owners.insert(n, kept.to);
         } else {
             self.state.next_duty = next;
-            self.duties.note([(n, kept.to)]);
+            self.events.note([(n, kept.to)]);
         }
         tx.report(
             kept.duty
@@ -3388,13 +3377,13 @@ impl App {
                 if let Some(changes) = renewal {
                     self.state.cursor = changes.cursor;
                     self.state.next_duty = changes.next_duty;
-                    self.duties.note(changes.duty_owners);
+                    self.events.note(changes.duty_owners);
                     self.state.deletion_receipts.extend(changes.receipts);
                     for key in changes.removed {
                         self.state.put_backs.remove(&key);
                     }
                 }
-                self.duties.queue(&mut self.events, duties);
+                self.events.queue(duties);
                 Ok(())
             }
             Err(error) => Err(error),
@@ -3472,7 +3461,7 @@ impl App {
             // The reload is done only once the kept duty events it may owe the host are
             // queued: a replay that fails is made again by the next call.
             let kept = self.kept_duties_noted().await?;
-            self.duties.replay(&mut self.events, kept);
+            self.events.replay(kept);
             self.step_needs_reload.store(false, Ordering::Relaxed);
             self.save_needs_reload = false;
         }
@@ -3677,10 +3666,7 @@ impl App {
         if let Some(skew_ms) = self.clock_skew_ms()
             && skew_ms > CLOCK_TOLERANCE_MS
         {
-            let event = AppEvent::ClockSkew { skew_ms };
-            if !self.events.contains(&event) {
-                self.events.push(event);
-            }
+            self.events.push_once(AppEvent::ClockSkew { skew_ms });
         }
     }
 

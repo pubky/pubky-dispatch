@@ -817,18 +817,10 @@ impl App {
         budget: &super::CallBudget,
         attempt: &mut FeedAttempt,
     ) -> Result<ReceiveReport, AppError> {
-        let raised = self.events.len();
+        let raised = self.events.pending().len();
         let result = self.receive_inner(wait, budget, attempt).await;
         if result.is_err() {
-            let mut index = 0;
-            self.events.retain(|event| {
-                index += 1;
-                index <= raised
-                    || !matches!(
-                        event,
-                        AppEvent::KeptBatchesWaiting { .. } | AppEvent::ProtocolDeferred { .. }
-                    )
-            });
+            self.events.read_failed(raised);
         }
         result
     }
@@ -870,7 +862,7 @@ impl App {
         // stopped app sends its service nothing (Dispatch spec 10.1).
         self.finish_join().await?;
         if let Some(stop) = self.not_current_here() {
-            self.push_once(stop);
+            self.events.push_once(stop);
             return Ok(ReceiveReport {
                 stopped: true,
                 cursor: self.cursor(),
@@ -889,7 +881,7 @@ impl App {
             if let super::renewal::Listed::NotCurrentHere = self.take_listed_cert().await? {
                 // A newer own document the directory brought: the next read follows it.
                 if let Some(stop) = self.not_current_here() {
-                    self.push_once(stop);
+                    self.events.push_once(stop);
                 }
                 return Ok(ReceiveReport {
                     stopped: true,
@@ -912,7 +904,7 @@ impl App {
             Some(super::renewal::Listed::NotCurrentHere)
         ) {
             if let Some(stop) = self.not_current_here() {
-                self.push_once(stop);
+                self.events.push_once(stop);
             }
             return Ok(ReceiveReport {
                 stopped: true,
@@ -986,7 +978,7 @@ impl App {
         ) {
             if !Box::pin(self.go_on_from_held_record()).await? {
                 if let Some(stop) = self.not_current_here() {
-                    self.push_once(stop);
+                    self.events.push_once(stop);
                 }
                 return Ok(ReceiveReport {
                     stopped: true,
@@ -1252,7 +1244,7 @@ impl App {
                 self.deliver_pending_record().await?;
             } else {
                 if let Some(stop) = self.not_current_here() {
-                    self.push_once(stop);
+                    self.events.push_once(stop);
                 }
                 report.stopped = true;
             }
@@ -4843,7 +4835,7 @@ impl App {
                     ServiceTransition::Leave { app_id, at }
                     | ServiceTransition::Revoke { app_id, at } => {
                         if app_id == me {
-                            self.push_once(AppEvent::Removed);
+                            self.events.push_once(AppEvent::Removed);
                             self.read_short = true;
                             return Ok(Step::Stop);
                         }
@@ -5001,12 +4993,12 @@ impl App {
             version: doc.version(),
         });
         if Self::own_unlisted_in(&doc, &me) {
-            self.push_once(AppEvent::Removed);
+            self.events.push_once(AppEvent::Removed);
             self.read_short = true;
             return Ok(Step::Stop);
         }
         if doc.generation() != self.state.meta.generation {
-            self.push_once(AppEvent::ProviderChanged {
+            self.events.push_once(AppEvent::ProviderChanged {
                 generation: doc.generation(),
             });
             return Ok(Step::Stop);

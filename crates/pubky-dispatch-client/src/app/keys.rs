@@ -234,9 +234,19 @@ impl App {
         .await
     }
 
+    fn update_keys_through(&mut self) -> bool {
+        let before = self.state.bundle.keys_through;
+        let missing = self.refresh_key_coverage();
+        let epoch = self.state.bundle.keys_through;
+        if before != epoch {
+            self.events.push(AppEvent::KeysThrough { epoch });
+        }
+        missing
+    }
+
     /// Work out `keys_through` from the keys held, clear a full-bundle request that nothing
     /// lacks any more, and return whether a key is missing up to the current epoch.
-    pub(crate) fn update_keys_through(&mut self) -> bool {
+    pub(super) fn refresh_key_coverage(&mut self) -> bool {
         let epoch = self.state.own_doc.data_epoch();
         let protocols = self.protocols.clone();
         let missing = missing_keys(
@@ -250,9 +260,6 @@ impl App {
             .map(|gap| gap.first_epoch.saturating_sub(1))
             .min()
             .unwrap_or(epoch);
-        if through != self.state.bundle.keys_through {
-            self.events.push(AppEvent::KeysThrough { epoch: through });
-        }
         self.state.bundle.keys_through = through;
         if missing.is_empty() {
             self.state.bundle.full_requested_ms = None;
