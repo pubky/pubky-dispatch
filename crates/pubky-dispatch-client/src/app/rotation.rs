@@ -18,6 +18,8 @@
 //!   host is told once ([`AppEvent::RegisteredElsewhere`]). One after that key pauses the app
 //!   as at any time.
 
+use std::collections::BTreeMap;
+
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
@@ -47,6 +49,25 @@ pub(crate) enum RegistrationStep {
     Stop,
     /// Another copy of the app registered it: the app pauses, in the commit of the page.
     Pause(Pause),
+}
+
+/// A key is retired once the cursor reaches any later key's registration
+/// (Dispatch spec 3.6). The highest such number suffices at this cursor.
+/// A key without its registration sequence proves nothing.
+fn retired_before(
+    cursor: u64,
+    held: &BTreeMap<u64, HeldKey>,
+    seen: &BTreeMap<u64, Registration>,
+) -> u64 {
+    let held = held
+        .iter()
+        .rfind(|(_, key)| key.reg_seq.is_some_and(|seq| seq <= cursor));
+    let seen = seen
+        .iter()
+        .rfind(|(_, reg)| reg.seq.is_some_and(|seq| seq <= cursor));
+    held.map(|(&n, _)| n)
+        .max(seen.map(|(&n, _)| n))
+        .unwrap_or(0)
 }
 
 impl App {
@@ -606,16 +627,15 @@ impl App {
     /// Delete every retired key whose successor's registration the cursor has passed
     /// (Dispatch spec 3.6). Called after the cursor's commit.
     pub(crate) async fn delete_retired_keys(&mut self) -> Result<(), AppError> {
-        let Some(current) = self.current_n() else {
+        let held = &self.state.receive_keys;
+        if held.len() < 2 {
             return Ok(());
-        };
-        let due: Vec<u64> = self
-            .state
-            .receive_keys
-            .keys()
-            .copied()
-            .filter(|n| *n != current && self.successor_passed(*n))
-            .collect();
+        }
+        let limit = retired_before(self.state.cursor.seq, held, &self.state.registrations);
+        // Never delete the newest held key, even when a later registration is known.
+        let mut keys = held.keys().copied();
+        keys.next_back();
+        let due: Vec<_> = keys.take_while(|n| *n < limit).collect();
         if due.is_empty() {
             return Ok(());
         }
@@ -631,27 +651,6 @@ impl App {
             count: u64::try_from(due.len()).unwrap_or(u64::MAX),
         });
         Ok(())
-    }
-
-    /// Whether the cursor has passed the `seq` of the registration of a key after `n`: key
-    /// `n` is retired and goes, for good (Dispatch spec 3.6).
-    fn successor_passed(&self, n: u64) -> bool {
-        let cursor = self.state.cursor.seq;
-        let held = self
-            .state
-            .receive_keys
-            .iter()
-            .filter_map(|(k, held)| held.reg_seq.map(|seq| (*k, seq)));
-        let seen = self
-            .state
-            .registrations
-            .iter()
-            .filter_map(|(k, r)| r.seq.map(|seq| (*k, seq)));
-        held.chain(seen)
-            .filter(|(later, _)| *later > n)
-            .map(|(_, seq)| seq)
-            .min()
-            .is_some_and(|next| cursor >= next)
     }
 
     /// After a restore, compare its keys once with `current`, the own receive key record the
@@ -873,6 +872,7 @@ impl App {
             let same_sequence = self.current_sequence(keys.generation);
             let mut held_keys = Vec::new();
             let mut answered = Vec::new();
+            let mut retirement = None;
             for shared in keys.receive_keys {
                 let n = shared.key.n;
                 // One this device holds already, whose registration only the other one saw.
@@ -901,8 +901,17 @@ impl App {
                 if (self.state.receive_keys.contains_key(&n)
                     && !(registered && self.holds_unregistered(n)))
                     || held_keys.iter().any(|(m, _)| *m == n)
-                    || self.successor_passed(n)
                 {
+                    continue;
+                }
+                let limit = retirement.get_or_insert_with(|| {
+                    retired_before(
+                        self.state.cursor.seq,
+                        &self.state.receive_keys,
+                        &self.state.registrations,
+                    )
+                });
+                if n < *limit {
                     continue;
                 }
                 if !ReceiveKeyRecord::verify(&shared.record, &self.state.cert)
@@ -1073,4 +1082,50 @@ fn conflict_highest_n(current: &serde_json::Value) -> Option<u64> {
         return None;
     }
     current.get("highest_n").and_then(serde_json::Value::as_u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn registration(seq: Option<u64>) -> Registration {
+        Registration {
+            kid: [0; 8],
+            seq,
+            at_ms: None,
+            status: RegStatus::AwaitingSync,
+        }
+    }
+
+    #[test]
+    fn test_retirement_uses_only_registrations_reached_by_the_cursor() {
+        let seen = BTreeMap::from([
+            (2, registration(Some(8))),
+            (3, registration(Some(15))),
+            (4, registration(Some(11))),
+            (5, registration(None)),
+        ]);
+        let held = BTreeMap::new();
+        for (cursor, expected) in [(7, 0), (8, 2), (10, 2), (11, 4), (15, 4), (u64::MAX, 4)] {
+            assert_eq!(retired_before(cursor, &held, &seen), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_retirement_keeps_the_newest_held_key_until_sync() {
+        let w = crate::app::tests::World::new();
+        let mut app = w.join("wallet").await;
+        assert!(app.rotate().await.unwrap());
+        let seq = w.dispatch.tip_seq();
+        let seen = BTreeMap::from([(2, registration(Some(seq + 1)))]);
+        let held = &app.state.receive_keys;
+        assert_eq!(retired_before(seq, held, &seen), 1);
+        assert_eq!(retired_before(seq + 1, held, &seen), 2);
+
+        // A newer registration is known but its key hasn't arrived on this device.
+        app.state.registrations = seen;
+        app.state.cursor.seq = seq + 1;
+        app.delete_retired_keys().await.unwrap();
+        assert_eq!(app.receive_key_numbers(), vec![1]);
+    }
 }
