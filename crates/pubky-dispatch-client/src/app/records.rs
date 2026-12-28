@@ -70,6 +70,7 @@ use super::error::{Alarm, Refusal};
 use super::events::{AppEvent, Duty};
 use super::order::{Handover, Kept};
 use super::protocol::{MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, WriteBase};
+use super::put_back::Publication;
 use super::state::{ChainRecord, Tx, key};
 use super::{App, AppError, FeedPosition, FiledCopy, IdentityRefresh, ProtocolSet};
 use crate::client::Batch;
@@ -1959,6 +1960,38 @@ pub struct ShownWrite {
     pub item_hash: [u8; 32],
     /// The app that signed it.
     pub writer: [u8; 16],
+}
+
+/// A feed read can date a deletion. A retry concerns one particular deletion.
+/// A proof settling our submission need not wait for a foreign observation.
+#[derive(Clone, Copy)]
+enum WriteSource<'a> {
+    Read { page_time_ms: Option<u64> },
+    Retry(&'a super::deletion::Id),
+    OwnProof,
+}
+
+impl WriteSource<'_> {
+    /// A retry for another deletion checks only that duty. The feed or the
+    /// matching retry takes the repair with its owner's decision (Dispatch spec 8.2).
+    fn waits_for_delete(
+        self,
+        original: Option<&super::deletion::Id>,
+        decision: &Publication,
+    ) -> bool {
+        let pending = matches!(decision, Publication::PendingObservation);
+        match self {
+            Self::OwnProof => false,
+            Self::Read { .. } => pending,
+            Self::Retry(due) => pending || original.is_some_and(|id| id != due),
+        }
+    }
+}
+
+struct WriteOutcome {
+    taken: Taken,
+    /// Only the retry that selected a replacement may send it after commit.
+    selected: bool,
 }
 
 /// What [`App::take_write`] did.
@@ -4077,16 +4110,10 @@ impl App {
         let refused = match outcome {
             Ok(accepted) => {
                 let key = accepted.key;
-                read = match self
-                    .take_write(
-                        accepted,
-                        false,
-                        page_time_ms.filter(|_| evidence.stub.is_some()),
-                        None,
-                        tx,
-                    )
-                    .await?
-                {
+                let source = WriteSource::Read {
+                    page_time_ms: page_time_ms.filter(|_| evidence.stub.is_some()),
+                };
+                read = match self.take_write(accepted, source, tx).await?.taken {
                     Taken::Waits => WriteRead::Waits,
                     Taken::New => WriteRead::Taken,
                     Taken::Equal | Taken::Reopened => WriteRead::Equal,
@@ -5176,24 +5203,22 @@ impl App {
         due: &super::deletion::Id,
         tx: &mut Tx,
     ) -> Result<bool, AppError> {
-        let mut selected = false;
-        if let Some(owner) = self.protocols.of_collection(&write.collection.name)
-            && self.may_tell(&owner.name)
+        if !self
+            .protocols
+            .of_collection(&write.collection.name)
+            .is_some_and(|owner| self.may_tell(&owner.name))
         {
-            let (key, shown) = (write.key, write.observation);
-            let taken = self
-                .take_write(write, false, None, Some((due, &mut selected)), tx)
-                .await?;
-            // The write is one a view covering the key's uploads shows
-            // ([`App::current_put_back_write`]), so what the view says of them is held with
-            // it, as for every view taken ([`App::judge_view`]).
-            if let ObservationSource::View { divergent, .. } = shown
-                && !matches!(taken, Taken::Waits | Taken::Historical(_))
-            {
-                self.note_view_divergence(&key, divergent, tx).await?;
-            }
+            return Ok(false);
         }
-        Ok(selected)
+        let (key, shown) = (write.key, write.observation);
+        let outcome = self.take_write(write, WriteSource::Retry(due), tx).await?;
+        // The view covers the key's uploads ([`App::current_put_back_write`]).
+        if let ObservationSource::View { divergent, .. } = shown
+            && !matches!(outcome.taken, Taken::Waits | Taken::Historical(_))
+        {
+            self.note_view_divergence(&key, divergent, tx).await?;
+        }
+        Ok(outcome.selected)
     }
 
     /// Take an accepted write if it is newer than the one held and the protocol finds it
@@ -5207,13 +5232,18 @@ impl App {
     async fn take_write(
         &mut self,
         mut accepted: Accepted,
-        settling_own: bool,
-        page_time_ms: Option<u64>,
-        due: Option<(&super::deletion::Id, &mut bool)>,
+        source: WriteSource<'_>,
         tx: &mut Tx,
-    ) -> Result<Taken, AppError> {
+    ) -> Result<WriteOutcome, AppError> {
         let guard = self.guard_step();
         let result = Box::pin(async {
+            let waits = WriteOutcome { taken: Taken::Waits, selected: false };
+            let settling_own = matches!(source, WriteSource::OwnProof);
+            let (page_time_ms, due) = match source {
+                WriteSource::Read { page_time_ms } => (page_time_ms, None),
+                WriteSource::Retry(id) => (None, Some(id)),
+                WriteSource::OwnProof => (None, None),
+            };
             let key = accepted.key;
             self.date_deletion(&key, &accepted.write, Some(&accepted.cert), tx)?;
             // The application proof settles an own submission even while a foreign
@@ -5224,7 +5254,7 @@ impl App {
                 (d.key == key || owner.is_some_and(|owner| owner.name == d.owner))
                     && self.feed_order(d.generation, d.seq) < at
             }) {
-                return Ok(Taken::Waits);
+                return Ok(waits);
             }
             self.keep_cert(&accepted.cert, tx)?;
             let held = self.held_in(&key, tx).await?;
@@ -5259,23 +5289,20 @@ impl App {
                 owner.protocol.mark_ends_at_delete(&accepted.collection.name));
             let needs_current = qualified.is_some() || (lifetime_mark && accepted.content == RecordContent::Deleted);
             let qualifiable = if needs_current && placement.historical.is_none() && accepted.write.version.authenticated && !accepted.doubtful {
-                let source = accepted.observation;
-                let covers = self.record_source_current(&key, &accepted.collection.name, source, accepted.write.applied, observed, tx).await?;
+                let observation = accepted.observation;
+                let covers = self.record_source_current(&key, &accepted.collection.name, observation, accepted.write.applied, observed, tx).await?;
                 let previous = match tx.pending_state(&super::uploaded::divergent_key(&key)) {
                     Some(held) => held,
                     None => self.is_divergent(&key).await?,
                 };
-                covers && !source.divergent(covers, previous, placement.content == Order::Newer && !reopened)
+                covers && !observation.divergent(covers, previous, placement.content == Order::Newer && !reopened)
             } else {
                 false
             };
-            let (due, selected) = due.unzip();
-            let mut repair = None;
-            if accepted.current_for_publication()
+            let (selected, repair) = if accepted.current_for_publication()
                 && qualified.as_ref().is_none_or(|result| qualifiable
                     && result.as_ref().is_ok_and(|mark| mark.len() <= MAX_SEEN_MARK_BYTES))
             {
-                use super::put_back::Publication;
                 let evidence = self.record_repair(&accepted, held.as_ref(), tx)?;
                 let original = evidence.as_ref().map(|r| {
                     let version = RecordVersion::new(r.deletion.generation, r.deletion.seq);
@@ -5291,17 +5318,18 @@ impl App {
                         tx,
                     )
                     .await?;
-                // A retry for a different deletion checks only that duty. The feed or
-                // the matching duty takes the repair with its own owner's decision.
-                let other_delete = due.zip(original.as_ref()).is_some_and(|(due, original)| due != original);
-                if !settling_own && (matches!(decision, Publication::PendingObservation) || other_delete) {
-                    return Ok(Taken::Waits);
+                if source.waits_for_delete(original.as_ref(), &decision) {
+                    return Ok(waits);
                 }
-                if matches!(decision, Publication::Selected) && let Some(selected) = selected { *selected = true; }
-                if let Publication::Covered(deletion) = decision {
-                    repair = evidence.filter(|r| r.deletion == deletion);
+                match decision {
+                    Publication::Selected => (due.is_some(), None),
+                    Publication::Covered(deletion) => (false, evidence.filter(|r| r.deletion == deletion)),
+                    Publication::PendingObservation | Publication::Observed => (false, None),
                 }
-            }
+            } else {
+                (false, None)
+            };
+            let outcome = |taken| WriteOutcome { taken, selected };
             let ends_mark = lifetime_mark && selects_base && qualifiable && accepted.content == RecordContent::Deleted;
             if selects_base && let Some(at) = current {
                 self.retire_deletion_receipts(key, Some((accepted.write.applied.item_hash, RecordVersion::new(at.generation, at.seq))), tx)?;
@@ -5310,7 +5338,7 @@ impl App {
             // collection that qualifies its mark still needs a covering read.
             if reopened && qualified.is_some() && let Some(h) = placement.historical {
                 self.follow_write(&key, accepted.write, placement, tx).await?;
-                return Ok(Taken::Historical(h));
+                return Ok(outcome(Taken::Historical(h)));
             }
             if let Some(held) = held.as_ref().filter(|_| !reopened) {
                 if placement.content == Order::Equal {
@@ -5350,25 +5378,25 @@ impl App {
                         self.events.push(AppEvent::RecordChanged { key });
                     }
                     if let Some(h) = placement.historical && !confirms {
-                        return Ok(Taken::Historical(h));
+                        return Ok(outcome(Taken::Historical(h)));
                     }
                     self.observe_readable_record(&key, &upgraded, Some(held), accepted.observation, false, tx).await?;
-                    return Ok(if matches!(upgraded.content, RecordContent::Unreadable(Unopened::Refused | Unopened::DoesNotOpen)) {
+                    return Ok(outcome(if matches!(upgraded.content, RecordContent::Unreadable(Unopened::Refused | Unopened::DoesNotOpen)) {
                         Taken::Flagged
                     } else {
                         Taken::Equal
-                    });
+                    }));
                 }
                 if let Some(h) = placement.historical {
                     // Even an overtaken view can carry a matching proof for a followed item.
                     self.follow_write(&key, accepted.write, placement, tx).await?;
-                    return Ok(Taken::Historical(h));
+                    return Ok(outcome(Taken::Historical(h)));
                 }
                 if let Order::Older(write) = placement.content {
                     if selects_base && accepted.current_at.viewed() {
                         self.follow_write(&key, accepted.write, placement, tx).await?;
                     }
-                    return Ok(Taken::Older(write));
+                    return Ok(outcome(Taken::Older(write)));
                 }
             }
             let new_value = accepted.content.value();
@@ -5477,7 +5505,7 @@ impl App {
                 } else {
                     self.events.push(AppEvent::RecordChanged { key });
                 }
-                return Ok(Taken::Flagged);
+                return Ok(outcome(Taken::Flagged));
             }
             // What the app saw of a record stays seen after its own delete (Dispatch spec 8.2):
             // the mark it holds stays, so a write that brings the record back without it is
@@ -5556,13 +5584,13 @@ impl App {
             }
             self.put_held(tx, &key, &record).await?;
             self.events.push(AppEvent::RecordChanged { key });
-            Ok(if let Some(h) = placement.historical {
+            Ok(outcome(if let Some(h) = placement.historical {
                 Taken::Historical(h)
             } else if reopened {
                 Taken::Reopened
             } else {
                 Taken::New
-            })
+            }))
         })
         .await;
         guard.finish(result)
@@ -5954,7 +5982,8 @@ impl App {
             Ok(accepted) => {
                 // The app's own write at this service clears the record's divergent
                 // uploads there (Dispatch wire 7.4.14).
-                if self.take_write(accepted, true, None, None, tx).await? == Taken::New {
+                let outcome = self.take_write(accepted, WriteSource::OwnProof, tx).await?;
+                if outcome.taken == Taken::New {
                     self.note_divergent(&key, false, tx).await?;
                 }
                 WriteRead::Taken
@@ -6812,6 +6841,26 @@ pub(crate) fn cut_reason(mut reason: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_records_repair_waits_for_the_matching_delete_but_never_holds_an_own_proof() {
+        let key = [1; 32];
+        let version = RecordVersion::new(2, 10);
+        let due = (key, version, [2; 32]);
+        let retry = WriteSource::Retry(&due);
+        let read = WriteSource::Read { page_time_ms: None };
+        let other = (key, version, [3; 32]);
+        for original in [None, Some(&due), Some(&other)] {
+            let pending = &Publication::PendingObservation;
+            assert!(retry.waits_for_delete(original, pending));
+            assert!(read.waits_for_delete(original, pending));
+            assert!(!WriteSource::OwnProof.waits_for_delete(original, pending));
+        }
+        assert!(!retry.waits_for_delete(None, &Publication::Selected));
+        assert!(!retry.waits_for_delete(Some(&due), &Publication::Selected));
+        assert!(retry.waits_for_delete(Some(&other), &Publication::Selected));
+        assert!(!read.waits_for_delete(Some(&other), &Publication::Selected));
+    }
 
     #[test]
     fn test_records_upload_divergence_follows_the_observation_that_judged_the_write() {
