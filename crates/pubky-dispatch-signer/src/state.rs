@@ -999,6 +999,44 @@ impl SignerState {
             .ok_or(RecordsFault::Invariant("the version can't go higher").into())
     }
 
+    /// A take-over or abort won. Its backup must be confirmed before publication or
+    /// further signing (Dispatch wire 3.12, 3.13).
+    pub(crate) fn note_handover_outcome(&mut self) {
+        self.handover_outcome = true;
+        self.publish_after_backup = true;
+    }
+
+    /// A recovery can owe a backup too. Only an abort or take-over holds signing for
+    /// confirmation of that backup (Dispatch wire 3.12).
+    pub(crate) fn handover_backup_unconfirmed(&self) -> bool {
+        self.handover_outcome && self.backup_owed
+    }
+
+    /// Settle this install's hand-over after delivery (Dispatch wire 3.12). An abort
+    /// needs a backup read-back. A take-back names the install it replaced. Replaying
+    /// the same version keeps any conflict already seen for it.
+    pub(crate) fn settle_hand_over(&mut self, delivered: &IdentityDoc, replay: bool) {
+        let handing = self.handing_over.as_ref();
+        let aborted = handing.is_some_and(|h| h.abort == Some(delivered.hash()));
+        let taken_back_from = handing
+            .and_then(|h| h.take_back.as_ref())
+            .filter(|t| &t.doc == delivered.signed())
+            .map(|t| t.from);
+        if aborted {
+            self.note_handover_outcome();
+        } else if !replay {
+            self.handover_outcome = false;
+            self.handover_conflict = None;
+        }
+        if aborted || taken_back_from.is_some() {
+            self.handing_over = None;
+            self.retain_alerts(|a| !matches!(a, Alert::ManagedByOtherInstall { .. }));
+        }
+        if let Some(from) = taken_back_from {
+            self.alert(Alert::TakenBack { from });
+        }
+    }
+
     /// Whether the take-over they hold ended without winning, refused or cancelled, and only
     /// the deletion of its one-time key and of these records is left, which
     /// [`crate::Signer::resume_take_over`] finishes (Dispatch wire 3.12). They are written so

@@ -44,7 +44,7 @@ impl GatePassed {
 /// [`hand_over_key`] and [`taking_over_key`] serve those flows' own steps.
 pub(crate) fn refusal(state: &SignerState) -> Option<SignerError> {
     owed_backup_refusal(state).or_else(|| {
-        if state.handover_outcome && state.backup_owed {
+        if state.handover_backup_unconfirmed() {
             Some(Refusal::HandOverBackupUnconfirmed.into())
         } else {
             None

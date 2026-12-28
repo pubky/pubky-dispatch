@@ -531,7 +531,7 @@ impl Signer {
             }
             // A hand-over take-over or abort must write and confirm its Homeserver backup
             // before publishing or signing anything further (Dispatch spec 12.8; wire 3.12, 3.13).
-            if self.state.handover_outcome && self.state.backup_owed {
+            if self.state.handover_backup_unconfirmed() {
                 self.write_owed_backup().await?;
                 if self.state.backup_owed {
                     return Ok(());
@@ -2923,7 +2923,7 @@ impl Signer {
         // delivered (Dispatch spec 12.6 step 1).
         let key = if state.recovering {
             gate::recovery_key(&self.keyring, state, &self.store)?
-        } else if state.handover_outcome && state.backup_owed {
+        } else if state.handover_backup_unconfirmed() {
             gate::owed_backup_key(&self.keyring, state, &self.store)?
         } else {
             self.signing_key()?
@@ -3151,7 +3151,9 @@ impl Signer {
         //
         // A replay of its own recovery's version signs nothing more, as where the service held
         // it before the restore ([`Signer::own_recovery_in_force`]).
-        let replay = state.newest.as_ref().is_some_and(|n| n.doc == doc);
+        let previous = state.newest.as_ref().filter(|n| n.doc == doc);
+        let replay = previous.is_some();
+        let published = previous.is_some_and(|n| n.published);
         if delivered.body().signer == state.install && (!replay || recovered) {
             if replay && state.owes_own_version {
                 Self::own_recovery_in_force(&mut state, &delivered);
@@ -3166,27 +3168,7 @@ impl Signer {
                 }
             }
         }
-        let mut abort_won = false;
-        if let Some(handing) = state.handing_over.clone() {
-            // The abort or the take-back won: the hand-over is over, and this install signs
-            // again, so an alert that another install manages the identity no longer holds
-            // (Dispatch wire 3.12).
-            let take_back = handing.take_back.filter(|t| t.doc == doc);
-            if handing.abort == Some(delivered.hash()) {
-                abort_won = true;
-                state.handover_outcome = true;
-                state.publish_after_backup = true;
-            }
-            if abort_won || take_back.is_some() {
-                state.handing_over = None;
-                state.retain_alerts(|a| !matches!(a, Alert::ManagedByOtherInstall { .. }));
-            }
-            if let Some(take_back) = take_back {
-                state.alert(Alert::TakenBack {
-                    from: take_back.from,
-                });
-            }
-        }
+        state.settle_hand_over(&delivered, replay);
         // A refused renewal is told of until a renewal the user asked for is delivered for
         // the app, or a version removing it: an automatic renewal keeps the scopes the user
         // may have asked to remove (Dispatch spec 3.2).
@@ -3225,15 +3207,6 @@ impl Signer {
         // carry (Dispatch wire 3.7, 7.1).
         let nearest = version_size(&state, &doc, prev)?;
         state.note_size(nearest.bytes, nearest.limit);
-        let same_doc = state.newest.as_ref().is_some_and(|n| n.doc == doc);
-        let published = state
-            .newest
-            .as_ref()
-            .is_some_and(|n| n.doc == doc && n.published);
-        if !abort_won && !same_doc {
-            state.handover_outcome = false;
-            state.handover_conflict = None;
-        }
         // The Dispatch took it: a revocation it carries out is done (Dispatch spec 12.2).
         state.revocations_done_in(&delivered);
         state.newest = Some(Newest {
