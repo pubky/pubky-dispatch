@@ -1086,15 +1086,7 @@ impl Service {
                     )
                 });
         }
-        self.failed_auth
-            .check(request.source, base_ms)
-            .err()
-            .map(|retry_after| {
-                ApiError::rate_limited(
-                    "9.4: too many failed authentications from this network source",
-                    retry_after,
-                )
-            })
+        self.check_failed_auth_limit(request.source, base_ms).err()
     }
 
     /// The `429` a request gets before it is authenticated, if any: the public read's limits,
@@ -1110,10 +1102,17 @@ impl Service {
                 .public_read_limits(account, request.source, base_ms)
                 .err();
         }
+        self.check_failed_auth_limit(request.source, base_ms).err()
+    }
+
+    fn check_failed_auth_limit(
+        &self,
+        source: Option<NetworkSource>,
+        base_ms: u64,
+    ) -> Result<(), ApiError> {
         self.failed_auth
-            .check(request.source, base_ms)
-            .err()
-            .map(|retry_after| {
+            .check(source, base_ms)
+            .map_err(|retry_after| {
                 ApiError::rate_limited(
                     "9.4: too many failed authentications from this network source",
                     retry_after,
@@ -1121,9 +1120,8 @@ impl Service {
             })
     }
 
-    /// The caller's authentication before the account's lock (Dispatch wire 7.2 Order), by the
-    /// call: the public read's limits; the signer's signature; an own app's signature, with
-    /// the key the account holds for it; an app of another identity's certificate.
+    /// Apply the public read's limits or authenticate the caller of a signed request
+    /// before the account's lock (Dispatch wire 7.2 Order).
     async fn pre_lock(
         &self,
         account: &str,
@@ -1131,27 +1129,19 @@ impl Service {
         base_ms: u64,
         service_time_ms: u64,
     ) -> Result<PreLock, ApiError> {
-        let call = &request.route.call;
-        let mut pre = PreLock::default();
-        match call {
-            Call::GetIdentity => self.public_read_limits(account, request.source, base_ms)?,
-            // Verify the signature before taking the account lock. Check an own app's
-            // current authority under the lock (Dispatch wire 7.2).
+        match &request.route.call {
+            Call::GetIdentity => {
+                self.public_read_limits(account, request.source, base_ms)?;
+                Ok(PreLock::default())
+            }
             Call::PutIdentity
             | Call::Revoke(_)
             | Call::GetApps
             | Call::PutHandover
             | Call::GetHandover
             | Call::RecoveryAdmission
-            | Call::Erase => {
-                let (claimed, app, cert) = self
-                    .authenticate_signer(account, request, base_ms, service_time_ms)
-                    .await?;
-                pre.verified = app;
-                pre.other = cert;
-                pre.caller = Some(claimed);
-            }
-            Call::Ops
+            | Call::Erase
+            | Call::Ops
             | Call::GetClaim(_)
             | Call::ListClaims
             | Call::Feed
@@ -1169,24 +1159,8 @@ impl Service {
             | Call::GetConnect
             | Call::DeleteConnect(_)
             | Call::PutPush => {
-                let (claimed, cert) =
-                    self.authenticate_caller(account, request, base_ms, service_time_ms)?;
-                pre.other = cert;
-                // An own app's request is verified here too, so nothing unverified takes the
-                // lock (Dispatch wire 7.2 Order).
-                if let Caller::OwnApp(app) = &claimed.caller {
-                    let batch = *call == Call::Ops;
-                    let app = self
-                        .verify_own_app(account, request, &claimed, app, batch, base_ms)
-                        .await
-                        .inspect_err(|error| {
-                            if is_failed_authentication(error.code) {
-                                self.record_failure(request, account.to_string());
-                            }
-                        })?;
-                    pre.verified = Some(app);
-                }
-                pre.caller = Some(claimed);
+                self.authenticate_caller(account, request, base_ms, service_time_ms)
+                    .await
             }
             // Enrollment and account discovery are handled in serve before pre_lock.
             Call::Enroll
@@ -1197,63 +1171,60 @@ impl Service {
             | Call::ExportChunk(_)
             | Call::Import
             | Call::ImportChunk(_)
-            | Call::ImportActivate => {
-                return Err(ApiError::unavailable("7.4: this call isn't served yet"));
-            }
+            | Call::ImportActivate => Err(ApiError::unavailable("7.4: this call isn't served yet")),
         }
-        Ok(pre)
     }
 
-    /// The signer's authentication, before the account's lock (Dispatch wire 7.2 Order): the
-    /// network source's failed-authentication limit, then the headers, the timestamp and
-    /// the request signature, verified with the identity key `{id}` names. An own app's
-    /// request is verified as at its own calls, then refused: `403 permission_missing`
-    /// for a call only the signer makes (7.6).
-    async fn authenticate_signer(
+    /// Check the source limit, headers, timestamp and signature before taking the account
+    /// lock (Dispatch wire 7.2). Even at a signer-only endpoint, a verified own app's
+    /// standing and permission are judged under the lock so its refusal carries the head
+    /// (Dispatch wire 7.1).
+    async fn authenticate_caller(
         &self,
         account: &str,
         request: &DispatchRequest,
         base_ms: u64,
         service_time_ms: u64,
-    ) -> Result<(Claimed, Option<batch::VerifiedApp>, Option<AppCert>), ApiError> {
-        if let Err(retry_after) = self.failed_auth.check(request.source, base_ms) {
-            return Err(ApiError::rate_limited(
-                "9.4: too many failed authentications from this network source",
-                retry_after,
-            ));
-        }
+    ) -> Result<PreLock, ApiError> {
+        self.check_failed_auth_limit(request.source, base_ms)?;
         let identity_key = pubky_dispatch_core::enc::pubky_key(account)
             .map_err(|_| ApiError::not_found("no such account"))?;
+        let record_failure = |error: &ApiError| {
+            if is_failed_authentication(error.code) {
+                self.record_failure(request, account.to_string());
+            }
+        };
         let claimed = self
             .authenticate(&identity_key, request, base_ms)
-            .inspect_err(|error| {
-                if is_failed_authentication(error.code) {
-                    self.record_failure(request, account.to_string());
-                }
-            })?;
-        match &claimed.caller {
-            // Verified as at its own calls, then refused under the lock, where the refusal
-            // carries the head like every refusal to a verified own app (Dispatch wire 7.1).
+            .inspect_err(record_failure)?;
+        let (verified, other) = match &claimed.caller {
+            Caller::Signer => (None, None),
             Caller::OwnApp(app) => {
                 let verified = self
-                    .verify_own_app(account, request, &claimed, app, false, base_ms)
+                    .verify_own_app(account, request, &claimed, app, base_ms)
                     .await
-                    .inspect_err(|error| {
-                        if is_failed_authentication(error.code) {
-                            self.record_failure(request, account.to_string());
-                        }
-                    })?;
-                Ok((claimed, Some(verified), None))
+                    .inspect_err(record_failure)?;
+                (Some(verified), None)
             }
-            // Its certificate first, in 7.2's order (`400`, `401`), then its expiry, then
-            // the refusal (3.8).
             Caller::OtherApp { app, .. } => {
-                let cert =
-                    self.other_app_before_lock(account, request, &claimed, app, service_time_ms)?;
-                Ok((claimed, None, Some(cert)))
+                let cert = self
+                    .verify_other_app(request, &claimed, app)
+                    .inspect_err(record_failure)?;
+                // Expiry comes before an endpoint refusal (Dispatch wire 3.8). A certificate
+                // already expired at the identity's service time goes on to the lock too,
+                // where the refusal is judged and signed at the time it commits.
+                let call = &request.route.call;
+                if !rules::takes_other_apps(call) && !cert.expired_at(service_time_ms) {
+                    return Err(rules::other_app_refusal(call));
+                }
+                (None, Some(cert))
             }
-            Caller::Signer => Ok((claimed, None, None)),
-        }
+        };
+        Ok(PreLock {
+            caller: Some(claimed),
+            verified,
+            other,
+        })
     }
 
     /// Verify an app of another identity by the certificate it sends (Dispatch wire 7.2):
@@ -2099,75 +2070,6 @@ impl Service {
         }
         .map_err(Refused::with_head)?;
         Ok(AccountOutcome::ready(answer))
-    }
-
-    /// Authenticate the caller of a call the signer or an own app makes, as far as needs no
-    /// account state (Dispatch wire 7.2 Order): the network source's failed-authentication
-    /// limit, the headers and the timestamp, and the signer's signature. The caller of this helper verifies an own app
-    /// before taking the account lock. The locked dispatch checks the app's current standing.
-    /// Other apps follow the certificate and endpoint checks in `other_app_before_lock`.
-    fn authenticate_caller(
-        &self,
-        account: &str,
-        request: &DispatchRequest,
-        base_ms: u64,
-        service_time_ms: u64,
-    ) -> Result<(Claimed, Option<AppCert>), ApiError> {
-        if let Err(retry_after) = self.failed_auth.check(request.source, base_ms) {
-            return Err(ApiError::rate_limited(
-                "9.4: too many failed authentications from this network source",
-                retry_after,
-            ));
-        }
-        let identity_key = pubky_dispatch_core::enc::pubky_key(account)
-            .map_err(|_| ApiError::not_found("no such account"))?;
-        let claimed = self
-            .authenticate(&identity_key, request, base_ms)
-            .inspect_err(|error| {
-                if is_failed_authentication(error.code) {
-                    self.record_failure(request, account.to_string());
-                }
-            })?;
-        let cert = match &claimed.caller {
-            Caller::OtherApp { app, .. } => Some(self.other_app_before_lock(
-                account,
-                request,
-                &claimed,
-                app,
-                service_time_ms,
-            )?),
-            _ => None,
-        };
-        Ok((claimed, cert))
-    }
-
-    /// An app of another identity before the lock (Dispatch wire 7.2): its certificate
-    /// checked (`400`, `401`, counted against the network source), then the call. A call
-    /// it makes goes on, its expiry judged under the lock. At any other call it is refused
-    /// here (`rules::other_app_refusal`), unless its certificate has expired by the
-    /// identity's service time as far as it is known before the lock: expiry comes before
-    /// that refusal (3.8), so it goes on to the lock too, where its `403 cert_expired` is
-    /// judged and signed at the time the refusal commits.
-    fn other_app_before_lock(
-        &self,
-        account: &str,
-        request: &DispatchRequest,
-        claimed: &Claimed,
-        app: &str,
-        service_time_ms: u64,
-    ) -> Result<AppCert, ApiError> {
-        let cert = self
-            .verify_other_app(request, claimed, app)
-            .inspect_err(|error| {
-                if is_failed_authentication(error.code) {
-                    self.record_failure(request, account.to_string());
-                }
-            })?;
-        let call = &request.route.call;
-        if rules::takes_other_apps(call) || cert.expired_at(service_time_ms) {
-            return Ok(cert);
-        }
-        Err(rules::other_app_refusal(call))
     }
 
     /// Decode the caller and verify signer requests with the identity key (Dispatch wire 7.2).

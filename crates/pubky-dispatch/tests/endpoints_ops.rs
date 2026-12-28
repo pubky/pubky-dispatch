@@ -1637,6 +1637,52 @@ async fn test_revoked_app_is_refused_under_the_lock_with_the_head() {
 }
 
 #[tokio::test]
+async fn test_app_authentication_limit_spans_signer_calls_and_ops() {
+    let limits = Limits {
+        auth_failures_per_source_per_min: 2,
+        ..Limits::default()
+    };
+    let Some(replay) = registered(limits, false).await else {
+        return;
+    };
+    let source = Some(pubky_dispatch::http::source::NetworkSource::of(
+        "203.0.113.7".parse().expect("ip"),
+    ));
+    let keys = vectors("keys.json");
+    let path = format!("/v1/{}/identity", alice_id());
+    let put = || {
+        let mut request = app_request(app(&keys, "wallet"), "PUT", &path, b"{}".to_vec(), ms(AT));
+        request.source = source;
+        request
+    };
+    // A verified app's refusal carries the head and consumes no failure slot.
+    let (status, body, head) = answer_of(replay.service.handle(put()).await);
+    assert_eq!(
+        (status, body["code"].as_str()),
+        (403, Some("permission_missing"))
+    );
+    assert!(head.is_some());
+
+    // A changed body at the signer call and a bad signature at /ops count once each.
+    let mut changed = put();
+    changed.body = "[]".into();
+    let mut ops = forged(AT);
+    ops.source = source;
+    for request in [changed, ops] {
+        let (status, body, head) = answer_of(replay.service.handle(request).await);
+        assert_eq!(
+            (status, body["code"].as_str()),
+            (401, Some("bad_signature"))
+        );
+        assert!(head.is_none());
+    }
+    let (status, body, head) = answer_of(replay.service.handle(put()).await);
+    assert_eq!((status, body["code"].as_str()), (429, Some("rate_limited")));
+    assert!(head.is_none());
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_app_at_a_signer_call_keeps_the_check_order() {
     let Some(replay) = registered(Limits::default(), false).await else {
         return;
