@@ -6,10 +6,9 @@ use std::sync::Arc;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{IDENTITY_PATH, RemovedApp};
 
-use super::flows::{received, renew_listed};
-use super::held_cursor::declare_loss;
-use super::moves::{self, Router};
+use super::flows::renew_listed;
 use super::pause::other_key;
+use super::providers::{Router, declare_loss};
 use super::*;
 use crate::app::state::key;
 use crate::app::{
@@ -283,7 +282,7 @@ async fn test_leave_at_a_service_the_identity_left_ends_here() {
     for mode in [now(), LeaveMode::TwoStep] {
         let w = World::new();
         let router = Router::of(&w);
-        let mut app = moves::join(&w, &router).await;
+        let mut app = providers::join(&w, &router).await;
         let me = app.app_id();
         w.dispatch.revoke(me).unwrap();
         declare_loss(&w, &router);

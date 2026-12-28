@@ -780,7 +780,7 @@ async fn test_protocol_inputs_completion_retires_released_copy_for_its_owner() {
 
 #[tokio::test]
 async fn test_protocol_inputs_ordinary_loss_completes_only_the_applied_owner() {
-    use super::super::moves::{NEXT, Router, freeze_for, next_key, publish_at};
+    use super::super::providers::{NEXT, Router, freeze_for, next_key, publish_at};
     let inputs = Inputs::new();
     let mut app = inputs.join().await;
     let router = Router::of(&inputs.pair.w);

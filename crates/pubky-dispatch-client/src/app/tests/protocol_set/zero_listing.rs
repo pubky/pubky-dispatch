@@ -38,19 +38,19 @@ fn listing_pair() -> Pair {
 async fn move_to_generation_two(
     p: &Pair,
     app: &App,
-) -> (super::super::moves::Router, Arc<ScriptedDispatch>, App) {
+) -> (super::super::providers::Router, Arc<ScriptedDispatch>, App) {
     assert!(app.listing_owed().await.unwrap());
-    let router = super::super::moves::Router::of(&p.w);
-    let key = super::super::moves::next_key();
+    let router = super::super::providers::Router::of(&p.w);
+    let key = super::super::providers::next_key();
     let next =
         ScriptedDispatch::recovering(&p.w.alice, key.to_bytes(), p.w.clock.clone(), 2, 1).unwrap();
-    router.add(super::super::moves::NEXT, &next);
+    router.add(super::super::providers::NEXT, &next);
     p.w.next_doc(|body| body.data_epoch = 2);
-    super::super::moves::publish_at(
+    super::super::providers::publish_at(
         &p.w,
         &next,
         pubky_dispatch_core::records::Inbox::new(
-            super::super::moves::NEXT,
+            super::super::providers::NEXT,
             key.verifying_key().to_bytes(),
         ),
         2,

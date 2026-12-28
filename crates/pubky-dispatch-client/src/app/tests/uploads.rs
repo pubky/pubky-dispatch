@@ -12,9 +12,9 @@ use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Value, json};
 
 use super::moves::{
-    ATTEMPT, CLAIM, Lost, NEXT, follow_loss, load_loss, lost_world_with, third_recovering,
-    upload_at_next, upload_beside,
+    ATTEMPT, CLAIM, Lost, follow_loss, load_loss, lost_world_with, upload_at_next, upload_beside,
 };
+use super::providers::{NEXT, third_recovering};
 use super::shared_flows::collection_index::needing_care;
 use super::shared_flows::{ids, items, value};
 use super::*;
@@ -1420,11 +1420,11 @@ async fn test_record_read_answered_with_another_records_view_flags_neither() {
 }
 
 async fn wallet_missing_phone_certificate(w: &World, store: &Arc<MemoryStore>) -> (App, AppKeys) {
-    let router = super::moves::Router::of(w);
+    let router = super::providers::Router::of(w);
     let phone = w.other_app("phone", &Permission::ALL);
     let protocol = Arc::new(super::moves::LossProtocol::default());
     *protocol.collections.lock().unwrap() = vec![items()];
-    let mut app = super::moves::join_on(
+    let mut app = super::providers::join_on(
         w,
         &router,
         Arc::clone(store) as Arc<dyn StateStore>,
@@ -1652,7 +1652,7 @@ async fn test_upload_past_the_mark_cap_lists_before_a_later_entry() {
         ..UploadChanges::default()
     };
     lost.next.chain_upload(PHONE, changes.to_value()).unwrap();
-    let seq = super::moves::note_at(&lost.w, &lost.next, app.app_id(), "after the upload");
+    let seq = super::providers::note_at(&lost.w, &lost.next, app.app_id(), "after the upload");
     let handed = |lost: &Lost| {
         lost.protocol
             .sample
@@ -1682,12 +1682,12 @@ async fn test_upload_past_the_mark_cap_lists_before_a_later_entry() {
 /// record it wrote; the record's key.
 async fn holding_a_record(
     w: &World,
-    router: &super::moves::Router,
+    router: &super::providers::Router,
     store: &Arc<MemoryStore>,
     protocol: &Arc<super::moves::LossProtocol>,
 ) -> (App, [u8; 32]) {
     *protocol.collections.lock().unwrap() = vec![items()];
-    let mut app = super::moves::join_on(
+    let mut app = super::providers::join_on(
         w,
         router,
         Arc::clone(store) as Arc<dyn StateStore>,
@@ -1722,7 +1722,7 @@ async fn test_upload_divergence_marked_and_cleared_in_one_commit_is_told_after_a
     // stays, and the next load delivers it.
     let store = Arc::new(MemoryStore::new());
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let protocol = Arc::new(super::moves::LossProtocol::default());
     let (mut app, key) = holding_a_record(&w, &router, &store, &protocol).await;
     let id = app.app_id();
@@ -1753,7 +1753,7 @@ async fn test_pending_duty_events_keep_divergence_after_reload_and_cleared_flag(
             for failing_scan in 0..=2 {
                 let store = Arc::new(MemoryStore::new());
                 let w = World::new();
-                let router = super::moves::Router::of(&w);
+                let router = super::providers::Router::of(&w);
                 let protocol = Arc::new(super::moves::LossProtocol::default());
                 let (app, key) = holding_a_record(&w, &router, &store, &protocol).await;
                 let id = app.app_id();
@@ -1839,7 +1839,7 @@ async fn test_upload_divergence_is_delivered_until_acknowledged_after_its_flag_c
     // event again, with its ID, until the host acknowledges it.
     let store = Arc::new(MemoryStore::new());
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let protocol = Arc::new(super::moves::LossProtocol::default());
     let (mut app, key) = holding_a_record(&w, &router, &store, &protocol).await;
     let id = app.app_id();
@@ -1887,7 +1887,7 @@ async fn test_upload_divergence_is_told_again_after_a_restore_from_a_backup() {
     // once, by record key (Dispatch spec 12.4).
     let store = Arc::new(MemoryStore::new());
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let protocol = Arc::new(super::moves::LossProtocol::default());
     let (mut app, key) = holding_a_record(&w, &router, &store, &protocol).await;
     w.dispatch
@@ -1933,7 +1933,7 @@ async fn test_upload_divergence_is_told_to_each_app_that_holds_the_record() {
     // Two own apps hold the record, each on its own store: each keeps its own duty event,
     // and one acknowledging leaves the other's.
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let protocol = Arc::new(super::moves::LossProtocol::default());
     let wallet_store = Arc::new(MemoryStore::new());
     let (mut wallet, key) = holding_a_record(&w, &router, &wallet_store, &protocol).await;
@@ -1975,7 +1975,7 @@ async fn test_upload_divergence_is_told_again_after_a_restore_in_place() {
     // keeps a second event, under a new ID of the same store, for the same divergence.
     let store = Arc::new(MemoryStore::new());
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let protocol = Arc::new(super::moves::LossProtocol::default());
     let (mut app, key) = holding_a_record(&w, &router, &store, &protocol).await;
     w.dispatch

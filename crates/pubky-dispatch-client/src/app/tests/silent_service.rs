@@ -9,7 +9,7 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{IDENTITY_PATH, RenewedCert};
 
 use super::leave::{now, removed};
-use super::moves::{self, NEXT, Router};
+use super::providers::{NEXT, Router};
 use super::*;
 use crate::app::provider::{ERASURE_TRIES, ERASURE_TRY_SPACING_MS};
 use crate::app::{
@@ -40,19 +40,19 @@ impl Setup {
     async fn new() -> Self {
         let w = World::new();
         let router = Router::of(&w);
-        let app = moves::join(&w, &router).await;
+        let app = providers::join(&w, &router).await;
         Self { w, router, app }
     }
 
     /// The signer starts the account again at `NEXT`, and nobody tells the app.
     fn start_again(&self) -> Arc<ScriptedDispatch> {
         let w = &self.w;
-        let key = moves::next_key();
+        let key = providers::next_key();
         let clock = Arc::clone(&w.clock);
         let next = ScriptedDispatch::recovering(&w.alice, key.to_bytes(), clock, 2, 1).unwrap();
         self.router.add(NEXT, &next);
         let inbox = Inbox::new(NEXT, key.verifying_key().to_bytes());
-        moves::publish_at(w, &next, inbox, 2, Some(1));
+        providers::publish_at(w, &next, inbox, 2, Some(1));
         next
     }
 
@@ -98,7 +98,7 @@ impl Setup {
 }
 
 fn followed(events: &[AppEvent]) -> bool {
-    moves::has(events, |event| {
+    has(events, |event| {
         matches!(event, AppEvent::ProviderRecovered { .. })
     })
 }
@@ -122,10 +122,10 @@ async fn test_silent_service_left_for_the_one_the_account_started_again_at() {
         assert!(followed(&report.events), "{how:?} {:?}", report.events);
         assert_eq!(s.looks(), looks + 1, "{how:?}");
         assert_eq!(s.app.cursor().generation, 2, "{how:?}");
-        let seq = moves::note_at(&s.w, &next, me, "at the next service");
+        let seq = providers::note_at(&s.w, &next, me, "at the next service");
         let report = s.app.receive_known(None).await.unwrap();
         assert!(
-            moves::has(&report.events, |event| matches!(
+            has(&report.events, |event| matches!(
                 event,
                 AppEvent::MessageReceived { seq: s, .. } if *s == seq
             )),
@@ -675,13 +675,13 @@ async fn test_silent_service_that_answers_with_a_move_is_left_by_the_move() {
     s.app.receive_known(None).await.unwrap();
     s.silence(Silence::Unreachable);
     assert_eq!(s.unanswered().await, 0);
-    let key = moves::next_key();
-    let freeze = moves::freeze_for(&s.w, &key, 2);
+    let key = providers::next_key();
+    let freeze = providers::freeze_for(&s.w, &key, 2);
     s.w.dispatch.freeze(&freeze).unwrap();
     let next = s.w.dispatch.import_into(key.to_bytes());
     s.router.add(NEXT, &next);
     let inbox = Inbox::new(NEXT, key.verifying_key().to_bytes());
-    moves::publish_at(&s.w, &next, inbox, 2, None);
+    providers::publish_at(&s.w, &next, inbox, 2, None);
     s.router.add(ORIGIN, &s.w.dispatch);
     s.w.dispatch.fail_next(Fault::Error {
         path: "/feed".into(),
@@ -689,7 +689,7 @@ async fn test_silent_service_that_answers_with_a_move_is_left_by_the_move() {
         current: serde_json::json!({ "freeze": freeze.signed() }),
     });
     let report = s.app.receive_known(None).await.unwrap();
-    assert!(moves::has(&report.events, |event| matches!(
+    assert!(has(&report.events, |event| matches!(
         event,
         AppEvent::Moved
     )));

@@ -5,7 +5,6 @@
 //! removed on it. A `403 not_current` with the head comes after the request verified, and
 //! is (Dispatch spec 12.2, 12.3).
 
-use super::moves::has;
 use super::*;
 use crate::app::{AppError, AppEvent};
 use crate::testing::Fault;

@@ -14,9 +14,8 @@ use pubky_dispatch_core::records::Inbox;
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Value, json};
 
-use super::moves::{
-    ATTEMPT, CLAIM, LossProtocol, NEXT, Router, first_proof, join_on, next_key, publish_at,
-};
+use super::moves::{ATTEMPT, CLAIM, LossProtocol, first_proof};
+use super::providers::{NEXT, Router, join_on, next_key, publish_at};
 use super::shared_flows::items;
 use super::*;
 use crate::app::{

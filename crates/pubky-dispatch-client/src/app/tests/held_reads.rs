@@ -10,7 +10,7 @@ use pubky_dispatch_core::records::Inbox;
 use pubky_dispatch_core::scopes::Permission;
 use serde_json::{Value, json};
 
-use super::moves::{Router, join_on};
+use super::providers::{Router, join_on};
 use super::*;
 use crate::app::{AppError, AppEvent};
 use crate::error::{ClientError, TransportError};

@@ -402,7 +402,7 @@ async fn test_records_missed_item_lists_before_a_later_entry_in_the_same_read() 
     let (seq, note) = s.send_shop_note(shop, app.app_id(), "after the miss");
     assert!(seq > missed);
     let report = app.receive_known(None).await.unwrap();
-    assert!(super::moves::has(&report.events, |e| matches!(
+    assert!(has(&report.events, |e| matches!(
         e,
         AppEvent::Missed { .. }
     )));

@@ -7,16 +7,8 @@
 
 use pubky_dispatch_core::records::{AppCert, IdentityDoc, ListedApp};
 
-use super::moves::has;
 use super::*;
 use crate::app::{AppEvent, SENDER_REREAD_MS};
-
-fn received(events: &[AppEvent], seq: u64) -> bool {
-    has(
-        events,
-        |e| matches!(e, AppEvent::MessageReceived { seq: s, .. } if *s == seq),
-    )
-}
 
 fn dropped_at_check_7(events: &[AppEvent], seq: u64) -> bool {
     has(

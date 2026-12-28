@@ -3,7 +3,6 @@
 
 use std::sync::Arc;
 
-use super::flows::received;
 use super::*;
 use crate::app::{AppError, LocalWrite};
 use crate::store::{Fault as StoreFault, FaultStore, WriteBatch};

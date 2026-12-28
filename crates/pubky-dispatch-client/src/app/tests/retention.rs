@@ -339,7 +339,7 @@ async fn test_retention_a_gap_that_isnt_saved_is_told_once_it_is() {
 /// 12.5 step 3).
 #[tokio::test]
 async fn test_retention_a_gap_at_a_frozen_service_that_isnt_saved_is_told_once_it_is() {
-    use super::moves::{NEXT, Router, freeze_for, next_key};
+    use super::providers::{NEXT, Router, freeze_for, next_key};
     let w = World::new();
     w.dispatch.set_retention(retention(3));
     let router = Router::of(&w);

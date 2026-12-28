@@ -9,10 +9,8 @@ use pubky_dispatch_core::ops::{Condition, RecordVersion};
 use pubky_dispatch_core::records::{Freeze, FreezeBody, Inbox};
 use pubky_dispatch_core::scopes::Permission;
 
-use super::moves::{
-    ATTEMPT, CLAIM, NEXT, Router, allow_ops_for, change_key, has, join_on, kept_peer_batch,
-    next_key, publish_at,
-};
+use super::moves::{ATTEMPT, CLAIM, allow_ops_for, kept_peer_batch};
+use super::providers::{NEXT, Router, change_key, join_on, next_key, publish_at};
 use super::*;
 use crate::app::{
     AppError, AppEvent, ClaimAttempt, ClaimOp, Delivery, KeptBatch, KeptBatchDrop, KeptBatchStatus,

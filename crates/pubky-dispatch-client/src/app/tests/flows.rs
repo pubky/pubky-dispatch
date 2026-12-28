@@ -25,17 +25,6 @@ use crate::testing::Fault;
 const HOUR: u64 = 3_600_000;
 const MINUTE: u64 = 60_000;
 
-fn has(events: &[AppEvent], pred: impl Fn(&AppEvent) -> bool) -> bool {
-    events.iter().any(pred)
-}
-
-pub(crate) fn received(events: &[AppEvent], seq: u64) -> bool {
-    has(
-        events,
-        |e| matches!(e, AppEvent::MessageReceived { seq: s, .. } if *s == seq),
-    )
-}
-
 #[tokio::test]
 async fn test_service_recovery_notice_survives_reload_and_a_later_signed_read_clears_it() {
     use crate::app::{ProviderHealth, ProviderStatus};
@@ -7545,7 +7534,7 @@ async fn owed_across_a_restore_and_key_changes(
     failing_deny: u32,
 ) -> Vec<(&'static str, u64)> {
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let mut manager = manager_of(&w).await;
     let store = Arc::new(MemoryStore::new());
     let kinds = Arc::new(KindsProtocol::default());
@@ -7589,7 +7578,7 @@ async fn owed_across_a_restore_and_key_changes(
         let key = ed25519_dalek::SigningKey::from_bytes(&seed(&format!("service/change/{n}")));
         let changed = dispatch.change_key_into(key.to_bytes());
         router.add(crate::testing::DISPATCH_ORIGIN, &changed);
-        super::moves::publish_at(
+        super::providers::publish_at(
             &w,
             &changed,
             Inbox::new(
@@ -9019,10 +9008,10 @@ async fn reader_owing_a_deny_change_at_a_loss(
 ) -> (
     App,
     Arc<KindsProtocol>,
-    super::moves::Router,
+    super::providers::Router,
     Arc<crate::testing::ScriptedDispatch>,
 ) {
-    let router = super::moves::Router::of(w);
+    let router = super::providers::Router::of(w);
     let mut manager = manager_of(w).await;
     let kinds = Arc::new(KindsProtocol::default());
     let request = w
@@ -9046,7 +9035,7 @@ async fn reader_owing_a_deny_change_at_a_loss(
     reader.receive_known(None).await.unwrap();
     assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
     kinds.log.lock().unwrap().clear();
-    let next = super::moves::third_recovering(w, &router, 2, 1);
+    let next = super::providers::third_recovering(w, &router, 2, 1);
     w.dispatch.lock().not_hosted_unpinned = true;
     (reader, kinds, router, next)
 }
@@ -9258,7 +9247,7 @@ async fn test_deny_list_unchecked_change_behind_the_cursor_waits_while_unchecked
 /// list gap owed at its cursor, as a restore whose first lists read failed leaves it.
 async fn reader_owing_a_gap(
     w: &World,
-    router: &super::moves::Router,
+    router: &super::providers::Router,
     store: &Arc<MemoryStore>,
     protocol: &Arc<SampleProtocol>,
 ) -> App {
@@ -9297,11 +9286,11 @@ async fn reader_owing_a_gap(
 
 /// The account's service key changed in place at `w.dispatch`'s origin, the next
 /// generation's identity.json naming the new key published.
-fn change_the_key_in_place(w: &World, router: &super::moves::Router) {
+fn change_the_key_in_place(w: &World, router: &super::providers::Router) {
     let key = ed25519_dalek::SigningKey::from_bytes(&seed("service/change/gap"));
     let changed = w.dispatch.change_key_into(key.to_bytes());
     router.add(crate::testing::DISPATCH_ORIGIN, &changed);
-    super::moves::publish_at(
+    super::providers::publish_at(
         w,
         &changed,
         Inbox::new(
@@ -9329,7 +9318,7 @@ async fn test_deny_list_gap_owed_when_the_app_is_revoked_reaches_removed() {
     // The lists read for the gap answers `403 not_current`: that isn't held as a gap the
     // protocol owes; the read follows the revocation, as for the feed's own read.
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let store = Arc::new(MemoryStore::new());
     let protocol = Arc::new(SampleProtocol::default());
     let mut reader = reader_owing_a_gap(&w, &router, &store, &protocol).await;
@@ -9350,7 +9339,7 @@ async fn test_deny_list_gap_owed_at_a_key_change_in_place_is_told_after_it() {
     // The lists read for the gap meets the account's new key: the read follows the key
     // change, then tells the gap.
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let store = Arc::new(MemoryStore::new());
     let protocol = Arc::new(SampleProtocol::default());
     let mut reader = reader_owing_a_gap(&w, &router, &store, &protocol).await;
@@ -9371,7 +9360,7 @@ async fn test_deny_list_gap_owed_at_a_key_change_in_place_is_told_after_it() {
 /// moved behind its cursor ([`unchecked_deny_change_behind_the_cursor`]).
 async fn router_reader_owing_an_unchecked_change_behind(
     w: &World,
-    router: &super::moves::Router,
+    router: &super::providers::Router,
     x: [u8; 32],
 ) -> (App, Arc<SampleProtocol>) {
     let mut manager = manager_of(w).await;
@@ -9424,7 +9413,7 @@ async fn test_deny_list_unchecked_change_behind_the_cursor_when_revoked_reaches_
     // The directory read for the change's writer answers `403 not_current`: not a change
     // left unchecked for good; the read follows the revocation.
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let (mut reader, _) =
         router_reader_owing_an_unchecked_change_behind(&w, &router, [7; 32]).await;
     w.dispatch.revoke(reader.app_id()).unwrap();
@@ -9438,7 +9427,7 @@ async fn test_deny_list_unchecked_change_behind_the_cursor_when_revoked_reaches_
 #[tokio::test]
 async fn test_deny_list_unchecked_change_behind_the_cursor_at_a_key_change_is_checked_after_it() {
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let x = [7; 32];
     let (mut reader, protocol) =
         router_reader_owing_an_unchecked_change_behind(&w, &router, x).await;
@@ -9872,7 +9861,7 @@ async fn test_deny_list_gap_read_refused_for_good_is_the_reads_error() {
     // A refusal that won't pass unchanged is the read's error, as for the feed's own read,
     // never a hold the host is told to repair the protocol's store for.
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let store = Arc::new(MemoryStore::new());
     let protocol = Arc::new(SampleProtocol::default());
     let mut reader = reader_owing_a_gap(&w, &router, &store, &protocol).await;
@@ -9901,7 +9890,7 @@ async fn test_deny_list_gap_read_refused_for_good_is_the_reads_error() {
 async fn test_deny_list_unchecked_change_whose_writer_read_is_refused_for_good_is_the_reads_error()
 {
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let (mut reader, _) =
         router_reader_owing_an_unchecked_change_behind(&w, &router, [7; 32]).await;
     w.dispatch.fail_next(Fault::Error {
@@ -10003,7 +9992,7 @@ async fn test_deny_list_loss_at_a_told_gaps_position_tells_the_new_list() {
     // position. The new service's list, rebuilt from the uploads, holds the app's own deny
     // made since, which no feed change brings: the loss's gap tells it.
     let w = World::new();
-    let router = super::moves::Router::of(&w);
+    let router = super::providers::Router::of(&w);
     let mut manager = manager_of(&w).await;
     let kinds = Arc::new(KindsProtocol::default());
     let request = w
@@ -10037,7 +10026,7 @@ async fn test_deny_list_loss_at_a_told_gaps_position_tells_the_new_list() {
     restored.receive(None).await.unwrap();
     let z = [0x5a; 32];
     restored.deny(&z).await.unwrap();
-    let _next = super::moves::third_recovering(&w, &router, 2, 1);
+    let _next = super::providers::third_recovering(&w, &router, 2, 1);
     w.dispatch.lock().not_hosted_unpinned = true;
     restored.refresh_identity().await.unwrap();
     for _ in 0..5 {

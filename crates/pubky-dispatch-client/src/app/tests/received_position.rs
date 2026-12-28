@@ -7,7 +7,7 @@ use ed25519_dalek::SigningKey;
 use pubky_dispatch_core::records::{AppCert, Inbox};
 use pubky_dispatch_core::scopes::Permission;
 
-use super::moves::{Router, has, join_on, note_at, publish_at};
+use super::providers::{Router, join_on, note_at, publish_at};
 use super::*;
 use crate::app::{AppEvent, FeedPosition, ParkReason, ReceiveContext, StoreFailure};
 use crate::error::StoreError;

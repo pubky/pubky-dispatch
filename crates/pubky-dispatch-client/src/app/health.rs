@@ -340,7 +340,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::{World, moves};
+    use crate::app::tests::{World, providers};
     use crate::testing::Fault;
     use pubky_dispatch_core::http::{self, NoticeReason};
 
@@ -372,10 +372,10 @@ mod tests {
         }
     }
 
-    async fn not_hosted_at_new_epoch() -> (World, moves::Router, App, u64) {
+    async fn not_hosted_at_new_epoch() -> (World, providers::Router, App, u64) {
         let w = World::new();
-        let router = moves::Router::of(&w);
-        let app = moves::join(&w, &router).await;
+        let router = providers::Router::of(&w);
+        let app = providers::join(&w, &router).await;
         let newer = w.next_doc(|body| body.data_epoch += 1);
         w.dispatch.fail_next(Fault::Error {
             path: "/feed".into(),

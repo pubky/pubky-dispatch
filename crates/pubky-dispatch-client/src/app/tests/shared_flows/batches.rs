@@ -102,7 +102,7 @@ async fn test_receive_superseded_generation_keeps_the_unsaved_entry() {
 
 #[tokio::test]
 async fn test_receive_transport_failure_allows_pending_display_preview() {
-    use super::moves::{freeze_for, next_key};
+    use super::providers::{freeze_for, next_key};
 
     let s = Setup::new();
     let mut app = s.join("wallet").await;

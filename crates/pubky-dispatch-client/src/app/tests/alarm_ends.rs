@@ -14,10 +14,8 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::Map;
 
-use super::moves::{
-    LossProtocol, NEXT, Router, freeze_for, has, join, join_on, load_loss, lost_world,
-    lost_world_beside, next_key, note_at, publish_at,
-};
+use super::moves::{LossProtocol, load_loss, lost_world, lost_world_beside};
+use super::providers::{NEXT, Router, freeze_for, join, join_on, next_key, note_at, publish_at};
 use super::*;
 use crate::app::provider::{MoveRecord, MoveStep, keys};
 use crate::app::state::{JoinStep, key};

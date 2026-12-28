@@ -305,7 +305,7 @@ async fn test_record_put_back_older_backup_in_place_tells_the_gap_a_kept_move_hi
         let older = reader.backup().await.unwrap();
         let me = reader.app_id();
         for n in 0..3 {
-            super::moves::note_at(&s.w, &s.w.dispatch, me, &format!("after the backup {n}"));
+            super::providers::note_at(&s.w, &s.w.dispatch, me, &format!("after the backup {n}"));
         }
         read_on(&mut reader).await;
         s.protocol.hold_deletes.store(true, SeqCst);
@@ -466,7 +466,7 @@ async fn test_record_put_back_restored_settlement_of_a_lost_sequence_is_dropped(
     // A store holds a settlement of generation 1; the backup restored in place over it comes
     // after a loss that ended that sequence. No answer can settle it there: it is dropped, of
     // unknown outcome, and counts no cursor move (Dispatch spec 12.6).
-    use super::moves::{NEXT, next_key, publish_at};
+    use super::providers::{NEXT, next_key, publish_at};
     Box::pin(async {
         let (s, mut reader, _, batch_id, changed) = kept_with_a_move().await;
         let at_two = reader.backup().await.unwrap();

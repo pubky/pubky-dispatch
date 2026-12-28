@@ -1787,7 +1787,7 @@ async fn write_after_a_long_time_away(p: &Pair, writer: &mut App) {
 }
 
 /// `app` with another store and a router of its own, one item a page.
-async fn join_beside(p: &Pair, router: &super::moves::Router, store: Arc<MemoryStore>) -> App {
+async fn join_beside(p: &Pair, router: &super::providers::Router, store: Arc<MemoryStore>) -> App {
     let mut config = World::config();
     config.page_size = 1;
     let mut app = App::join(
@@ -1886,7 +1886,7 @@ async fn test_protocol_set_listing_begun_before_a_checkpoint_is_made_again() {
     for stopped_at in ["chat", "tasks"] {
         let p = listed_pair();
         let mut writer = p.join_with(&[]).await;
-        let router = super::moves::Router::of(&p.w);
+        let router = super::providers::Router::of(&p.w);
         let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
         let [changed, deleted] = [b"changed", b"deleted"]
             .map(|key| crate::app::RecordTarget::new(list_of("tasks"), key));
@@ -1990,7 +1990,7 @@ async fn test_protocol_set_gap_ahead_waits_for_the_listing_a_gap_in_the_chain_ow
     for fails in [false, true] {
         let p = listed_pair();
         let mut writer = p.join_with(&[]).await;
-        let router = super::moves::Router::of(&p.w);
+        let router = super::providers::Router::of(&p.w);
         let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
         write_after_a_long_time_away(&p, &mut writer).await;
         let held = app.cursor().seq + 1;
@@ -2029,7 +2029,7 @@ async fn test_protocol_set_restore_lists_again_after_a_listing_from_before_a_che
     // the collections are listed again.
     let p = listed_pair();
     let mut writer = p.join_with(&[]).await;
-    let router = super::moves::Router::of(&p.w);
+    let router = super::providers::Router::of(&p.w);
     let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
     let backup = app.backup_layered().await.unwrap();
     drop(app);
@@ -2064,7 +2064,7 @@ async fn test_protocol_set_restore_learns_of_the_delete_of_a_record_read_before_
     for held in ["read", "listed", ""] {
         let p = listed_pair();
         let mut writer = p.join_with(&[]).await;
-        let router = super::moves::Router::of(&p.w);
+        let router = super::providers::Router::of(&p.w);
         let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
         let backup = app.backup_layered().await.unwrap();
         drop(app);
@@ -2104,7 +2104,7 @@ async fn test_protocol_set_restore_learns_of_the_delete_of_a_record_read_before_
 async fn test_protocol_set_restore_lists_again_past_a_gap_met_after_its_cursor_moved() {
     let p = listed_pair();
     let mut writer = p.join_with(&[]).await;
-    let router = super::moves::Router::of(&p.w);
+    let router = super::providers::Router::of(&p.w);
     let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
     let backup = app.backup_layered().await.unwrap();
     drop(app);
@@ -2182,7 +2182,7 @@ async fn test_protocol_set_restore_that_reads_no_collection_checks_again_past_a_
         ..crate::testing::Retention::default()
     };
     p.w.dispatch.set_retention(Some(retention));
-    let router = super::moves::Router::of(&p.w);
+    let router = super::providers::Router::of(&p.w);
     let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
     let backup = app.backup_layered().await.unwrap();
     drop(app);
@@ -2222,7 +2222,7 @@ async fn test_protocol_set_deny_gap_of_a_loss_waits_for_the_listing_the_next_cha
     // `tasks` lacks the key of its collection. The gap in the deny list's history the loss
     // left takes in the one of the new chain, whose records `tasks` hasn't listed: no protocol
     // is told it before that listing is made (Dispatch spec 8.3).
-    use super::moves::{NEXT, Router, next_key, publish_at};
+    use super::providers::{NEXT, Router, next_key, publish_at};
     let p = listed_pair();
     let writer = p.join_with(&[]).await;
     let record = writer.record().clone();
@@ -2296,7 +2296,7 @@ async fn test_protocol_set_restore_past_a_checkpoint_lists_the_records_once() {
     // part of the chain its first page shows gone: none is listed twice.
     let p = listed_pair();
     let mut writer = p.join_with(&[]).await;
-    let router = super::moves::Router::of(&p.w);
+    let router = super::providers::Router::of(&p.w);
     let mut app = join_beside(&p, &router, Arc::new(MemoryStore::new())).await;
     let backup = app.backup_layered().await.unwrap();
     drop(app);
@@ -2322,7 +2322,7 @@ async fn test_protocol_set_gap_in_a_frozen_services_chain_lists_the_records_afte
     // The gap is found while the app reads a frozen service's feed to its end, its first
     // page not reaching the checkpoint: the records written in the part that is gone are
     // listed once the app is at the next service (Dispatch spec 8.3, 12.5 step 3).
-    use super::moves::{NEXT, Router, freeze_for, next_key, publish_at};
+    use super::providers::{NEXT, Router, freeze_for, next_key, publish_at};
     let p = listed_pair();
     let router = Router::of(&p.w);
     let mut writer = p.join_with(&[]).await;
@@ -2730,7 +2730,7 @@ async fn both_answered(lost: &super::moves::Lost, app: &App) {
 async fn test_protocol_set_provider_loss_asks_each_protocol_once_and_merges_reply_grants() {
     let (lost, chat, store) = lost_beside(0).await;
     let (app, events) = super::moves::follow_loss(&lost, store).await.unwrap();
-    assert!(super::moves::has(&events, |e| matches!(
+    assert!(has(&events, |e| matches!(
         e,
         AppEvent::ProviderRecovered { generation: 2 }
     )));
@@ -2749,7 +2749,7 @@ async fn test_protocol_set_provider_loss_restarts_reconcile_for_both_protocols()
     assert!(app.reconcile_mode());
 
     // Each loss requires every protocol to reconcile again (Dispatch spec 12.6 step 5).
-    let _third = super::moves::third_recovering(&lost.w, &lost.router, 3, 2);
+    let _third = super::providers::third_recovering(&lost.w, &lost.router, 3, 2);
     app.refresh_identity().await.unwrap();
     app.follow_provider().await.unwrap();
     assert_eq!(app.cursor().generation, 3);
@@ -2777,7 +2777,7 @@ async fn test_protocol_set_provider_loss_call_one_protocol_fails_is_made_again_f
     assert!(reply_grants_added(&lost.next).is_empty());
     // The next call asks `chat` alone; the recovery goes on, with both answers.
     let (app, events) = super::moves::follow_loss(&lost, store).await.unwrap();
-    assert!(super::moves::has(&events, |e| matches!(
+    assert!(has(&events, |e| matches!(
         e,
         AppEvent::ProviderRecovered { generation: 2 }
     )));
@@ -2803,7 +2803,7 @@ async fn test_protocol_set_provider_loss_grants_no_reply_to_a_peer_denied_before
     app.deny(&bob).await.unwrap();
     drop(app);
     let (app, events) = super::moves::follow_loss(&lost, store).await.unwrap();
-    assert!(super::moves::has(&events, |e| matches!(
+    assert!(has(&events, |e| matches!(
         e,
         AppEvent::ProviderRecovered { generation: 2 }
     )));
