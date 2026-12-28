@@ -123,40 +123,12 @@ impl App {
         self.order.positions.at(Some(name), &self.state.cursor)
     }
 
-    /// The read's front: the furthest any protocol has been told through.
-    fn front(&self) -> FeedOrder {
-        let cursor = self.feed_order(self.state.cursor.generation, self.state.cursor.seq);
-        self.protocols
-            .iter()
-            .map(|registered| self.order.told_order(&self.state, &registered.name))
-            .max()
-            .unwrap_or(cursor)
-    }
-
-    /// The furthest `seq` of the cursor's sequence any protocol has been told through, the
-    /// cursor at least.
-    pub(crate) fn furthest_told(&self) -> u64 {
-        let cursor = self.feed_order(self.state.cursor.generation, self.state.cursor.seq);
-        let front = self.front().max(cursor);
-        if front.0 == cursor.0 {
-            front.2
-        } else {
-            cursor.2
-        }
-    }
-
     /// May the app deliver to `name` at the current point in the read? On a page,
     /// check the position the walk has covered. Outside a page, require the protocol
     /// to have reached the front of the read and finished its outstanding listing.
     /// If the protocol is behind, the caller must hold the item or retain the call.
     pub(crate) fn may_tell(&self, name: &str) -> bool {
-        let through = match self.order.walk {
-            Some(seq) => self.feed_order(self.state.cursor.generation, seq),
-            None if self.order.listings.at(name).is_some() => return false,
-            None => self.front(),
-        };
-        self.order
-            .ready_at(&self.state, name, through, Handover::Through)
+        self.order.may_tell(&self.state, &self.protocols, name)
     }
 
     /// [`App::may_tell`] for the protocol of a record's collection, or, for `None`, a
@@ -176,31 +148,6 @@ impl App {
         self.protocols
             .iter()
             .any(|registered| self.may_tell(&registered.name))
-    }
-
-    /// The walk handled the item at `seq`: each protocol that was in step with it, or is
-    /// one of `run` (waiting only for the listing the item before owes), moves to `seq`,
-    /// but one of `left`, which didn't take it, stays right before it.
-    pub(crate) fn step_told(&mut self, seq: u64, left: &BTreeSet<String>, run: &BTreeSet<String>) {
-        let generation = self.state.cursor.generation;
-        let at = self.feed_order(generation, seq);
-        let names = self.protocols.names();
-        for name in names {
-            if !self.may_tell(&name) && !run.contains(&name) {
-                continue;
-            }
-            if left.contains(&name) {
-                self.order
-                    .positions
-                    .set(name, (generation, seq.saturating_sub(1)));
-            } else if self.order.told_order(&self.state, &name) < at {
-                self.order.positions.set(name, (generation, seq));
-            }
-        }
-        // Both positions belong to the cursor's generation.
-        if let Some(through) = &mut self.order.walk {
-            *through = (*through).max(seq);
-        }
     }
 
     /// Replace the working positions and reset the walk only after checking
@@ -243,6 +190,68 @@ impl ProtocolOrder {
     fn told_order(&self, state: &AppState, name: &str) -> FeedOrder {
         let (generation, seq) = self.positions.at(Some(name), &state.cursor);
         feed_place(state, generation, seq)
+    }
+
+    /// The read's front: the furthest any protocol has been told through.
+    fn front(&self, state: &AppState, protocols: &ProtocolSet) -> FeedOrder {
+        let cursor = feed_place(state, state.cursor.generation, state.cursor.seq);
+        protocols
+            .iter()
+            .map(|registered| self.told_order(state, &registered.name))
+            .max()
+            .unwrap_or(cursor)
+    }
+
+    /// The furthest `seq` of the cursor's sequence any protocol has been told through, the
+    /// cursor at least.
+    pub(super) fn furthest_told(&self, state: &AppState, protocols: &ProtocolSet) -> u64 {
+        let cursor = feed_place(state, state.cursor.generation, state.cursor.seq);
+        let front = self.front(state, protocols).max(cursor);
+        if front.0 == cursor.0 {
+            front.2
+        } else {
+            cursor.2
+        }
+    }
+
+    fn may_tell(&self, state: &AppState, protocols: &ProtocolSet, name: &str) -> bool {
+        let through = match self.walk {
+            Some(seq) => feed_place(state, state.cursor.generation, seq),
+            None if self.listings.at(name).is_some() => return false,
+            None => self.front(state, protocols),
+        };
+        self.ready_at(state, name, through, Handover::Through)
+    }
+
+    /// The walk handled the item at `seq`: each protocol that was in step with it, or is
+    /// one of `run` (waiting only for the listing the item before owes), moves to `seq`,
+    /// but one of `left`, which didn't take it, stays right before it.
+    pub(super) fn step_told(
+        &mut self,
+        state: &AppState,
+        protocols: &ProtocolSet,
+        seq: u64,
+        left: &BTreeSet<String>,
+        run: &BTreeSet<String>,
+    ) {
+        let generation = state.cursor.generation;
+        let at = feed_place(state, generation, seq);
+        for registered in protocols.iter() {
+            let name = &registered.name;
+            if !self.may_tell(state, protocols, name) && !run.contains(name) {
+                continue;
+            }
+            if left.contains(name) {
+                self.positions
+                    .set(name, (generation, seq.saturating_sub(1)));
+            } else if self.told_order(state, name) < at {
+                self.positions.set(name, (generation, seq));
+            }
+        }
+        // Both positions belong to the cursor's generation.
+        if let Some(through) = &mut self.walk {
+            *through = (*through).max(seq);
+        }
     }
 
     /// A listing or retained call requires progress through the preceding item.
@@ -298,7 +307,7 @@ impl ProtocolOrder {
     /// Protocol `name` took the kept thing at (`generation`, `seq`): it is told through it.
     pub(super) fn told_through(&mut self, state: &AppState, name: &str, generation: u64, seq: u64) {
         if self.told_order(state, name) < feed_place(state, generation, seq) {
-            self.positions.set(name.to_owned(), (generation, seq));
+            self.positions.set(name, (generation, seq));
         }
     }
 
@@ -314,8 +323,9 @@ impl ProtocolOrder {
         self.pending_calls = kept.iter().filter(|item| item.call).cloned().collect();
         let cursor = (state.cursor.generation, state.cursor.seq);
         let cursor_at = feed_place(state, cursor.0, cursor.1);
-        for name in protocols.names() {
-            let held = self.positions.at(Some(&name), &state.cursor);
+        for registered in protocols.iter() {
+            let name = &registered.name;
+            let held = self.positions.at(Some(name), &state.cursor);
             let at_least = if feed_place(state, held.0, held.1) < cursor_at {
                 cursor
             } else {
@@ -323,7 +333,7 @@ impl ProtocolOrder {
             };
             let first = kept
                 .iter()
-                .find(|kept| kept.names.contains(&name))
+                .find(|kept| kept.names.contains(name))
                 .map(|kept| (kept.generation, kept.seq.saturating_sub(1)));
             let settled = match first {
                 Some(before)
@@ -459,15 +469,19 @@ impl Positions {
 
     /// Settling against a retained prerequisite can move the working position
     /// backwards. Compare with the last staged position only when saving.
-    pub(super) fn set(&mut self, name: String, (generation, seq): (u64, u64)) {
+    pub(super) fn set(&mut self, name: &str, (generation, seq): (u64, u64)) {
         let working = Told { generation, seq };
-        self.by_name
-            .entry(name)
-            .and_modify(|at| at.working = working)
-            .or_insert(Progress {
-                working,
-                staged: None,
-            });
+        if let Some(at) = self.by_name.get_mut(name) {
+            at.working = working;
+        } else {
+            self.by_name.insert(
+                name.to_owned(),
+                Progress {
+                    working,
+                    staged: None,
+                },
+            );
+        }
     }
 
     /// Write only changed positions in protocol name order. If even the last

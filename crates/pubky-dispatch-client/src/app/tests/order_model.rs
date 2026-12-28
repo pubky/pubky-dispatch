@@ -192,8 +192,8 @@ fn test_order_model_full_batch_leaves_all_changed_positions_due() {
     use crate::store::{MAX_BATCH_BYTES, MAX_VALUE_BYTES};
 
     let mut positions = Positions::default();
-    positions.set("tasks".into(), (1, 0));
-    positions.set("chat".into(), (1, 4));
+    positions.set("tasks", (1, 0));
+    positions.set("chat", (1, 4));
     // Leave just enough room for chat, the first position by name.
     let mut first = Tx::new("a");
     first
@@ -230,9 +230,9 @@ fn test_order_model_full_batch_leaves_all_changed_positions_due() {
         Some(Some(zero))
     );
     // An unchanged position, even one that moved and went back, needs no write.
-    positions.set("tasks".into(), (1, 2));
-    positions.set("tasks".into(), (1, 0));
-    positions.set("chat".into(), (1, 3));
+    positions.set("tasks", (1, 2));
+    positions.set("tasks", (1, 0));
+    positions.set("chat", (1, 3));
     let mut next = Tx::new("a");
     positions.stage(&mut next).unwrap();
     assert_eq!(next.pending_put_keys("told/"), ["chat"]);
@@ -301,9 +301,25 @@ fn test_order_model_interrupted_step_discards_staged_progress_on_reload() {
         b.app.ready_local().await.unwrap();
         let original = b.app.told("chat");
         let next = (original.0, original.1 + 1);
+        let advance = |app: &mut App| {
+            // Only chat took the next item. A dropped read must undo both
+            // the staged position and the walk that left tasks behind.
+            app.order
+                .begin_walk(&app.state, &app.protocols, original.1, &[]);
+            app.order.step_told(
+                &app.state,
+                &app.protocols,
+                next.1,
+                &BTreeSet::from(["tasks".to_owned()]),
+                &BTreeSet::new(),
+            );
+            assert_eq!(app.told("chat"), next);
+            assert!(app.may_tell("chat"));
+            assert!(!app.may_tell("tasks"));
+        };
         {
             let _step = b.app.guard_step();
-            b.app.order.positions.set("chat".into(), next);
+            advance(&mut b.app);
             let mut tx = b.app.tx().unwrap();
             b.app.order.positions.stage(&mut tx).unwrap();
             assert_eq!(tx.pending_put_keys("told/"), ["chat"]);
@@ -312,10 +328,11 @@ fn test_order_model_interrupted_step_discards_staged_progress_on_reload() {
         assert!(b.app.needs_reload());
         b.app.reload_if_needed().await.unwrap();
         assert_eq!(b.app.told("chat"), original);
+        assert!(b.app.may_tell("tasks"));
         let mut retry = b.app.tx().unwrap();
         b.app.order.positions.stage(&mut retry).unwrap();
         assert!(retry.pending_put_keys("told/").is_empty());
-        b.app.order.positions.set("chat".into(), next);
+        advance(&mut b.app);
         b.app.order.positions.stage(&mut retry).unwrap();
         assert_eq!(retry.pending_put_keys("told/"), ["chat"]);
     });
