@@ -9633,8 +9633,10 @@ async fn test_feed_wait_across_a_move_followed_outside_a_read() {
     // service can tell anything, and none is sent.
     app.refresh_identity().await.unwrap();
     assert!(app.not_current_here().is_some());
+    let before = router.log().len();
     assert_eq!(format!("{:?}", app.feed_wait(25)), "FeedWait(ReadLater)");
     assert_eq!(app.feed_wait(25).wait().await, Woken::ReadLater);
+    assert_eq!(router.log().len(), before);
     // Followed outside a read: the wait goes from the cursor at the next service, not from
     // the position the last read reached at the earlier one.
     assert_eq!(
@@ -9643,8 +9645,26 @@ async fn test_feed_wait_across_a_move_followed_outside_a_read() {
     );
     let cursor = app.cursor();
     assert_eq!(cursor.generation, 2);
-    let shown = format!("{:?}", app.feed_wait(25));
-    assert!(shown.contains(&format!("\"{cursor}\"")), "{shown}");
+    // A wait sees the note but leaves it for the next read (Dispatch wire 7.4.4).
+    let note = note_at(&w, &next, me, "after the move");
+    let check_wait = async |app: &App| {
+        let before = router.log().len();
+        let wait = app.feed_wait(25);
+        let shown = format!("{wait:?}");
+        assert!(shown.contains(&format!("\"{cursor}\"")), "{shown}");
+        assert_eq!(wait.wait().await, Woken::Ready);
+        let calls = router.log().split_off(before);
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        let (path, query) = calls[0].split_once('?').unwrap();
+        assert_eq!(path, format!("GET {NEXT} /v1/{}/feed", w.alice.id()));
+        let after = query
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("after="))
+            .unwrap();
+        assert_eq!(after.replace("%3A", ":"), cursor.to_string());
+        assert_eq!(app.cursor(), cursor);
+    };
+    check_wait(&app).await;
     // Whatever `seq` the earlier service's position has.
     assert_eq!(read_to.generation, 1);
     app.next_wait = crate::app::wait::NextWait::From(crate::app::wait::WaitFrom {
@@ -9654,8 +9674,9 @@ async fn test_feed_wait_across_a_move_followed_outside_a_read() {
         },
         again: false,
     });
-    let shown = format!("{:?}", app.feed_wait(25));
-    assert!(shown.contains(&format!("\"{cursor}\"")), "{shown}");
+    check_wait(&app).await;
+    let report = app.receive_known(None).await.unwrap();
+    assert!(received(&report.events, note), "{:?}", report.events);
 }
 
 #[tokio::test]
