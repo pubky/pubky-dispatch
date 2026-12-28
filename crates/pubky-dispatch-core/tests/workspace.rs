@@ -6,9 +6,9 @@
 // workspace's no-panic lints don't apply to them.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use toml::{Table, Value};
 
 const CORE: &str = "pubky-dispatch-core";
 const CLIENT: &str = "pubky-dispatch-client";
@@ -50,145 +50,91 @@ fn tracked(patterns: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// A manifest's entries, `key = value`, by section.
-type Manifest = BTreeMap<String, Vec<(String, String)>>;
-
-/// The entries of a manifest, by section: each `key = value`, with a value that spans lines
-/// joined into one. Comments are dropped.
-fn sections(manifest: &str) -> Manifest {
-    let mut out = Manifest::new();
-    let mut section = String::new();
-    let mut depth = 0i32;
-    for line in manifest.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if depth == 0 && line.starts_with('[') {
-            section = line.trim_matches(|c| c == '[' || c == ']').to_owned();
-            continue;
-        }
-        let entries = out.entry(section.clone()).or_default();
-        match (depth, line.split_once('=')) {
-            (0, Some((key, value))) => entries.push((key.trim().to_owned(), value.to_owned())),
-            _ => entries
-                .last_mut()
-                .expect("a continued value")
-                .1
-                .push_str(line),
-        }
-        depth += line.matches('[').count() as i32 - line.matches(']').count() as i32;
-    }
-    out
+fn manifest(source: &str) -> Table {
+    source.parse().expect("valid Cargo manifest")
 }
 
-/// The crate a dependency entry names: its key, without a dotted `.workspace`.
-fn dep_name(key: &str) -> &str {
-    key.split('.').next().unwrap_or(key).trim()
+fn entries<'a>(table: &'a Table, key: &str) -> impl Iterator<Item = (&'a String, &'a Value)> {
+    table
+        .get(key)
+        .map(|v| v.as_table().expect("a table"))
+        .into_iter()
+        .flatten()
 }
 
-/// A quoted TOML string's contents, either quote.
-fn unquote(value: &str) -> &str {
-    value.trim().trim_matches(['"', '\''])
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|item| item.as_str().expect("a string"))
 }
 
-/// The `package = "<name>"` a renamed dependency gives, if any.
-fn package_in(value: &str) -> Option<&str> {
-    let rest = value
-        .split("package")
-        .nth(1)?
-        .trim_start()
-        .strip_prefix('=')?;
-    let rest = rest.trim_start();
-    let quote = rest.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    rest[1..].split(quote).next()
-}
-
-/// One dependency of a manifest.
-struct Dep {
-    /// Its section: `[dependencies.x]` counts under `dependencies`.
+/// A member dependency, with its local key and the package name it resolves to.
+struct Dep<'a> {
     section: String,
-    /// The key the manifest names it by, which features use.
-    key: String,
-    /// The crate it names: a `package` rename counts.
-    name: String,
-    /// Its value: a table's entries joined, one per line.
-    value: String,
+    production: bool,
+    key: &'a str,
+    name: &'a str,
+    value: &'a Value,
 }
 
-/// Each dependency of a manifest, plain or in table form.
-fn dependencies(manifest: &Manifest) -> Vec<Dep> {
-    let mut out = Vec::new();
-    for (section, entries) in manifest {
-        if section.ends_with("dependencies") {
-            for (key, value) in entries {
-                let key = unquote(dep_name(key));
-                out.push(Dep {
-                    section: section.clone(),
-                    key: key.to_owned(),
-                    name: package_in(value).unwrap_or(key).to_owned(),
-                    value: value.clone(),
+/// Cargo accepts the same dependency tables at the top level and under each target.
+/// A dependency inherited from the workspace may be renamed at the root.
+fn dependencies<'a>(member: &'a Table, root: &'a Table) -> Vec<Dep<'a>> {
+    let mut deps = Vec::new();
+    let targets = entries(member, "target").map(|(name, value)| {
+        (
+            format!("target.'{name}'."),
+            value.as_table().expect("target settings"),
+        )
+    });
+    for (prefix, table) in std::iter::once((String::new(), member)).chain(targets) {
+        for kind in ["dependencies", "build-dependencies", "dev-dependencies"] {
+            for (key, value) in entries(table, kind) {
+                let source = if value.get("workspace").and_then(Value::as_bool) == Some(true) {
+                    &root["workspace"]["dependencies"][key.as_str()]
+                } else {
+                    value
+                };
+                deps.push(Dep {
+                    section: format!("{prefix}{kind}"),
+                    production: kind != "dev-dependencies",
+                    key,
+                    name: source.get("package").and_then(Value::as_str).unwrap_or(key),
+                    value,
                 });
             }
-        } else if let Some(at) = section.rfind("dependencies.") {
-            let value: Vec<String> = entries.iter().map(|(k, v)| format!("{k} = {v}")).collect();
-            let value = value.join("\n");
-            let key = unquote(&section[at + "dependencies.".len()..]);
-            out.push(Dep {
-                section: section[..at + "dependencies".len()].to_owned(),
-                key: key.to_owned(),
-                name: package_in(&value).unwrap_or(key).to_owned(),
-                value,
-            });
         }
     }
-    out
+    deps
 }
 
-/// Whether a manifest value enables a test-only feature.
-fn is_test_feature(value: &str) -> bool {
-    TEST_FEATURES.iter().any(|(owner, feature)| {
-        value.contains(&format!("\"{feature}\""))
-            || value.contains(&format!("'{feature}'"))
-            || value.contains(&format!("{owner}/{feature}"))
-    })
-}
-
-/// Whether a feature's list forwards a test-only feature to a dependency: `dep/feature` or
-/// `dep?/feature`, where `dep` is a dependency's key and the crate it names owns `feature`.
-fn forwards_test_feature(value: &str, deps: &[Dep]) -> bool {
-    value.split(['"', '\'']).skip(1).step_by(2).any(|item| {
-        let Some((key, feature)) = item.split_once('/') else {
-            return false;
-        };
-        let key = key.strip_suffix('?').unwrap_or(key);
-        let name = deps
+/// Check direct and forwarded features, including weak and renamed dependencies.
+fn is_test_feature(item: &str, deps: &[Dep<'_>]) -> bool {
+    let Some((key, feature)) = item.split_once('/') else {
+        return TEST_FEATURES.iter().any(|(_, name)| *name == item);
+    };
+    let key = key.strip_suffix('?').unwrap_or(key);
+    TEST_FEATURES.contains(&(key, feature))
+        || deps
             .iter()
-            .find(|d| d.key == key)
-            .map_or(key, |d| d.name.as_str());
-        TEST_FEATURES.contains(&(name, feature))
-    })
+            .any(|dep| dep.key == key && TEST_FEATURES.contains(&(dep.name, feature)))
 }
 
-/// Whether a section lists dependencies a production build of the crate uses.
-fn is_normal_deps(section: &str) -> bool {
-    section == "dependencies" || section == "build-dependencies" || {
-        section.starts_with("target.")
-            && (section.ends_with(".dependencies") || section.ends_with(".build-dependencies"))
-    }
+fn enables_test_feature(dependency: &Value) -> bool {
+    dependency
+        .get("features")
+        .is_some_and(|features| strings(features).any(|item| is_test_feature(item, &[])))
 }
 
-fn workspace_crates() -> Vec<(String, Manifest)> {
+fn workspace_crates() -> Vec<(String, Table)> {
     let mut crates: Vec<_> = tracked(&["crates/*/Cargo.toml"])
         .into_iter()
         .map(|rel| {
-            let manifest = sections(&read(&rel));
-            let name = manifest["package"]
-                .iter()
-                .find(|(k, _)| k == "name")
-                .map(|(_, v)| unquote(v).to_owned())
-                .expect("a package name");
-            (name, manifest)
+            let member = manifest(&read(&rel));
+            let name = member["package"]["name"].as_str().expect("a package name");
+            (name.to_owned(), member)
         })
         .collect();
     crates.sort_by(|a, b| a.0.cmp(&b.0));
@@ -202,30 +148,32 @@ fn test_workspace_dependency_direction() {
     for expected in [CORE, CLIENT, SIGNER, SERVICE, HARNESS] {
         assert!(names.contains(&expected), "no crate named {expected}");
     }
+    let root_manifest = manifest(&read("Cargo.toml"));
     let problems: Vec<String> = crates
         .iter()
-        .flat_map(|(name, manifest)| direction_problems(name, manifest, &names))
+        .flat_map(|(name, manifest)| {
+            direction_problems(name, &dependencies(manifest, &root_manifest), &names)
+        })
         .collect();
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 /// Where a crate's dependencies break the workspace's direction.
-fn direction_problems(name: &str, manifest: &Manifest, names: &[&str]) -> Vec<String> {
+fn direction_problems(name: &str, deps: &[Dep<'_>], names: &[&str]) -> Vec<String> {
     let mut out = Vec::new();
-    for Dep {
-        section, name: dep, ..
-    } in dependencies(manifest)
-    {
+    for dependency in deps {
+        let dep = dependency.name;
+        let section = &dependency.section;
         // Nothing depends on the harness, in any section.
         if dep == HARNESS {
             out.push(format!("{name} [{section}] names the harness"));
         }
         // The core builds on no other crate of the workspace.
-        if name == CORE && dep != CORE && names.contains(&dep.as_str()) {
+        if name == CORE && dep != CORE && names.contains(&dep) {
             out.push(format!("{CORE} [{section}] depends on {dep}"));
         }
         // The client and the signer never pull in the service.
-        if (name == CLIENT || name == SIGNER) && is_normal_deps(&section) && dep == SERVICE {
+        if (name == CLIENT || name == SIGNER) && dependency.production && dep == SERVICE {
             out.push(format!("{name} [{section}] depends on the service"));
         }
     }
@@ -233,25 +181,25 @@ fn direction_problems(name: &str, manifest: &Manifest, names: &[&str]) -> Vec<St
 }
 
 /// Where a crate's manifest lets a test-only feature into a production build.
-fn feature_problems(name: &str, manifest: &Manifest) -> Vec<String> {
+fn feature_problems(name: &str, manifest: &Table, root: &Table) -> Vec<String> {
     let mut out = Vec::new();
     let is_listed = |feature: &str| TEST_FEATURES.contains(&(name, feature));
-    let deps = dependencies(manifest);
-    for (key, value) in manifest.get("features").into_iter().flatten() {
+    let deps = dependencies(manifest, root);
+    for (key, value) in entries(manifest, "features") {
         // Every test-only feature is listed, so none is enabled unseen.
         if key.starts_with("test-") && !is_listed(key) {
             out.push(format!("{name} feature {key} is not in TEST_FEATURES"));
         }
         // A feature that isn't test-only, `default` included, enables none, by name or by
         // forwarding to a dependency (weak or renamed).
-        if !is_listed(key) && (is_test_feature(value) || forwards_test_feature(value, &deps)) {
+        if !is_listed(key) && strings(value).any(|item| is_test_feature(item, &deps)) {
             out.push(format!("{name} feature {key} enables a test-only feature"));
         }
     }
     // The harness is for tests only, and turns the test-only features on.
     if name != HARNESS {
         for dep in &deps {
-            if is_normal_deps(&dep.section) && is_test_feature(&dep.value) {
+            if dep.production && enables_test_feature(dep.value) {
                 out.push(format!(
                     "{name} [{}] {} enables a test-only feature",
                     dep.section, dep.name
@@ -263,20 +211,20 @@ fn feature_problems(name: &str, manifest: &Manifest) -> Vec<String> {
 }
 
 /// Where the root manifest lets a test-only feature or the harness into a plain build.
-fn root_problems(manifest: &Manifest) -> Vec<String> {
+fn root_problems(root: &Table) -> Vec<String> {
     let mut out = Vec::new();
-    for dep in dependencies(manifest) {
-        if dep.section == "workspace.dependencies" && is_test_feature(&dep.value) {
+    let workspace = root["workspace"].as_table().expect("workspace settings");
+    for (key, dep) in entries(workspace, "dependencies") {
+        if enables_test_feature(dep) {
             out.push(format!(
-                "[workspace.dependencies] {} enables a test-only feature",
-                dep.key
+                "[workspace.dependencies] {key} enables a test-only feature"
             ));
         }
     }
-    for (key, value) in manifest.get("workspace").into_iter().flatten() {
-        if key == "default-members" && value.contains(HARNESS) {
-            out.push("default-members lists the harness".to_owned());
-        }
+    if let Some(members) = workspace.get("default-members")
+        && strings(members).any(|path| path.contains(HARNESS))
+    {
+        out.push("default-members lists the harness".to_owned());
     }
     out
 }
@@ -290,40 +238,39 @@ fn test_workspace_test_features_stay_out_of_production_builds() {
             .find(|(n, _)| n == owner)
             .unwrap_or_else(|| panic!("no crate named {owner}"));
         assert!(
-            manifest["features"].iter().any(|(k, _)| k == feature),
+            manifest["features"].get(feature).is_some(),
             "{owner} has no feature {feature}"
         );
     }
-    let mut problems = root_problems(&sections(&read("Cargo.toml")));
+    let root_manifest = manifest(&read("Cargo.toml"));
+    let mut problems = root_problems(&root_manifest);
     for (name, manifest) in &crates {
-        problems.extend(feature_problems(name, manifest));
+        problems.extend(feature_problems(name, manifest, &root_manifest));
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
 }
 
 #[test]
 fn test_workspace_manifest_checks_catch_problems() {
-    let sample = sections(
+    let sample = manifest(
         "[package]\nname = 'x'\n[features]\ndefault = ['test-vectors']\ntest-new = []\n\
          [dependencies]\nsvc = { package = 'pubky-dispatch', features = [\"test-util\"] }\n\
          [target.'cfg(unix)'.dependencies.h]\npackage = \"pubky-dispatch-harness\"\n",
     );
-    assert_eq!(unquote(&sample["package"][0].1), "x");
-    let deps = dependencies(&sample);
+    assert_eq!(sample["package"]["name"].as_str().unwrap(), "x");
+    let empty = Table::new();
+    let deps = dependencies(&sample, &empty);
     assert_eq!(
-        (deps[0].section.as_str(), deps[0].key.as_str()),
+        (deps[0].section.as_str(), deps[0].key),
         ("dependencies", "svc")
     );
     assert_eq!(deps[0].name, SERVICE);
     assert_eq!(deps[1].section, "target.'cfg(unix)'.dependencies");
-    assert_eq!(
-        (deps[1].key.as_str(), deps[1].name.as_str()),
-        ("h", HARNESS)
-    );
-    assert_eq!(direction_problems(CLIENT, &sample, &[]).len(), 2);
+    assert_eq!((deps[1].key, deps[1].name), ("h", HARNESS));
+    assert_eq!(direction_problems(CLIENT, &deps, &[]).len(), 2);
     // `default` enables a test-only feature, `test-new` is unlisted, `svc` enables one.
-    assert_eq!(feature_problems("x", &sample).len(), 3);
-    let root = sections(
+    assert_eq!(feature_problems("x", &sample, &empty).len(), 3);
+    let root = manifest(
         "[workspace]\ndefault-members = [\n  \"crates/pubky-dispatch-harness\",\n]\n\
          [workspace.dependencies]\nc = { path = \"c\", features = ['test-support'] }\n\
          [workspace.dependencies.pubky-dispatch-core]\npath = \"core\"\n\
@@ -334,8 +281,44 @@ fn test_workspace_manifest_checks_catch_problems() {
 }
 
 #[test]
+fn test_workspace_inherited_packages_and_quoted_values() {
+    let root = manifest(
+        r#"[workspace.dependencies]
+        c = { package = "pubky-dispatch-core", path = "core" }
+        runtime = { package = "tokio", version = "1" }"#,
+    );
+    let member = manifest(
+        r#"[dependencies]
+        c = { workspace = true, optional = true }
+        [features]
+        default = ["c?/test-vectors"]
+        [target.'cfg(unix)'.build-dependencies]
+        runtime.workspace = true
+        svc = { path = "dir/#service", package = "pubky-dispatch", features = ["test-util"] }
+        [target.'cfg(unix)'.dev-dependencies]
+        pubky-dispatch-client = { path = "client", features = ["test-support"] }"#,
+    );
+    let deps = dependencies(&member, &root);
+    assert_eq!(
+        direction_problems(CLIENT, &deps, &[]),
+        ["pubky-dispatch-client [target.'cfg(unix)'.build-dependencies] depends on the service"]
+    );
+    assert_eq!(
+        io_dependency_problems(&deps),
+        ["the core [target.'cfg(unix)'.build-dependencies] depends on tokio"]
+    );
+    assert_eq!(
+        feature_problems("x", &member, &root),
+        [
+            "x feature default enables a test-only feature",
+            "x [target.'cfg(unix)'.build-dependencies] pubky-dispatch enables a test-only feature",
+        ]
+    );
+}
+
+#[test]
 fn test_workspace_feature_forwarding_caught() {
-    let sample = sections(
+    let sample = manifest(
         "[package]\nname = 'x'\n[features]\n\
          default = [\"dep:pubky-dispatch-client\", \"pubky-dispatch-client?/test-support\"]\n\
          aliased = [\"c/test-vectors\"]\n\
@@ -343,26 +326,28 @@ fn test_workspace_feature_forwarding_caught() {
          [dependencies]\npubky-dispatch-client = { path = \"client\", optional = true }\n\
          c = { package = \"pubky-dispatch-core\", path = \"core\" }\n",
     );
-    let problems = feature_problems("x", &sample);
+    let problems = feature_problems("x", &sample, &Table::new());
     assert_eq!(problems.len(), 2, "{problems:?}");
-    assert!(problems[0].contains("default") && problems[1].contains("aliased"));
+    assert!(problems.iter().any(|p| p.contains("default")));
+    assert!(problems.iter().any(|p| p.contains("aliased")));
 }
 
 #[test]
 fn test_workspace_core_stays_pure_catches_renamed_and_table_deps() {
-    let sample = sections(
+    let sample = manifest(
         "[dependencies]\nruntime = { package = \"tokio\", version = \"1\" }\n\
          [dependencies.reqwest]\nversion = \"1\"\n\
          [dev-dependencies]\ntokio = \"1\"\n",
     );
-    let problems = io_dependency_problems(&sample);
+    let problems = io_dependency_problems(&dependencies(&sample, &Table::new()));
     assert_eq!(problems.len(), 2, "{problems:?}");
     assert!(
         problems
             .iter()
             .all(|p| p.starts_with("the core [dependencies]"))
     );
-    assert!(problems[0].ends_with("tokio") && problems[1].ends_with("reqwest"));
+    assert!(problems.iter().any(|p| p.ends_with("tokio")));
+    assert!(problems.iter().any(|p| p.ends_with("reqwest")));
 }
 
 /// The source with comments and `#[cfg(test)]` items removed, and the files of
@@ -415,7 +400,7 @@ fn uses(code: &str, word: &str) -> bool {
 
 /// Where the core's production dependencies include a runtime, HTTP client or database, by
 /// the crate each names (a `package` rename and table form count).
-fn io_dependency_problems(manifest: &Manifest) -> Vec<String> {
+fn io_dependency_problems(deps: &[Dep<'_>]) -> Vec<String> {
     let io_crates = [
         "tokio",
         "async-std",
@@ -430,9 +415,8 @@ fn io_dependency_problems(manifest: &Manifest) -> Vec<String> {
         "diesel",
         "rusqlite",
     ];
-    dependencies(manifest)
-        .into_iter()
-        .filter(|d| is_normal_deps(&d.section) && io_crates.contains(&d.name.as_str()))
+    deps.iter()
+        .filter(|d| d.production && io_crates.contains(&d.name))
         .map(|d| format!("the core [{}] depends on {}", d.section, d.name))
         .collect()
 }
@@ -441,8 +425,9 @@ fn io_dependency_problems(manifest: &Manifest) -> Vec<String> {
 fn test_workspace_core_stays_pure() {
     // The core does no I/O and reads no clock (the crate's docs): no runtime, HTTP client or
     // database among its dependencies.
-    let manifest = sections(&read("crates/pubky-dispatch-core/Cargo.toml"));
-    let problems = io_dependency_problems(&manifest);
+    let root_manifest = manifest(&read("Cargo.toml"));
+    let core = manifest(&read("crates/pubky-dispatch-core/Cargo.toml"));
+    let problems = io_dependency_problems(&dependencies(&core, &root_manifest));
     assert!(problems.is_empty(), "{}", problems.join("\n"));
     // `std::net` is left out: `net.rs` classifies addresses with its types, and opens none.
     let forbidden = [
