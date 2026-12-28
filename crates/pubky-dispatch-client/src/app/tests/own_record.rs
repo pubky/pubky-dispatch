@@ -2440,6 +2440,70 @@ pub(super) fn list_renewal(
     });
 }
 
+/// Taking a newer listing must save it before presenting the kept certificate. If the
+/// write's answer is lost, the next read still owes adoption at that same version.
+#[tokio::test]
+async fn test_own_record_renewal_identity_save_precedes_adoption_and_retries_once() {
+    use crate::error::StoreError;
+
+    for applied in [false, true] {
+        for reopen in [false, true] {
+            let w = World::new();
+            let mut app = w.join("wallet").await;
+            let id = app.app_id();
+            let old = app.cert().clone();
+            let record = app.record().clone();
+            w.clock.advance_ms(1_000);
+            let renewed = store_renewal_unlisted(&w, &app);
+            app.receive(None).await.unwrap();
+            assert_eq!(app.kept_renewal(), Some(&renewed));
+            let prior = app.state.own_doc.version();
+            let puts = w.app_puts();
+            list_renewal(&w, id, &old, &renewed);
+            let listed = w.dispatch.identity_doc().unwrap();
+            let version = listed.version();
+            let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
+            app.env.store = crate::store::StoreHandle::inline(store.clone());
+            let key = crate::app::state::key::ident_doc(&app.identity());
+            let error = if applied {
+                store.apply_put_once_as_unknown(key.as_bytes());
+                StoreError::Unknown
+            } else {
+                store.fail_put_once(key.as_bytes());
+                StoreError::Unavailable
+            };
+            assert_eq!(app.take_own_copy(listed).await, Err(AppError::Store(error)));
+            assert!(
+                !app.take_events()
+                    .iter()
+                    .any(|event| matches!(event, AppEvent::CertificateTaken { .. }))
+            );
+            assert_eq!(w.app_puts(), puts);
+
+            if reopen {
+                drop(app);
+                app = w.load(id).await;
+            } else {
+                app.ready_local().await.unwrap();
+            }
+            assert_eq!(
+                app.state.own_doc.version(),
+                if applied { version } else { prior }
+            );
+            assert_eq!(app.cert(), &old);
+            assert_eq!(app.record(), &record);
+            assert_eq!(app.kept_renewal(), Some(&renewed));
+            assert!(app.state.pending_record.is_none());
+
+            app.receive(None).await.unwrap();
+            assert_eq!(app.cert(), &renewed);
+            assert_eq!(w.held(id).as_ref(), Some(app.record()));
+            app.receive(None).await.unwrap();
+            assert_eq!(w.app_puts(), puts + 1);
+        }
+    }
+}
+
 /// The app saw the renewal's `cert.put` but not yet the `identity.json` listing it,
 /// and its kept record was applied and then superseded by another device's later record
 /// under the renewal. The app takes the later record with the renewal, and signs
@@ -2470,6 +2534,9 @@ async fn test_own_record_superseded_under_a_renewal_the_app_holds_keeps_the_late
     let outcome = app.receive(None).await;
     let held = AppRecord::verify(&w.held(id).unwrap(), &app.identity()).unwrap();
     assert_eq!(app.cert().hash(), renewed.hash(), "{outcome:?}");
+    assert_eq!(app.record(), later.signed());
+    assert_eq!(app.state.accepted.as_ref(), Some(later.signed()));
+    assert!(app.state.pending_record.is_none());
     assert_eq!(
         w.app_puts(),
         puts,
