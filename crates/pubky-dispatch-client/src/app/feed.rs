@@ -494,6 +494,52 @@ struct Read {
     pause: Option<super::Pause>,
 }
 
+/// A read can finish one listing (Dispatch spec 8.2, wire 7.4.4). A partial set of
+/// protocols spends that turn too, but cannot cover a gap for everyone on the next page.
+enum ReadListing {
+    Available { pages: u32, wait_told: bool },
+    Made(Option<ListedBefore>),
+}
+
+impl ReadListing {
+    fn available(pages: u32) -> Self {
+        Self::Available {
+            pages,
+            wait_told: false,
+        }
+    }
+
+    /// Only an unused turn can spend more pages, including on retries after a key fetch.
+    fn pages(&mut self) -> Option<&mut u32> {
+        match self {
+            Self::Available { pages, .. } => Some(pages),
+            Self::Made(_) => None,
+        }
+    }
+
+    /// Whether to tell the host for the first time that one protocol still waits for a key.
+    fn finish(&mut self, listing: Listing, before_any_item: bool) -> bool {
+        let Self::Available { wait_told, .. } = self else {
+            return false;
+        };
+        let tell = listing.one_waits() && !*wait_told;
+        if tell {
+            *wait_told = true;
+        }
+        if let Listing::Listed { every, .. } = listing {
+            *self = Self::Made(every.filter(|_| before_any_item));
+        }
+        tell
+    }
+
+    fn take_for_page(&mut self) -> Option<ListedBefore> {
+        match self {
+            Self::Available { .. } => None,
+            Self::Made(before) => before.take(),
+        }
+    }
+}
+
 /// How far the walk through a page got (Dispatch spec 8.3, wire 7.4.4).
 /// A freeze, an unresolved gap or a pause can end the read outside the walk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -944,62 +990,15 @@ impl App {
         self.order.end_walk();
         let kept = self.kept_things().await?;
         self.order.settle_told(&self.state, &self.protocols, &kept);
-        // A listing owed comes before any entry is handed to the protocol, one stored
-        // locally or an owed call included (Dispatch spec 8.2, wire 7.4.4); one a feed item
-        // owes is made for the protocols told through everything before that item, and
-        // stays owed to the others (`order` module). One that can't be
-        // made yet, for want of a scope key, ends the read here: receiving waits for the
-        // key, and nothing is passed or lost meanwhile; so does one that needs more pages
-        // than the read's budget, which the next read goes on with. At most one listing a
-        // read, so a Dispatch that shows one `missed` item after another can't make a read
-        // list again and again: a later item that owes one ends the read, and the next read
-        // lists first.
-        let mut pages = LISTING_PAGES_PER_READ;
-        let mut listing = self
-            .list_collections_if_due(&mut pages, Some(budget))
-            .await?;
-        if listing == Listing::WaitsForKey || listing.one_waits() {
-            // A prerequisite can hold the feed even while another protocol's listing is
-            // ready. Fetch the key parts once here, then try the listing again: acquiring
-            // its key never depends on handing over an item past that prerequisite.
-            self.fetch_key_parts().await?;
-            listing = self
-                .list_collections_if_due(&mut pages, Some(budget))
-                .await?;
-        }
-        // The feed waits for the listing, and the listing for the app's own record, which
-        // doesn't verify: that is gone on over here, since no read would reach the feed's end
-        // (Dispatch spec 4.2). The listing goes on with the record accepted.
-        if matches!(
-            listing,
-            Listing::Unfinished {
-                record_unread: true
-            }
-        ) {
-            if !Box::pin(self.go_on_from_held_record()).await? {
-                if let Some(stop) = self.not_current_here() {
-                    self.events.push_once(stop);
-                }
-                return Ok(ReceiveReport {
-                    stopped: true,
-                    cursor: self.cursor(),
-                    ..ReceiveReport::default()
-                });
-            }
-            if self.deliver_pending_record().await? {
-                listing = self
-                    .list_collections_if_due(&mut pages, Some(budget))
-                    .await?;
-            }
-        }
+        let Some((listing, pages)) = self.list_before_feed(budget).await? else {
+            return Ok(ReceiveReport {
+                stopped: true,
+                cursor: self.cursor(),
+                ..ReceiveReport::default()
+            });
+        };
         let waits_for_key = listing == Listing::WaitsForKey;
         let unfinished = matches!(listing, Listing::Unfinished { .. });
-        // A listing this read made for every protocol before any item covers a gap ahead
-        // its first page shows.
-        let (mut listed, mut listed_before) = match listing {
-            Listing::Listed { every, .. } => (true, every),
-            _ => (false, None),
-        };
         self.note_listing_due().await?;
         // The reopening a key taken owes, a failure's from before included, before anything
         // is handed over that may read the records it opens; only an alarm it raises fails
@@ -1022,11 +1021,10 @@ impl App {
         };
         // One protocol's listing still waits after this read's key fetch while another
         // can proceed. Keep the full-bundle request live at a bounded interval.
-        let mut waits_told = false;
-        if listing.one_waits() {
+        let mut listing_turn = ReadListing::available(pages);
+        if listing_turn.finish(listing, true) {
             self.ask_again_while_a_listing_waits().await?;
             self.events.push(AppEvent::ListingWaitsForKey);
-            waits_told = true;
         }
         // The entries waiting for a key that are due when the retries begin; those a fetch
         // later in the read brings the key of are tried again at its end.
@@ -1129,7 +1127,7 @@ impl App {
                 let ended = self
                     .process_page(
                         &page,
-                        listed_before.take(),
+                        listing_turn.take_for_page(),
                         &mut progress,
                         Some(budget),
                         attempt,
@@ -1178,44 +1176,22 @@ impl App {
                         // here for the listing keeps where it got, as a budget's stop does.
                         let before_any_item = through <= progress.after;
                         progress.advance(through);
-                        if listed {
-                            self.feed_goes_on(&progress).await?;
-                            report.more = true;
-                            break FeedEnd::Incomplete;
-                        }
-                        let mut listing = self
-                            .list_collections_if_due(&mut pages, Some(budget))
-                            .await?;
-                        if listing == Listing::WaitsForKey {
-                            self.fetch_key_parts().await?;
-                            listing = self
-                                .list_collections_if_due(&mut pages, Some(budget))
-                                .await?;
-                        }
-                        self.note_listing_due().await?;
-                        if listing.one_waits() && !waits_told {
-                            self.ask_again_while_a_listing_waits().await?;
-                            self.events.push(AppEvent::ListingWaitsForKey);
-                            waits_told = true;
-                        }
-                        match listing {
-                            Listing::Listed { every, .. } => {
-                                listed = true;
-                                // Nothing of the page came before it: it covers a gap ahead
-                                // the page shows when it is read again.
-                                listed_before = every.filter(|_| before_any_item);
-                            }
-                            Listing::Unfinished { .. } => {
+                        match self
+                            .list_at_gap(&mut listing_turn, budget, before_any_item)
+                            .await?
+                        {
+                            Some(Listing::Listed { .. }) => {}
+                            None | Some(Listing::Unfinished { .. }) => {
                                 self.feed_goes_on(&progress).await?;
                                 report.more = true;
                                 break FeedEnd::Incomplete;
                             }
                             // Continue for any protocol that needs no listing.
-                            Listing::NotDue { .. } if self.any_in_step() => {}
-                            Listing::WaitsForKey | Listing::NotDue { waiting: true } => {
+                            Some(Listing::NotDue { .. }) if self.any_in_step() => {}
+                            Some(Listing::WaitsForKey | Listing::NotDue { waiting: true }) => {
                                 break FeedEnd::WaitsForKey;
                             }
-                            Listing::NotDue { waiting: false } => break FeedEnd::Incomplete,
+                            Some(Listing::NotDue { waiting: false }) => break FeedEnd::Incomplete,
                         }
                     }
                     Some(PageEnd::StoppedBefore(_)) | None => {
@@ -1335,6 +1311,74 @@ impl App {
         // the host reads on once the calls that waited are done.
         report.more |= budget.gave_way();
         Ok(report)
+    }
+
+    /// None when the app is no longer current. Keep the unspent pages for the walk.
+    async fn list_before_feed(
+        &mut self,
+        budget: &super::CallBudget,
+    ) -> Result<Option<(Listing, u32)>, AppError> {
+        // The listing precedes even the calls and entries already stored. A later gap
+        // draws on the same page budget (Dispatch spec 8.2, wire 7.4.4).
+        let mut pages = LISTING_PAGES_PER_READ;
+        let mut listing = self
+            .list_collections_if_due(&mut pages, Some(budget))
+            .await?;
+        if listing == Listing::WaitsForKey || listing.one_waits() {
+            // A prerequisite can hold the feed even while another protocol's listing is
+            // ready. Fetch the key parts once here, then try the listing again: acquiring
+            // its key never depends on handing over an item past that prerequisite.
+            self.fetch_key_parts().await?;
+            listing = self
+                .list_collections_if_due(&mut pages, Some(budget))
+                .await?;
+        }
+        // The feed waits for the listing, and the listing for the app's own record, which
+        // doesn't verify: that is gone on over here, since no read would reach the feed's end
+        // (Dispatch spec 4.2). The listing goes on with the record accepted.
+        if matches!(
+            listing,
+            Listing::Unfinished {
+                record_unread: true
+            }
+        ) {
+            if !Box::pin(self.go_on_from_held_record()).await? {
+                if let Some(stop) = self.not_current_here() {
+                    self.events.push_once(stop);
+                }
+                return Ok(None);
+            }
+            if self.deliver_pending_record().await? {
+                listing = self
+                    .list_collections_if_due(&mut pages, Some(budget))
+                    .await?;
+            }
+        }
+        Ok(Some((listing, pages)))
+    }
+
+    /// None means this read has already listed. Unlike the initial listing we retry
+    /// after fetching keys only if every protocol needs them (Dispatch spec 8.2).
+    async fn list_at_gap(
+        &mut self,
+        turn: &mut ReadListing,
+        budget: &super::CallBudget,
+        before_any_item: bool,
+    ) -> Result<Option<Listing>, AppError> {
+        let Some(pages) = turn.pages() else {
+            return Ok(None);
+        };
+        let mut listing = self.list_collections_if_due(pages, Some(budget)).await?;
+        if listing == Listing::WaitsForKey {
+            self.fetch_key_parts().await?;
+            listing = self.list_collections_if_due(pages, Some(budget)).await?;
+        }
+        self.note_listing_due().await?;
+        if turn.finish(listing, before_any_item) {
+            self.ask_again_while_a_listing_waits().await?;
+            self.events.push(AppEvent::ListingWaitsForKey);
+        }
+        Ok(Some(listing))
     }
 
     /// Keep the next page's starting position and the first hold together (`feed_at`).
@@ -5467,6 +5511,35 @@ mod tests {
         assert_eq!(retry.held_cursor, None);
         retry.note_cursor(HeldCursor::Clean);
         assert_eq!(retry.held_cursor, Some(HeldCursor::Clean));
+    }
+
+    #[test]
+    fn test_listing_spends_one_turn_even_when_it_cannot_cover_the_next_gap() {
+        let evidence = ListedBefore {
+            since: Some((1, 3)),
+        };
+        // Partial, complete but preceded by an item, complete before any item.
+        for (every, first, covers) in [
+            (None, true, None),
+            (Some(evidence), false, None),
+            (Some(evidence), true, Some(evidence)),
+        ] {
+            let mut turn = ReadListing::available(3);
+            let waiting = Listing::NotDue { waiting: true };
+            assert!(turn.finish(waiting, true));
+            assert!(!turn.finish(waiting, true));
+            assert_eq!(turn.pages().copied(), Some(3));
+            assert!(!turn.finish(
+                Listing::Listed {
+                    every,
+                    waiting: false
+                },
+                first
+            ));
+            assert_eq!(turn.take_for_page(), covers);
+            assert_eq!(turn.take_for_page(), None);
+            assert!(turn.pages().is_none());
+        }
     }
 
     /// The stub still binds the item when the app skips its contents (Dispatch spec
