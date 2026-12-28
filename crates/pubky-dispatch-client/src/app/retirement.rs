@@ -73,7 +73,7 @@ impl App {
                 return Err(busy(name, "clear its record expiry"));
             }
             let had_expiry = expiries.remove(name).is_some();
-            if self.state.pending_record.is_some() || self.state.pending_publish.is_some() {
+            if self.state.pending_record.is_some() || self.state.publication.owed() {
                 return Err(busy(name, "finish publishing the pending app record"));
             }
             let accepts: Vec<_> = body

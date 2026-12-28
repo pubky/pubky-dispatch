@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 use super::events::{AppEvent, RecordBaseCause};
 use super::next_body::NextBody;
 use super::record_members::{PendingPolicy, RecordEdits};
-use super::state::{PendingRecord, Rotation, Tx, UnreadEntry, key};
+use super::state::{PendingRecord, Reader, Rotation, Tx, UnreadEntry, key};
 use super::{App, AppError, Refusal};
 use crate::client::Batch;
 use crate::error::TransportError;
@@ -212,6 +212,110 @@ fn after_record_time(held: u64) -> Result<u64, AppError> {
     held.checked_add(1)
         .filter(|next| *next <= MAX_TIME_MS)
         .ok_or_else(|| Refusal::Usage("the record time cannot advance".into()).into())
+}
+
+/// The newest record accepted by the Dispatch and whether its publication is owed
+/// (Dispatch spec 4.2). The app can already hold a different record for delivery.
+#[derive(Clone, Debug, Default)]
+#[must_use = "install the staged publication with the rest of the record change"]
+pub(super) struct RecordPublication {
+    accepted: Option<SignedDoc>,
+    owed: bool,
+}
+
+impl RecordPublication {
+    pub(super) async fn read(reader: &Reader) -> Result<Self, AppError> {
+        // Decode both rows. A corrupt pending copy still fails the load, but it can
+        // predate an adopted record, so only its presence matters after that.
+        let owed = reader
+            .get::<SignedDoc>(key::PENDING_PUBLISH)
+            .await?
+            .is_some();
+        let accepted = reader.get(key::ACCEPTED_RECORD).await?;
+        Ok(Self { accepted, owed })
+    }
+
+    /// A backup carries acceptance alone. Repair waits for the first read (Dispatch spec 12.4).
+    pub(super) fn restored(accepted: Option<SignedDoc>) -> Self {
+        Self {
+            accepted,
+            owed: false,
+        }
+    }
+
+    pub(super) fn stage_restore(&self, tx: &mut Tx) -> Result<(), AppError> {
+        if let Some(record) = &self.accepted {
+            tx.put(key::ACCEPTED_RECORD, record)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn accepted(&self) -> Option<&SignedDoc> {
+        self.accepted.as_ref()
+    }
+
+    pub(super) fn owed(&self) -> bool {
+        self.owed
+    }
+
+    /// Taking another device's record changes the next publication's bytes without
+    /// settling or creating a pending write (Dispatch spec 4.2).
+    pub(super) fn adopt(&self, record: SignedDoc, tx: &mut Tx) -> Result<Self, AppError> {
+        self.stage(record, false, tx)
+    }
+
+    /// Keep the publication unchanged between staging this snapshot and applying it.
+    fn stage(&self, record: SignedDoc, publish: bool, tx: &mut Tx) -> Result<Self, AppError> {
+        tx.put(key::ACCEPTED_RECORD, &record)?;
+        if publish {
+            Self::write_pending(Some(&record), tx)?;
+        }
+        Ok(Self {
+            accepted: Some(record),
+            owed: self.owed || publish,
+        })
+    }
+
+    fn write_pending(record: Option<&SignedDoc>, tx: &mut Tx) -> Result<(), AppError> {
+        match record {
+            Some(record) => tx.put(key::PENDING_PUBLISH, record),
+            None => tx.delete(key::PENDING_PUBLISH),
+        }
+    }
+
+    /// Provider loss ends both facts from the previous service (Dispatch spec 12.6).
+    pub(super) fn forget(&mut self, tx: &mut Tx) -> Result<(), AppError> {
+        *self = Self::default();
+        tx.delete(key::ACCEPTED_RECORD)?;
+        Self::write_pending(None, tx)
+    }
+}
+
+impl super::AppState {
+    pub(super) fn verified_accepted_record(&self) -> Result<Option<AppRecord>, AppError> {
+        self.publication
+            .accepted()
+            .map(|record| AppRecord::verify(record, &self.meta.identity))
+            .transpose()
+            .map_err(AppError::from)
+    }
+}
+
+/// The delivery and publication changes staged together by [`App::note_accepted`].
+#[must_use]
+pub(super) struct RecordAcceptance {
+    clears_pending: bool,
+    publication: RecordPublication,
+}
+
+impl RecordAcceptance {
+    /// Apply after commit, or in the feed's guarded step with the rest of the item.
+    pub(super) fn apply(self, state: &mut super::AppState) {
+        if self.clears_pending {
+            state.pending_record = None;
+        }
+        state.publication = self.publication;
+    }
 }
 
 enum MemberChange {
@@ -742,8 +846,8 @@ impl App {
         self.state.pending_record.is_none()
             && self
                 .state
-                .accepted
-                .as_ref()
+                .publication
+                .accepted()
                 .is_some_and(|accepted| accepted != &self.state.record)
     }
 
@@ -1156,30 +1260,23 @@ impl App {
     /// Homeserver write there too (Dispatch spec 4.2). A record the Dispatch refused is never
     /// noted. The kept delivery of `record` goes here, and not before: whichever batch
     /// carried the record, a refused one leaves it to deliver.
-    pub(crate) fn note_accepted(
+    pub(super) fn note_accepted(
         &self,
-        record: &SignedDoc,
-        tx: &mut super::state::Tx,
-    ) -> Result<(), AppError> {
-        if self.delivery_kept(record) {
+        record: SignedDoc,
+        tx: &mut Tx,
+    ) -> Result<RecordAcceptance, AppError> {
+        let clears_pending = self.delivery_kept(&record);
+        if clears_pending {
             tx.delete(key::PENDING_RECORD)?;
         }
-        tx.put(key::ACCEPTED_RECORD, record)?;
-        if self.config.publishes_record {
-            tx.put(key::PENDING_PUBLISH, record)?;
-        }
-        Ok(())
-    }
-
-    /// After the commit of [`App::note_accepted`]: the same in memory.
-    pub(crate) fn took_accepted(&mut self, record: SignedDoc) {
-        if self.delivery_kept(&record) {
-            self.state.pending_record = None;
-        }
-        if self.config.publishes_record {
-            self.state.pending_publish = Some(record.clone());
-        }
-        self.state.accepted = Some(record);
+        let publication = self
+            .state
+            .publication
+            .stage(record, self.config.publishes_record, tx)?;
+        Ok(RecordAcceptance {
+            clears_pending,
+            publication,
+        })
     }
 
     /// Whether the delivery kept (`pending/record`) is the one of `record`.
@@ -1238,11 +1335,11 @@ impl App {
         if self.record_base_known().is_err() {
             return Ok(Publication::AwaitingRead);
         }
-        let Some(record) = self.state.accepted.clone() else {
+        let Some(record) = self.state.publication.accepted().cloned() else {
             return Ok(Publication::NothingAccepted);
         };
         let awaiting_record = self.publication_waits_for_record().await?;
-        let owed = self.state.pending_publish.is_some();
+        let owed = self.state.publication.owed();
         let now = self.now();
         let checked_lately = self
             .published_check
@@ -1284,7 +1381,7 @@ impl App {
             Some(held) if held == bytes => Publication::Published,
             Some(held) if self.shows_other_cert(&held) => Publication::Superseded,
             None if self.state.device.multi_device && !current => {
-                self.owe_publication(&record).await?;
+                self.save_pending_publication(Some(&record)).await?;
                 return Ok(Publication::AwaitingRead);
             }
             _ => {
@@ -1292,23 +1389,20 @@ impl App {
                 // nor back what that one deleted (Dispatch spec 3.6): while the service
                 // doesn't show the app current, nothing tells whether it is one.
                 if !self.check_own_key().await? {
-                    self.owe_publication(&record).await?;
+                    self.save_pending_publication(Some(&record)).await?;
                     return Ok(Publication::AwaitingRead);
                 }
                 if let Err(error) = writer.put(identity, path, bytes).await {
                     // A repair that failed stays owed, so the next read tries it again
                     // without waiting out the check's interval.
-                    self.owe_publication(&record).await?;
+                    self.save_pending_publication(Some(&record)).await?;
                     return Ok(self.publication_failed(error));
                 }
                 Publication::Published
             }
         };
         if owed {
-            let mut tx = self.tx()?;
-            tx.delete(key::PENDING_PUBLISH)?;
-            self.commit(tx).await?;
-            self.state.pending_publish = None;
+            self.save_pending_publication(None).await?;
         }
         // The check counts only once what it found is committed. Set before, a check whose
         // owed write-back failed to commit would leave nothing owed in the store and skip
@@ -1332,25 +1426,24 @@ impl App {
     pub(super) fn record_is_newer_than_accepted(&self) -> Result<bool, AppError> {
         let identity = self.state.meta.identity;
         let held = AppRecord::verify(&self.state.record, &identity)?;
-        let accepted = self
-            .state
-            .accepted
-            .as_ref()
-            .map(|accepted| AppRecord::verify(accepted, &identity))
-            .transpose()?;
+        let accepted = self.state.verified_accepted_record()?;
         Ok(accepted.is_none_or(|accepted| held.updated_at() > accepted.updated_at()))
     }
 
-    /// Owe the publication of `record`, the newest accepted, from a check that found the
-    /// Homeserver copy missing or different (`pending/publish`).
-    async fn owe_publication(&mut self, record: &SignedDoc) -> Result<(), AppError> {
-        if self.state.pending_publish.is_some() {
+    /// Keep a failed or deferred repair, or settle it without changing the accepted
+    /// record. A check may already have taken a newer record (Dispatch spec 4.2).
+    async fn save_pending_publication(
+        &mut self,
+        record: Option<&SignedDoc>,
+    ) -> Result<(), AppError> {
+        let owed = record.is_some();
+        if owed && self.state.publication.owed() {
             return Ok(());
         }
         let mut tx = self.tx()?;
-        tx.put(key::PENDING_PUBLISH, record)?;
+        RecordPublication::write_pending(record, &mut tx)?;
         self.commit(tx).await?;
-        self.state.pending_publish = Some(record.clone());
+        self.state.publication.owed = owed;
         Ok(())
     }
 

@@ -805,11 +805,7 @@ pub(crate) struct AppState {
     pub(crate) join: JoinStep,
     pub(crate) pending_effect: Option<PendingEffect>,
     pub(crate) pending_record: Option<PendingRecord>,
-    /// The record the Dispatch holds and the Homeserver is still owed (`pending/publish`).
-    pub(crate) pending_publish: Option<SignedDoc>,
-    /// The newest record the Dispatch accepted from the app (`record/accepted`), the one a
-    /// publication writes.
-    pub(crate) accepted: Option<SignedDoc>,
+    publication: own_record::RecordPublication,
     pub(crate) alarm: Option<Alarm>,
     /// The pause of a copy left behind (`pause` module, Dispatch spec 3.6).
     pub(crate) pause: Option<Pause>,
@@ -1342,8 +1338,7 @@ impl App {
                 },
                 pending_effect: None,
                 pending_record: None,
-                pending_publish: None,
-                accepted: None,
+                publication: Default::default(),
                 alarm: None,
                 pause: None,
                 restore: None,
@@ -1441,9 +1436,9 @@ impl App {
         // The Dispatch holds the record now: an app that publishes owes it to the Homeserver
         // (Dispatch spec 12.1 step 2).
         let record = renewal::delivered_record(&batch)?;
-        self.note_accepted(&record, &mut tx)?;
+        let accepted = self.note_accepted(record, &mut tx)?;
         self.commit(tx).await?;
-        self.took_accepted(record);
+        accepted.apply(&mut self.state);
         self.publish_owed(false, true).await?;
         Ok(())
     }
@@ -1661,8 +1656,7 @@ impl App {
             join: reader.get(key::JOIN).await?.ok_or_else(missing)?,
             pending_effect: reader.get(key::PENDING_EFFECT).await?,
             pending_record: reader.get(key::PENDING_RECORD).await?,
-            pending_publish: reader.get(key::PENDING_PUBLISH).await?,
-            accepted: reader.get(key::ACCEPTED_RECORD).await?,
+            publication: own_record::RecordPublication::read(reader).await?,
             alarm: reader.get(key::ALARM).await?,
             pause: reader.get(key::PAUSE).await?,
             restore: reader.get(key::RESTORE).await?,
@@ -1837,7 +1831,7 @@ impl App {
             cert: state.cert.signed().clone(),
             cert_evidence: None,
             record: state.record.clone(),
-            accepted: state.accepted.clone(),
+            accepted: state.publication.accepted().cloned(),
             naming: state.naming.clone(),
             naming_part: Some(state.naming_part.clone()),
             scope_keys: state.scope_keys.keys.clone(),

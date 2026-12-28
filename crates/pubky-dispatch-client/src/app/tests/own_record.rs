@@ -161,6 +161,73 @@ async fn test_own_record_join_publish_failure_stays_owed_across_a_load() {
 }
 
 #[tokio::test]
+async fn test_own_record_adoption_keeps_publication_owed_for_the_newest_record() {
+    use crate::app::state::key;
+
+    let w = World::new();
+    w.homeserver.fail_writes(1, false);
+    let app = w.join_publishing("wallet").await;
+    let id = app.app_id();
+    let first = app.record().clone();
+    w.clock.advance_ms(1_000);
+    let body = AppRecordBody::new(
+        app.cert(),
+        record_of(&app).body().accepts.clone(),
+        w.clock.now_ms(),
+    );
+    let later = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+    delivers(&w, &later);
+    drop(app);
+
+    // A directory read takes the later record before the failed publication is retried.
+    let mut loaded = w.load_publishing_on(w.store.clone(), id).await;
+    loaded.read_base_after_load().await.unwrap();
+    assert_eq!(loaded.state.publication.accepted(), Some(later.signed()));
+    assert!(loaded.state.publication.owed());
+    assert_eq!(
+        loaded
+            .reader()
+            .get::<SignedDoc>(key::PENDING_PUBLISH)
+            .await
+            .unwrap(),
+        Some(first)
+    );
+    drop(loaded);
+
+    let mut reopened = w.load_publishing_on(w.store.clone(), id).await;
+    assert_eq!(reopened.state.publication.accepted(), Some(later.signed()));
+    assert!(reopened.state.publication.owed());
+    assert_eq!(
+        reopened.publish_record().await.unwrap(),
+        Publication::Published
+    );
+    assert_eq!(w.published(id), Some(bytes_of(later.signed())));
+    assert!(!reopened.state.publication.owed());
+    assert!(
+        !reopened
+            .reader()
+            .exists(key::PENDING_PUBLISH)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn test_own_record_load_rejects_a_malformed_pending_publication() {
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::state::key::PENDING_PUBLISH, &true)
+        .unwrap();
+    app.commit(tx).await.unwrap();
+    let loaded = App::load(w.env(), w.protocol.clone(), publishing(), app.app_id()).await;
+    assert!(matches!(
+        loaded,
+        Err(AppError::Store(crate::error::StoreError::Corrupt))
+    ));
+}
+
+#[tokio::test]
 async fn test_own_record_load_publishing_needs_a_writer() {
     let w = World::new();
     let id = w.join_publishing("wallet").await.app_id();
@@ -1026,7 +1093,7 @@ async fn test_own_record_homeserver_lost_answer_is_settled_by_the_copy() {
     // owed from then on.
     assert_eq!(app.publish_record().await.unwrap(), Publication::Published);
     assert_eq!(w.record_writes(id), writes);
-    assert!(app.state.pending_publish.is_none());
+    assert!(!app.state.publication.owed());
     assert_eq!(w.published(id), Some(bytes_of(app.record())));
 }
 
@@ -1096,6 +1163,9 @@ async fn test_own_record_crash_before_the_answer_is_kept_publishes_after_the_res
         .unwrap_err();
     // The Dispatch holds it; the answer isn't kept, so nothing is published yet.
     assert_eq!(w.held(id).as_ref(), Some(app.record()));
+    assert!(app.state.pending_record.is_some());
+    assert_ne!(app.state.publication.accepted(), Some(app.record()));
+    assert!(!app.state.publication.owed());
     assert_eq!(w.published(id), published);
     let puts = w.app_puts();
     let mut loaded = w.load_publishing_on(w.store.clone(), id).await;
@@ -1116,6 +1186,9 @@ async fn test_own_record_crash_after_the_answer_is_kept_publishes_on_load() {
     assert_eq!(w.published(id), published);
     let puts = w.app_puts();
     let mut loaded = w.load_publishing_on(w.store.clone(), id).await;
+    assert!(loaded.state.pending_record.is_none());
+    assert_eq!(loaded.state.publication.accepted(), Some(loaded.record()));
+    assert!(loaded.state.publication.owed());
     loaded.receive(None).await.unwrap();
     // Nothing is delivered again: the store knows the Dispatch holds it.
     assert_eq!(w.app_puts(), puts);
@@ -1136,7 +1209,7 @@ async fn test_own_record_crash_after_publishing_is_settled_by_the_copy() {
     loaded.receive(None).await.unwrap();
     // Owed across the crash; the copy read first is the record, so nothing is written.
     assert_eq!(w.record_writes(id), writes);
-    assert!(loaded.state.pending_publish.is_none());
+    assert!(!loaded.state.publication.owed());
     assert_eq!(w.published(id), Some(bytes_of(loaded.record())));
 }
 
@@ -1872,8 +1945,8 @@ async fn test_own_record_conflict_naming_no_record_publishes_nothing() {
     assert_eq!(error.code(), Some(ErrorCode::Conflict), "{error}");
     assert_eq!(w.held(id), accepted);
     assert_eq!(w.published(id), published);
-    assert!(app.state.pending_publish.is_none());
-    assert_ne!(app.state.accepted.as_ref(), Some(app.record()));
+    assert!(!app.state.publication.owed());
+    assert_ne!(app.state.publication.accepted(), Some(app.record()));
     app.receive(None).await.unwrap();
     assert_eq!(w.held(id).as_ref(), Some(app.record()));
     assert_eq!(w.published(id), Some(bytes_of(app.record())));
@@ -1896,7 +1969,7 @@ async fn test_own_record_conflict_on_a_resend_the_dispatch_holds_is_delivered() 
         current: json!({}),
     });
     assert_eq!(app.publish_record().await.unwrap(), Publication::Published);
-    assert_eq!(app.state.accepted.as_ref(), Some(app.record()));
+    assert_eq!(app.state.publication.accepted(), Some(app.record()));
     assert_eq!(w.published(id), Some(bytes_of(app.record())));
 }
 
@@ -1913,7 +1986,7 @@ async fn test_own_record_check_that_cant_read_owes_nothing() {
         matches!(publication, Publication::Unchecked { .. }),
         "{publication:?}"
     );
-    assert!(app.state.pending_publish.is_none());
+    assert!(!app.state.publication.owed());
     assert!(
         !app.take_events()
             .iter()
@@ -2073,7 +2146,7 @@ async fn test_own_record_conflict_on_a_resend_a_later_record_superseded_is_dropp
     let puts = w.app_puts();
     app.receive(None).await.unwrap();
     assert!(app.state.pending_record.is_none());
-    assert_eq!(app.state.accepted.as_ref(), Some(later.signed()));
+    assert_eq!(app.state.publication.accepted(), Some(later.signed()));
     assert_eq!(app.record(), later.signed());
     assert_eq!(w.app_puts(), puts, "signed again over the later record");
     assert_eq!(w.held(id).as_ref(), Some(later.signed()));
@@ -2253,7 +2326,7 @@ async fn test_own_record_conflict_naming_no_record_with_no_directory_entry_keeps
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
-    let accepted = app.state.accepted.clone();
+    let accepted = app.state.publication.accepted().cloned();
     let published = w.published(id);
     w.clock.advance_ms(1_000);
     w.dispatch.fail_next(Fault::Error {
@@ -2272,7 +2345,7 @@ async fn test_own_record_conflict_naming_no_record_with_no_directory_entry_keeps
         .unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Conflict), "{error}");
     assert!(app.state.pending_record.is_some());
-    assert_eq!(app.state.accepted, accepted);
+    assert_eq!(app.state.publication.accepted(), accepted.as_ref());
     assert_eq!(w.published(id), published);
 }
 
@@ -2366,7 +2439,7 @@ async fn test_own_record_superseded_by_a_record_under_a_renewal_takes_the_renewa
     let puts = w.app_puts();
     app.receive(None).await.unwrap();
     assert!(app.state.pending_record.is_none());
-    assert_eq!(app.state.accepted.as_ref(), Some(later.signed()));
+    assert_eq!(app.state.publication.accepted(), Some(later.signed()));
     assert_eq!(app.cert().hash(), renewed.hash());
     assert_eq!(app.record(), later.signed());
     app.update_accepts().await.unwrap();
@@ -2535,7 +2608,7 @@ async fn test_own_record_superseded_under_a_renewal_the_app_holds_keeps_the_late
     let held = AppRecord::verify(&w.held(id).unwrap(), &app.identity()).unwrap();
     assert_eq!(app.cert().hash(), renewed.hash(), "{outcome:?}");
     assert_eq!(app.record(), later.signed());
-    assert_eq!(app.state.accepted.as_ref(), Some(later.signed()));
+    assert_eq!(app.state.publication.accepted(), Some(later.signed()));
     assert!(app.state.pending_record.is_none());
     assert_eq!(
         w.app_puts(),
@@ -2581,7 +2654,7 @@ async fn test_own_record_superseded_by_an_unlisted_record_publishes_nothing_of_i
         "the app published a record under an unlisted certificate: {outcome:?}"
     );
     assert_ne!(
-        app.state.accepted.as_ref(),
+        app.state.publication.accepted(),
         Some(shown.signed()),
         "taken as accepted ({outcome:?}); Homeserver held {:?} before",
         published.is_some()
@@ -2597,7 +2670,7 @@ async fn test_own_record_conflict_naming_no_record_with_a_same_time_record_keeps
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
-    let accepted = app.state.accepted.clone();
+    let accepted = app.state.publication.accepted().cloned();
     w.clock.advance_ms(1_000);
     let accepts = record_of(&app).body().accepts.clone();
     let mut shown = AppRecordBody::new(app.cert(), accepts, w.clock.now_ms());
@@ -2619,7 +2692,7 @@ async fn test_own_record_conflict_naming_no_record_with_a_same_time_record_keeps
     assert_eq!(record_of(&app).updated_at(), shown.updated_at());
     assert!(outcome.is_err(), "{outcome:?}");
     assert!(app.state.pending_record.is_some());
-    assert_eq!(app.state.accepted, accepted);
+    assert_eq!(app.state.publication.accepted(), accepted.as_ref());
     let updated_at = shown.updated_at();
     assert!(
         app.take_events().iter().any(|e| matches!(
@@ -2641,7 +2714,7 @@ async fn test_own_record_directory_comparison_ignores_record_ahead_of_clock_tole
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
-    let accepted = app.state.accepted.clone();
+    let accepted = app.state.publication.accepted().cloned();
     w.clock.advance_ms(1_000);
     let accepts = record_of(&app).body().accepts.clone();
     let ahead_time = w.clock.now_ms() + CLOCK_TOLERANCE_MS + 1;
@@ -2665,7 +2738,7 @@ async fn test_own_record_directory_comparison_ignores_record_ahead_of_clock_tole
         .await;
     assert!(outcome.is_err(), "{outcome:?}");
     assert!(app.state.pending_record.is_some());
-    assert_eq!(app.state.accepted, accepted);
+    assert_eq!(app.state.publication.accepted(), accepted.as_ref());
     assert_ne!(app.record(), far_future.signed());
 
     // Advance 1 ms so `ahead_time == now + CLOCK_TOLERANCE_MS`: now within tolerance and
@@ -2684,7 +2757,7 @@ async fn test_own_record_directory_comparison_ignores_record_ahead_of_clock_tole
     let _ = app.publish_record().await.unwrap();
     assert!(app.state.pending_record.is_none());
     assert_eq!(app.record(), far_future.signed());
-    assert_eq!(app.state.accepted.as_ref(), Some(far_future.signed()));
+    assert_eq!(app.state.publication.accepted(), Some(far_future.signed()));
 }
 
 /// After a restore with no accepted record (`accepted` is `None`), building over the
@@ -2703,7 +2776,7 @@ async fn test_own_record_over_without_accepted_prefers_service_members_and_holds
     edit_while_unreachable(&w, &mut app).await.unwrap_err();
     assert!(app.state.pending_record.is_some());
     // Simulate a restored state with no record accepted from this installation.
-    app.state.accepted = None;
+    app.state.publication = Default::default();
 
     // Another device wrote `{"a": 2}` at the same or later timestamp at the Dispatch.
     let mut service_body = AppRecordBody::new(app.cert(), base_accepts, w.clock.now_ms());
@@ -2766,7 +2839,7 @@ async fn test_own_record_over_without_accepted_does_not_hold_missing_local_membe
         .unwrap_err();
     assert!(app.state.pending_record.is_some());
     assert!(record_of(&app).body().protocol(PROTO).is_none());
-    app.state.accepted = None;
+    app.state.publication = Default::default();
 
     // Another device added `PROTO: {"a": 2}` at the Dispatch.
     let mut service_body = AppRecordBody::new(app.cert(), base_accepts, w.clock.now_ms());
@@ -2817,7 +2890,7 @@ async fn test_own_record_superseding_record_taken_holds_across_a_load() {
     app.receive(None).await.unwrap();
     drop(app);
     let mut loaded = w.load_publishing_on(w.store.clone(), id).await;
-    assert_eq!(loaded.state.accepted.as_ref(), Some(later.signed()));
+    assert_eq!(loaded.state.publication.accepted(), Some(later.signed()));
     assert_eq!(loaded.record(), later.signed());
     let puts = w.app_puts();
     loaded.update_accepts().await.unwrap();
@@ -2849,7 +2922,7 @@ async fn test_own_record_superseding_record_taken_is_checked_on_the_homeserver_a
     });
     assert_eq!(w.published(id), before);
     app.receive(None).await.unwrap();
-    assert_eq!(app.state.accepted.as_ref(), Some(later.signed()));
+    assert_eq!(app.state.publication.accepted(), Some(later.signed()));
     assert_eq!(w.published(id), Some(bytes_of(later.signed())));
 }
 
@@ -3029,7 +3102,7 @@ async fn test_take_listed_renewal_publish_check_compares_the_taken_record() {
     w.clock.advance_ms(1_000);
     app.receive(None).await.unwrap();
     assert_eq!(app.cert().hash(), renewed.hash());
-    assert_eq!(app.state.accepted.as_ref(), Some(later.signed()));
+    assert_eq!(app.state.publication.accepted(), Some(later.signed()));
     w.clock.advance_ms(PUBLISHED_CHECK_MS + 1);
     app.receive(None).await.unwrap();
     assert_eq!(w.published(id), Some(bytes_of(later.signed())));
