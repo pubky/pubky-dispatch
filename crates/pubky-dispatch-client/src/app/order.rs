@@ -77,12 +77,6 @@ pub(crate) struct Told {
     pub(crate) seq: u64,
 }
 
-/// Where the read's walk of the feed stands, for [`App::may_tell`]: inside a page, it
-/// covered everything at or before this `seq` of the cursor's generation, and handles the
-/// item after it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Walk(pub(crate) u64);
-
 /// Something the cursor passed, or may pass, that is kept for the protocols it names
 /// until each takes it: a call (`owed/`) or the listing a feed item owes (`list_due`).
 #[derive(Clone, Debug)]
@@ -151,25 +145,18 @@ impl App {
         }
     }
 
-    /// The position a protocol must be told through to be told something now: inside a
-    /// page, where the walk stands; otherwise the read's front.
-    fn walked(&self) -> FeedOrder {
-        match self.order.walk {
-            Some(Walk(seq)) => self.feed_order(self.state.cursor.generation, seq),
-            None => self.front(),
-        }
-    }
-
     /// May the app deliver to `name` at the current point in the read? On a page,
     /// check the position the walk has covered. Outside a page, require the protocol
     /// to have reached the front of the read and finished its outstanding listing.
     /// If the protocol is behind, the caller must hold the item or retain the call.
     pub(crate) fn may_tell(&self, name: &str) -> bool {
-        if self.order.walk.is_none() && self.order.listings.at(name).is_some() {
-            return false;
-        }
+        let through = match self.order.walk {
+            Some(seq) => self.feed_order(self.state.cursor.generation, seq),
+            None if self.order.listings.at(name).is_some() => return false,
+            None => self.front(),
+        };
         self.order
-            .ready_at(&self.state, name, self.walked(), Handover::Through)
+            .ready_at(&self.state, name, through, Handover::Through)
     }
 
     /// [`App::may_tell`] for the protocol of a record's collection, or, for `None`, a
@@ -210,8 +197,9 @@ impl App {
                 self.order.positions.set(name, (generation, seq));
             }
         }
-        if self.order.walk.is_some() && self.walked() < at {
-            self.order.walk = Some(Walk(seq));
+        // Both positions belong to the cursor's generation.
+        if let Some(through) = &mut self.order.walk {
+            *through = (*through).max(seq);
         }
     }
 
@@ -230,8 +218,9 @@ impl App {
 #[derive(Default)]
 pub(super) struct ProtocolOrder {
     pub(super) positions: Positions,
-    /// Only while walking a page.
-    pub(super) walk: Option<Walk>,
+    /// Last sequence covered in the cursor's generation during a walk.
+    /// Outside a walk delivery uses the furthest protocol position instead.
+    walk: Option<u64>,
     /// The last listing step updates these independently of reloading `told/`.
     pub(super) listings: ListDue,
     /// Reconstructed from retained work, including calls at sequence zero.
@@ -246,7 +235,7 @@ impl ProtocolOrder {
         protocols: &ProtocolSet,
     ) -> Result<(), AppError> {
         self.positions = Positions::from_stored(stored, state, protocols)?;
-        self.walk = None;
+        self.end_walk();
         self.pending_calls.clear();
         Ok(())
     }
@@ -365,10 +354,11 @@ impl ProtocolOrder {
         (!blocked).then_some(at)
     }
 
-    /// Where the walk starts: at `from`, a `seq` of the cursor's generation, or at the
-    /// position of a protocol behind it that can move, never before the cursor.
-    pub(super) fn walk_start(
-        &self,
+    /// Start delivery and the next page at the same position. A protocol
+    /// behind the checkpoint can bring both back to its position if it can
+    /// move, but never before the cursor (Dispatch spec 8.3).
+    pub(super) fn begin_walk(
+        &mut self,
         state: &AppState,
         protocols: &ProtocolSet,
         from: u64,
@@ -388,7 +378,13 @@ impl ProtocolOrder {
             }
             start = start.min(at.2.max(cursor.seq));
         }
+        self.walk = Some(start);
         start
+    }
+
+    /// Outside the walk, even a listing ahead of the cursor holds its protocol.
+    pub(super) fn end_walk(&mut self) {
+        self.walk = None;
     }
 }
 

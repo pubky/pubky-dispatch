@@ -240,7 +240,7 @@ fn test_order_model_full_batch_leaves_all_changed_positions_due() {
 
 #[test]
 fn test_order_model_reload_resets_the_walk_and_calls_but_keeps_listing_prerequisites() {
-    use crate::app::order::{Handover, Kept, Walk};
+    use crate::app::order::{Handover, Kept};
 
     on_a_thread(async {
         let mut b = Bench::new(2, 100).await;
@@ -248,10 +248,21 @@ fn test_order_model_reload_resets_the_walk_and_calls_but_keeps_listing_prerequis
         let app = &mut b.app;
         let (generation, seq) = app.told("chat");
         let at = app.feed_order(generation, seq);
-        app.order.walk = Some(Walk(seq));
-        app.order
-            .listings
-            .owe("tasks".into(), Some((generation, seq)));
+        let mut due = crate::app::records::ListDue::default();
+        due.owe("tasks".into(), Some((generation, seq)));
+        due.owe("chat".into(), Some((generation, seq + 2)));
+        let mut tx = app.tx().unwrap();
+        crate::app::records::put_list_due(&mut tx, &due).unwrap();
+        app.commit(tx).await.unwrap();
+        app.note_listing_due().await.unwrap();
+        // A listing ahead of the cursor blocks delivery outside the walk.
+        // Inside it, chat can take the intervening item, so the walk rewinds.
+        assert!(!app.may_tell("chat"));
+        let start = app
+            .order
+            .begin_walk(&app.state, &app.protocols, seq + 3, &due.kept());
+        assert_eq!(start, seq);
+        assert!(app.may_tell("chat"));
         app.order.note_pending_call(Kept {
             generation,
             seq,
@@ -270,7 +281,7 @@ fn test_order_model_reload_resets_the_walk_and_calls_but_keeps_listing_prerequis
         assert!(!app.order.ready_at(&app.state, "tasks", at, Handover::Gap));
 
         app.load_told().await.unwrap();
-        assert!(app.order.walk.is_none());
+        assert!(!app.may_tell("chat"));
         assert!(
             app.order
                 .ready_at(&app.state, "chat", at, Handover::Through)

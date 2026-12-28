@@ -96,7 +96,7 @@ use super::context::{ClaimFetch, ContextWrites, ReceiveContext};
 use super::error::{Alarm, Refusal, RefusalPlace, refused_at, refused_for_good};
 use super::events::{AppEvent, DropReason, Duty, KeptRefusal, ParkReason};
 use super::identity::{self, Taken};
-use super::order::{Handover, Kept, KeptAhead, Walk};
+use super::order::{Handover, Kept, KeptAhead};
 use super::peer::StoredTurn;
 use super::protocol::{
     DeferCustody, DenyListChange, Effect, EntryReceipt, FeedPosition, LocalWrite, MAX_CLAIM_READS,
@@ -950,7 +950,7 @@ impl App {
         self.bound_unverified().await?;
         // Each protocol's position, by what is kept for it (`order` module): right before
         // the first call or listing kept for it, at the cursor or further otherwise.
-        self.order.walk = None;
+        self.order.end_walk();
         let kept = self.kept_things().await?;
         self.order.settle_told(&self.state, &self.protocols, &kept);
         // A listing owed comes before any entry is handed to the protocol, one stored
@@ -1103,9 +1103,8 @@ impl App {
             let kept = self.kept_things().await?;
             let start = self
                 .order
-                .walk_start(&self.state, &self.protocols, progress.after, &kept);
+                .begin_walk(&self.state, &self.protocols, progress.after, &kept);
             progress.rewind(start);
-            self.order.walk = Some(Walk(progress.after));
             let mut feed_pages = 0u32;
             loop {
                 // At most FEED_PAGES_PER_READ pages, and none past the call's time budget
@@ -1237,7 +1236,7 @@ impl App {
         };
         // The walk is over: what isn't in feed order reaches only a protocol told through
         // everything the reads covered (`order` module).
-        self.order.walk = None;
+        self.order.end_walk();
         // Until here `more` is set only for a feed left before its end.
         let feed_left = report.more;
         report.more |= kept_left;
