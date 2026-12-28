@@ -541,8 +541,7 @@ impl Signer {
         // It raced the old signer, so its backup is written and read back now it has won
         // (Dispatch spec 12.8; wire 3.12, 3.13), and publication and further signing wait for it.
         state.backup_owed = true;
-        state.publish_after_backup = true;
-        state.handover_outcome = true;
+        state.note_handover_outcome();
         state.retain_alerts(|a| *a != Alert::TakeOverRefused);
         self.commit(state, None).await
     }

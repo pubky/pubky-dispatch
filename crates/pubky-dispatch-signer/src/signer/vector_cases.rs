@@ -729,6 +729,38 @@ async fn test_vectors_old_signer_abort_is_the_vectors_version_5() {
     );
 }
 
+#[tokio::test]
+async fn test_replaying_an_abort_keeps_its_publication_and_outcome_until_the_next_version() {
+    let mut old = old_signer().await;
+    old.signer
+        .hand_over_to(&phone_request(), UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    old.signer
+        .abort_hand_over(UserConfirmed::shown_and_confirmed())
+        .await
+        .unwrap();
+    let abort = old.signer.state.newest.clone().unwrap();
+    assert!(abort.published);
+    old.signer
+        .delivered(
+            old.signer.service().unwrap(),
+            abort.doc,
+            abort.prev,
+            abort.delivered_at,
+        )
+        .await
+        .unwrap();
+    assert!(old.signer.state.newest.as_ref().unwrap().published);
+    assert!(old.signer.state.handover_outcome);
+    assert!(!old.signer.state.publish_after_backup);
+    old.signer
+        .set_record_max_age(Some(2_592_000))
+        .await
+        .unwrap();
+    assert!(!old.signer.state.handover_outcome);
+}
+
 #[test]
 fn test_verified_cutoff_requires_the_original_document_and_its_generation() {
     let doc =
