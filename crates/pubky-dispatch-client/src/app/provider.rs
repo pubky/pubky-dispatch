@@ -1705,14 +1705,8 @@ impl App {
                 continue;
             }
             let signed = self.sign_ops(ops, None)?;
-            let wire_batch_id = signed
-                .id()
-                .ok_or_else(|| AppError::InvalidData("a batch of operations has an ID".into()))?;
-            // New bytes, never sent: stamped at their first send, still kept under `id`.
-            let mut renewed = pending.clone();
-            renewed.body = signed.body().to_vec();
-            renewed.kept_ms = None;
-            Self::keep_signed_again(&id, &renewed, tx)?;
+            let (renewed, wire_batch_id) = pending.signed_again(&signed)?;
+            super::batch::put_kept(tx, &id, &renewed)?;
             events.push(AppEvent::KeptBatchSignedAgain {
                 batch_id: id,
                 wire_batch_id,

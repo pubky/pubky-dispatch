@@ -8457,19 +8457,26 @@ async fn test_key_change_signs_a_batch_never_sent_again_without_resending_it() {
     // its old bytes never sent, then sent once.
     let changed = change_key(&w, &router);
     let report = app.receive(None).await.unwrap();
-    assert!(
-        has(&report.events, |e| matches!(
-            e,
-            AppEvent::KeptBatchSignedAgain { batch_id, .. } if *batch_id == old_id
-        )),
-        "{:?}",
-        report.events
-    );
+    let wire_id = report
+        .events
+        .iter()
+        .find_map(|event| match event {
+            AppEvent::KeptBatchSignedAgain {
+                batch_id,
+                wire_batch_id,
+            } if *batch_id == old_id => Some(*wire_batch_id),
+            _ => None,
+        })
+        .expect("a new wire ID for the original batch");
     assert_eq!(allow_ops_for(&w.dispatch.applied(), carol), 0);
     let dave = IdentityKey::from_secret(seed("dave/identity")).public();
     app.submit_batch(kept_peer_batch(dave)).await.unwrap();
     assert!(app.kept_batches().await.unwrap().is_empty());
     assert_eq!(allow_ops_for(&changed.applied(), carol), 1);
+    assert!(changed.applied().iter().any(|op| {
+        op.body().batch.id == wire_id
+            && matches!(op.body().kind, OpKind::AllowPut { pubky, .. } if pubky == carol)
+    }));
     assert!(
         changed
             .applied()

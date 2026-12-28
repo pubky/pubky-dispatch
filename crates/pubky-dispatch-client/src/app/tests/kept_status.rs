@@ -1152,16 +1152,17 @@ async fn test_first_send_new_body_has_no_handoff_even_with_same_kept_id() {
         .unwrap_err()
         .kept_batch()
         .unwrap();
-    let (_, mut pending) = app.kept_batches().await.unwrap().pop().unwrap();
+    let (_, pending) = app.kept_batches().await.unwrap().pop().unwrap();
     let old = crate::client::Batch::from_body(pending.body.clone()).unwrap();
     let signed = app
         .sign_ops(crate::app::provider::ops_of(&old), None)
         .unwrap();
     assert_ne!(signed.body(), pending.body);
-    pending.body = signed.body().to_vec();
-    pending.kept_ms = None;
+    let (renewed, wire_id) = pending.signed_again(&signed).unwrap();
+    assert_eq!(wire_id, signed.id().unwrap());
+    assert_eq!(renewed.kept_ms, None);
     let mut tx = app.tx().unwrap();
-    App::keep_signed_again(&id, &pending, &mut tx).unwrap();
+    crate::app::batch::put_kept(&mut tx, &id, &renewed).unwrap();
     app.commit(tx).await.unwrap();
     w.clock.set_ms(before);
     let n = router.log().len();

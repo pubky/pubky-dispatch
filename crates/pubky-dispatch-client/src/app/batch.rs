@@ -514,6 +514,19 @@ pub(crate) struct BatchFirstSend {
     confirmed_body: Option<[u8; 32]>,
 }
 
+impl PendingBatch {
+    /// A new wire ID and a new first send, retaining the original order, conditions
+    /// of the first send and everything its answer will settle (Dispatch spec 12.5).
+    pub(super) fn signed_again(mut self, signed: &Batch) -> Result<(Self, [u8; 16]), AppError> {
+        let wire_batch_id = signed
+            .id()
+            .ok_or_else(|| AppError::InvalidData("a batch of operations has an ID".into()))?;
+        self.body = signed.body().to_vec();
+        self.kept_ms = None;
+        Ok((self, wire_batch_id))
+    }
+}
+
 impl std::fmt::Debug for PendingBatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "PendingBatch({} body bytes)", self.body.len())
@@ -1477,6 +1490,26 @@ impl App {
         }
     }
 
+    /// Keep the new bytes under the original ID before sending them. A provider
+    /// change instead includes this write and event in its own commit.
+    async fn sign_kept_again(
+        &mut self,
+        id: &[u8; 16],
+        pending: &PendingBatch,
+        batch: &Batch,
+    ) -> Result<(PendingBatch, Batch), AppError> {
+        let signed = self.sign_ops(super::provider::ops_of(batch), None)?;
+        let (renewed, wire_batch_id) = pending.clone().signed_again(&signed)?;
+        let mut tx = self.tx()?;
+        put_kept(&mut tx, id, &renewed)?;
+        self.commit(tx).await?;
+        self.events.push(AppEvent::KeptBatchSignedAgain {
+            batch_id: *id,
+            wire_batch_id,
+        });
+        Ok((renewed, signed))
+    }
+
     /// A kept batch never sent ([`PendingBatch::kept_ms`]), sent now: signed again first for
     /// the generation followed if it was signed for an earlier one, since no old bytes need
     /// an answer, still kept under `id`. A refusal for good, other than one about the caller, which keeps it, drops
@@ -1500,22 +1533,7 @@ impl App {
     ) -> Result<(), AppError> {
         let (pending, batch) =
             if super::batch_generation(batch).is_some_and(|g| g < self.state.meta.generation) {
-                let signed = self.sign_ops(super::provider::ops_of(batch), None)?;
-                let wire_batch_id = signed.id().ok_or_else(|| {
-                    AppError::InvalidData("a batch of operations has an ID".into())
-                })?;
-                let renewed = PendingBatch {
-                    body: signed.body().to_vec(),
-                    ..pending.clone()
-                };
-                let mut tx = self.tx()?;
-                Self::keep_signed_again(id, &renewed, &mut tx)?;
-                self.commit(tx).await?;
-                self.events.push(AppEvent::KeptBatchSignedAgain {
-                    batch_id: *id,
-                    wire_batch_id,
-                });
-                (renewed, signed)
+                self.sign_kept_again(id, pending, batch).await?
             } else {
                 (pending.clone(), batch.clone())
             };
@@ -2157,28 +2175,7 @@ impl App {
                         .kept_batch_refused(id, pending, ErrorCode::StaleGeneration)
                         .await;
                 }
-                let ops = batch
-                    .ops()
-                    .iter()
-                    .map(|op| (op.body().conditions.clone(), op.body().kind.clone()))
-                    .collect();
-                let signed = self.sign_ops(ops, None)?;
-                let wire_batch_id = signed.id().ok_or_else(|| {
-                    AppError::InvalidData("a batch of operations has an ID".into())
-                })?;
-                // New bytes, never sent: stamped at their first send, still kept under `id`.
-                let renewed = PendingBatch {
-                    body: signed.body().to_vec(),
-                    kept_ms: None,
-                    ..pending.clone()
-                };
-                let mut tx = self.tx()?;
-                Self::keep_signed_again(id, &renewed, &mut tx)?;
-                self.commit(tx).await?;
-                self.events.push(AppEvent::KeptBatchSignedAgain {
-                    batch_id: *id,
-                    wire_batch_id,
-                });
+                let (renewed, signed) = self.sign_kept_again(id, pending, batch).await?;
                 // Its first send: a refusal for good, other than one about the caller, which
                 // keeps it, drops it with what it carried, and tells the protocol in that
                 // commit, as a kept batch's refusal does; no caller waits for this one.
@@ -2353,16 +2350,6 @@ impl App {
         }
         self.settle_kept_writes(pending, tx).await?;
         self.end_kept_batch(id, pending, Ended::Applied, tx)
-    }
-
-    /// Keep `pending`, signed again, under `id`, the ID the batch was first kept under:
-    /// the batch ID its bytes carry changes, the one it is known by doesn't (`kept.rs`).
-    pub(crate) fn keep_signed_again(
-        id: &[u8; 16],
-        pending: &PendingBatch,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        put_kept(tx, id, pending)
     }
 }
 
