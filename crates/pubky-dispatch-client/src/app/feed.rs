@@ -944,7 +944,7 @@ impl App {
         // builds on only when it has work on that record (`App::own_record_work_due`):
         // otherwise its feed takes other devices' records in order, and the first
         // operation on the record reads it (`App::read_base_after_load`).
-        if self.restore_base_unsettled() || (self.load_read_due() && self.own_record_work_due()) {
+        if self.read_base_before_feed() {
             // An entry that doesn't verify is read again at this read's end
             // (`App::go_on_from_held_record`).
             if let super::renewal::Listed::NotCurrentHere = self.take_listed_cert().await? {

@@ -50,7 +50,7 @@ use std::collections::BTreeMap;
 use super::events::{AppEvent, RecordBaseCause};
 use super::next_body::NextBody;
 use super::record_members::{PendingPolicy, RecordEdits};
-use super::state::{PendingRecord, Reader, Rotation, Tx, UnreadEntry, key};
+use super::state::{PendingRecord, Reader, RestoreState, Rotation, Tx, UnreadEntry, key};
 use super::{App, AppError, Refusal};
 use crate::client::Batch;
 use crate::error::TransportError;
@@ -181,6 +181,107 @@ impl RecordExpiry {
 }
 
 pub(super) type RecordExpiries = BTreeMap<String, RecordExpiry>;
+
+/// What the last directory answer still requires (Dispatch spec 4.2, 12.4).
+/// An entry the app went on over still needs a retry. It no longer holds a
+/// write, but a later load still needs its own first read before signing.
+#[derive(Clone, Copy)]
+pub(super) struct RecordBase {
+    first: FirstRead,
+    retry: bool,
+    blocked: Option<RecordBaseCause>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FirstRead {
+    Restore,
+    Load,
+    Taken,
+}
+
+/// What a listed renewal may build on, before checking the record it finds.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum RenewalBase {
+    Wait,
+    Held,
+    CheckShown,
+}
+
+impl RecordBase {
+    fn new(
+        restore: Option<&RestoreState>,
+        base_read: bool,
+        cause: Option<RecordBaseCause>,
+        entry: Option<UnreadEntry>,
+    ) -> Self {
+        // A cause means the first restore answer was taken, even if its
+        // receive key still needs checking. A load then has its own rule.
+        let first = if cause.is_none() && restore.is_some_and(|r| !r.key_checked) {
+            FirstRead::Restore
+        } else if !base_read {
+            FirstRead::Load
+        } else {
+            FirstRead::Taken
+        };
+        let passed = entry.is_some_and(|entry| entry.went_on);
+        Self {
+            first,
+            retry: cause.is_some(),
+            blocked: cause.filter(|cause| *cause != RecordBaseCause::EntryUnverified || !passed),
+        }
+    }
+
+    fn needs_read(self, work: impl FnOnce() -> bool) -> bool {
+        self.retry || self.first == FirstRead::Restore || (self.first == FirstRead::Load && work())
+    }
+
+    pub(super) fn renewal(self) -> RenewalBase {
+        match (self.first, self.blocked) {
+            (FirstRead::Taken, None) => RenewalBase::Held,
+            (
+                FirstRead::Taken,
+                Some(RecordBaseCause::CertificateRefused | RecordBaseCause::OtherCertificate),
+            ) => RenewalBase::CheckShown,
+            _ => RenewalBase::Wait,
+        }
+    }
+
+    fn check_cause(self) -> Result<(), AppError> {
+        if let Some(cause) = self.blocked {
+            return Err(Refusal::NotNow(base_unread_text(cause).into()).into());
+        }
+        Ok(())
+    }
+
+    fn known(self) -> Result<(), AppError> {
+        self.check_cause()?;
+        if self.first == FirstRead::Restore {
+            return Err(Refusal::NotNow(
+                "the app's record published since the restore isn't read yet: read (receive), \
+                 then submit the change or publish again"
+                    .into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Every signature built on the held record, including a renewal, needs
+    /// the base after a load. Host operations read it first. Signing during
+    /// a receive waits for it (Dispatch spec 4.2, "The base after a load").
+    pub(super) fn for_signature(self) -> Result<(), AppError> {
+        self.known()?;
+        if self.first == FirstRead::Load {
+            return Err(Refusal::NotNow(
+                "the app's record at the Dispatch isn't read since the load: make the operation \
+                 again, which reads it first"
+                    .into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+}
 
 /// What a refusal says while a read left the base unread ([`App::record_base_known`]).
 fn base_unread_text(cause: RecordBaseCause) -> &'static str {
@@ -889,6 +990,35 @@ impl App {
         self.read_back(&record)
     }
 
+    /// Reassess after each directory answer or commit. A key check can
+    /// complete a restore and expose a load's first read in the same call.
+    pub(super) fn record_base(&self) -> RecordBase {
+        RecordBase::new(
+            self.state.restore.as_ref(),
+            self.base_read,
+            self.state.base_unread,
+            self.state.unread_entry,
+        )
+    }
+
+    /// A directory answer must settle the base, including before registration.
+    pub(super) fn base_unsettled(&self) -> bool {
+        self.record_base().needs_read(|| true)
+    }
+
+    /// A receive without record work can defer a load's first read only.
+    pub(super) fn read_base_before_feed(&self) -> bool {
+        self.record_base().needs_read(|| self.own_record_work_due())
+    }
+
+    pub(super) fn restore_read_due(&self) -> bool {
+        self.record_base().first == FirstRead::Restore
+    }
+
+    pub(super) fn load_read_due(&self) -> bool {
+        self.record_base().first == FirstRead::Load
+    }
+
     /// After a restore, no change of the app's record is taken or signed, and nothing is
     /// published, until the restore's first read took the record the Dispatch holds
     /// ([`App::take_listed_cert`]) and finished its check: the next one builds on the
@@ -904,28 +1034,14 @@ impl App {
     /// [`Refusal::NotNow`] until then, naming the cause and what goes on from it: the
     /// caller submits the change, or publishes, again after it.
     pub(super) fn record_base_known(&self) -> Result<(), AppError> {
-        if let Some(cause) = self.base_unread_now() {
-            return Err(Refusal::NotNow(base_unread_text(cause).into()).into());
-        }
-        if self.restore_read_due() {
-            return Err(Refusal::NotNow(
-                "the app's record published since the restore isn't read yet: read (receive), \
-                 then submit the change or publish again"
-                    .into(),
-            )
-            .into());
-        }
-        Ok(())
+        self.record_base().known()
     }
 
     /// The base left unread as the gates see it: an entry that doesn't verify is passed once
     /// the app went on from the record it holds ([`App::go_on_from_held_record`]). `rbase`
     /// stays until a read settles it, so each read looks at the entry again.
     pub(super) fn base_unread_now(&self) -> Option<RecordBaseCause> {
-        let went_on = self.state.unread_entry.is_some_and(|entry| entry.went_on);
-        self.state
-            .base_unread
-            .filter(|cause| *cause != RecordBaseCause::EntryUnverified || !went_on)
+        self.record_base().blocked
     }
 
     /// Whether the own `identity.json` lists for the app a renewed certificate the app
@@ -966,31 +1082,8 @@ impl App {
     ///
     /// [`Refusal::NotNow`], naming the cause and what goes on from it.
     pub(super) fn record_gate(&self) -> Result<(), AppError> {
-        self.record_base_known()?;
-        self.load_base_known()?;
-        self.record_send_gate()
-    }
-
-    /// After a load, no record of the app is signed before the base after the load is
-    /// resolved ([`App::read_base_after_load`]): every signing passes this, the renewal judge
-    /// included. No host call reaches it while the read is due: each operation on the
-    /// record reads the base itself first, and a read's own signers wait for it
-    /// (`STATE.md`, "The base after a load").
-    ///
-    /// # Errors
-    ///
-    /// [`Refusal::NotNow`] while it is due, naming the way on: make the operation again,
-    /// which reads the record first.
-    pub(super) fn load_base_known(&self) -> Result<(), AppError> {
-        if self.load_read_due() {
-            return Err(Refusal::NotNow(
-                "the app's record at the Dispatch isn't read since the load: make the operation \
-                 again, which reads it first"
-                    .into(),
-            )
-            .into());
-        }
-        Ok(())
+        self.record_base().for_signature()?;
+        self.check_listing()
     }
 
     /// Before the first operation on the app's record after a load, resolve the base the next
@@ -1030,7 +1123,7 @@ impl App {
     /// (Dispatch spec 4.2, "The base after a load"): a kept record to send, or a renewal to
     /// take, kept or listed and not taken yet. Without it a read makes no directory read:
     /// none of its steps signs the record or takes a renewal while the base is due.
-    pub(super) fn own_record_work_due(&self) -> bool {
+    fn own_record_work_due(&self) -> bool {
         self.state.pending_record.is_some()
             || self.kept_renewal().is_some()
             || self.state.other_listed_cert().is_some()
@@ -1048,8 +1141,8 @@ impl App {
         // An entry that doesn't verify shows no base: the read stays due until one does or
         // the app went on without it, so a record kept from before the load is still
         // compared with the one shown then ([`App::take_published_over_kept`]).
-        let unread = self.base_unread_now() == Some(RecordBaseCause::EntryUnverified);
-        if !self.load_read_due() || unread {
+        let base = self.record_base();
+        if base.first != FirstRead::Load || base.blocked == Some(RecordBaseCause::EntryUnverified) {
             return Ok(());
         }
         self.base_read = true;
@@ -1068,9 +1161,11 @@ impl App {
     /// [`Refusal::NotNow`], naming the cause and what goes on from it: a renewal the
     /// protocols run with, taken at a read, for a refused one.
     pub(super) fn record_send_gate(&self) -> Result<(), AppError> {
-        if let Some(cause) = self.base_unread_now() {
-            return Err(Refusal::NotNow(base_unread_text(cause).into()).into());
-        }
+        self.record_base().check_cause()?;
+        self.check_listing()
+    }
+
+    fn check_listing(&self) -> Result<(), AppError> {
         if self.listing_refused() {
             return Err(Refusal::NotNow(
                 "the app's identity.json lists a renewed certificate the app refused, so a \
@@ -1541,4 +1636,74 @@ pub(crate) fn check_publisher(
 /// A record the core or the Dispatch would refuse is the caller's to fix.
 fn refused(error: impl std::fmt::Display) -> AppError {
     Refusal::Usage(format!("the app record: {error}")).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_record_base_passed_entry_allows_signing_but_still_needs_a_retry() {
+        let cause = Some(RecordBaseCause::EntryUnverified);
+        let entry = |went_on| Some(UnreadEntry { kid: None, went_on });
+        let unread = RecordBase::new(None, true, cause, entry(false));
+        assert!(unread.check_cause().is_err());
+        assert_eq!(unread.renewal(), RenewalBase::Wait);
+
+        let passed = RecordBase::new(None, true, cause, entry(true));
+        assert!(passed.needs_read(|| false));
+        assert!(passed.for_signature().is_ok());
+        assert_eq!(passed.renewal(), RenewalBase::Held);
+
+        let reloaded = RecordBase::new(None, false, cause, entry(true));
+        assert!(reloaded.needs_read(|| false));
+        assert!(reloaded.known().is_ok());
+        assert!(reloaded.for_signature().is_err());
+        assert_eq!(reloaded.renewal(), RenewalBase::Wait);
+
+        let settled = RecordBase::new(None, true, None, entry(true));
+        assert!(!settled.needs_read(|| true));
+    }
+
+    #[test]
+    fn test_record_base_restore_precedes_a_load_and_only_the_load_can_wait_for_work() {
+        let mut restore = RestoreState::default();
+        let first = RecordBase::new(Some(&restore), false, None, None);
+        assert_eq!(first.first, FirstRead::Restore);
+        assert!(first.needs_read(|| false));
+        assert!(first.check_cause().is_ok());
+        assert!(first.known().is_err());
+        assert_eq!(first.renewal(), RenewalBase::Wait);
+
+        restore.key_checked = true;
+        let loaded = RecordBase::new(Some(&restore), false, None, None);
+        assert_eq!(loaded.first, FirstRead::Load);
+        assert!(!loaded.needs_read(|| false));
+        assert!(loaded.needs_read(|| true));
+        assert!(loaded.known().is_ok());
+        assert!(loaded.for_signature().is_err());
+        assert_eq!(loaded.renewal(), RenewalBase::Wait);
+    }
+
+    #[test]
+    fn test_record_base_only_a_renewal_may_build_over_another_certificate() {
+        let restore = RestoreState::default();
+        let passed = Some(UnreadEntry {
+            kid: None,
+            went_on: true,
+        });
+        for cause in [
+            RecordBaseCause::CertificateRefused,
+            RecordBaseCause::OtherCertificate,
+        ] {
+            let base = |read| RecordBase::new(Some(&restore), read, Some(cause), passed);
+            assert_eq!(base(false).first, FirstRead::Load);
+            assert_eq!(base(false).renewal(), RenewalBase::Wait);
+            let checked = base(true);
+            assert!(checked.needs_read(|| false));
+            assert_eq!(checked.blocked, Some(cause));
+            assert!(checked.for_signature().is_err());
+            assert_eq!(checked.renewal(), RenewalBase::CheckShown);
+        }
+    }
 }
