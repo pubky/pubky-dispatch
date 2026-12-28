@@ -898,8 +898,7 @@ impl App {
                 });
             }
             // That was this read's look for a listed renewal: none again just after.
-            let listed = self.state.own_doc.listed_cert(&self.state.meta.app_id);
-            if listed.is_some_and(|listed| listed != self.state.cert.hash()) {
+            if self.state.other_listed_cert().is_some() {
                 self.renewal_looked_ms = Some(self.now());
             }
         }

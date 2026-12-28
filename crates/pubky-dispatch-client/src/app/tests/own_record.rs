@@ -2895,7 +2895,13 @@ async fn test_own_record_listed_renewal_not_in_the_directory_is_looked_for_again
     let later = AppRecordBody::new(&renewed, accepts, w.clock.now_ms());
     let later = AppRecord::sign(&app_keys("wallet"), later).unwrap();
     delivers(&w, &later);
-    w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    // The directory now has a usable renewal. A look before the deadline
+    // must neither take it nor postpone the next one.
+    w.clock.set_ms(looked + crate::app::DOC_CACHE_MS - 1);
+    assert!(app.take_renewal_listed_elsewhere().await.unwrap().is_none());
+    assert_eq!(app.cert().hash(), old.hash());
+    assert_eq!(app.renewal_looked_ms, Some(looked));
+    w.clock.advance_ms(1);
     let _ = app.receive(None).await;
     assert_eq!(app.cert().hash(), renewed.hash());
     assert_eq!(app.renewal_looked_ms, None);
