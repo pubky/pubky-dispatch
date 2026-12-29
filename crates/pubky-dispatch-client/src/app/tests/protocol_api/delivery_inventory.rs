@@ -1273,8 +1273,8 @@ async fn test_queued_messages_lists_the_outbox_and_a_kept_batch_with_their_holds
 }
 
 /// Neither a hold nor the protocol's refusal hides a message from the short list, and one in the
-/// outbox and in a kept batch is listed once, in its outbox place. However many are queued, none
-/// is read on its own.
+/// outbox and in a kept batch is listed once, in its outbox place. However many more wait in the
+/// outbox alone, none of them is read on its own.
 #[tokio::test]
 async fn test_owed_messages_lists_all_without_a_read_for_each() {
     let mut read = Vec::new();
