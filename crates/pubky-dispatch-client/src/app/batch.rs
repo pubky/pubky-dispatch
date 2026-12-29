@@ -178,7 +178,7 @@ pub struct OpBatch {
     local: Vec<LocalWrite>,
     queued: Vec<SignedMessage>,
     protocol: Option<String>,
-    kept_id_key: Option<KeptIdKey>,
+    kept_id_keys: Vec<KeptIdKey>,
     /// See [`OpBatch::may_wait`].
     may_wait: bool,
     /// See [`OpBatch::gives_way_to`].
@@ -349,10 +349,14 @@ impl OpBatch {
     /// vacant and the batch must belong to a registered protocol. An automatic reseal
     /// after a definitive stale-epoch refusal replaces only that original ID.
     ///
-    /// The protocol owns the marker. It can remove it with an applied-only
-    /// [`Self::local`] write and inspect it after an interrupted submission.
+    /// Call it once for each key when a batch does several things that the protocol tracks
+    /// apart: the ID is saved at all of them or at none. With one key in use, the batch is
+    /// refused and nothing is saved. A key named twice is a usage error.
+    ///
+    /// The protocol owns the markers. It can remove them with applied-only
+    /// [`Self::local`] writes and inspect them after an interrupted submission.
     pub fn keep_id_at(mut self, key: Vec<u8>) -> Self {
-        self.kept_id_key = Some(KeptIdKey(key));
+        self.kept_id_keys.push(KeptIdKey(key));
         self
     }
 
@@ -839,24 +843,11 @@ impl App {
             .map(std::sync::Arc::new);
         // Local writes over the bound are refused at hand-over, before anything is signed
         // or kept (`Protocol`, "Limits a receive step plans for").
-        let marker = match &batch.kept_id_key {
-            Some(key) => {
-                let owner = batch.protocol.as_deref().ok_or_else(|| {
-                    Refusal::Usage("a kept batch ID key needs a registered protocol".into())
-                })?;
-                let previous = self.protocol_get(owner, &key.0).await?;
-                if previous.as_deref() != replace.as_ref().map(<[_; 16]>::as_slice) {
-                    return Err(Refusal::NotNow(
-                        "the protocol's kept batch ID key is in use".into(),
-                    )
-                    .into());
-                }
-                Some(super::protocols::qualified_key(owner, &key.0))
-            }
-            None => None,
-        };
-        let marker_bytes = marker.as_ref().map_or(0, |k| {
-            k.len().saturating_add(16 + LOCAL_WRITE_OVERHEAD_BYTES)
+        let markers = self.kept_id_markers(&batch, replace).await?;
+        let marker_bytes = markers.iter().fold(0usize, |bytes, key| {
+            bytes
+                .saturating_add(key.len())
+                .saturating_add(16 + LOCAL_WRITE_OVERHEAD_BYTES)
         });
         if local_writes_bytes(&batch.local).saturating_add(marker_bytes) > MAX_STEP_LOCAL_BYTES {
             return Err(Refusal::Usage(format!(
@@ -948,7 +939,7 @@ impl App {
         let mut tx = self.tx()?;
         self.stage_kept_batch(&id, &mut pending, &signed, &mut tx)
             .await?;
-        if let Some(key) = marker {
+        for key in markers {
             tx.local(&[LocalWrite::Put {
                 key,
                 value: id.to_vec(),
@@ -987,6 +978,34 @@ impl App {
             Ok(submitted) => Ok(submitted),
             Err(error) => Err(self.kept_or_dropped(id, error).await),
         }
+    }
+
+    /// The qualified keys of [`OpBatch::keep_id_at`] at which `batch`'s ID is saved. Each is
+    /// vacant, or holds the ID `replace` of the refused try that a reseal follows: with one
+    /// that isn't, the batch isn't signed or kept, so its ID is at all of them or at none.
+    async fn kept_id_markers(
+        &self,
+        batch: &OpBatch,
+        replace: Option<[u8; 16]>,
+    ) -> Result<BTreeSet<Vec<u8>>, AppError> {
+        let mut markers = BTreeSet::new();
+        for key in &batch.kept_id_keys {
+            let owner = batch.protocol.as_deref().ok_or_else(|| {
+                Refusal::Usage("a kept batch ID key needs a registered protocol".into())
+            })?;
+            let previous = self.protocol_get(owner, &key.0).await?;
+            if previous.as_deref() != replace.as_ref().map(<[_; 16]>::as_slice) {
+                return Err(
+                    Refusal::NotNow("the protocol's kept batch ID key is in use".into()).into(),
+                );
+            }
+            if !markers.insert(super::protocols::qualified_key(owner, &key.0)) {
+                return Err(
+                    Refusal::Usage("a batch names each kept batch ID key once".into()).into(),
+                );
+            }
+        }
+        Ok(markers)
     }
 
     /// `error` of a call whose own batch `id` was kept, as the store shows it now: wrapped
@@ -1044,29 +1063,35 @@ impl App {
     /// document isn't on the Homeserver yet (the data epoch didn't change), a record write
     /// was sealed under a key the app doesn't hold, or reading the newer document or key
     /// bundle failed. The caller then builds the batch again, as for any refusal for good.
-    async fn submit_resealed(
+    pub(super) async fn submit_resealed(
         &mut self,
         batch: OpBatch,
         stale: AppError,
     ) -> Result<Submitted, AppError> {
-        let replace = if let (Some(name), Some(key)) = (&batch.protocol, &batch.kept_id_key) {
-            let Some(id) = self
-                .protocol_get(name, &key.0)
-                .await?
-                .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-            else {
-                return Err(stale);
-            };
-            if !matches!(self.kept_batch(id).await?, Some(super::KeptBatchStatus::Dropped {
+        // Every marker names the refused try, or none is replaced and nothing is sent.
+        let mut replace = None;
+        if let Some(name) = &batch.protocol {
+            for key in &batch.kept_id_keys {
+                let Some(id) = self
+                    .protocol_get(name, &key.0)
+                    .await?
+                    .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+                else {
+                    return Err(stale);
+                };
+                if replace.is_some_and(|other| other != id) {
+                    return Err(stale);
+                }
+                replace = Some(id);
+            }
+        }
+        if let Some(id) = replace
+            && !matches!(self.kept_batch(id).await?, Some(super::KeptBatchStatus::Dropped {
                 reason: KeptBatchDrop::Refused { code }, ..
             }) if code == ErrorCode::StaleEpoch.as_str())
-            {
-                return Err(stale);
-            }
-            Some(id)
-        } else {
-            None
-        };
+        {
+            return Err(stale);
+        }
         // The refused try has begun the write, so these reads belong to it.
         let to_its_end = self.client.to_its_end();
         let refreshed = match self.refresh_identity().await {
