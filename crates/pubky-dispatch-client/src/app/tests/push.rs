@@ -4,18 +4,20 @@ use std::sync::{Arc, Mutex};
 
 use pubky_dispatch_core::http::{ErrorCode, sign_webhook, verify_webhook, webhook_body};
 
+use super::gives_way::Holding;
 use super::moves::{
     NEXT, Router, freeze_for, has, join_on, join_with_world_store, next_key, publish_at,
 };
 use super::*;
 use crate::app::{
     ApnsEnv, AppError, AppEvent, HttpPushRelay, MAX_DEVICE_TOKEN_BYTES, MAX_HANDLE_BYTES,
-    MAX_RELAY_RESPONSE_BYTES, Peeked, PushPlatform, PushRelay, PushRelayError, Refusal,
+    MAX_RELAY_RESPONSE_BYTES, Peeked, PushAsk, PushCall, PushPlatform, PushRegistration, PushRelay,
+    PushRelayError, PushTurn, Refusal,
 };
 use crate::error::TransportError;
 use crate::store::StateStore;
-use crate::testing::Fault;
-use crate::transport::BoxFuture;
+use crate::testing::{DISPATCH_ORIGIN as ORIGIN, Fault};
+use crate::transport::{BoxFuture, Transport};
 
 pub(super) const RELAY: &str = "https://push.example/v1/hook";
 const OTHER_RELAY: &str = "https://push.other.example/hook";
@@ -93,6 +95,36 @@ fn push_key_at(dispatch: &ScriptedDispatch, app: &[u8; 16]) -> ed25519_dalek::Si
     dispatch.lock().push.get(app).unwrap().key.clone()
 }
 
+/// Make the turns of `call` until it waits for the relay.
+async fn until_relay(app: &mut App, mut call: PushCall) -> PushAsk {
+    loop {
+        match app.push_turn(call).await.unwrap() {
+            PushTurn::Next(next) => call = next,
+            PushTurn::Relay(ask) => return ask,
+            PushTurn::Done(_) => panic!("the call didn't ask the relay"),
+        }
+    }
+}
+
+/// Make the turns left of `call`, which doesn't ask the relay again.
+async fn last_turns(
+    app: &mut App,
+    mut call: PushCall,
+) -> Result<Option<PushRegistration>, AppError> {
+    loop {
+        match app.push_turn(call).await? {
+            PushTurn::Next(next) => call = next,
+            PushTurn::Relay(_) => panic!("the call asked the relay again"),
+            PushTurn::Done(registration) => return Ok(registration),
+        }
+    }
+}
+
+/// A registration was refused, as its setting was removed or changed while it waited.
+fn was_overtaken(result: &Result<Option<PushRegistration>, AppError>) -> bool {
+    matches!(result, Err(AppError::Refused(Refusal::NotNow(why))) if why.contains("meanwhile"))
+}
+
 #[tokio::test]
 async fn test_dropped_push_reloads_before_the_next_call() {
     use crate::store::{Fault as StoreFault, FaultStore};
@@ -100,9 +132,14 @@ async fn test_dropped_push_reloads_before_the_next_call() {
 
     let w = World::new();
     let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
-    let mut app = join_on(&w, &Router::of(&w), store.clone(), w.protocol.clone(), &[]).await;
+    let router = Router::of(&w);
+    let service = Holding::before(w.dispatch.transport());
+    router.add_transport(ORIGIN, Arc::clone(&service) as Arc<dyn Transport>);
+    let mut app = join_on(&w, &router, store.clone(), w.protocol.clone(), &[]).await;
     app.receive(None).await.unwrap();
     app.flush_cursor().await.unwrap();
+
+    // Nothing of the app was under way while the relay was asked.
     let relay = FakeRelay {
         wait: true,
         ..FakeRelay::default()
@@ -113,6 +150,18 @@ async fn test_dropped_push_reloads_before_the_next_call() {
             .is_none()
     );
     let key = relay.last().2;
+    let reads = store.gets();
+    app.flush_cursor().await.unwrap();
+    assert_eq!(store.gets(), reads);
+
+    // A request to the service was.
+    service.hold("/push");
+    assert!(
+        app.register_push(&relay, RELAY, "device-1")
+            .now_or_never()
+            .is_none()
+    );
+    assert_eq!(relay.taken.lock().unwrap().len(), 1);
     assert_eq!(app.feed_wait(1).wait().await, crate::app::Woken::ReadNow);
     let reads = store.gets();
     app.flush_cursor().await.unwrap();
@@ -126,6 +175,174 @@ async fn test_dropped_push_reloads_before_the_next_call() {
         .unwrap()
         .unwrap();
     assert_eq!(resumed.push_key, key);
+}
+
+#[tokio::test]
+async fn test_push_turns_make_at_most_one_request_each() {
+    let (_w, router, mut app) = join_with_world_store().await;
+    let relay = FakeRelay::default();
+    for (mut call, handles) in [
+        (PushCall::register(RELAY, "device-1"), Some(1)),
+        (PushCall::rotate(), Some(1)),
+        (PushCall::register(OTHER_RELAY, "device-1"), Some(1)),
+        (PushCall::reregister(), Some(1)),
+        (PushCall::unregister(), None),
+    ] {
+        let set = loop {
+            let before = router.log().len();
+            let turn = app.push_turn(call).await.unwrap();
+            assert!(router.log().len() <= before + 1);
+            call = match turn {
+                PushTurn::Next(next) => next,
+                PushTurn::Relay(ask) => ask.ask(&relay).await.unwrap(),
+                PushTurn::Done(registration) => break registration,
+            };
+        };
+        assert_eq!(set.map(|registration| registration.handles), handles);
+    }
+}
+
+#[tokio::test]
+async fn test_push_dropped_between_two_turns_resumes() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Call {
+        Register,
+        Rotate,
+        Unregister,
+    }
+    for made in [Call::Register, Call::Rotate, Call::Unregister] {
+        for turns in 0.. {
+            let (w, router, mut app) = join_with_world_store().await;
+            let me = app.app_id();
+            let relay = FakeRelay::default();
+            if made != Call::Register {
+                app.register_push(&relay, RELAY, "device-1").await.unwrap();
+            }
+            let mut call = Some(match made {
+                Call::Register => PushCall::register(RELAY, "device-1"),
+                Call::Rotate => PushCall::rotate(),
+                Call::Unregister => PushCall::unregister(),
+            });
+            for _ in 0..turns {
+                call = match app.push_turn(call.take().unwrap()).await.unwrap() {
+                    PushTurn::Next(next) => Some(next),
+                    PushTurn::Relay(ask) => Some(ask.ask(&relay).await.unwrap()),
+                    PushTurn::Done(_) => None,
+                };
+                if call.is_none() {
+                    break;
+                }
+            }
+            if call.is_none() {
+                assert!(turns > 1);
+                break;
+            }
+            drop(app);
+
+            let mut app = App::load(
+                router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>),
+                w.protocol.clone(),
+                World::config(),
+                me,
+            )
+            .await
+            .unwrap();
+            if made == Call::Unregister {
+                app.unregister_push().await.unwrap();
+                assert!(app.push_record().await.unwrap().is_none());
+                assert!(w.dispatch.push_of(&me).unwrap().2.is_empty());
+                continue;
+            }
+            let registration = match app.reregister_push(&relay).await.unwrap() {
+                Some(registration) => registration,
+                None => app.register_push(&relay, RELAY, "device-1").await.unwrap(),
+            };
+            let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
+            assert_eq!(registration.push_key, key, "after {turns} turns");
+            assert_eq!(handles, vec![relay.last().3], "after {turns} turns");
+            // A repeated start minted nothing more.
+            let minted = if made == Call::Rotate { 2 } else { 1 };
+            assert!(w.dispatch.lock().minted <= minted, "after {turns} turns");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_push_removed_while_the_relay_answers_stays_removed() {
+    for (registered, call) in [
+        (false, PushCall::register(RELAY, "device-1")),
+        (true, PushCall::register(RELAY, "device-2")),
+        (true, PushCall::register(OTHER_RELAY, "device-1")),
+        (true, PushCall::rotate()),
+    ] {
+        let (w, _router, mut app) = join_with_world_store().await;
+        let me = app.app_id();
+        let relay = FakeRelay::default();
+        if registered {
+            app.register_push(&relay, RELAY, "device-1").await.unwrap();
+        }
+        let ask = until_relay(&mut app, call).await;
+        app.take_events();
+        app.unregister_push().await.unwrap();
+        assert!(has(&app.take_events(), |e| matches!(
+            e,
+            AppEvent::PushRemoved
+        )));
+
+        let late = ask.ask(&relay).await.unwrap();
+        let result = last_turns(&mut app, late).await;
+        assert!(was_overtaken(&result), "{result:?}");
+        assert!(app.push_record().await.unwrap().is_none());
+        assert!(app.reregister_push(&relay).await.unwrap().is_none());
+        assert!(w.dispatch.push_of(&me).unwrap().2.is_empty());
+        assert!(!has(&app.take_events(), |e| matches!(
+            e,
+            AppEvent::PushRegistered { .. }
+        )));
+    }
+}
+
+#[tokio::test]
+async fn test_push_later_registration_stands() {
+    // The first registration's relay answers before the second one's, or after that is set.
+    for first_answers_last in [false, true] {
+        let (w, _router, mut app) = join_with_world_store().await;
+        let relay = FakeRelay::default();
+        let first = until_relay(&mut app, PushCall::register(RELAY, "device-1")).await;
+        let second = until_relay(&mut app, PushCall::register(RELAY, "device-2")).await;
+        let mut first = Some(first.ask(&relay).await.unwrap());
+        if !first_answers_last {
+            let result = last_turns(&mut app, first.take().unwrap()).await;
+            assert!(was_overtaken(&result), "{result:?}");
+        }
+        let second = second.ask(&relay).await.unwrap();
+        let handle = relay.last().3;
+        let set = last_turns(&mut app, second).await.unwrap();
+        if let Some(first) = first {
+            let result = last_turns(&mut app, first).await;
+            assert!(was_overtaken(&result), "{result:?}");
+        }
+        assert!(set.is_some());
+        assert_eq!(app.push_registration().await.unwrap(), set);
+        let kept = app.push_record().await.unwrap().unwrap();
+        assert_eq!(kept.device_token, "device-2");
+        assert_eq!(w.dispatch.push_of(&app.app_id()).unwrap().2, vec![handle]);
+    }
+}
+
+#[tokio::test]
+async fn test_push_registered_twice_at_once_answers_both() {
+    let (w, _router, mut app) = join_with_world_store().await;
+    let relay = FakeRelay::default();
+    let first = until_relay(&mut app, PushCall::register(RELAY, "device-1")).await;
+    let second = until_relay(&mut app, PushCall::register(RELAY, "device-1")).await;
+    let first = first.ask(&relay).await.unwrap();
+    let handle = relay.last().3;
+    let set = last_turns(&mut app, first).await.unwrap();
+    assert!(set.is_some());
+    let second = second.ask(&relay).await.unwrap();
+    assert_eq!(last_turns(&mut app, second).await.unwrap(), set);
+    assert_eq!(w.dispatch.push_of(&app.app_id()).unwrap().2, vec![handle]);
 }
 
 #[tokio::test]
@@ -331,6 +548,71 @@ async fn test_push_old_copy_pauses_if_restore_finishes_during_the_relay_call() {
         Err(AppError::Refused(Refusal::Paused))
     ));
     assert_eq!(w.dispatch.push_of(&new.app_id()).unwrap(), active);
+}
+
+#[tokio::test]
+async fn test_push_old_copy_pauses_if_a_restore_finishes_after_its_look() {
+    /// The write that the old copy looked for.
+    #[derive(Clone, Copy, Debug)]
+    enum Write {
+        Start,
+        Replacement,
+        Handles,
+        Removal,
+    }
+    for write in [
+        Write::Start,
+        Write::Replacement,
+        Write::Handles,
+        Write::Removal,
+    ] {
+        let w = World::new();
+        let relay = FakeRelay::default();
+        let mut old = w.join("wallet").await;
+        old.receive(None).await.unwrap();
+        old.register_push(&relay, RELAY, "old").await.unwrap();
+        let backup = old.backup().await.unwrap();
+        let call = match write {
+            Write::Start => {
+                old = w.load(old.app_id()).await;
+                PushCall::register(RELAY, "refresh")
+            }
+            Write::Replacement => PushCall::rotate(),
+            Write::Handles => {
+                let ask = until_relay(&mut old, PushCall::register(RELAY, "refresh")).await;
+                ask.ask(&relay).await.unwrap()
+            }
+            Write::Removal => PushCall::unregister(),
+        };
+        let kept = old.push_record().await.unwrap();
+        let PushTurn::Next(call) = old.push_turn(call).await.unwrap() else {
+            panic!("{write:?}: the look didn't take the turn");
+        };
+        old.take_events();
+
+        let mut new = super::pause::restore_elsewhere(&w, &backup).await;
+        new.receive(None).await.unwrap();
+        new.register_push(&relay, RELAY, "new").await.unwrap();
+        let active = w.dispatch.push_of(&new.app_id()).unwrap();
+        assert_eq!(active.2, vec![relay.last().3]);
+
+        let result = last_turns(&mut old, call).await;
+        assert!(
+            matches!(result, Err(AppError::Refused(Refusal::Paused))),
+            "{write:?}: {result:?}"
+        );
+        assert!(old.pause().is_some());
+        assert_eq!(w.dispatch.push_of(&new.app_id()).unwrap(), active);
+        assert!(!has(&old.take_events(), |e| matches!(
+            e,
+            AppEvent::PushRegistered { .. } | AppEvent::PushRemoved
+        )));
+        if matches!(write, Write::Removal) {
+            assert!(old.push_record().await.unwrap() == kept);
+        } else {
+            assert!(old.push_registration().await.unwrap().is_none());
+        }
+    }
 }
 
 #[tokio::test]
@@ -574,6 +856,7 @@ async fn test_push_registers_again_after_a_move() {
     let me = app.app_id();
     let relay = FakeRelay::default();
     let before = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    let ask = until_relay(&mut app, PushCall::register(RELAY, "device-1")).await;
     let n_key = next_key();
     w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
@@ -589,6 +872,11 @@ async fn test_push_registers_again_after_a_move() {
     let report = app.receive(None).await.unwrap();
     assert!(has(&report.events, |e| matches!(e, AppEvent::PushRemoved)));
     assert!(app.push_registration().await.unwrap().is_none());
+    // A relay's answer to the registration at the earlier service comes too late.
+    let late = ask.ask(&relay).await.unwrap();
+    let result = last_turns(&mut app, late).await;
+    assert!(was_overtaken(&result), "{result:?}");
+    assert!(app.push_handles().await.unwrap().is_none());
     assert!(next.push_of(&me).is_none());
     // The next service mints a new push key; the device registers again under it.
     let after = app.reregister_push(&relay).await.unwrap().unwrap();
@@ -810,14 +1098,20 @@ async fn test_peek_on_a_chain_that_doesnt_verify_is_generic_and_raises_nothing()
     assert_eq!(snapshot(&w.store, &me), before);
 }
 
-#[test]
-fn test_push_registration_debug_shows_no_key() {
-    let registration = crate::app::PushRegistration {
+#[tokio::test]
+async fn test_push_registration_and_its_turns_debug_shows_no_key_or_token() {
+    let registration = PushRegistration {
         relay_url: RELAY.into(),
         push_key: [7; 32],
         handles: 1,
     };
     assert_eq!(format!("{registration:?}"), "PushRegistration(1 handles)");
+
+    let (_w, _router, mut app) = join_with_world_store().await;
+    let call = PushCall::register(RELAY, "device-1");
+    assert_eq!(format!("{:?}", PushTurn::Next(call)), "Next(PushCall)");
+    let ask = until_relay(&mut app, PushCall::register(RELAY, "device-1")).await;
+    assert_eq!(format!("{:?}", PushTurn::Relay(ask)), "Relay(PushAsk)");
 }
 
 /// `PUT /push` sent as the app, straight to the scripted Dispatch: the answer, or the error

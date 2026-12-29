@@ -24,6 +24,10 @@
 //! the app takes, since the registration is the app's. After a provider change the next
 //! service holds no registration, so the app starts afresh there; when the app stops being
 //! current the service drops it, and the app drops its setting.
+//!
+//! Every call goes in turns of at most one request to the service, with the app free in between
+//! and while the relay is asked ([`App::push_turn`]). What the app keeps when a turn starts
+//! decides whether the call goes on.
 
 use std::sync::Arc;
 
@@ -36,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use super::App;
 use super::error::{AppError, Refusal};
 use super::events::AppEvent;
-use crate::client::answers::PushSetting;
+use crate::client::answers::{PushAnswer, PushSetting};
 use crate::error::{ClientError, TransportError};
 use crate::transport::{BoxFuture, Header, Request, Response, TimeoutClass, Transport};
 
@@ -561,8 +565,185 @@ impl std::fmt::Debug for PushRecord {
 /// device changed the key while the relay was answering (Dispatch spec 9).
 const MAX_STARTS: usize = 4;
 
+/// A push call made in turns ([`App::push_turn`]), so that the app is free for its other calls
+/// between two requests and while the push relay is asked. The host holds it between two turns.
+///
+/// Each turn saves what it did, so a call can be dropped between two turns:
+/// [`App::reregister_push`] then goes on with a registration, and [`App::unregister_push`]
+/// starts the removal again. The call holds the device token, which its `Debug` doesn't show.
+pub struct PushCall {
+    step: Step,
+    /// How many starts it made ([`MAX_STARTS`]).
+    starts: usize,
+    /// The turn before looked at the app's own entry, for what this one writes.
+    looked: bool,
+}
+
+/// What a [`PushCall`] does next. A step after the first holds the push setting as the call left
+/// it, and goes on only while the app still keeps exactly that.
+enum Step {
+    Begin(Wanted),
+    Registering(PushRecord, Registering),
+    Unregister,
+    Removing(PushRecord, Removing),
+}
+
+/// The registration a [`PushCall`] was made for.
+enum Wanted {
+    Register {
+        relay_url: String,
+        device_token: String,
+    },
+    /// The setting the app keeps, if it isn't set.
+    Kept,
+    /// The setting the app keeps, under a new push key.
+    Rotated,
+}
+
+/// Where a registration stands (Dispatch spec 9).
+enum Registering {
+    /// The service holds the registration under this push key.
+    Started([u8; 32]),
+    /// The service holds a registration for another relay, under this push key, or none.
+    Replaced(Option<[u8; 32]>),
+    /// The relay bound this handle to the push key.
+    Bound([u8; 32], String),
+}
+
+/// Where a removal stands (Dispatch wire 8.1).
+enum Removing {
+    /// Leave only the other devices' handles under this push key.
+    Clear([u8; 32]),
+    /// Replace the registration under this push key, which is for another relay, by an empty one.
+    Empty([u8; 32]),
+    /// The registration was replaced or is gone: only the setting is left to delete.
+    Gone,
+}
+
+impl PushCall {
+    fn at(step: Step) -> Self {
+        Self {
+            step,
+            starts: 0,
+            looked: false,
+        }
+    }
+
+    fn registering(record: PushRecord, at: Registering, starts: usize) -> Self {
+        Self {
+            starts,
+            ..Self::at(Step::Registering(record, at))
+        }
+    }
+
+    /// What [`App::register_push`] does.
+    #[must_use]
+    pub fn register(relay_url: &str, device_token: &str) -> Self {
+        Self::at(Step::Begin(Wanted::Register {
+            relay_url: relay_url.to_owned(),
+            device_token: device_token.to_owned(),
+        }))
+    }
+
+    /// What [`App::reregister_push`] does.
+    #[must_use]
+    pub fn reregister() -> Self {
+        Self::at(Step::Begin(Wanted::Kept))
+    }
+
+    /// What [`App::rotate_push_key`] does.
+    #[must_use]
+    pub fn rotate() -> Self {
+        Self::at(Step::Begin(Wanted::Rotated))
+    }
+
+    /// What [`App::unregister_push`] does. It never asks the relay.
+    #[must_use]
+    pub fn unregister() -> Self {
+        Self::at(Step::Unregister)
+    }
+}
+
+impl std::fmt::Debug for PushCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PushCall")
+    }
+}
+
+/// How a turn of a [`PushCall`] ended ([`App::push_turn`]).
+#[derive(Debug)]
+pub enum PushTurn {
+    /// The call goes on in another turn.
+    Next(PushCall),
+    /// The relay is asked next, with the app free: [`PushAsk::ask`] gives the call back.
+    Relay(PushAsk),
+    /// The call is done, with the app's registration: `None` after a removal, and for
+    /// [`PushCall::reregister`] in an app that keeps no push setting.
+    Done(Option<PushRegistration>),
+}
+
+/// The device's registration with the push relay (Dispatch spec 9 step 2), which a [`PushCall`]
+/// waits for: owned, so the app is free meanwhile. Dropping it changes nothing at the service,
+/// which gets the handle in a later turn. Its `Debug` shows neither the device token nor the
+/// push key.
+pub struct PushAsk {
+    record: PushRecord,
+    push_key: [u8; 32],
+    starts: usize,
+}
+
+impl PushAsk {
+    /// Register the device with `relay`, and give the call back for its next turn.
+    ///
+    /// # Errors
+    ///
+    /// The relay's failure ([`AppError::PushRelay`]), and [`Refusal::Usage`] for a handle the
+    /// app doesn't keep. The call is over then, and [`App::reregister_push`] resumes it.
+    pub async fn ask(self, relay: &dyn PushRelay) -> Result<PushCall, AppError> {
+        let relay_url = self.record.relay_url.clone();
+        let device_token = self.record.device_token.clone();
+        let handle = relay
+            .register(relay_url, device_token, self.push_key)
+            .await?;
+        if handle.is_empty() || handle.len() > MAX_HANDLE_BYTES {
+            return Err(usage(
+                "Dispatch spec 9 step 2: the relay's handle isn't one the app keeps",
+            ));
+        }
+        let bound = Registering::Bound(self.push_key, handle);
+        Ok(PushCall::registering(self.record, bound, self.starts))
+    }
+}
+
+impl std::fmt::Debug for PushAsk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PushAsk")
+    }
+}
+
+/// What the service answered to `PUT /push` (Dispatch wire 8.1).
+enum PushReply {
+    Kept(PushAnswer),
+    /// `409 conflict`, with the push key of the registration it holds, if any.
+    Conflict(Option<[u8; 32]>),
+}
+
 fn usage(why: &str) -> AppError {
     AppError::Refused(Refusal::Usage(why.into()))
+}
+
+fn not_now(why: &str) -> AppError {
+    AppError::Refused(Refusal::NotNow(why.into()))
+}
+
+fn invalid(why: &str) -> AppError {
+    AppError::InvalidData(why.into())
+}
+
+/// The refusal of a registration whose setting another push call or a change of the provider
+/// took away between two turns.
+fn setting_changed() -> AppError {
+    not_now("the push setting was removed or changed meanwhile")
 }
 
 /// The push key a `409 conflict` names: `Some(None)` for `null`, `None` when it names none.
@@ -582,6 +763,9 @@ impl App {
     /// restored single-device copy takes over a registration it doesn't hold. Another
     /// relay replaces the registration.
     ///
+    /// It holds the app until the relay answered. For other calls to go on meanwhile, make it
+    /// in turns ([`App::push_turn`]).
+    ///
     /// # Errors
     ///
     /// [`Refusal::Usage`] for a relay URL that isn't `https://` on port 443 without user
@@ -594,35 +778,9 @@ impl App {
         relay_url: &str,
         device_token: &str,
     ) -> Result<PushRegistration, AppError> {
-        Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            self.may_write_own()?;
-            self.check_own_key().await?;
-            let service = self.state.meta.service_key;
-            let held = self.push_record().await?;
-            let (replaces, prior) = match held.filter(|r| r.service_key == service) {
-                Some(r) if r.relay_url != relay_url => {
-                    (r.known_key().map(Replacement::Requested), None)
-                }
-                Some(r) => {
-                    let replaces = r.replacing;
-                    let prior = if replaces.is_none() {
-                        r.push_key.map(|key| (key, r.handle))
-                    } else {
-                        None
-                    };
-                    (replaces, prior)
-                }
-                None => (None, None),
-            };
-            let guard = self.guard_step();
-            let result = self
-                .push_flow(relay, relay_url, device_token, replaces, prior)
-                .await;
-            guard.finish(result)
-        })
-        .await
+        self.all_push_turns(relay, PushCall::register(relay_url, device_token))
+            .await?
+            .ok_or_else(setting_changed)
     }
 
     /// Rotate the push key: a start naming the current one, then the relay and the handles
@@ -636,36 +794,9 @@ impl App {
         &mut self,
         relay: &dyn PushRelay,
     ) -> Result<PushRegistration, AppError> {
-        Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            self.may_write_own()?;
-            self.check_own_key().await?;
-            let service = self.state.meta.service_key;
-            let Some(held) = self
-                .push_record()
-                .await?
-                .filter(|r| r.service_key == service)
-            else {
-                return Err(Refusal::NotNow("no push registration at this service".into()).into());
-            };
-            // A rotation in flight goes on naming the key it replaces.
-            let Some(replaces) = held.known_key() else {
-                return Err(Refusal::NotNow("no push key to replace".into()).into());
-            };
-            let guard = self.guard_step();
-            let result = self
-                .push_flow(
-                    relay,
-                    &held.relay_url,
-                    &held.device_token,
-                    Some(Replacement::Requested(replaces)),
-                    None,
-                )
-                .await;
-            guard.finish(result)
-        })
-        .await
+        self.all_push_turns(relay, PushCall::rotate())
+            .await?
+            .ok_or_else(setting_changed)
     }
 
     /// Register again with the setting the app keeps when its registration isn't set at
@@ -679,32 +810,7 @@ impl App {
         &mut self,
         relay: &dyn PushRelay,
     ) -> Result<Option<PushRegistration>, AppError> {
-        Box::pin(async move {
-            self.ready_local().await?;
-            self.refuse_when_stopped()?;
-            self.may_write_own()?;
-            let Some(held) = self.push_record().await? else {
-                return Ok(None);
-            };
-            if held.set && held.service_key == self.state.meta.service_key {
-                return self.push_registration().await;
-            }
-            self.check_own_key().await?;
-            let same_service = held.service_key == self.state.meta.service_key;
-            let replaces = held.replacing.filter(|_| same_service);
-            let prior = if same_service && replaces.is_none() {
-                held.push_key.map(|key| (key, held.handle))
-            } else {
-                None
-            };
-            let guard = self.guard_step();
-            let result = self
-                .push_flow(relay, &held.relay_url, &held.device_token, replaces, prior)
-                .await
-                .map(Some);
-            guard.finish(result)
-        })
-        .await
+        self.all_push_turns(relay, PushCall::reregister()).await
     }
 
     /// Remove this device's push registration (Dispatch spec 9 step 3, Dispatch wire 8.1).
@@ -736,169 +842,452 @@ impl App {
     /// Dispatch or store failure, after which the setting stays and the call may be retried.
     /// [`Refusal::Paused`] if another copy took over. Its registration stays in place.
     pub async fn unregister_push(&mut self) -> Result<(), AppError> {
+        let mut call = PushCall::unregister();
+        while let PushTurn::Next(next) = self.push_turn(call).await? {
+            call = next;
+        }
+        Ok(())
+    }
+
+    /// Every turn of `call`, one after the other, with the app held also while `relay` answers.
+    async fn all_push_turns(
+        &mut self,
+        relay: &dyn PushRelay,
+        mut call: PushCall,
+    ) -> Result<Option<PushRegistration>, AppError> {
+        loop {
+            call = match self.push_turn(call).await? {
+                PushTurn::Next(call) => call,
+                PushTurn::Relay(ask) => ask.ask(relay).await?,
+                PushTurn::Done(registration) => return Ok(registration),
+            };
+        }
+    }
+
+    /// Make the next turn of a push call: at most one request to the app's service, whose answer
+    /// it saves. The relay is asked between two turns ([`PushTurn::Relay`]). So the app's other
+    /// calls can go in between, and none waits for the relay.
+    ///
+    /// ```
+    /// use futures_util::lock::Mutex;
+    /// use pubky_dispatch_client::app::{
+    ///     App, AppError, PushCall, PushRegistration, PushRelay, PushTurn,
+    /// };
+    ///
+    /// async fn in_turns(
+    ///     app: &Mutex<App>,
+    ///     relay: &dyn PushRelay,
+    ///     mut call: PushCall,
+    /// ) -> Result<Option<PushRegistration>, AppError> {
+    ///     loop {
+    ///         let turn = app.lock().await.push_turn(call).await?;
+    ///         call = match turn {
+    ///             PushTurn::Next(call) => call,
+    ///             PushTurn::Relay(ask) => ask.ask(relay).await?,
+    ///             PushTurn::Done(registration) => return Ok(registration),
+    ///         };
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// **One push call at a time.** Start another one only once this one is over or waits for
+    /// the relay. The later one stands: when the relay answers, a registration whose setting was
+    /// removed or changed meanwhile saves and sends nothing. It is refused, unless the app is
+    /// registered with the same relay and device token by then: that is its answer too.
+    ///
+    /// **Let a turn end.** The service may apply the request of a dropped turn after that of a
+    /// later push call. Dropping the call between two turns, or a [`PushAsk`], is safe.
+    ///
+    /// # Errors
+    ///
+    /// As the call it is a turn of, and [`Refusal::NotNow`] for a registration whose setting was
+    /// removed or changed between two turns. The call is over after an error.
+    pub async fn push_turn(&mut self, call: PushCall) -> Result<PushTurn, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.may_write_own()?;
-            let Some(record) = self.push_record().await? else {
-                return Ok(());
-            };
-            let service = self.state.meta.service_key;
-            let known = record.known_key();
-            if record.service_key == service && known.is_some() {
-                self.recheck_push_owner().await?;
-            } else {
-                self.check_own_key().await?;
-            }
             let guard = self.guard_step();
-            let result = async {
-                if record.service_key != service {
-                    let had_key = record.push_key.is_some();
-                    self.delete_push().await?;
-                    if had_key {
-                        self.events.push(AppEvent::PushRemoved);
-                    }
-                    return Ok(());
-                }
-                let key = match known {
-                    Some(key) => Some(key),
-                    None => {
-                        // A same-relay re-registration saves `push_key: None` before step 1
-                        // (Dispatch wire 8.1): run a start first to learn the service's
-                        // current key before clearing this device's handle.
-                        let start = PushSetting {
-                            relay_url: record.relay_url.clone(),
-                            handles: Vec::new(),
-                            push_key: None,
-                            replaces: None,
-                        };
-                        let answer = self.client.put_push(&start).await;
-                        match self.take(answer).await {
-                            Ok(answer) if answer.relay_url == record.relay_url => {
-                                self.recheck_push_owner().await?;
-                                Some(answer.push_key)
-                            }
-                            Ok(_) => {
-                                return Err(AppError::InvalidData(
-                                    "Dispatch wire 8.1: the answer names another relay".into(),
-                                ));
-                            }
-                            Err(AppError::Dispatch(ClientError::Dispatch {
-                                code: ErrorCode::Conflict,
-                                current,
-                                ..
-                            })) => match conflict_key(&current) {
-                                Some(Some(now)) => {
-                                    self.recheck_push_owner().await?;
-                                    self.replace_push_empty(&record.relay_url, now).await?;
-                                    None
-                                }
-                                Some(None) => None,
-                                None => {
-                                    return Err(AppError::InvalidData(
-                                        "Dispatch wire 8.1: a conflict without a push key".into(),
-                                    ));
-                                }
-                            },
-                            Err(AppError::Dispatch(ClientError::Dispatch {
-                                code: ErrorCode::BadRequest,
-                                ..
-                            })) => {
-                                // No earlier push key was held and the service refuses this
-                                // start (for example pushes disabled or rejected relay host):
-                                // delete the unfinished local setting without `PushRemoved`.
-                                self.delete_push().await?;
-                                return Ok(());
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                };
-                if let Some(key) = key {
-                    let handles = self
-                        .other_device_handles(key, record.handle.as_deref())
-                        .await?;
-                    let clear = PushSetting {
-                        relay_url: record.relay_url.clone(),
-                        handles,
-                        push_key: Some(key),
-                        replaces: None,
-                    };
-                    let answer = self.client.put_push(&clear).await;
-                    match self.take(answer).await {
-                        Ok(answer)
-                            if answer.push_key == key && answer.relay_url == record.relay_url => {}
-                        Ok(_) => {
-                            return Err(AppError::InvalidData(
-                                "Dispatch wire 8.1: the answer is of another registration".into(),
-                            ));
-                        }
-                        Err(AppError::Dispatch(ClientError::Dispatch {
-                            code: ErrorCode::Conflict,
-                            current,
-                            ..
-                        })) => match conflict_key(&current) {
-                            // The same key is still current at the service under another
-                            // relay URL (for example an interrupted relay change): replace
-                            // it with an empty registration so its handles stop receiving.
-                            Some(Some(now)) if now == key => {
-                                self.replace_push_empty(&record.relay_url, key).await?;
-                            }
-                            // The registration is already gone or replaced with another
-                            // key, so this device's handle is already inactive.
-                            Some(_) => {}
-                            None => {
-                                return Err(AppError::InvalidData(
-                                    "Dispatch wire 8.1: a conflict without a push key".into(),
-                                ));
-                            }
-                        },
-                        Err(error) => return Err(error),
-                    }
-                }
-                self.delete_push().await?;
-                self.events.push(AppEvent::PushRemoved);
-                Ok(())
-            }
-            .await;
+            let result = self.push_step(call).await;
             guard.finish(result)
         })
         .await
+    }
+
+    async fn push_step(&mut self, mut call: PushCall) -> Result<PushTurn, AppError> {
+        let service = self.state.meta.service_key;
+        let held = self.push_record().await?;
+        let changed =
+            |left: &PushRecord| left.service_key != service || held.as_ref() != Some(left);
+        match &call.step {
+            Step::Registering(left, _) if changed(left) => {
+                let same = held.as_ref().is_some_and(|now| {
+                    now.relay_url == left.relay_url && now.device_token == left.device_token
+                });
+                let registration = self.push_registration().await?.filter(|_| same);
+                return match registration {
+                    Some(_) => Ok(PushTurn::Done(registration)),
+                    None => Err(setting_changed()),
+                };
+            }
+            // It removes what the app keeps now.
+            Step::Removing(left, _) if changed(left) => call = PushCall::unregister(),
+            _ => {}
+        }
+        // Kept at once: the host's device sync shares it (Dispatch wire 8.1).
+        if let Step::Registering(record, Registering::Bound(_, handle)) = &mut call.step
+            && record.handle.as_ref() != Some(handle)
+        {
+            record.handle = Some(handle.clone());
+            self.save_push(record).await?;
+        }
+        if matches!(call.step, Step::Registering(..) | Step::Removing(..))
+            && self.look_first(&mut call, true).await?
+        {
+            return Ok(PushTurn::Next(call));
+        }
+        let starts = call.starts;
+        match call.step {
+            Step::Begin(ref wanted) => {
+                let Some(record) = self.first_setting(wanted, held.as_ref())? else {
+                    return Ok(PushTurn::Done(self.push_registration().await?));
+                };
+                // A start that replaces a registration can clear every handle before it answers.
+                if self
+                    .look_first(&mut call, record.replacing.is_some())
+                    .await?
+                {
+                    return Ok(PushTurn::Next(call));
+                }
+                self.begin_push(record).await
+            }
+            Step::Registering(record, Registering::Started(key)) => {
+                self.take_push_key(record, key, starts).await
+            }
+            Step::Registering(mut record, Registering::Replaced(now)) => {
+                record.replacing = now.map(Replacement::Requested);
+                record.push_key = None;
+                record.handle = None;
+                self.save_push(&record).await?;
+                self.start_push(record, starts).await
+            }
+            Step::Registering(record, Registering::Bound(key, handle)) => {
+                self.set_push(record, key, handle, starts).await
+            }
+            Step::Unregister => {
+                let Some(record) = held else {
+                    return Ok(PushTurn::Done(None));
+                };
+                let here = record.service_key == service;
+                let known = record.known_key().filter(|_| here);
+                if self.look_first(&mut call, known.is_some()).await? {
+                    return Ok(PushTurn::Next(call));
+                }
+                match known {
+                    Some(key) => self.clear_push(record, key).await,
+                    None if here => self.learn_push_key(record).await,
+                    None => self.end_removal(record.push_key.is_some()).await,
+                }
+            }
+            Step::Removing(record, Removing::Clear(key)) => self.clear_push(record, key).await,
+            Step::Removing(record, Removing::Empty(key)) => {
+                self.replace_push_empty(record, key).await
+            }
+            Step::Removing(_, Removing::Gone) => self.end_removal(true).await,
+        }
+    }
+
+    /// The setting that a registration for `wanted` starts from, given the one the app keeps.
+    /// `None` if there is nothing to register: the app keeps none, or its registration is set.
+    fn first_setting(
+        &self,
+        wanted: &Wanted,
+        held: Option<&PushRecord>,
+    ) -> Result<Option<PushRecord>, AppError> {
+        let service = self.state.meta.service_key;
+        let here = held.filter(|r| r.service_key == service);
+        let (relay_url, device_token, replacing) = match wanted {
+            Wanted::Register {
+                relay_url,
+                device_token,
+            } => {
+                let replacing = here.and_then(|r| {
+                    if r.relay_url == *relay_url {
+                        r.replacing
+                    } else {
+                        r.known_key().map(Replacement::Requested)
+                    }
+                });
+                (relay_url, device_token, replacing)
+            }
+            Wanted::Kept => {
+                let Some(held) = held.filter(|_| here.is_none_or(|r| !r.set)) else {
+                    return Ok(None);
+                };
+                let replacing = here.and_then(|r| r.replacing);
+                (&held.relay_url, &held.device_token, replacing)
+            }
+            Wanted::Rotated => {
+                let here = here.ok_or_else(|| not_now("no push registration at this service"))?;
+                // A rotation in flight goes on naming the key it replaces.
+                let key = here
+                    .known_key()
+                    .ok_or_else(|| not_now("no push key to replace"))?;
+                let replacing = Some(Replacement::Requested(key));
+                (&here.relay_url, &here.device_token, replacing)
+            }
+        };
+        if self.restore_key_open() {
+            return Err(not_now(
+                "read the feed after restoring before registering for pushes",
+            ));
+        }
+        // Dispatch wire 8.1: https on port 443, no user info; the service checks the host's
+        // addresses.
+        check_url(relay_url, &UrlUse::Relay)
+            .map_err(|_| usage("Dispatch wire 8.1: the relay URL isn't https on port 443"))?;
+        if device_token.is_empty() {
+            return Err(usage("Dispatch spec 9: an empty device token"));
+        }
+        let prior = here.filter(|_| replacing.is_none());
+        Ok(Some(PushRecord {
+            relay_url: relay_url.clone(),
+            device_token: device_token.clone(),
+            service_key: service,
+            push_key: prior.and_then(|r| r.push_key),
+            handle: prior.and_then(|r| r.handle.clone()),
+            set: false,
+            handles: 0,
+            replacing,
+        }))
+    }
+
+    async fn begin_push(&mut self, mut record: PushRecord) -> Result<PushTurn, AppError> {
+        if let Some(Replacement::Takeover(key)) = record.replacing
+            && !self.restored_without_shared_key(key).await?
+        {
+            // Discover the registration without replacing it. If our first
+            // attempt landed, accept its new key without rotating it again.
+            record.push_key = Some(key);
+            record.replacing = None;
+        }
+        self.save_push(&record).await?;
+        self.start_push(record, 0).await
+    }
+
+    /// Step 1: the start.
+    async fn start_push(
+        &mut self,
+        record: PushRecord,
+        starts: usize,
+    ) -> Result<PushTurn, AppError> {
+        if starts == MAX_STARTS {
+            return Err(not_now("the push registration kept changing; try again"));
+        }
+        let replaces = record.replacing.map(Replacement::key);
+        let start = PushSetting {
+            relay_url: record.relay_url.clone(),
+            handles: Vec::new(),
+            push_key: None,
+            replaces,
+        };
+        let at = match (replaces, self.put_push(&start).await?) {
+            (_, PushReply::Kept(answer)) => Registering::Started(answer.push_key),
+            // The key replaced is no longer current: this rotation took, its answer lost, or
+            // another device's did; either way the registration is the app's.
+            (Some(old), PushReply::Conflict(Some(now))) if now != old => Registering::Started(now),
+            // A registration for another relay: replace it, naming its key.
+            (None, PushReply::Conflict(Some(now))) => Registering::Replaced(Some(now)),
+            // No registration held: start afresh.
+            (Some(_), PushReply::Conflict(None)) => Registering::Replaced(None),
+            _ => {
+                return Err(invalid(
+                    "Dispatch wire 8.1: a push conflict that names no other key",
+                ));
+            }
+        };
+        Ok(PushTurn::Next(PushCall::registering(
+            record,
+            at,
+            starts + 1,
+        )))
+    }
+
+    /// Keep the push key the service holds the registration under. The relay is next.
+    async fn take_push_key(
+        &mut self,
+        mut record: PushRecord,
+        key: [u8; 32],
+        starts: usize,
+    ) -> Result<PushTurn, AppError> {
+        // Rotate on restore so an old removal already in flight conflicts
+        // even if its first attempt cleared the handles (Dispatch wire 8.1).
+        if record.replacing.is_none()
+            && record.push_key.is_none()
+            && self.restored_without_shared_key(key).await?
+        {
+            record.replacing = Some(Replacement::Takeover(key));
+            self.save_push(&record).await?;
+            return self.start_push(record, starts).await;
+        }
+        if record.push_key != Some(key) {
+            record.handle = None;
+        }
+        record.push_key = Some(key);
+        record.replacing = None;
+        self.save_push(&record).await?;
+        Ok(PushTurn::Relay(PushAsk {
+            record,
+            push_key: key,
+            starts,
+        }))
+    }
+
+    /// Step 3: the handles, merged with the other devices' (Dispatch wire 8.1).
+    async fn set_push(
+        &mut self,
+        mut record: PushRecord,
+        key: [u8; 32],
+        handle: String,
+        starts: usize,
+    ) -> Result<PushTurn, AppError> {
+        let set = PushSetting {
+            relay_url: record.relay_url.clone(),
+            handles: self.merged_handles(key, handle).await?,
+            push_key: Some(key),
+            replaces: None,
+        };
+        match self.put_push(&set).await? {
+            PushReply::Kept(answer) => {
+                record.set = true;
+                record.handles = answer.handles;
+                self.save_push(&record).await?;
+                self.events.push(AppEvent::PushRegistered {
+                    handles: answer.handles,
+                });
+                Ok(PushTurn::Done(Some(PushRegistration {
+                    relay_url: answer.relay_url,
+                    push_key: key,
+                    handles: answer.handles,
+                })))
+            }
+            // Another registration replaced this one meanwhile: start again.
+            PushReply::Conflict(_) => Ok(PushTurn::Next(PushCall::registering(
+                record,
+                Registering::Replaced(None),
+                starts,
+            ))),
+        }
+    }
+
+    /// Learn the service's push key with a start, before clearing this device's handle: a
+    /// registration under way saves none before step 1 (Dispatch wire 8.1).
+    async fn learn_push_key(&mut self, record: PushRecord) -> Result<PushTurn, AppError> {
+        let start = PushSetting {
+            relay_url: record.relay_url.clone(),
+            handles: Vec::new(),
+            push_key: None,
+            replaces: None,
+        };
+        let at = match self.put_push(&start).await {
+            Ok(PushReply::Kept(answer)) => Removing::Clear(answer.push_key),
+            Ok(PushReply::Conflict(Some(now))) => Removing::Empty(now),
+            Ok(PushReply::Conflict(None)) => Removing::Gone,
+            // No earlier push key was held and the service refuses this start (for example
+            // pushes disabled or rejected relay host): delete the unfinished local setting
+            // without `PushRemoved`.
+            Err(AppError::Dispatch(ClientError::Dispatch {
+                code: ErrorCode::BadRequest,
+                ..
+            })) => return self.end_removal(false).await,
+            Err(error) => return Err(error),
+        };
+        Ok(PushTurn::Next(PushCall::at(Step::Removing(record, at))))
+    }
+
+    /// Leave only the other devices' handles under `key`.
+    async fn clear_push(
+        &mut self,
+        record: PushRecord,
+        key: [u8; 32],
+    ) -> Result<PushTurn, AppError> {
+        let clear = PushSetting {
+            relay_url: record.relay_url.clone(),
+            handles: self
+                .other_device_handles(key, record.handle.as_deref())
+                .await?,
+            push_key: Some(key),
+            replaces: None,
+        };
+        let at = match self.put_push(&clear).await? {
+            PushReply::Kept(_) => return self.end_removal(true).await,
+            // The same key is still current at the service under another relay URL (for example
+            // an interrupted relay change): replace it with an empty registration so its
+            // handles stop receiving.
+            PushReply::Conflict(Some(now)) if now == key => Removing::Empty(key),
+            // The registration is already gone or replaced with another key, so this device's
+            // handle is already inactive.
+            PushReply::Conflict(_) => Removing::Gone,
+        };
+        Ok(PushTurn::Next(PushCall::at(Step::Removing(record, at))))
     }
 
     /// Replace a registration still active under `replaces` (for another relay URL) with an
     /// empty registration so none of its old handles remain active (Dispatch wire 8.1).
     async fn replace_push_empty(
         &mut self,
-        relay_url: &str,
+        record: PushRecord,
         replaces: [u8; 32],
-    ) -> Result<(), AppError> {
+    ) -> Result<PushTurn, AppError> {
         let replace = PushSetting {
-            relay_url: relay_url.to_owned(),
+            relay_url: record.relay_url.clone(),
             handles: Vec::new(),
             push_key: None,
             replaces: Some(replaces),
         };
-        let answer = self.client.put_push(&replace).await;
+        match self.put_push(&replace).await? {
+            PushReply::Kept(_) => self.end_removal(true).await,
+            PushReply::Conflict(Some(now)) if now == replaces => Err(invalid(
+                "Dispatch wire 8.1: conflict kept the replaced push key",
+            )),
+            // Already gone or replaced with a newer key.
+            PushReply::Conflict(_) => Ok(PushTurn::Next(PushCall::at(Step::Removing(
+                record,
+                Removing::Gone,
+            )))),
+        }
+    }
+
+    /// Delete the push setting: the end of a removal. `registered` when the app may have been
+    /// registered.
+    async fn end_removal(&mut self, registered: bool) -> Result<PushTurn, AppError> {
+        self.delete_push().await?;
+        if registered {
+            self.events.push(AppEvent::PushRemoved);
+        }
+        Ok(PushTurn::Done(None))
+    }
+
+    /// `PUT /push` with `setting`, a start or a set (Dispatch wire 8.1).
+    async fn put_push(&mut self, setting: &PushSetting) -> Result<PushReply, AppError> {
+        let answer = self.client.put_push(setting).await;
         match self.take(answer).await {
-            Ok(answer) if answer.relay_url == relay_url => Ok(()),
-            Ok(_) => Err(AppError::InvalidData(
-                "Dispatch wire 8.1: the answer names another relay".into(),
+            Ok(answer)
+                if answer.relay_url == setting.relay_url
+                    && setting.push_key.is_none_or(|key| key == answer.push_key) =>
+            {
+                Ok(PushReply::Kept(answer))
+            }
+            Ok(_) => Err(invalid(
+                "Dispatch wire 8.1: the answer is of another registration",
             )),
             Err(AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::Conflict,
                 current,
                 ..
-            })) => match conflict_key(&current) {
-                // Already gone or replaced with a newer key.
-                Some(now) if now != Some(replaces) => Ok(()),
-                Some(_) => Err(AppError::InvalidData(
-                    "Dispatch wire 8.1: conflict kept the replaced push key".into(),
-                )),
-                None => Err(AppError::InvalidData(
-                    "Dispatch wire 8.1: a conflict without a push key".into(),
-                )),
-            },
+            })) => conflict_key(&current)
+                .map(PushReply::Conflict)
+                .ok_or_else(|| invalid("Dispatch wire 8.1: a conflict without a push key")),
             Err(error) => Err(error),
         }
     }
@@ -1009,12 +1398,23 @@ impl App {
         Ok(handles)
     }
 
-    // An old copy may still be running. Check after learning the key and before
-    // changing its handles, even if we checked at load (Dispatch spec 3.6).
-    async fn recheck_push_owner(&mut self) -> Result<(), AppError> {
-        self.uncheck_own_key();
+    /// Look at the app's own entry before a write: an old copy of the app may still be running
+    /// (Dispatch spec 3.6). `again` also when it did since the load, for a write that changes the
+    /// registration's handles. That is the turn's request, so the write goes in the next turn:
+    /// `true` then.
+    async fn look_first(&mut self, call: &mut PushCall, again: bool) -> Result<bool, AppError> {
+        if std::mem::take(&mut call.looked) {
+            return Ok(false);
+        }
+        if again {
+            self.uncheck_own_key();
+        }
+        if !self.own_key_unchecked() {
+            return Ok(false);
+        }
         self.check_own_key().await?;
-        Ok(())
+        call.looked = true;
+        Ok(true)
     }
 
     async fn restored_without_shared_key(&self, key: [u8; 32]) -> Result<bool, AppError> {
@@ -1045,185 +1445,6 @@ impl App {
         let mut tx = self.tx()?;
         tx.delete(KEY)?;
         self.commit(tx).await
-    }
-
-    /// The three steps, each committed as it completes.
-    async fn push_flow(
-        &mut self,
-        relay: &dyn PushRelay,
-        relay_url: &str,
-        device_token: &str,
-        replacing: Option<Replacement>,
-        prior: Option<([u8; 32], Option<String>)>,
-    ) -> Result<PushRegistration, AppError> {
-        if self.restore_key_open() {
-            return Err(Refusal::NotNow(
-                "read the feed after restoring before registering for pushes".into(),
-            )
-            .into());
-        }
-        // Dispatch wire 8.1: https on port 443, no user info; the service checks the host's
-        // addresses.
-        check_url(relay_url, &UrlUse::Relay)
-            .map_err(|_| usage("Dispatch wire 8.1: the relay URL isn't https on port 443"))?;
-        if device_token.is_empty() {
-            return Err(usage("Dispatch spec 9: an empty device token"));
-        }
-        let (prior_key, prior_handle) = match prior {
-            Some((key, handle)) => (Some(key), handle),
-            None => (None, None),
-        };
-        let mut record = PushRecord {
-            relay_url: relay_url.to_owned(),
-            device_token: device_token.to_owned(),
-            service_key: self.state.meta.service_key,
-            push_key: prior_key,
-            handle: prior_handle,
-            set: false,
-            handles: 0,
-            replacing,
-        };
-        // A resumed start can clear every handle before it answers. Check the
-        // owner first, even for a key we already hold (Dispatch spec 3.6).
-        if let Some(replacement) = replacing {
-            self.recheck_push_owner().await?;
-            if let Replacement::Takeover(key) = replacement
-                && !self.restored_without_shared_key(key).await?
-            {
-                // Discover the registration without replacing it. If our first
-                // attempt landed, accept its new key without rotating it again.
-                record.push_key = Some(key);
-                record.replacing = None;
-            }
-        }
-        self.save_push(&record).await?;
-        for _ in 0..MAX_STARTS {
-            // Step 1: the start.
-            let replaces = record.replacing.map(Replacement::key);
-            let start = PushSetting {
-                relay_url: relay_url.to_owned(),
-                handles: Vec::new(),
-                push_key: None,
-                replaces,
-            };
-            let result = self.client.put_push(&start).await;
-            let key = match self.take(result).await {
-                Ok(answer) if answer.relay_url == relay_url => {
-                    self.recheck_push_owner().await?;
-                    // Rotate on restore so an old removal already in flight conflicts
-                    // even if its first attempt cleared the handles (Dispatch wire 8.1).
-                    if replaces.is_none()
-                        && record.push_key.is_none()
-                        && self.restored_without_shared_key(answer.push_key).await?
-                    {
-                        record.replacing = Some(Replacement::Takeover(answer.push_key));
-                        self.save_push(&record).await?;
-                        continue;
-                    }
-                    answer.push_key
-                }
-                Ok(_) => {
-                    return Err(AppError::InvalidData(
-                        "Dispatch wire 8.1: the answer names another relay".into(),
-                    ));
-                }
-                Err(AppError::Dispatch(ClientError::Dispatch {
-                    code: ErrorCode::Conflict,
-                    current,
-                    ..
-                })) => match (replaces, conflict_key(&current)) {
-                    // The key replaced is no longer current: this rotation took, its answer
-                    // lost, or another device's did; either way the registration is the
-                    // app's.
-                    (Some(old), Some(Some(now))) if now != old => {
-                        self.recheck_push_owner().await?;
-                        now
-                    }
-                    // A registration for another relay: replace it, naming its key.
-                    (None, Some(Some(now))) => {
-                        self.recheck_push_owner().await?;
-                        record.replacing = Some(Replacement::Requested(now));
-                        record.push_key = None;
-                        record.handle = None;
-                        self.save_push(&record).await?;
-                        continue;
-                    }
-                    // No registration held: start afresh.
-                    (Some(_), Some(None)) => {
-                        record.replacing = None;
-                        record.push_key = None;
-                        record.handle = None;
-                        self.save_push(&record).await?;
-                        continue;
-                    }
-                    _ => {
-                        return Err(AppError::InvalidData(
-                            "Dispatch wire 8.1: a push conflict that names no other key".into(),
-                        ));
-                    }
-                },
-                Err(error) => return Err(error),
-            };
-            if record.push_key != Some(key) {
-                record.handle = None;
-            }
-            record.push_key = Some(key);
-            record.replacing = None;
-            self.save_push(&record).await?;
-            // Step 2: the relay.
-            let handle = relay
-                .register(relay_url.to_owned(), device_token.to_owned(), key)
-                .await?;
-            if handle.is_empty() || handle.len() > MAX_HANDLE_BYTES {
-                return Err(usage(
-                    "Dispatch spec 9 step 2: the relay's handle isn't one the app keeps",
-                ));
-            }
-            record.handle = Some(handle.clone());
-            self.save_push(&record).await?;
-            // Step 3: the handles, merged with the other devices' (Dispatch wire 8.1).
-            // Another copy can take over while the relay is answering and
-            // keep this very key through device sync (Dispatch spec 3.6).
-            self.recheck_push_owner().await?;
-            let set = PushSetting {
-                relay_url: relay_url.to_owned(),
-                handles: self.merged_handles(key, handle).await?,
-                push_key: Some(key),
-                replaces: None,
-            };
-            let result = self.client.put_push(&set).await;
-            match self.take(result).await {
-                Ok(answer) if answer.push_key == key && answer.relay_url == relay_url => {
-                    record.set = true;
-                    record.handles = answer.handles;
-                    self.save_push(&record).await?;
-                    self.events.push(AppEvent::PushRegistered {
-                        handles: answer.handles,
-                    });
-                    return Ok(PushRegistration {
-                        relay_url: answer.relay_url,
-                        push_key: key,
-                        handles: answer.handles,
-                    });
-                }
-                Ok(_) => {
-                    return Err(AppError::InvalidData(
-                        "Dispatch wire 8.1: the answer is of another registration".into(),
-                    ));
-                }
-                // Another registration replaced this one meanwhile: start again.
-                Err(AppError::Dispatch(ClientError::Dispatch {
-                    code: ErrorCode::Conflict,
-                    ..
-                })) => {
-                    record.push_key = None;
-                    record.handle = None;
-                    self.save_push(&record).await?;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Err(Refusal::NotNow("the push registration kept changing; try again".into()).into())
     }
 
     /// After a provider change: the next service holds no registration, so the setting is
