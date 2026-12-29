@@ -44,29 +44,40 @@ To embed Dispatch, start with the [app host guide](docs/app-host-guide.md) or th
 
 ## Running
 
+Before starting the service, copy [config.example.toml](config.example.toml) to
+`config.toml`. Set `keys.path` and use an HTTPS origin without a trailing slash
+for `server.origin`. Supply the PostgreSQL connection URL through
+`PUBKY_DISPATCH_DATABASE_URL`. Allow outgoing UDP to the Roughtime servers. See the
+[configuration guide](docs/configuration.md) for the key store, container
+settings, health endpoints and metrics. Check the [known issues](docs/known-issues.md)
+before running the service.
+
 ```sh
-cargo run -p pubky-dispatch -- --config config.example.toml
+cargo run -p pubky-dispatch -- --config config.toml
 docker build -t pubky-dispatch .
 ```
 
-[`docs/configuration.md`](docs/configuration.md) describes the configuration file, the container image, the health endpoints and the metrics.
-
 ## Building
 
-You need Rust 1.91.1 or later.
+You need Rust 1.91.1 or later. To run the PostgreSQL tests, set
+`PUBKY_DISPATCH_TEST_DATABASE_URL` to a test database URL for a user that
+can create databases. Each test creates and drops its own database. Without
+the URL, the database tests and the service side of the harness are skipped.
+Set `PUBKY_DISPATCH_REQUIRE_DB=1` to fail on missing configuration as CI does.
 
 ```sh
 cargo build --workspace
 cargo test --workspace
 ```
 
-Before a pull request, run the same checks as CI:
+Before a pull request, run these workspace checks from CI.
 
 ```sh
 cargo fmt --all --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
-RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --all-features --locked
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --locked
 ```
 
 ## License

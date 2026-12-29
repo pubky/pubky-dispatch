@@ -3,6 +3,19 @@
 Optional encrypted SQLite implementation of `pubky_dispatch_client::store::StateStore` for native
 and mobile Pubky Dispatch hosts with small namespaces, such as signers.
 
+## Opening a store
+
+- `SqliteStore::open(dir, key)` creates `dir`, the database and its key-check header when they
+  are missing, and otherwise verifies `key` against the header. A key that does not match fails
+  with `SqliteStoreError::WrongKeyOrCorrupt`.
+- Use `SqliteStore::open_existing(dir, key)` when you expect a store to exist.
+  It returns `SqliteStoreError::NotFound` if `dir`, its `locks` directory or the database is
+  missing, or if the database file is empty. It creates none of them.
+- The `_with_config` forms take a `SqliteStoreConfig` (`busy_timeout` and `lock_timeout`, both
+  5 seconds by default, and `checkpoint_on_mutation`, on by default).
+- A key comes from `StoreKey::generate()` for a new store, or from `StoreKey::from_bytes` or
+  `StoreKey::try_from_slice` for the 32 bytes the host kept (see below).
+
 ## Scan cost
 
 SQLite indexes keys by a digest, which hides their byte order. A point lookup uses that
