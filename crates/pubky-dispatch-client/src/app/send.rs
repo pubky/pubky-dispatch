@@ -2446,8 +2446,8 @@ impl App {
     ///
     /// # Errors
     ///
-    /// Those of [`App::queued_messages`], but for a sent copy that doesn't match its message,
-    /// which this doesn't look for.
+    /// Those of [`App::queued_messages`], but for a sent copy that doesn't match a message only
+    /// the outbox holds, which this doesn't look for.
     pub async fn owed_messages(&self, protocol: &str) -> Result<Vec<OwedMessage>, AppError> {
         let (owed, _) = self.owed(protocol).await?;
         let message = |(item, _): Owed| OwedMessage {
