@@ -471,6 +471,49 @@ impl PageProgress {
     fn reached(&mut self, through: u64) -> impl Iterator<Item = (u64, KeptAhead)> {
         self.ahead.extract_if(..=through, |_, _| true)
     }
+
+    /// A retained call or listing can fall in a stretch the page scanned without
+    /// showing an item. Leave its owners just before it. The first deny change
+    /// stops every protocol there, including on the final page (Dispatch spec 8.3).
+    /// Use the read's current hold. The saved hold still belongs to the previous page.
+    fn finish(
+        &mut self,
+        end: PageEnd,
+        scanned: u64,
+        blocked: Option<u64>,
+        mut step: impl FnMut(u64, BTreeSet<String>),
+    ) -> PageCompletion {
+        let cursor = |last: u64| blocked.map_or(last, |seq| last.min(seq.saturating_sub(1)));
+        let stopped_before = |stop: u64| PageCompletion {
+            end: PageEnd::StoppedBefore(stop),
+            cursor: cursor(stop.saturating_sub(1)),
+            through: None,
+        };
+        let through = match end {
+            PageEnd::Read { .. } => scanned,
+            PageEnd::ListFirst(seq) | PageEnd::Budget(seq) => seq,
+            PageEnd::StoppedBefore(stop) => return stopped_before(stop),
+        };
+        for (seq, kept) in self.reached(through) {
+            step(seq, kept.names.into_iter().collect());
+            if kept.deny {
+                return stopped_before(seq.saturating_add(1));
+            }
+        }
+        PageCompletion {
+            end,
+            cursor: cursor(through),
+            through: Some(through),
+        }
+    }
+}
+
+/// Advance the shared cursor first. Protocols still in step may then move
+/// beyond a held entry. On a stop each keeps its own progress.
+struct PageCompletion {
+    end: PageEnd,
+    cursor: u64,
+    through: Option<u64>,
 }
 
 /// The read in progress: the writes since the last commit and where the cursor is held.
@@ -580,25 +623,6 @@ impl PageEnd {
             Self::Read { .. } => Self::Budget(last),
             _ => self,
         }
-    }
-
-    /// Protocols in step can advance through the walk even if the shared cursor
-    /// is held back. On a stop each keeps its own progress.
-    fn through(self, scanned: u64) -> Option<u64> {
-        match self {
-            Self::Read { .. } => Some(scanned),
-            Self::ListFirst(seq) | Self::Budget(seq) => Some(seq),
-            Self::StoppedBefore(_) => None,
-        }
-    }
-
-    fn cursor(self, scanned: u64, blocked: Option<u64>) -> u64 {
-        let end = match self {
-            Self::Read { .. } => scanned,
-            Self::ListFirst(seq) | Self::Budget(seq) => seq,
-            Self::StoppedBefore(stop) => stop.saturating_sub(1),
-        };
-        blocked.map_or(end, |seq| end.min(seq.saturating_sub(1)))
     }
 }
 
@@ -1819,29 +1843,17 @@ impl App {
                 end = PageEnd::ListFirst(seq);
             }
         }
-        // A call or listing kept at a position the page covered without showing its item:
-        // the protocols it names stay right before it, and a deny list change among it
-        // stops the read there, as at its item.
-        if let Some(through) = end.through(page.scanned_through) {
-            let none = std::collections::BTreeSet::new();
-            for (k, kept) in progress.reached(through) {
-                let names = kept.names.into_iter().collect();
-                self.order
-                    .step_told(&self.state, &self.protocols, k, &names, &none);
-                if kept.deny {
-                    end = PageEnd::StoppedBefore(k.saturating_add(1));
-                    break;
-                }
-            }
-        }
-        let cursor = end.cursor(page.scanned_through, read.blocked);
-        self.advance_feed_cursor(cursor, None, &mut read.tx)?;
-        // The page is covered through its end, for the protocols in step with it.
-        if let Some(through) = end.through(page.scanned_through) {
-            let none = std::collections::BTreeSet::new();
+        let none = BTreeSet::new();
+        let completion = progress.finish(end, page.scanned_through, read.blocked, |seq, names| {
+            self.order
+                .step_told(&self.state, &self.protocols, seq, &names, &none);
+        });
+        self.advance_feed_cursor(completion.cursor, None, &mut read.tx)?;
+        if let Some(through) = completion.through {
             self.order
                 .step_told(&self.state, &self.protocols, through, &none, &none);
         }
+        let end = completion.end;
         // A page processed to its end that reaches the end of the feed. The restore's own key
         // was registered before the feed was read, so every registration the restore takes as
         // the app's lies before the end and was met, and the chain decided the continuity
@@ -5288,6 +5300,12 @@ mod tests {
 
     #[test]
     fn test_page_end_separates_protocol_progress_from_the_shared_cursor() {
+        let mut progress = PageProgress {
+            after: 0,
+            blocked: None,
+            ahead: BTreeMap::new(),
+        };
+        let mut finish = |end, blocked| progress.finish(end, 12, blocked, |_, _| unreachable!());
         for more in [false, true] {
             let read = PageEnd::Read { more };
             let budget = read.on_budget(9);
@@ -5295,17 +5313,71 @@ mod tests {
             assert_eq!(budget, PageEnd::Budget(9));
             assert_eq!(list.on_budget(9), list);
             for (end, covered) in [(read, 12), (budget, 9), (list, 7)] {
-                assert_eq!(end.through(12), Some(covered));
-                assert_eq!(end.cursor(12, None), covered);
-                assert_eq!(end.cursor(12, Some(4)), 3);
-                assert_eq!(end.cursor(12, Some(14)), covered);
+                let held = finish(end, Some(4));
+                assert_eq!(
+                    (held.end, held.through, held.cursor),
+                    (end, Some(covered), 3)
+                );
+                assert_eq!(finish(end, None).cursor, covered);
+                assert_eq!(finish(end, Some(14)).cursor, covered);
             }
         }
         let stopped = PageEnd::StoppedBefore(8);
-        assert_eq!(stopped.through(12), None);
-        assert_eq!(stopped.cursor(12, None), 7);
-        assert_eq!(stopped.cursor(12, Some(4)), 3);
-        assert_eq!(PageEnd::StoppedBefore(0).cursor(12, None), 0);
+        assert_eq!(finish(stopped, None).through, None);
+        assert_eq!(finish(stopped, None).cursor, 7);
+        assert_eq!(finish(stopped, Some(4)).cursor, 3);
+        assert_eq!(finish(PageEnd::StoppedBefore(0), None).cursor, 0);
+    }
+
+    #[test]
+    fn test_page_completion_stops_at_the_first_retained_deny_and_leaves_later_calls() {
+        let kept = |owner: &str, deny| KeptAhead {
+            names: vec![owner.to_owned()],
+            call: true,
+            deny,
+        };
+        let page = || PageProgress {
+            after: 3,
+            blocked: None,
+            ahead: BTreeMap::from([
+                (5, kept("a", false)),
+                (8, kept("b", true)),
+                (9, kept("c", true)),
+            ]),
+        };
+        let mut progress = page();
+        let stopped = PageEnd::StoppedBefore(5);
+        let first = progress.finish(stopped, 12, None, |_, _| unreachable!());
+        assert_eq!((first.end, first.cursor, first.through), (stopped, 4, None));
+        assert_eq!(progress.ahead.len(), 3);
+
+        // Neither a time limit nor a listing at a gap can pass the deny change.
+        for end in [PageEnd::Budget(5), PageEnd::ListFirst(5)] {
+            let mut progress = page();
+            let short = progress.finish(end, 12, None, |seq, _| assert_eq!(seq, 5));
+            assert_eq!((short.end, short.cursor, short.through), (end, 5, Some(5)));
+            assert_eq!(progress.ahead.len(), 2);
+        }
+
+        // Even a page with no more items cannot complete a restore past this deny.
+        for (blocked, cursor) in [(None, 8), (Some(7), 6)] {
+            let mut progress = page();
+            let mut steps = Vec::new();
+            let last =
+                progress.finish(PageEnd::Read { more: false }, 12, blocked, |seq, owners| {
+                    steps.push((seq, owners));
+                });
+            assert_eq!(last.end, PageEnd::StoppedBefore(9));
+            assert_eq!((last.cursor, last.through), (cursor, None));
+            assert_eq!(
+                steps,
+                [
+                    (5, BTreeSet::from(["a".to_owned()])),
+                    (8, BTreeSet::from(["b".to_owned()]))
+                ]
+            );
+            assert!(progress.ahead.keys().copied().eq([9]));
+        }
     }
 
     #[test]
