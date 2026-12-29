@@ -418,6 +418,13 @@ impl FeedEnd {
     }
 }
 
+/// What the walk needs after a committed page (Dispatch wire 7.4.4).
+enum AfterPage {
+    Next,
+    List { before_any_item: bool },
+    End(FeedEnd),
+}
+
 /// The next page starts after the last item read, even when an earlier held
 /// entry keeps the shared cursor behind (Dispatch spec 8.2, 8.3).
 struct PageProgress {
@@ -462,8 +469,39 @@ impl PageProgress {
         }
     }
 
-    fn advance(&mut self, through: u64) {
-        self.after = self.after.max(through);
+    /// A checkpoint may follow the committed cursor past a budget stop, but
+    /// never past a listing owed at a gap. A final page supplies a wait
+    /// position, not a checkpoint for the next read (Dispatch spec 8.3).
+    fn after_page(
+        &mut self,
+        ended: Option<PageEnd>,
+        scanned: Position,
+        cursor: u64,
+        fresh_head: Option<SignedHead>,
+    ) -> AfterPage {
+        match ended {
+            Some(PageEnd::Read { more: true }) => {
+                self.after = self.after.max(scanned.seq).max(cursor);
+                AfterPage::Next
+            }
+            Some(PageEnd::Read { more: false }) => AfterPage::End(FeedEnd::Reached {
+                through: Position {
+                    seq: self.after.max(scanned.seq),
+                    ..scanned
+                },
+                head: fresh_head.filter(|_| scanned.seq >= self.after),
+            }),
+            Some(PageEnd::Budget(through)) => {
+                self.after = self.after.max(through).max(cursor);
+                AfterPage::End(FeedEnd::More)
+            }
+            Some(PageEnd::ListFirst(through)) => {
+                let before_any_item = through <= self.after;
+                self.after = self.after.max(through);
+                AfterPage::List { before_any_item }
+            }
+            Some(PageEnd::StoppedBefore(_)) | None => AfterPage::End(FeedEnd::Stopped),
+        }
     }
 
     /// Take the retained items the walk reaches in feed order. Stopping at a deny
@@ -1141,7 +1179,10 @@ impl App {
                         self.take(result).await?
                     }
                 };
-                let scanned = page.scanned_through;
+                let scanned = Position {
+                    generation,
+                    seq: page.scanned_through,
+                };
                 let ended = self
                     .process_page(
                         &page,
@@ -1151,21 +1192,33 @@ impl App {
                         attempt,
                     )
                     .await;
-                match ended? {
-                    Some(PageEnd::Read { more: true }) => {
-                        progress.advance(scanned.max(self.state.cursor.seq));
-                    }
-                    Some(PageEnd::Read { more: false }) => {
-                        // Read to the end: a wait goes on past everything shown, the entries
-                        // held behind the cursor included. The next read starts at the
-                        // cursor again, and meets them.
-                        let end = FeedEnd::Reached {
-                            through: Position {
-                                generation,
-                                seq: progress.after.max(scanned),
-                            },
-                            head: (!page_kept && scanned >= progress.after).then_some(page.head),
-                        };
+                let end = match progress.after_page(
+                    ended?,
+                    scanned,
+                    self.state.cursor.seq,
+                    (!page_kept).then_some(page.head),
+                ) {
+                    AfterPage::Next => continue,
+                    AfterPage::End(end) => end,
+                    // List only after the page commits. If a scope key is missing,
+                    // end the read here and list first on the next read.
+                    AfterPage::List { before_any_item } => match self
+                        .list_at_gap(&mut listing_turn, budget, before_any_item)
+                        .await?
+                    {
+                        Some(Listing::Listed { .. }) => continue,
+                        None | Some(Listing::Unfinished { .. }) => FeedEnd::More,
+                        // Continue for any protocol that needs no listing.
+                        Some(Listing::NotDue { .. }) if self.any_in_step() => continue,
+                        Some(Listing::WaitsForKey | Listing::NotDue { waiting: true }) => {
+                            FeedEnd::WaitsForKey
+                        }
+                        Some(Listing::NotDue { waiting: false }) => FeedEnd::Incomplete,
+                    },
+                };
+                match end {
+                    FeedEnd::More => self.feed_goes_on(&progress).await?,
+                    FeedEnd::Reached { .. } => {
                         self.peer_requests.walk_ends();
                         if !page_kept {
                             self.feed_read_to_end().await?;
@@ -1173,46 +1226,10 @@ impl App {
                                 self.keep_page(page);
                             }
                         }
-                        break end;
                     }
-                    Some(PageEnd::Budget(through)) => {
-                        progress.advance(through.max(self.state.cursor.seq));
-                        self.feed_goes_on(&progress).await?;
-                        break FeedEnd::More;
-                    }
-                    // The listing a `missed` item owes, before any later item: ending the page's
-                    // processing at the item and committing it keeps the cursor rules as they
-                    // are, the listing's own commits never interleaving with a page's open
-                    // writes. A listing that can't be made yet, for want of a scope key, ends
-                    // the read there, and the host reads again after a pause; the next read
-                    // lists first, and so does one past the read's one listing or its page
-                    // budget, which the report says.
-                    Some(PageEnd::ListFirst(through)) => {
-                        // The page is committed through the `missed` item: a read that stops
-                        // here for the listing keeps where it got, as a budget's stop does.
-                        let before_any_item = through <= progress.after;
-                        progress.advance(through);
-                        match self
-                            .list_at_gap(&mut listing_turn, budget, before_any_item)
-                            .await?
-                        {
-                            Some(Listing::Listed { .. }) => {}
-                            None | Some(Listing::Unfinished { .. }) => {
-                                self.feed_goes_on(&progress).await?;
-                                break FeedEnd::More;
-                            }
-                            // Continue for any protocol that needs no listing.
-                            Some(Listing::NotDue { .. }) if self.any_in_step() => {}
-                            Some(Listing::WaitsForKey | Listing::NotDue { waiting: true }) => {
-                                break FeedEnd::WaitsForKey;
-                            }
-                            Some(Listing::NotDue { waiting: false }) => break FeedEnd::Incomplete,
-                        }
-                    }
-                    Some(PageEnd::StoppedBefore(_)) | None => {
-                        break FeedEnd::Stopped;
-                    }
+                    FeedEnd::Stopped | FeedEnd::Incomplete | FeedEnd::WaitsForKey => {}
                 }
+                break end;
             }
         };
         // The walk is over: what isn't in feed order reaches only a protocol told through
@@ -5497,6 +5514,79 @@ mod tests {
                 assert_eq!(report.more, feed_left || kept_left);
                 assert_eq!(report.stopped, stopped);
             }
+        }
+    }
+
+    #[test]
+    fn test_page_progress_at_a_gap_cannot_skip_to_the_cursor_or_the_scan_limit() {
+        let from = Position {
+            generation: 2,
+            seq: 6,
+        };
+        let scanned = Position { seq: 15, ..from };
+        let start = || PageProgress::resume(from, Some(4), None, BTreeMap::new());
+        for (through, before) in [(6, true), (8, false)] {
+            let mut walk = start();
+            let gap = Some(PageEnd::ListFirst(through));
+            assert!(matches!(
+                walk.after_page(gap, scanned, 10, None),
+                AfterPage::List { before_any_item } if before_any_item == before
+            ));
+            assert_eq!((walk.after, walk.blocked), (through, Some(4)));
+        }
+
+        // At the same item a budget stop can follow the cursor but not
+        // unread items. A completed page can follow either one.
+        for (cursor, budget, full) in [(3, 8, 15), (10, 10, 15), (16, 16, 16)] {
+            let mut walk = start();
+            assert!(matches!(
+                walk.after_page(Some(PageEnd::Budget(8)), scanned, cursor, None),
+                AfterPage::End(FeedEnd::More)
+            ));
+            assert_eq!(walk.after, budget);
+            let mut walk = start();
+            assert!(matches!(
+                walk.after_page(Some(PageEnd::Read { more: true }), scanned, cursor, None),
+                AfterPage::Next
+            ));
+            assert_eq!(walk.after, full);
+        }
+        for stop in [Some(PageEnd::StoppedBefore(8)), None] {
+            let mut walk = start();
+            assert!(matches!(
+                walk.after_page(stop, scanned, 10, None),
+                AfterPage::End(FeedEnd::Stopped)
+            ));
+            assert_eq!(walk.after, from.seq);
+        }
+    }
+
+    #[test]
+    fn test_page_progress_at_the_end_waits_from_the_scan_without_checkpointing() {
+        let from = Position {
+            generation: 2,
+            seq: 6,
+        };
+        let scanned = Position { seq: 15, ..from };
+        let fresh = SignedHead {
+            chain_version: 1,
+            generation: scanned.generation,
+            seq: scanned.seq,
+            chain_hash: [1; 32],
+            sig: [2; 64],
+        };
+        // An empty final page can supply a fresh head too. Replaying a
+        // kept page gives a wait position but cannot refresh the head.
+        for (start, supplied) in [(from, Some(fresh)), (scanned, Some(fresh)), (from, None)] {
+            let mut walk = PageProgress::resume(start, None, None, BTreeMap::new());
+            let last = Some(PageEnd::Read { more: false });
+            let AfterPage::End(FeedEnd::Reached { through, head }) =
+                walk.after_page(last, scanned, 18, supplied)
+            else {
+                panic!("the last page must establish a position to wait from");
+            };
+            assert_eq!((through, head), (scanned, supplied));
+            assert_eq!(walk.after, start.seq);
         }
     }
 
