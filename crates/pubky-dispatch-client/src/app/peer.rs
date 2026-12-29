@@ -981,9 +981,9 @@ impl App {
     ///   ([`PeerRequests::forget_rest`]). The app's own writes since don't count against it: a
     ///   write between two items of one page doesn't either, and each item is judged against
     ///   what the app holds by then. An honest one lies past the page. After an own-write
-    ///   proof for a position the page covers, or a head there it showed no item for, the app
-    ///   asks: the checks of the new page tell a rollback before anything more is handled
-    ///   (Dispatch wire 7.4.4).
+    ///   proof for a position the page covers, a head there it showed no item for, or a head
+    ///   older than the newest one seen, the app asks: the checks of the new page tell a
+    ///   rollback before anything more is handled (Dispatch wire 7.4.4).
     ///
     /// A restore, until its check of the held cursor is settled and the feed was read to its
     /// end after a cursor move (Dispatch wire 7.4.4), and an app whose devices share its cursor
