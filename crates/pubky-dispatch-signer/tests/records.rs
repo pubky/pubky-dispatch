@@ -1967,6 +1967,9 @@ async fn check_interrupted_rotation(cut: RotationCut) {
     if cut == RotationCut::MissingParts {
         world.dispatch.forget_bundle_parts(&a_id);
         assert_confirmed_refusal(&world, &store, &damaged, Refusal::FlowInProgress.into()).await;
+        // The rotation gave the app its part, so it's missing also once the certificate expired.
+        world.clock.advance_ms(366 * 86_400_000);
+        assert_confirmed_refusal(&world, &store, &damaged, Refusal::FlowInProgress.into()).await;
         return;
     }
     let cut_off = change(&damaged, b"state", |s| {
