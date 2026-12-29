@@ -1332,6 +1332,19 @@ impl App {
             listing = self
                 .list_collections_if_due(&mut pages, Some(budget))
                 .await?;
+            // The key may be in parts made for a renewal the feed shows only after what waits
+            // for this listing.
+            if listing == Listing::WaitsForKey || listing.one_waits() {
+                if Box::pin(self.take_listed_cert_to_list(budget)).await? {
+                    self.fetch_key_parts().await?;
+                    listing = self
+                        .list_collections_if_due(&mut pages, Some(budget))
+                        .await?;
+                } else if let Some(stop) = self.not_current_here() {
+                    self.events.push_once(stop);
+                    return Ok(None);
+                }
+            }
         }
         // The feed waits for the listing, and the listing for the app's own record, which
         // doesn't verify: that is gone on over here, since no read would reach the feed's end

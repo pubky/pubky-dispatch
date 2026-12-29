@@ -707,7 +707,8 @@ impl App {
             answered => return answered,
         }
         // Boxed, as `App::receive_inner` says: every read awaits this.
-        Box::pin(self.take_listed_cert_ahead()).await?;
+        let budget = self.begin_budget();
+        Box::pin(self.take_listed_cert_ahead(&budget)).await?;
         self.try_restore_key().await
     }
 

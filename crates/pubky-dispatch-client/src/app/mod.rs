@@ -1014,6 +1014,9 @@ pub struct App {
     /// and the app holds no `cert.put` for, without finding it, device clock
     /// ([`App::take_renewal_listed_elsewhere`]). In memory only.
     renewal_looked_ms: Option<u64>,
+    /// When a waiting listing last looked for the listed certificate in the feed without taking
+    /// it, device clock ([`App::take_listed_cert_to_list`]). In memory only.
+    renewal_sought_ms: Option<u64>,
     /// Where a wait for the feed starts, as the last read left it ([`App::feed_wait`]). In
     /// memory only: a restart waits from the cursor.
     next_wait: wait::NextWait,
@@ -1168,6 +1171,7 @@ impl App {
             published_check: None,
             bundle_asked_ms: None,
             renewal_looked_ms: None,
+            renewal_sought_ms: None,
             next_wait: wait::NextWait::Cursor,
             read_done_ms: None,
             peer_rereads: HashMap::new(),
