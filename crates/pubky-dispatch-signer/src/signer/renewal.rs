@@ -1386,7 +1386,8 @@ pub(super) enum NoPart {
 
 /// Whether a rotation gives the app of `status` no part, `cert` being the certificate the
 /// newest version lists for it and `now` the Dispatch's signed time of `status`. The repair of
-/// an interrupted rotation asks the same, so that it wants no part the rotation left out.
+/// an interrupted rotation asks the same for an app that hasn't joined, so that it wants no
+/// part the rotation left out.
 pub(super) fn no_part(
     protocols: &Protocols,
     cert: Option<&AppCert>,

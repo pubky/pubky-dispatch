@@ -714,19 +714,15 @@ fn confirm_rotation(
             {
                 return Err(Refusal::FlowInProgress.into());
             }
+            // The rotation leaves it out by the same rule. An app that joined must hold its
+            // part whatever that rule says now: it may have got one before its certificate
+            // expired.
+            let cert = backup.certs.iter().find(|c| c.hash() == listed.cert);
+            if super::renewal::no_part(protocols, cert, status, answer.server_time).is_some() {
+                continue;
+            }
         } else if status.record_cert != Some(listed.cert) {
             return Err(Refusal::FlowInProgress.into());
-        }
-        let cert = backup.certs.iter().find(|c| c.hash() == listed.cert);
-        // An app the rotation left out holds no part of the epoch. One it gave a part must hold
-        // it, also where its certificate expired since.
-        let given = batches
-            .iter()
-            .flat_map(|batch| &batch.parts)
-            .any(|part| part.app_id == listed.app_id);
-        if !given && super::renewal::no_part(protocols, cert, status, answer.server_time).is_some()
-        {
-            continue;
         }
         let (held, mut parts) =
             super::renewal::listed_bundle_ranges(&state.bundle_parts, listed, status);

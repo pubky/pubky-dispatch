@@ -1579,23 +1579,11 @@ async fn test_records_restore_removal_with_a_lapsed_app_that_never_joined() {
 }
 
 #[tokio::test]
-async fn test_records_restore_removal_with_a_lapsed_app_that_joined() {
-    // As above for an app that joined: the removal sends an expired certificate's app no part,
-    // whether or not it holds a record.
-    check_pending_removal(PendingRemoval::LapsedJoined).await;
-}
-
-#[tokio::test]
 async fn test_records_restore_removal_with_a_skipped_app_that_never_joined() {
     // The removal gives an app no part when no registered protocol owns one of its scopes
     // (design note, decision 2): it is repaired without one, but not without the part of the
     // app whose scopes are owned.
     check_pending_removal(PendingRemoval::SkippedUnjoined).await;
-}
-
-#[tokio::test]
-async fn test_records_restore_removal_with_a_skipped_app_that_joined() {
-    check_pending_removal(PendingRemoval::SkippedJoined).await;
 }
 
 #[tokio::test]
@@ -1655,12 +1643,8 @@ enum PendingRemoval {
     UnjoinedSurvivor,
     /// As [`Self::UnjoinedSurvivor`], its certificate expired before the removal.
     LapsedUnjoined,
-    /// As [`Self::LapsedUnjoined`], for an app that joined.
-    LapsedJoined,
     /// As [`Self::UnjoinedSurvivor`], a scope of the app owned by no registered protocol.
     SkippedUnjoined,
-    /// As [`Self::SkippedUnjoined`], for an app that joined.
-    SkippedJoined,
     /// A departure, the records holding an App ID apart that the backup revokes.
     HeldApart,
 }
@@ -1669,18 +1653,8 @@ async fn check_pending_removal(case: PendingRemoval) {
     let revoked = case == PendingRemoval::Revocation;
     const DAY_MS: u64 = 86_400_000;
     let world = World::new();
-    let lapsed = matches!(
-        case,
-        PendingRemoval::LapsedUnjoined | PendingRemoval::LapsedJoined
-    );
-    let skipped = matches!(
-        case,
-        PendingRemoval::SkippedUnjoined | PendingRemoval::SkippedJoined
-    );
-    let joined = matches!(
-        case,
-        PendingRemoval::LapsedJoined | PendingRemoval::SkippedJoined
-    );
+    let lapsed = case == PendingRemoval::LapsedUnjoined;
+    let skipped = case == PendingRemoval::SkippedUnjoined;
     let store = Arc::new(MemoryStore::new());
     let mut signer = notes_and_chat(&world, store.clone()).await;
     let install = signer.install_id();
@@ -1692,13 +1666,9 @@ async fn check_pending_removal(case: PendingRemoval) {
             None,
             [11; 32],
         );
-        if joined {
-            world.approve(&mut signer, &app).await;
-        } else {
-            let review = signer.review(&app.request, &app.auth).unwrap();
-            let claim = signer.approve(review).await.unwrap();
-            signer.claim_delivered(&claim.request).await.unwrap();
-        }
+        let review = signer.review(&app.request, &app.auth).unwrap();
+        let claim = signer.approve(review).await.unwrap();
+        signer.claim_delivered(&claim.request).await.unwrap();
         Some(app)
     } else {
         None
@@ -1967,7 +1937,7 @@ async fn check_interrupted_rotation(cut: RotationCut) {
     if cut == RotationCut::MissingParts {
         world.dispatch.forget_bundle_parts(&a_id);
         assert_confirmed_refusal(&world, &store, &damaged, Refusal::FlowInProgress.into()).await;
-        // The rotation gave the app its part, so it's missing also once the certificate expired.
+        // An app that joined must hold its part also once its certificate expired.
         world.clock.advance_ms(366 * 86_400_000);
         assert_confirmed_refusal(&world, &store, &damaged, Refusal::FlowInProgress.into()).await;
         return;
