@@ -998,10 +998,7 @@ async fn test_feed_refusal_after_a_wait_is_never_signed_earlier_than_a_read() {
     // The wait is long enough that only the notifications end it, never its deadline: the
     // last step wakes it again, so the test takes about a second however slow the machine.
     let (answer, ()) = tokio::join!(read(&replay, "wallet", "?after=1:9&wait=20", &at), async {
-        // Subscribed: the wait has started, and reads after this point.
-        while replay.service.changes().waiting() == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        until_held(&replay).await;
         sql(
             &replay,
             &format!("UPDATE accounts SET stamped_time_ms = {later} WHERE id = $1"),
