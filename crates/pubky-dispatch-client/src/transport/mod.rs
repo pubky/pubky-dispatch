@@ -24,7 +24,7 @@ pub use crate::error::TransportError;
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// One header of a request or a response.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Header {
     /// The name, in lower case as the Dispatch sends them; names are case-insensitive (Dispatch
     /// wire 7.1).
@@ -40,6 +40,15 @@ impl Header {
             name: name.to_owned(),
             value: value.to_owned(),
         }
+    }
+}
+
+/// The name alone: a value can sign the request, or say who makes it.
+impl std::fmt::Debug for Header {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Header")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
     }
 }
 
@@ -80,7 +89,7 @@ pub enum TimeoutClass {
 }
 
 /// A request to the Dispatch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Request {
     /// The method, in upper case.
     pub method: String,
@@ -109,8 +118,23 @@ impl Request {
     }
 }
 
+/// No query and of the body only its length: either can hold a secret, such as a device token.
+impl std::fmt::Debug for Request {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let path = self.path_and_query.split('?').next().unwrap_or_default();
+        f.debug_struct("Request")
+            .field("method", &self.method)
+            .field("origin", &self.origin)
+            .field("path", &path)
+            .field("headers", &self.headers)
+            .field("body_len", &self.body.len())
+            .field("timeout", &self.timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A response of the Dispatch, not yet checked.
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Response {
     /// The HTTP status.
     pub status: u16,
@@ -124,6 +148,17 @@ impl Response {
     /// The value of the header `name`; see [`header_value`].
     pub fn header(&self, name: &str) -> Option<&str> {
         header_value(&self.headers, name)
+    }
+}
+
+/// Of the body only its length: it can hold a secret, such as a push key.
+impl std::fmt::Debug for Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Response")
+            .field("status", &self.status)
+            .field("headers", &self.headers)
+            .field("body_len", &self.body.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -273,5 +308,33 @@ mod tests {
             Header::new("Dispatch-Head", "b"),
         ];
         assert_eq!(header_value(&headers, "dispatch-head"), None);
+    }
+
+    #[test]
+    fn test_request_and_response_debug_shows_no_secret() {
+        let request = Request {
+            method: "POST".into(),
+            origin: "https://push.example".into(),
+            path_and_query: "/v1/register?code=invite-code".into(),
+            headers: vec![Header::new("dispatch-signature", "signature")],
+            body: br#"{"device_token":"device-token","push_key":"push-key"}"#.to_vec(),
+            timeout: TimeoutClass::Ordinary,
+        };
+        assert_eq!(
+            format!("{request:?}"),
+            "Request { method: \"POST\", origin: \"https://push.example\", \
+             path: \"/v1/register\", headers: [Header { name: \"dispatch-signature\", .. }], \
+             body_len: 53, timeout: Ordinary, .. }"
+        );
+        let response = Response {
+            status: 200,
+            headers: vec![Header::new("dispatch-signature", "signature")],
+            body: br#"{"handle":"push-handle"}"#.to_vec(),
+        };
+        assert_eq!(
+            format!("{response:?}"),
+            "Response { status: 200, headers: [Header { name: \"dispatch-signature\", .. }], \
+             body_len: 24, .. }"
+        );
     }
 }
