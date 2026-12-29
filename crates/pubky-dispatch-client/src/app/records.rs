@@ -72,9 +72,9 @@ use super::order::{Handover, Kept};
 use super::protocol::{MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, WriteBase};
 use super::state::{ChainRecord, Tx, key};
 use super::{App, AppError, FeedPosition, FiledCopy, IdentityRefresh, ProtocolSet};
-use crate::client::Batch;
-use crate::client::answers::{ChainItem, SharedRecordView};
+use crate::client::answers::{self, ChainItem, SharedRecordView};
 use crate::client::read::Obj;
+use crate::client::{Batch, CallError, DispatchClient};
 use crate::error::ClientError;
 
 const RECORD_PREFIX: &str = "rec/";
@@ -409,6 +409,14 @@ pub(super) enum RecordAnswer {
     /// (Dispatch wire 7.3 step 2). That says nothing of the record: the service reads as
     /// unreachable (Dispatch spec 10.3.1 "Absence", 12.7 step 5).
     NotHosted(Box<ClientError>),
+}
+
+/// What one read of a record made beside others is asked with ([`App::read_at_once`]).
+pub(super) struct RecordAsked {
+    pub(super) key: [u8; 32],
+    /// The uploads its answer has to cover ([`App::record_uploads`]).
+    pub(super) uploads: [Option<FeedPosition>; 2],
+    pub(super) client: DispatchClient,
 }
 
 /// A key read current at the generation the app follows: the record's installed version,
@@ -2570,7 +2578,20 @@ impl App {
         natural_key: Option<&[u8]>,
     ) -> Result<(Fetched, Option<CurrentRead>), AppError> {
         let uploads = self.record_uploads(key, collection).await?;
-        let record = match Box::pin(self.record_answer(key, uploads)).await? {
+        let answer = Box::pin(self.record_answer(key, uploads)).await?;
+        self.take_fetched(key, collection, natural_key, answer)
+            .await
+    }
+
+    /// Take the write that `answer` shows, for [`App::fetch_record_application`].
+    async fn take_fetched(
+        &mut self,
+        key: &[u8; 32],
+        collection: &Collection,
+        natural_key: Option<&[u8]>,
+        answer: RecordAnswer,
+    ) -> Result<(Fetched, Option<CurrentRead>), AppError> {
+        let record = match answer {
             RecordAnswer::View(record) => record,
             RecordAnswer::Absent(head)
                 if self.state.cert.holds_scope(&collection.policy.read_scope) =>
@@ -2673,17 +2694,31 @@ impl App {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             let key = self.record_key(target)?;
-            let (mut absent_at, mut failed) = (None, None);
-            let reason = match Box::pin(self.fetch_record_application(
+            let fetched = Box::pin(self.fetch_record_application(
                 &key,
                 &target.collection,
                 Some(&target.natural_key),
             ))
-            .await
-            {
+            .await;
+            self.record_read(target, &key, fetched).await
+        })
+        .await
+    }
+
+    /// What the read of `target`, the record at `key`, came to, once `fetched` is taken
+    /// ([`Self::read_record_failing`]).
+    async fn record_read(
+        &self,
+        target: &RecordTarget,
+        key: &[u8; 32],
+        fetched: Result<(Fetched, Option<CurrentRead>), AppError>,
+    ) -> Result<(RecordRead, Option<FeedPosition>, Option<AppError>), AppError> {
+        Box::pin(async move {
+            let (mut absent_at, mut failed) = (None, None);
+            let reason = match fetched {
                 Ok((Fetched::Read(WriteRead::Taken | WriteRead::Equal), Some((_, _, head)))) => {
                     if let Some(record) = self
-                        .shared_record_for(&key, Some(&target.natural_key))
+                        .shared_record_for(key, Some(&target.natural_key))
                         .await?
                     {
                         return Ok((RecordRead::Fresh(record), Some(head), None));
@@ -2735,11 +2770,32 @@ impl App {
                 Err(error) => return Err(error),
             };
             let record = self
-                .shared_record_for(&key, Some(&target.natural_key))
+                .shared_record_for(key, Some(&target.natural_key))
                 .await?;
             Ok((RecordRead::Kept { record, reason }, absent_at, failed))
         })
         .await
+    }
+
+    /// [`Self::read_record_fresh_with_head`] from the answer that `asked` got beside other
+    /// reads ([`Self::read_at_once`]).
+    pub(super) async fn take_record_beside(
+        &mut self,
+        target: &RecordTarget,
+        asked: &RecordAsked,
+        answer: Result<answers::RecordAnswer, CallError>,
+    ) -> Result<(RecordRead, Option<FeedPosition>), AppError> {
+        self.next_answer_of(&asked.client).await?;
+        let key = &asked.key;
+        let fetched = match self.take_record_answer(key, asked.uploads, answer).await {
+            Ok(answer) => {
+                self.take_fetched(key, &target.collection, Some(&target.natural_key), answer)
+                    .await
+            }
+            Err(error) => Err(error),
+        };
+        let (read, head, _) = self.record_read(target, key, fetched).await?;
+        Ok((read, head))
     }
 
     /// Read the service's current record, its installed version and its exact application
@@ -2921,7 +2977,19 @@ impl App {
         key: &[u8; 32],
         uploads: [Option<FeedPosition>; 2],
     ) -> Result<RecordAnswer, AppError> {
-        let (result, head) = match self.client.record_with_head(key).await {
+        let answer = self.client.record_with_head(key).await;
+        self.take_record_answer(key, uploads, answer).await
+    }
+
+    /// Take `answer`, the Dispatch's to `GET /records/{key}` ([`App::record_answer`]). It has to
+    /// cover `uploads`, those the app knew of when it asked.
+    async fn take_record_answer(
+        &mut self,
+        key: &[u8; 32],
+        uploads: [Option<FeedPosition>; 2],
+        answer: Result<answers::RecordAnswer, CallError>,
+    ) -> Result<RecordAnswer, AppError> {
+        let (result, head) = match answer {
             Ok(answer) => (Ok(answer), None),
             Err(failure) => (Err(failure.error), failure.head),
         };
