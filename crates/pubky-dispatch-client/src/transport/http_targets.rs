@@ -83,11 +83,13 @@ fn request(origin: &str, method: &str, suffix: &str, bytes: usize) -> Request {
 fn no_network() -> (DispatchClient, Arc<NoNetwork>) {
     let resolver = Arc::new(NoNetwork::default());
     let mut transport = HttpTransport::new(HttpConfig::default()).unwrap();
-    transport.client = builder(&HttpConfig::default())
-        .https_only(true)
-        .dns_resolver(resolver.clone())
-        .build()
-        .unwrap();
+    let names = Arc::clone(&resolver);
+    transport.own = Own::new(move || {
+        builder(&HttpConfig::default())
+            .https_only(true)
+            .dns_resolver(Arc::clone(&names))
+    })
+    .unwrap();
     (client(ORIGIN, Arc::new(transport)), resolver)
 }
 

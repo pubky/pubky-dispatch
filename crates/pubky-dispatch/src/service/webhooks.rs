@@ -77,6 +77,21 @@ const SEND_BY: Duration =
 /// often rows past their minute are dropped.
 const POLL: Duration = Duration::from_secs(1);
 
+/// The client of one attempt, before the address it connects to is set.
+fn relay_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        // No proxy from the environment (`HTTPS_PROXY` and the like): a proxy would resolve
+        // the host itself, and the connection would go to an address never checked.
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        // Every attempt has its own time and nonce and resolves the host again (Dispatch wire
+        // 8.2). By default a request that an HTTP/2 relay refused is sent again as it was. The
+        // service alone is built without HTTP/2, but not beside a crate that asks for it.
+        .retry(reqwest::retry::never())
+        .pool_max_idle_per_host(0)
+        .timeout(ATTEMPT_TIMEOUT)
+}
+
 /// Await `work`, a statement of the worker's own, while still running the attempts under
 /// way, keeping those that end in `ended`: so an attempt's deadline and its registration's
 /// hold don't wait for the worker's statements, which may wait for a connection.
@@ -481,14 +496,8 @@ impl Service {
         };
         #[cfg(not(any(test, feature = "test-util")))]
         let https_only = true;
-        // No proxy from the environment (`HTTPS_PROXY` and the like): a proxy would resolve
-        // the host itself, and the connection would go to an address never checked.
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
+        let client = relay_client()
             .https_only(https_only)
-            .pool_max_idle_per_host(0)
-            .timeout(ATTEMPT_TIMEOUT)
             .resolve_to_addrs(&host, &targets)
             .build()
             .map_err(|_| Failure::Internal)?;
@@ -564,5 +573,34 @@ mod tests {
         .expect("signed");
         assert_eq!(made, text(&webhook, "body").as_bytes());
         assert_eq!(signature, text(&webhook["headers"], "dispatch-signature"));
+    }
+
+    /// The next attempt is a webhook of its own, with a fresh nonce (Dispatch wire 8.2).
+    #[tokio::test]
+    async fn test_webhook_that_an_http_2_relay_refuses_is_not_repeated() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let url = format!("http://{}/v1/hook", listener.local_addr().expect("address"));
+        let mut refused = 0;
+        let relay = async {
+            loop {
+                let (socket, _) = listener.accept().await.expect("connection");
+                let mut requests = h2::server::handshake(socket).await.expect("HTTP/2");
+                while let Some(Ok((_, mut respond))) = requests.accept().await {
+                    respond.send_reset(h2::Reason::REFUSED_STREAM);
+                    refused += 1;
+                }
+            }
+        };
+        let client = relay_client()
+            .http2_prior_knowledge()
+            .build()
+            .expect("client");
+        tokio::select! {
+            answer = client.post(url).body("{}").send() => assert!(answer.is_err()),
+            () = relay => {}
+        }
+        assert_eq!(refused, 1);
     }
 }

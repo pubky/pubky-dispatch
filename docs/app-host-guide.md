@@ -698,6 +698,10 @@ Implement `StateStore::get`, `scan`, `commit`, `acquire` and `commit_if` with th
 
 The supplied HTTPS transport restricts connections to allowed public destinations. A custom transport must enforce the origin rules, follow no redirects, preserve the signed path, query, headers and body, and return responses regardless of HTTP status. Honor `Request::timeout`. When signing a raw request with `DispatchClient::sign_request`, choose the class for both the request and its largest valid answer. An app time budget bounds when loops start more requests. Each in-flight request still needs a network timeout.
 
+The supplied transport asks the own Dispatch over HTTP/2 where the server offers that. All requests there, the long poll too, then share one connection. A connection can die without a word, for example when a phone changes its network. So once a request reached its timeout, or was given up after more than two seconds (beyond `wait_s` for a long poll), later requests open a new connection. The requests still waiting on the old one keep it. Other people's Dispatches are always asked over HTTP/1.1.
+
+The transport never sends a request a second time by itself, and a custom one must not either: HTTP libraries repeat a request that an HTTP/2 server says it did not take, and if that attempt finds no connection, the error wrongly says that nothing was sent.
+
 For a batch with `OpBatch::first_send_before`, the HTTPS transport checks the exclusive deadline at the nonblocking socket write, after waiting for writability. A custom transport implements `Transport::send_before` at its own last cancellable handoff. Its default leaves the batch pending. Only report `FirstSendExpired` if no request bytes left. A partial write has an uncertain outcome. Network transit and service scheduling take additional time, so use a `server_time_in` condition to bound application as well.
 
 | Case | What happened and what to do |

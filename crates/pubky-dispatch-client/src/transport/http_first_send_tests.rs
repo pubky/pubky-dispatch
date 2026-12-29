@@ -2,7 +2,7 @@
 // made by `python3 tools/loopback-tls-fixtures.py <wallet signing_secret_hex>
 // <phone signing_secret_hex> "Dispatch loopback test CA"`, which gives the same bytes for the
 // same keys: run it again whenever those keys change.
-const CA: &str = concat!(
+pub(super) const CA: &str = concat!(
     "MIIBXDCCAQ6gAwIBAgIBATAFBgMrZXAwJDEiMCAGA1UEAwwZRGlzcGF0Y2ggbG9vcGJhY2sgdGVzdCBD",
     "QTAgFw0yMDAxMDEwMDAwMDBaGA8yMDk5MDEwMTAwMDAwMFowJDEiMCAGA1UEAwwZRGlzcGF0Y2ggbG9v",
     "cGJhY2sgdGVzdCBDQTAqMAUGAytlcAMhADwkUNOaAR5_sIv-r-wdS373MieuXdI9L-Fn6eT765m0o2Mw",
@@ -30,12 +30,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio_rustls::{TlsAcceptor, rustls};
 
-async fn send_after_connect(expire: bool) {
-    let clock = Arc::new(TestClock::new(1_000));
-    let first = FirstSend::new(clock.clone(), 1_000, 0, 601_000);
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+/// The server's side of TLS for `localhost`, which offers the protocols `alpn`.
+pub(super) fn tls_server(alpn: &[&[u8]]) -> TlsAcceptor {
+    let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
@@ -46,12 +43,21 @@ async fn send_after_connect(expire: bool) {
         PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(unb64(KEY).unwrap())),
     )
     .unwrap();
+    server.alpn_protocols = alpn.iter().map(|name| name.to_vec()).collect();
+    TlsAcceptor::from(Arc::new(server))
+}
+
+async fn send_after_connect(expire: bool) {
+    let clock = Arc::new(TestClock::new(1_000));
+    let first = FirstSend::new(clock.clone(), 1_000, 0, 601_000);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
     let serve = async {
         let (socket, _) = listener.accept().await.unwrap();
         if expire {
             clock.set_ms(601_000);
         }
-        let Ok(mut tls) = TlsAcceptor::from(Arc::new(server)).accept(socket).await else {
+        let Ok(mut tls) = tls_server(&[]).accept(socket).await else {
             return Vec::new();
         };
         let mut request = Vec::new();

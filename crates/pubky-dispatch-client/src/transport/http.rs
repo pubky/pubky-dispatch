@@ -13,6 +13,8 @@
 
 #[path = "http_first_send.rs"]
 mod first_send;
+#[path = "http_own.rs"]
+mod own;
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -22,6 +24,7 @@ use pubky_dispatch_core::net::{UrlUse, check_addresses, check_url};
 use reqwest::header::{HeaderName, HeaderValue};
 use tokio::sync::Semaphore;
 
+use self::own::Own;
 use super::{BoxFuture, Header, Request, Response, TimeoutClass, Transport, TransportError};
 use crate::app::TURN_MS;
 
@@ -134,9 +137,12 @@ fn public(
 }
 
 /// The HTTPS transport.
+///
+/// It asks the own Dispatch over HTTP/2 where the server offers that, and other people's over
+/// HTTP/1.1. No request is sent a second time by itself.
 pub struct HttpTransport {
     /// For the own Dispatch.
-    client: reqwest::Client,
+    own: Own,
     /// For other people's ([`peers_builder`]).
     peers: reqwest::Client,
     first_send_tls: Arc<tokio_rustls::rustls::ClientConfig>,
@@ -194,15 +200,20 @@ fn builder(config: &HttpConfig) -> reqwest::ClientBuilder {
         .use_rustls_tls()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        // By default a request that an HTTP/2 server didn't take is sent again. If no connection
+        // could be made then, the error would say that nothing was sent.
+        .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
         .tcp_nodelay(true)
 }
 
 /// The client for other people's servers, of which there may be hundreds in a short time. A phone
 /// may give an app only 256 files, so a connection to one of them closes once it wasn't used for
-/// as long as a turn there lasts.
+/// as long as a turn there lasts. Over HTTP/1.1 a request given up closes its own at once.
 fn peers_builder(config: &HttpConfig) -> reqwest::ClientBuilder {
-    builder(config).pool_idle_timeout(Duration::from_millis(TURN_MS))
+    builder(config)
+        .http1_only()
+        .pool_idle_timeout(Duration::from_millis(TURN_MS))
 }
 
 fn built(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, TransportError> {
@@ -224,11 +235,12 @@ impl HttpTransport {
     ///
     /// [`TransportError::Other`] if the HTTP client can't be built.
     pub fn new(config: HttpConfig) -> Result<Self, TransportError> {
-        let client = built(
-            builder(&config)
+        let settings = config.clone();
+        let own = Own::new(move || {
+            builder(&settings)
                 .https_only(true)
-                .dns_resolver(Arc::new(PublicOnly)),
-        )?;
+                .dns_resolver(Arc::new(PublicOnly))
+        })?;
         let peers = built(
             peers_builder(&config)
                 .https_only(true)
@@ -237,7 +249,7 @@ impl HttpTransport {
                 ))))),
         )?;
         Ok(Self {
-            client,
+            own,
             peers,
             origin_use: Some(UrlUse::DispatchOrigin {
                 extra_ports: config.extra_ports.clone(),
@@ -262,8 +274,9 @@ impl HttpTransport {
     pub fn without_address_checks_for_loopback_tests(
         config: HttpConfig,
     ) -> Result<Self, TransportError> {
+        let settings = config.clone();
         Ok(Self {
-            client: built(builder(&config))?,
+            own: Own::new(move || builder(&settings))?,
             peers: built(peers_builder(&config))?,
             origin_use: None,
             max_response_bytes: config.max_response_bytes,
@@ -452,11 +465,16 @@ impl Transport for HttpTransport {
         request: Request,
         first: &'a super::FirstSend,
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
-        Box::pin(self.call(&self.client, request, Some(first)))
+        Box::pin(async move { self.call(&self.own.now(), request, Some(first)).await })
     }
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-        Box::pin(self.call(&self.client, request, None))
+        Box::pin(async move {
+            let asked = self.own.ask(request.timeout);
+            let answer = self.call(&asked.client, request, None).await;
+            asked.ended(&answer);
+            answer
+        })
     }
 
     fn send_to_another(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
@@ -1139,3 +1157,7 @@ mod tests {
 #[cfg(test)]
 #[path = "http_first_send_tests.rs"]
 mod first_send_tests;
+
+#[cfg(test)]
+#[path = "http_own_tests.rs"]
+mod own_tests;
