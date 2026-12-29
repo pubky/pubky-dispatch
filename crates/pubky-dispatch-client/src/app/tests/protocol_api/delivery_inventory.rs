@@ -105,7 +105,7 @@ async fn test_delivery_view_kept_sealed_retry_ignores_changed_body_rules() {
                 .unwrap();
                 let owner = if keep_owner { "retired" } else { "sample" };
                 super::release_held(&mut restored, owner).await;
-                let listed = restored.queued_messages(owner).await.unwrap();
+                let listed = inventory(&restored, owner).await;
                 assert_eq!(listed.len(), 1);
                 assert_eq!(listed[0].kind, "retired.note");
                 restored.flush_message(&id).await.unwrap();
@@ -1098,6 +1098,7 @@ async fn test_delivery_origin_overlapping_copies_refuse_before_effects() {
             let own_operations = p.alice.dispatch().applied().len();
             let appends = p.bob.dispatch().entries_from(&p.alice.identity().public());
             assert_corrupt(wallet.queued_messages("sample").await);
+            assert_corrupt(wallet.owed_messages("sample").await);
             assert_corrupt(wallet.hold_message("sample", signed.msg_id()).await);
             assert_corrupt(
                 wallet
@@ -1167,6 +1168,16 @@ async fn test_delivery_origin_authenticated_same_id_different_bytes_refuses() {
     .await;
 }
 
+/// The messages `app` owes for `protocol`, as both reads list them: the same, in one order.
+async fn inventory(app: &App, protocol: &str) -> Vec<QueuedMessage> {
+    let listed = app.queued_messages(protocol).await.unwrap();
+    let owed = app.owed_messages(protocol).await.unwrap();
+    let named: Vec<_> = owed.iter().map(|m| (&m.msg_id, m.to, &m.kind)).collect();
+    let full: Vec<_> = listed.iter().map(|m| (&m.msg_id, m.to, &m.kind)).collect();
+    assert_eq!(named, full);
+    listed
+}
+
 /// The `msg_id`s of `listed`, in order.
 fn queued_ids(listed: &[QueuedMessage]) -> Vec<String> {
     listed.iter().map(|queued| queued.msg_id.clone()).collect()
@@ -1203,7 +1214,7 @@ async fn test_queued_messages_lists_the_outbox_and_a_kept_batch_with_their_holds
     let kept = wallet.sign_message(Pair::note(&p.bob, "kept")).unwrap();
     kept_with(&p, &mut wallet, &kept).await;
     assert!(wallet.hold_message("sample", held.msg_id()).await.unwrap());
-    let listed = wallet.queued_messages("sample").await.unwrap();
+    let listed = inventory(&wallet, "sample").await;
     assert_eq!(
         queued_ids(&listed),
         [held.msg_id(), other.msg_id(), kept.msg_id()]
@@ -1238,13 +1249,13 @@ async fn test_queued_messages_lists_the_outbox_and_a_kept_batch_with_their_holds
     assert_eq!(done, not_waiting(&listed), "{report:?}");
     assert_eq!(p.bob.dispatch().entries_from(&alice), 2);
     assert_eq!(
-        queued_ids(&wallet.queued_messages("sample").await.unwrap()),
+        queued_ids(&inventory(&wallet, "sample").await),
         [held.msg_id()]
     );
     // A hold of the counterparty holds the rest: each says so, and the flush tries none.
     let more = wallet.queue(Pair::note(&p.bob, "more")).await.unwrap();
     wallet.hold_queued(&bob).await.unwrap();
-    let listed = wallet.queued_messages("sample").await.unwrap();
+    let listed = inventory(&wallet, "sample").await;
     assert_eq!(
         queued_ids(&listed),
         [held.msg_id().to_owned(), more.clone()]
@@ -1259,6 +1270,62 @@ async fn test_queued_messages_lists_the_outbox_and_a_kept_batch_with_their_holds
     let report = wallet.flush_outbox().await.unwrap();
     assert!(report.done.is_empty(), "{report:?}");
     assert_eq!(p.bob.dispatch().entries_from(&alice), 2);
+}
+
+/// Neither a hold nor the protocol's refusal hides a message from the short list, and one in the
+/// outbox and in a kept batch is listed once, in its outbox place. However many are queued, none
+/// is read on its own.
+#[tokio::test]
+async fn test_owed_messages_lists_all_without_a_read_for_each() {
+    let mut read = Vec::new();
+    for more in [0, 8] {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        *protocol.blocked_origin.lock().unwrap() = Some(DeliveryOrigin::Reconstructed);
+        let store = Arc::new(FaultStore::new(
+            Arc::new(MemoryStore::new()) as Arc<dyn StateStore>,
+            StoreFault::None,
+        ));
+        let mut wallet = p
+            .join_on(
+                &p.alice,
+                "wallet",
+                protocol.clone(),
+                Arc::clone(&store) as Arc<dyn StateStore>,
+            )
+            .await;
+        let both = wallet.sign_message(Pair::note(&p.bob, "both")).unwrap();
+        kept_with(&p, &mut wallet, &both).await;
+        wallet
+            .queue_stored(both.plaintext(), ReplyGrantOnRelease::IfOwed)
+            .await
+            .unwrap();
+        p.clock.advance_ms(1);
+        let refused = wallet.sign_message(Pair::note(&p.bob, "refused")).unwrap();
+        queue_origin(&mut wallet, &refused, DeliveryOrigin::Reconstructed).await;
+        let mut expected = vec![both.msg_id().to_owned(), refused.msg_id().to_owned()];
+        for n in 0..more {
+            p.clock.advance_ms(1);
+            let note = Pair::note(&p.bob, &format!("more{n}"));
+            expected.push(wallet.queue(note).await.unwrap());
+        }
+        assert!(wallet.hold_message("sample", both.msg_id()).await.unwrap());
+        wallet
+            .hold_queued(&p.bob.identity().public())
+            .await
+            .unwrap();
+
+        let listed = inventory(&wallet, "sample").await;
+        assert_eq!(queued_ids(&listed), expected);
+        assert!(listed.iter().all(|queued| queued.counterparty_held));
+        assert!(listed[0].held && listed[0].kept_batch.is_none());
+        assert!(!listed[1].may_send);
+        let before = (store.gets(), store.scans(), store.commits());
+        wallet.owed_messages("sample").await.unwrap();
+        assert_eq!(store.commits(), before.2);
+        read.push((store.gets() - before.0, store.scans() - before.1));
+    }
+    assert_eq!(read[0], read[1]);
 }
 
 /// A re-send asked of a delivered message is owed again, and listed as a re-send until it
@@ -1277,22 +1344,19 @@ async fn test_queued_messages_lists_a_resend_until_it_goes() {
         matches!(delivery, Delivery::Accepted { .. }),
         "{delivery:?}"
     );
-    assert!(wallet.queued_messages("sample").await.unwrap().is_empty());
+    assert!(inventory(&wallet, "sample").await.is_empty());
     wallet.hold_queued(&bob).await.unwrap();
     wallet.resend(&msg_id).await.unwrap();
-    let listed = wallet.queued_messages("sample").await.unwrap();
+    let listed = inventory(&wallet, "sample").await;
     assert_eq!(queued_ids(&listed), std::slice::from_ref(&msg_id));
     assert!(
         listed[0].resend && listed[0].counterparty_held && listed[0].waits(),
         "{listed:?}"
     );
     wallet.release_queued(&bob).await.unwrap();
-    assert!(
-        !wallet.queued_messages("sample").await.unwrap()[0].waits(),
-        "released"
-    );
+    assert!(!inventory(&wallet, "sample").await[0].waits(), "released");
     wallet.flush_outbox().await.unwrap();
-    assert!(wallet.queued_messages("sample").await.unwrap().is_empty());
+    assert!(inventory(&wallet, "sample").await.is_empty());
     assert_eq!(p.bob.dispatch().entries_from(&alice), 2, "re-sent once");
 }
 
@@ -1315,7 +1379,7 @@ async fn test_queued_messages_lists_a_restored_outbox_with_its_holds() {
     drop(wallet);
     let mut restored = restored_wallet(&p, &protocol, &backup).await;
     // The host hold the backup carries, and the restore hold on the message it didn't hold.
-    let listed = restored.queued_messages("sample").await.unwrap();
+    let listed = inventory(&restored, "sample").await;
     assert_eq!(
         queued_ids(&listed),
         [signed.msg_id().to_owned(), other.clone()]
@@ -1331,7 +1395,7 @@ async fn test_queued_messages_lists_a_restored_outbox_with_its_holds() {
         .release_restore_hold("sample", &other, crate::app::ReplyGrantOnRelease::IfOwed)
         .await
         .unwrap();
-    let listed = restored.queued_messages("sample").await.unwrap();
+    let listed = inventory(&restored, "sample").await;
     assert_eq!(
         listed
             .iter()
@@ -1362,7 +1426,7 @@ async fn test_queued_messages_hold_kept_intents_through_read_reload_restore() {
             let materialized = wallet.queue(Pair::note(&p.bob, "queued")).await.unwrap();
             let kept = wallet.sign_message(Pair::note(&p.bob, "kept")).unwrap();
             kept_with(&p, &mut wallet, &kept).await;
-            let listed = wallet.queued_messages("sample").await.unwrap();
+            let listed = inventory(&wallet, "sample").await;
             assert_eq!(
                 queued_ids(&listed),
                 [materialized, kept.msg_id().to_owned()]
@@ -1409,7 +1473,7 @@ async fn test_queued_messages_hold_kept_intents_through_read_reload_restore() {
             drop(loaded);
             let mut restored = restored_wallet(&p, &protocol, &backup).await;
             restored.receive(None).await.unwrap();
-            let carried = restored.queued_messages("sample").await.unwrap();
+            let carried = inventory(&restored, "sample").await;
             assert_eq!(carried.len(), 2);
             assert!(
                 carried
@@ -1461,7 +1525,7 @@ async fn test_queued_messages_leaves_out_what_is_owed_no_delivery() {
     let signed = wallet.sign_message(Pair::note(&p.bob, "dropped")).unwrap();
     kept_with(&p, &mut wallet, &signed).await;
     assert_eq!(
-        queued_ids(&wallet.queued_messages("sample").await.unwrap()),
+        queued_ids(&inventory(&wallet, "sample").await),
         [withdrawn.clone(), signed.msg_id().to_owned()]
     );
     assert!(wallet.withdraw_message("sample", &withdrawn).await.unwrap());
@@ -1473,7 +1537,12 @@ async fn test_queued_messages_leaves_out_what_is_owed_no_delivery() {
     wallet.receive(None).await.unwrap_or_default();
     assert!(wallet.kept_batches().await.unwrap().is_empty(), "dropped");
     assert!(wallet.outbox_record(&failed).await.is_some(), "kept failed");
-    assert!(wallet.queued_messages("sample").await.unwrap().is_empty());
+    assert!(inventory(&wallet, "sample").await.is_empty());
+    let error = wallet.owed_messages("other").await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::Usage(_))),
+        "{error:?}"
+    );
     let error = wallet.queued_messages("other").await.unwrap_err();
     assert!(
         matches!(error, AppError::Refused(Refusal::Usage(_))),
@@ -1492,10 +1561,8 @@ async fn queue_origin(wallet: &mut App, signed: &SignedMessage, origin: Delivery
 }
 
 async fn listed_origin(wallet: &App, signed: &SignedMessage) -> QueuedMessage {
-    wallet
-        .queued_messages("sample")
+    inventory(wallet, "sample")
         .await
-        .unwrap()
         .into_iter()
         .find(|item| item.msg_id == signed.msg_id())
         .unwrap()
@@ -1519,7 +1586,7 @@ async fn test_delivery_origin_inventory_and_dispatch_share_the_policy() {
     let before = wallet.reader().scan_raw("").await.unwrap();
     let calls = p.alice.dispatch().applied().len();
     let requests = p.router.log();
-    let listed = wallet.queued_messages("sample").await.unwrap();
+    let listed = inventory(&wallet, "sample").await;
     assert_eq!(p.router.log(), requests, "inventory makes no request");
     assert_eq!(
         wallet.reader().scan_raw("").await.unwrap(),
@@ -1548,7 +1615,7 @@ async fn test_delivery_origin_inventory_and_dispatch_share_the_policy() {
         "only original work goes"
     );
     assert_eq!(
-        queued_ids(&wallet.queued_messages("sample").await.unwrap()),
+        queued_ids(&inventory(&wallet, "sample").await),
         [reconstructed.msg_id()]
     );
     wallet.flush_message(reconstructed.msg_id()).await.unwrap();
@@ -1803,7 +1870,7 @@ async fn test_queue_signed_with_commits_the_original_and_owner_state_together() 
                 applied
             );
             assert_eq!(
-                wallet.queued_messages("sample").await.unwrap().len(),
+                inventory(&wallet, "sample").await.len(),
                 usize::from(applied)
             );
             assert_eq!(p.bob.dispatch().entries_from(&sender), 0);
@@ -2028,7 +2095,7 @@ async fn test_delivery_origin_queue_commit_failure_keeps_origin_atomic() {
                     "listing cannot resolve a commit by writing"
                 );
                 wallet.protocol_commit("sample", &[]).await.unwrap();
-                let listed = wallet.queued_messages("sample").await.unwrap();
+                let listed = inventory(&wallet, "sample").await;
                 assert_eq!(listed.len(), usize::from(after));
                 if after {
                     assert_eq!(listed[0].origin, origin);
@@ -2258,7 +2325,7 @@ async fn test_queued_messages_repeated_batches_are_not_the_latest_status_index()
             Some(Delivery::Kept { batch_id: second })
         );
         let before = wallet.reader().scan_raw("").await.unwrap();
-        let listed = wallet.queued_messages("sample").await.unwrap();
+        let listed = inventory(&wallet, "sample").await;
         assert_eq!(listed.len(), 1);
         assert_eq!(
             listed[0].kept_batch,
@@ -2283,7 +2350,7 @@ async fn test_queued_messages_repeated_batches_are_not_the_latest_status_index()
             .withdraw_message("sample", signed.msg_id())
             .await
             .unwrap();
-        assert!(wallet.queued_messages("sample").await.unwrap().is_empty());
+        assert!(inventory(&wallet, "sample").await.is_empty());
         assert!(
             wallet
                 .kept_batches()
@@ -2397,7 +2464,7 @@ async fn test_queued_messages_keeps_a_producer_after_the_latest_end_expires() {
         assert_eq!(wallet.delivery(signed.msg_id()).await.unwrap(), None);
         let before = wallet.reader().scan_raw("").await.unwrap();
         let requests = p.router.log();
-        let listed = wallet.queued_messages("sample").await.unwrap();
+        let listed = inventory(&wallet, "sample").await;
         assert_eq!(listed.len(), 1, "an older producer survives the latest end");
         assert_eq!(
             (
@@ -2424,7 +2491,7 @@ async fn test_queued_messages_keeps_a_producer_after_the_latest_end_expires() {
             .withdraw_message("sample", signed.msg_id())
             .await
             .unwrap();
-        assert!(wallet.queued_messages("sample").await.unwrap().is_empty());
+        assert!(inventory(&wallet, "sample").await.is_empty());
     })
     .await;
 }
