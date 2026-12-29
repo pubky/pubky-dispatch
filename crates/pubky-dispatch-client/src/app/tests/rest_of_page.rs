@@ -339,14 +339,18 @@ async fn test_rest_of_a_page_behind_a_checkpoint_an_answer_contradicts_is_a_roll
     // The page ends with a chain item and brings a checkpoint there: the app keeps no chain hash
     // to compare before it. The service goes back, and the app sees it at its own write, which
     // gets a position between two items of the page, or only at the head of another answer: a
-    // refusal, a list, or one to a read beside the app's own.
-    for seen_at in [
-        "write",
-        "missing record",
-        "connect requests",
-        "peek",
-        "wait",
-        "display read",
+    // refusal, a list, or one to a read beside the app's own. An answer without the header still
+    // shows its head in the body, the page itself too.
+    for (seen_at, bare_page) in [
+        ("write", false),
+        ("missing record", false),
+        ("connect requests", false),
+        ("connect requests", true),
+        ("peek", false),
+        ("peek without the header", false),
+        ("wait", false),
+        ("display preview", false),
+        ("display read", false),
     ] {
         let s = Setup::new(false);
         let mut app = joined(&s).await;
@@ -357,6 +361,14 @@ async fn test_rest_of_a_page_behind_a_checkpoint_an_answer_contradicts_is_a_roll
             let head = SignedHead::sign(&inner.service, &inner.identity.public(), &inner.tip);
             assert!(head.seq > notes[1]);
             inner.checkpoint = Some(head);
+        }
+        let without_header = || Fault::SignWith {
+            path: "/feed".to_owned(),
+            secret: s.w.dispatch.lock().service.to_bytes(),
+        };
+        if bare_page {
+            let fault = without_header();
+            s.w.dispatch.fail_next(fault);
         }
         assert_eq!(received(&cut(&mut app).await.events), notes[..1]);
         s.w.dispatch.roll_back_to(notes[0]);
@@ -376,6 +388,11 @@ async fn test_rest_of_a_page_behind_a_checkpoint_an_answer_contradicts_is_a_roll
             "peek" => {
                 let _ = app.peek().await;
             }
+            "peek without the header" => {
+                let fault = without_header();
+                s.w.dispatch.fail_next(fault);
+                let _ = app.peek().await;
+            }
             "wait" => {
                 app.feed_wait(1).wait().await;
             }
@@ -383,6 +400,12 @@ async fn test_rest_of_a_page_behind_a_checkpoint_an_answer_contradicts_is_a_roll
                 let read = app.begin_display_read().await.unwrap();
                 let response = s.w.env().transport.send(read.request()).await.unwrap();
                 let receipt = read.receipt(Some(response), s.w.clock.now_ms());
+                if seen_at == "display preview" {
+                    app.display_preview(&receipt).await.unwrap();
+                    // Nothing more is asked for while the display read is pending.
+                    assert!(app.receive(None).await.is_err());
+                    assert_eq!(handed(&s), notes[..1], "{seen_at}");
+                }
                 assert!(app.finish_display_read(&receipt).await.unwrap());
             }
         }

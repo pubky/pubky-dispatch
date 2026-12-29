@@ -151,12 +151,16 @@ impl OwnReads {
             Ok(answer) => answer.head.as_ref(),
             Err(refused) => refused.head.as_deref(),
         };
-        if let Some(head) = head.filter(|head| head.generation == self.generation) {
+        if let Some(head) = head {
             self.note_head(head);
         }
     }
 
-    fn note_head(&self, head: &SignedHead) {
+    /// Note a verified head an answer carried in its header or its body.
+    pub(crate) fn note_head(&self, head: &SignedHead) {
+        if head.generation != self.generation {
+            return;
+        }
         let mut s = self.state();
         let head = (head.seq, head.chain_hash);
         match s.newest {

@@ -183,6 +183,19 @@ impl App {
         Ok(read)
     }
 
+    /// Check the answer to `read`, and note its head as one of the app's own requests.
+    fn display_answer(
+        &self,
+        read: &DisplayRead,
+        response: &Response,
+    ) -> Result<CheckedResponse, CallError> {
+        let checked = read.checked(response);
+        if let Some(reads) = &self.client.own_reads {
+            reads.note_answer_head(&checked);
+        }
+        checked
+    }
+
     /// Check a returned page for display without changing the app. The host can show a
     /// generic notification on a failed read or for the unread remainder of this page.
     ///
@@ -199,7 +212,9 @@ impl App {
         let response = receipt.response.as_ref().ok_or_else(|| {
             Refusal::NotNow("the display read could not reach the service".into())
         })?;
-        let checked = read.checked(response).map_err(ClientError::from)?;
+        let checked = self
+            .display_answer(read, response)
+            .map_err(ClientError::from)?;
         let page = self.client.feed_page(&checked)?;
         let (mut cursor, chain) = self.preview_cursor_and_chain().await?;
         let mut chain = chain.ok_or_else(super::corrupt)?;
@@ -235,10 +250,7 @@ impl App {
         };
         let generation = read.meta.generation;
         let answer = receipt.response.as_ref().and_then(|response| {
-            let checked = read.checked(response);
-            if let Some(reads) = &self.client.own_reads {
-                reads.note_answer_head(&checked);
-            }
+            let checked = self.display_answer(read, response);
             OwnAnswer::from_response(checked.as_ref().map_err(|failure| &failure.error), response)
         });
         let answer = answer.unwrap_or(OwnAnswer::Unavailable);

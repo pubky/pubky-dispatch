@@ -1635,6 +1635,16 @@ impl DispatchClient {
         checked
     }
 
+    /// Verify the newest head an answer carries in its body with `key`, and note it as the one
+    /// in its header (Dispatch wire 6.7, 7.4.4).
+    fn answer_head(&self, head: &SignedHead, key: &[u8; 32]) -> Result<(), ClientError> {
+        verify_head(head, key, &self.account())?;
+        if let Some(reads) = &self.own_reads {
+            reads.note_head(head);
+        }
+        Ok(())
+    }
+
     /// Check the signed time of a public read's answer against the device clock (Dispatch wire
     /// 7.1).
     fn check_public_time(&self, server_time_ms: u64) -> Result<(), ClientError> {

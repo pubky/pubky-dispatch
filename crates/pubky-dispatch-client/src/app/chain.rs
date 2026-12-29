@@ -71,8 +71,7 @@ pub(crate) struct ChainView {
     /// nothing links an item before it to the chain the app verified.
     pub(crate) unlinked_through: u64,
     held: BTreeMap<u64, HeldMark>,
-    /// Since the last page, an own-write proof named an item the verified chain covers, or a
-    /// head came that is older than the newest one seen.
+    /// Since the last page, an own-write proof named an item the verified chain covers.
     answered_behind: bool,
     pub(crate) restore: Option<RestorePending>,
 }
