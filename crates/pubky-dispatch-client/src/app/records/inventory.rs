@@ -8,7 +8,8 @@ use std::sync::Arc;
 use pubky_dispatch_core::ops::Position;
 
 use super::*;
-use crate::app::{ReceiveContext, ReceiveReport};
+use crate::app::ReceiveReport;
+use crate::app::context::RecordView;
 use crate::client::answers::RecordPage;
 
 const PAGES_PREFIX: &str = "clpage/";
@@ -101,7 +102,7 @@ struct Observation {
 /// Where a write of the record at `key` of `collection` was that the app didn't take, `None` where
 /// it took the last one it saw.
 pub(in crate::app) fn uncertain_write(
-    cx: &ReceiveContext<'_>,
+    cx: &RecordView<'_>,
     collection: &str,
     key: &[u8; 32],
 ) -> Result<Option<FeedPosition>, AppError> {

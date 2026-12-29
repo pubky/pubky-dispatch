@@ -7,10 +7,9 @@ use pubky_dispatch_core::history::HistoryFile;
 use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::RecordVersion;
 
+use super::super::context::RecordView;
 use super::super::records::{Collection, record_mark};
-use super::super::{
-    App, AppError, FeedPosition, ReceiveContext, RecordContent, SharedRecord, WriteBase,
-};
+use super::super::{App, AppError, FeedPosition, RecordContent, SharedRecord, WriteBase};
 use super::Place;
 use super::filed::kept_files;
 use super::files::{FileAccess, Opened, READS_AT_ONCE, Unusable};
@@ -265,7 +264,7 @@ impl App {
     /// `key` of `member`, of which it holds nothing.
     pub(super) fn is_all_seen(
         &self,
-        view: &ReceiveContext<'_>,
+        view: &RecordView<'_>,
         member: &Collection,
         key: &[u8; 32],
         value: &[u8],

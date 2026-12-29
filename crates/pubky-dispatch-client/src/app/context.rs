@@ -123,10 +123,8 @@ pub struct ReceiveContext<'a> {
     /// See [`ReceiveContext::held_cursor`].
     held_cursor: Option<u64>,
     /// How far each protocol has been told in the read under way. `None` outside a read's receive
-    /// step, where the store says it ([`ReceiveContext::told_of`]).
+    /// step, where the store says it ([`RecordView::told_of`]).
     told: Option<&'a Positions>,
-    /// What reads ahead of the feed didn't find. `None` in a read, whose steps go by the feed.
-    absences: Option<&'a Absences>,
     writes: ContextWrites,
 }
 
@@ -175,6 +173,33 @@ fn pending_app_get(pending: &[Write], ns: &str, key: &[u8]) -> Option<Option<Vec
         Write::DeletePrefix { ns: n, prefix } if n == ns && key.starts_with(prefix) => Some(None),
         _ => None,
     })
+}
+
+/// Read a committed app row, ignoring any writes in the current step.
+fn read_committed<T: serde::de::DeserializeOwned>(
+    store: &dyn StateStore,
+    ns: &str,
+    key: &str,
+) -> Result<Option<T>, AppError> {
+    store
+        .get(ns, key.as_bytes())
+        .map_err(store_error)?
+        .map(|bytes| decode(&bytes))
+        .transpose()
+}
+
+/// Read the newest pending write for the app key, falling back to the store.
+fn read_with_pending(
+    store: &dyn StateStore,
+    ns: &str,
+    pending: &[Write],
+    key: &str,
+) -> Result<Option<Vec<u8>>, AppError> {
+    let key = key.as_bytes();
+    match pending_app_get(pending, ns, key) {
+        Some(value) => Ok(value),
+        None => store.get(ns, key).map_err(store_error),
+    }
 }
 
 /// The values under `prefix` that `committed` holds, with `pending` applied in order.
@@ -464,6 +489,177 @@ impl<'a> RestoreContext<'a> {
     }
 }
 
+/// The records visible to a history lookup (Dispatch spec 8.3, 10.4).
+pub(super) struct RecordView<'a> {
+    pub(super) state: &'a AppState,
+    pub(super) protocols: &'a ProtocolSet,
+    store: &'a dyn StateStore,
+    ns: &'a str,
+    source: Source<'a>,
+}
+
+enum Source<'a> {
+    /// A lookup outside a step sees committed positions and reads ahead of the feed.
+    Committed(&'a Absences),
+    /// A callback sees earlier writes in its batch. Only a feed step also has
+    /// working protocol positions. Neither uses absences from reads ahead.
+    Step {
+        pending: &'a [Write],
+        told: Option<&'a Positions>,
+    },
+}
+
+impl<'a> RecordView<'a> {
+    pub(super) fn for_history(
+        state: &'a AppState,
+        protocols: &'a ProtocolSet,
+        store: &'a dyn StateStore,
+        ns: &'a str,
+        absences: &'a Absences,
+    ) -> Self {
+        Self {
+            state,
+            protocols,
+            store,
+            ns,
+            source: Source::Committed(absences),
+        }
+    }
+
+    fn absences(&self) -> Option<&Absences> {
+        match self.source {
+            Source::Committed(absences) => Some(absences),
+            Source::Step { .. } => None,
+        }
+    }
+
+    /// A committed row, even when a callback has a pending write to it.
+    pub(super) fn committed<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, AppError> {
+        read_committed(self.store, self.ns, key)
+    }
+
+    fn app_get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
+        match self.source {
+            Source::Committed(_) => self.store.get(self.ns, key.as_bytes()).map_err(store_error),
+            Source::Step { pending, .. } => read_with_pending(self.store, self.ns, pending, key),
+        }
+    }
+
+    // A preceding record in this read may already have updated its value, mark and
+    // application. Build the message's effect from the same state it can inspect.
+    pub(super) fn record_data<T: serde::de::DeserializeOwned>(
+        &self,
+        key: &str,
+    ) -> Result<Option<T>, AppError> {
+        self.app_get(key)?.map(|bytes| decode(&bytes)).transpose()
+    }
+
+    pub(super) fn held(
+        &self,
+        key: &[u8; 32],
+        natural: Option<&[u8]>,
+    ) -> Result<Option<HeldRecord>, AppError> {
+        HeldRecord::registered(
+            self.record_data(&record_key_of(key))?,
+            key,
+            &self.state.meta.identity,
+            &self.state.naming,
+            self.protocols,
+            natural,
+            &self.state.checked,
+        )
+    }
+
+    pub(super) fn collection_id(&self, name: &str) -> [u8; 32] {
+        pubky_dispatch_core::ident::collection_id(
+            &self.state.meta.identity,
+            &self.state.naming,
+            name,
+        )
+    }
+
+    pub(super) fn record(&self, target: &RecordTarget) -> Result<Option<SharedRecord>, AppError> {
+        let key = target.key_with(&self.state.meta.identity, &self.state.naming)?;
+        self.record_with(&key, Some(&target.natural_key))
+    }
+
+    fn record_with(
+        &self,
+        key: &[u8; 32],
+        natural: Option<&[u8]>,
+    ) -> Result<Option<SharedRecord>, AppError> {
+        let Some(held) = self.held(key, natural)? else {
+            return Ok(None);
+        };
+        let divergent = self
+            .app_get(&super::uploaded::divergent_key(key))?
+            .is_some();
+        Ok(Some(held.shared(key, divergent, self.protocols)))
+    }
+
+    pub(super) fn record_seen(&self, key: &[u8; 32]) -> Result<Option<Vec<u8>>, AppError> {
+        Ok(self
+            .record_data::<SeenMark>(&seen_key(key))?
+            .map(|mark| mark.mark))
+    }
+
+    /// Where a read ahead of the feed found that the Dispatch has no record at `key` of
+    /// `collection`, of which the app holds nothing.
+    pub(super) fn found_absent(&self, collection: &str, key: &[u8; 32]) -> Option<FeedPosition> {
+        self.absences()
+            .and_then(|absences| absences.of(self.state, collection, key))
+    }
+
+    /// Where a read of `key` alone found that, as [`Self::found_absent`].
+    pub(super) fn key_found_absent(&self, key: &[u8; 32]) -> Option<FeedPosition> {
+        self.absences().and_then(|absences| absences.of_key(key))
+    }
+
+    /// How far the protocol that gives `collection` has been told of the feed: every write of
+    /// its records up to there is in what this context reads. Outside a receive step only the
+    /// committed position says it: the one in memory is ahead of the records in the store after
+    /// a read that failed, and isn't there yet after a restart.
+    pub(super) fn told_of(&self, collection: &str) -> Result<FeedPosition, AppError> {
+        let owner = self.protocols.of_collection(collection);
+        let (generation, seq) = if let Source::Step {
+            told: Some(told), ..
+        } = self.source
+        {
+            told.at(owner.map(|owner| owner.name.as_str()), &self.state.cursor)
+        } else {
+            let told = match owner {
+                Some(owner) => self.committed::<Told>(&told_key(&owner.name))?,
+                None => None,
+            };
+            match told {
+                Some(told) => (told.generation, told.seq),
+                None => self
+                    .committed::<Cursor>(key::CURSOR)?
+                    .map_or((0, 0), |cursor| (cursor.generation, cursor.seq)),
+            }
+        };
+        Ok(FeedPosition { generation, seq })
+    }
+
+    /// The app's committed keys under `prefix`, the rest of each after it, with their values.
+    pub(super) fn committed_under(&self, prefix: &str) -> Result<Vec<KeyValue>, AppError> {
+        scan(self.store, self.ns, prefix.as_bytes(), prefix.len())
+    }
+
+    /// The app's committed keys under `prefix`, the rest of each after it, without keeping their
+    /// values in memory.
+    pub(super) fn committed_keys_under(&self, prefix: &str) -> Result<Vec<Vec<u8>>, AppError> {
+        let mut keys = Vec::new();
+        scan_each(self.store, self.ns, prefix.as_bytes(), |key, _| {
+            keys.extend(key.get(prefix.len()..).map(<[u8]>::to_vec));
+        })?;
+        Ok(keys)
+    }
+}
+
 impl<'a> ReceiveContext<'a> {
     // Each argument is a borrow or a flag the context reads on its own; a struct of them
     // would only be built here.
@@ -491,7 +687,6 @@ impl<'a> ReceiveContext<'a> {
             pending_app,
             held_cursor: None,
             told: None,
-            absences: None,
             writes: ContextWrites::default(),
         }
     }
@@ -603,13 +798,19 @@ impl<'a> ReceiveContext<'a> {
     // Reads
 
     fn get<T: serde::de::DeserializeOwned>(&self, key: &str) -> Result<Option<T>, AppError> {
-        match self
-            .store
-            .get(self.ns, key.as_bytes())
-            .map_err(store_error)?
-        {
-            None => Ok(None),
-            Some(bytes) => decode(&bytes).map(Some),
+        read_committed(self.store, self.ns, key)
+    }
+
+    fn records(&self) -> RecordView<'a> {
+        RecordView {
+            state: self.state,
+            protocols: self.protocols,
+            store: self.store,
+            ns: self.ns,
+            source: Source::Step {
+                pending: self.pending_app,
+                told: self.told,
+            },
         }
     }
 
@@ -619,11 +820,7 @@ impl<'a> ReceiveContext<'a> {
     /// Pass the protocol's canonical name prefixed with its protocol root, as for kinds
     /// (Dispatch spec 1, Dispatch wire 1.5), since the ID depends on the exact UTF-8 bytes.
     pub fn collection_id(&self, name: &str) -> [u8; 32] {
-        pubky_dispatch_core::ident::collection_id(
-            &self.state.meta.identity,
-            &self.state.naming,
-            name,
-        )
+        self.records().collection_id(name)
     }
 
     /// The record key of `target`, from the naming key and the collection's policy (Dispatch
@@ -636,31 +833,6 @@ impl<'a> ReceiveContext<'a> {
         target.key_with(&self.state.meta.identity, &self.state.naming)
     }
 
-    // A preceding record in this read may already have updated its value, mark and
-    // application. Build the message's effect from the same state it can inspect.
-    pub(super) fn record_data<T: serde::de::DeserializeOwned>(
-        &self,
-        key: &str,
-    ) -> Result<Option<T>, AppError> {
-        self.app_get(key)?.map(|bytes| decode(&bytes)).transpose()
-    }
-
-    pub(super) fn held(
-        &self,
-        key: &[u8; 32],
-        natural: Option<&[u8]>,
-    ) -> Result<Option<HeldRecord>, AppError> {
-        HeldRecord::registered(
-            self.record_data(&record_key_of(key))?,
-            key,
-            &self.state.meta.identity,
-            &self.state.naming,
-            self.protocols,
-            natural,
-            &self.state.checked,
-        )
-    }
-
     /// The record the app holds at `target`: the newest write it accepted, its version and
     /// content.
     ///
@@ -668,8 +840,7 @@ impl<'a> ReceiveContext<'a> {
     ///
     /// A store failure, or a policy that doesn't hash.
     pub fn record(&self, target: &RecordTarget) -> Result<Option<SharedRecord>, AppError> {
-        let key = self.record_key(target)?;
-        self.record_with(&key, Some(&target.natural_key))
+        self.records().record(target)
     }
 
     /// The newest accepted record the app holds at `key`, also for another protocol's
@@ -681,21 +852,7 @@ impl<'a> ReceiveContext<'a> {
     ///
     /// A store failure.
     pub fn record_at(&self, key: &[u8; 32]) -> Result<Option<SharedRecord>, AppError> {
-        self.record_with(key, None)
-    }
-
-    fn record_with(
-        &self,
-        key: &[u8; 32],
-        natural: Option<&[u8]>,
-    ) -> Result<Option<SharedRecord>, AppError> {
-        let Some(held) = self.held(key, natural)? else {
-            return Ok(None);
-        };
-        let divergent = self
-            .app_get(&super::uploaded::divergent_key(key))?
-            .is_some();
-        Ok(Some(held.shared(key, divergent, self.protocols)))
+        self.records().record_with(key, None)
     }
 
     /// Where the record at `key` of `collection` under `policy` is, for a collection with a
@@ -712,81 +869,7 @@ impl<'a> ReceiveContext<'a> {
         key: &[u8; 32],
         dated_ms: u64,
     ) -> Result<super::Moved, AppError> {
-        super::history::judge(self, collection, policy, key, dated_ms)
-    }
-
-    /// The app's state, for the parts of the client that read it through a context.
-    pub(super) fn state(&self) -> &'a AppState {
-        self.state
-    }
-
-    /// The registered protocols.
-    pub(super) fn protocols(&self) -> &'a ProtocolSet {
-        self.protocols
-    }
-
-    /// This context with what reads ahead of the feed didn't find.
-    pub(super) fn with_absences(mut self, absences: &'a Absences) -> Self {
-        self.absences = Some(absences);
-        self
-    }
-
-    /// Where a read ahead of the feed found that the Dispatch has no record at `key` of
-    /// `collection`, of which the app holds nothing.
-    pub(super) fn found_absent(&self, collection: &str, key: &[u8; 32]) -> Option<FeedPosition> {
-        self.absences
-            .and_then(|absences| absences.of(self.state, collection, key))
-    }
-
-    /// Where a read of `key` alone found that, as [`ReceiveContext::found_absent`].
-    pub(super) fn key_found_absent(&self, key: &[u8; 32]) -> Option<FeedPosition> {
-        self.absences.and_then(|absences| absences.of_key(key))
-    }
-
-    /// How far the protocol that gives `collection` has been told of the feed: every write of
-    /// its records up to there is in what this context reads. Outside a receive step only the
-    /// committed position says it: the one in memory is ahead of the records in the store after
-    /// a read that failed, and isn't there yet after a restart.
-    pub(super) fn told_of(&self, collection: &str) -> Result<FeedPosition, AppError> {
-        let owner = self.protocols.of_collection(collection);
-        let (generation, seq) = if let Some(told) = self.told {
-            told.at(owner.map(|owner| owner.name.as_str()), &self.state.cursor)
-        } else {
-            let told = match owner {
-                Some(owner) => self.committed::<Told>(&told_key(&owner.name))?,
-                None => None,
-            };
-            match told {
-                Some(told) => (told.generation, told.seq),
-                None => self
-                    .committed::<Cursor>(key::CURSOR)?
-                    .map_or((0, 0), |cursor| (cursor.generation, cursor.seq)),
-            }
-        };
-        Ok(FeedPosition { generation, seq })
-    }
-
-    /// An app key's committed value, decoded.
-    pub(super) fn committed<T: serde::de::DeserializeOwned>(
-        &self,
-        key: &str,
-    ) -> Result<Option<T>, AppError> {
-        self.get(key)
-    }
-
-    /// The app's committed keys under `prefix`, the rest of each after it, with their values.
-    pub(super) fn committed_under(&self, prefix: &str) -> Result<Vec<KeyValue>, AppError> {
-        scan(self.store, self.ns, prefix.as_bytes(), prefix.len())
-    }
-
-    /// The app's committed keys under `prefix`, the rest of each after it, without keeping their
-    /// values in memory.
-    pub(super) fn committed_keys_under(&self, prefix: &str) -> Result<Vec<Vec<u8>>, AppError> {
-        let mut keys = Vec::new();
-        scan_each(self.store, self.ns, prefix.as_bytes(), |key, _| {
-            keys.extend(key.get(prefix.len()..).map(<[u8]>::to_vec));
-        })?;
-        Ok(keys)
+        super::history::judge(&self.records(), collection, policy, key, dated_ms)
     }
 
     /// The protocol's mark of what the app has seen in record `key`, its high water.
@@ -795,9 +878,7 @@ impl<'a> ReceiveContext<'a> {
     ///
     /// A store failure.
     pub fn record_seen(&self, key: &[u8; 32]) -> Result<Option<Vec<u8>>, AppError> {
-        Ok(self
-            .record_data::<SeenMark>(&seen_key(key))?
-            .map(|mark| mark.mark))
+        self.records().record_seen(key)
     }
 
     /// The condition on record `key` a write depending on it carries, as
@@ -807,7 +888,7 @@ impl<'a> ReceiveContext<'a> {
     ///
     /// A store failure.
     pub fn record_condition(&self, key: &[u8; 32]) -> Result<Condition, AppError> {
-        let held = self.held(key, None)?;
+        let held = self.records().held(key, None)?;
         Ok(super::records::record_condition(
             key,
             held.as_ref(),
@@ -884,10 +965,7 @@ impl<'a> ReceiveContext<'a> {
 
     /// An app key's stored value, with the read's writes not yet committed.
     fn app_get(&self, key: &str) -> Result<Option<Vec<u8>>, AppError> {
-        match pending_app_get(self.pending_app, self.ns, key.as_bytes()) {
-            Some(value) => Ok(value),
-            None => self.store.get(self.ns, key.as_bytes()).map_err(store_error),
-        }
+        read_with_pending(self.store, self.ns, self.pending_app, key)
     }
 
     /// A value of the protocol's own local state before this message: as committed, with
@@ -1002,6 +1080,7 @@ impl<'a> ReceiveContext<'a> {
         conditions: Vec<Condition>,
     ) -> Result<[u8; 32], AppError> {
         let held = self
+            .records()
             .held(key, None)?
             .ok_or_else(|| Refusal::Usage("the app holds no record at this key".into()))?;
         let member = Collection::new(&held.collection, held.policy.clone());
@@ -1023,7 +1102,7 @@ impl<'a> ReceiveContext<'a> {
     ) -> Result<[u8; 32], AppError> {
         let key = self.record_key(target)?;
         let member = &target.collection;
-        let held = self.held(&key, Some(&target.natural_key))?;
+        let held = self.records().held(&key, Some(&target.natural_key))?;
         let natural = self.state.naming.record_blind(
             &member.id(&self.state.meta.identity, &self.state.naming),
             &target.natural_key,
@@ -1204,5 +1283,61 @@ impl<'a> ReceiveContext<'a> {
     fn step_local_bytes(&self) -> usize {
         local_writes_bytes(&self.writes.local)
             .saturating_add(super::forget::forget_bytes(&self.writes.forget))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::state::Tx;
+    use crate::app::tests::World;
+
+    #[tokio::test]
+    async fn test_history_reads_keep_pending_writes_and_read_ahead_apart() {
+        let world = World::new();
+        let mut app = world.join("reader").await;
+        // An unregistered collection follows the cursor. A failed read can leave
+        // the position in memory ahead of the one on disk.
+        let collection = "other.items";
+        let saved = app.history_view().told_of(collection).unwrap();
+        app.state.cursor.seq = saved.seq + 1;
+        let working = FeedPosition {
+            generation: app.state.cursor.generation,
+            seq: app.state.cursor.seq,
+        };
+        let key = [7; 32];
+        app.note_absence(key, working);
+        let mut tx = Tx::new(&app.ns);
+        tx.put(key::CURSOR, &app.state.cursor).unwrap();
+        // An undecodable pending claim must not shadow a committed claim read.
+        tx.put(&claim_key_of(&key), &false).unwrap();
+        tx.put(&deny_key(&key), &true).unwrap();
+        let step = ReceiveContext::new(
+            &app.state,
+            &app.protocols,
+            "sample",
+            app.env.store.store().as_ref(),
+            &app.ns,
+            false,
+            &[],
+            tx.pending_local(),
+            tx.pending_writes(),
+        );
+
+        let history = app.history_view();
+        assert_eq!(history.key_found_absent(&key), Some(working));
+        assert_eq!(history.told_of(collection).unwrap(), saved);
+        assert!(step.claim_view(&key).unwrap().is_none());
+        assert!(step.sender_disposition(&key).unwrap().blocked);
+        let callback = step.records();
+        assert_eq!(callback.key_found_absent(&key), None);
+        assert_eq!(
+            callback.record_data::<Cursor>(key::CURSOR).unwrap(),
+            Some(app.state.cursor)
+        );
+        assert_eq!(callback.told_of(collection).unwrap(), saved);
+        let feed = step.told(&app.order.positions).records();
+        assert_eq!(feed.found_absent(collection, &key), None);
+        assert_eq!(feed.told_of(collection).unwrap(), working);
     }
 }

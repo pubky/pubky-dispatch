@@ -19,12 +19,11 @@ use pubky_dispatch_core::shared::ApplicationRef;
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 
+use super::super::context::RecordView;
 use super::super::records::{LIST_DUE, ListDue, store_corrupt, uncertain_write};
 use super::super::state::{Tx, decode};
 use super::super::uploaded::record_reread_key;
-use super::super::{
-    App, AppError, AppState, FeedPosition, ReceiveContext, RecordContent, SharedRecord, Unopened,
-};
+use super::super::{App, AppError, AppState, FeedPosition, RecordContent, SharedRecord, Unopened};
 use super::filed::{FILE_PREFIX, VALUE_PREFIX};
 use super::files::Unusable;
 use super::moving::NOTE_PREFIX;
@@ -390,10 +389,7 @@ fn is_closed(record: &SharedRecord) -> bool {
 }
 
 /// The pages the device keeps of the history `K`.
-fn pages(
-    cx: &ReceiveContext<'_>,
-    place: &Place,
-) -> Result<BTreeMap<[u8; 32], IndexPage>, AppError> {
+fn pages(cx: &RecordView<'_>, place: &Place) -> Result<BTreeMap<[u8; 32], IndexPage>, AppError> {
     let mut pages = BTreeMap::new();
     for (rest, value) in cx.committed_under(&page_prefix(place))? {
         pages.insert(row_name(&rest)?, read_page(&value)?);
@@ -420,7 +416,7 @@ pub(super) fn is_page_row(rest: &str, value: &[u8]) -> bool {
 
 /// The names alone of the pages the device keeps of the history `K`: reading what is in them
 /// takes longer the more has moved.
-fn page_names(cx: &ReceiveContext<'_>, place: &Place) -> Result<BTreeSet<[u8; 32]>, AppError> {
+fn page_names(cx: &RecordView<'_>, place: &Place) -> Result<BTreeSet<[u8; 32]>, AppError> {
     let names = cx.committed_keys_under(&page_prefix(place))?;
     names.iter().map(|rest| row_name(rest)).collect()
 }
@@ -442,14 +438,14 @@ fn page_prefix(place: &Place) -> String {
     format!("{PAGE_PREFIX}{}/", b64(&place.key))
 }
 
-fn index_row(cx: &ReceiveContext<'_>, place: &Place) -> Result<IndexRow, AppError> {
+fn index_row(cx: &RecordView<'_>, place: &Place) -> Result<IndexRow, AppError> {
     let row = cx.committed(&format!("{INDEX_PREFIX}{}", b64(&place.key)))?;
     Ok(row.unwrap_or_default())
 }
 
 /// Whether the device has something of an index of `place`: then records have moved, whatever
 /// the Dispatch and the Homeserver have.
-fn knows_an_index(cx: &ReceiveContext<'_>, place: &Place) -> Result<bool, AppError> {
+fn knows_an_index(cx: &RecordView<'_>, place: &Place) -> Result<bool, AppError> {
     let row = index_row(cx, place)?;
     Ok(row.root.is_some() || row.lost_before.is_some() || !page_names(cx, place)?.is_empty())
 }
@@ -458,9 +454,9 @@ fn knows_an_index(cx: &ReceiveContext<'_>, place: &Place) -> Result<bool, AppErr
 /// to there ([`Stubs`](super::Stubs)), or a read showed it there. `None` while the app owes a
 /// listing or another read of it: then it may be older than anything else the app knows, and so may
 /// its absence be.
-fn known_through(cx: &ReceiveContext<'_>, place: &Place) -> Result<Option<FeedPosition>, AppError> {
+fn known_through(cx: &RecordView<'_>, place: &Place) -> Result<Option<FeedPosition>, AppError> {
     let collection = &place.target.collection.name;
-    let owner = cx.protocols().of_collection(collection);
+    let owner = cx.protocols.of_collection(collection);
     let listing = cx
         .record_data::<ListDue>(LIST_DUE)?
         .is_some_and(|due| owner.is_none_or(|owner| due.at(&owner.name).is_some()));
@@ -468,23 +464,23 @@ fn known_through(cx: &ReceiveContext<'_>, place: &Place) -> Result<Option<FeedPo
     if listing || reread.is_some() {
         return Ok(None);
     }
-    let state = cx.state();
+    let state = cx.state;
     let told = state.stubs.complete_through(state, cx.told_of(collection)?);
     let shown = match cx.held(&place.key, None)? {
         Some(held) => Some(held.observed()),
         None => cx.key_found_absent(&place.key),
     };
-    let later = shown.filter(|at| cx.received_order(told, *at) == Some(Ordering::Less));
+    let later = shown.filter(|at| cx.state.received_order(told, *at) == Some(Ordering::Less));
     Ok(Some(later.unwrap_or(told)))
 }
 
 /// What the app can say of `place` now, from the device alone (Dispatch spec 10.4), with how far
 /// it knows the history record ([`known_through`]).
 pub(super) fn standing(
-    cx: &ReceiveContext<'_>,
+    cx: &RecordView<'_>,
     place: &Place,
 ) -> Result<(Standing, Option<FeedPosition>), AppError> {
-    let leave = cx.state().leave.as_ref();
+    let leave = cx.state.leave.as_ref();
     if leave.is_some_and(|leave| leave.keys_deleted_ms.is_some()) {
         return Ok((Standing::Left, None));
     }
@@ -497,11 +493,11 @@ pub(super) fn standing(
 }
 
 /// [`standing`], by a history record that isn't older than what else the app knows.
-fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, AppError> {
-    if !cx.cert().holds_scope(place.read_scope()) {
+fn current_standing(cx: &RecordView<'_>, place: &Place) -> Result<Standing, AppError> {
+    if !cx.state.cert.holds_scope(place.read_scope()) {
         return Ok(Standing::Unreadable);
     }
-    let lost = cx.state().own_doc.body().recovery_from;
+    let lost = cx.state.own_doc.body().recovery_from;
     let unknown =
         unknown_write(cx, place)?.filter(|at| lost.is_none_or(|lost| at.generation > lost));
     if let Some(at) = unknown {
@@ -525,7 +521,7 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
         return Ok(Standing::Unjoined { over, lost });
     };
     let name = pointer.index;
-    if let Some(open) = cx.state().open_indexes.get(&place.key, &name) {
+    if let Some(open) = cx.state.open_indexes.get(&place.key, &name) {
         return Ok(Standing::Whole(open));
     }
     let last = index_row(cx, place)?.root;
@@ -537,14 +533,14 @@ fn current_standing(cx: &ReceiveContext<'_>, place: &Place) -> Result<Standing, 
 
 /// The newest index of `place` whose every page the device keeps, which may not be the current one.
 pub(super) fn last_index(
-    cx: &ReceiveContext<'_>,
+    cx: &RecordView<'_>,
     place: &Place,
 ) -> Result<Option<Arc<KeptIndex>>, AppError> {
     let row = index_row(cx, place)?;
     let Some(root) = row.root else {
         return Ok(None);
     };
-    let indexes = &cx.state().open_indexes;
+    let indexes = &cx.state.open_indexes;
     if let Some(open) = indexes.get(&place.key, &root.name) {
         return Ok(Some(open));
     }
@@ -566,13 +562,13 @@ pub(super) fn last_index(
 
 /// Where the app saw a write of the history record that it didn't take, later than what it holds of
 /// the record, if anything. A write of which it kept more is in what it holds.
-fn unknown_write(cx: &ReceiveContext<'_>, place: &Place) -> Result<Option<FeedPosition>, AppError> {
+fn unknown_write(cx: &RecordView<'_>, place: &Place) -> Result<Option<FeedPosition>, AppError> {
     let Some(at) = uncertain_write(cx, &place.target.collection.name, &place.key)? else {
         return Ok(None);
     };
     let held = cx.held(&place.key, None)?;
     let is_earlier = held.is_some_and(|held| {
-        let order = cx.received_order(at, held.observed());
+        let order = cx.state.received_order(at, held.observed());
         matches!(order, Some(Ordering::Less | Ordering::Equal))
     });
     Ok((!is_earlier).then_some(at))
@@ -588,14 +584,14 @@ fn unknown_write(cx: &ReceiveContext<'_>, place: &Place) -> Result<Option<FeedPo
 ///   or by a read or a listing ahead of the feed that didn't find it;
 /// - for one that is, the write that its current one goes over.
 pub(super) fn covers(
-    cx: &ReceiveContext<'_>,
+    cx: &RecordView<'_>,
     known: Option<FeedPosition>,
     collection: &str,
     key: &[u8; 32],
 ) -> Result<bool, AppError> {
     let away = match cx.held(key, None)? {
         Some(held) if held.gone_at().is_none() => {
-            let lost = cx.state().own_doc.body().recovery_from;
+            let lost = cx.state.own_doc.body().recovery_from;
             [Some(held.written_over(lost)), None]
         }
         held => [
@@ -606,7 +602,7 @@ pub(super) fn covers(
     let told = cx.told_of(collection)?;
     Ok(known.is_some_and(|known| {
         away.into_iter().flatten().chain([told]).all(|at| {
-            let order = cx.received_order(at, known);
+            let order = cx.state.received_order(at, known);
             matches!(order, Some(Ordering::Less | Ordering::Equal))
         })
     }))
@@ -622,13 +618,13 @@ pub(super) struct Judged {
 
 /// [`App::moved`], from what `cx` shows.
 pub(in crate::app) fn judge(
-    cx: &ReceiveContext<'_>,
+    cx: &RecordView<'_>,
     collection: &str,
     policy: &Policy,
     key: &[u8; 32],
     dated_ms: u64,
 ) -> Result<Moved, AppError> {
-    let place = Place::of(cx.protocols(), cx.state(), collection, policy)?;
+    let place = Place::of(cx.protocols, cx.state, collection, policy)?;
     let mut judge = Judge::new(cx);
     Ok(judge
         .judge(place.as_ref(), collection, key, dated_ms)?
@@ -637,12 +633,12 @@ pub(in crate::app) fn judge(
 
 /// Says of records what the index on the device does, going by each history's record once.
 pub(super) struct Judge<'a> {
-    cx: &'a ReceiveContext<'a>,
+    cx: &'a RecordView<'a>,
     histories: BTreeMap<[u8; 32], (Standing, Option<FeedPosition>)>,
 }
 
 impl<'a> Judge<'a> {
-    pub(super) fn new(cx: &'a ReceiveContext<'a>) -> Self {
+    pub(super) fn new(cx: &'a RecordView<'a>) -> Self {
         Self {
             cx,
             histories: BTreeMap::new(),
@@ -689,7 +685,7 @@ impl<'a> Judge<'a> {
             let moved = Moved::NoHistory;
             return Ok(Judged { moved, lost });
         };
-        let state = self.cx.state();
+        let state = self.cx.state;
         let known = self.history(place)?.1;
         let is_known = covers(self.cx, known, collection, key)?;
         let (standing, _) = self.history(place)?;
@@ -829,19 +825,14 @@ impl App {
     }
 
     /// The app's committed state, to read a history from, with what it read ahead of the feed.
-    pub(in crate::app) fn history_view(&self) -> ReceiveContext<'_> {
-        ReceiveContext::new(
+    pub(in crate::app) fn history_view(&self) -> RecordView<'_> {
+        RecordView::for_history(
             &self.state,
             &self.protocols,
-            "",
             self.env.store.store().as_ref(),
             &self.ns,
-            false,
-            &[],
-            &[],
-            &[],
+            &self.histories.absences,
         )
-        .with_absences(&self.histories.absences)
     }
 
     /// The newest root whose every page the device has, with its name.
